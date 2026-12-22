@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod clipboard;
 mod display;
 mod eyedropper;
 mod global_pointer;
@@ -17,8 +18,8 @@ mod playback_scheduling;
 mod process_memory;
 mod user_state_directory;
 pub use mondrian_platform_core::{
-    ClipboardError, DisplayHdrProbe, DisplayHdrProbeDetails, DisplayHdrProbeResult,
-    DisplayIccProfileProbeResult, DisplayProbeBackend, DisplayProfileProbe,
+    ClipboardError, ClipboardRead, ClipboardWrite, DisplayHdrProbe, DisplayHdrProbeDetails,
+    DisplayHdrProbeResult, DisplayIccProfileProbeResult, DisplayProbeBackend, DisplayProfileProbe,
     DisplayProfileProbeTarget, EnduranceAncillaryExportArtifact, EnduranceAncillaryPhaseEvidence,
     EnduranceAncillaryWireJournal, EnduranceCounterRequirement, EnduranceCounters, EnduranceGauges,
     EnduranceMemoryRequirement, EndurancePhaseChunkReceipt, EndurancePhaseKind,
@@ -61,16 +62,19 @@ pub use playback_scheduling::{
 
 impl PlatformService for SystemPlatformService {
     fn clipboard_copy(&self, text: &str) -> Result<(), ClipboardError> {
-        let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-        clipboard.set_text(text).map_err(|_| ClipboardError::WriteFailed)
+        self.clipboard_writer()?(text)
+    }
+
+    fn clipboard_writer(&self) -> Result<ClipboardWrite, ClipboardError> {
+        clipboard::writer()
+    }
+
+    fn clipboard_reader(&self) -> Result<ClipboardRead, ClipboardError> {
+        clipboard::reader()
     }
 
     fn clipboard_paste(&self) -> Result<Option<String>, ClipboardError> {
-        let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-        match clipboard.get_text() {
-            Ok(text) => Ok(Some(text)),
-            Err(_) => Err(ClipboardError::ReadFailed),
-        }
+        self.clipboard_reader()?()
     }
 
     fn open_file_dialog(
@@ -267,6 +271,62 @@ fn configured_file_dialog(title: &str, filters: &[FileFilter]) -> rfd::FileDialo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires xvfb-run, xauth and xclip"]
+    fn clipboard_outlives_copy_call_without_a_manager() {
+        const CHILD: &str = "MONDRIAN_TEST_ISOLATED_XVFB";
+        if std::env::var_os(CHILD).is_none() {
+            // Only the subprocess has a clipboard, on its own temporary display.
+            let child = Command::new("xvfb-run")
+                .arg("-a")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                ])
+                .env_remove("DISPLAY")
+                .env_remove("XAUTHORITY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("XDG_RUNTIME_DIR")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+                "{child:?}"
+            );
+            return;
+        }
+        assert!(std::env::var("DISPLAY").unwrap().starts_with(':'));
+        assert!(std::env::var_os("XDG_RUNTIME_DIR").is_none());
+        assert_eq!(SystemPlatformService.clipboard_paste(), Ok(None));
+        let check = |text: &str| {
+            let pasted =
+                Command::new("xclip").args(["-selection", "clipboard", "-o"]).output().unwrap();
+            assert!(pasted.status.success(), "{pasted:?}");
+            assert_eq!(pasted.stdout, text.as_bytes());
+            let reader = SystemPlatformService.clipboard_reader().unwrap();
+            assert_eq!(
+                std::thread::spawn(reader).join().unwrap().unwrap().as_deref(),
+                Some(text)
+            );
+        };
+        for text in ["first shot", "第二段", "replacement"] {
+            // Start with the worker so a prior synchronous owner cannot
+            // accidentally keep the first selection alive.
+            let worker_text = format!("worker: {text}");
+            let writer = SystemPlatformService.clipboard_writer().unwrap();
+            std::thread::spawn(move || writer(&worker_text)).join().unwrap().unwrap();
+            check(&format!("worker: {text}"));
+            SystemPlatformService.clipboard_copy(text).unwrap();
+            check(text);
+        }
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // FileFilter

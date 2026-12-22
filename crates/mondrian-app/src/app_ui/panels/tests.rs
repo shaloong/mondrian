@@ -11591,6 +11591,7 @@ fn inspector_panel_locked_target_controls_do_not_dispatch() {
         anchor_x: 0.0,
         anchor_y: 0.0,
         rotation_degrees: 0.0,
+        clip_actions: None,
         visual_parameters: None,
         in_frame: 0.0,
         out_frame: 30.0,
@@ -11982,6 +11983,7 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
         anchor_x: 0.0,
         anchor_y: 0.0,
         rotation_degrees: 0.0,
+        clip_actions: None,
         visual_parameters: None,
         in_frame: 0.0,
         out_frame: 30.0,
@@ -14365,6 +14367,7 @@ fn owned_panel_status_no_sequence_and_inspector_empty_use_current_locale_in_actu
                     "未选择剪辑\n选择剪辑、图层或效果后，可在这里调整参数。"
                 );
             }
+            AppUiLocale::Pack(_) => unreachable!("bundled locales only"),
             AppUiLocale::Pseudo => {
                 assert_ne!(timeline_message, "timeline-empty-no-sequence");
                 assert_ne!(timeline_message, "未载入序列\n打开项目或创建序列以开始编辑");

@@ -220,7 +220,9 @@ use crate::app_ui::localization::{
 use crate::app_ui::preview_scale::normalize_preview_resolution_scale;
 use crate::app_ui::resource_dialog::InspectorPropertyTarget;
 use crate::app_ui::shortcuts::shortcut_label_for_action;
-use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
+use crate::app_ui::workspace_layout::{
+    visible_tabs_for_panel as visible_tabs_for_slot, AppUiWorkspaceLayout,
+};
 
 /// Supplies already-decoded thumbnails for asset-grid cards.
 ///
@@ -337,6 +339,7 @@ pub struct AppUiPanelModels {
         Option<(mondrian_editor_state::AuthoringSessionId, SequenceId)>,
     locale: AppUiLocale,
     panel_titles: HashMap<PanelKind, String>,
+    pub(super) extensions: super::extensions::DockViews,
     pub assets: AssetGridModel,
     pub effects: PanelListModel,
     pub viewer: ViewerPanelModel,
@@ -417,6 +420,7 @@ impl AppUiPanelModels {
             author_control_scope: state.authoring_session_id().zip(state.active_sequence_id()),
             locale: inspector_localizer.locale(),
             panel_titles: localized_panel_titles(localizer),
+            extensions: super::extensions::DockViews::project(state, inspector_localizer),
             assets: AssetGridModel::from_asset_library_in_folder_with_thumbnails_and_locale(
                 state.asset_library(),
                 asset_folder_id,
@@ -437,6 +441,12 @@ impl AppUiPanelModels {
                 inspector_localizer,
             ),
         };
+        super::extensions::append(
+            &mut models.assets.context_menu_items,
+            super::extensions::Slot::Assets,
+            state,
+            models.locale,
+        );
         models.inspector.refresh_parameter_presentation(state, preview, |_| {});
         models.project_audio_curve_selection(state);
         models
@@ -501,6 +511,7 @@ impl AppUiPanelModels {
             author_control_scope: state.authoring_session_id().zip(state.active_sequence_id()),
             locale: localizer.locale(),
             panel_titles: localized_panel_titles(None),
+            extensions: Default::default(),
             assets: demo_asset_model(),
             effects: PanelListModel::from_app_effect_registry(state),
             viewer,
@@ -533,6 +544,9 @@ impl AppUiPanelModels {
     }
 
     fn panel_title(&self, kind: PanelKind) -> &str {
+        if let PanelKind::Extension(id) = kind {
+            return self.extensions.title(id);
+        }
         self.panel_titles
             .get(&kind)
             .map(String::as_str)
@@ -554,6 +568,7 @@ fn localized_panel_titles(localizer: Option<&Localizer>) -> HashMap<PanelKind, S
                 PanelKind::Effects => "panel-effects",
                 PanelKind::NodeGraph => "panel-node-graph",
                 PanelKind::Export => "panel-export",
+                PanelKind::Extension(_) => unreachable!("built-in titles only"),
             };
             (kind, asset_text(localizer, message_id, kind.display_name()))
         })
@@ -1667,6 +1682,7 @@ pub struct TimelinePanelModel {
     pub enabled: bool,
     /// Language-neutral empty or invalid status, formatted using the current UI locale.
     pub empty_message: Option<AppMessage>,
+    menu_scope: Option<super::clip_menu::Scope>,
     edit_availability: Option<TimelineEditAvailability>,
     track_refs: Vec<AppTimelineTrackRef>,
     clip_refs: Vec<Vec<ClipId>>,
@@ -1687,6 +1703,7 @@ impl Default for TimelinePanelModel {
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: None,
+            menu_scope: None,
             edit_availability: None,
             track_refs: Vec::new(),
             clip_refs: Vec::new(),
@@ -1951,6 +1968,7 @@ impl TimelinePanelModel {
             timeline_display: display.unwrap_or_default(),
             enabled: display_valid,
             empty_message,
+            menu_scope: None,
             edit_availability: None,
             track_refs,
             clip_refs,
@@ -1972,6 +1990,7 @@ impl TimelinePanelModel {
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: Some(AppMessage::new("timeline-empty-no-sequence")),
+            menu_scope: None,
             edit_availability: Some(TimelineEditAvailability::default()),
             track_refs: Vec::new(),
             clip_refs: Vec::new(),
@@ -1990,6 +2009,7 @@ impl TimelinePanelModel {
     }
 
     fn with_app_edit_availability(mut self, state: &AppState) -> Self {
+        self.menu_scope = super::clip_menu::Scope::capture(state);
         self.edit_availability = Some(TimelineEditAvailability::from_app_state(state));
         self
     }
@@ -2012,7 +2032,7 @@ impl TimelinePanelModel {
         Some(TimelineSelectClipPayload { clip_id, mode })
     }
 
-    fn clip_id(&self, clip_ref: TimelineClipRef) -> Option<ClipId> {
+    pub(super) fn clip_id(&self, clip_ref: TimelineClipRef) -> Option<ClipId> {
         self.clip_refs.get(clip_ref.track_index)?.get(clip_ref.clip_index).copied()
     }
 
@@ -2253,6 +2273,7 @@ pub struct InspectorVisualParameterTargets {
 /// Inspector fixture data independent from a concrete property widget tree.
 #[derive(Debug, Clone)]
 pub struct InspectorPanelModel {
+    pub(super) clip_actions: Option<super::extensions::ClipActions>,
     /// Selected clip targeted by value edits, if the model is backed by app state.
     pub selected_clip: Option<SelectedClipRef>,
     /// Sequence-owned Transition snapshot; never represented as a Clip Effect.
@@ -3116,6 +3137,15 @@ impl InspectorPanelModel {
             anchor_x: anchor.x,
             anchor_y: anchor.y,
             rotation_degrees: clip_rotation_degrees(clip, time),
+            clip_actions: if resolved_selection.is_video_track
+                && is_editable
+                && state.selection.selected_clips.len() == 1
+                && visual_parameters.scale.is_some()
+            {
+                super::extensions::ClipActions::project(state, localizer.locale())
+            } else {
+                None
+            },
             visual_parameters: Some(visual_parameters),
             in_frame: clip
                 .position
@@ -3337,6 +3367,7 @@ impl InspectorPanelModel {
             anchor_x: 0.0,
             anchor_y: 0.0,
             rotation_degrees: 0.0,
+            clip_actions: None,
             visual_parameters: None,
             in_frame: 0.0,
             out_frame: 1.0,
@@ -3376,6 +3407,7 @@ impl InspectorPanelModel {
             anchor_x: 0.0,
             anchor_y: 0.0,
             rotation_degrees: 0.0,
+            clip_actions: None,
             visual_parameters: None,
             in_frame: 0.0,
             out_frame: 96.0,
@@ -4112,28 +4144,6 @@ fn dock_drop_area_payload(area: DockPanelDropArea) -> DockDropAreaPayload {
     }
 }
 
-fn visible_tabs_for_slot(kind: PanelKind, hidden_tabs: &[PanelKind]) -> Vec<PanelKind> {
-    default_tabs_for_slot(kind)
-        .iter()
-        .copied()
-        .filter(|tab| *tab == kind || !hidden_tabs.contains(tab))
-        .collect()
-}
-
-fn default_tabs_for_slot(kind: PanelKind) -> &'static [PanelKind] {
-    match kind {
-        PanelKind::Assets => &[PanelKind::Assets, PanelKind::Effects],
-        PanelKind::Viewer => &[PanelKind::Viewer],
-        PanelKind::Scopes => &[PanelKind::Scopes],
-        PanelKind::Timeline => &[PanelKind::Timeline],
-        PanelKind::Inspector => &[PanelKind::Inspector],
-        PanelKind::Mixer => &[PanelKind::Mixer, PanelKind::Inspector],
-        PanelKind::Effects => &[PanelKind::Effects],
-        PanelKind::NodeGraph => &[PanelKind::NodeGraph],
-        PanelKind::Export => &[PanelKind::Export],
-    }
-}
-
 fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn Widget> {
     match kind {
         PanelKind::Assets => Box::new(ScrollView::new(Some(Box::new(asset_grid(&models.assets))))),
@@ -4170,6 +4180,7 @@ fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn
             )))))
         }
         PanelKind::NodeGraph => Box::new(node_graph_panel(&models.node_graph)),
+        PanelKind::Extension(id) => models.extensions.widget(id, models.locale),
     }
 }
 

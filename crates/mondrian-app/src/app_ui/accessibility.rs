@@ -1,4 +1,4 @@
-//! macOS accessibility adapter for the existing Widget tree and event router.
+//! Native accessibility adapter for the existing Widget tree and event router.
 
 use accesskit::{
     Action as AxAction, Affine, Node, NodeId, Rect as AxRect, Role, TreeId, TreeInfo, TreeUpdate,
@@ -9,7 +9,7 @@ use mondrian_ui_core::tree::WidgetTreeView;
 use mondrian_ui_core::types::{
     EventResult, KeyCode, Modifiers, MouseButton, Rect, UiEvent, WidgetId,
 };
-use mondrian_ui_core::widget::{AccessibilityRole, AccessibilityValue};
+use mondrian_ui_core::widget::{AccessibilityRole, AccessibilityText, AccessibilityValue};
 use mondrian_ui_core::{Widget, WidgetTree};
 use mondrian_ui_events::EventRouter;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,7 @@ struct SemanticTree {
     widgets: HashMap<NodeId, WidgetId>,
     virtual_ids: HashMap<(WidgetId, u64), NodeId>,
     virtual_targets: HashMap<NodeId, (WidgetId, u64)>,
+    text_ids: HashMap<(WidgetId, usize), NodeId>,
     next_id: u64,
 }
 
@@ -44,6 +45,13 @@ impl SemanticTree {
         })
     }
 
+    fn id_for_text(&mut self, widget: WidgetId, run: usize) -> NodeId {
+        *self.text_ids.entry((widget, run)).or_insert_with(|| {
+            self.next_id += 1;
+            NodeId(self.next_id)
+        })
+    }
+
     fn snapshot(
         &mut self,
         root: &dyn Widget,
@@ -54,11 +62,20 @@ impl SemanticTree {
         let mut nodes = Vec::new();
         let mut present = HashSet::new();
         let mut present_virtual = HashSet::new();
-        let children = self.visit(root, bounds, &mut nodes, &mut present, &mut present_virtual);
+        let mut present_text = HashSet::new();
+        let children = self.visit(
+            root,
+            bounds,
+            &mut nodes,
+            &mut present,
+            &mut present_virtual,
+            &mut present_text,
+        );
         self.ids.retain(|widget, _| present.contains(widget));
         self.widgets.retain(|_, widget| present.contains(widget));
         self.virtual_ids.retain(|key, _| present_virtual.contains(key));
         self.virtual_targets.retain(|_, key| present_virtual.contains(key));
+        self.text_ids.retain(|key, _| present_text.contains(key));
 
         let mut window = Node::new(Role::Window);
         window.set_label("Mondrian");
@@ -82,6 +99,7 @@ impl SemanticTree {
         nodes: &mut Vec<(NodeId, Node)>,
         present: &mut HashSet<WidgetId>,
         present_virtual: &mut HashSet<(WidgetId, u64)>,
+        present_text: &mut HashSet<(WidgetId, usize)>,
     ) -> Vec<NodeId> {
         let semantic = widget.accessibility();
         let visible_bounds = widget.accessibility_bounds().map(|bounds| bounds.intersection(&clip));
@@ -96,7 +114,14 @@ impl SemanticTree {
         let mut children = Vec::new();
         for index in 0..widget.child_count() {
             if let Some(child) = widget.child(index) {
-                children.extend(self.visit(child, child_clip, nodes, present, present_virtual));
+                children.extend(self.visit(
+                    child,
+                    child_clip,
+                    nodes,
+                    present,
+                    present_virtual,
+                    present_text,
+                ));
             }
         }
 
@@ -129,7 +154,13 @@ impl SemanticTree {
         self.widgets.insert(id, semantic.widget_id);
         let mut node = Node::new(role(semantic.role));
         if let Some(name) = semantic.name {
-            node.set_label(name);
+            // AccessKit exposes the text of a static Label through its value,
+            // including the accessible name computed by UIA and AT-SPI.
+            if semantic.role == AccessibilityRole::Label {
+                node.set_value(name);
+            } else {
+                node.set_label(name);
+            }
         }
         if let Some(bounds) = visible_bounds {
             node.set_bounds(ax_rect(bounds));
@@ -175,6 +206,51 @@ impl SemanticTree {
         if let Some(value) = semantic.value {
             super::accessibility_value::apply_value(&mut node, semantic.role, value);
         }
+        if let Some(text) = widget.accessibility_text() {
+            let run_ids: Vec<_> = (0..text.runs.len())
+                .map(|index| {
+                    present_text.insert((semantic.widget_id, index));
+                    self.id_for_text(semantic.widget_id, index)
+                })
+                .collect();
+            let mut previous_on_line = None;
+            for (index, run) in text.runs.into_iter().enumerate() {
+                let run_id = run_ids[index];
+                let mut text_node = Node::new(Role::TextRun);
+                text_node.set_value(run.text);
+                text_node.set_character_lengths(run.character_lengths);
+                text_node.set_word_starts(run.word_starts);
+                if let Some(previous) = previous_on_line {
+                    text_node.set_previous_on_line(previous);
+                }
+                previous_on_line = None;
+                if run.continues_line
+                    && let Some(&next) = run_ids.get(index + 1)
+                {
+                    text_node.set_next_on_line(next);
+                    previous_on_line = Some(run_id);
+                }
+                nodes.push((run_id, text_node));
+            }
+            if let (Some(&anchor), Some(&focus)) =
+                (run_ids.get(text.anchor.run), run_ids.get(text.focus.run))
+            {
+                node.set_text_selection(accesskit::TextSelection {
+                    anchor: accesskit::TextPosition {
+                        node: anchor,
+                        character_index: text.anchor.character,
+                    },
+                    focus: accesskit::TextPosition {
+                        node: focus,
+                        character_index: text.focus.character,
+                    },
+                });
+                if semantic.state.focusable && !semantic.state.disabled {
+                    node.add_action(AxAction::SetTextSelection);
+                }
+            }
+            children.extend(run_ids);
+        }
         node.set_children(children);
         nodes.push((id, node));
         vec![id]
@@ -209,14 +285,14 @@ fn role(role: AccessibilityRole) -> Role {
 }
 
 /// One adapter and node identity map per native window generation.
-pub struct MacAccessibility {
+pub struct WindowAccessibility {
     adapter: Adapter,
     semantics: SemanticTree,
     last_nodes: HashMap<NodeId, Node>,
     initialized: bool,
 }
 
-impl MacAccessibility {
+impl WindowAccessibility {
     pub fn new<E: From<AxEvent> + Send + 'static>(
         event_loop: &ActiveEventLoop,
         window: &Window,
@@ -274,6 +350,45 @@ impl MacAccessibility {
                 focus: full.focus,
             }
         });
+    }
+
+    /// Resolve only the text range last published for this exact Widget.
+    /// A stale assistive action must not land on a later draft that happens
+    /// to have the same number of characters.
+    fn selection_bytes(
+        &self,
+        widget: WidgetId,
+        text: &AccessibilityText,
+        requested: &accesskit::TextSelection,
+    ) -> Option<(usize, usize)> {
+        if self.semantics.text_ids.keys().filter(|(id, _)| *id == widget).count() != text.runs.len()
+        {
+            return None;
+        }
+        let mut result = [None, None];
+        let mut start = 0;
+        for (index, run) in text.runs.iter().enumerate() {
+            let id = self.semantics.text_ids.get(&(widget, index))?;
+            let published = self.last_nodes.get(id)?;
+            if published.value() != Some(run.text.as_str())
+                || published.character_lengths() != run.character_lengths.as_slice()
+            {
+                return None;
+            }
+            for (byte, position) in result.iter_mut().zip([requested.anchor, requested.focus]) {
+                if position.node == *id {
+                    let local = run
+                        .character_lengths
+                        .get(..position.character_index)?
+                        .iter()
+                        .map(|&length| usize::from(length))
+                        .sum::<usize>();
+                    *byte = Some(start + local);
+                }
+            }
+            start += run.text.len();
+        }
+        Some((result[0]?, result[1]?))
     }
 
     pub fn route_action(
@@ -356,7 +471,7 @@ impl MacAccessibility {
         }
         if !matches!(
             request.action,
-            AxAction::Focus | AxAction::Click | AxAction::SetValue
+            AxAction::Focus | AxAction::Click | AxAction::SetValue | AxAction::SetTextSelection
         ) {
             return false;
         }
@@ -393,6 +508,28 @@ impl MacAccessibility {
                 _ => return false,
             }
         }
+        let (selection, text_len) = {
+            let tree = WidgetTreeView::new(root);
+            let text = tree.get(widget_id).and_then(Widget::accessibility_text);
+            let selection = if request.action == AxAction::SetTextSelection {
+                let Some(accesskit::ActionData::SetTextSelection(requested)) = &request.data else {
+                    return false;
+                };
+                let Some(bytes) =
+                    text.as_ref().and_then(|text| self.selection_bytes(widget_id, text, requested))
+                else {
+                    return false;
+                };
+                Some(bytes)
+            } else {
+                None
+            };
+            let text_len = match &semantic.value {
+                Some(AccessibilityValue::Text(value)) => Some(value.len()),
+                _ => None,
+            };
+            (selection, text_len)
+        };
         if !runtime.focus_native_widget(window, router, root, widget_id, dispatch) {
             return false;
         }
@@ -406,6 +543,18 @@ impl MacAccessibility {
                     runtime.route_window_event(window, router, root, event, dispatch);
                 }
             }
+            AxAction::SetTextSelection => {
+                let Some((anchor, focus)) = selection else {
+                    return false;
+                };
+                return runtime.route_window_event(
+                    window,
+                    router,
+                    root,
+                    UiEvent::SetTextSelection { anchor, focus },
+                    dispatch,
+                ) == EventResult::Handled;
+            }
             AxAction::SetValue => {
                 if semantic.role == AccessibilityRole::Slider {
                     let Some(accesskit::ActionData::NumericValue(value)) = &request.data else {
@@ -414,28 +563,37 @@ impl MacAccessibility {
                     if !value.is_finite() || *value < f32::MIN as f64 || *value > f32::MAX as f64 {
                         return false;
                     }
-                    runtime.route_window_event(
+                    return runtime.route_window_event(
                         window,
                         router,
                         root,
                         UiEvent::SetNumericValue(*value as f32),
                         dispatch,
-                    );
-                    return true;
+                    ) == EventResult::Handled;
                 }
                 let Some(accesskit::ActionData::Value(value)) = &request.data else {
                     return false;
                 };
-                runtime.route_window_event(
-                    window,
-                    router,
-                    root,
-                    UiEvent::KeyDown {
-                        key: KeyCode::A,
-                        modifiers: Modifiers { meta: true, ..Modifiers::none() },
-                    },
-                    dispatch,
-                );
+                if let Some(len) = text_len {
+                    if runtime.route_window_event(
+                        window,
+                        router,
+                        root,
+                        UiEvent::SetTextSelection { anchor: 0, focus: len },
+                        dispatch,
+                    ) != EventResult::Handled
+                    {
+                        return false;
+                    }
+                } else {
+                    runtime.route_window_event(
+                        window,
+                        router,
+                        root,
+                        UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
+                        dispatch,
+                    );
+                }
                 let event = if value.is_empty() {
                     UiEvent::KeyDown {
                         key: KeyCode::Backspace,
@@ -444,7 +602,8 @@ impl MacAccessibility {
                 } else {
                     UiEvent::TextInput(value.to_string())
                 };
-                runtime.route_window_event(window, router, root, event, dispatch);
+                return runtime.route_window_event(window, router, root, event, dispatch)
+                    == EventResult::Handled;
             }
             _ => unreachable!(),
         }
@@ -480,6 +639,94 @@ mod tests {
         let focused = semantics.snapshot(&button, Some(widget_id), window_bounds, 2.0);
         assert_eq!(focused.focus, native_id);
         assert_eq!(semantics.ids[&widget_id], native_id);
+    }
+
+    #[test]
+    fn native_static_label_keeps_readable_text_across_adapters() {
+        use mondrian_ui_widgets::label::Label;
+
+        let mut label = Label::new("镜头🙂\nReady");
+        let bounds = Rect::new(0., 0., 280., 80.);
+        label.layout(bounds);
+        let mut tree = SemanticTree::default();
+        let snapshot = tree.snapshot(&label, None, bounds, 1.0);
+        let id = tree.ids[&label.id()];
+        let node = &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(node.role(), Role::Label);
+        assert_eq!(node.value(), Some("镜头🙂\nReady"));
+        assert!(!node.supports_action(AxAction::Focus));
+        assert!(!node.supports_action(AxAction::SetValue));
+
+        label.set_text("Updated".to_owned());
+        let snapshot = tree.snapshot(&label, None, bounds, 1.0);
+        let node = &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(node.value(), Some("Updated"));
+    }
+
+    #[test]
+    fn native_text_ranges_preserve_graphemes_and_current_caret() {
+        use mondrian_ui_widgets::MultilineTextInput;
+        let value = "镜头🙂\nA";
+        let mut widget = MultilineTextInput::new("Notes").with_text(value);
+        let bounds = Rect::new(0., 0., 300., 100.);
+        widget.layout(bounds);
+        let mut tree = SemanticTree::default();
+        let snapshot = tree.snapshot(&widget, Some(widget.id()), bounds, 1.0);
+        let node_by_id = |id| &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        let node = node_by_id(tree.ids[&widget.id()]);
+        let runs: Vec<_> = node.children().iter().map(|&id| node_by_id(id)).collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].role(), Role::TextRun);
+        assert_eq!(runs[0].value(), Some("镜头🙂\n"));
+        assert_eq!(runs[0].character_lengths(), [3, 3, 4, 1]);
+        assert_eq!(runs[1].value(), Some("A"));
+        let selection = node.text_selection().unwrap();
+        assert_eq!(selection.anchor, selection.focus);
+        assert_eq!(selection.focus.node, node.children()[1]);
+        assert_eq!(selection.focus.character_index, 1);
+        assert!(node.supports_action(AxAction::SetTextSelection));
+    }
+
+    #[test]
+    fn native_long_text_links_runs_without_splitting_words() {
+        use mondrian_ui_widgets::TextInput;
+        let text = "a ".repeat(200);
+        let mut widget = TextInput::new("Label").with_text(text.clone());
+        let bounds = Rect::new(0., 0., 300., 40.);
+        widget.layout(bounds);
+        let mut tree = SemanticTree::default();
+        let snapshot = tree.snapshot(&widget, Some(widget.id()), bounds, 1.0);
+        let node_by_id = |id| &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        let node = node_by_id(tree.ids[&widget.id()]);
+        let ids = node.children();
+        assert_eq!(ids.len(), 2);
+        let first = node_by_id(ids[0]);
+        let second = node_by_id(ids[1]);
+        assert_eq!(first.next_on_line(), Some(ids[1]));
+        assert_eq!(second.previous_on_line(), Some(ids[0]));
+        assert_eq!(first.character_lengths().len(), 255);
+        assert_eq!(second.word_starts().first(), Some(&1));
+        assert_eq!(
+            format!("{}{}", first.value().unwrap(), second.value().unwrap()),
+            text
+        );
+        assert_eq!(node.text_selection().unwrap().focus.node, ids[1]);
+    }
+
+    #[test]
+    fn native_oversize_grapheme_keeps_the_exact_semantic_value() {
+        let text = format!("a{}", "\u{0301}".repeat(140));
+        let mut widget = mondrian_ui_widgets::TextInput::new("Label").with_text(text.clone());
+        let bounds = Rect::new(0., 0., 300., 40.);
+        widget.layout(bounds);
+        let mut tree = SemanticTree::default();
+        let snapshot = tree.snapshot(&widget, Some(widget.id()), bounds, 1.0);
+        let id = tree.ids[&widget.id()];
+        let node = &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(node.value(), Some(text.as_str()));
+        assert!(node.children().is_empty());
+        assert!(node.supports_action(AxAction::SetValue));
+        assert!(!node.supports_action(AxAction::SetTextSelection));
     }
 
     #[test]

@@ -265,6 +265,9 @@ pub(crate) enum PreviewGpuFrameState {
     Current(super::preview_runtime::PreviewPresentationCandidate<()>),
     /// The exact ticketless successor is already retained but remains invisible.
     Prepared,
+    /// A display-ready CPU raster was resident for this immediate successor.
+    /// This is synchronous preroll evidence, never a presentation ticket.
+    PreparedRaster(PreviewPlaybackIntent),
     /// The exact current output is the semantic transparent canvas and needs no texture.
     Transparent(super::preview_runtime::PreviewPresentationCandidate<()>),
     /// A working-space frame is ready for Viewer GPU execution.

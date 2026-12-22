@@ -20,7 +20,7 @@ use crate::app_ui::shortcuts::{is_known_shortcut_id, AppUiShortcutOverride};
 use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 
 const APP_UI_PREFERENCES_FILE: &str = "app_ui_preferences.json";
-const APP_UI_PREFERENCES_VERSION: u32 = 4;
+const APP_UI_PREFERENCES_VERSION: u32 = 5;
 /// Maximum number of recent projects kept by the app UI startup surface.
 pub const MAX_RECENT_PROJECTS: usize = 12;
 /// Bound the number of machine-local native libraries retried on startup.
@@ -32,7 +32,7 @@ pub const MAX_NATIVE_OPENFX_BUNDLES: usize = 64;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppUiPreferences {
-    /// Current machine schema; v3 Filter paths are migrated, other versions rejected.
+    /// Current machine schema; legacy Filter paths and single floating groups are migrated.
     pub version: u32,
     /// Active product theme preference. `System` resolves to a concrete preset
     /// at runtime and is not persisted as a third theme token set.
@@ -51,6 +51,10 @@ pub struct AppUiPreferences {
     pub shortcut_overrides: Vec<AppUiShortcutOverride>,
     /// Persisted custom dock layout for the app UI workspace.
     pub custom_workspace_layout: Option<AppUiWorkspaceLayout>,
+    /// Floating tool groups remain visible across workspace preset switches,
+    /// in back-to-front order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_tools: Vec<super::workspace_layout::FloatingToolLayout>,
     /// Waveform display mode for audio clips on the timeline.
     pub waveform_display: WaveformDisplay,
     /// Presentation-only background visible through transparent Viewer pixels.
@@ -81,6 +85,7 @@ impl Default for AppUiPreferences {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: Vec::new(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -125,7 +130,7 @@ impl AppUiPreferences {
     }
 
     fn sanitize_loaded(mut self) -> Self {
-        if self.version == 3 {
+        if matches!(self.version, 3 | 4) {
             self.version = APP_UI_PREFERENCES_VERSION;
         }
         if self.version != APP_UI_PREFERENCES_VERSION {
@@ -192,6 +197,10 @@ impl AppUiPreferences {
             self.workspace_preset = WorkspacePreset::Editing;
             self.custom_workspace_layout = None;
         }
+        self.floating_tools = super::workspace_layout::FloatingToolLayout::sanitize_groups(
+            self.floating_tools,
+            self.custom_workspace_layout.as_ref(),
+        );
         self
     }
 }
@@ -213,8 +222,30 @@ pub fn load_app_ui_preferences_from(path: &Path) -> AppUiPreferences {
         return AppUiPreferences::default();
     };
     serde_json::from_slice::<AppUiPreferences>(&bytes)
+        .ok()
+        .or_else(|| migrate_single_floating_group(&bytes))
         .map(AppUiPreferences::sanitize_loaded)
         .unwrap_or_default()
+}
+
+/// Upgrade the optional v3/v4 group without dropping the rest of the local
+/// workstation preferences. Current preferences use the typed schema above.
+fn migrate_single_floating_group(bytes: &[u8]) -> Option<AppUiPreferences> {
+    let mut document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if !matches!(document.get("version")?.as_u64(), Some(3 | 4)) {
+        return None;
+    }
+    let floating = document.get_mut("floating_tools")?;
+    if floating.is_null() {
+        *floating = serde_json::json!([]);
+    } else if floating.is_object() {
+        let mut group = floating.take();
+        group["group_id"] = serde_json::json!(uuid::Uuid::new_v4());
+        *floating = serde_json::Value::Array(vec![group]);
+    } else {
+        return None;
+    }
+    serde_json::from_value(document).ok()
 }
 
 /// Persist app UI preferences to the default product path.
@@ -231,7 +262,9 @@ pub fn persist_app_ui_preferences_to(
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_vec_pretty(preferences).map_err(io::Error::other)?;
-    fs::write(path, json)
+    mondrian_storage::write_durable_file_atomically(path, &json)
+        .map(|_| ())
+        .map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -270,6 +303,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_floating_group_migrates_without_discarding_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let preferences = AppUiPreferences {
+            locale_preference: AppUiLocalePreference::EnUs,
+            ..AppUiPreferences::default()
+        };
+        let mut legacy = serde_json::to_value(&preferences).unwrap();
+        let panel = uuid::Uuid::new_v4();
+        legacy["version"] = serde_json::json!(4);
+        legacy["floating_tools"] = serde_json::json!({
+            "tabs": [panel], "active": panel, "offset": [40, 36], "size": [420, 360]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load_app_ui_preferences_from(&path);
+        assert_eq!(loaded.locale_preference, preferences.locale_preference);
+        assert_eq!(loaded.version, AppUiPreferences::default().version);
+        assert_eq!(loaded.floating_tools.len(), 1);
+        assert_eq!(loaded.floating_tools[0].tabs, [panel]);
+        assert!(!loaded.floating_tools[0].group_id.is_nil());
+        persist_app_ui_preferences_to(&path, &loaded).unwrap();
+        assert_eq!(load_app_ui_preferences_from(&path), loaded);
+    }
+
+    #[test]
     fn incompatible_preferences_version_uses_defaults() {
         let path = temp_preferences_path("future-preferences");
         fs::write(
@@ -283,6 +341,7 @@ mod tests {
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
+                floating_tools: Vec::new(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -359,6 +418,7 @@ mod tests {
                 .with_calibration(mondrian_core::DisplayCalibrationPolicy::OsDefault)
                 .expect("OS default ICC policy")
                 .with_icc_rendering_intent(mondrian_core::IccRenderingIntent::RelativeColorimetric),
+            floating_tools: Vec::new(),
             custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                 direction: SplitDirection::Horizontal,
                 ratio: 0.37,
@@ -487,7 +547,7 @@ mod tests {
         assert_eq!(load_app_ui_preferences_from(&path), loaded);
         let canonical: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(canonical["version"], 4);
+        assert_eq!(canonical["version"], APP_UI_PREFERENCES_VERSION);
         assert_eq!(
             canonical["installed_openfx_bundles"][0]["context"],
             "generator"
@@ -623,6 +683,7 @@ mod tests {
                 audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
+                floating_tools: Vec::new(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                     direction: SplitDirection::Vertical,
                     ratio: 12.0,
@@ -692,6 +753,7 @@ mod tests {
                 audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
+                floating_tools: Vec::new(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Panel {
                     kind: mondrian_editor_state::state::PanelKind::Assets,
                     active_index: 0,
@@ -760,6 +822,7 @@ mod tests {
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
+                floating_tools: Vec::new(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -798,6 +861,7 @@ mod tests {
                     AppUiShortcutOverride { id: "unknown.shortcut".to_owned(), binding: None },
                     AppUiShortcutOverride { id: "panel.inspector".to_owned(), binding: None },
                 ],
+                floating_tools: Vec::new(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,

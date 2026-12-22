@@ -1661,6 +1661,7 @@ fn shortcut_category_order() -> Vec<AppUiCommandCategory> {
         AppUiCommandCategory::View,
         AppUiCommandCategory::Window,
         AppUiCommandCategory::Workspace,
+        AppUiCommandCategory::Extensions,
         AppUiCommandCategory::Help,
     ]
 }
@@ -1674,6 +1675,7 @@ fn shortcut_category_label(category: AppUiCommandCategory) -> &'static str {
         AppUiCommandCategory::Workspace => "Workspace",
         AppUiCommandCategory::Timeline => "Timeline",
         AppUiCommandCategory::Transport => "Playback",
+        AppUiCommandCategory::Extensions => "Extensions",
         AppUiCommandCategory::Help => "Help",
     }
 }
@@ -1684,7 +1686,7 @@ fn normalized_search_query(query: &str) -> String {
 
 fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<ShortcutPreferenceRow> {
     let active = active_shortcuts(overrides);
-    default_shortcuts()
+    let mut rows: Vec<_> = default_shortcuts()
         .into_iter()
         .map(|default| {
             let override_entry = overrides.iter().find(|entry| entry.id == default.id);
@@ -1697,7 +1699,7 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
                         .find(|shortcut| {
                             shortcut.id != default.id && shortcut.binding == default.binding
                         })
-                        .map(|shortcut| shortcut.id.to_owned())
+                        .map(|shortcut| shortcut.id.to_string())
                 })
                 .flatten();
             let disabled = override_entry.is_some_and(|entry| entry.binding.is_none())
@@ -1707,11 +1709,11 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
                     .as_ref()
                     .map_or_else(|| "已禁用".to_owned(), |owner| format!("与 {owner} 冲突"))
             });
-            let command = command_by_id(default.id);
+            let command = command_by_id(&default.id);
             let command_title = command
                 .as_ref()
                 .map(|command| command.title.to_owned())
-                .unwrap_or_else(|| default.id.to_owned());
+                .unwrap_or_else(|| default.id.to_string());
             let category = command
                 .as_ref()
                 .map(|command| command.category)
@@ -1727,7 +1729,7 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
             )
             .to_lowercase();
             ShortcutPreferenceRow {
-                id: default.id.to_owned(),
+                id: default.id.to_string(),
                 command_title,
                 category,
                 binding_label: label,
@@ -1738,7 +1740,23 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
                 search_text,
             }
         })
-        .collect()
+        .collect();
+    for (id, title) in super::extensions::shortcuts::entries() {
+        let shortcut = active.iter().find(|s| s.id == id);
+        let binding_label = shortcut.map(|s| s.label.clone()).unwrap_or_default();
+        rows.push(ShortcutPreferenceRow {
+            search_text: format!("{id} {title} {binding_label}").to_lowercase(),
+            category: AppUiCommandCategory::Extensions,
+            command_title: title,
+            binding_label,
+            default_binding_label: String::new(),
+            overridden: overrides.iter().any(|entry| entry.id == id),
+            disabled: shortcut.is_none(),
+            conflict_owner: None,
+            id,
+        });
+    }
+    rows
 }
 
 fn with_alpha(mut color: Color, alpha: f32) -> Color {
@@ -2510,6 +2528,9 @@ fn localized_format(localizer: Option<&Localizer>, id: &str, values: &[(&str, St
 }
 
 fn localized_shortcut_title(localizer: Option<&Localizer>, row: &ShortcutPreferenceRow) -> String {
+    if row.category == AppUiCommandCategory::Extensions {
+        return extension_title(localizer.map(Localizer::locale), row);
+    }
     let id = format!("command-{}", row.id.replace('.', "-"));
     let text = localized_text(localizer, &id);
     if text == id {
@@ -2573,7 +2594,18 @@ fn pref_value(locale: AppUiLocale, value: &str) -> String {
     pref_text(locale, id)
 }
 
+fn extension_title(locale: Option<AppUiLocale>, row: &ShortcutPreferenceRow) -> String {
+    let owner = row.id.split_once('#').map_or(row.id.as_str(), |(owner, _)| owner);
+    let title = locale
+        .and_then(|locale| super::extensions::contribution_label(locale, &row.id))
+        .unwrap_or_else(|| row.command_title.clone());
+    format!("{title} · {owner}")
+}
+
 fn shortcut_title(locale: AppUiLocale, row: &ShortcutPreferenceRow) -> String {
+    if row.category == AppUiCommandCategory::Extensions {
+        return extension_title(Some(locale), row);
+    }
     locale_message(
         locale,
         &format!("command-{}", row.id.replace('.', "-")),
@@ -2596,6 +2628,12 @@ fn locale_message(locale: AppUiLocale, id: &str, fallback: &str) -> String {
 
 fn locale_label(model: &AppUiPreferencesModel) -> String {
     let (id, fallback) = match model.locale_preference {
+        AppUiLocalePreference::Pack(tag) => {
+            return super::extensions::languages()
+                .into_iter()
+                .find(|(id, _)| *id == tag)
+                .map_or_else(|| format!("{} (—)", tag.as_str()), |(_, label)| label)
+        }
         AppUiLocalePreference::System => ("preferences-language-system", "跟随系统"),
         AppUiLocalePreference::ZhCn => ("preferences-language-zh-cn", "简体中文"),
         AppUiLocalePreference::EnUs => ("preferences-language-en-us", "English"),
@@ -2635,6 +2673,16 @@ fn locale_items(model: &AppUiPreferencesModel) -> Vec<MenuItem> {
         )
         .checked(preference == model.locale_preference)
     })
+    .chain(
+        super::extensions::languages().into_iter().map(|(tag, name)| {
+            let preference = AppUiLocalePreference::Pack(tag);
+            MenuItem::new(
+                format!("{name} ({})", tag.as_str()),
+                app_shell_preferences_locale_changed_action(preference),
+            )
+            .checked(preference == model.locale_preference)
+        }),
+    )
     .collect()
 }
 

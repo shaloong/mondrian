@@ -33,11 +33,23 @@ For event routing:
 ## Commands
 
 ```bash
-cargo test --workspace
-cargo test -p mondrian-ui-widgets
-cargo test -p mondrian-ui-events
-cargo test -p mondrian-app app_ui
+python scripts/cargo_test.py --workspace
+python scripts/cargo_test.py -p mondrian-ui-widgets
+python scripts/cargo_test.py -p mondrian-ui-events
+python scripts/cargo_test.py -p mondrian-app app_ui
 ```
+
+Build the sibling worker before running App extension tests from a clean tree
+with `cargo build --locked -p mondrian-extension-runtime`. Use the same target
+directory and profile as the tests. Package checks launch the real binary.
+
+Use the Python entry point (python3 on Unix) for local and CI regression runs.
+It forwards Cargo test arguments and gives the child processes a private
+temporary directory. Normal exits and test failures reclaim the entire run
+after Cargo returns, including project fixtures shared with background workers.
+Keep reports you need outside that directory. Direct cargo test, a killed
+launcher and explicit external paths do not have this cleanup guarantee.
+Run python scripts/test_scratch.py to check isolation and exit propagation.
 
 Ignored performance smoke tests write JSONL output when their env vars are set.
 

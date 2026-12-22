@@ -24,6 +24,7 @@ use mondrian_ui_widgets::{
 };
 use std::path::Path;
 
+use super::floating_tools::{self, FloatingTools};
 use crate::app::product_action::{
     AudioInstallClapLibraryPayload, AudioInstallVst3PluginPayload, AudioProductAction,
     ProductAction, VisualEffectInstallOpenFxBundlePayload, VisualEffectProductAction,
@@ -81,7 +82,7 @@ use crate::app_ui::preferences_store::AppUiPreferences;
 use crate::app_ui::project_settings_dialog::AppUiProjectSettingsDraft;
 use crate::app_ui::sequence_settings_dialog::AppUiSequenceSettingsDraft;
 use crate::app_ui::title_bar::{TitleBar, TITLE_BAR_HEIGHT};
-use crate::app_ui::workspace_layout::{AppUiWorkspaceLayout, DockDropArea};
+use crate::app_ui::workspace_layout::{AppUiWorkspaceLayout, DockDropArea, FloatingToolLayout};
 use mondrian_core::{ColorSpace, MondrianError, Result, WorkingColorSpace};
 
 /// Default file extension for Mondrian project containers.
@@ -1105,12 +1106,22 @@ fn apply_viewer_zoom_mode_to_model(model: &mut ViewerPanelModel, mode: ViewerZoo
     model.zoom_scale = mode.scale();
 }
 
+/// A local extension view change needs layout and paint, but a script
+/// keystroke must not rebuild timeline, viewer or workbench projections.
+pub(super) enum ExtensionDispatch {
+    Ignored,
+    Local,
+    Refresh(Vec<Action>),
+    Record(Vec<Action>, super::extensions::macro_recording::Intent),
+}
+
 /// Root widget for the app UI editor window.
 pub struct AppUiAppRoot {
     native_visual_gui: std::sync::Arc<crate::app::preview_native_gui::PreviewNativeGuiRegistry>,
     id: WidgetId,
     title_bar: TitleBar,
     dock: DockSplitter,
+    floating: Vec<FloatingTools>,
     status_bar: StatusBar,
     notification_session_id: Option<AuthoringSessionId>,
     models: AppUiPanelModels,
@@ -1126,6 +1137,10 @@ pub struct AppUiAppRoot {
     new_sequence_defaults: mondrian_timeline::SequenceSettings,
     project_sequence_color_contracts: Vec<(WorkingColorSpace, ColorSpace)>,
     modal: Option<ShellModal>,
+    extension_job: Option<super::extensions::Job>,
+    extension_save: Option<super::extensions::Publication>,
+    extension_copy: Option<super::extensions::CopyPublication>,
+    macro_recorder: Option<super::extensions::macro_recording::Recorder>,
     bounds: Rect,
 }
 
@@ -1498,6 +1513,7 @@ impl AppUiAppRoot {
         preview: Option<&dyn ViewerPreviewSource>,
         waveform_source: Option<AudioWaveformSource>,
     ) -> Self {
+        super::extensions::end_expired_access(state);
         let viewer_zoom_mode = ViewerZoomMode::Fit;
         let locale = preferences.locale_preference.resolve(sys_locale::get_locale().as_deref());
         let localizer = Localizer::new(locale).expect("bundled UI catalogs must be valid");
@@ -1546,6 +1562,7 @@ impl AppUiAppRoot {
             preferences.custom_workspace_layout.clone(),
             status_model,
         );
+        root.set_floating(preferences.floating_tools.clone());
         root.status_bar.sync_history(state.status_log());
         root.status_bar.notifications =
             NotificationOverlay::from_existing(&state.notifications, root.preferences_model.locale);
@@ -1619,6 +1636,7 @@ impl AppUiAppRoot {
             id: WidgetId::new(),
             title_bar,
             dock,
+            floating: Vec::new(),
             status_bar: StatusBar {
                 id: WidgetId::new(),
                 bounds: Rect::ZERO,
@@ -1650,6 +1668,10 @@ impl AppUiAppRoot {
                 ColorSpace::Rec709,
             )],
             modal: None,
+            extension_job: None,
+            extension_save: None,
+            extension_copy: None,
+            macro_recorder: None,
             bounds: Rect::ZERO,
         };
         root.refresh_shell_menu_checked_state();
@@ -1685,13 +1707,15 @@ impl AppUiAppRoot {
 
     /// Whether `panel` is the active visible tab, without allocating a layout snapshot.
     pub fn is_panel_active(&self, panel: PanelKind) -> bool {
-        is_panel_active_in_widget(&self.dock, panel)
+        self.floating.iter().any(|group| group.active() == panel)
+            || is_panel_active_in_widget(&self.dock, panel)
     }
 
     fn refresh_shell_menu_checked_state(&mut self) {
         let layout = self.workspace_layout();
         self.title_bar
             .refresh_shell_menu_checked_state(self.workspace_preset, layout.as_ref());
+        self.title_bar.menu_bar_mut().set_macro_recording(self.macro_recorder.is_some());
     }
 
     /// Promote modified built-in layouts to Custom and refresh the custom
@@ -1778,6 +1802,369 @@ impl AppUiAppRoot {
             .as_ref()
             .and_then(ShellModal::as_native_visual_question)
             .and_then(|dialog| dialog.painted_delivery())
+    }
+
+    #[cfg(test)]
+    pub(super) fn extension_preview_action(&self) -> Option<Action> {
+        match self.modal.as_ref()? {
+            ShellModal::ExtensionPreview(preview) => Some(preview.approval()),
+            ShellModal::ExtensionScript(editor) => editor.preview_action(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn poll_web_panels(
+        &mut self,
+        web: &mut super::extensions::web::Panels,
+        density: f32,
+    ) -> super::extensions::web::Poll {
+        if !self.models.extensions.has_web() {
+            web.clear();
+            return Default::default();
+        }
+        let mounts = self
+            .floating
+            .iter_mut()
+            .rev()
+            .map(|group| group as &mut dyn Widget)
+            .chain(std::iter::once(&mut self.dock as &mut dyn Widget));
+        web.poll(mounts, density, self.modal.is_none())
+    }
+
+    pub(super) fn has_extension_save(&self) -> bool {
+        self.extension_save.is_some()
+    }
+
+    pub(super) fn has_extension_copy(&self) -> bool {
+        self.extension_copy.is_some()
+    }
+
+    pub(super) fn poll_extension_copy(&mut self) -> Option<Result<(), &'static str>> {
+        let result = super::extensions::CopyPublication::poll(&mut self.extension_copy)?;
+        self.extension_publication_finished();
+        Some(result)
+    }
+
+    pub(super) fn poll_extension_save(&mut self) -> Option<Result<(), &'static str>> {
+        if !self.extension_save.as_ref()?.finished() {
+            return None;
+        }
+        let result = self.extension_save.take()?.finish();
+        self.extension_publication_finished();
+        Some(result)
+    }
+
+    fn extension_publication_finished(&mut self) {
+        if let Some(ShellModal::ExtensionManager(manager)) = &mut self.modal {
+            manager.publication_finished();
+        }
+    }
+
+    pub(super) fn has_extension_job(&self) -> bool {
+        self.has_extension_save()
+            || self.has_extension_copy()
+            || self.extension_job.is_some()
+            || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
+            || matches!(&self.modal, Some(ShellModal::ExtensionScript(editor)) if editor.busy())
+    }
+
+    pub(super) fn retire_extension_requests(&mut self) {
+        self.cancel_extension_job();
+        if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+            editor.retire_run();
+        }
+        // Keep an already dispatched external publication and unrelated
+        // host dialogs. Every extension review belongs to the old snapshot.
+        if matches!(
+            self.modal.as_ref(),
+            Some(
+                ShellModal::ExtensionManager(_)
+                    | ShellModal::ExtensionTool(_)
+                    | ShellModal::ExtensionPreview(_)
+                    | ShellModal::ExtensionComputing(_)
+            )
+        ) {
+            self.modal = None;
+        }
+    }
+
+    pub(super) fn cancel_extension_job(&self) {
+        if let Some(job) = &self.extension_job {
+            job.cancel();
+        }
+    }
+
+    pub(super) fn poll_extension_job(&mut self, state: &AppState) -> anyhow::Result<bool> {
+        if let Some(ShellModal::ExtensionManager(manager)) = &mut self.modal
+            && manager.poll()
+        {
+            return Ok(true);
+        }
+        if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal
+            && editor.poll_io()
+        {
+            return Ok(true);
+        }
+        let Some(job) = &self.extension_job else {
+            return Ok(false);
+        };
+        let script_visible =
+            matches!(&self.modal,Some(ShellModal::ExtensionScript(editor)) if editor.running());
+        let visible =
+            script_visible || matches!(self.modal, Some(ShellModal::ExtensionComputing(_)));
+        let blocked = state.project_lifecycle_blocks_actions();
+        if !visible || blocked {
+            job.cancel();
+        }
+        if !job.poll(state) {
+            return Ok(false);
+        }
+        let mut job = self.extension_job.take().expect("checked pending job");
+        // Closing the progress modal revokes this delivery, including replies
+        // already queued by the worker. Do not replace a newer modal.
+        if !visible {
+            return Ok(false);
+        }
+        if blocked {
+            if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+                editor.retire_run();
+            } else {
+                self.modal = None;
+            }
+        } else {
+            match job.advance(state, self.preferences_model.locale) {
+                Ok(None) => {
+                    self.extension_job = Some(job);
+                    return Ok(false);
+                }
+                Ok(Some(preview)) => {
+                    if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+                        editor.completed(preview)?;
+                    } else {
+                        self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)));
+                    }
+                }
+                Err(error) => {
+                    if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+                        editor.failed(&error);
+                    } else {
+                        self.modal = None;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn recording_macro(&self) -> bool {
+        self.macro_recorder.is_some()
+    }
+
+    pub(super) fn observe_macro_action(
+        &mut self,
+        intent: Option<super::extensions::macro_recording::Intent>,
+        state: &AppState,
+        changed: bool,
+        unsupported: bool,
+    ) {
+        let Some(recorder) = &mut self.macro_recorder else {
+            return;
+        };
+        if !recorder.same_project(state) {
+            self.macro_recorder = None;
+            return;
+        }
+        recorder.reconcile(state);
+        if let Some(super::extensions::macro_recording::Intent::Replay(edit)) = intent {
+            if changed {
+                recorder.record(edit, state);
+            }
+        } else if changed || unsupported {
+            recorder.skip();
+        }
+    }
+
+    pub(super) fn observe_macro_gesture(
+        &mut self,
+        event: super::extensions::macro_recording::GestureEvent,
+        state: &AppState,
+        changed: bool,
+    ) {
+        if let Some(recorder) = &mut self.macro_recorder {
+            if recorder.same_project(state) {
+                recorder.gesture(event, state, changed);
+            } else {
+                self.macro_recorder = None;
+            }
+        }
+    }
+
+    fn macro_action(
+        &self,
+        steps: Vec<Action>,
+        edit: Option<super::extensions::macro_recording::RecordedEdit>,
+    ) -> ExtensionDispatch {
+        use super::extensions::macro_recording::Intent;
+        if self.recording_macro() {
+            ExtensionDispatch::Record(steps, edit.map_or(Intent::Unsupported, Intent::Replay))
+        } else {
+            ExtensionDispatch::Refresh(steps)
+        }
+    }
+
+    pub(super) fn extension_request(
+        &mut self,
+        action: &Action,
+        state: &AppState,
+        platform: &dyn PlatformService,
+    ) -> anyhow::Result<ExtensionDispatch> {
+        use super::extensions::{self, Request, ScriptEditorOutcome};
+        if state.project_lifecycle_blocks_actions() {
+            anyhow::bail!("project transition in progress");
+        }
+        if let Some(ShellModal::ExtensionPreview(preview)) = self.modal.as_mut() {
+            let steps = preview.confirm(action, state)?;
+            let recorded = preview.take_recorded_edit();
+            self.modal = None;
+            return Ok(self.macro_action(steps, recorded));
+        }
+        if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
+            if !manager.applies_to(state) {
+                self.modal = None;
+                anyhow::bail!("project changed during extension review");
+            }
+            manager.handle(action, platform)?;
+            return Ok(ExtensionDispatch::Refresh(Vec::new()));
+        }
+        if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+            match editor.handle(action, state, platform)? {
+                ScriptEditorOutcome::None => {}
+                ScriptEditorOutcome::Apply(steps) => return Ok(self.macro_action(steps, None)),
+                ScriptEditorOutcome::Install(manager) => {
+                    self.show_modal(ShellModal::ExtensionManager(manager));
+                    return Ok(ExtensionDispatch::Refresh(Vec::new()));
+                }
+                ScriptEditorOutcome::Task(task) => {
+                    if self.extension_job.is_some() {
+                        editor.failed(&anyhow::anyhow!("previous extension job is retiring"));
+                    } else {
+                        match task.start(state, platform, self.preferences_model.locale) {
+                            Ok(Some((job, view))) => {
+                                editor.working_view(*view);
+                                self.extension_job = Some(job);
+                            }
+                            Ok(None) => {
+                                editor.cancel_phase();
+                            }
+                            Err(error) => editor.failed(&error),
+                        }
+                    }
+                }
+            }
+            return Ok(ExtensionDispatch::Local);
+        }
+        if self.modal.is_none() && extensions::macro_recording::is_toggle(action) {
+            anyhow::ensure!(
+                state.active_parameter_gesture.is_none(),
+                "finish or cancel the current gesture before toggling recording"
+            );
+            if let Some(recorder) = self.macro_recorder.take() {
+                let editor = extensions::ScriptEditor::from_recording(
+                    self.preferences_model.locale,
+                    recorder,
+                    state,
+                )?;
+                self.show_modal(ShellModal::ExtensionScript(Box::new(editor)));
+            } else {
+                self.macro_recorder = Some(extensions::macro_recording::Recorder::start(state)?);
+            }
+            return Ok(ExtensionDispatch::Refresh(Vec::new()));
+        }
+        if self.modal.is_none() && extensions::ScriptEditor::is_open_request(action) {
+            let editor = extensions::ScriptEditor::open(self.preferences_model.locale)?;
+            self.show_modal(ShellModal::ExtensionScript(Box::new(editor)));
+            return Ok(ExtensionDispatch::Local);
+        }
+        if self.modal.is_none() && extensions::Manager::is_open_request(action) {
+            let manager = extensions::Manager::open(self.preferences_model.locale, state)?;
+            self.show_modal(ShellModal::ExtensionManager(Box::new(manager)));
+            return Ok(ExtensionDispatch::Refresh(Vec::new()));
+        }
+        let ticket = match self.modal.as_ref() {
+            Some(ShellModal::ExtensionTool(tool)) => Some(tool.ticket),
+            Some(_) => return Ok(ExtensionDispatch::Ignored),
+            None => None,
+        };
+        let mounts = std::iter::once(&self.dock as &dyn Widget)
+            .chain(self.floating.iter().map(|group| group as &dyn Widget));
+        match self.models.extensions.resolve(
+            mounts,
+            action,
+            state,
+            self.preferences_model.locale,
+            ticket,
+        )? {
+            None => Ok(ExtensionDispatch::Ignored),
+            Some(Request::Compute(task)) => {
+                anyhow::ensure!(
+                    self.extension_job.is_none(),
+                    "previous extension job is retiring"
+                );
+                let Some((job, view)) =
+                    task.start(state, platform, self.preferences_model.locale)?
+                else {
+                    return Ok(ExtensionDispatch::Refresh(Vec::new()));
+                };
+                self.extension_job = Some(job);
+                self.show_modal(ShellModal::ExtensionComputing(view));
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            }
+            Some(Request::Preview(preview)) => {
+                self.show_modal(ShellModal::ExtensionPreview(preview));
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            }
+            Some(Request::Open(dialog)) => {
+                self.show_modal(ShellModal::ExtensionTool(dialog));
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            }
+            Some(Request::SaveJson(request)) => {
+                anyhow::ensure!(!self.has_extension_save(), "shot save already pending");
+                if let Some(save) =
+                    request.start(state, ticket, self.preferences_model.locale, platform)?
+                {
+                    self.extension_save = Some(save);
+                    if let Some(recorder) = &mut self.macro_recorder {
+                        recorder.skip();
+                    }
+                    if ticket.is_some() {
+                        self.modal = None;
+                    }
+                }
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            }
+            Some(Request::CopySettings(request)) => {
+                anyhow::ensure!(!self.has_extension_copy(), "shot copy already pending");
+                self.extension_copy = Some(request.start(state, ticket, platform)?);
+                if let Some(recorder) = &mut self.macro_recorder {
+                    recorder.skip();
+                }
+                if ticket.is_some() {
+                    self.modal = None;
+                }
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            }
+            Some(Request::Run(run)) => {
+                if ticket.is_some() {
+                    self.modal = None;
+                }
+                Ok(self.macro_action(run.actions, run.recorded))
+            }
+            Some(Request::Reload) => {
+                extensions::reload()?;
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            }
+        }
     }
 
     fn show_modal(&mut self, modal: ShellModal) {
@@ -1955,9 +2342,13 @@ impl AppUiAppRoot {
         let dock_panel_state = collect_dock_panel_state(&self.dock);
         let asset_grid_state = collect_asset_grid_state(&self.dock);
         let panel_list_state = collect_panel_list_state(&self.dock);
-        let timeline_state = collect_timeline_view_state(&self.dock);
         let panel_scroll_state = collect_panel_scroll_state(&self.dock);
+        let keep_forms =
+            same_author_scope && self.models.extensions.same_form_scope(&models.extensions);
         self.models = models;
+        let floating_layout = self.floating_layouts();
+        let mut previous_floating = std::mem::take(&mut self.floating);
+        self.set_floating(floating_layout);
         apply_viewer_zoom_mode(&mut self.models, self.viewer_zoom_mode);
         let mut dock = build_dock_tree_for_workspace(
             self.models.clone(),
@@ -1967,7 +2358,14 @@ impl AppUiAppRoot {
         if let Some(previous) = find_viewer_surface(&self.dock) {
             restore_viewer_keyboard_identity(&mut dock, previous);
         }
-        self.dock = dock;
+        let previous_timeline = find_timeline_view(&self.dock);
+        let timeline_state = previous_timeline.map(TimelineView::state);
+        if same_author_scope && let Some(previous) = previous_timeline {
+            with_timeline_view_mut(&mut dock, &mut |timeline| {
+                timeline.restore_keyboard_identity(previous)
+            });
+        }
+        let mut previous_dock = std::mem::replace(&mut self.dock, dock);
         self.dock.restore_layout(&layout);
         restore_curve_view_state(&mut self.dock, &curve_states);
         restore_control_inspection_state(&mut self.dock, &control_states);
@@ -1984,6 +2382,17 @@ impl AppUiAppRoot {
             restore_timeline_view_state(&mut self.dock, &timeline_state);
             restore_panel_scroll_state(&mut self.dock, &panel_scroll_state);
         }
+        if keep_forms {
+            use super::extensions::web::restore_form_values;
+            restore_form_values(&mut previous_dock, &mut self.dock);
+            for next in &mut self.floating {
+                if let Some(previous) =
+                    previous_floating.iter_mut().find(|group| group.group_id() == next.group_id())
+                {
+                    restore_form_values(previous, next);
+                }
+            }
+        }
     }
 
     /// Refresh panel contents from the current application state snapshot.
@@ -1998,6 +2407,7 @@ impl AppUiAppRoot {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             custom_workspace_layout: self.custom_workspace_layout.clone(),
+            floating_tools: self.floating_layouts(),
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: self.models.viewer.canvas_background,
             video_scopes: self.models.scopes.settings,
@@ -2009,12 +2419,21 @@ impl AppUiAppRoot {
         self.refresh_from_app_state_with_preferences(state, &preferences);
     }
 
+    pub(super) fn refresh_extension_cursor(&mut self, state: &AppState, layout_changed: bool) {
+        let roots = std::iter::once(&mut self.dock as &mut dyn Widget)
+            .chain(self.floating.iter_mut().map(|group| group as &mut dyn Widget));
+        self.models
+            .extensions
+            .refresh_cursor(roots, state, &self.localizer, layout_changed);
+    }
+
     /// Refresh only playback-frame dependent UI state.
     pub fn refresh_playback_frame_from_app_state(
         &mut self,
         state: &AppState,
         preview: Option<&dyn ViewerPreviewSource>,
     ) -> bool {
+        self.refresh_extension_cursor(state, false);
         let frame = state.current_frame().max(0);
         self.status_bar.set_model(status_bar_model(state, &self.localizer));
         self.status_bar.sync_history(state.status_log());
@@ -2167,7 +2586,27 @@ impl AppUiAppRoot {
         preview: Option<&dyn ViewerPreviewSource>,
         waveform_source: Option<AudioWaveformSource>,
     ) {
-        self.title_bar.set_title(window_title_for_app_state(state));
+        if super::extensions::end_expired_access(state) {
+            self.retire_extension_requests();
+        }
+        if self
+            .macro_recorder
+            .as_ref()
+            .is_some_and(|recorder| !recorder.same_project(state))
+        {
+            self.macro_recorder = None;
+        }
+        if let Some(recorder) = &mut self.macro_recorder {
+            recorder.reconcile(state);
+        }
+        let mut title = window_title_for_app_state(state);
+        if self.recording_macro() {
+            title = format!(
+                "{title} · {}",
+                self.localizer.text("extension-macro-recording")
+            );
+        }
+        self.title_bar.set_title(title);
         self.title_bar
             .menu_bar_mut()
             .refresh_for_app_state_with_shortcut_overrides(state, &preferences.shortcut_overrides);
@@ -2245,6 +2684,34 @@ impl AppUiAppRoot {
         self.refresh_shell_menu_checked_state();
     }
 
+    pub(super) fn clip_menu_current(
+        &self,
+        request: &super::clip_menu::Request,
+        state: &AppState,
+    ) -> bool {
+        self.modal.is_none()
+            && request.current(state)
+            && self.models.timeline.clip_id(request.hit()) == Some(request.clip)
+    }
+
+    pub(super) fn show_clip_menu(&mut self, request: super::clip_menu::Request, state: &AppState) {
+        if !self.clip_menu_current(&request, state)
+            || !state.selected_clips().iter().any(|s| s.clip_id == request.clip)
+        {
+            return;
+        }
+        with_timeline_view_mut(&mut self.dock, &mut |timeline| {
+            let mut extra = Vec::new();
+            super::extensions::append(
+                &mut extra,
+                super::extensions::Slot::TimelineClip,
+                state,
+                self.localizer.locale(),
+            );
+            timeline.show_clip_menu(request.hit(), request.position(), extra);
+        });
+    }
+
     /// Remove expired transient messages without changing authoring state.
     pub(crate) fn expire_notifications(&mut self, now: std::time::Instant) -> bool {
         self.status_bar.expire_notifications(now)
@@ -2309,11 +2776,17 @@ impl AppUiAppRoot {
 
     /// Activate a dock panel or grouped tab in the default app UI layout.
     pub fn activate_panel(&mut self, panel: PanelKind) -> bool {
-        let activated = dock_panel_locations(panel).into_iter().any(|(owner, active_index)| {
-            activate_panel_in_widget(&mut self.dock, owner, active_index)
-        });
-        if activated && self.bounds.width > 0.0 && self.bounds.height > 0.0 {
-            self.layout(self.bounds);
+        let activated =
+            self.activate_floating(panel) || activate_panel_in_widget(&mut self.dock, panel);
+        if activated {
+            if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
+                self.layout(self.bounds);
+            }
+            // Command and shortcut activation have no pointer-up event to capture
+            // the selected tab before the host persists workspace preferences.
+            if self.workspace_preset == WorkspacePreset::Custom {
+                self.sync_custom_workspace_layout_from_dock();
+            }
         }
         activated
     }
@@ -2324,13 +2797,194 @@ impl AppUiAppRoot {
         if self.activate_panel(panel) {
             return;
         }
+        if matches!(panel, PanelKind::Extension(_)) {
+            self.dock_tool(panel);
+            return;
+        }
         self.switch_workspace(preferred_workspace_for_panel(panel));
         self.activate_panel(panel);
     }
 
+    pub(super) fn floating_layouts(&self) -> Vec<FloatingToolLayout> {
+        self.floating.iter().map(FloatingTools::snapshot).collect()
+    }
+
+    pub(super) fn floating_at(&self, position: Point) -> bool {
+        self.floating.iter().any(|group| group.hit_test(position))
+    }
+
+    fn mount_floating(&self, layout: FloatingToolLayout) -> Option<FloatingTools> {
+        let mut group = FloatingTools::new(layout, &self.models.extensions, &self.localizer)?;
+        group.layout(self.tool_viewport());
+        Some(group)
+    }
+
+    fn set_floating(&mut self, layouts: Vec<FloatingToolLayout>) {
+        let layouts =
+            FloatingToolLayout::sanitize_groups(layouts, self.custom_workspace_layout.as_ref());
+        self.floating =
+            layouts.into_iter().filter_map(|layout| self.mount_floating(layout)).collect();
+    }
+
+    fn raise_floating(&mut self, index: usize) -> bool {
+        if index + 1 == self.floating.len() {
+            return false;
+        }
+        let group = self.floating.remove(index);
+        self.floating.push(group);
+        true
+    }
+
+    fn activate_floating(&mut self, panel: PanelKind) -> bool {
+        let Some(index) = self.floating.iter_mut().position(|group| group.activate(panel)) else {
+            return false;
+        };
+        self.raise_floating(index);
+        true
+    }
+
+    fn tool_viewport(&self) -> Rect {
+        Rect::new(
+            self.bounds.x,
+            self.bounds.y + TITLE_BAR_HEIGHT,
+            self.bounds.width.max(0.),
+            (self.bounds.height - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.),
+        )
+    }
+
+    fn replace_floating(&mut self, index: usize, layout: FloatingToolLayout) {
+        let mut previous = self.floating.remove(index);
+        if let Some(mut next) = self.mount_floating(layout) {
+            super::extensions::web::restore_form_values(&mut previous, &mut next);
+            self.floating.insert(index, next);
+        }
+    }
+
+    fn remove_floating(&mut self, panel: PanelKind) -> bool {
+        let PanelKind::Extension(id) = panel else {
+            return false;
+        };
+        let Some(index) = self.floating.iter().position(|group| group.contains_panel(panel)) else {
+            return false;
+        };
+        let mut layout = self.floating[index].snapshot();
+        assert!(layout.remove_tab(id));
+        self.replace_floating(index, layout);
+        true
+    }
+
+    fn new_floating_layout(&self, id: uuid::Uuid, size: [f32; 2]) -> FloatingToolLayout {
+        let viewport = self.tool_viewport();
+        let offset =
+            self.floating
+                .last()
+                .map(FloatingTools::snapshot)
+                .map_or([40_f32, 36.], |front| {
+                    let space = [
+                        (viewport.width - size[0]).max(0.),
+                        (viewport.height - size[1]).max(0.),
+                    ];
+                    let mut offset = front.offset;
+                    for axis in 0..2 {
+                        offset[axis] += 32.;
+                        if offset[axis] > space[axis] {
+                            offset[axis] = [40_f32, 36.][axis].min(space[axis]);
+                        }
+                    }
+                    offset
+                });
+        FloatingToolLayout {
+            group_id: uuid::Uuid::new_v4(),
+            tabs: vec![id],
+            active: id,
+            offset,
+            size,
+        }
+    }
+
+    fn float_tool(&mut self, id: uuid::Uuid, separate: bool) -> Result<()> {
+        let panel = PanelKind::Extension(id);
+        if let Some(index) = self.floating.iter().position(|group| group.contains_panel(panel)) {
+            let mut previous_layout = self.floating[index].snapshot();
+            if !separate || previous_layout.tabs.len() == 1 {
+                self.activate_floating(panel);
+                return Ok(());
+            }
+            // Remount only the two affected groups. Preserve matching committed
+            // drafts, but never move focus, IME state, or old command identities.
+            let separated = self.new_floating_layout(id, previous_layout.size);
+            assert!(previous_layout.remove_tab(id));
+            let mut previous = self.floating.remove(index);
+            let mut remaining =
+                self.mount_floating(previous_layout).expect("remaining floating tabs");
+            let mut next = self.mount_floating(separated).expect("one separated tab");
+            super::extensions::web::restore_form_values(&mut previous, &mut remaining);
+            super::extensions::web::restore_form_values(&mut previous, &mut next);
+            self.floating.insert(index, remaining);
+            self.floating.push(next);
+            return Ok(());
+        }
+        // Even when a preset is showing, a saved Custom tree may own the tab.
+        // Retire that slot before mounting the floating view.
+        let live = self.workspace_preset == WorkspacePreset::Custom;
+        let saved = if live {
+            self.workspace_layout()
+        } else {
+            self.custom_workspace_layout.clone()
+        };
+        if let Some(tree) = saved.filter(|tree| tree.contains_panel(panel)) {
+            let unavailable = || {
+                native_shell_error(
+                    floating_tools::FLOAT,
+                    "cannot remove the last workspace split",
+                )
+            };
+            let next = tree
+                .without_panel(panel)
+                .filter(AppUiWorkspaceLayout::is_split_root)
+                .ok_or_else(unavailable)?;
+            if live {
+                if !self.commit_dock_change(next, panel) {
+                    return Err(unavailable());
+                }
+            } else {
+                self.custom_workspace_layout = Some(next);
+            }
+        }
+        if !separate && let Some(index) = self.floating.len().checked_sub(1) {
+            let mut layout = self.floating[index].snapshot();
+            layout.tabs.push(id);
+            layout.active = id;
+            self.replace_floating(index, layout);
+        } else {
+            let layout = self.new_floating_layout(id, [420., 360.]);
+            let group = self.mount_floating(layout).expect("one floating tab");
+            self.floating.push(group);
+        }
+        Ok(())
+    }
+
+    fn dock_tool(&mut self, panel: PanelKind) {
+        let Some(layout) = self.workspace_layout() else {
+            return;
+        };
+        // Keep the viewer visible. A custom tree can contain only dynamic tabs.
+        let mut leaf = &layout;
+        while let AppUiWorkspaceLayout::Split { first, .. } = leaf {
+            leaf = first;
+        }
+        if let AppUiWorkspaceLayout::Panel { kind, .. } = leaf {
+            let target = [PanelKind::Inspector, PanelKind::Assets]
+                .into_iter()
+                .find(|side| layout.contains_panel(*side))
+                .unwrap_or(*kind);
+            self.relocate_panel(panel, target, DockDropArea::Center);
+        }
+    }
+
     /// Toggle a direct dock panel leaf or a visible grouped tab.
     pub fn toggle_panel(&mut self, panel: PanelKind) {
-        if self.hide_panel(panel) {
+        if self.remove_floating(panel) || self.hide_panel(panel) {
             return;
         }
         self.focus_panel(panel);
@@ -2349,22 +3003,7 @@ impl AppUiAppRoot {
         let Some(next_layout) = layout.relocate_panel(panel, target, area) else {
             return false;
         };
-        if self.workspace_layout().as_ref() == Some(&next_layout) {
-            return false;
-        }
-        let Some(dock) = build_dock_tree_from_layout(self.models.clone(), &next_layout) else {
-            return false;
-        };
-
-        self.workspace_preset = WorkspacePreset::Custom;
-        self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
-        self.custom_workspace_layout = Some(next_layout);
-        self.dock = dock;
-        self.refresh_shell_menu_checked_state();
-        if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
-            self.layout(self.bounds);
-        }
-        true
+        self.commit_dock_change(next_layout, panel)
     }
 
     /// Relocate one docked panel tab to an explicit target tab-bar insertion index.
@@ -2377,26 +3016,12 @@ impl AppUiAppRoot {
         let Some(layout) = self.workspace_layout() else {
             return false;
         };
-        let Some(next_layout) = layout.relocate_panel_to_tab_index(panel, target, insert_index)
-        else {
-            return false;
+        let next = if self.floating.iter().any(|group| group.contains_panel(panel)) {
+            layout.insert_panel_at_tab_index(panel, target, insert_index)
+        } else {
+            layout.relocate_panel_to_tab_index(panel, target, insert_index)
         };
-        if self.workspace_layout().as_ref() == Some(&next_layout) {
-            return false;
-        }
-        let Some(dock) = build_dock_tree_from_layout(self.models.clone(), &next_layout) else {
-            return false;
-        };
-
-        self.workspace_preset = WorkspacePreset::Custom;
-        self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
-        self.custom_workspace_layout = Some(next_layout);
-        self.dock = dock;
-        self.refresh_shell_menu_checked_state();
-        if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
-            self.layout(self.bounds);
-        }
-        true
+        next.is_some_and(|tree| self.commit_dock_change(tree, panel))
     }
 
     fn hide_panel(&mut self, panel: PanelKind) -> bool {
@@ -2409,7 +3034,11 @@ impl AppUiAppRoot {
         let Some(next_layout) = layout.without_panel(panel) else {
             return false;
         };
-        if !next_layout.is_split_root() {
+        self.commit_dock_change(next_layout, panel)
+    }
+
+    fn commit_dock_change(&mut self, next_layout: AppUiWorkspaceLayout, panel: PanelKind) -> bool {
+        if !next_layout.is_split_root() || self.workspace_layout().as_ref() == Some(&next_layout) {
             return false;
         }
         let Some(dock) = build_dock_tree_from_layout(self.models.clone(), &next_layout) else {
@@ -2419,6 +3048,7 @@ impl AppUiAppRoot {
         self.workspace_preset = WorkspacePreset::Custom;
         self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
         self.custom_workspace_layout = Some(next_layout);
+        self.remove_floating(panel);
         self.dock = dock;
         self.refresh_shell_menu_checked_state();
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
@@ -2478,6 +3108,31 @@ impl AppUiAppRoot {
             }
             Action::SwitchWorkspace(preset) => {
                 self.switch_workspace(preset);
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE && name == floating_tools::FLOAT =>
+            {
+                let request: floating_tools::FloatToolRequest = serde_json::from_value(payload)
+                    .map_err(|e| app_shell_action_error(&name, e))?;
+                self.float_tool(request.panel, request.separate)?;
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && matches!(name.as_str(), floating_tools::DOCK | floating_tools::CLOSE) =>
+            {
+                let id: uuid::Uuid = serde_json::from_value(payload)
+                    .map_err(|e| app_shell_action_error(&name, e))?;
+                if let Some(panel) =
+                    self.floating.iter().find(|group| group.id().0 == id).map(FloatingTools::active)
+                {
+                    if name == floating_tools::DOCK {
+                        self.dock_tool(panel);
+                    } else {
+                        self.remove_floating(panel);
+                    }
+                }
                 Ok(None)
             }
             Action::Custom { namespace, name, payload }
@@ -2947,7 +3602,13 @@ impl AppUiAppRoot {
             Action::Custom { namespace, name, .. }
                 if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_CLOSE_MODAL =>
             {
-                self.modal = None;
+                if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal
+                    && editor.cancel_phase()
+                {
+                    self.cancel_extension_job();
+                } else {
+                    self.modal = None;
+                }
                 Ok(None)
             }
             action => try_resolve_app_shell_action(
@@ -2996,22 +3657,9 @@ fn dock_drop_area(area: DockDropAreaPayload) -> DockDropArea {
     }
 }
 
-fn dock_panel_locations(panel: PanelKind) -> Vec<(PanelKind, usize)> {
-    match panel {
-        PanelKind::Assets => vec![(PanelKind::Assets, 0)],
-        PanelKind::Effects => vec![(PanelKind::Assets, 1), (PanelKind::Effects, 0)],
-        PanelKind::Inspector => vec![(PanelKind::Inspector, 0), (PanelKind::Mixer, 1)],
-        PanelKind::Viewer
-        | PanelKind::Scopes
-        | PanelKind::Timeline
-        | PanelKind::Mixer
-        | PanelKind::NodeGraph
-        | PanelKind::Export => vec![(panel, 0)],
-    }
-}
-
 fn preferred_workspace_for_panel(panel: PanelKind) -> WorkspacePreset {
     match panel {
+        PanelKind::Extension(_) => WorkspacePreset::Custom,
         PanelKind::Export => WorkspacePreset::Export,
         PanelKind::NodeGraph => WorkspacePreset::Compositing,
         PanelKind::Scopes => WorkspacePreset::Color,
@@ -3024,24 +3672,17 @@ fn preferred_workspace_for_panel(panel: PanelKind) -> WorkspacePreset {
     }
 }
 
-fn activate_panel_in_widget(
-    widget: &mut dyn Widget,
-    owner: PanelKind,
-    active_index: usize,
-) -> bool {
+fn activate_panel_in_widget(widget: &mut dyn Widget, target: PanelKind) -> bool {
     if let Some(panel) = widget.as_any_mut().and_then(|any| any.downcast_mut::<DockPanel>())
-        && panel.kind() == owner
+        && let Some(active_index) = panel.tab_kinds().iter().position(|kind| *kind == target)
     {
-        if active_index >= panel.tab_count() {
-            return false;
-        }
         panel.set_active_index(active_index);
         return true;
     }
 
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index)
-            && activate_panel_in_widget(child, owner, active_index)
+            && activate_panel_in_widget(child, target)
         {
             return true;
         }
@@ -3462,18 +4103,28 @@ fn restore_panel_list_state_into(
     }
 }
 
-fn collect_timeline_view_state(widget: &dyn Widget) -> Option<TimelineViewState> {
-    if let Some(timeline) = widget.as_any().and_then(|any| any.downcast_ref::<TimelineView>()) {
-        return Some(timeline.state());
+fn with_timeline_view_mut(
+    widget: &mut dyn Widget,
+    update: &mut dyn FnMut(&mut TimelineView),
+) -> bool {
+    if let Some(timeline) = widget.as_any_mut().and_then(|any| any.downcast_mut::<TimelineView>()) {
+        update(timeline);
+        return true;
     }
     for index in 0..widget.child_count() {
-        if let Some(child) = widget.child(index)
-            && let Some(state) = collect_timeline_view_state(child)
+        if let Some(child) = widget.child_mut(index)
+            && with_timeline_view_mut(child, update)
         {
-            return Some(state);
+            return true;
         }
     }
-    None
+    false
+}
+
+pub(super) fn find_timeline_view(widget: &dyn Widget) -> Option<&TimelineView> {
+    widget.as_any().and_then(|any| any.downcast_ref::<TimelineView>()).or_else(|| {
+        (0..widget.child_count()).find_map(|index| find_timeline_view(widget.child(index)?))
+    })
 }
 
 fn restore_timeline_view_state(widget: &mut dyn Widget, state: &Option<TimelineViewState>) {
@@ -3616,12 +4267,11 @@ impl Widget for AppUiAppRoot {
             bounds.width,
             TITLE_BAR_HEIGHT,
         ));
-        self.dock.layout(Rect::new(
-            bounds.x,
-            bounds.y + TITLE_BAR_HEIGHT,
-            bounds.width,
-            (bounds.height - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.0),
-        ));
+        let viewport = self.tool_viewport();
+        self.dock.layout(viewport);
+        for group in &mut self.floating {
+            group.layout(viewport);
+        }
         self.status_bar.layout(Rect::new(
             bounds.x,
             (bounds.y + bounds.height - STATUS_BAR_HEIGHT).max(bounds.y + TITLE_BAR_HEIGHT),
@@ -3631,6 +4281,17 @@ impl Widget for AppUiAppRoot {
         if let Some(modal) = &mut self.modal {
             modal.layout(bounds);
         }
+    }
+
+    fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if self.modal.is_none()
+            && let UiEvent::MouseDown { position, button: MouseButton::Left, .. } = event
+            && let Some(index) = self.floating.iter().rposition(|group| group.hit_test(*position))
+            && self.raise_floating(index)
+        {
+            ctx.request_repaint();
+        }
+        EventResult::Ignored
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -3651,6 +4312,9 @@ impl Widget for AppUiAppRoot {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.dock.paint(ctx);
+        for group in &self.floating {
+            group.paint(ctx);
+        }
         self.status_bar.paint(ctx);
         self.title_bar.paint(ctx);
         if let Some(modal) = &self.modal {
@@ -3663,7 +4327,7 @@ impl Widget for AppUiAppRoot {
     }
 
     fn child_count(&self) -> usize {
-        3 + usize::from(self.modal.is_some())
+        3 + self.floating.len() + usize::from(self.modal.is_some())
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
@@ -3671,7 +4335,12 @@ impl Widget for AppUiAppRoot {
             0 => Some(&self.dock),
             1 => Some(&self.status_bar),
             2 => Some(&self.title_bar),
-            3 => self.modal.as_ref().map(|modal| modal as &dyn Widget),
+            index if index < 3 + self.floating.len() => {
+                self.floating.get(index - 3).map(|group| group as &dyn Widget)
+            }
+            index if index == 3 + self.floating.len() => {
+                self.modal.as_ref().map(|modal| modal as &dyn Widget)
+            }
             _ => None,
         }
     }
@@ -3681,7 +4350,12 @@ impl Widget for AppUiAppRoot {
             0 => Some(&mut self.dock),
             1 => Some(&mut self.status_bar),
             2 => Some(&mut self.title_bar),
-            3 => self.modal.as_mut().map(|modal| modal as &mut dyn Widget),
+            index if index < 3 + self.floating.len() => {
+                self.floating.get_mut(index - 3).map(|group| group as &mut dyn Widget)
+            }
+            index if index == 3 + self.floating.len() => {
+                self.modal.as_mut().map(|modal| modal as &mut dyn Widget)
+            }
             _ => None,
         }
     }
@@ -4031,37 +4705,7 @@ mod tests {
     }
 
     fn timeline_view_state(widget: &dyn Widget) -> Option<TimelineViewState> {
-        if let Some(timeline) = widget.as_any().and_then(|any| any.downcast_ref::<TimelineView>()) {
-            return Some(timeline.state());
-        }
-        for index in 0..widget.child_count() {
-            if let Some(child) = widget.child(index)
-                && let Some(state) = timeline_view_state(child)
-            {
-                return Some(state);
-            }
-        }
-        None
-    }
-
-    fn with_timeline_view_mut(
-        widget: &mut dyn Widget,
-        update: &mut dyn FnMut(&mut TimelineView),
-    ) -> bool {
-        if let Some(timeline) =
-            widget.as_any_mut().and_then(|any| any.downcast_mut::<TimelineView>())
-        {
-            update(timeline);
-            return true;
-        }
-        for index in 0..widget.child_count() {
-            if let Some(child) = widget.child_mut(index)
-                && with_timeline_view_mut(child, update)
-            {
-                return true;
-            }
-        }
-        false
+        find_timeline_view(widget).map(TimelineView::state)
     }
 
     fn with_asset_grid_mut_for_title(
@@ -4467,9 +5111,7 @@ mod tests {
             let mut dock = build_dock_tree_for_preset(AppUiPanelModels::demo(), preset);
 
             assert!(
-                dock_panel_locations(panel).into_iter().any(|(owner, active_index)| {
-                    activate_panel_in_widget(&mut dock, owner, active_index)
-                }),
+                activate_panel_in_widget(&mut dock, panel),
                 "{panel:?} should be activatable in preferred {preset:?} workspace"
             );
         }

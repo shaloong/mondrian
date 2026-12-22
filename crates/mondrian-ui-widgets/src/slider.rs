@@ -552,6 +552,13 @@ impl Widget for Slider {
 }
 
 impl Slider {
+    /// Draw keyboard focus around an externally rendered track.
+    pub fn paint_focus_indicator(&self, ctx: &mut PaintContext) {
+        if self.focus_visible {
+            crate::paint::paint_focus_ring(ctx, self.bounds, ctx.theme.spacing.radius_md);
+        }
+    }
+
     fn update_value(&mut self, position: &Point, ctx: &mut EventContext) {
         let range = self.range();
         if range <= 0.0 {

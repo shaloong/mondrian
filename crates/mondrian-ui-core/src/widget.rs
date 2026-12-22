@@ -169,6 +169,30 @@ pub enum AccessibilityValue {
     },
 }
 
+/// Text exposed by the current editing model to a native accessibility client.
+/// Runs preserve real grapheme boundaries and word navigation; their ordered
+/// contents concatenate to the committed text. No IME preedit enters this view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibilityTextRun {
+    pub text: String,
+    pub character_lengths: Vec<u8>,
+    pub word_starts: Vec<u8>,
+    pub continues_line: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessibilityTextPosition {
+    pub run: usize,
+    pub character: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibilityText {
+    pub runs: Vec<AccessibilityTextRun>,
+    pub anchor: AccessibilityTextPosition,
+    pub focus: AccessibilityTextPosition,
+}
+
 /// Platform-neutral accessibility metadata for a widget.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessibilityNode {
@@ -991,6 +1015,12 @@ pub trait Widget {
     /// with user-visible semantics should return a node so platform bridges can
     /// expose roles, names, values, state, and focus order.
     fn accessibility(&self) -> Option<AccessibilityNode> {
+        None
+    }
+
+    /// Exact text ranges and selection supplied by an editable text model.
+    /// Controls without such a projection expose their ordinary semantic value.
+    fn accessibility_text(&self) -> Option<AccessibilityText> {
         None
     }
 

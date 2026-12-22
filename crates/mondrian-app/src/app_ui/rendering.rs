@@ -329,6 +329,7 @@ pub struct AppUiFrameRenderer {
     ui_renderer: UiRenderer,
     text_renderer: TextRenderer,
     openfx_overlay_texture: Option<(u64, wgpu::Texture)>,
+    web_textures: std::collections::HashMap<String, (uuid::Uuid, wgpu::Texture)>,
 }
 
 impl AppUiFrameRenderer {
@@ -338,6 +339,7 @@ impl AppUiFrameRenderer {
             ui_renderer: UiRenderer::new(device, surface_format),
             text_renderer: TextRenderer::new(),
             openfx_overlay_texture: None,
+            web_textures: Default::default(),
         }
     }
 
@@ -361,6 +363,7 @@ impl AppUiFrameRenderer {
             ui_renderer: UiRenderer::from_presentation(device, presentation),
             text_renderer: TextRenderer::new(),
             openfx_overlay_texture: None,
+            web_textures: Default::default(),
         })
     }
 
@@ -387,6 +390,88 @@ impl AppUiFrameRenderer {
     /// Number of external GPU texture views currently registered with the UI renderer.
     pub fn external_texture_count(&self) -> usize {
         self.ui_renderer.external_texture_count()
+    }
+
+    // Browser bitmaps change independently of the static icon atlas. A new
+    // renderer after device/display recreation can repopulate from CPU frames.
+    pub(super) fn sync_web_panels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        panels: &super::extensions::web::Panels,
+    ) -> usize {
+        let mut uploaded_bytes = 0;
+        let renderer = &mut self.ui_renderer;
+        self.web_textures.retain(|name, _| {
+            if panels.frames().any(|frame| frame.key == *name) {
+                return true;
+            }
+            renderer.unregister_external_texture(&ExternalTextureKey::new(name.clone()).unwrap());
+            false
+        });
+        for frame in panels.frames() {
+            if self
+                .web_textures
+                .get(&frame.key)
+                .is_some_and(|(serial, _)| *serial == frame.serial)
+            {
+                continue;
+            }
+            let [width, height] = frame.size;
+            let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+            let resident = self
+                .web_textures
+                .get(&frame.key)
+                .filter(|(_, texture)| texture.size() == size)
+                .map(|(serial, _)| *serial);
+            if resident.is_none() {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Web panel"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: if cfg!(target_os = "linux") {
+                        wgpu::TextureFormat::Rgba8UnormSrgb
+                    } else {
+                        wgpu::TextureFormat::Bgra8UnormSrgb
+                    },
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.register_external_texture_view(
+                    device,
+                    ExternalTextureKey::new(frame.key.clone()).unwrap(),
+                    &texture.create_view(&Default::default()),
+                    ExternalTextureTransfer::Linear,
+                )
+                .expect("sRGB texture samples are linear");
+                self.web_textures.insert(frame.key.clone(), (frame.serial, texture));
+            }
+            let (serial, texture) =
+                self.web_textures.get_mut(&frame.key).expect("registered panel texture");
+            let rows = frame.upload_rows(resident);
+            if !rows.is_empty() {
+                let mut target = texture.as_image_copy();
+                target.origin.y = rows.start;
+                let stride = width as usize * 4;
+                let data = &frame.pixels[rows.start as usize * stride..rows.end as usize * stride];
+                queue.write_texture(
+                    target,
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d { height: rows.end - rows.start, ..size },
+                );
+                uploaded_bytes += data.len();
+            }
+            // A layout-only change still advances the base for the next bitmap.
+            *serial = frame.serial;
+        }
+        uploaded_bytes
     }
 
     /// Reuse one renderer-owned texture for the currently selected legacy overlay.
@@ -843,9 +928,18 @@ impl TestUiFramebuffer {
         assert!(self.renderer.sync_openfx_overlay_texture(&self.device, &self.queue, upload));
     }
 
-    pub(super) fn render(&mut self, commands: Vec<DrawCommand>) -> Vec<u8> {
-        use std::time::Duration;
+    pub(super) fn sync_web_panels(&mut self, panels: &super::extensions::web::Panels) -> usize {
+        self.renderer.sync_web_panels(&self.device, &self.queue, panels);
+        self.renderer.external_texture_count()
+    }
 
+    pub(super) fn web_upload_bytes(&mut self, panels: &super::extensions::web::Panels) -> usize {
+        self.renderer.sync_web_panels(&self.device, &self.queue, panels)
+    }
+
+    // Playback submits the workbench without imposing a synchronous GPU
+    // readback on every frame. Pixel tests below share exactly this draw.
+    pub(super) fn submit(&mut self, commands: Vec<DrawCommand>) {
         let renderer = &mut self.renderer;
         let commands = resolve_text_commands(commands, &mut renderer.text_renderer).commands;
         let glyphs = renderer_glyph_uploads(renderer.text_renderer.take_pending_uploads());
@@ -863,7 +957,12 @@ impl TestUiFramebuffer {
         );
         assert_eq!(stats.failed_raster_images, 0);
         assert_eq!(stats.failed_external_textures, 0);
+    }
 
+    pub(super) fn render(&mut self, commands: Vec<DrawCommand>) -> Vec<u8> {
+        use std::time::Duration;
+        self.submit(commands);
+        let size = (self.extent.width, self.extent.height);
         let row_bytes = size.0 * 4;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen Viewer readback"),

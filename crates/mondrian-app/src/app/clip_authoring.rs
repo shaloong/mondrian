@@ -16,7 +16,7 @@ use super::product_action::{
 };
 use super::*;
 
-const MAX_ATOMIC_PARAMETER_WRITES: usize = 32;
+use super::product_action::MAX_ATOMIC_PARAMETER_WRITES;
 
 struct PreparedClipParameterWrites {
     sequence_id: SequenceId,
@@ -124,26 +124,27 @@ impl AppState {
 
     pub(super) fn clip_parameter_writes_would_change(
         &self,
-        payload: &ClipWriteParameterValuesPayload,
+        batch: &[ClipWriteParameterValuesPayload],
     ) -> Result<bool> {
-        Ok(!prepare_clip_parameter_writes(self, payload)?.mutations.is_empty())
+        Ok(!prepare_batch(self, batch)?.is_empty())
     }
 
     pub(super) fn write_clip_parameter_values(
         &mut self,
-        payload: ClipWriteParameterValuesPayload,
+        batch: &[ClipWriteParameterValuesPayload],
     ) -> Result<bool> {
-        let prepared = prepare_clip_parameter_writes(self, &payload)?;
-        if prepared.mutations.is_empty() {
+        let prepared = prepare_batch(self, batch)?;
+        let Some((_, first)) = prepared.first() else {
             return Ok(false);
-        }
-        let clip_id = payload.clip_id;
-        self.commit_sequence_edit(prepared.sequence_id, "调整片段属性", move |sequence| {
-            let clip = sequence
-                .find_clip_mut(clip_id)
-                .ok_or_else(|| MondrianError::ClipNotFound { clip_id: clip_id.to_string() })?;
-            for mutation in prepared.mutations {
-                clip.apply_property_mutation(mutation)?;
+        };
+        self.commit_sequence_edit(first.sequence_id, "调整片段属性", move |sequence| {
+            for (clip_id, changes) in prepared {
+                let clip = sequence
+                    .find_clip_mut(clip_id)
+                    .ok_or_else(|| MondrianError::ClipNotFound { clip_id: clip_id.to_string() })?;
+                for mutation in changes.mutations {
+                    clip.apply_property_mutation(mutation)?;
+                }
             }
             Ok(())
         })?;
@@ -170,6 +171,42 @@ impl AppState {
     }
 }
 
+// Validate all clips, including no-ops, before opening a history candidate.
+// The bound covers the whole gesture, not each clip independently.
+fn prepare_batch(
+    state: &AppState,
+    batch: &[ClipWriteParameterValuesPayload],
+) -> Result<Vec<(ClipId, PreparedClipParameterWrites)>> {
+    if batch.is_empty() || batch.len() > MAX_ATOMIC_PARAMETER_WRITES {
+        return Err(clip_authoring_error(
+            "clip_write_parameter_values",
+            "invalid clip count",
+        ));
+    }
+    let mut remaining = MAX_ATOMIC_PARAMETER_WRITES;
+    let mut seen = HashSet::with_capacity(batch.len());
+    let mut changes = Vec::new();
+    for payload in batch {
+        if !seen.insert(payload.clip_id) {
+            return Err(clip_authoring_error(
+                "clip_write_parameter_values",
+                "duplicate clip",
+            ));
+        }
+        remaining = remaining.checked_sub(payload.writes.len()).ok_or_else(|| {
+            clip_authoring_error(
+                "clip_write_parameter_values",
+                format!("exceeds the {MAX_ATOMIC_PARAMETER_WRITES}-entry gesture limit"),
+            )
+        })?;
+        let prepared = prepare_clip_parameter_writes(state, payload)?;
+        if !prepared.mutations.is_empty() {
+            changes.push((payload.clip_id, prepared));
+        }
+    }
+    Ok(changes)
+}
+
 fn prepare_clip_parameter_writes(
     state: &AppState,
     payload: &ClipWriteParameterValuesPayload,
@@ -180,15 +217,6 @@ fn prepare_clip_parameter_writes(
             "parameter write set is empty",
         ));
     }
-    if payload.writes.len() > MAX_ATOMIC_PARAMETER_WRITES {
-        return Err(clip_authoring_error(
-            "clip_write_parameter_values",
-            format!(
-                "parameter write set exceeds the {MAX_ATOMIC_PARAMETER_WRITES}-entry gesture limit"
-            ),
-        ));
-    }
-
     let (sequence, clip) =
         authorable_clip(state, payload.clip_id, true, "clip_write_parameter_values")?;
     let sequence_id = sequence.id;

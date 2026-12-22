@@ -2,15 +2,13 @@
 
 ## Implementation status
 
-The App UI now has a machine-local locale preference, a General settings
-dropdown, and an immutable Fluent formatter for `zh-CN`, `en-US`, and a pseudo
-locale. The preference is stored in `app_ui_preferences.json`; switching it
-reprojects the dialog model without changing Project authoring state. System
-resolution supports English language tags and otherwise falls back to Chinese.
-Persisted product choices are exactly System, Chinese, English, and pseudo;
-unknown choices reject the preference document. The machine preference loader
-then selects its complete defaults without changing the rejected file. This
-keeps external OS-language selection separate from strict product schema admission.
+The General settings dropdown stores a machine-local choice in
+`app_ui_preferences.json`. Alongside System, Chinese, English and pseudo, a
+canonical tag can identify an installed UI language. System tries the exact
+normalized pack tag before the built-in English or Chinese fallback. A missing
+pack keeps the preference and resolves to Chinese. Malformed preferences still
+fail document validation. Changing the selection never changes project data.
+
 The initial catalogs cover the language selector, notification copy, the
 complete application menu bar, Startup screen chrome, Asset Browser chrome/cards/menus, and the Effect Browser's built-in effect names,
 categories, title, search hint, and empty state. Menu rows carry stable message IDs; locale
@@ -112,17 +110,15 @@ modules nor widgets query a process-global locale.
 
 Stable `ParameterSchema::message_id` and `ParameterEnumOption::message_id`
 already identify definition-owned labels. Built-in catalogs use these stable
-identities. Future Extension catalogs will use definition-owned namespaces;
-Extension manifest/catalog loading is not implemented. Missing third-party
-translations should fall back to the definition's declared default display name
-and emit a diagnostic, without changing the stable key or execution.
+identities. Third-party effect definitions retain their own display defaults.
 
-Language packs are resource-only contributions in the planned
-[Extension system](extension-system.md). Future locale discovery must replace
-the closed built-in locale list without changing the current Fluent resource
-semantics or product fallback. Loading a language pack requires no executable
-Extension runtime; namespace ownership, catalog conflicts, update/disable and
-fallback must be validated before advertising external language packs.
+[Local Extension packages](../extensions/README.md) can supply a UI language
+and translate command or tool titles. Host messages use the installed Fluent
+resource and Chinese fallback. Extension titles use package-qualified keys
+and fall back to the declared title. Duplicate providers for the same active
+locale or label are rejected. Reload replaces extension labels in place.
+Changes to the installed host catalogs take effect on restart because existing
+controls hold immutable bundles.
 
 ## Locale and formatting boundaries
 

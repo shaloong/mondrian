@@ -17,6 +17,8 @@ pub struct TimelineRenderCacheConfig {
     pub root: PathBuf,
     /// Maximum compressed bytes retained on disk.
     pub max_disk_bytes: u64,
+    /// Caller-available space to leave untouched during atomic publication.
+    pub min_free_bytes: u64,
     /// Maximum compressed or decoded bytes accepted for one artifact.
     pub max_artifact_bytes: u64,
     /// Maximum queued lookups/publications behind the active operation.
@@ -49,6 +51,7 @@ impl TimelineRenderCacheConfig {
         Ok(Self {
             root,
             max_disk_bytes,
+            min_free_bytes: 0,
             max_artifact_bytes,
             queue_capacity,
         })
@@ -493,7 +496,8 @@ fn cache_worker(
         config.max_disk_bytes,
         config.max_artifact_bytes,
     );
-    if let Ok(store) = &store {
+    if let Ok(store) = &mut store {
+        store.min_free_bytes = config.min_free_bytes;
         update_residency(&diagnostics, store);
     }
     while let Ok(command) = commands.recv() {
@@ -576,10 +580,12 @@ fn execute_publication(
         diagnostics.failures.fetch_add(1, Ordering::Relaxed);
         return TimelineRenderCacheResult::Failed { identity, detail: store_error_detail(store) };
     };
-    match store.publish(frame) {
+    let result = store.publish(frame);
+    // Even a failed publication can have evicted entries while making room.
+    update_residency(diagnostics, store);
+    match result {
         Ok(publication) => {
             diagnostics.publications.fetch_add(1, Ordering::Relaxed);
-            update_residency(diagnostics, store);
             TimelineRenderCacheResult::Published {
                 identity,
                 artifact_bytes: publication.artifact_bytes,

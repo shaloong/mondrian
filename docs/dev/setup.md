@@ -49,18 +49,26 @@ install also provisions `pkgconf`; the bundled OCIO build invokes a
 `PKG_CONFIG` to `tools\pkgconf\pkgconf.exe` or place a `pkg-config.exe` copy
 on `PATH`.
 
-On Debian/Ubuntu, install the same native surface used by CI:
+On Debian/Ubuntu, install the development libraries and runtime dependencies:
 
 ```bash
 sudo apt-get install -y --no-install-recommends \
   ffmpeg libavcodec-dev libavformat-dev libavfilter-dev \
   libavdevice-dev libswscale-dev libswresample-dev \
-  libasound2-dev libdbus-1-dev libxcb1-dev pkg-config
+  libasound2-dev libdbus-1-dev libxcb1-dev pkg-config \
+  fonts-noto-cjk fontconfig
 ```
 
 `libdbus-1-dev` and `libxcb1-dev` are required because screen capture for
-the eyedropper (`xcap`) uses the XDG portal D-Bus API and XCB on Linux; they
-are functional dependencies, not optional conveniences.
+the eyedropper (`xcap`) uses the XDG portal D-Bus API and XCB on Linux.
+`fonts-noto-cjk` and `fontconfig` provide the exact default Linux Basic Title
+family for title creation, Preview and Export. See [CI native dependencies](ci-native-dependencies.md).
+Native extension providers additionally require a usable bubblewrap installation;
+see the [Extension guide](../extensions/README.md) for the optional Web runtime.
+Check that `pkg-config --modversion libavcodec` reports major 62. If the
+distribution ships an older FFmpeg, use the same
+[FFmpeg 8 build script](../../scripts/build-linux-ffmpeg.sh) as CI with its
+private development prefix.
 
 On macOS, use the same FFmpeg major as CI and expose its keg-only prefix:
 

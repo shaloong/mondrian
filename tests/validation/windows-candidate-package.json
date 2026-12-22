@@ -9,6 +9,8 @@
       "mondrian.exe",
       "mondrian-audio-worker.exe",
       "mondrian-openfx-worker.exe",
+      "mondrian-extension-worker.exe",
+      "install-windows-web.ps1",
       "ffmpeg.exe",
       "ffprobe.exe",
       "LICENSE",
@@ -22,6 +24,7 @@
     "arguments": [
       "--verify-runtime"
     ],
+    "web_arguments": ["--extension", "verify-web"],
     "isolated_user_state_required": true,
     "sanitized_path_required": true,
     "proxy_denied_required": true

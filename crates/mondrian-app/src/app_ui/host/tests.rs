@@ -688,7 +688,7 @@ fn completed_current_gpu_observation_keeps_the_visible_picture_without_a_new_del
         panic!("original publication must remain Ready");
     };
     host.preview_dirty.set(false);
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     for _ in 0..2 {
         assert_eq!(
             host.present_current_viewer_output(
@@ -801,7 +801,7 @@ fn settled_gpu_model_projection_keeps_the_admitted_picture_without_republishing(
     ));
     assert!(host.app_state.borrow().pending_playback_frame_demand_identity().is_none());
     let evidence = host.app_state.borrow().playback_evidence_report();
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
 
     for iteration in 0..10 {
@@ -909,7 +909,7 @@ fn reused_gpu_model_projection_preserves_the_window_presentation_ticket() {
     ));
     assert!(host.app_state.borrow().pending_playback_frame_demand_identity().is_none());
     let completed_evidence = host.app_state.borrow().playback_evidence_report();
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
     host.refresh_window_preview_state();
     assert_eq!(
@@ -1156,7 +1156,7 @@ fn settled_gpu_preparation_does_not_self_schedule_preview_refresh() {
     let before = window_preview_state_external_texture_key(&host.window_preview_state.borrow())
         .expect("visible GPU output")
         .to_owned();
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
 
     for _ in 0..1_000 {
@@ -1300,7 +1300,7 @@ fn exact_gpu_artifact_revocation_clears_its_visible_widget_projection() {
         ViewerFrameContent::ExternalTexture(output),
     ));
 
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
     assert!(!host.has_pending_ui_refresh());
     assert!(
@@ -2201,7 +2201,7 @@ fn transport_action_drain_does_not_request_preview_refresh() {
         "transport actions must update controls without synchronously requesting preview"
     );
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "transport actions should not leave a full preview-backed refresh queued"
     );
 }
@@ -2222,13 +2222,13 @@ fn preview_presentation_refresh_keeps_shell_widget_identity_and_global_refresh_c
 
     assert!(host.preview_dirty.get());
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "Preview presentation changes must not request a global model rebuild"
     );
     host.refresh_if_dirty(bounds);
 
     assert!(!host.preview_dirty.get());
-    assert!(!host.ui_dirty.get());
+    assert!(host.model_refresh.get() == ModelRefresh::Clean);
     assert_eq!(
         host.root().title_bar_id_for_test(),
         titlebar_id,
@@ -2334,7 +2334,7 @@ fn loading_feedback_does_not_stop_transport_or_request_preview_refresh() {
         "buffering control sync must not synchronously request preview"
     );
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "buffering control sync should not leave a full preview-backed refresh queued"
     );
 }
@@ -2945,6 +2945,7 @@ fn host_builds_root_from_persisted_workspace_preference() {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: Vec::new(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -3064,6 +3065,7 @@ fn host_builds_root_from_persisted_custom_workspace_layout() {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: Vec::new(),
             custom_workspace_layout: Some(layout.clone()),
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -6738,6 +6740,21 @@ fn host_defers_dirty_refresh_while_shell_overlay_is_open() {
         widget_tree_has_transient_interaction(host.active_root()),
         "dirty model refresh should not rebuild away an active menu/search overlay"
     );
+    assert!(host.has_pending_ui_refresh());
+    assert!(!host.needs_ui_redraw());
+    host.preview_dirty.set(true);
+    assert!(host.needs_ui_redraw());
+    host.refresh_if_dirty(bounds);
+    assert!(!host.needs_ui_redraw());
+    host.mark_dirty();
+    assert!(host.needs_ui_redraw());
+    host.refresh_if_dirty(bounds);
+    assert!(!host.needs_ui_redraw());
+    host.force_model_refresh();
+    host.mark_dirty();
+    assert!(host.needs_ui_redraw());
+    host.refresh_if_dirty(bounds);
+    assert!(!host.has_pending_ui_refresh());
 }
 
 #[test]
@@ -7479,6 +7496,7 @@ fn host_persists_workspace_preference_updates() {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: Vec::new(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -7588,6 +7606,7 @@ fn host_persists_workspace_changes_from_panel_focus_fallback() {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: Vec::new(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -8114,7 +8133,7 @@ fn host_ignores_disabled_editor_action_without_false_failure() {
     assert!(host.app_state().status_hint().is_none());
 
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "failed editor actions should refresh the root immediately"
     );
 }
@@ -13538,4 +13557,56 @@ fn numeric_keyboard_queued_scalar_refuses_locked_author_then_projects_disabled_b
             (-18.4_f64).to_bits()
         );
     }
+}
+
+#[test]
+fn cpu_fallback_preroll_requires_the_exact_immediate_raster() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut state = workspace_app_state_with_timed_solid();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    sequence.settings = sequence.settings.clone().with_resolution(160, 90);
+    sequence.video_tracks[0].clips[0].is_disabled = false;
+    state.seek(0).unwrap();
+    let host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        temp_preferences_path("raster-preroll"),
+    );
+    host.request_viewer_cpu_fallback("exercise display raster preparation");
+
+    // Pin the contract between current delivery and successor admission.
+    // Advancing the whole window clock while waiting for a worker can also
+    // finish priming, in which case the raster belongs to running playback.
+    let transport = {
+        let mut state = host.app_state.borrow_mut();
+        state.play().unwrap();
+        assert!(!state.observe_viewer_frame_delivery(mondrian_playback::FrameDeliveryKind::Ready));
+        assert!(state.pending_playback_frame_demand_identity().is_none());
+        state.preview_transport_intent()
+    };
+    host.preview_service.synchronize_transport_intent(transport);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let intent = loop {
+        use crate::app::playback_preview::PlaybackPreviewAdapter;
+        assert!(Instant::now() < deadline, "no prepared successor");
+        let _ = host.preview_service.poll_playback_work(None, transport);
+        match host.gpu_preview_successor_for_current_state() {
+            PreviewGpuFrameState::PreparedRaster(intent) => break intent,
+            PreviewGpuFrameState::Loading => std::thread::sleep(Duration::from_millis(2)),
+            _ => panic!("expected a display raster for the immediate successor"),
+        }
+    };
+    assert!(host.app_state().is_playback_priming());
+    assert_eq!(host.viewer_gpu_successor_intent(), Some(intent));
+    let mut wrong = intent;
+    wrong.frame += 1;
+    assert!(!host.observe_prepared_raster_preroll(wrong));
+    wrong = intent;
+    wrong.quality_revision += 1;
+    assert!(!host.observe_prepared_raster_preroll(wrong));
+    assert!(host.app_state().is_playback_priming());
+    assert!(host.observe_prepared_raster_preroll(intent));
+    assert!(!host.app_state().is_playback_priming());
+    assert!(!host.observe_prepared_raster_preroll(intent));
+    host.app_state.borrow_mut().pause().unwrap();
 }

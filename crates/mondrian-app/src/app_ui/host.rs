@@ -174,6 +174,16 @@ impl AppUiBackgroundTaskPollOutcome {
     }
 }
 
+/// A deferred rebuild still belongs to the host, but cannot advance by
+/// repainting the same captured widgets. A new invalidation reopens it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelRefresh {
+    Clean,
+    Requested,
+    Deferred,
+    Forced,
+}
+
 /// Product-facing app UI session state.
 pub struct AppUiHost {
     startup: AppUiStartupScreen,
@@ -202,8 +212,7 @@ pub struct AppUiHost {
     last_playback_frame_advance: Cell<Option<(mondrian_playback::FrameDemandIdentity, Instant)>>,
     mode: AppUiMode,
     system_theme_preset: ThemePreset,
-    ui_dirty: Cell<bool>,
-    force_model_refresh: Cell<bool>,
+    model_refresh: Cell<ModelRefresh>,
     preview_dirty: Cell<bool>,
     pending_close_action: Option<PendingCloseAction>,
     /// Guarded close/quit intent whose Project persistence barrier is still
@@ -1275,6 +1284,24 @@ impl AppUiHost {
         if !self.preview_service.prepared_successor_is_presentable(intent, matches_artifact) {
             return false;
         }
+        self.observe_ready_viewer_preroll()
+    }
+
+    // Consume only on the same owner turn as the Frame Store hit. The
+    // current picture still goes through normal ticketed presentation.
+    pub(crate) fn observe_prepared_raster_preroll(
+        &self,
+        intent: crate::app::preview_execution::PreviewPlaybackIntent,
+    ) -> bool {
+        if !self.app_state.borrow().is_playback_priming()
+            || self.viewer_gpu_successor_intent() != Some(intent)
+        {
+            return false;
+        }
+        self.observe_ready_viewer_preroll()
+    }
+
+    fn observe_ready_viewer_preroll(&self) -> bool {
         observe_playback_video_preroll_with_successor(
             &mut self.app_state.borrow_mut(),
             self.preview_service.as_ref(),
@@ -1382,9 +1409,31 @@ impl AppUiHost {
         self.preferences.video_scopes
     }
 
+    pub(super) fn refresh_extensions(
+        &mut self,
+        monitor: &super::extensions::Monitor,
+        panels: &mut super::extensions::web::Panels,
+        bounds: Rect,
+    ) -> bool {
+        if !monitor.apply() {
+            return false;
+        }
+        self.root.retire_extension_requests();
+        panels.clear();
+        self.mark_dirty();
+        self.refresh_if_dirty(bounds);
+        true
+    }
+
     /// Mark the root as needing a model refresh from `AppState`.
     pub fn mark_dirty(&self) {
-        self.ui_dirty.set(true);
+        if self.model_refresh.get() != ModelRefresh::Forced {
+            self.model_refresh.set(ModelRefresh::Requested);
+        }
+    }
+
+    fn force_model_refresh(&self) {
+        self.model_refresh.set(ModelRefresh::Forced);
     }
 
     /// Update the desktop system theme used by `ThemePreference::System`.
@@ -1405,20 +1454,28 @@ impl AppUiHost {
         true
     }
 
-    /// Whether the existing visible UI projection needs a refresh before paint.
+    /// Whether any projection work is outstanding, including a deferred rebuild.
     /// GPU capacity release and ticketless preparation are not visual changes.
     pub(crate) fn has_pending_ui_refresh(&self) -> bool {
-        self.ui_dirty.get() || self.preview_dirty.get()
+        self.model_refresh.get() != ModelRefresh::Clean || self.preview_dirty.get()
+    }
+
+    /// Only schedule a redraw for work that can make progress. Preview
+    /// delivery stays independent of a gesture deferring widget replacement.
+    pub(crate) fn needs_ui_redraw(&self) -> bool {
+        self.has_pending_ui_refresh()
+            && (self.preview_dirty.get()
+                || self.model_refresh.get() != ModelRefresh::Deferred
+                || !self.has_transient_interaction())
     }
 
     /// Refresh the root widget models when editor state changed.
     pub fn refresh_if_dirty(&mut self, bounds: Rect) {
-        let full_refresh = self.ui_dirty.replace(false);
-        let force_model_refresh = self.force_model_refresh.replace(false);
+        let refresh = self.model_refresh.replace(ModelRefresh::Clean);
         let preview_refresh = self.preview_dirty.replace(false);
         let next_mode = mode_for_app_state(&self.app_state.borrow());
         let mode_changed = next_mode != self.mode;
-        if !full_refresh && !mode_changed {
+        if refresh == ModelRefresh::Clean && !mode_changed {
             if preview_refresh && self.mode == AppUiMode::Workspace {
                 self.refresh_preview_state_without_rebuild();
                 self.sync_playback_feedback_from_viewer();
@@ -1429,7 +1486,7 @@ impl AppUiHost {
         // validation of the author owner it is allowed to edit.
         if let Err(error) = self.root.synchronize_resource_draft(&self.app_state.borrow()) {
             tracing::warn!(%error, "failed to refresh resource asset catalog before input deferral");
-            self.ui_dirty.set(true);
+            self.mark_dirty();
         }
         let stale_parameter_gesture = {
             let state = self.app_state.borrow();
@@ -1443,10 +1500,10 @@ impl AppUiHost {
         let next_mode = mode_for_app_state(&self.app_state.borrow());
         if next_mode == self.mode
             && !stale_parameter_gesture
-            && !force_model_refresh
+            && refresh != ModelRefresh::Forced
             && widget_tree_has_transient_interaction(self.active_root())
         {
-            self.ui_dirty.set(true);
+            self.model_refresh.set(ModelRefresh::Deferred);
             // Retain input widgets without retaining an obsolete author picture.
             // Full author dirtiness requires the same current Preview projection
             // even when no separate media-worker repaint was requested.
@@ -1482,7 +1539,7 @@ impl AppUiHost {
             && let Err(error) = self.app_state.borrow_mut().finish_parameter_gesture()
         {
             tracing::warn!(%error, "failed to seal parameter gesture before model replacement");
-            self.ui_dirty.set(true);
+            self.mark_dirty();
             return;
         }
         // The renewed widget tree owns a new canvas paint slot.
@@ -1619,6 +1676,34 @@ impl AppUiHost {
         }
         let (project_close_changed, quit_requested) = self.poll_quiescing_project_close();
         let clap_port_presets_changed = self.poll_clap_port_preset_query();
+        // Report at most one completed publication per poll. Leave the other
+        // slot occupied until its status can be delivered.
+        let publication = self
+            .root
+            .poll_extension_save()
+            .map(|result| ("status-extension-saved", result))
+            .or_else(|| {
+                self.root
+                    .poll_extension_copy()
+                    .map(|result| ("status-extension-copied", result))
+            });
+        if let Some((success, result)) = publication {
+            self.app_state.borrow_mut().set_status_hint(
+                AppMessage::new(result.err().unwrap_or(success)),
+                result.is_err(),
+            );
+        }
+        let outcome = self.root.poll_extension_job(&self.app_state.borrow());
+        let extension_changed = outcome.unwrap_or_else(|error| {
+            // A runtime fault can replace the provider and invalidate menu
+            // actions without changing the project's author generation.
+            self.force_model_refresh();
+            self.app_state.borrow_mut().set_status_hint(
+                AppMessage::new("status-shell-action-failed").with_text("err", error.to_string()),
+                true,
+            );
+            true
+        });
         // A quiescing Project remains readable for UI projection, but no
         // Project-scoped worker result may commit while its Session admission
         // is frozen. Final close invalidates their generations in one place.
@@ -1662,6 +1747,8 @@ impl AppUiHost {
             self.preview_dirty.set(true);
         }
         let full_model_changed = resource_inspection_changed
+            || extension_changed
+            || publication.is_some()
             || clap_port_presets_changed
             || audio_input_observations_changed
             || native_audio_catalog_changed
@@ -1992,14 +2079,78 @@ impl AppUiHost {
     ) -> AppUiShellCommands {
         let mut commands = AppUiShellCommands::default();
         let window_mode = self.mode;
-        let actions = pending_actions.take_all();
+        let mut actions = pending_actions.take_all();
+        if self.mode == AppUiMode::Workspace && !actions.is_empty() {
+            let state = self.app_state.borrow();
+            actions.retain_mut(|a| super::extensions::shortcuts::bind(a, &state));
+        }
         if actions.is_empty() {
             self.refresh_if_dirty(bounds);
             return commands;
         }
 
         let mut needs_layout = false;
-        for action in actions {
+        let mut actions = actions
+            .into_iter()
+            .map(|action| (action, None))
+            .collect::<std::collections::VecDeque<_>>();
+        let mut clip_menu = None;
+        while let Some((action, recorded)) = actions.pop_front() {
+            // Selection rebuilds the dock. Open only on the resulting model,
+            // and never let a later queued input inherit this right click.
+            let action = if let Some(request) = super::clip_menu::Request::decode(&action) {
+                let Ok(request) = request else { continue };
+                if self.mode != AppUiMode::Workspace
+                    || !actions.is_empty()
+                    || !self.root.clip_menu_current(&request, &self.app_state.borrow())
+                {
+                    continue;
+                }
+                let select = request.select();
+                clip_menu = Some(request);
+                select
+            } else {
+                action
+            };
+            if self.mode == AppUiMode::Workspace && super::extensions::is_request(&action) {
+                let result =
+                    self.root.extension_request(&action, &self.app_state.borrow(), platform);
+                match result {
+                    Ok(super::shell::ExtensionDispatch::Refresh(steps)) => {
+                        for step in steps.into_iter().rev() {
+                            actions.push_front((step, None));
+                        }
+                        self.force_model_refresh();
+                    }
+                    Ok(super::shell::ExtensionDispatch::Record(steps, intent)) => {
+                        // Only the final authoring action owns this public
+                        // intent, even when focus/workspace actions precede it.
+                        let mut intent = Some(intent);
+                        for step in steps.into_iter().rev() {
+                            actions.push_front((step, intent.take()));
+                        }
+                        self.force_model_refresh();
+                    }
+                    Ok(super::shell::ExtensionDispatch::Local) => {}
+                    Ok(super::shell::ExtensionDispatch::Ignored) => continue,
+                    // A queued click on an old bitmap must not rebuild the
+                    // workbench and discard edits in the replacement form.
+                    Err(error) if error.is::<super::extensions::InactivePanelControl>() => {
+                        tracing::debug!("inactive extension panel input ignored");
+                        continue;
+                    }
+                    Err(error) => {
+                        self.app_state.borrow_mut().set_status_hint(
+                            AppMessage::new("status-shell-action-failed")
+                                .with_text("err", error.to_string()),
+                            true,
+                        );
+                    }
+                }
+                self.mark_dirty();
+                needs_layout = true;
+                continue;
+            }
             if self.take_pending_close_response(&mut commands, &action) {
                 if commands.quit {
                     return commands;
@@ -2151,6 +2302,9 @@ impl AppUiHost {
                 }
                 Ok(None) => {
                     self.persist_root_workspace_change(workspace_before);
+                    // Shell actions can mount a previously closed extension
+                    // without rebuilding the authoring models.
+                    self.root.refresh_extension_cursor(&self.app_state.borrow(), true);
                     needs_layout = true;
                     continue;
                 }
@@ -2207,17 +2361,59 @@ impl AppUiHost {
                 .map(mondrian_editor_state::AuthoringSession::author_generation);
             let lightweight_transport_refresh =
                 action_prefers_transport_refresh_without_preview(&action);
-            if let Err(err) = self.dispatch_editor_action(action) {
-                tracing::warn!("custom UI action failed: {err}");
-                if parameter_gesture {
-                    self.force_model_refresh.set(true);
-                    self.mark_dirty();
+            use super::extensions::macro_recording::{GestureEvent, Intent, RecordedEdit};
+            let recording = self.root.recording_macro();
+            let recorded = recorded.or_else(|| {
+                if recording {
+                    RecordedEdit::editor_action(&action, &self.app_state.borrow())
+                        .map(Intent::Replay)
+                } else {
+                    None
+                }
+            });
+            let gesture = if recording {
+                parameter_gesture_action
+                    .as_ref()
+                    .and_then(|action| GestureEvent::from_action(action, &self.app_state.borrow()))
+            } else {
+                None
+            };
+            // External effects are deliberately absent from generated source.
+            let unsupported = matches!(
+                &action,
+                Action::SaveProject
+                    | Action::SaveProjectAs(_)
+                    | Action::ImportMedia(_)
+                    | Action::Copy
+                    | Action::Cut
+                    | Action::Paste
+            );
+            match self.dispatch_editor_action(action) {
+                Ok(()) if recording => {
+                    let state = self.app_state.borrow();
+                    let changed = state
+                        .authoring
+                        .as_ref()
+                        .map(mondrian_editor_state::AuthoringSession::author_generation)
+                        != generation_before;
+                    if let Some(event) = gesture {
+                        self.root.observe_macro_gesture(event, &state, changed);
+                    } else {
+                        self.root.observe_macro_action(recorded, &state, changed, unsupported);
+                    }
+                }
+                Ok(()) => {}
+                Err(err) => {
+                    clip_menu = None;
+                    tracing::warn!("custom UI action failed: {err}");
+                    if parameter_gesture {
+                        self.force_model_refresh();
+                    }
                 }
             }
             if begins_parameter_gesture && !self.app_state.borrow().parameter_gesture_is_current() {
                 // A rejected start still owns a locally captured stale control.
-                self.force_model_refresh.set(true);
-                self.mark_dirty();
+                self.force_model_refresh();
             }
             let transport_intent = self.app_state.borrow().preview_transport_intent();
             self.preview_service.synchronize_transport_intent(transport_intent);
@@ -2241,6 +2437,11 @@ impl AppUiHost {
         self.refresh_if_dirty(bounds);
         if needs_layout && self.mode == window_mode {
             TreeWalker::layout(self.active_root_mut(), bounds);
+            if let Some(request) = clip_menu
+                && self.model_refresh.get() == ModelRefresh::Clean
+            {
+                self.root.show_clip_menu(request, &self.app_state.borrow());
+            }
         }
         commands
     }
@@ -2340,7 +2541,9 @@ impl AppUiHost {
         if self.mode != AppUiMode::Workspace {
             return;
         }
-        if self.root.sync_custom_workspace_layout_from_dock() {
+        if self.root.sync_custom_workspace_layout_from_dock()
+            || self.preferences.floating_tools != self.root.floating_layouts()
+        {
             self.persist_workspace_preferences_from_root();
         }
     }
@@ -2348,6 +2551,7 @@ impl AppUiHost {
     fn persist_root_workspace_change(&mut self, previous: WorkspacePreset) {
         let current = self.root.workspace_preset();
         if current != previous
+            || self.preferences.floating_tools != self.root.floating_layouts()
             || self.preferences.custom_workspace_layout
                 != self.root.custom_workspace_layout().cloned()
         {
@@ -2358,12 +2562,15 @@ impl AppUiHost {
     fn persist_workspace_preferences_from_root(&mut self) {
         let preset = self.root.workspace_preset();
         let custom_workspace_layout = self.root.custom_workspace_layout().cloned();
+        let floating_tools = self.root.floating_layouts();
         if self.preferences.workspace_preset == preset
+            && self.preferences.floating_tools == floating_tools
             && self.preferences.custom_workspace_layout == custom_workspace_layout
         {
             return;
         }
         self.preferences.workspace_preset = preset;
+        self.preferences.floating_tools = floating_tools;
         self.preferences.custom_workspace_layout = custom_workspace_layout;
         if let Err(err) = persist_app_ui_preferences_to(&self.preferences_path, &self.preferences) {
             tracing::warn!("failed to persist app UI workspace preference: {err}");
@@ -2739,6 +2946,24 @@ impl AppUiHost {
         let Some(pending) = close_request_from_action(action) else {
             return false;
         };
+        // An issued publication outlives project edits, but normal app exit
+        // must not abandon an in-flight publication or its terminal status.
+        if pending == PendingCloseAction::QuitApp {
+            // A cancelled paste no longer owns UI state, but its OS handle
+            // must close before the desktop event loop exits.
+            let pending_io = if self.root.has_extension_save() {
+                Some("status-extension-saving")
+            } else if self.root.has_extension_copy() || super::extensions::clipboard_busy() {
+                Some("status-extension-clipboard-busy")
+            } else {
+                None
+            };
+            if let Some(message) = pending_io {
+                self.app_state.borrow_mut().set_status_hint(AppMessage::new(message), false);
+                self.mark_dirty();
+                return true;
+            }
+        }
         if self.quiescing_close_action.is_some() {
             return true;
         }
@@ -2896,6 +3121,7 @@ impl AppUiHost {
     }
 
     fn begin_auxiliary_services_shutdown(&mut self) {
+        self.root.cancel_extension_job();
         self.waveform_service.begin_shutdown();
         self.asset_thumbnails.begin_shutdown();
         self.audio_device_catalog.begin_shutdown();
@@ -3242,7 +3468,7 @@ fn apply_shortcut_rebind(
             continue;
         }
         if !overrides.iter().any(|entry| entry.id == shortcut.id) {
-            overrides.push(AppUiShortcutOverride { id: shortcut.id.to_owned(), binding: None });
+            overrides.push(AppUiShortcutOverride { id: shortcut.id.to_string(), binding: None });
         }
     }
 

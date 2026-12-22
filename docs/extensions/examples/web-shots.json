@@ -1,0 +1,26 @@
+{
+  "api": 1,
+  "id": "studio.web-shots",
+  "revision": 2,
+  "optional_permissions": ["metadata"],
+  "commands": [
+    {"id": "halve", "title": "Review half scale", "multiple": true, "preview": true,
+     "steps": [{"adjust": {"scale": [0.5, 0.5]}}]},
+    {"id": "apply", "title": "Import shot settings…", "multiple": true, "preview": true,
+     "steps": [{"import": ["scale", "opacity"]}]}
+  ],
+  "windows": [{
+    "id": "shots", "dock": true, "title": "Shot settings", "menus": ["window"],
+    "buttons": ["halve", "apply"],
+    "web": {
+      "reads": ["timeline_start", "duration", "scale"],
+      "html": "<main><button data-command='halve'></button><button data-command='apply'></button><output data-selection=''></output></main>",
+      "css": "body{margin:0;padding:10px}main{display:grid;gap:8px}button{height:36px;border:0;border-radius:5px}output{font-size:12px;line-height:1.6}"
+    }
+  }],
+  "translations": [{"target": "studio.web-shots", "locale": "zh-CN", "labels": [
+    {"key":"shots","text":"镜头整理"},
+    {"key":"halve","text":"预览缩小一半"},
+    {"key":"apply","text":"导入镜头设置…"}
+  ]}]
+}

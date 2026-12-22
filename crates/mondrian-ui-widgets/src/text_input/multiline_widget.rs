@@ -152,6 +152,19 @@ impl MultilineTextInput {
         self
     }
 
+    /// Update the accessible placeholder without disturbing the editing state.
+    pub fn set_placeholder(&mut self, placeholder: impl Into<String>) {
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            self.invalidate_cache();
+        }
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.composition.is_active()
+    }
+
     pub fn text(&self) -> &str {
         self.edit.text()
     }
@@ -1054,6 +1067,24 @@ impl Widget for MultilineTextInput {
                 result
             }
 
+            UiEvent::SetTextSelection { anchor, focus }
+                if self.focused && !self.composition.is_active() && !self.mouse_down =>
+            {
+                let anchor_pos = self.edit.byte_to_position(*anchor);
+                let focus_pos = self.edit.byte_to_position(*focus);
+                if self.edit.position_to_byte(anchor_pos) != *anchor
+                    || self.edit.position_to_byte(focus_pos) != *focus
+                {
+                    return EventResult::Ignored;
+                }
+                self.edit.move_to(anchor_pos, false);
+                self.edit.move_to(focus_pos, anchor_pos != focus_pos);
+                self.invalidate_cache();
+                self.scroll_to_cursor();
+                self.refresh_ime(ctx);
+                ctx.request_repaint();
+                EventResult::Handled
+            }
             // ── Text input ──
             UiEvent::TextInput(ch) if self.focused && !self.read_only => {
                 let before_text = self.edit.text().to_string();
@@ -1262,6 +1293,35 @@ impl Widget for MultilineTextInput {
                 })
                 .with_value(AccessibilityValue::Text(self.edit.text().to_string())),
         )
+    }
+
+    fn accessibility_text(&self) -> Option<mondrian_ui_core::widget::AccessibilityText> {
+        let focus = self.edit.position_to_byte(self.edit.cursor());
+        let anchor =
+            self.edit.history_anchor().map_or(focus, |pos| self.edit.position_to_byte(pos));
+        let rows = match self.wrap_mode {
+            LineLayoutMode::NoWrap => super::edit::logical_text_runs(self.edit.text()),
+            LineLayoutMode::WrapToWidth(_) => self
+                .get_geometry()
+                .visual_lines
+                .iter()
+                .map(|row| {
+                    let start = self
+                        .edit
+                        .position_to_byte(TextPosition::new(row.logical_line, row.start_column));
+                    let mut end = self
+                        .edit
+                        .position_to_byte(TextPosition::new(row.logical_line, row.end_column));
+                    if row.logical_line + 1 < self.edit.line_count()
+                        && end == self.edit.line_byte_range(row.logical_line).end
+                    {
+                        end += 1; // The hard line break belongs to the final visual row.
+                    }
+                    start..end
+                })
+                .collect(),
+        };
+        super::edit::accessibility_text(self.edit.text(), rows, anchor, focus)
     }
 
     fn accessibility_bounds(&self) -> Option<Rect> {

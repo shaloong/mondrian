@@ -72,6 +72,7 @@ impl AppUiInitialWindowCandidate {
         if session.role == AppUiWindowRole::Workspace {
             encoder.draw_rect(b, theme.colors.background, 0.0);
         }
+        session.frame_renderer.sync_web_panels(device, queue, &session.web_panels);
         host.update_selected_openfx_overlay(&theme, pixels_per_point);
         if !session.frame_renderer.sync_openfx_overlay_texture(
             device,

@@ -418,6 +418,7 @@ impl EventRouter {
                         | UiEvent::KeyUp { .. }
                         | UiEvent::TextInput(_)
                         | UiEvent::SetNumericValue(_)
+                        | UiEvent::SetTextSelection { .. }
                         | UiEvent::ImePreedit(_)
                         | UiEvent::ImeCommit(_)
                         | UiEvent::ImeCancel

@@ -149,7 +149,7 @@ fn valid_transport_seek(state: &AppState, position: FramePosition) -> bool {
         .is_some_and(|position| position.frame >= 0)
 }
 
-fn has_timeline_selection(state: &AppState) -> bool {
+pub(super) fn has_timeline_selection(state: &AppState) -> bool {
     !state.selection.selected_clips.is_empty()
         || !state.selection.selected_track_ids.is_empty()
         || state.selection.selected_video_transition.is_some()

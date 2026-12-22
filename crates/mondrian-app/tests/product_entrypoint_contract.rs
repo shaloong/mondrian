@@ -122,7 +122,10 @@ fn product_ci_contract_is_complete(workflow: &serde_json::Value) -> bool {
         return false;
     };
     [
-        ("cargo test -p mondrian-app --all-targets -j1", None),
+        (
+            "python scripts/cargo_test.py -p mondrian-app --all-targets -j1",
+            None,
+        ),
         (
             "cargo build -p mondrian-app --features validation --bin mondrian-golden -j1",
             Some("runner.os == 'Windows'"),
@@ -173,14 +176,17 @@ fn product_ci_contract_rejects_partial_conditional_and_incremental_routes() {
         .position(|step| {
             step["run"]
                 .as_str()
-                .is_some_and(|run| run.starts_with("cargo test -p mondrian-app"))
+                .is_some_and(|run| run.starts_with("python scripts/cargo_test.py -p mondrian-app"))
         })
         .expect("actual App test step");
     for (key, value) in [
-        ("run", "cargo test -p mondrian-app --lib -j1"),
         (
             "run",
-            "cargo test -p mondrian-app --all-targets -j1 -- --exact smoke",
+            "python scripts/cargo_test.py -p mondrian-app --lib -j1",
+        ),
+        (
+            "run",
+            "python scripts/cargo_test.py -p mondrian-app --all-targets -j1 -- --exact smoke",
         ),
         ("if", "runner.os == 'Windows'"),
     ] {

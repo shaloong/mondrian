@@ -1,0 +1,45 @@
+{
+  "api": 1,
+  "id": "studio.language-fr",
+  "revision": 1,
+  "languages": [
+    {
+      "locale": "fr-FR",
+      "name": "Français · démo",
+      "messages": [
+        {
+          "key": "menu-file",
+          "text": "Fichier"
+        },
+        {
+          "key": "menu-edit",
+          "text": "Édition"
+        },
+        {
+          "key": "menu-view",
+          "text": "Affichage"
+        },
+        {
+          "key": "menu-graphics",
+          "text": "Graphiques"
+        },
+        {
+          "key": "menu-window",
+          "text": "Fenêtre"
+        },
+        {
+          "key": "menu-help",
+          "text": "Aide"
+        },
+        {
+          "key": "menu-reload-extensions",
+          "text": "Recharger les extensions"
+        },
+        {
+          "key": "pending-close-cancel",
+          "text": "Annuler"
+        }
+      ]
+    }
+  ]
+}

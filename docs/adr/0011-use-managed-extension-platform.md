@@ -7,8 +7,9 @@ status: accepted
 ## Decision
 
 **Extension** is the product term for Mondrian's general extensibility platform.
-An Extension is an independently managed package of contributions, resources,
-and optional executable entries. A language pack is an Extension without code.
+An Extension groups contributions, resources and optional executable entries
+under one identity. The host manages installed packages and temporary runs
+through the same public contracts. A language pack is an Extension without code.
 OpenFX, VST3, and CLAP remain native-format **plugins** with their own host ABIs;
 their processing contracts do not become a general Extension ABI.
 
@@ -22,12 +23,40 @@ A JS/TS-to-native-widget mapping is not a required platform direction. The
 existing self-hosted winit/wgpu workbench remains the product shell. Browser
 engine, distribution, and embedding choices require measured qualification.
 
-Web and Rust Extensions share permission semantics and public domain interfaces,
-but may use different execution containers. Third-party executable entries
-must not load into the editor's trusted address space. Rust-to-WASM and native
-OS-sandboxed Workers are candidate containers; neither is mandated as the only
-Rust implementation. An SDK convention or supervised child process alone is
-not a security boundary.
+### Amendment 2026-12-21 — Runtime Providers and temporary Extensions
+
+Users should be able to automate an edit without installing a browser, and
+authors should be able to add a language without changing the editor. Separate
+source language, execution environment, UI surface and installation lifetime.
+
+- Ship declarative contributions, a language-neutral Wasm execution contract
+  and lightweight JavaScript for automation. Rust and C/C++ can target the
+  same qualified Wasm ABI. Offer Web UI and Python as optional shared
+  components. The first public Runtime Provider implementation is Web UI.
+  A browser is required only for contributions that use it.
+- Treat a single-file script as a temporary Extension. The workbench can run
+  it directly and save it as a reusable command or package. Recorded macros,
+  AI-generated scripts and handwritten code use the same public actions,
+  authorization, review and Undo path. Saving code conveys no grants.
+- A **Runtime Provider** is a public contribution open to official and
+  third-party authors. Providing a runtime requires a distinct high-risk
+  grant. Prompt for third-party providers. Host policy may preapprove a
+  verified official provider and omit only that warning. Permission grants
+  stay with their respective owners. The host owns launch,
+  isolation, caller identity, the permission broker and termination.
+- Both kinds of provider may use native machine code in separate OS-sandboxed
+  Workers. No third-party code loads into the editor's trusted address space.
+  Keep the same containment requirements for official providers running
+  untrusted code. Qualify each platform before enabling the corresponding
+  execution path. Reject unavailable isolation without an unrestricted fallback.
+
+This amendment expands the original Web/Rust scope and retains the isolation
+requirement. A privileged provider can see code and data entrusted to it,
+so its identity matters even inside a sandbox. A single consent dialog cannot
+enforce separate guest grants. Unrestricted local execution would require a
+separate decision and separate consent. It is outside this authorization.
+
+### Host and domain authority
 
 Mondrian owns the permission broker. Granted operations execute without repeated
 prompts. Denied, revoked, or out-of-scope operations fail with structured errors
@@ -51,20 +80,25 @@ Clip Content is admitted. This decision does not open the current closed enum.
 
 ## Delivery and consequences
 
-- Complete the intended audio/video plugin-host scope before implementing the
-  general Extension platform. This decision authorizes documentation and future
-  boundaries, not a concurrent runtime/SDK rollout.
-- The platform remains Alpha for a substantial initial period. APIs may change
-  with explicit compatibility diagnostics; stable APIs are introduced by surface
-  after validation. Existing native identities and saved projects are not
-  silently renamed or reinterpreted.
+- Preserve the audio/video plugin-host prerequisite and its qualification
+  evidence. The [implementation plan](../extensions/implementation-plan.md)
+  tracks implemented capabilities, production qualification and remaining release gates.
+- Product maturity and API stability are distinct from delivery quality.
+  Every supported extension surface must meet production requirements for
+  correctness, security, responsiveness, resource ownership, failure recovery,
+  platform compatibility, and maintainability. Experimental API revisions
+  require explicit compatibility diagnostics. Stable public contracts are
+  established by surface after qualification. Existing native identities and
+  saved projects retain their domain semantics.
 - Source API, module, directory, example and developer-tool names use Extension
   or the domain-specific External term. Existing source names alone do not
   justify aliases or retained paths. Actual project wire values and authored
   identities are preserved and tested separately from source compatibility.
 - Real isolation, permission mediation, developer SDKs, and their failure paths
-  belong in the first executable Extension release. Marketplace, signing,
-  browser choice, and exact package/schema details are separate follow-up work.
+  belong in the first executable Extension release. Public marketplace
+  distribution, release signing and future schema versions have separate
+  delivery gates. Package signatures and qualified browser choices
+  are already part of the local platform.
 - User-installed external companion applications retain their own OS authority.
   Connecting or launching one is explicit; a host-managed child must retain its
   sandbox restrictions. Their trust boundaries must be visible to the user.

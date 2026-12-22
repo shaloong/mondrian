@@ -131,6 +131,17 @@ impl CpuPlaybackCost {
 }
 
 impl<O: Clone> PreviewProductionRuntime<O> {
+    // One CPU execution slot, two distinct destinations. A speculative
+    // raster can serve a later demand only through the reusable frame store.
+    // A single-use raster belongs to the original presentation candidate.
+    pub(super) fn paces_cpu_output(&self, target: PreviewCpuOutputTarget, reusable: bool) -> bool {
+        if self.viewer_cpu_fallback_active.get() {
+            target == PreviewCpuOutputTarget::Raster && reusable
+        } else {
+            target == PreviewCpuOutputTarget::WorkingGpu
+        }
+    }
+
     pub(super) fn awaiting_first_cpu_successor(
         &self,
         attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
@@ -148,7 +159,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
         last_us: u64,
     ) {
-        if attempt.target != PreviewCpuOutputTarget::WorkingGpu {
+        if !self.paces_cpu_output(attempt.target, attempt.reusable) {
             return;
         }
         let measured = CpuPlaybackTarget::from_attempt(attempt);
@@ -174,7 +185,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
         elapsed_us: u64,
     ) {
-        if attempt.speculative || attempt.target != PreviewCpuOutputTarget::WorkingGpu {
+        if attempt.speculative || !self.paces_cpu_output(attempt.target, attempt.reusable) {
             return;
         }
         let expired = CpuPlaybackTarget::from_attempt(attempt);
@@ -218,12 +229,25 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let transport = snapshot.transport();
         let current = transport.current_frame();
         let priming = output.is_none() && transport.priming_forward();
-        let steady = if priming || transport.recovering_forward() {
+        let recovering = transport.recovering_forward();
+        let steady = if priming || recovering {
             None
         } else {
             let period = app_duration_us(transport.steady_frame_period()?);
-            Some((period, cost.offset(current, period)?))
+            cost.offset(current, period).map(|distance| (period, distance))
         };
+        // A display raster is collected on the next window turn. Even a fast
+        // worker can miss every demand when drawing takes longer than a frame.
+        // Use the engine's recovery state, or a gap in current work, to warm
+        // one reusable frame. Never infer delivery from worker timing.
+        let raster_recovery = self.viewer_cpu_fallback_active.get()
+            && (recovering
+                || (transport.demand().is_some()
+                    && current.saturating_sub(cost.measured.intent.frame)
+                        >= WINDOW_CPU_LOOKAHEAD as i64));
+        if !priming && !recovering && !raster_recovery && steady.is_none() {
+            return None;
+        }
         let authoring = snapshot.authoring()?;
         let sequence = authoring.active_sequence()?;
         let target = CpuPlaybackTarget {
@@ -257,6 +281,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             let (offset, owner, completed) = self.pending_cpu_target(target, 1)?;
             return (offset == 1 && completed && owner == cost.measured)
                 .then_some(CpuLookahead::Prefer(1));
+        }
+        if raster_recovery
+            && target.same_playback(cost.measured)
+            && (steady.is_none() || !target.same_run(cost.measured))
+        {
+            let lead = WINDOW_CPU_LOOKAHEAD;
+            if let Some((offset, _, _)) = self.pending_cpu_target(target, span.min(lead)) {
+                return Some(CpuLookahead::Retain(offset));
+            }
+            return (output.is_none() && span > lead).then_some(CpuLookahead::Prefer(lead));
         }
         let Some((period_us, distance)) = steady else {
             return self.recovering_cpu_lookahead(target, cost, span);
@@ -321,7 +355,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let owner = pending.as_ref()?;
         if owner.deferred_stop.is_some()
             || !owner.attempt.speculative
-            || owner.attempt.target != PreviewCpuOutputTarget::WorkingGpu
+            || !self.paces_cpu_output(owner.attempt.target, owner.attempt.reusable)
         {
             return None;
         }

@@ -757,17 +757,16 @@ enum AppUiWindowRole {
 enum AppUiUserEvent {
     #[cfg(target_os = "macos")]
     NativeAction,
+    ExtensionInventory,
     PreviewWork,
     ViewerGpuCompletion,
     ViewerBackendPreparation,
     Surface {
         surface_generation: u64,
     },
-    #[cfg(target_os = "macos")]
     Accessibility(accesskit_winit::Event),
 }
 
-#[cfg(target_os = "macos")]
 impl From<accesskit_winit::Event> for AppUiUserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility(event)
@@ -1875,11 +1874,8 @@ struct AppUiWindowSession {
     surface_generation_id: AppUiSurfaceGenerationId,
     role: AppUiWindowRole,
     workspace_placement: WorkspaceWindowPlacement,
-    #[cfg(target_os = "macos")]
-    accessibility: Option<super::accessibility::MacAccessibility>,
-    #[cfg(target_os = "macos")]
-    accessibility_proxy: Option<winit::event_loop::EventLoopProxy<AppUiUserEvent>>,
-    viewer_backend_event_proxy: Option<winit::event_loop::EventLoopProxy<AppUiUserEvent>>,
+    accessibility: Option<super::accessibility::WindowAccessibility>,
+    event_loop_proxy: Option<winit::event_loop::EventLoopProxy<AppUiUserEvent>>,
     window: Arc<winit::window::Window>,
     surface: Arc<wgpu::Surface<'static>>,
     surface_acquisition: Option<SurfaceAcquisition>,
@@ -1895,6 +1891,7 @@ struct AppUiWindowSession {
     color_engine: mondrian_core::ColorEngine,
     display_management_policy: mondrian_core::color_models::DisplayManagementPolicy,
     frame_renderer: AppUiFrameRenderer,
+    web_panels: super::extensions::web::Panels,
     renderer_device: wgpu::Device,
     renderer_queue: wgpu::Queue,
     viewer_gpu_execution: ViewerGpuDeviceGenerationMember<ViewerGpuExecutionRuntime>,
@@ -1931,17 +1928,16 @@ struct AppUiWindowSession {
     playback_thread_scheduling: mondrian_platform::PlaybackThreadScheduling,
 }
 
-#[cfg(target_os = "macos")]
-fn attach_mac_accessibility(
+fn attach_window_accessibility(
     session: &mut AppUiWindowSession,
     event_loop: &winit::event_loop::ActiveEventLoop,
 ) {
     let proxy = session
-        .accessibility_proxy
+        .event_loop_proxy
         .as_ref()
-        .expect("active macOS window has an accessibility event proxy")
+        .expect("active window has an accessibility event proxy")
         .clone();
-    session.accessibility = Some(super::accessibility::MacAccessibility::new(
+    session.accessibility = Some(super::accessibility::WindowAccessibility::new(
         event_loop,
         &session.window,
         proxy,
@@ -2555,11 +2551,6 @@ fn publish_initial_window_candidate(
             session.config.width,
             session.config.height
         );
-        #[cfg(not(target_os = "macos"))]
-        {
-            session.window.set_visible(true);
-            session.window.request_redraw();
-        }
         Ok::<_, String>(())
     }))
     .map_err(|payload| {
@@ -2771,12 +2762,8 @@ fn reopen_window_surface_and_device(
             Ok::<_, Box<dyn std::error::Error>>(sealed)
         },
     )?;
-    session.viewer_backend_event_proxy = retired_session.viewer_backend_event_proxy.take();
-    #[cfg(target_os = "macos")]
-    {
-        session.accessibility_proxy = retired_session.accessibility_proxy.take();
-        attach_mac_accessibility(session, elwt);
-    }
+    session.event_loop_proxy = retired_session.event_loop_proxy.take();
+    attach_window_accessibility(session, elwt);
     session.window.set_visible(true);
     session.window.request_redraw();
     *device = next_device;
@@ -2948,6 +2935,9 @@ fn advance_surface_device_reopen_validation(
 
 /// Run the app UI Mondrian editor window.
 pub fn run_app_ui() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = super::extensions::reload() {
+        tracing::warn!(%error, "extensions unavailable, starting with built-ins");
+    }
     use super::preferences_store::{app_ui_preferences_path, load_app_ui_preferences_from};
     let path = app_ui_preferences_path();
     let preferences = load_app_ui_preferences_from(&path);
@@ -3435,6 +3425,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
     // Native Window/Surface creation must run while winit owns its callback.
     // macOS can emit focus/resize events as soon as a Window is constructed.
     let preview_work_event_proxy = event_loop.create_proxy();
+    let mut extension_monitor = None;
+    let mut shortcut_snapshot = super::extensions::shortcuts::token();
     let mut initial_candidate: Option<AppUiInitialWindowCandidate> = None;
     let mut startup_failure: Option<AppUiPreActiveWindowStartupFailure> = None;
     let mut publication_failure: Option<String> = None;
@@ -3487,6 +3479,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
             };
             // Install the activated native owner before any fallible Host publication.
             initial_candidate = Some(candidate);
+            let inventory_proxy = preview_work_event_proxy.clone();
+            extension_monitor = super::extensions::Monitor::start(move || {
+                inventory_proxy.send_event(AppUiUserEvent::ExtensionInventory).is_ok()
+            }).unwrap_or_else(|error| {
+                tracing::warn!(%error, "automatic extension reload unavailable; reload manually");
+                None
+            });
             #[cfg(feature = "validation")]
             if question_validation.is_some() {
                 host.root_mut().focus_panel(PanelKind::Inspector);
@@ -3514,26 +3513,28 @@ fn run_app_ui_with_initial_state_on_event_loop(
             ..
         } = candidate;
         let dispatch_action = |action| pending_actions.push(action);
-        session.viewer_backend_event_proxy.get_or_insert_with(|| preview_work_event_proxy.clone());
+        session.event_loop_proxy.get_or_insert_with(|| preview_work_event_proxy.clone());
 
-        #[cfg(target_os = "macos")]
+        if session.accessibility.is_none() {
+            attach_window_accessibility(session, elwt);
+            session.window.set_visible(true);
+            session.window.request_redraw();
+        }
+        if let Event::WindowEvent { window_id, event } = &event
+            && *window_id == session.window.id()
+            && let Some(accessibility) = &mut session.accessibility
         {
-            if session.accessibility.is_none() {
-                session.accessibility_proxy = Some(preview_work_event_proxy.clone());
-                attach_mac_accessibility(session, elwt);
-                session.window.set_visible(true);
-                session.window.request_redraw();
-            }
-            if let Event::WindowEvent { window_id, event } = &event
-                && *window_id == session.window.id()
-                && let Some(accessibility) = &mut session.accessibility
-            {
-                accessibility.process_event(&session.window, event);
-            }
+            accessibility.process_event(&session.window, event);
         }
 
+        // Project semantics once after each event batch, or immediately for
+        // a native accessibility request. Pointer/paint bursts do not need
+        // to rebuild the same tree independently.
+        let publish_accessibility = matches!(
+            &event,
+            Event::AboutToWait | Event::UserEvent(AppUiUserEvent::Accessibility(_))
+        );
         match event {
-            #[cfg(target_os = "macos")]
             Event::UserEvent(AppUiUserEvent::Accessibility(event)) => {
                 if event.window_id == session.window.id()
                     && let Some(bridge) = &mut session.accessibility
@@ -3574,6 +3575,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     &mut host, &pending_actions, &platform, elwt,
                     instance, adapter, device, session,
                 ) {
+                    session.window.request_redraw();
+                }
+            }
+            Event::UserEvent(AppUiUserEvent::ExtensionInventory) => {
+                if let Some(monitor) = &extension_monitor
+                    && host.refresh_extensions(monitor, &mut session.web_panels, session.current_bounds.get())
+                {
                     session.window.request_redraw();
                 }
             }
@@ -3623,7 +3631,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
             Event::UserEvent(AppUiUserEvent::ViewerGpuCompletion) => {
                 if poll_viewer_heterogeneous_completion(device, session, &host)
                     == ViewerHeterogeneousCompletionPoll::TerminalChange
-                    && host.has_pending_ui_refresh()
+                    && host.needs_ui_redraw()
                 {
                     sync_window_session_role(
                         &mut host,
@@ -3706,6 +3714,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
+                        // Background faults and external reloads can replace
+                        // the snapshot between two native keyboard events.
+                        let token = super::extensions::shortcuts::token();
+                        if token != shortcut_snapshot {
+                            rebuild_global_shortcuts(&mut session.router, &host.preferences().shortcut_overrides);
+                            shortcut_snapshot = token;
+                        }
                         let plan = super::runtime::KeyboardRoutePlan::from_event(
                             &key_event, &mut session.modifiers_state,
                         );
@@ -4082,6 +4097,16 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 }
                 let focus = window_openfx_viewer_focus(&mut host, session);
                 let density = UiWindowCoordinates::from_window(&session.window).pixels_per_point();
+                let web = if host.mode() == AppUiMode::Workspace {
+                    host.root_mut().poll_web_panels(&mut session.web_panels, density)
+                } else {
+                    session.web_panels.clear();
+                    Default::default()
+                };
+                let web_actions = !web.actions.is_empty();
+                for action in web.actions {
+                    pending_actions.push(action);
+                }
                 let pointer_preempted = session.openfx_input.has_pointer_scope()
                     && window_openfx_input_is_preempted(&mut host, session, session.last_cursor);
                 let interaction = session.openfx_input.poll(&mut host, focus, density, pointer_preempted);
@@ -4099,10 +4124,10 @@ fn run_app_ui_with_initial_state_on_event_loop(
                         }
                     }
                 }
-                if interaction.repaint {
+                if interaction.repaint || web.repaint {
                     session.window.request_redraw();
                 }
-                if replayed {
+                if replayed || web_actions {
                     drain_actions_and_sync_window_session(
                         &mut host, &pending_actions, &platform, elwt,
                         instance, adapter, device, session,
@@ -4187,10 +4212,18 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 if let Some(delay) = host.native_audio_control_next_wake_delay() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + delay));
                 }
+                if !session.web_panels.is_empty() {
+                    let delay = if web.pending { 16 } else { 500 };
+                    let deadline = Instant::now() + Duration::from_millis(delay);
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), web.wake.map_or(deadline, |wake| wake.min(deadline))));
+                }
+                if host.root().has_extension_job() {
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + Duration::from_millis(16)));
+                }
                 if let Some(delay) = host.resource_inspection_next_wake_delay() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + delay));
                 }
-                if host.has_pending_ui_refresh() {
+                if host.needs_ui_redraw() {
                     session.window.request_redraw();
                 }
                 if let Some(deadline) = host.playback_next_wake_deadline() {
@@ -4252,10 +4285,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
             }
                 _ => {}
             }
-            #[cfg(target_os = "macos")]
             let session = &mut candidate.session;
-            #[cfg(target_os = "macos")]
-            if let Some(accessibility) = &mut session.accessibility {
+            if publish_accessibility && let Some(accessibility) = &mut session.accessibility {
                 accessibility.update(
                     &session.window,
                     host.active_root(),
@@ -4265,6 +4296,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
             }
         })
     });
+    drop(extension_monitor);
     let Some(mut initial_candidate) = initial_candidate else {
         let mut failure = startup_failure.unwrap_or_else(|| {
             close_pre_active_native_construction(
@@ -5121,11 +5153,8 @@ impl AppUiPreparedWindowSession {
             surface_generation_id,
             role,
             workspace_placement: WorkspaceWindowPlacement::default(),
-            #[cfg(target_os = "macos")]
             accessibility: None,
-            #[cfg(target_os = "macos")]
-            accessibility_proxy: None,
-            viewer_backend_event_proxy: None,
+            event_loop_proxy: None,
             window,
             surface: Arc::new(surface),
             surface_acquisition: None,
@@ -5142,6 +5171,9 @@ impl AppUiPreparedWindowSession {
             color_engine,
             display_management_policy,
             frame_renderer,
+            web_panels: super::extensions::web::Panels::new(
+                device.limits().max_texture_dimension_2d,
+            ),
             renderer_device: device.clone(),
             renderer_queue: queue.clone(),
             viewer_gpu_execution: ViewerGpuDeviceGenerationMember::empty(),
@@ -5678,12 +5710,8 @@ fn replace_window_session(
     next_session.openfx_input.window_blur();
     session.openfx_input = std::mem::take(&mut next_session.openfx_input);
     host.cancel_live_openfx_edits();
-    session.viewer_backend_event_proxy = next_session.viewer_backend_event_proxy.take();
-    #[cfg(target_os = "macos")]
-    {
-        session.accessibility_proxy = next_session.accessibility_proxy.take();
-        attach_mac_accessibility(session, elwt);
-    }
+    session.event_loop_proxy = next_session.event_loop_proxy.take();
+    attach_window_accessibility(session, elwt);
     session.window.set_visible(true);
     session.window.request_redraw();
     drop(next_session);
@@ -6028,7 +6056,7 @@ fn resize_direction_at_point(
 }
 
 fn splitter_direction_at_cursor(host: &AppUiHost, cursor: Point) -> Option<SplitDirection> {
-    if host.mode() != AppUiMode::Workspace {
+    if host.mode() != AppUiMode::Workspace || host.root().floating_at(cursor) {
         return None;
     }
     host.root()

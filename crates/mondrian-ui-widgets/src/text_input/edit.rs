@@ -1,8 +1,12 @@
 use crate::text_metrics::{
     navigate_single_line, single_line_geometry, single_line_selection_geometry,
 };
+use mondrian_ui_core::widget::{
+    AccessibilityText, AccessibilityTextPosition, AccessibilityTextRun,
+};
 use mondrian_ui_core::{TextCaretAffinity, TextInputCaretPosition};
 use mondrian_ui_text::{SingleLineTextCaret, SingleLineTextNavigation};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 // Both editors use whitespace-delimited words and logical grapheme columns.
@@ -16,6 +20,98 @@ fn word_starts(line: &str) -> impl Iterator<Item = usize> + '_ {
         after_space = space;
         starts_word.then_some(index)
     })
+}
+
+pub(super) fn logical_text_runs(text: &str) -> Vec<Range<usize>> {
+    let mut start = 0;
+    let mut rows: Vec<_> = text
+        .split_inclusive('\n')
+        .map(|line| {
+            let end = start + line.len();
+            let range = start..end;
+            start = end;
+            range
+        })
+        .collect();
+    if text.is_empty() || text.ends_with('\n') {
+        rows.push(start..start);
+    }
+    rows
+}
+
+pub(super) fn exact_grapheme_index(text: &str, byte: usize) -> Option<usize> {
+    if byte == text.len() {
+        Some(TextEditState::grapheme_count(text))
+    } else {
+        text.grapheme_indices(true).position(|(start, _)| start == byte)
+    }
+}
+
+/// Project real editor runs without inventing glyph bounds. AccessKit stores
+/// one u8 length per selectable character; an unrepresentable cluster leaves
+/// the ordinary semantic value available rather than splitting the cluster.
+pub(super) fn accessibility_text(
+    text: &str,
+    rows: impl IntoIterator<Item = Range<usize>>,
+    anchor: usize,
+    focus: usize,
+) -> Option<AccessibilityText> {
+    let mut runs = Vec::new();
+    let mut positions = [None, None];
+    let mut words = word_starts(text).peekable();
+    let mut previous_end = 0;
+    let mut offset = 0;
+    for row in rows {
+        if row.start != previous_end {
+            return None;
+        }
+        let value = text.get(row.clone())?;
+        // AccessKit's word offsets use u8. Split a long visual row into
+        // linked runs of at most 255 graphemes without changing word or
+        // selection boundaries.
+        let lengths = value
+            .graphemes(true)
+            .map(|cluster| u8::try_from(cluster.len()).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let mut byte_start = row.start;
+        let chunks = lengths.len().div_ceil(255).max(1);
+        for chunk in 0..chunks {
+            let begin = chunk * 255;
+            let lengths = &lengths[begin..(begin + 255).min(lengths.len())];
+            let run = runs.len();
+            let mut byte = byte_start;
+            for index in 0..=lengths.len() {
+                for (position, wanted) in positions.iter_mut().zip([anchor, focus]) {
+                    if byte == wanted {
+                        *position = Some(AccessibilityTextPosition { run, character: index });
+                    }
+                }
+                if let Some(&length) = lengths.get(index) {
+                    byte += usize::from(length);
+                }
+            }
+            let mut starts = Vec::new();
+            while words.peek().is_some_and(|&index| index < offset + lengths.len()) {
+                starts.push(u8::try_from(words.next()?.checked_sub(offset)?).ok()?);
+            }
+            offset += lengths.len();
+            runs.push(AccessibilityTextRun {
+                text: text.get(byte_start..byte)?.to_owned(),
+                character_lengths: lengths.to_vec(),
+                word_starts: starts,
+                continues_line: chunk + 1 < chunks,
+            });
+            byte_start = byte;
+        }
+        if byte_start != row.end {
+            return None;
+        }
+        previous_end = row.end;
+    }
+    if previous_end != text.len() || runs.is_empty() {
+        return None;
+    }
+    Some(AccessibilityText { runs, anchor: positions[0]?, focus: positions[1]? })
 }
 
 pub(super) fn prev_word_boundary_in_line(line: &str, from: usize) -> usize {

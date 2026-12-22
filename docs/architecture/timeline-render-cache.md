@@ -75,6 +75,45 @@ skips a locked file for the rest of that pass and keeps its charge until
 removal or a confirmed miss. The budget can be exceeded while removal is
 blocked. Cache contents never enter `.mdp`.
 
+## Disk policy and maintenance
+
+The editor chooses one machine-local preview store at startup. Default roots
+are `%LOCALAPPDATA%\Mondrian\cache` on Windows, `~/Library/Caches/Mondrian` on
+macOS and `$XDG_CACHE_HOME/Mondrian/cache` on Linux (use `~/.cache` when XDG
+is absent or relative). A missing absolute root disables this optional cache.
+The working directory is never used as a fallback. Project proxy locations
+and the in-memory frame store have separate owners and budgets.
+
+Run the following commands with the editor closed. The configure example
+uses the platform default path, a 20 GiB logical budget and 2 GiB of reserved
+free space. Replace `default` with a quoted absolute directory to move future
+writes. A path change leaves the previous directory untouched.
+
+```text
+mondrian --preview-cache status
+mondrian --preview-cache configure default 20 2
+mondrian --preview-cache clear
+mondrian --preview-cache reset
+```
+
+The editor reads `preview-cache.json` under the app data directory. Configure
+and reset publish the policy atomically for the next startup. Capacity and
+reserve use whole GiB, with positive capacity and a nonnegative reserve.
+Malformed settings leave the cache unavailable until corrected or reset.
+Status reports the effective policy and compressed artifact bytes. Clear
+removes only recognized artifacts in the current versioned namespace.
+It leaves directories, the writer lock, unknown files and other versions
+alone. A running writer excludes other writers and offline cleanup, not
+read-only status. If cleanup fails it can be partial. Check status again.
+
+Writes check available space for a complete temporary sibling before
+replacement. A low-space decision skips publication without clearing the
+store. Eviction makes room for the final compressed charge before writing,
+crediting a replaced artifact once. Locked entries count toward the budget.
+Space checks are snapshots, not guarantees against other writers on the
+volume or filesystem overhead. A failed cache operation leaves ordinary
+rendering available.
+
 ## Concurrency and Preview Adapter
 
 One dedicated worker owns scanning, filesystem I/O, compression,

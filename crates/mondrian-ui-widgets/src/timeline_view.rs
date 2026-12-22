@@ -98,6 +98,8 @@ impl TimelineMetrics {
 pub type TimelineClipAction =
     dyn Fn(TimelineClipRef, &TimelineClip, TimelineClipSelectionMode) -> Option<Action>;
 
+type ClipMenuAction = dyn Fn(TimelineClipRef, Point) -> Option<Action>;
+
 /// Action factory for track selection.
 pub type TimelineTrackAction = dyn Fn(TimelineTrackRef, &TimelineTrack) -> Option<Action>;
 
@@ -839,6 +841,7 @@ pub struct TimelineView {
     horizontal_scrollbar_hover_kind: Option<TimelineScrollbarDragKind>,
     vertical_scrollbar_hover_kind: Option<TimelineScrollbarDragKind>,
     on_clip_select: Option<Box<TimelineClipAction>>,
+    on_clip_menu: Option<Box<ClipMenuAction>>,
     on_track_select: Option<Box<TimelineTrackAction>>,
     on_track_move: Option<Box<TimelineTrackMoveAction>>,
     on_track_control: Option<Box<TimelineTrackControlAction>>,
@@ -1007,6 +1010,7 @@ impl TimelineView {
             horizontal_scrollbar_hover_kind: None,
             vertical_scrollbar_hover_kind: None,
             on_clip_select: None,
+            on_clip_menu: None,
             on_track_select: None,
             on_track_move: None,
             on_track_control: None,
@@ -1157,6 +1161,51 @@ impl TimelineView {
             action(clip_ref, clip, mode).into()
         }));
         self
+    }
+
+    /// Keep focus when the same timeline is rebuilt after an editor action.
+    /// Pointer captures and popups still belong to the old view.
+    pub fn restore_keyboard_identity(&mut self, previous: &Self) {
+        self.id = previous.id;
+        self.focused = previous.focused;
+        self.focus_visible = previous.focus_visible;
+    }
+
+    /// Logical bounds of a clip on the current time scale, before viewport clipping.
+    pub fn clip_bounds(&self, hit: TimelineClipRef) -> Option<Rect> {
+        Some(self.clip_rect(hit.track_index, self.clip(hit)?))
+    }
+
+    /// Delegate right-click selection and menu opening to a host that rebuilds
+    /// the view on selection. Complete on the refreshed view with show_clip_menu.
+    pub fn on_clip_menu(
+        mut self,
+        request: impl Fn(TimelineClipRef, Point) -> Option<Action> + 'static,
+    ) -> Self {
+        self.on_clip_menu = Some(Box::new(request));
+        self
+    }
+
+    /// Open the native commands and host contributions on the selected hit clip.
+    pub fn show_clip_menu(
+        &mut self,
+        hit: TimelineClipRef,
+        position: Point,
+        extra: Vec<MenuItem>,
+    ) -> bool {
+        if !self.enabled
+            || self.hit_clip(position) != Some(hit)
+            || !self.clip(hit).is_some_and(|clip| clip.selected)
+        {
+            return false;
+        }
+        self.selected_clip = Some(hit);
+        let mut items = self.clip_context_menu_items();
+        if !extra.is_empty() {
+            items.push(MenuItem::separator());
+            items.extend(extra);
+        }
+        self.install_context_menu(position, items)
     }
 
     /// Set a dynamic track-selection action factory.
@@ -3180,15 +3229,22 @@ impl TimelineView {
         items: Vec<MenuItem>,
         ctx: &mut EventContext,
     ) -> EventResult {
-        if items.iter().all(|item| !item.is_activatable()) {
+        if !self.install_context_menu(position, items) {
             return EventResult::Ignored;
+        }
+        ctx.request_repaint();
+        EventResult::Handled
+    }
+
+    fn install_context_menu(&mut self, position: Point, items: Vec<MenuItem>) -> bool {
+        if items.iter().all(|item| !item.is_activatable()) {
+            return false;
         }
         let mut menu = ContextMenu::new(position, items)
             .with_accessible_name(self.accessible_name.as_deref().unwrap_or(""));
         menu.layout(self.bounds);
         self.context_menu = Some(menu);
-        ctx.request_repaint();
-        EventResult::Handled
+        true
     }
 
     fn route_context_menu_event(
@@ -4927,6 +4983,14 @@ impl Widget for TimelineView {
                     );
                 }
                 if let Some(clip_ref) = self.hit_clip(*position) {
+                    if let Some(request) = &self.on_clip_menu {
+                        if let Some(action) = request(clip_ref, *position) {
+                            ctx.focus.request_focus(self.id);
+                            (ctx.dispatch)(action);
+                            ctx.request_repaint();
+                        }
+                        return EventResult::Handled;
+                    }
                     let mode =
                         self.clip(clip_ref).map_or(TimelineClipSelectionMode::Replace, |clip| {
                             if clip.selected {

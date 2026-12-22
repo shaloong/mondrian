@@ -1,0 +1,24 @@
+{
+  "api": 1,
+  "id": "studio.web-transform",
+  "revision": 1,
+  "commands": [{
+    "id": "apply", "title": "Review transform", "multiple": true, "preview": true,
+    "steps": [
+      {"range": {"field": "scale", "min": 0.5, "max": 2, "steps": 150, "initial": 50}},
+      {"range": {"field": "opacity", "min": 0, "max": 1, "steps": 100, "initial": 100}}
+    ]
+  }],
+  "windows": [{
+    "id": "transform", "dock": true, "title": "Batch transform", "menus": ["window"],
+    "buttons": ["apply"],
+    "web": {
+      "html": "<main><output data-command='apply' data-field='opacity'/><input type='range' data-command='apply' data-field='opacity'/><output data-command='apply' data-field='scale'/><input type='range' data-command='apply' data-field='scale'/><button data-command='apply'/></main>",
+      "css": "body{margin:0;padding:8px}main{display:grid;gap:4px}input,button{box-sizing:border-box;margin:0;width:100%;min-width:0;height:28px}button{border:0;border-radius:4px}"
+    }
+  }],
+  "translations": [{"target":"studio.web-transform", "locale":"zh-CN", "labels":[
+    {"key":"transform", "text":"批量变换"},
+    {"key":"apply", "text":"预览变换"}
+  ]}]
+}

@@ -1,0 +1,35 @@
+{
+  "api": 1,
+  "id": "studio.review-fr",
+  "revision": 1,
+  "requires": [
+    {
+      "id": "studio.review-tools",
+      "minimum": 1
+    }
+  ],
+  "translations": [
+    {
+      "target": "studio.review-tools",
+      "locale": "fr-FR",
+      "labels": [
+        {
+          "key": "review",
+          "text": "Ouvrir l’espace de révision"
+        },
+        {
+          "key": "back",
+          "text": "Reculer de 12 images"
+        },
+        {
+          "key": "next",
+          "text": "Avancer de 12 images"
+        },
+        {
+          "key": "toolbox",
+          "text": "Outils de révision"
+        }
+      ]
+    }
+  ]
+}

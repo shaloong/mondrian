@@ -144,6 +144,7 @@ test = false
 bench = false
 
 [dependencies]
+mondrian-extension-runtime = { path = "../mondrian-extension-runtime" }
 mio = { version = "1.2.1", features = ["net", "os-poll"] }
 tiff = { version = "0.11.3", optional = true }
 mondrian-validation-launcher = { workspace = true, optional = true }
@@ -186,12 +187,14 @@ tiny-skia = "0.11"
 
 # 异步
 tokio     = { workspace = true }
+reqwest   = { workspace = true }
 # 日志
 tracing           = { workspace = true }
 # 错误
 anyhow    = { workspace = true }
 thiserror = { workspace = true }
 # 序列化
+roxmltree.workspace = true
 serde     = { workspace = true }
 serde_json = { workspace = true }
 libloading = { workspace = true }
@@ -204,7 +207,10 @@ sys-locale = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
+zip.workspace = true
 blake3 = { workspace = true }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
 jiff = { workspace = true }
 # 并发
 parking_lot = { workspace = true }
@@ -214,24 +220,25 @@ half = "2.7"
 wgpu = { workspace = true }
 winit = "0.30"
 pollster = "0.4"
+accesskit = "0.25.2"
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"] }
 
 # Enable runtime ARM SHA-2 dispatch on Apple Silicon and the assembly
 # fallback for Linux x86-64 CPUs without SHA extensions.
 [target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-accesskit = "0.25"
-accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
-
 [target.'cfg(windows)'.dependencies]
+# Preserve the official Web archive's existing codec set.
+zip = { workspace = true, features = ["aes-crypto", "bzip2", "time", "zstd"] }
 raw-window-handle = "0.6"
-windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "async-io"] }
 linux-raw-sys = "0.12"
 mio = { version = "1.2.1", features = ["os-ext"] }
 rustix = { version = "1.1.4", features = ["fs", "net", "stdio"] }
@@ -243,7 +250,6 @@ cc = "1"
 winres = "0.1"
 
 [dev-dependencies]
-accesskit = "0.25"
 exr = "1.74.2"
 fontdb = { workspace = true }
 ttf-parser = "0.25"

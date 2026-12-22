@@ -1,0 +1,33 @@
+{
+  "api": 1,
+  "id": "studio.transform",
+  "revision": 1,
+  "commands": [
+    {"id": "smaller", "multiple": true, "title": "Half", "steps": [{"adjust": {"scale": [0.5, 0.5]}}]},
+    {"id": "larger", "multiple": true, "title": "Double", "steps": [{"adjust": {"scale": [2, 2]}}]},
+    {"id": "inset", "title": "Inset and fade", "steps": [{"command": "smaller"}, {"adjust": {"opacity": 0.8}}]},
+    {"id": "review", "title": "Review inset and fade", "multiple": true, "preview": true,
+     "steps": [{"command": "inset"}]},
+    {"id": "turn", "title": "Rotate 90°", "steps": [{"adjust": {"rotation_degrees": 90}}]}
+  ],
+  "windows": [{
+    "id": "tools", "title": "Transform", "dock": true, "menus": ["window"],
+    "layout": {"column": [
+      {"value": "scale"},
+      {"row": [{"button": "smaller"}, {"button": "larger"}]},
+      {"value": "opacity"}, {"button": "inset"},
+      {"value": "rotation_degrees"}, {"button": "turn"},
+      {"button": "review"}
+    ]}
+  }],
+  "translations": [
+    {"target": "studio.transform", "locale": "zh-CN", "labels": [
+      {"key": "tools", "text": "变换工具"},
+      {"key": "smaller", "text": "缩小一半"},
+      {"key": "larger", "text": "放大一倍"},
+      {"key": "inset", "text": "缩小并淡化"},
+      {"key": "review", "text": "预览缩小并淡化"},
+      {"key": "turn", "text": "旋转 90°"}
+    ]}
+  ]
+}

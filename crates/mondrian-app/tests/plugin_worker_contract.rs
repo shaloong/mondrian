@@ -40,3 +40,36 @@ fn editor_rejects_swapped_companions_before_media_runtime_checks() {
     assert!(error.contains("mondrian-openfx-worker/"), "{error}");
     assert!(error.contains("expected mondrian-audio-worker/"), "{error}");
 }
+
+#[test]
+fn editor_rejects_a_missing_or_misplaced_extension_worker() {
+    let editor = Path::new(env!("CARGO_BIN_EXE_mondrian"));
+    let audio = Path::new(env!("CARGO_BIN_EXE_mondrian-audio-worker"));
+    let openfx = Path::new(env!("CARGO_BIN_EXE_mondrian-openfx-worker"));
+    let stage = tempfile::tempdir_in(editor.parent().unwrap()).unwrap();
+    let staged = |path: &Path| stage.path().join(path.file_name().unwrap());
+    for file in [editor, audio, openfx] {
+        std::fs::hard_link(file, staged(file)).unwrap();
+    }
+    let rejection = || {
+        let output = Command::new(staged(editor)).arg("--verify-runtime").output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let error = rejection();
+    assert!(error.contains("mondrian-extension-worker"), "{error}");
+    std::fs::hard_link(
+        audio,
+        stage.path().join(format!(
+            "mondrian-extension-worker{}",
+            std::env::consts::EXE_SUFFIX
+        )),
+    )
+    .unwrap();
+    let error = rejection();
+    assert!(error.contains("mondrian-audio-worker/"), "{error}");
+    assert!(
+        error.contains("expected mondrian-extension-worker/"),
+        "{error}"
+    );
+}

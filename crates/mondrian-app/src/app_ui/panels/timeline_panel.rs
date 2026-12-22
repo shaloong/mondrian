@@ -445,7 +445,7 @@ fn interpolation_preset_for_keyframe<T>(
 }
 
 pub(super) fn timeline_panel(model: &TimelinePanelModel, localizer: &Localizer) -> TimelineView {
-    let action_model = model.clone();
+    let action_model = std::rc::Rc::new(model.clone());
     let frame_rate = model.timeline_display.frame_rate();
     let in_out_time_base = Rational::new(frame_rate.den, frame_rate.num);
     let timeline = TimelineView::new(model.tracks.clone())
@@ -572,6 +572,13 @@ pub(super) fn timeline_panel(model: &TimelinePanelModel, localizer: &Localizer) 
     };
     let timeline = if let Some(message) = &model.empty_message {
         timeline.with_empty_message(localizer.message(message))
+    } else {
+        timeline
+    };
+    let timeline = if let Some(scope) = model.menu_scope {
+        timeline.on_clip_menu(move |hit, position| {
+            Some(scope.request(hit, action_model.clip_id(hit)?, position))
+        })
     } else {
         timeline
     };

@@ -1048,6 +1048,22 @@ impl Widget for TextInput {
                 }
                 result
             }
+            UiEvent::SetTextSelection { anchor, focus }
+                if self.focused && !self.composition.is_active() && !self.mouse_down =>
+            {
+                let Some(anchor) = edit::exact_grapheme_index(self.edit.text(), *anchor) else {
+                    return EventResult::Ignored;
+                };
+                let Some(focus) = edit::exact_grapheme_index(self.edit.text(), *focus) else {
+                    return EventResult::Ignored;
+                };
+                self.edit.move_cursor_to(anchor);
+                self.edit.move_cursor_with_selection(focus, anchor != focus);
+                self.update_scroll(metrics);
+                self.refresh_ime_area(ctx);
+                ctx.request_repaint();
+                EventResult::Handled
+            }
             // ── Text input ─────────────────────────────────────────────
             UiEvent::TextInput(ch) if self.focused => {
                 let before = self.edit.clone();
@@ -1207,6 +1223,20 @@ impl Widget for TextInput {
                     ..AccessibilityState::default()
                 })
                 .with_value(AccessibilityValue::Text(self.edit.text.clone())),
+        )
+    }
+
+    fn accessibility_text(&self) -> Option<mondrian_ui_core::widget::AccessibilityText> {
+        let focus = self.edit.grapheme_byte_idx(self.edit.cursor.grapheme_index);
+        let anchor = self
+            .edit
+            .selection_start
+            .map_or(focus, |pos| self.edit.grapheme_byte_idx(pos.grapheme_index));
+        edit::accessibility_text(
+            self.edit.text(),
+            edit::logical_text_runs(self.edit.text()),
+            anchor,
+            focus,
         )
     }
 

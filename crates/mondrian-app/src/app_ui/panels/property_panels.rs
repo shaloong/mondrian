@@ -617,6 +617,25 @@ pub(in crate::app_ui) fn inspector_panel(
             )),
     );
 
+    if let Some(actions) = &model.clip_actions {
+        let mut section = PropertySection::new(format!(
+            "{} · {}",
+            localizer.text("extension-clip-actions"),
+            actions.owner
+        ));
+        for (title, action, enabled) in &actions.buttons {
+            section.push_row(PropertyRow::new(
+                "",
+                Box::new(
+                    Button::new(title.clone())
+                        .on_click(action.clone())
+                        .enabled(*enabled && can_edit),
+                ),
+            ));
+        }
+        panel = panel.with_section(section);
+    }
+
     let timeline_time_base = model.timeline_time_base;
     let mut timing_section = PropertySection::new(localizer.text("inspector-timing"))
         .with_row(PropertyRow::new(

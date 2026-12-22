@@ -475,7 +475,10 @@ jobs:
         run: cargo clippy -p mondrian-platform-core -p mondrian-platform --all-targets -- -D warnings
 
       - name: 测试
-        run: cargo test --workspace --exclude mondrian-app
+        run: python -B scripts/test_scratch.py
+
+      - name: Test workspace libraries and integration targets
+        run: python scripts/cargo_test.py --workspace --exclude mondrian-app
 
       - name: Build official OpenFX references
         shell: python
@@ -517,7 +520,7 @@ jobs:
         # App fixtures share the process-wide definition registry and own real
         # Runtime/deadline scopes. Isolate fixtures; their explicit worker and
         # child-process concurrency remains exercised inside each test.
-        run: cargo test -p mondrian-app --all-targets -j1 -- --test-threads=1
+        run: python scripts/cargo_test.py -p mondrian-app --all-targets -j1 -- --test-threads=1
 
       # Keep compilation outside the original 180s native case budgets. These
       # select only the finite Basic correctness/lifecycle gates, not the separate
@@ -629,8 +632,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig
           bash scripts/validation/verify-linux-title-font.sh
 
+      - name: 构建扩展包校验所需的 Worker
+        run: cargo build --locked -p mondrian-extension-runtime
+
       - name: 运行完整 app 产品测试
-        run: cargo test -p mondrian-app --all-targets -- --test-threads=1
+        run: python scripts/cargo_test.py -p mondrian-app --all-targets -- --test-threads=1
 
       - name: 运行 app UI primitive/draw-command renderer 测试
         run: cargo test -p mondrian-ui-renderer -- --nocapture

@@ -589,6 +589,11 @@ pub(super) fn prepare_viewer_gpu_preview(
                     stage_lookahead(session);
                     finish_prepare!()
                 }
+                PreviewGpuFrameState::PreparedRaster(intent) => {
+                    host.observe_prepared_raster_preroll(intent);
+                    stage_lookahead(session);
+                    finish_prepare!()
+                }
                 PreviewGpuFrameState::Prepared => {
                     observe_window_viewer_gpu_preroll(session, host);
                     stage_lookahead(session);
@@ -601,6 +606,11 @@ pub(super) fn prepare_viewer_gpu_preview(
                     finish_prepare!()
                 }
             }
+        }
+        PreviewGpuFrameState::PreparedRaster(intent) => {
+            host.observe_prepared_raster_preroll(intent);
+            session.viewer_gpu_output_telemetry.record_current_skip();
+            finish_prepare!();
         }
         PreviewGpuFrameState::Prepared => {
             if preparation == ViewerGpuPreparation::Successor {
@@ -699,7 +709,7 @@ pub(super) fn prepare_viewer_gpu_preview(
         finish_prepare!();
     }
     {
-        let Some(event_proxy) = session.viewer_backend_event_proxy.clone() else {
+        let Some(event_proxy) = session.event_loop_proxy.clone() else {
             host.record_preview_gpu_output_blocker(&PreviewGpuOutputBlocker::UnsupportedFeature {
                 feature: "viewer_program_backend_preparation".to_owned(),
                 reason: "native Window preparation wake route is unavailable".to_owned(),

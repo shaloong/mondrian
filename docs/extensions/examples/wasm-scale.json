@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "studio.scale",
+  "revision": 1,
+  "commands": [{
+    "id": "reduce", "multiple": true, "title": "Review half scale", "menus": ["edit"],
+    "steps": [{"wasm": {
+      "fields": ["scale"],
+      "module": [
+        0,97,115,109,1,0,0,0,1,7,1,96,2,127,125,1,125,
+        3,2,1,0,7,13,1,9,116,114,97,110,115,102,111,114,109,0,0,
+        10,12,1,10,0,32,1,67,0,0,0,63,148,11
+      ]
+    }}]
+  }],
+  "translations": [{"target": "studio.scale", "locale": "zh-CN", "labels": [
+    {"key": "reduce", "text": "预览缩小一半"}
+  ]}]
+}

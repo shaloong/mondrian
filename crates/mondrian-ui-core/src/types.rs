@@ -453,6 +453,11 @@ pub enum UiEvent {
     TextInput(String),
     /// Numeric control value requested by a native accessibility client.
     SetNumericValue(f32),
+    /// Text selection requested by a native accessibility client, in UTF-8 byte offsets.
+    SetTextSelection {
+        anchor: usize,
+        focus: usize,
+    },
     /// IME composition preview (underlined text shown during composition)
     ImePreedit(String),
     /// IME committed text (final result of composition)

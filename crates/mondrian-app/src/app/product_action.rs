@@ -124,6 +124,9 @@ pub const CLIP_SET_RATE: &str = "set_rate";
 pub const CLIP_HOLD_FRAME: &str = "hold_frame";
 /// External action name for atomically writing stable-address Clip parameters.
 pub const CLIP_WRITE_PARAMETER_VALUES: &str = "write_parameter_values";
+/// One transaction across multiple clips on the active sequence.
+pub const CLIP_WRITE_PARAMETER_BATCH: &str = "write_parameter_batch";
+pub(crate) const MAX_ATOMIC_PARAMETER_WRITES: usize = 32;
 /// External action name for editing one numeric Clip curve by stable identity.
 pub const CLIP_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
 /// Clipboard command for one exact Clip-contained curve.
@@ -467,7 +470,7 @@ pub enum GalleryProductAction {
     ApplyShotMatch(Box<GalleryApplyShotMatchPayload>),
 }
 
-/// Closed authoring operations owned by one Timeline Clip.
+/// Closed authoring operations on Timeline Clips.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipProductAction {
     /// Change whether one Clip participates in picture or sound execution.
@@ -482,6 +485,8 @@ pub enum ClipProductAction {
     HoldFrame(ClipHoldFramePayload),
     /// Atomically write one or more persistent Clip-owned parameters.
     WriteParameterValues(Box<ClipWriteParameterValuesPayload>),
+    /// One duplicate-free group per clip. All writes share the same sequence time.
+    WriteParameterBatch(Vec<ClipWriteParameterValuesPayload>),
     /// Insert, edit, or remove one complete numeric key by stable identity.
     EditNumericCurve(Box<ClipEditNumericCurvePayload>),
     /// Copy or paste keys using the explicit focused curve target.
@@ -976,6 +981,11 @@ impl ProductAction {
                 CLIP_HOLD_FRAME => Ok(Some(Self::Clip(ClipProductAction::HoldFrame(
                     decode_payload(namespace, name, payload)?,
                 )))),
+                CLIP_WRITE_PARAMETER_BATCH => {
+                    Ok(Some(Self::Clip(ClipProductAction::WriteParameterBatch(
+                        decode_payload(namespace, name, payload)?,
+                    ))))
+                }
                 CLIP_WRITE_PARAMETER_VALUES => {
                     Ok(Some(Self::Clip(ClipProductAction::WriteParameterValues(
                         Box::new(decode_payload(namespace, name, payload)?),
@@ -1561,6 +1571,11 @@ impl ProductAction {
             Self::Clip(ClipProductAction::HoldFrame(payload)) => {
                 (CLIP_NAMESPACE, CLIP_HOLD_FRAME, serde_json::json!(payload))
             }
+            Self::Clip(ClipProductAction::WriteParameterBatch(batch)) => (
+                CLIP_NAMESPACE,
+                CLIP_WRITE_PARAMETER_BATCH,
+                serde_json::json!(batch),
+            ),
             Self::Clip(ClipProductAction::WriteParameterValues(payload)) => (
                 CLIP_NAMESPACE,
                 CLIP_WRITE_PARAMETER_VALUES,
@@ -3437,8 +3452,12 @@ impl<'a> ProductActionAvailability<'a> {
                         && TimelineTime::from_frame_position(payload.sequence_time)
                             .is_ok_and(|time| target.clip.contains(time).unwrap_or(false))
                 }),
-            ClipProductAction::WriteParameterValues(payload) => {
-                self.state.clip_parameter_writes_would_change(payload).unwrap_or(false)
+            ClipProductAction::WriteParameterValues(payload) => self
+                .state
+                .clip_parameter_writes_would_change(std::slice::from_ref(payload.as_ref()))
+                .unwrap_or(false),
+            ClipProductAction::WriteParameterBatch(batch) => {
+                self.state.clip_parameter_writes_would_change(batch).unwrap_or(false)
             }
             ClipProductAction::EditNumericCurve(payload) => {
                 self.state.clip_numeric_curve_payload_would_change(payload).unwrap_or(false)

@@ -6,8 +6,6 @@
 //! that prevents a UI poll loop from resubmitting known misses.
 
 use std::collections::VecDeque;
-#[cfg(not(test))]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,11 +21,7 @@ use super::preview_work_notification::PreviewWorkNotifier;
 use super::preview_worker_lifecycle::PreviewOwnedWorkerShutdown;
 
 const NEGATIVE_IDENTITY_CAPACITY: usize = 256;
-#[cfg(not(test))]
-const DEFAULT_DISK_BUDGET_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-#[cfg(not(test))]
-const DEFAULT_ARTIFACT_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-const DEFAULT_QUEUE_CAPACITY: usize = 4;
+pub(super) const DEFAULT_QUEUE_CAPACITY: usize = 4;
 
 pub(crate) struct PreviewTimelineRenderCache {
     service: Option<TimelineRenderCacheService>,
@@ -64,7 +58,9 @@ impl PreviewTimelineRenderCache {
         #[cfg(not(any(test, feature = "validation")))]
         let config = None;
         #[cfg(not(test))]
-        let config = config.or_else(|| Some(default_config()));
+        let config = config.or_else(|| {
+            Some(super::preview_cache_policy::load().map_err(|error| error.to_string()))
+        });
         if let Some(config) = config {
             self.start_with_config(config, work_notifier);
         }
@@ -323,24 +319,6 @@ impl Default for PreviewTimelineRenderCacheShutdownEvidence {
             aggregate_outcome: PreviewOwnedWorkerShutdown::NotStarted,
         }
     }
-}
-
-#[cfg(not(test))]
-fn default_config() -> Result<TimelineRenderCacheConfig, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| std::env::current_dir().map_err(|error| error.to_string()))?;
-    let root = std::path::absolute(base.join("Mondrian").join("cache"))
-        .map_err(|error| error.to_string())?;
-    TimelineRenderCacheConfig::new(
-        root,
-        DEFAULT_DISK_BUDGET_BYTES,
-        DEFAULT_ARTIFACT_BUDGET_BYTES,
-        DEFAULT_QUEUE_CAPACITY,
-    )
-    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

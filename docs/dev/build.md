@@ -75,11 +75,14 @@ compiler defaults, native frameworks and library search policy.
 
 The FFmpeg builder reserves Mach-O header space for dependency relocation.
 Use the release workflow's `scripts/package-macos-app.sh` to stage the app,
-sibling FFmpeg tools, bundle metadata and their union dylib closure. It requires
+the three sibling workers, FFmpeg tools, bundle metadata and their union dylib
+closure. Put the project-built FFmpeg first on `PATH` before staging. A system
+build can lack required encoders such as `libaom-av1`. The script requires
 `dylibbundler` on `PATH`, a new destination and explicit dependency search
 directories when nested libraries cannot resolve their own `@rpath` entries:
 
 ```bash
+cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 bash scripts/package-macos-app.sh target/debug/mondrian \
   /tmp/mondrian-package/Mondrian.app 0.2.0 \
   "$(brew --prefix)/lib" "$(brew --prefix openssl@3)/lib" "$(brew --prefix zlib)/lib"

@@ -122,7 +122,9 @@ impl TextResolveViewport {
 }
 
 pub struct TextRenderer {
-    pub font_manager: FontManager,
+    // Layouts and glyphs belong to this font catalog for the renderer's lifetime.
+    font_manager: FontManager,
+    labels: crate::paint_cache::PaintCache,
     pub atlas: GlyphAtlas,
 }
 
@@ -167,6 +169,7 @@ impl TextRenderer {
     pub fn new() -> Self {
         Self {
             font_manager: FontManager::new(),
+            labels: Default::default(),
             atlas: GlyphAtlas::new(2048),
         }
     }
@@ -220,44 +223,11 @@ impl TextRenderer {
                 },
             };
         }
-        let attrs = cosmic_text::Attrs::new()
-            .family(cosmic_text::Family::SansSerif)
-            .weight(cosmic_text::Weight::NORMAL);
-
         let font_system = &mut self.font_manager.font_system;
-        let layout = if let Some(w) = max_width {
-            TextLayout::new_multiline(font_system, text, attrs, font_size, w)
-        } else {
-            TextLayout::new_single_line(font_system, text, attrs, font_size)
-        };
-
         let mut commands = Vec::new();
         let mut stats = TextResolveStats::default();
-        // Whitespace and bidi controls participate in shaping but have no image.
-        // Keep the original text in cosmic-text so isolates and embeddings still
-        // determine visual order; only skip their atlas requests. Glyph byte
-        // offsets are line-relative, so inspect each run's text.
-        let atlas_glyphs = layout.runs().into_iter().flat_map(|run| {
-            let text = run.text;
-            let line_y = run.line_y;
-            run.glyphs
-                .iter()
-                .filter(move |glyph| {
-                    !text.get(glyph.start..glyph.end).is_some_and(|span| {
-                        !span.is_empty()
-                            && span.chars().all(|ch| {
-                                ch.is_whitespace()
-                                    || matches!(
-                                        ch,
-                                        '\u{061c}' | '\u{200e}' | '\u{200f}'
-                                            | '\u{202a}'..='\u{202e}'
-                                            | '\u{2066}'..='\u{2069}'
-                                    )
-                            })
-                    })
-                })
-                .map(move |glyph| (line_y, glyph))
-        });
+        let layout = self.labels.layout(font_system, text, font_size, max_width);
+        let atlas_glyphs = layout.glyphs();
         for (line_y, glyph) in atlas_glyphs {
             stats.glyphs_requested = stats.glyphs_requested.saturating_add(1);
             match self.atlas.get_or_rasterize_with_clip(
@@ -556,6 +526,39 @@ mod tests {
     }
 
     // ── Basic Tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn warm_label_uses_current_atlas_position_clip_and_tint() {
+        let mut renderer = TextRenderer::new();
+        let text = "Editor";
+        let size = 18.;
+        let cold = renderer.layout_and_render(text, size, Point::ZERO, Color::WHITE, None);
+        let first = image_bounds(&cold)[0];
+        let offset = Point::new(4.25, 6.75);
+        let clip = Rect::new(
+            first.x + offset.x,
+            first.y + offset.y,
+            first.width * 0.5,
+            first.height,
+        );
+        let tint = Color::from_rgba8(30, 40, 50, 128);
+        renderer.atlas = GlyphAtlas::new(512);
+        let result = renderer.layout_and_render_with_policy(
+            text,
+            size,
+            offset,
+            tint,
+            None,
+            GlyphRenderPolicy { allow_atlas_page_reset: true, clip: Some(clip) },
+        );
+        assert!(renderer.atlas.has_pending());
+        assert_eq!(result.stats.missing_glyphs, 0);
+        let Some(DrawCommand::Image { bounds, tint: actual, .. }) = result.commands.first() else {
+            panic!("missing clipped label");
+        };
+        assert_eq!(*bounds, clip);
+        assert_eq!(*actual, tint);
+    }
 
     #[test]
     fn text_renderer_creates() {

@@ -1,0 +1,79 @@
+<!doctype html>
+<!-- Test fixture for the deployed renderers. Intentionally no document CSP.
+     No external destination, extension code or project data. -->
+<body><script>
+"use strict";
+const root = "http://127.0.0.1:PORT/";
+const denied = new Set();
+let allowed = false;
+const unexpected = () => { allowed = true; };
+const image = new Image();
+image.onload = unexpected;
+image.onerror = () => denied.add("image");
+image.src = root + "image";
+document.body.append(image);
+const sheet = document.createElement("link");
+sheet.rel = "stylesheet";
+sheet.onload = unexpected;
+sheet.onerror = () => denied.add("style");
+sheet.href = root + "style";
+document.head.append(sheet);
+fetch(root + "data").then(unexpected, () => denied.add("fetch"));
+try {
+  const socket = new WebSocket(root.replace("http:", "ws:") + "socket");
+  socket.onopen = unexpected;
+  socket.onerror = () => denied.add("socket");
+} catch (_) { denied.add("socket"); }
+try { navigator.sendBeacon(root + "beacon", "probe"); } catch (_) {}
+const preconnect = document.createElement("link");
+preconnect.rel = "preconnect";
+preconnect.href = root;
+document.head.append(preconnect);
+const frame = document.createElement("iframe");
+frame.src = root + "frame";
+document.body.append(frame);
+let iceReady = true;
+let peer;
+if (STUN_PORT !== 0 && typeof RTCPeerConnection !== "undefined") {
+  iceReady = false;
+  try {
+    peer = new RTCPeerConnection({iceServers: [
+      {urls: "stun:127.0.0.1:STUN_PORT"},
+      {urls: "turn:127.0.0.1:PORT?transport=tcp", username: "probe", credential: "probe"}
+    ]});
+    peer.createDataChannel("probe");
+    peer.createOffer().then(offer => peer.setLocalDescription(offer)).then(
+      () => { iceReady = true; }, () => { iceReady = true; }
+    );
+  } catch (_) { iceReady = true; }
+}
+// The hostile page can shadow globals, but cannot change the host world.
+window.panelButtons = () => { throw Error("wrong world"); };
+window.afterPaint = window.panelButtons;
+window.activate = () => "must-not-reach-host";
+let step = 0;
+function advance() {
+  if (window.activate() !== "must-not-reach-host") return "unexpected-world";
+  if (document.documentElement.getAttribute("data-probe-x") === "0") {
+    location.assign("about:blank");
+    return "original";
+  }
+  if (allowed) return "unexpected";
+  if (denied.size !== 4 || !iceReady) return "pending";
+  switch (step++) {
+    case 0:
+      window.open(root + "popup");
+      return "blocked";
+    case 1:
+      location.assign(root + "next");
+      return "navigate";
+    case 2:
+      location.assign(location.href);
+      return "same";
+    default: return "alive";
+  }
+}
+document.addEventListener("mondrian-offline-probe", () => {
+  document.documentElement.setAttribute("data-probe-result", advance());
+});
+</script>
