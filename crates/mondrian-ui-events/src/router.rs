@@ -319,15 +319,24 @@ impl EventRouter {
                 let target = self.pointer_target(tree, *position);
 
                 if target != self.hovered {
-                    if let Some(old_id) = self.hovered
-                        && let Some(old) = tree.get_mut(old_id)
-                    {
-                        let mut requests = EventRequests::default();
-                        {
-                            let mut ctx = self.make_event_context(dispatch, &mut requests);
-                            old.event(&event, &mut ctx);
+                    if let Some(old_id) = self.hovered {
+                        if let Some(old) = tree.get_mut(old_id) {
+                            let mut requests = EventRequests::default();
+                            {
+                                let mut ctx = self.make_event_context(dispatch, &mut requests);
+                                old.event(&event, &mut ctx);
+                            }
+                            self.apply_event_requests(requests, tree, dispatch);
                         }
-                        self.apply_event_requests(requests, tree, dispatch);
+                        // Hover-owned chrome on ancestors (for example an
+                        // inspector row tooltip) must also learn that the
+                        // pointer left its descendant.  Stop at the shared
+                        // ancestor: that widget is still on the new target's
+                        // path and receives the normal `before_child_event`
+                        // call below exactly once.
+                        if self.allows_ancestor_pointer_event(tree) {
+                            self.before_child_event_until(tree, old_id, &event, dispatch, target);
+                        }
                     }
                     self.hovered = target;
                 }
@@ -1086,12 +1095,26 @@ impl EventRouter {
         event: &UiEvent,
         dispatch: &dyn Fn(Action),
     ) -> bool {
+        self.before_child_event_until(tree, child_id, event, dispatch, None)
+    }
+
+    fn before_child_event_until(
+        &mut self,
+        tree: &mut dyn WidgetTree,
+        child_id: WidgetId,
+        event: &UiEvent,
+        dispatch: &dyn Fn(Action),
+        new_hover_target: Option<WidgetId>,
+    ) -> bool {
         let captured_command_menu = self
             .capture
             .owner()
             .is_some_and(|owner| tree.get(owner).is_some_and(Widget::is_command_menu));
         let mut current = tree.parent_id(child_id);
         while let Some(id) = current {
+            if new_hover_target.is_some_and(|target| self.is_ancestor_or_self(tree, id, target)) {
+                break;
+            }
             // Focused keyboard ancestors cannot escape the current modal scope.
             if matches!(event, UiEvent::KeyDown { .. })
                 && self
@@ -4085,5 +4108,110 @@ mod tests {
             );
             assert_eq!(router.focused(), Some(leaf_id));
         }
+    }
+
+    struct HoverAncestorProbe {
+        id: WidgetId,
+        label: &'static str,
+        bounds: Rect,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl HoverAncestorProbe {
+        fn new(label: &'static str, bounds: Rect, log: &Rc<RefCell<Vec<String>>>) -> Self {
+            Self {
+                id: WidgetId::new(),
+                label,
+                bounds,
+                log: Rc::clone(log),
+            }
+        }
+    }
+
+    impl Widget for HoverAncestorProbe {
+        fn id(&self) -> WidgetId {
+            self.id
+        }
+
+        fn measure(&self, _constraint: LayoutConstraint) -> Size {
+            Size::new(self.bounds.width, self.bounds.height)
+        }
+
+        fn layout(&mut self, bounds: Rect) {
+            self.bounds = bounds;
+        }
+
+        fn event(&mut self, event: &UiEvent, _ctx: &mut EventContext) -> EventResult {
+            if let UiEvent::MouseMove { position, .. } = event {
+                self.log.borrow_mut().push(format!("{}:move:{}", self.label, position.x));
+                return EventResult::Handled;
+            }
+            EventResult::Ignored
+        }
+
+        fn before_child_event(&mut self, event: &UiEvent, _ctx: &mut EventContext) -> EventResult {
+            if let UiEvent::MouseMove { position, .. } = event {
+                self.log.borrow_mut().push(format!("{}:before:{}", self.label, position.x));
+            }
+            EventResult::Ignored
+        }
+
+        fn paint(&self, _ctx: &mut PaintContext) {}
+
+        fn hit_test(&self, point: Point) -> bool {
+            self.bounds.contains(point)
+        }
+    }
+
+    #[test]
+    fn router_notifies_old_descendant_ancestors_when_hover_leaves() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let parent = HoverAncestorProbe::new("panel", Rect::new(0.0, 0.0, 200.0, 100.0), &log);
+        let first = HoverAncestorProbe::new("first", Rect::new(0.0, 0.0, 80.0, 60.0), &log);
+        let second = HoverAncestorProbe::new("second", Rect::new(100.0, 0.0, 80.0, 60.0), &log);
+        let root = parent.id;
+        let first_id = first.id;
+        let second_id = second.id;
+        let mut tree = TestTree {
+            root,
+            nodes: HashMap::from([
+                (root, Box::new(parent) as Box<dyn Widget>),
+                (first_id, Box::new(first)),
+                (second_id, Box::new(second)),
+            ]),
+            parents: HashMap::from([(first_id, root), (second_id, root)]),
+            children: HashMap::from([(root, vec![first_id, second_id])]),
+        };
+        let mut router = EventRouter::new(root);
+        let move_to = |x: f32| UiEvent::MouseMove {
+            position: Point::new(x, 10.0),
+            modifiers: Modifiers::none(),
+        };
+
+        router.route(move_to(10.0), &mut tree, &|_| {});
+        assert_eq!(*log.borrow(), ["panel:before:10", "first:move:10"]);
+        log.borrow_mut().clear();
+
+        // Both targets share the panel: it is notified once, through the new
+        // target's normal before-child path, not again on the old path.
+        router.route(move_to(110.0), &mut tree, &|_| {});
+        assert_eq!(
+            *log.borrow(),
+            ["first:move:110", "panel:before:110", "second:move:110"]
+        );
+        log.borrow_mut().clear();
+
+        // Exiting to a non-descendant has no new path to notify the panel, so
+        // the old descendant's ancestor chain must carry the pointer move.
+        router.route(move_to(500.0), &mut tree, &|_| {});
+        assert_eq!(*log.borrow(), ["second:move:500", "panel:before:500"]);
+        log.borrow_mut().clear();
+
+        router.route(move_to(10.0), &mut tree, &|_| {});
+        log.borrow_mut().clear();
+        // Moving to the panel background keeps that widget on the new target
+        // path; its own event runs once and before-child is not duplicated.
+        router.route(move_to(190.0), &mut tree, &|_| {});
+        assert_eq!(*log.borrow(), ["first:move:190", "panel:move:190"]);
     }
 }

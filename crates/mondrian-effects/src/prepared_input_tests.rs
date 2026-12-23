@@ -71,7 +71,7 @@ fn processor_input_requires_the_exact_direct_definition_input() {
 
 fn exposure(stops: f32) -> EffectNode {
     let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
-    let id = EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+    let id = EffectType::BasicCorrection.parameter_id("master_exposure").unwrap();
     effect.set_static_value_by_parameter(&id, PropertyValue::Float(stops)).unwrap();
     effect
 }
@@ -191,7 +191,7 @@ fn assert_pixel(actual: &[f32; 4], scale: f32) {
 #[test]
 fn exact_input_uses_frozen_upstream_animation_without_waiting_or_downstream_evaluation() {
     let mut first = exposure(0.0);
-    let parameter = EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+    let parameter = EffectType::BasicCorrection.parameter_id("master_exposure").unwrap();
     let path = first
         .properties
         .iter()

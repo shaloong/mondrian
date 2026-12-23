@@ -581,6 +581,63 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::BasicCorrection {
+        // Basic Correction is an additive dialect: the old three-parameter
+        // bag keeps its original ColorAdjust meaning, while a node carrying
+        // the exposure_channels sentinel selects the v2 contract. A v2 bag
+        // may omit its optional numeric/bool members; the registry defaults
+        // apply, and every member that is present must still match the
+        // current schema and validate below.
+        let dialect = crate::basic_correction_dialect(effect).map_err(|error| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            }
+        })?;
+        let dialect = dialect == crate::BasicCorrectionDialect::Exposure;
+        let legacy_parameters = ["exposure", "contrast", "saturation"]
+            .map(|name| effect.effect_type.parameter_id(name).expect("legacy bound parameter"));
+        if !dialect
+            && (actual.len() != 3 || legacy_parameters.iter().any(|id| !actual.contains_key(id)))
+        {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason:
+                    "legacy Basic Correction must carry exactly exposure, contrast and saturation"
+                        .to_owned(),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("missing parameter schema `{parameter_id}`"),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "parameter schema `{parameter_id}` differs from the bound definition"
+                    ),
+                });
+            }
+        }
+        if dialect {
+            crate::exposure_grade_from_node(effect, mondrian_core::TimelineTime::ZERO).map_err(
+                |error| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -3107,7 +3164,7 @@ mod tests {
     fn exposure_effect(stops: f32) -> EffectNode {
         let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
         let exposure_id = EffectType::BasicCorrection
-            .parameter_id("exposure")
+            .parameter_id("master_exposure")
             .expect("exposure parameter ID");
         effect
             .set_static_value_by_parameter(&exposure_id, PropertyValue::Float(stops))
@@ -3231,7 +3288,7 @@ mod tests {
     fn prepared_grade_clones_share_resources_and_animated_evaluation_changes_only_frame_graph() {
         let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
         let exposure_id = EffectType::BasicCorrection
-            .parameter_id("exposure")
+            .parameter_id("master_exposure")
             .expect("exposure parameter ID");
         let path = effect
             .properties

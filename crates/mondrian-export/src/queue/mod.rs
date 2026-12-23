@@ -13080,7 +13080,7 @@ mod tests {
             mondrian_effects::EffectNode::with_defaults(mondrian_effects::EffectType::GaussianBlur);
         let mut middle_node = mondrian_effects::EffectNode::with_defaults(middle.clone());
         let middle_property = match &middle {
-            mondrian_effects::EffectType::BasicCorrection => Some(("exposure", 0.25)),
+            mondrian_effects::EffectType::BasicCorrection => Some(("master_exposure", 0.25)),
             mondrian_effects::EffectType::Vignette => Some(("intensity", 0.45)),
             _ => None,
         };
@@ -18996,7 +18996,7 @@ mod tests {
         let mut grade = EffectNode::with_defaults(kind.clone());
         grade
             .set_static_value_by_parameter(
-                &kind.parameter_id("exposure").unwrap(),
+                &kind.parameter_id("master_exposure").unwrap(),
                 PropertyValue::Float(1.0),
             )
             .unwrap();
@@ -19457,7 +19457,7 @@ mod tests {
         let mut color = instantiate_effect_node(kind.clone()).unwrap();
         color
             .set_static_value_by_parameter(
-                &kind.parameter_id("exposure").unwrap(),
+                &kind.parameter_id("master_exposure").unwrap(),
                 PropertyValue::Float(0.2),
             )
             .unwrap();

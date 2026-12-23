@@ -94,7 +94,7 @@ fn grey_with_exposure(asset: AssetId) -> Sequence {
     let clip = &mut sequence.video_tracks[0].clips[0];
     clip.set_solid_color(mondrian_core::Color::from_rgba8(96, 96, 96, 255)).unwrap();
     let mut exposure = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
-    let parameter = EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+    let parameter = EffectType::BasicCorrection.parameter_id("master_exposure").unwrap();
     let path = exposure
         .properties
         .iter()
@@ -386,7 +386,7 @@ fn historical_video_collage_preview_clamps_and_reuses_its_bound_prefix_after_see
             .unwrap();
     }
     let mut prefix = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
-    let exposure = EffectType::BasicCorrection.property_path("exposure");
+    let exposure = EffectType::BasicCorrection.property_path("master_exposure");
     for (time, stops) in [
         (TimelineTime::ZERO, 0.0),
         (TimelineTime::new(1, 2).unwrap(), 2.0),

@@ -169,6 +169,8 @@ enum PropertyRowHeight {
 pub struct PropertyRow {
     label: Label,
     control: Box<dyn Widget>,
+    tooltip: Option<String>,
+    tooltip_visible: bool,
     height: PropertyRowHeight,
     bounds: Rect,
     control_bounds: Rect,
@@ -185,6 +187,8 @@ impl PropertyRow {
                 .with_font_size(visual.row_label_font_size)
                 .with_padding(0.0, 0.0),
             control,
+            tooltip: None,
+            tooltip_visible: false,
             height: PropertyRowHeight::Default,
             bounds: Rect::ZERO,
             control_bounds: Rect::ZERO,
@@ -196,6 +200,17 @@ impl PropertyRow {
     pub fn with_height(mut self, height: f32) -> Self {
         self.height = PropertyRowHeight::Fixed(height.max(1.0));
         self
+    }
+
+    /// Show an optional hover explanation for this whole property row.
+    pub fn with_tooltip(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    /// Optional hover explanation attached to this row.
+    pub fn tooltip(&self) -> Option<&str> {
+        self.tooltip.as_deref()
     }
 
     /// Fit the row to its control's measured height at the available lane width.
@@ -465,6 +480,35 @@ impl PropertyPanel {
         }
         None
     }
+
+    fn update_row_tooltips(&mut self, position: Point, ctx: &mut EventContext) {
+        let mut hide_stale = false;
+        let mut show = None;
+        for section in self.sections.iter_mut().rev() {
+            for row in section.rows.iter_mut().rev() {
+                if row.bounds.contains(position) {
+                    if let Some(tooltip) = row.tooltip.clone() {
+                        show = Some((
+                            tooltip,
+                            Point::new(row.bounds.x, row.bounds.y + row.bounds.height),
+                        ));
+                        row.tooltip_visible = true;
+                    }
+                } else if row.tooltip_visible {
+                    hide_stale = true;
+                    row.tooltip_visible = false;
+                }
+            }
+        }
+        // Hide first: a previously visible row can be visited after the new
+        // hovered row in reverse paint order, and must not clear its tooltip.
+        if hide_stale {
+            ctx.tooltip.hide();
+        }
+        if let Some((tooltip, position)) = show {
+            ctx.tooltip.show(tooltip, position);
+        }
+    }
 }
 
 impl Widget for PropertyPanel {
@@ -629,6 +673,9 @@ impl Widget for PropertyPanel {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if let UiEvent::MouseMove { position, .. } = event {
+            self.update_row_tooltips(*position, ctx);
+        }
         for section in self.sections.iter_mut().rev() {
             for row in section.rows.iter_mut().rev() {
                 if row.control.event(event, ctx) == EventResult::Handled {
@@ -643,6 +690,13 @@ impl Widget for PropertyPanel {
                 ctx.request_repaint();
                 return EventResult::Handled;
             }
+        }
+        EventResult::Ignored
+    }
+
+    fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if let UiEvent::MouseMove { position, .. } = event {
+            self.update_row_tooltips(*position, ctx);
         }
         EventResult::Ignored
     }
@@ -748,6 +802,7 @@ mod tests {
     use crate::Slider;
     use mondrian_core::Color;
     use mondrian_editor_state::Action;
+    use mondrian_ui_core::tooltip::{TooltipManager, TooltipState};
     use mondrian_ui_core::widget::DrawCommandEncoder;
     use mondrian_ui_theme::ThemePreset;
     use std::cell::Cell;
@@ -1504,5 +1559,97 @@ mod tests {
             theme.colors.primary,
             visual.section_selected_alpha
         )));
+    }
+
+    #[derive(Default)]
+    struct RecordingTooltip {
+        state: Option<TooltipState>,
+        hides: usize,
+    }
+
+    impl TooltipManager for RecordingTooltip {
+        fn show(&mut self, text: String, position: Point) {
+            self.state = Some(TooltipState { text, position, visible: true });
+        }
+
+        fn hide(&mut self) {
+            self.state = None;
+            self.hides += 1;
+        }
+
+        fn current(&self) -> Option<&TooltipState> {
+            self.state.as_ref()
+        }
+
+        fn update(&mut self, _delta_ms: u64) {}
+    }
+
+    #[test]
+    fn property_row_tooltips_follow_child_moves_and_hide_on_exit() {
+        let handled = Rc::new(Cell::new(false));
+        let mut panel = PropertyPanel::new("Inspector").with_section(
+            PropertySection::new("Exposure")
+                .with_row(
+                    PropertyRow::new("Bypass", Box::new(ProbeWidget::new(Rc::clone(&handled))))
+                        .with_tooltip("Bypass Linear Light"),
+                )
+                .with_row(
+                    PropertyRow::new("Offset", Box::new(ProbeWidget::new(Rc::clone(&handled))))
+                        .with_tooltip("Offset applies after exposure"),
+                ),
+        );
+        panel.layout(Rect::new(0.0, 0.0, 320.0, 220.0));
+        let bounds: Vec<Rect> = panel.sections[0].rows.iter().map(|row| row.bounds).collect();
+        let center = |rect: Rect| Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+        let first = center(bounds[0]);
+        let second = center(bounds[1]);
+        assert!(bounds[0].contains(first) && bounds[1].contains(second));
+
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let dispatch = |_: Action| {};
+        let mut tooltip = RecordingTooltip::default();
+        let move_to = |position| UiEvent::MouseMove { position, modifiers: Modifiers::none() };
+
+        {
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            assert_eq!(
+                panel.before_child_event(&move_to(first), &mut ctx),
+                EventResult::Ignored
+            );
+        }
+        assert_eq!(
+            tooltip.current().map(|state| state.text.as_str()),
+            Some("Bypass Linear Light")
+        );
+        assert_eq!(tooltip.hides, 0);
+
+        // Only before_child_event visits the panel when the deepest target is a
+        // row control that handles MouseMove. Switching rows replaces, rather
+        // than hides, the previous row's tooltip.
+        {
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            assert_eq!(
+                panel.before_child_event(&move_to(second), &mut ctx),
+                EventResult::Ignored
+            );
+        }
+        assert_eq!(
+            tooltip.current().map(|state| state.text.as_str()),
+            Some("Offset applies after exposure")
+        );
+        assert_eq!(tooltip.hides, 1);
+
+        // The router forwards this same outside position to the old row's
+        // ancestors when the pointer leaves for a non-descendant widget.
+        {
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            assert_eq!(
+                panel.before_child_event(&move_to(Point::new(900.0, 900.0)), &mut ctx),
+                EventResult::Ignored
+            );
+        }
+        assert!(tooltip.current().is_none());
+        assert_eq!(tooltip.hides, 2);
     }
 }

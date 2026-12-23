@@ -2838,6 +2838,8 @@ pub struct InspectorEffectPropertyModel {
     pub group_name: Option<String>,
     /// Localized group heading, independent of adjacent-group identity.
     pub group_label: Option<String>,
+    /// Localized hover explanation for a parameter when the definition supplies one.
+    pub description: Option<String>,
     /// Display-only choice labels indexed by exact author option keys.
     pub enum_labels: BTreeMap<String, String>,
     /// The evaluated value at the current playback time.
@@ -2896,6 +2898,7 @@ fn inspector_property_model(
         group_label: property.descriptor.ui_metadata.group_name.as_deref().map(|group| {
             localizer.parameter_group_text(property.descriptor.parameter_id().as_str(), group)
         }),
+        description: localizer.parameter_description(property.descriptor.parameter_id().as_str()),
         enum_labels: property
             .descriptor
             .schema
@@ -3358,6 +3361,17 @@ impl InspectorPanelModel {
                                         _ => true,
                                     };
                                     if !belongs {
+                                        return false;
+                                    }
+                                }
+                                if effect.effect_type == EffectType::BasicCorrection
+                                    && (mondrian_effects::basic_correction_uses_exposure_dialect(effect)
+                                        || mondrian_effects::basic_correction_dialect(effect).is_err())
+                                {
+                                    let parameter = property.descriptor.parameter_id();
+                                    let name =
+                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
+                                    if matches!(name, "exposure" | "contrast" | "saturation") {
                                         return false;
                                     }
                                 }

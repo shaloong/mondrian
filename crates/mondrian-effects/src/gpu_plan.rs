@@ -30,6 +30,10 @@ pub enum EffectGpuPointOp {
         /// CIE Y coefficients for the authored Sequence working space.
         luminance_coefficients: [f32; 3],
     },
+    /// Exposure/offset/gamma grade for the additive Basic Correction dialect.
+    ExposureGrade {
+        grade: crate::ExposureGrade,
+    },
     /// Working-space Bradford white-balance matrix.
     WhiteBalance {
         grade: crate::WhiteBalanceGrade,
@@ -956,6 +960,9 @@ pub(crate) fn lower_point_op(
             saturation: *saturation,
             luminance_coefficients: working_color_space.luminance_coefficients(),
         }),
+        EffectRenderOp::ExposureGrade { grade } => {
+            Ok(EffectGpuPointOp::ExposureGrade { grade: *grade })
+        }
         EffectRenderOp::WhiteBalance { grade } => {
             Ok(EffectGpuPointOp::WhiteBalance { grade: *grade })
         }
@@ -1139,6 +1146,7 @@ pub(crate) fn node_kind_name(kind: &EffectGraphNodeKind) -> &'static str {
 pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
     match op {
         EffectRenderOp::ColorAdjust { .. } => "color_adjust",
+        EffectRenderOp::ExposureGrade { .. } => "exposure_grade",
         EffectRenderOp::WhiteBalance { .. } => "white_balance",
         EffectRenderOp::Primaries { .. } => "primaries",
         EffectRenderOp::HdrGrading { .. } => "hdr_grading",

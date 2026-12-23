@@ -4177,6 +4177,10 @@ pub(super) fn inspector_property_row(
         .with_gap(mondrian_ui_theme::current_theme().spacing.xs),
     );
     let row = PropertyRow::new(label, value);
+    let row = match &property.description {
+        Some(description) => row.with_tooltip(description.clone()),
+        None => row,
+    };
     let height = if matches!(&target, InspectorPropertyTarget::Clip { .. })
         && property.path == mondrian_core::BasicTitle::TEXT_PATH
     {

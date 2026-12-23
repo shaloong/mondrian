@@ -1762,6 +1762,10 @@ mod tests {
                     op: EffectRenderOp::ColorAdjust { exposure, .. },
                     ..
                 } => Some(*exposure),
+                mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                    op: EffectRenderOp::ExposureGrade { grade },
+                    ..
+                } => Some(grade.master().exposure_stops()),
                 _ => None,
             })
             .unwrap_or(0.0)
@@ -2328,7 +2332,7 @@ mod tests {
             EffectType::BasicCorrection,
         ));
         let exposure_id = EffectType::BasicCorrection
-            .parameter_id("exposure")
+            .parameter_id("master_exposure")
             .expect("exposure parameter ID");
         let exposure_path = first
             .effect_parameter_address(first_effect_id, &exposure_id)

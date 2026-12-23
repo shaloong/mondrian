@@ -3415,6 +3415,7 @@ fn unsupported_float_graph_node(
 pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
     match op {
         EffectRenderOp::ColorAdjust { .. } => "color_adjust",
+        EffectRenderOp::ExposureGrade { .. } => "exposure_grade",
         EffectRenderOp::WhiteBalance { .. } => "white_balance",
         EffectRenderOp::Primaries { .. } => "primaries",
         EffectRenderOp::HdrGrading { .. } => "hdr_grading",

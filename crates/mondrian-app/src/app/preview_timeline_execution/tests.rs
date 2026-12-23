@@ -2355,7 +2355,7 @@ fn preview_clip_masks_keep_effect_only_inert_and_limit_local_grade() {
     let mut grade = EffectNode::with_defaults(kind.clone());
     grade
         .set_static_value_by_parameter(
-            &kind.parameter_id("exposure").unwrap(),
+            &kind.parameter_id("master_exposure").unwrap(),
             PropertyValue::Float(1.0),
         )
         .unwrap();
@@ -3336,7 +3336,7 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
     let mut correction = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
     correction
         .set_static_value_by_parameter(
-            &kind.parameter_id("exposure").unwrap(),
+            &kind.parameter_id("master_exposure").unwrap(),
             PropertyValue::Float(0.2),
         )
         .unwrap();

@@ -76,7 +76,7 @@ fn graph() -> std::sync::Arc<mondrian_effects::CompiledEffectGraph> {
     let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
     correction
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::BasicCorrection.property_path("exposure"),
+            path: EffectType::BasicCorrection.property_path("master_exposure"),
             value: PropertyValue::Float(0.25),
         })
         .expect("set Basic Correction exposure");

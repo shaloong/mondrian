@@ -161,6 +161,12 @@ pub(crate) fn apply_render_op(
                 },
             );
         }
+        EffectRenderOp::ExposureGrade { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "exposure_grade",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::WhiteBalance { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
@@ -1742,6 +1748,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Sharpen { .. } => 2,
         EffectRenderOp::ChromaticAberration { .. } | EffectRenderOp::Custom { .. } => 1,
         EffectRenderOp::ColorAdjust { .. }
+        | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
         | EffectRenderOp::Primaries { .. }
         | EffectRenderOp::HdrGrading { .. }
@@ -2270,6 +2277,10 @@ fn apply_render_op_f32_region_impl<E>(
                 },
                 checkpoint,
             )?;
+            Ok(true)
+        }
+        EffectRenderOp::ExposureGrade { grade } => {
+            crate::apply_exposure_grade_rgba_f32_controlled(working, *grade, checkpoint)?;
             Ok(true)
         }
         EffectRenderOp::WhiteBalance { grade } => {
@@ -6204,6 +6215,36 @@ mod tests {
             error,
             EffectExecutionError::InvalidRenderParameter {
                 op: "crop_controlled",
+                parameter: "requires_float32",
+            }
+        ));
+    }
+
+    #[test]
+    fn exposure_grade_rgba8_is_rejected_and_requires_float32() {
+        let neutral = crate::ExposureStage::new(0.0, 0.0, 1.0).expect("neutral exposure stage");
+        let grade = crate::ExposureGrade::new(
+            crate::ExposureChannels::Master,
+            crate::ExposureStage::new(1.0, 0.0, 1.0).expect("exposed master stage"),
+            neutral,
+            neutral,
+            neutral,
+            false,
+        )
+        .expect("valid exposure grade");
+        let error = apply_render_op(
+            &mut vec![255, 255, 255, 255],
+            1,
+            1,
+            &EffectRenderOp::ExposureGrade { grade },
+            0,
+        )
+        .expect_err("RGBA8 must not execute the Float32 exposure grade");
+
+        assert!(matches!(
+            error,
+            EffectExecutionError::InvalidRenderParameter {
+                op: "exposure_grade",
                 parameter: "requires_float32",
             }
         ));

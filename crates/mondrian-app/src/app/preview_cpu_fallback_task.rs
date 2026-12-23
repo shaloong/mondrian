@@ -984,7 +984,7 @@ mod tests {
         if mixed {
             let mut tail = EffectNode::with_defaults(EffectType::BasicCorrection);
             tail.set_static_value_by_parameter(
-                &EffectType::BasicCorrection.parameter_id("exposure").unwrap(),
+                &EffectType::BasicCorrection.parameter_id("master_exposure").unwrap(),
                 mondrian_core::automation::PropertyValue::Float(0.25),
             )
             .unwrap();

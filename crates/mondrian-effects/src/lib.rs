@@ -3,6 +3,14 @@
 //! 高级效果系统：LUT 调色 / 滤镜 / 转场 / 蒙版
 
 pub mod abstraction;
+pub mod exposure;
+pub use exposure::{
+    apply_exposure_grade_rgba_f32_controlled, basic_correction_dialect,
+    basic_correction_uses_exposure_dialect, builtin_parameter_id as basic_correction_parameter_id,
+    exposure_grade_from_node, exposure_grade_from_v2_node, BasicCorrectionDialect,
+    ExposureChannels, ExposureError, ExposureGpuControls, ExposureGrade, ExposureStage,
+    ExposureStageNumber, EXPOSURE_CHANNELS_PARAMETER, EXPOSURE_F32_MAX, EXPOSURE_V2_PARAMETER_IDS,
+};
 pub mod adjustment;
 pub mod anaglyph_stereo;
 pub use anaglyph_stereo::{
@@ -1295,3 +1303,6 @@ pub use zoom_blur::{
     ZOOM_BLUR_MAX_CENTRE_EXCLUSION, ZOOM_BLUR_MAX_CHANNEL_GAIN, ZOOM_BLUR_MAX_SMOOTHNESS,
     ZOOM_BLUR_MAX_ZOOM,
 };
+
+#[cfg(test)]
+mod col05_exposure_tests;

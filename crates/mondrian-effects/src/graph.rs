@@ -3451,6 +3451,14 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         resource_lifetime: EffectResourceLifetime::Frame,
     };
     match op {
+        // Exposure Grade is a Float32-only point operation. It has no U8
+        // reference path: adjustment.rs rejects U8 with an explicit
+        // `requires_float32` error rather than silently claiming a second
+        // implementation mode.
+        EffectRenderOp::ExposureGrade { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_float
+        },
         EffectRenderOp::ColorAdjust { .. }
         | EffectRenderOp::WhiteBalance { .. }
         | EffectRenderOp::Primaries { .. }

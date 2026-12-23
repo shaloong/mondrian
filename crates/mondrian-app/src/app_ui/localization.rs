@@ -41,6 +41,142 @@ impl AppUiLocale {
     }
 }
 
+#[test]
+fn col05_exposure_localization_covers_labels_description_and_options() {
+    use std::collections::BTreeSet;
+
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    let labels: [(&str, &str, &str); 14] = [
+        ("exposure-channels", "通道", "Channels"),
+        ("master-exposure", "曝光度", "Exposure"),
+        ("master-offset", "偏移", "Offset"),
+        ("master-gamma", "灰度系数校正", "Gamma Correction"),
+        ("red-exposure", "红色曝光度", "Red Exposure"),
+        ("red-offset", "红色偏移", "Red Offset"),
+        ("red-gamma", "红色灰度系数校正", "Red Gamma Correction"),
+        ("green-exposure", "绿色曝光度", "Green Exposure"),
+        ("green-offset", "绿色偏移", "Green Offset"),
+        ("green-gamma", "绿色灰度系数校正", "Green Gamma Correction"),
+        ("blue-exposure", "蓝色曝光度", "Blue Exposure"),
+        ("blue-offset", "蓝色偏移", "Blue Offset"),
+        ("blue-gamma", "蓝色灰度系数校正", "Blue Gamma Correction"),
+        (
+            "bypass-linear-light",
+            "不使用线性光转换",
+            "Bypass Linear Light Conversion",
+        ),
+    ];
+    let mut expected_ids = BTreeSet::new();
+    for (key, zh_value, en_value) in labels {
+        let id = format!("parameter-mondrian-effect-builtin-basic-correction-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+
+    let description_id =
+        "parameter-mondrian-effect-builtin-basic-correction-bypass-linear-light-description";
+    assert_eq!(
+            zh.text(description_id),
+            "说明：关闭时，控件直接在场景线性 RGB 上运算。开启时，各通道先转换为 sRGB 编码值，在编码域执行同一组控件，再用标准分段 sRGB 传递函数转换回场景线性。此 sRGB 路径是 Mondrian 的自定义约定，并不表示其他应用使用相同传递函数。"
+        );
+    assert_eq!(
+            en.text(description_id),
+            "Off: the controls run directly on scene-linear RGB. On: each channel is converted to sRGB-encoded values, the same controls are applied there, and the result is converted back to scene-linear with the standard piecewise sRGB transfer. This sRGB path is a Mondrian choice, not a claim about another application's transfer."
+        );
+    assert!(pseudo.requested.get_message(description_id).is_some());
+    assert!(expected_ids.insert(description_id.to_owned()));
+    let address = "mondrian.effect.builtin.basic_correction.bypass_linear_light";
+    let en_description = en.text(description_id);
+    assert_eq!(
+        en.parameter_description(address).as_deref(),
+        Some(en_description.as_str())
+    );
+    assert_eq!(
+        zh.parameter_description(address).as_deref(),
+        Some(zh.text(description_id)).as_deref()
+    );
+    assert_eq!(
+        en.parameter_description("mondrian.effect.builtin.unknown.value"),
+        None
+    );
+
+    for (key, zh_value, en_value) in [
+        ("master", "主音轨", "Master"),
+        ("individual-channels", "单个通道", "Individual Channels"),
+    ] {
+        let id = format!("parameter-builtin-basic-correction-exposure-channels-{key}");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    assert_eq!(expected_ids.len(), 17);
+
+    let mut zh_keys = BTreeSet::new();
+    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+        assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+        assert!(
+            !catalog.starts_with('\u{feff}'),
+            "{locale} catalog must not have a BOM"
+        );
+        assert!(
+            !catalog.contains("\\u{"),
+            "{locale} catalog must not contain raw escapes"
+        );
+        let keys = catalog
+            .lines()
+            .filter_map(|line| {
+                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+            })
+            .collect::<BTreeSet<_>>();
+        for id in &expected_ids {
+            assert!(keys.contains(id.as_str()), "{locale} missing {id}");
+        }
+        assert!(
+            zh_keys.is_empty() || zh_keys == keys,
+            "{locale} key sets diverged"
+        );
+        if locale == "zh-CN" {
+            zh_keys = keys;
+        }
+        let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
+        assert!(
+            trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
+            "{locale} Auto Correct block must stay last"
+        );
+    }
+
+    for (group, zh_group, en_group) in [
+        ("Exposure", "曝光", "Exposure"),
+        ("Master", "主控", "Master"),
+        ("Red", "红色", "Red"),
+        ("Green", "绿色", "Green"),
+        ("Blue", "蓝色", "Blue"),
+    ] {
+        let address = format!("mondrian.effect.builtin.basic_correction.{group}");
+        assert_eq!(
+            zh.parameter_group_text(&address, group),
+            zh_group,
+            "{address}"
+        );
+        assert_eq!(
+            en.parameter_group_text(&address, group),
+            en_group,
+            "{address}"
+        );
+    }
+}
+
 /// Machine-local choice; System resolves once when constructing a UI model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppUiLocalePreference {
@@ -141,6 +277,7 @@ impl Localizer {
             || address.starts_with("mondrian.effect.qualifier.")
             || address.starts_with("mondrian.effect.stroke.paint_style.")
             || address.starts_with("builtin.lut_3d.")
+            || address.starts_with("builtin.basic_correction.")
             || address.starts_with("mondrian.effect.vegas.")
         {
             let message_id = format!("parameter-{}", address.replace(['.', '_'], "-"));
@@ -149,6 +286,22 @@ impl Localizer {
                 .unwrap_or_else(|| fallback.to_owned());
         }
         fallback.to_owned()
+    }
+
+    /// Resolve an optional parameter hover description using the same
+    /// presentation-address normalization as parameter labels.
+    pub(crate) fn parameter_description(&self, address: &str) -> Option<String> {
+        if !(address.starts_with("mondrian.effect.builtin.")
+            || address.starts_with("mondrian.effect.curves.")
+            || address.starts_with("mondrian.effect.qualifier.")
+            || address.starts_with("builtin.lut_3d.")
+            || address.starts_with("builtin.basic_correction."))
+        {
+            return None;
+        }
+        let message_id = format!("parameter-{}-description", address.replace(['.', '_'], "-"));
+        format_from(&self.requested, &message_id, None)
+            .or_else(|| format_from(&self.fallback, &message_id, None))
     }
 
     /// Localize a built-in group heading while retaining its definition identity.
@@ -346,6 +499,11 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "去色带" => Some("parameter-group-deband"),
         "噪点" => Some("parameter-group-noise"),
         "基础校正" => Some("parameter-group-basic-correction"),
+        "Exposure" => Some("parameter-group-exposure"),
+        "Master" => Some("parameter-group-exposure-master"),
+        "Red" => Some("parameter-group-exposure-red"),
+        "Green" => Some("parameter-group-exposure-green"),
+        "Blue" => Some("parameter-group-exposure-blue"),
         "广播安全" => Some("parameter-group-broadcast-safe"),
         "HDR 色调映射" => Some("parameter-group-hdr-tone-mapping"),
         "径向模糊" => Some("parameter-group-radial-blur"),

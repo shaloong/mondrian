@@ -300,7 +300,7 @@ fn fixture(builtin: bool, count: usize) -> Fixture {
     }
     let child = if builtin {
         let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
-        let parameter = EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+        let parameter = EffectType::BasicCorrection.parameter_id("master_exposure").unwrap();
         effect
             .set_static_value_by_parameter(&parameter, mondrian_core::PropertyValue::Float(1.0))
             .unwrap();

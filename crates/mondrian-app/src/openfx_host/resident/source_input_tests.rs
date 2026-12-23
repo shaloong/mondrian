@@ -51,7 +51,7 @@ struct GraphOwner {
 impl GraphOwner {
     fn new(pass: u64, failure: Failure) -> Self {
         let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
-        let parameter = EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+        let parameter = EffectType::BasicCorrection.parameter_id("master_exposure").unwrap();
         let path = effect
             .properties
             .iter()

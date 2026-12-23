@@ -6343,6 +6343,129 @@ fn inspector_exposes_grouped_typed_hdr_grading_and_supports_undo() {
 }
 
 #[test]
+fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_rows() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("exposure-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::BasicCorrection },
+        ))
+        .expect("add Basic Correction");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    let exposure = &models.inspector.effects[0];
+    assert_eq!(exposure.label, "基础调色");
+    assert_eq!(
+        exposure
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "通道",
+            "曝光度",
+            "偏移",
+            "灰度系数校正",
+            "红色曝光度",
+            "红色偏移",
+            "红色灰度系数校正",
+            "绿色曝光度",
+            "绿色偏移",
+            "绿色灰度系数校正",
+            "蓝色曝光度",
+            "蓝色偏移",
+            "蓝色灰度系数校正",
+            "不使用线性光转换",
+        ]
+    );
+    assert_eq!(
+        exposure
+            .properties
+            .iter()
+            .map(|property| property.group_label.as_deref().expect("group label"))
+            .collect::<Vec<_>>(),
+        [
+            "曝光", "主控", "主控", "主控", "红色", "红色", "红色", "绿色", "绿色", "绿色", "蓝色",
+            "蓝色", "蓝色", "曝光",
+        ]
+    );
+    let channels = &exposure.properties[0];
+    assert_eq!(
+        channels.enum_labels.get("master").map(String::as_str),
+        Some("主音轨")
+    );
+    assert_eq!(
+        channels.enum_labels.get("individual_channels").map(String::as_str),
+        Some("单个通道")
+    );
+    assert_eq!(
+        exposure.properties[13].description.as_deref(),
+        Some(
+            "说明：关闭时，控件直接在场景线性 RGB 上运算。开启时，各通道先转换为 sRGB 编码值，在编码域执行同一组控件，再用标准分段 sRGB 传递函数转换回场景线性。此 sRGB 路径是 Mondrian 的自定义约定，并不表示其他应用使用相同传递函数。"
+        )
+    );
+    assert!(exposure.properties[..13].iter().all(|property| property.description.is_none()));
+    assert!(exposure.properties[1..13].iter().all(|property| property.is_animatable));
+    assert!(!exposure.properties[0].is_animatable);
+    assert!(!exposure.properties[13].is_animatable);
+    assert_eq!(
+        exposure.properties[0].value,
+        PropertyValue::Enum("master".to_owned())
+    );
+    assert_eq!(exposure.properties[13].value, PropertyValue::Bool(false));
+
+    // A v2 bag whose sentinel went missing is invalid, but it is still not a
+    // legacy node. The inspector must not reveal the inert old controls and
+    // pretend that they now drive the grade again.
+    let effect_id = exposure.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Basic Correction");
+    let sentinel = EffectType::BasicCorrection
+        .parameter_id("exposure_channels")
+        .expect("sentinel parameter ID");
+    let sentinel_path = {
+        let properties = &effect.properties;
+        properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &sentinel)
+            .map(|(path, _)| path.to_owned())
+            .expect("stored sentinel path")
+    };
+    let removed = effect.properties.remove_property(&sentinel_path);
+    assert!(removed.is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let labels: Vec<&str> = malformed.inspector.effects[0]
+        .properties
+        .iter()
+        .map(|row| row.label.as_str())
+        .collect();
+    assert_eq!(labels.len(), 13);
+    for legacy in ["曝光", "对比度", "饱和度"] {
+        assert!(
+            !labels.contains(&legacy),
+            "malformed v2 revealed legacy row {legacy}"
+        );
+    }
+    assert!(labels.contains(&"曝光度"));
+}
+
+#[test]
 fn node_graph_model_falls_back_to_source_after_selected_effect_removal() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("edit");
@@ -6515,6 +6638,7 @@ fn inspector_qualifier_sample_editor_preserves_typed_stable_address_and_validity
         label: "Samples".to_owned(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::QualifierSamples(samples.clone()),
         min: None,
@@ -6698,6 +6822,7 @@ fn inspector_effect_curve_editor_dispatches_structured_curve_value() {
         label: "Master".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Curve(NormalizedCurve::identity()),
         min: None,
@@ -6821,6 +6946,7 @@ fn inspector_effect_vec3_property_widget_dispatches_component_change() {
         label: "Direction".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Vec3(glam::Vec3::new(0.1, 0.2, 0.3)),
         min: Some(0.0),
@@ -7038,6 +7164,7 @@ fn inspector_vector_slider_uses_its_own_channel_contract() {
         label: "Direction".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Vec3(glam::Vec3::new(0.1, 20.0, -20.0)),
         min: Some(0.0),
@@ -7392,6 +7519,7 @@ fn precise_inspector_entry_commits_and_undoes_exact_integer_and_double_values() 
             label: name.to_owned(),
             group_name: None,
             group_label: None,
+            description: None,
             enum_labels: BTreeMap::new(),
             value: initial.clone(),
             min: None,
@@ -7502,6 +7630,7 @@ fn inspector_effect_float_property_text_input_preserves_value_between_steps() {
         label: "Exposure".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Float(0.2),
         min: Some(0.0),
@@ -7603,6 +7732,7 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         label: "Radius".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Float(0.2),
         min: Some(0.0),
@@ -7707,6 +7837,7 @@ fn inspector_effect_float_property_keyboard_nudge_sanitizes_descriptor_bounds() 
         label: "Exposure".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Float(0.2),
         min: Some(f64::NAN),
@@ -7797,6 +7928,7 @@ fn inspector_effect_int_property_number_input_defaults_to_unit_step() {
         label: "Iterations".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         value: PropertyValue::Int(10),
         min: Some(0.0),
@@ -8263,6 +8395,7 @@ fn effect_vector_controls_preserve_current_siblings_keys_and_exact_history() {
                     label: path.clone(),
                     group_name: None,
                     group_label: None,
+                    description: None,
                     enum_labels: BTreeMap::new(),
                     value: initial.clone(),
                     min: None,

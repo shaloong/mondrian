@@ -1186,7 +1186,7 @@ mod tests {
         let mut timeline = snapshot_with_effect(collage);
         timeline.sequence.settings.frame_rate = Rational::new(8, 1);
         let mut prefix = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
-        let exposure = EffectType::BasicCorrection.property_path("exposure");
+        let exposure = EffectType::BasicCorrection.property_path("master_exposure");
         for (time, stops) in [
             (TimelineTime::ZERO, 0.0),
             (TimelineTime::new(1, 2).unwrap(), 2.0),
@@ -1868,7 +1868,7 @@ mod tests {
         .unwrap();
 
         let mut prefix = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
-        let exposure = EffectType::BasicCorrection.property_path("exposure");
+        let exposure = EffectType::BasicCorrection.property_path("master_exposure");
         for (frame, stops) in [(2, -0.25), (3, 0.125), (4, 0.75)] {
             prefix
                 .properties

@@ -1815,7 +1815,7 @@ mod tests {
             correction
                 .set_static_value_by_parameter(
                     &EffectType::BasicCorrection
-                        .parameter_id("exposure")
+                        .parameter_id("master_exposure")
                         .expect("exposure parameter"),
                     mondrian_core::automation::PropertyValue::Float(0.5),
                 )
@@ -2455,7 +2455,7 @@ mod tests {
             let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
             correction
                 .set_static_value_by_parameter(
-                    &EffectType::BasicCorrection.parameter_id("exposure").expect("exposure"),
+                    &EffectType::BasicCorrection.parameter_id("master_exposure").expect("exposure"),
                     mondrian_core::automation::PropertyValue::Float(0.5),
                 )
                 .expect("set GPU tail");
@@ -2990,7 +2990,7 @@ mod tests {
         correction
             .set_static_value_by_parameter(
                 &EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("exposure parameter"),
                 mondrian_core::automation::PropertyValue::Float(0.5),
             )
@@ -3555,7 +3555,7 @@ mod tests {
             let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
             correction
                 .set_static_value_by_parameter(
-                    &EffectType::BasicCorrection.parameter_id("exposure").expect("exposure"),
+                    &EffectType::BasicCorrection.parameter_id("master_exposure").expect("exposure"),
                     mondrian_core::automation::PropertyValue::Float(0.5),
                 )
                 .expect("actual GPU tail");

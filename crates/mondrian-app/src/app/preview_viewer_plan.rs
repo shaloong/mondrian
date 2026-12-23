@@ -1435,7 +1435,7 @@ mod heterogeneous_tests {
         let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
         correction
             .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("exposure"),
+                path: EffectType::BasicCorrection.property_path("master_exposure"),
                 value: PropertyValue::Float(0.25),
             })
             .expect("set Basic Correction exposure");
@@ -2028,7 +2028,7 @@ mod heterogeneous_tests {
 
     #[test]
     fn a_point_only_layer_keeps_the_existing_fused_path() {
-        let graph = single_effect_graph(EffectType::BasicCorrection, &[("exposure", 0.25)]);
+        let graph = single_effect_graph(EffectType::BasicCorrection, &[("master_exposure", 0.25)]);
         let resolved = [media_at(graph, 64, 64, 3)];
         let mut scratch = TimelineCompositeScratch::default();
         let layers =

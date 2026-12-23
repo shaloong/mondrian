@@ -852,6 +852,10 @@ fn exposure_from_clip(clip: &Clip, time: TimelineTime) -> f32 {
                 op: EffectRenderOp::ColorAdjust { exposure, .. },
                 ..
             } => Some(*exposure),
+            mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::ExposureGrade { grade },
+                ..
+            } => Some(grade.master().exposure_stops()),
             _ => None,
         })
         .unwrap_or(0.0)
@@ -1858,7 +1862,7 @@ fn splitting_adjustment_layer_keeps_instance_state_isolated() {
     let effect = mondrian_effects::EffectNodeExt::with_defaults(EffectType::BasicCorrection);
     let effect_id = clip.add_effect_node(effect);
     let exposure_id = EffectType::BasicCorrection
-        .parameter_id("exposure")
+        .parameter_id("master_exposure")
         .expect("exposure parameter ID");
     let exposure_path = clip
         .effect_parameter_address(effect_id, &exposure_id)

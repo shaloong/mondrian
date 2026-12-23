@@ -3007,6 +3007,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::GaussianBlurControlled { .. } => 184,
         EffectRenderOp::CropControlled { .. } => 185,
         EffectRenderOp::VignetteControlled { .. } => 186,
+        EffectRenderOp::ExposureGrade { .. } => 187,
         EffectRenderOp::Sharpen { .. } => 3,
         EffectRenderOp::Vignette { .. } => 4,
         EffectRenderOp::ChromaticAberration { .. } => 5,
@@ -5864,6 +5865,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Sharpen { .. }
             | crate::EffectRenderOp::ChromaticAberration { .. }
             | crate::EffectRenderOp::ColorAdjust { .. }
+            | crate::EffectRenderOp::ExposureGrade { .. }
             | crate::EffectRenderOp::WhiteBalance { .. }
             | crate::EffectRenderOp::Primaries { .. }
             | crate::EffectRenderOp::HdrGrading { .. }
@@ -6160,7 +6162,7 @@ mod tests {
         correction
             .set_static_value_by_parameter(
                 &EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("built-in exposure parameter"),
                 PropertyValue::Float(0.25),
             )

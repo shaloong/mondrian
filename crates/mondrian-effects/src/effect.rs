@@ -783,6 +783,10 @@ pub enum EffectRenderOp {
         saturation: f32,
         working_color_space: WorkingColorSpace,
     },
+    /// Validated additive Basic Correction v2 exposure grade (scene-linear).
+    ExposureGrade {
+        grade: crate::ExposureGrade,
+    },
     /// Working-space-aware Bradford white-balance adaptation.
     WhiteBalance {
         grade: crate::WhiteBalanceGrade,
@@ -1752,6 +1756,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .field("saturation", saturation)
                 .field("working_color_space", working_color_space)
                 .finish(),
+            Self::ExposureGrade { grade } => {
+                formatter.debug_struct("ExposureGrade").field("grade", grade).finish()
+            }
             Self::WhiteBalance { grade } => {
                 formatter.debug_struct("WhiteBalance").field("grade", grade).finish()
             }
@@ -2554,6 +2561,17 @@ impl EffectRenderOp {
                 contrast.to_bits().hash(state);
                 saturation.to_bits().hash(state);
                 working_color_space.hash(state);
+            }
+            EffectRenderOp::ExposureGrade { grade } => {
+                187u8.hash(state);
+                let controls = grade.gpu_controls();
+                (controls.channel_code as u8).hash(state);
+                (controls.bypass_flag as u8).hash(state);
+                for stage in [controls.master, controls.red, controls.green, controls.blue] {
+                    for value in stage {
+                        value.to_bits().hash(state);
+                    }
+                }
             }
             EffectRenderOp::WhiteBalance { grade } => {
                 10u8.hash(state);
@@ -3804,7 +3822,7 @@ impl EffectRenderOp {
 
     pub fn estimated_cost(&self) -> u32 {
         match self {
-            EffectRenderOp::ColorAdjust { .. } => 1,
+            EffectRenderOp::ColorAdjust { .. } | EffectRenderOp::ExposureGrade { .. } => 1,
             EffectRenderOp::WhiteBalance { .. }
             | EffectRenderOp::Primaries { .. }
             | EffectRenderOp::AscCdl { .. }
@@ -5039,6 +5057,90 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(3.0),
                 Some(0.01),
             );
+            // Additive Basic Correction v2 dialect. The old three properties
+            // stay first and unchanged; the sentinel is present only on fresh
+            // nodes (or nodes explicitly upgraded by the user).
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "exposure_channels",
+                "Exposure",
+                "通道",
+                "master",
+                vec![
+                    ParameterEnumOption::new(
+                        "master",
+                        "主音轨",
+                        "builtin.basic_correction.exposure_channels.master",
+                    ),
+                    ParameterEnumOption::new(
+                        "individual_channels",
+                        "单个通道",
+                        "builtin.basic_correction.exposure_channels.individual_channels",
+                    ),
+                ],
+            );
+            for (group, prefix) in [
+                ("Master", "master"),
+                ("Red", "red"),
+                ("Green", "green"),
+                ("Blue", "blue"),
+            ] {
+                let (exposure_name, offset_name, gamma_name) = match prefix {
+                    "Master" | "master" => ("曝光度", "偏移", "灰度系数校正"),
+                    "Red" | "red" => ("红色曝光度", "红色偏移", "红色灰度系数校正"),
+                    "Green" | "green" => ("绿色曝光度", "绿色偏移", "绿色灰度系数校正"),
+                    "Blue" | "blue" => ("蓝色曝光度", "蓝色偏移", "蓝色灰度系数校正"),
+                    _ => unreachable!(),
+                };
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("{prefix}_exposure"),
+                    group,
+                    exposure_name,
+                    PropertyValue::Float(0.0),
+                    Some(-100.0),
+                    Some(100.0),
+                    Some(0.01),
+                );
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("{prefix}_offset"),
+                    group,
+                    offset_name,
+                    PropertyValue::Float(0.0),
+                    Some(-2.0),
+                    Some(2.0),
+                    Some(0.01),
+                );
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("{prefix}_gamma"),
+                    group,
+                    gamma_name,
+                    PropertyValue::Float(1.0),
+                    Some(0.1),
+                    Some(10.0),
+                    Some(0.01),
+                );
+            }
+            let bypass_path = effect_type.property_path("bypass_linear_light");
+            let mut bypass = PropertyDescriptor::new(
+                bypass_path,
+                "不使用线性光转换",
+                PropertyValue::Bool(false),
+            )
+            .with_parameter_id(builtin_parameter_id(&effect_type, "bypass_linear_light"))
+            .with_animatable(false);
+            bypass.ui_metadata = AnimatablePropertyUiMetadata {
+                group_name: Some("Exposure".to_owned()),
+                supports_spatial: false,
+                display_order: Some(properties.iter().count() as u32),
+            };
+            properties.define(bypass);
         }
         EffectType::WhiteBalance => {
             define_builtin_property(
@@ -20077,7 +20179,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "lifetime_random" | "speed_random" | "size_random" | "color_variation"
             | "opacity_variation",
         ) => ParameterUnit::Percent,
-        (EffectType::BasicCorrection, "exposure") => ParameterUnit::Stops,
+        (
+            EffectType::BasicCorrection,
+            "exposure" | "master_exposure" | "red_exposure" | "green_exposure" | "blue_exposure",
+        ) => ParameterUnit::Stops,
         (EffectType::HdrGrading, parameter)
             if parameter == "global_exposure"
                 || parameter.ends_with("_center")
@@ -21744,6 +21849,20 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
             let saturation_id = builtin_parameter_id(effect_type, "saturation");
             Some(Arc::new(move |effect, context, graph| {
+                let grade =
+                    crate::exposure_grade_from_node(effect, context.time).map_err(|error| {
+                        EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: error.to_string(),
+                        }
+                    })?;
+                if let Some(grade) = grade {
+                    if !grade.is_identity() {
+                        graph.append_unary(EffectRenderOp::ExposureGrade { grade });
+                    }
+                    return Ok(());
+                }
                 let exposure = effect.evaluate_f32_parameter(&exposure_id, context.time, 0.0);
                 let contrast = effect.evaluate_f32_parameter(&contrast_id, context.time, 1.0);
                 let saturation = effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0);
@@ -36043,7 +36162,18 @@ mod tests {
 
     #[test]
     fn primary_color_graph_identity_includes_sequence_working_space() {
-        let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
+        let fresh = EffectNode::with_defaults(EffectType::BasicCorrection);
+        let mut document = serde_json::to_value(&fresh).expect("serialize legacy fixture");
+        let bag = document
+            .get_mut("properties")
+            .and_then(|value| value.get_mut("properties"))
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("serialized property bag");
+        for parameter in crate::EXPOSURE_V2_PARAMETER_IDS {
+            bag.remove(&EffectType::BasicCorrection.property_path(parameter));
+        }
+        let mut effect: EffectNode =
+            serde_json::from_value(document).expect("reopen three-property legacy node");
         let saturation_id = EffectType::BasicCorrection
             .parameter_id("saturation")
             .expect("saturation parameter ID");

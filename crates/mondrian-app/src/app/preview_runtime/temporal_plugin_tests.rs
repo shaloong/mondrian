@@ -1252,8 +1252,9 @@ fn qualify_time_blur_nle(case: TimeBlurNleCase) {
             .unwrap();
         let correction = &state.active_sequence().unwrap().find_clip(clip_id).unwrap().effects[0];
         let correction_id = correction.id;
-        let exposure_id =
-            mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+        let exposure_id = mondrian_effects::EffectType::BasicCorrection
+            .parameter_id("master_exposure")
+            .unwrap();
         let exposure = correction
             .properties
             .iter()

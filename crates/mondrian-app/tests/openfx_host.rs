@@ -1383,7 +1383,7 @@ fn authored_filter_graph(
         correction
             .set_static_value_by_parameter(
                 &mondrian_effects::EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("exposure"),
                 PropertyValue::Float(0.5),
             )

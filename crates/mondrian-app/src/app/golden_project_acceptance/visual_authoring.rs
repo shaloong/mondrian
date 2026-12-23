@@ -157,9 +157,9 @@ enum ContentEvidence {
         clip_id: ClipId,
         effect_id: EffectId,
         working_color_space: &'static str,
-        exposure: f32,
-        contrast: f32,
-        saturation: f32,
+        master_exposure: f32,
+        master_offset: f32,
+        master_gamma: f32,
     },
     Lut {
         author_steps: Vec<AuthorTransitionEvidence>,
@@ -1086,15 +1086,15 @@ pub(super) fn execute_visual_stage(
         "add-primary-color",
     )?;
     let primary_exposure = 0.35;
-    let primary_contrast = 1.2;
-    let primary_saturation = 0.72;
+    let primary_offset = 0.04;
+    let primary_gamma = 1.2;
     let primary_steps = vec![
         primary_add_step,
         set_effect_parameter(
             state,
             left_clip,
             primary_effect_id,
-            "exposure",
+            "master_exposure",
             PropertyValue::Float(primary_exposure),
             "set-primary-exposure",
         )?,
@@ -1102,17 +1102,17 @@ pub(super) fn execute_visual_stage(
             state,
             left_clip,
             primary_effect_id,
-            "contrast",
-            PropertyValue::Float(primary_contrast),
-            "set-primary-contrast",
+            "master_offset",
+            PropertyValue::Float(primary_offset),
+            "set-primary-offset",
         )?,
         set_effect_parameter(
             state,
             left_clip,
             primary_effect_id,
-            "saturation",
-            PropertyValue::Float(primary_saturation),
-            "set-primary-saturation",
+            "master_gamma",
+            PropertyValue::Float(primary_gamma),
+            "set-primary-gamma",
         )?,
     ];
     let primary_content = ContentEvidence::PrimaryColor {
@@ -1120,9 +1120,9 @@ pub(super) fn execute_visual_stage(
         clip_id: left_clip_id,
         effect_id: primary_effect_id,
         working_color_space: "linear_rec2020",
-        exposure: primary_exposure,
-        contrast: primary_contrast,
-        saturation: primary_saturation,
+        master_exposure: primary_exposure,
+        master_offset: primary_offset,
+        master_gamma: primary_gamma,
     };
 
     let (lut_effect_id, lut_add_step) = add_effect(state, left_clip, EffectType::Lut3D, "add-lut")?;
@@ -1674,9 +1674,9 @@ pub(super) fn execute_visual_stage(
         "save/reopen changed basic Mask opacity"
     );
     for (parameter, value) in [
-        ("exposure", primary_exposure),
-        ("contrast", primary_contrast),
-        ("saturation", primary_saturation),
+        ("master_exposure", primary_exposure),
+        ("master_offset", primary_offset),
+        ("master_gamma", primary_gamma),
     ] {
         assert_effect_parameter(
             sequence,

@@ -4144,6 +4144,7 @@ fn mix_temporal_frames_controlled<E>(
 fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
     match op {
         crate::EffectRenderOp::ColorAdjust { .. } => "color_adjust",
+        crate::EffectRenderOp::ExposureGrade { .. } => "exposure_grade",
         crate::EffectRenderOp::WhiteBalance { .. } => "white_balance",
         crate::EffectRenderOp::Primaries { .. } => "primaries",
         crate::EffectRenderOp::HdrGrading { .. } => "hdr_grading",
