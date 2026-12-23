@@ -37,6 +37,8 @@ pub struct Slider {
     focused: bool,
     focus_visible: bool,
     geometry: Cell<SliderGeometry>,
+    vertical: bool,
+    scale_marks: &'static [(f32, &'static str)],
     on_change: Option<Box<SliderChangeAction>>,
     on_edit: Option<Box<SliderEditAction>>,
     accessible_name: Option<String>,
@@ -95,6 +97,18 @@ impl Slider {
         self
     }
 
+    /// Orient the slider from minimum at the bottom to maximum at the top.
+    pub fn vertical(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+
+    /// Add labelled values to the left of a vertical slider, highest first.
+    pub fn with_scale_marks(mut self, marks: &'static [(f32, &'static str)]) -> Self {
+        self.scale_marks = marks;
+        self
+    }
+
     /// Create a slider with a clamped initial value.
     pub fn new(value: f32, min: f32, max: f32) -> Self {
         Self {
@@ -106,6 +120,8 @@ impl Slider {
             dragging: false,
             focused: false,
             focus_visible: false,
+            vertical: false,
+            scale_marks: &[],
             geometry: Cell::new(SliderVisualTokens::default().geometry()),
             on_change: None,
             on_edit: None,
@@ -199,11 +215,40 @@ impl Slider {
     }
 
     fn track_rect(&self) -> Rect {
-        self.geometry.get().track_rect(self.bounds)
+        if !self.vertical {
+            return self.geometry.get().track_rect(self.bounds);
+        }
+        let visual = self.visual.get();
+        let height = (self.bounds.height - visual.thumb_size).max(0.0);
+        Rect::new(
+            self.bounds.center().x - visual.track_height * 0.5,
+            self.bounds.center().y - height * 0.5,
+            visual.track_height,
+            height,
+        )
+    }
+
+    fn pointer_ratio(&self, position: Point) -> f32 {
+        if !self.vertical {
+            return self.geometry.get().ratio_at_position(self.bounds, position);
+        }
+        let track = self.track_rect();
+        (1.0 - (position.y - track.y) / track.height.max(1.0)).clamp(0.0, 1.0)
     }
 
     fn thumb_rect(&self) -> Rect {
-        self.geometry.get().thumb_rect(self.bounds, self.ratio())
+        if !self.vertical {
+            return self.geometry.get().thumb_rect(self.bounds, self.ratio());
+        }
+        let track = self.track_rect();
+        let h = self.visual.get().thumb_size;
+        let w = (h * 1.6).min(self.bounds.width);
+        Rect::new(
+            track.center().x - w * 0.5,
+            track.y + track.height * (1.0 - self.ratio()) - h * 0.5,
+            w,
+            h,
+        )
     }
 
     /// Synchronize the coordinate from a fresh model without dispatching an edit.
@@ -314,7 +359,12 @@ impl Widget for Slider {
     }
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
-        constraint.constrain(self.geometry.get().measure_size())
+        let size = self.geometry.get().measure_size();
+        constraint.constrain(if self.vertical {
+            Size::new(size.height, size.width)
+        } else {
+            size
+        })
     }
 
     fn layout(&mut self, bounds: Rect) {
@@ -345,7 +395,7 @@ impl Widget for Slider {
                     self.drag_start = Some(self.value());
                     let gesture = mondrian_core::AuthoringGestureId::new();
                     self.gesture = Some(gesture);
-                    let ratio = self.geometry.get().ratio_at_position(self.bounds, *position);
+                    let ratio = self.pointer_ratio(*position);
                     self.set_value(self.model.value_at_ratio(ratio));
                     self.dispatch_edit(ValueEdit::Begin(gesture), ctx);
                     ctx.request_repaint();
@@ -448,8 +498,39 @@ impl Widget for Slider {
         let spacing = &ctx.theme.spacing;
         let visual = self.visual.get();
 
-        // Track background
         let track = self.track_rect();
+        if self.vertical && self.range() > 0.0 {
+            let style = &ctx.theme.typography.metadata;
+            let right = track.x - spacing.icon_size;
+            let mut next_y = self.bounds.y;
+            for &(value, label) in self.scale_marks {
+                let ratio = (self.model.max() - value) / self.range();
+                if !(0.0..=1.0).contains(&ratio) {
+                    continue;
+                }
+                let y = track.y + track.height * ratio;
+                let x = right
+                    - spacing.xs
+                    - crate::text_metrics::measure_single_line(label, style.font_size).0;
+                if y >= next_y && x >= self.bounds.x {
+                    ctx.encoder.draw_text(
+                        label,
+                        style.font_size,
+                        Point::new(x, y - style.line_height * 0.5),
+                        tokens.muted_foreground,
+                    );
+                    ctx.encoder.draw_line(
+                        Point::new(right, y),
+                        Point::new(right + spacing.sm, y),
+                        spacing.border_standard,
+                        tokens.text_tertiary,
+                    );
+                    next_y = y + style.line_height;
+                }
+            }
+        }
+
+        // Track background
         let track_color = if self.enabled {
             tokens.surface_2
         } else {
@@ -464,10 +545,18 @@ impl Widget for Slider {
 
         // Filled track
         let ratio = self.ratio();
-        let fill_w = track.width * ratio;
-        if fill_w > 0.0 {
-            let track_fill = Rect::new(track.x, track.y, fill_w, track.height);
-            ctx.encoder.draw_rect(track_fill, fill_color, spacing.radius_full);
+        let fill = if self.vertical {
+            Rect::new(
+                track.x,
+                track.y + track.height * (1.0 - ratio),
+                track.width,
+                track.height * ratio,
+            )
+        } else {
+            Rect::new(track.x, track.y, track.width * ratio, track.height)
+        };
+        if ratio > 0.0 {
+            ctx.encoder.draw_rect(fill, fill_color, spacing.radius_full);
         }
 
         let thumb_rect = self.thumb_rect();
@@ -482,7 +571,18 @@ impl Widget for Slider {
             );
             ctx.encoder.draw_rect(halo, ring, halo.height * 0.5);
         }
-        ctx.encoder.draw_rect(thumb_rect, fill_color, thumb_rect.height * 0.5);
+        if self.vertical {
+            ctx.encoder.draw_rect(thumb_rect, fill_color, spacing.radius_sm);
+            let center = thumb_rect.center();
+            ctx.encoder.draw_line(
+                Point::new(thumb_rect.x + spacing.xs, center.y),
+                Point::new(thumb_rect.x + thumb_rect.width - spacing.xs, center.y),
+                spacing.border_standard,
+                tokens.primary_foreground,
+            );
+        } else {
+            ctx.encoder.draw_rect(thumb_rect, fill_color, thumb_rect.height * 0.5);
+        }
     }
 
     fn hit_test(&self, point: Point) -> bool {
@@ -573,7 +673,7 @@ impl Slider {
         if range <= 0.0 {
             return;
         }
-        let ratio = self.geometry.get().ratio_at_position(self.bounds, *position);
+        let ratio = self.pointer_ratio(*position);
         self.set_value_from_input(self.model.value_at_ratio(ratio), ctx);
     }
 }
@@ -581,6 +681,18 @@ impl Slider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_track_and_thumb_match_pointer_values() {
+        let mut slider = Slider::new(0.0, 0.0, 1.0).vertical();
+        slider.layout(Rect::new(21.0, 13.0, 48.0, 160.0));
+        for value in [0.0, 0.5, 1.0] {
+            slider.set_value(value);
+            assert!((slider.pointer_ratio(slider.thumb_rect().center()) - value).abs() < 1e-5);
+        }
+        assert_eq!(slider.pointer_ratio(Point::new(25.0, -4.0)), 1.0);
+        assert_eq!(slider.pointer_ratio(Point::new(25.0, 200.0)), 0.0);
+    }
     use crate::test_utils::{make_event_ctx, DummyFocus, DummyShortcut, DummyTooltip};
     use mondrian_ui_core::widget::{DrawCommandEncoder, PointerCaptureRequest};
     use mondrian_ui_theme::ThemePreset;

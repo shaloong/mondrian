@@ -359,7 +359,7 @@ mod tests {
                 version: APP_UI_PREFERENCES_VERSION + 1,
                 theme_preference: ThemePreference::Light,
                 locale_preference: Default::default(),
-                workspace_preset: WorkspacePreset::Export,
+                workspace_preset: WorkspacePreset::Audio,
                 recent_projects: Vec::new(),
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),

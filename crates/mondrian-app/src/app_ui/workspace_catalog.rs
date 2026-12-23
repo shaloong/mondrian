@@ -154,7 +154,6 @@ impl WorkspaceLabel {
                 WorkspacePreset::Color => "command-workspace-color",
                 WorkspacePreset::Audio => "command-workspace-audio",
                 WorkspacePreset::Compositing => "command-workspace-compositing",
-                WorkspacePreset::Export => "command-workspace-export",
                 WorkspacePreset::Custom | WorkspacePreset::Named(_) => "workspace-custom",
             }),
         }

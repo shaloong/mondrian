@@ -151,6 +151,10 @@ logical size and maximized flag across project close/open; maximized and
 minimized extents cannot overwrite the normal restore size. Startup always
 leaves minimized/maximized state and applies equal minimum/maximum dimensions.
 The fixed Startup maximum is removed before increasing the Workspace minimum.
+On Windows, initial placement and transitions between Startup and Workspace
+fit the nearest monitor's work area in logical pixels. Both exclude the taskbar.
+If the requested workspace size exceeds that area, the editor opens maximized
+with a smaller restore size. A smaller work area also caps the native minimum.
 
 Empty and model-only UI construction must not create an `AppState`. A disabled
 empty Timeline has explicit unavailable edit flags, and a model-only shell has
@@ -299,6 +303,20 @@ the production source file.
 
 `paint()` must be side-effect free. `event()` may request platform side effects through `EventRequests`; app/platform layers execute them.
 
+During wheel and thumb movement, `ScrollView` calls `Widget::layout_after_scroll`
+with the new absolute bounds. The default runs normal layout. A property
+panel can reuse row heights, and a flex container can place children from
+their local rectangles. Both paths update input and paint geometry together.
+Resize, style and content changes still require normal layout. A clipped
+property row skips its base paint outside the viewport. Overlays keep their
+own paint pass so a popup may extend beyond its anchor.
+
+The Viewer emits a base fill and `DrawCommand::CheckerTiles` for transparent
+backgrounds. The native renderer interpolates tile coordinates across one
+quad anchored at the unclipped canvas origin. Final DPI conversion scales
+the canvas and tile size together. Other draw encoders can use the default
+rectangle implementation.
+
 Inspector effect rows are projected from the domain `ParameterSchema`. Numeric
 soft bounds and step, enum options, and typed resource intent come from that
 single schema; `AnimatablePropertyUiMetadata` groups, orders, or spatially lays
@@ -405,6 +423,12 @@ fidelity cannot rewrite interpolation. Point metadata keeps identity, policy
 and context commands together. Virtual boundaries have fixed time and editable
 value; real author keys remain movable and deletable even at viewport edges.
 Escape restores widget projection and cancels the canonical author gesture.
+
+The Layer animation button opens a modal editor for the selected clip. It
+uses the same channel projection, gesture adapter and view identity as the
+compact row for channels with authored keys. Changing the selection or
+authoring session retires the dialog. F1 requests keyboard help from the
+focused curve editor. Hover and focus changes leave the graph unobstructed.
 
 Scalar floating-point visual Effect parameters use this same curve editor and
 stable-key Product Action path. The Inspector projects the definition-owned
@@ -2462,7 +2486,7 @@ only after the guarded unsaved-work decision and immediately before bounded
 preview/project cleanup begins, so it cannot bypass save/discard/cancel
 semantics but still bounds a cleanup call blocked in a third-party runtime.
 
-The Export workspace projects the selected Sequence's Dynamic HDR Program
+The Export dialog projects the selected Sequence's Dynamic HDR Program
 state without duplicating it into the export preset or a shell-local settings
 draft. Its intent dropdown emits only the typed `ui.dynamic_hdr.apply_edit`
 Product Action and is writable only for the active Sequence. It exposes Omit,
@@ -3014,6 +3038,8 @@ active. Closing restores the original focus only if the control still exists and
 is focusable. Replacing a modal retains the original background restoration target.
 Scopes without focusable controls still consume keyboard input without targeting
 the background. This contract is independent of pointer overlay hit testing.
+Modal entry and restoration use programmatic focus. Switching scopes also
+retires pending and visible tooltips from the previous scope.
 
 Focused controls receive Tab first so an active IME or an editor's own Tab
 command can consume it before traversal. Resource locale updates change captions

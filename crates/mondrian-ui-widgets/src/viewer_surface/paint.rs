@@ -22,26 +22,7 @@ pub(super) fn paint_checkerboard(ctx: &mut PaintContext, canvas: Rect) {
     let [_, dark, light] = super::ViewerCanvasBackground::Checkerboard.paint_colors(ctx.theme);
     ctx.encoder.draw_rect(canvas, dark, 0.0);
 
-    let columns = (canvas.width / CHECKER_TILE_SIZE).ceil().max(1.0) as usize;
-    let rows = (canvas.height / CHECKER_TILE_SIZE).ceil().max(1.0) as usize;
-    for row in 0..rows {
-        for column in 0..columns {
-            if (row + column) % 2 == 0 {
-                let x = canvas.x + column as f32 * CHECKER_TILE_SIZE;
-                let y = canvas.y + row as f32 * CHECKER_TILE_SIZE;
-                ctx.encoder.draw_rect(
-                    Rect::new(
-                        x,
-                        y,
-                        (canvas.x + canvas.width - x).clamp(0.0, CHECKER_TILE_SIZE),
-                        (canvas.y + canvas.height - y).clamp(0.0, CHECKER_TILE_SIZE),
-                    ),
-                    light,
-                    0.0,
-                );
-            }
-        }
-    }
+    ctx.encoder.draw_checker_tiles(canvas, light, CHECKER_TILE_SIZE);
 }
 
 // ── Triangle icons ───────────────────────────────────────────────────────────────

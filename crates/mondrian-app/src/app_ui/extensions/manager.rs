@@ -747,7 +747,7 @@ impl Manager {
             ))
         };
         let row = |children| FlexChild::fixed(Box::new(FlexContainer::row(children).with_gap(8.0)));
-        let mut header = vec![label(text("extension-manager"))];
+        let mut header = vec![super::review::heading(text("extension-manager"))];
         if self.restart {
             header.push(label(text("extension-restart")));
         }
@@ -1081,7 +1081,9 @@ impl Manager {
                 items.push(label(text("extension-empty")));
             }
             footer = FlexChild::fixed(Box::new(
-                Button::new(text("extension-done")).on_click(app_shell_close_modal_action()),
+                Button::new(text("extension-done"))
+                    .primary()
+                    .on_click(app_shell_close_modal_action()),
             ));
         }
         self.view.set(header, items, footer);

@@ -301,7 +301,7 @@ impl MusicalTimeDialog {
             card: Rect::ZERO,
             title: Label::new(localizer.text("music-title"))
                 .popover_foreground()
-                .with_font_size(20.0)
+                .with_font_size(18.0)
                 .with_padding(0.0, 0.0),
             description: Label::new(localizer.text("music-description"))
                 .muted()
@@ -337,7 +337,7 @@ impl MusicalTimeDialog {
                     MusicalTimeDraftUpdate::SaveMusicalChange,
                 ),
             ),
-            remove_change: Button::new(localizer.text("music-remove-change")).on_click(
+            remove_change: Button::new(localizer.text("music-remove-change")).minimal().on_click(
                 app_shell_musical_time_draft_changed_action(
                     MusicalTimeDraftUpdate::RemoveMusicalChange,
                 ),
@@ -347,8 +347,10 @@ impl MusicalTimeDialog {
                 .wrapped()
                 .with_padding(0.0, 0.0),
             cancel: Button::new(localizer.text("sequence-cancel"))
+                .secondary()
                 .on_click(app_shell_close_modal_action()),
             apply: Button::new(localizer.text("sequence-apply"))
+                .primary()
                 .on_click(app_shell_confirm_musical_time_action()),
             localizer,
         };
@@ -667,6 +669,9 @@ impl Widget for MusicalTimeDialog {
     }
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        let content = self.surface.content_rect(self.card);
+        self.surface
+            .paint_action_divider(self.card, content.y + content.height - 32.0, ctx);
         for i in 0..self.child_count() {
             if let Some(child) = self.child(i) {
                 child.paint(ctx);

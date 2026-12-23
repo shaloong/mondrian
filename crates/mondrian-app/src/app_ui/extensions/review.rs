@@ -13,8 +13,19 @@ pub struct ReviewSurface {
     pub(super) surface: DialogSurface,
     bounds: Rect,
     header: FlexContainer,
+    footer_top: f32,
     pub(super) list: ScrollView,
     pub(super) footer: FlexContainer,
+}
+
+pub(super) fn heading(title: String) -> FlexChild {
+    let theme = mondrian_ui_theme::current_theme();
+    FlexChild::fixed(Box::new(
+        mondrian_ui_widgets::Label::new(title)
+            .with_font_size(theme.typography.heading_h3.font_size)
+            .popover_foreground()
+            .with_padding(0.0, 0.0),
+    ))
 }
 
 impl ReviewSurface {
@@ -25,6 +36,7 @@ impl ReviewSurface {
                 .with_content_padding(18.0),
             bounds: Rect::ZERO,
             header: FlexContainer::column(vec![]),
+            footer_top: 0.0,
             list: ScrollView::new(None),
             footer: FlexContainer::column(vec![]),
         }
@@ -59,15 +71,16 @@ impl Widget for ReviewSurface {
         let footer = self.footer.measure(constraint).height.min(r.height);
         let head = self.header.measure(constraint).height.min((r.height - footer).max(0.0));
         let middle = (r.height - head - footer).max(0.0);
-        let gap = 10.0f32.min(middle * 0.5);
+        let gap = mondrian_ui_theme::current_theme().spacing.md.min(middle / 3.0);
         self.header.layout(Rect::new(r.x, r.y, r.width, head));
         self.list.layout(Rect::new(
             r.x,
             r.y + head + gap,
             r.width,
-            middle - gap * 2.0,
+            (middle - gap * 3.0).max(0.0),
         ));
-        self.footer.layout(Rect::new(r.x, r.y + r.height - footer, r.width, footer));
+        self.footer_top = r.y + r.height - footer;
+        self.footer.layout(Rect::new(r.x, self.footer_top, r.width, footer));
     }
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
         if matches!(event, UiEvent::KeyDown { key: KeyCode::Escape, .. }) {
@@ -84,7 +97,9 @@ impl Widget for ReviewSurface {
         EventResult::Ignored
     }
     fn paint(&self, ctx: &mut PaintContext) {
-        self.surface.paint(self.bounds, self.surface.card_rect(self.bounds), ctx);
+        let card = self.surface.card_rect(self.bounds);
+        self.surface.paint(self.bounds, card, ctx);
+        self.surface.paint_action_divider(card, self.footer_top, ctx);
         self.header.paint(ctx);
         self.list.paint(ctx);
         self.footer.paint(ctx);

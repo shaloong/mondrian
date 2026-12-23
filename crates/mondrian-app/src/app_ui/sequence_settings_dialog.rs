@@ -1097,33 +1097,30 @@ const CARD_MIN_HEIGHT: f32 = 500.0;
 const CARD_HEIGHT: f32 = 660.0;
 const CONTENT_PADDING: f32 = 20.0;
 const FIELD_HEIGHT: f32 = 34.0;
-const DROPDOWN_HEIGHT: f32 = 28.0;
+const DROPDOWN_HEIGHT: f32 = 32.0;
 const ROW_GAP: f32 = 12.0;
-const TAB_Y: f32 = 78.0;
+const TAB_Y: f32 = 62.0;
 const TAB_BUTTON_WIDTH: f32 = 88.0;
-const TAB_BUTTON_HEIGHT: f32 = 28.0;
+const TAB_BUTTON_HEIGHT: f32 = 32.0;
 const NAME_Y: f32 = 138.0;
-const FORMAT_LABEL_BASELINE_Y: f32 = 188.0;
+const FORMAT_LABEL_BASELINE_Y: f32 = 182.0;
 const FORMAT_ROW_1_Y: f32 = 204.0;
-const FORMAT_ROW_2_Y: f32 = 252.0;
-const FORMAT_ROW_3_Y: f32 = 300.0;
-const FORMAT_ROW_4_Y: f32 = 348.0;
-const FORMAT_ROW_5_Y: f32 = 396.0;
-const AUDIO_LABEL_BASELINE_Y: f32 = 456.0;
-const AUDIO_ROW_Y: f32 = 472.0;
-const PREVIEW_LABEL_BASELINE_Y: f32 = 126.0;
+const FORMAT_ROW_2_Y: f32 = 264.0;
+const FORMAT_ROW_3_Y: f32 = 312.0;
+const FORMAT_ROW_4_Y: f32 = 360.0;
+const PREVIEW_LABEL_BASELINE_Y: f32 = 116.0;
 const PREVIEW_ROW_Y: f32 = 142.0;
 const PREVIEW_SCALE_LABEL_Y: f32 = 188.0;
-const PREVIEW_SCALE_ROW_Y: f32 = 202.0;
+const PREVIEW_SCALE_ROW_Y: f32 = 210.0;
 const BUTTON_WIDTH: f32 = 88.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 8.0;
 const BUTTON_BOTTOM_INSET: f32 = 20.0;
 const TITLE_FONT_SIZE: f32 = 18.0;
 const LABEL_FONT_SIZE: f32 = 12.0;
-const TITLE_BASELINE_Y: f32 = 22.0;
-const DESCRIPTION_BASELINE_Y: f32 = 46.0;
-const NAME_LABEL_BASELINE_Y: f32 = 132.0;
+const TITLE_BASELINE_Y: f32 = 0.0;
+const DESCRIPTION_BASELINE_Y: f32 = 28.0;
+const NAME_LABEL_BASELINE_Y: f32 = 112.0;
 
 /// Sequence settings modal for the app UI product shell.
 pub struct SequenceSettingsDialog {
@@ -1202,6 +1199,8 @@ impl SequenceSettingsDialog {
             .into_iter()
             .map(|tab| {
                 Button::new(tab.label(localizer.as_ref()))
+                    .minimal()
+                    .active(tab == SequenceSettingsTabPayload::Format)
                     .on_click(app_shell_sequence_settings_tab_changed_action(tab))
             })
             .collect();
@@ -1411,8 +1410,21 @@ impl SequenceSettingsDialog {
     /// Select the visible settings section.
     pub fn set_active_tab(&mut self, tab: SequenceSettingsTabPayload) {
         self.active_tab = tab;
+        for (button, page) in self.tab_buttons.iter_mut().zip(SequenceSettingsTabPayload::ALL) {
+            button.set_active(tab == page);
+        }
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
+        }
+    }
+
+    // Inactive tab controls must not capture clicks or remain in the Tab order.
+    fn child_visible(&self, index: usize) -> bool {
+        match index {
+            5..=9 | 13..=22 | 32..=34 => self.active_tab == SequenceSettingsTabPayload::Format,
+            10 | 12 | 35..=37 => self.active_tab == SequenceSettingsTabPayload::Preview,
+            11 | 23..=31 | 40 => self.active_tab == SequenceSettingsTabPayload::Color,
+            _ => true,
         }
     }
 
@@ -1455,7 +1467,7 @@ impl Widget for SequenceSettingsDialog {
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
-        self.card = self.surface.card_rect(bounds);
+        self.card = self.surface.card_rect(bounds.inset(10.0, 10.0));
         let content = self.surface.content_rect(self.card);
         self.title_label.layout(Rect::new(
             content.x,
@@ -1480,125 +1492,123 @@ impl Widget for SequenceSettingsDialog {
 
         let half = (content.width - ROW_GAP) * 0.5;
         let right_x = content.x + half + ROW_GAP;
+        // Keep the primary controls full height and compress the space between
+        // groups first. The bottom line is reserved for validation feedback.
+        let tight = ((586.0 - self.card.height) / 76.0).clamp(0.0, 1.0);
+        let field_y = |y: f32| content.y + y - (y - TAB_Y - TAB_BUTTON_HEIGHT) * tight * 0.14;
         match self.active_tab {
             SequenceSettingsTabPayload::Format => {
-                self.name_label.layout(Rect::new(
-                    content.x,
-                    content.y + NAME_LABEL_BASELINE_Y,
-                    content.width,
-                    LABEL_FONT_SIZE * 1.5,
-                ));
-                self.name_input.layout(Rect::new(
-                    content.x,
-                    content.y + NAME_Y,
-                    content.width,
-                    FIELD_HEIGHT,
-                ));
+                for (label, input, x) in [
+                    (
+                        &mut self.name_label,
+                        &mut self.name_input as &mut dyn Widget,
+                        content.x,
+                    ),
+                    (
+                        &mut self.start_timecode_label,
+                        &mut self.start_timecode_input as &mut dyn Widget,
+                        right_x,
+                    ),
+                ] {
+                    label.layout(Rect::new(
+                        x,
+                        field_y(NAME_LABEL_BASELINE_Y),
+                        half,
+                        LABEL_FONT_SIZE * 1.5,
+                    ));
+                    input.layout(Rect::new(x, field_y(NAME_Y), half, FIELD_HEIGHT));
+                }
                 self.format_label.layout(Rect::new(
                     content.x,
-                    content.y + FORMAT_LABEL_BASELINE_Y,
+                    field_y(FORMAT_LABEL_BASELINE_Y),
                     content.width,
                     LABEL_FONT_SIZE * 1.5,
                 ));
                 self.editing_mode_dropdown.layout(Rect::new(
                     content.x,
-                    content.y + FORMAT_ROW_1_Y,
+                    field_y(FORMAT_ROW_1_Y),
                     half,
                     DROPDOWN_HEIGHT,
                 ));
                 self.resolution_dropdown.layout(Rect::new(
                     right_x,
-                    content.y + FORMAT_ROW_1_Y,
+                    field_y(FORMAT_ROW_1_Y),
                     half,
                     DROPDOWN_HEIGHT,
                 ));
                 self.frame_size_label.layout(Rect::new(
                     content.x,
-                    content.y + FORMAT_ROW_2_Y - 16.0,
+                    field_y(FORMAT_ROW_2_Y) - 21.0,
                     content.width,
                     LABEL_FONT_SIZE * 1.5,
                 ));
                 self.resolution_width_input.layout(Rect::new(
                     content.x,
-                    content.y + FORMAT_ROW_2_Y,
+                    field_y(FORMAT_ROW_2_Y),
                     half,
                     FIELD_HEIGHT,
                 ));
                 self.resolution_height_input.layout(Rect::new(
                     right_x,
-                    content.y + FORMAT_ROW_2_Y,
+                    field_y(FORMAT_ROW_2_Y),
                     half,
                     FIELD_HEIGHT,
                 ));
                 self.frame_rate_dropdown.layout(Rect::new(
                     content.x,
-                    content.y + FORMAT_ROW_3_Y,
+                    field_y(FORMAT_ROW_3_Y),
                     half,
                     DROPDOWN_HEIGHT,
                 ));
                 self.pixel_aspect_ratio_dropdown.layout(Rect::new(
                     right_x,
-                    content.y + FORMAT_ROW_3_Y,
+                    field_y(FORMAT_ROW_3_Y),
                     half,
                     DROPDOWN_HEIGHT,
                 ));
                 self.field_order_dropdown.layout(Rect::new(
                     content.x,
-                    content.y + FORMAT_ROW_4_Y,
+                    field_y(FORMAT_ROW_4_Y),
                     half,
                     DROPDOWN_HEIGHT,
                 ));
                 self.timeline_display_format_dropdown.layout(Rect::new(
                     right_x,
-                    content.y + FORMAT_ROW_4_Y,
+                    field_y(FORMAT_ROW_4_Y),
                     half,
                     DROPDOWN_HEIGHT,
-                ));
-                self.start_timecode_label.layout(Rect::new(
-                    content.x,
-                    content.y + FORMAT_ROW_5_Y - 16.0,
-                    half,
-                    LABEL_FONT_SIZE * 1.5,
-                ));
-                self.start_timecode_input.layout(Rect::new(
-                    content.x,
-                    content.y + FORMAT_ROW_5_Y,
-                    half,
-                    FIELD_HEIGHT,
                 ));
                 self.audio_label.layout(Rect::new(
                     content.x,
-                    content.y + AUDIO_LABEL_BASELINE_Y,
+                    field_y(410.0),
                     content.width,
                     LABEL_FONT_SIZE * 1.5,
                 ));
-                self.audio_sample_rate_dropdown.layout(Rect::new(
-                    content.x,
-                    content.y + AUDIO_ROW_Y,
-                    half,
-                    DROPDOWN_HEIGHT,
-                ));
-                self.audio_channel_layout_dropdown.layout(Rect::new(
-                    right_x,
-                    content.y + AUDIO_ROW_Y,
-                    half,
-                    DROPDOWN_HEIGHT,
-                ));
-                self.audio_display_format_dropdown.layout(Rect::new(
-                    content.x,
-                    content.y + AUDIO_ROW_Y + 38.0,
-                    half,
-                    DROPDOWN_HEIGHT,
-                ));
+                let third = (content.width - 2.0 * ROW_GAP) / 3.0;
+                for (index, dropdown) in [
+                    &mut self.audio_sample_rate_dropdown,
+                    &mut self.audio_channel_layout_dropdown,
+                    &mut self.audio_display_format_dropdown,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    dropdown.layout(Rect::new(
+                        content.x + index as f32 * (third + ROW_GAP),
+                        field_y(436.0),
+                        third,
+                        DROPDOWN_HEIGHT,
+                    ));
+                }
             }
             SequenceSettingsTabPayload::Color => {
                 self.color_label.layout(Rect::new(
                     content.x,
-                    content.y + NAME_LABEL_BASELINE_Y,
+                    field_y(NAME_LABEL_BASELINE_Y),
                     content.width,
                     LABEL_FONT_SIZE * 1.5,
                 ));
-                let mut row_y = content.y + NAME_Y;
+                let mut row_y = field_y(NAME_Y);
                 self.project_color_engine_label.layout(Rect::new(
                     content.x,
                     row_y,
@@ -1700,8 +1710,17 @@ impl Widget for SequenceSettingsDialog {
         }
 
         let button_y = self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT;
-        self.error_label
-            .layout(Rect::new(content.x, button_y - 42.0, content.width, 36.0));
+        let error_rect = if self.card.height < 590.0 {
+            Rect::new(
+                content.x,
+                button_y,
+                (content.width - 2.0 * (BUTTON_WIDTH + BUTTON_GAP)).max(0.0),
+                BUTTON_HEIGHT,
+            )
+        } else {
+            Rect::new(content.x, button_y - 42.0, content.width, 36.0)
+        };
+        self.error_label.layout(error_rect);
         self.cancel_button.layout(Rect::new(
             self.card.x + self.card.width - CONTENT_PADDING - BUTTON_WIDTH * 2.0 - BUTTON_GAP,
             button_y,
@@ -1800,6 +1819,11 @@ impl Widget for SequenceSettingsDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
         self.title_label.paint(ctx);
         self.description_label.paint(ctx);
         for button in &self.tab_buttons {
@@ -1861,6 +1885,9 @@ impl Widget for SequenceSettingsDialog {
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
+        if !self.child_visible(index) {
+            return None;
+        }
         match index {
             0 => Some(&self.title_label),
             1 => Some(&self.description_label),
@@ -1907,6 +1934,9 @@ impl Widget for SequenceSettingsDialog {
     }
 
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
+        if !self.child_visible(index) {
+            return None;
+        }
         match index {
             0 => Some(&mut self.title_label),
             1 => Some(&mut self.description_label),
@@ -1976,6 +2006,32 @@ mod tests {
             assert_eq!(dialog.draft().settings.audio_channel_layout, layout);
             assert_eq!(dialog.audio_channel_layout_dropdown.label(), label);
         }
+    }
+
+    #[test]
+    fn compact_sequence_settings_leave_room_for_errors_and_skip_hidden_fields() {
+        let draft = AppUiSequenceSettingsDraft::from_sequence(&Sequence::new("Compact"));
+        let mut dialog = SequenceSettingsDialog::with_locale(draft, AppUiLocale::EnUs);
+        for height in [540.0, 600.0, 720.0, 900.0] {
+            dialog.layout(Rect::new(0.0, 0.0, 960.0, height));
+            let audio = dialog.audio_display_format_dropdown.accessibility_bounds().expect("audio");
+            let apply = dialog.apply_button.accessibility_bounds().expect("apply");
+            assert!(
+                audio.y + audio.height
+                    <= apply.y
+                        - if dialog.card.height < 590.0 {
+                            10.0
+                        } else {
+                            42.0
+                        }
+            );
+            assert!(apply.y + apply.height < height);
+        }
+        assert!(dialog.child(13).is_some());
+        assert!(dialog.child(35).is_none());
+        dialog.set_active_tab(SequenceSettingsTabPayload::Preview);
+        assert!(dialog.child_mut(13).is_none());
+        assert!(dialog.child_mut(35).is_some());
     }
 
     #[test]

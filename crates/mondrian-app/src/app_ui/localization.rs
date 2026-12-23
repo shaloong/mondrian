@@ -1,5 +1,7 @@
 //! App-owned message formatting; authoring state persists stable IDs only.
 
+use std::cell::OnceCell;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
@@ -101,11 +103,37 @@ pub enum LocalizationError {
     InvalidCatalog { locale: String, reason: String },
 }
 
+type UiBundle = FluentBundle<Arc<FluentResource>>;
+
+// Built-in catalogs never change during a process. Share their message indexes
+// on the calling thread, but always resolve installed packs from the current
+// extension snapshot so reload and removal stay visible.
+fn ui_bundle(locale: AppUiLocale) -> Result<Rc<UiBundle>, LocalizationError> {
+    thread_local! {
+        static CHINESE: OnceCell<Rc<UiBundle>> = const { OnceCell::new() };
+        static ENGLISH: OnceCell<Rc<UiBundle>> = const { OnceCell::new() };
+        static PSEUDO: OnceCell<Rc<UiBundle>> = const { OnceCell::new() };
+    }
+    let slot = match locale {
+        AppUiLocale::ZhCn => &CHINESE,
+        AppUiLocale::EnUs => &ENGLISH,
+        AppUiLocale::Pseudo => &PSEUDO,
+        AppUiLocale::Pack(_) => return build_bundle(locale).map(Rc::new),
+    };
+    slot.with(|cell| {
+        if let Some(bundle) = cell.get() {
+            return Ok(Rc::clone(bundle));
+        }
+        let bundle = Rc::new(build_bundle(locale)?);
+        Ok(Rc::clone(cell.get_or_init(|| bundle)))
+    })
+}
+
 /// Immutable formatter for one UI locale snapshot.
 pub struct Localizer {
     locale: AppUiLocale,
-    requested: FluentBundle<Arc<FluentResource>>,
-    fallback: FluentBundle<Arc<FluentResource>>,
+    requested: Rc<UiBundle>,
+    fallback: Rc<UiBundle>,
 }
 
 impl Localizer {
@@ -113,8 +141,8 @@ impl Localizer {
     pub fn new(locale: AppUiLocale) -> Result<Self, LocalizationError> {
         Ok(Self {
             locale,
-            requested: build_bundle(locale)?,
-            fallback: build_bundle(AppUiLocale::ZhCn)?,
+            requested: ui_bundle(locale)?,
+            fallback: ui_bundle(AppUiLocale::ZhCn)?,
         })
     }
 

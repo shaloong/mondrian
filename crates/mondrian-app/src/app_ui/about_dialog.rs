@@ -16,11 +16,11 @@ const CARD_HEIGHT: f32 = 280.0;
 const CONTENT_PADDING: f32 = 22.0;
 const TITLE_FONT_SIZE: f32 = 18.0;
 const LABEL_FONT_SIZE: f32 = 12.0;
-const TITLE_Y: f32 = 22.0;
-const ROW_GAP: f32 = 20.0;
-const FIRST_ROW_Y: f32 = 56.0;
-const BUTTON_WIDTH: f32 = 68.0;
-const BUTTON_HEIGHT: f32 = 30.0;
+const TITLE_Y: f32 = 0.0;
+const ROW_GAP: f32 = 23.0;
+const FIRST_ROW_Y: f32 = 40.0;
+const BUTTON_WIDTH: f32 = 108.0;
+const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_BOTTOM_INSET: f32 = 20.0;
 const BUTTON_GAP: f32 = 8.0;
 
@@ -139,6 +139,7 @@ impl AboutDialog {
                 .minimal()
                 .on_click(app_shell_copy_system_info_action(info.format(&localizer))),
             close_button: Button::new(localizer.text("about-close"))
+                .primary()
                 .on_click(app_shell_close_modal_action()),
         }
     }
@@ -210,6 +211,11 @@ impl Widget for AboutDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
         self.title_label.paint(ctx);
         for label in &self.info_rows {
             label.paint(ctx);

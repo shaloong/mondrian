@@ -189,7 +189,6 @@ struct StatusBarModel {
     message: String,
     is_error: bool,
     is_busy: bool,
-    context: String,
     audio_notice: Option<&'static str>,
 }
 
@@ -199,7 +198,6 @@ impl Default for StatusBarModel {
             message: "就绪".to_owned(),
             is_error: false,
             is_busy: false,
-            context: String::new(),
             audio_notice: None,
         }
     }
@@ -440,13 +438,9 @@ impl Widget for StatusBar {
 
         let content_width = (self.bounds.width - padding * 2.0).max(0.0);
         let audio_notice = self.model.audio_notice.map(|id| self.localizer.text(id));
-        let context = audio_notice.as_deref().unwrap_or(&self.model.context);
-        let context_max_width = if audio_notice.is_some() {
-            content_width * 0.55
-        } else {
-            content_width * 0.38
-        };
-        let context_text = elide_text_to_width(context, font_size, context_max_width);
+        let context_text = audio_notice
+            .map(|notice| elide_text_to_width(&notice, font_size, content_width * 0.55))
+            .unwrap_or_default();
         let context_width = estimate_text_width(&context_text, font_size);
         let message_max_width = if context_text.is_empty() {
             content_width
@@ -470,11 +464,7 @@ impl Widget for StatusBar {
                 &context_text,
                 font_size,
                 Point::new(context_x, text_y),
-                if audio_notice.is_some() {
-                    colors.warning
-                } else {
-                    colors.muted_foreground
-                },
+                colors.warning,
             );
         }
         ctx.pop_clip();
@@ -584,22 +574,10 @@ fn status_bar_model(state: &AppState, localizer: &Localizer) -> StatusBarModel {
     } else {
         (localizer.text("status-ready"), false, false)
     };
-    let context = state
-        .active_sequence()
-        .map(|sequence| sequence.name.clone())
-        .or_else(|| {
-            state
-                .current_project_path()
-                .and_then(|path| path.file_stem())
-                .map(|stem| stem.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| localizer.text("status-no-project"));
-
     StatusBarModel {
         message,
         is_error,
         is_busy,
-        context,
         audio_notice: audio_playback_notice(state.requested_audio_playback_state()),
     }
 }
@@ -2388,6 +2366,11 @@ impl AppUiAppRoot {
     /// Replace panel contents from a fresh model snapshot while preserving the
     /// root widget id and menu state.
     pub fn set_models(&mut self, mut models: AppUiPanelModels) {
+        if let Some(ShellModal::PanelDetails(dialog)) = &mut self.modal
+            && !dialog.refresh(&self.models.export, &models.export, &self.localizer)
+        {
+            self.modal = None;
+        }
         models.inspector.title_font_catalog = self.models.inspector.title_font_catalog.clone();
         bind_native_visual_gui_models(&mut models, &self.native_visual_gui);
         if self
@@ -2401,7 +2384,20 @@ impl AppUiAppRoot {
 
         let same_author_scope = self.models.author_control_scope.is_some()
             && self.models.author_control_scope == models.author_control_scope;
+        let same_clip = same_author_scope
+            && self.models.inspector.selected_clip == models.inspector.selected_clip;
+        if same_clip {
+            models.inspector.expanded.clone_from(&self.models.inspector.expanded);
+        }
+        if let Some(ShellModal::LayerCurves(dialog)) = &mut self.modal
+            && (!same_clip || !dialog.refresh(&models.inspector, &self.localizer))
+        {
+            self.modal = None;
+        }
         if same_author_scope {
+            models.mixer.expanded = self.models.mixer.expanded.filter(|owner| {
+                models.mixer.channels.iter().any(|channel| channel.owner == *owner)
+            });
             models.inspector.retain_parameter_editability(&self.models.inspector);
             models.inspector.retain_effect_group_expansion(&self.models.inspector);
             models.inspector.retain_parametric_selection(&self.models.inspector);
@@ -3367,6 +3363,54 @@ impl AppUiAppRoot {
         current_project_path: Option<&Path>,
     ) -> Result<Option<Action>> {
         match action {
+            Action::Custom { namespace, name, .. }
+                if namespace == APP_SHELL_NAMESPACE && name == super::panels::OPEN_LAYER_CURVES =>
+            {
+                if self.modal.is_none()
+                    && let Some(dialog) =
+                        super::panels::LayerCurves::new(&self.models.inspector, &self.localizer)
+                {
+                    self.show_modal(ShellModal::LayerCurves(Box::new(dialog)));
+                }
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && name == super::panels::TOGGLE_INSPECTOR_GROUP =>
+            {
+                let group: super::panels::InspectorGroup = serde_json::from_value(payload)
+                    .map_err(|error| app_shell_action_error(&name, error))?;
+                let expanded = &mut self.models.inspector.expanded;
+                if !expanded.remove(&group) {
+                    expanded.insert(group);
+                }
+                self.set_models(self.models.clone());
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE && name == super::panels::OPEN_DETAILS =>
+            {
+                use super::panels::{DetailDialog, DetailPage};
+                let page: DetailPage = serde_json::from_value(payload)
+                    .map_err(|e| app_shell_action_error(&name, e))?;
+                if let DetailPage::Mixer(sequence, owner) = page {
+                    if self.modal.is_none()
+                        && self.models.mixer.channels.iter().any(|channel| {
+                            channel.source_sequence_id == sequence && channel.owner == owner
+                        })
+                    {
+                        self.models.mixer.expanded =
+                            (self.models.mixer.expanded != Some(owner)).then_some(owner);
+                        self.set_models(self.models.clone());
+                    }
+                } else if matches!(self.modal, None | Some(ShellModal::PanelDetails(_)))
+                    && let Some(dialog) =
+                        DetailDialog::new(page, &self.models.export, &self.localizer)
+                {
+                    self.show_modal(ShellModal::PanelDetails(Box::new(dialog)));
+                }
+                Ok(None)
+            }
             Action::FocusPanel(panel) => {
                 self.focus_panel(panel);
                 Ok(None)
@@ -3942,7 +3986,6 @@ fn dock_drop_area(area: DockDropAreaPayload) -> DockDropArea {
 fn preferred_workspace_for_panel(panel: PanelKind) -> WorkspacePreset {
     match panel {
         PanelKind::Extension(_) => WorkspacePreset::Custom,
-        PanelKind::Export => WorkspacePreset::Export,
         PanelKind::NodeGraph => WorkspacePreset::Compositing,
         PanelKind::Scopes => WorkspacePreset::Color,
         PanelKind::Mixer => WorkspacePreset::Audio,
@@ -4689,6 +4732,8 @@ fn bind_native_visual_gui_models(
 
 #[cfg(test)]
 mod tests {
+    mod interaction;
+
     use super::*;
     use crate::app::ui_actions::{
         app_shell_about_action, app_shell_cancel_new_project_dialog_action,
@@ -5105,42 +5150,40 @@ mod tests {
     }
 
     #[test]
-    fn app_root_focus_panel_switches_to_workspace_when_panel_is_absent() {
+    fn app_root_export_opens_above_the_current_workspace() {
         let platform = FakePlatform::default();
         let mut root = AppUiAppRoot::demo();
         root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
 
-        let action =
-            root.handle_shell_action(Action::FocusPanel(PanelKind::Export), &platform, None);
-
-        assert_eq!(action, None);
-        assert_eq!(root.workspace_preset(), WorkspacePreset::Export);
-        assert_eq!(
-            active_index_for_dock_panel(&root, PanelKind::Export),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn app_root_focus_panel_returns_to_editing_for_timeline_when_absent() {
-        let platform = FakePlatform::default();
-        let mut root = AppUiAppRoot::demo();
-        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
-        root.handle_shell_action(
-            Action::SwitchWorkspace(WorkspacePreset::Export),
+        let action = root.handle_shell_action(
+            crate::app_ui::panels::DetailPage::Overview.action(),
             &platform,
             None,
         );
 
-        let action =
-            root.handle_shell_action(Action::FocusPanel(PanelKind::Timeline), &platform, None);
-
         assert_eq!(action, None);
         assert_eq!(root.workspace_preset(), WorkspacePreset::Editing);
-        assert_eq!(
-            active_index_for_dock_panel(&root, PanelKind::Timeline),
-            Some(0)
+        assert!(matches!(root.modal, Some(ShellModal::PanelDetails(_))));
+        root.handle_shell_action(app_shell_close_modal_action(), &platform, None);
+        assert!(root.modal.is_none());
+    }
+
+    #[test]
+    fn export_preserves_the_selected_audio_workspace_and_its_dock() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        root.switch_workspace(WorkspacePreset::Audio);
+        let before = AppUiWorkspaceLayout::from_dock(root.dock());
+        root.handle_shell_action(
+            crate::app_ui::panels::DetailPage::Overview.action(),
+            &platform,
+            None,
         );
+        assert!(matches!(root.modal, Some(ShellModal::PanelDetails(_))));
+        root.handle_shell_action(app_shell_close_modal_action(), &platform, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Audio);
+        assert_eq!(AppUiWorkspaceLayout::from_dock(root.dock()), before);
     }
 
     #[test]
@@ -5382,43 +5425,6 @@ mod tests {
             root.workspace_preset(),
             WorkspacePreset::Custom,
             "unknown id cannot replace active workspace"
-        );
-    }
-
-    #[test]
-    fn app_root_switch_workspace_rebuilds_dock_without_editor_action() {
-        let platform = FakePlatform::default();
-        let mut root = AppUiAppRoot::demo();
-        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
-
-        let action = root.handle_shell_action(
-            Action::SwitchWorkspace(WorkspacePreset::Export),
-            &platform,
-            None,
-        );
-
-        assert_eq!(action, None);
-        assert_eq!(root.workspace_preset(), WorkspacePreset::Export);
-        assert_eq!(
-            menu_checked_for_action(&root, &Action::SwitchWorkspace(WorkspacePreset::Export)),
-            Some(true)
-        );
-        assert_eq!(
-            menu_checked_for_action(&root, &Action::SwitchWorkspace(WorkspacePreset::Editing)),
-            Some(false)
-        );
-        assert_eq!(
-            menu_checked_for_action(&root, &Action::TogglePanel(PanelKind::Export)),
-            Some(true)
-        );
-        assert_eq!(
-            menu_checked_for_action(&root, &Action::TogglePanel(PanelKind::Timeline)),
-            Some(false)
-        );
-        assert!((root.dock().ratio() - 0.42).abs() < f32::EPSILON);
-        assert_eq!(
-            active_index_for_dock_panel(&root, PanelKind::Export),
-            Some(0)
         );
     }
 
@@ -6861,6 +6867,48 @@ mod tests {
     }
 
     #[test]
+    fn panel_details_follow_the_live_draft_and_close_without_editor_actions() {
+        use super::super::panels::DetailPage;
+        let mut root = AppUiAppRoot::demo();
+        let platform = FakePlatform::default();
+        let bounds = Rect::new(0.0, 0.0, 960.0, 540.0);
+        root.layout(bounds);
+        for page in [DetailPage::Format, DetailPage::Color, DetailPage::Delivery] {
+            assert_eq!(
+                root.handle_shell_action(page.action(), &platform, None),
+                None
+            );
+            root.layout(bounds);
+            let Some(ShellModal::PanelDetails(dialog)) = &root.modal else {
+                panic!("expected export settings")
+            };
+            let editor = dialog.child(2).expect("scroll").child(0).expect("form").id();
+            root.set_models(root.models.clone());
+            let Some(ShellModal::PanelDetails(dialog)) = &root.modal else {
+                panic!("dialog lost on refresh")
+            };
+            assert_eq!(
+                dialog.child(2).expect("scroll").child(0).expect("form").id(),
+                editor
+            );
+        }
+        assert_eq!(
+            root.handle_shell_action(app_shell_close_modal_action(), &platform, None),
+            None
+        );
+        assert!(root.modal.is_none());
+        assert_eq!(
+            root.handle_shell_action(
+                DetailPage::Job(mondrian_core::JobId::new()).action(),
+                &platform,
+                None
+            ),
+            None
+        );
+        assert!(root.modal.is_none());
+    }
+
+    #[test]
     fn app_root_handles_about_action_as_shell_modal() {
         let platform = FakePlatform::default();
         let mut root = AppUiAppRoot::demo();
@@ -7212,7 +7260,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_model_prefers_active_sequence_context() {
+    fn status_bar_model_keeps_project_and_sequence_names_out_of_status() {
         let mut state = AppState::new();
         state.test_set_project_path(PathBuf::from("E:/projects/rough-cut.mdp"));
         state.test_set_sequence(Some(mondrian_timeline::sequence::Sequence::new("Cut 01")));
@@ -7234,7 +7282,9 @@ mod tests {
         );
         assert!(!model.is_error);
         assert!(!model.is_busy);
-        assert_eq!(model.context, "Cut 01");
+        assert_eq!(model.audio_notice, None);
+        assert!(!model.message.contains("Cut 01"));
+        assert!(!model.message.contains("rough-cut"));
     }
 
     #[test]
@@ -7409,7 +7459,7 @@ mod tests {
                 clip_rect: bounds,
             });
             assert_eq!(
-                encoder.texts.iter().any(|text| text == "等待 Scopes tap"),
+                encoder.texts.contains(&root.localizer.text("scopes-waiting")),
                 waiting,
                 "live scope widget must follow the admitted preview snapshot",
             );
@@ -7735,7 +7785,6 @@ mod tests {
             );
             root.layout(Rect::new(0.0, 0.0, 220.0, 720.0));
             root.status_bar.history_open = true;
-            root.status_bar.model.context.clear();
             let mut theme = ThemePreset::Dark.build();
             theme.spacing.panel_inner_margin.0 = 36.0;
             let available = root.status_bar.history_rect().width - 72.0;
@@ -7835,10 +7884,10 @@ mod tests {
             clip_rect: Rect::new(0.0, 0.0, 1280.0, 720.0),
         };
 
-        root.paint(&mut ctx);
+        root.status_bar.paint(&mut ctx);
 
         assert!(encoder.texts.iter().any(|text| text == "Import failed"));
-        assert!(encoder.texts.iter().any(|text| text == "rough-cut"));
+        assert!(!encoder.texts.iter().any(|text| text.contains("rough-cut")));
     }
 
     #[test]

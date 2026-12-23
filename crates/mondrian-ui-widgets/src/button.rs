@@ -53,6 +53,7 @@ pub struct Button {
     visual: Cell<ButtonVisualTokens>,
     style: ButtonStyle,
     active: bool,
+    expanded: Option<bool>,
     text_left: bool,
 }
 
@@ -109,6 +110,7 @@ impl Button {
             visual: Cell::new(ButtonVisualTokens::default()),
             style: ButtonStyle::Filled,
             active: false,
+            expanded: None,
             text_left: false,
         }
     }
@@ -191,6 +193,12 @@ impl Button {
     /// Use minimal style (transparent bg, hover highlight, active state).
     pub fn minimal(mut self) -> Self {
         self.style = ButtonStyle::Minimal;
+        self
+    }
+
+    /// Expose the state of a button that reveals additional controls.
+    pub fn disclosure(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -305,7 +313,11 @@ impl Widget for Button {
                 EventResult::Ignored
             }
             UiEvent::FocusGained { source } => {
-                self.state = ButtonState::Hovered;
+                self.state = if *source == FocusSource::Programmatic {
+                    ButtonState::Normal
+                } else {
+                    ButtonState::Hovered
+                };
                 self.focused = true;
                 self.focus_visible = source.is_focus_visible();
                 ctx.request_repaint();
@@ -409,7 +421,11 @@ impl Widget for Button {
                 visual.icon_gap
             };
             let desired_width = icon_size + gap + label_width;
-            let content_x = content.x + (content.width - desired_width).max(0.0) * 0.5;
+            let content_x = if self.text_left {
+                content.x
+            } else {
+                content.x + (content.width - desired_width).max(0.0) * 0.5
+            };
             let icon_rect = Rect::new(
                 content_x,
                 self.bounds.y + (self.bounds.height - icon_size).max(0.0) * 0.5,
@@ -492,7 +508,8 @@ impl Widget for Button {
                     focusable: self.enabled,
                     focused: self.focused,
                     disabled: !self.enabled,
-                    pressed: Some(self.state == ButtonState::Pressed),
+                    pressed: Some(self.active || self.state == ButtonState::Pressed),
+                    expanded: self.expanded,
                     ..AccessibilityState::default()
                 }),
         )

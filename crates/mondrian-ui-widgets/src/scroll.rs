@@ -7,9 +7,10 @@ mod model;
 mod paint;
 
 use glam::Vec2;
+pub use model::ScrollAxes;
 use model::{
-    clamp_scroll_offset, finite_nonnegative, normalized_content_size, ScrollAxes,
-    ScrollViewVisualTokens, ScrollbarAxis, ScrollbarLayout, ScrollbarMetrics,
+    clamp_scroll_offset, finite_nonnegative, normalized_content_size, ScrollViewVisualTokens,
+    ScrollbarAxis, ScrollbarLayout, ScrollbarMetrics,
 };
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{
@@ -252,7 +253,7 @@ impl ScrollView {
         self.clamp_scroll_offset();
         let changed = (self.scroll_offset.x - old).abs() > 0.01;
         if changed {
-            self.layout_child();
+            self.reposition_child();
         }
         changed
     }
@@ -263,7 +264,7 @@ impl ScrollView {
         self.clamp_scroll_offset();
         let changed = (self.scroll_offset.y - old).abs() > 0.01;
         if changed {
-            self.layout_child();
+            self.reposition_child();
         }
         changed
     }
@@ -289,6 +290,13 @@ impl ScrollView {
 
     fn child_bounds(&self) -> Rect {
         self.scrollbar_layout().child_bounds()
+    }
+
+    fn reposition_child(&mut self) {
+        let bounds = self.child_bounds();
+        if let Some(child) = &mut self.child {
+            child.layout_after_scroll(bounds);
+        }
     }
 
     fn layout_child(&mut self) {
@@ -550,7 +558,7 @@ impl Widget for ScrollView {
                 {
                     return EventResult::Handled;
                 }
-                let changed = if modifiers.shift {
+                let changed = if modifiers.shift || self.axes == ScrollAxes::Horizontal {
                     self.set_scroll_x(self.scroll_offset.x + *delta)
                 } else {
                     self.set_scroll_y(self.scroll_offset.y + *delta)
@@ -1317,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_view_horizontal_axis_shift_wheel_updates_x_and_relayouts_child() {
+    fn scroll_view_horizontal_axis_accepts_both_plain_and_shift_wheel() {
         let last_mouse_down = Rc::new(RefCell::new(None));
         let last_layout = Rc::new(RefCell::new(None));
         let child = RecordingChild {
@@ -1353,6 +1361,15 @@ mod tests {
             Some(Rect::new(-20.0, 30.0, 800.0, 192.0))
         );
         assert!(ctx.requests.repaint);
+        sv.event(
+            &UiEvent::MouseWheel {
+                delta: 40.0,
+                position: Point::new(40.0, 50.0),
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(sv.scroll_offset(), Vec2::new(80.0, 0.0));
     }
 
     #[test]

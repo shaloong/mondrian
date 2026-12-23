@@ -22,6 +22,24 @@
 
 ## Existing Smoke Tests
 
+### Interactive shell
+
+Compare wheel, splitter and preset changes on the same idle machine.
+`shell_interaction_costs` reports median and p95 CPU time through text
+resolution. Use `MONDRIAN_RENDER_PROFILE=1` in the app for submission timings.
+
+```powershell
+cargo test --release -p mondrian-app --lib shell_interaction_costs -- --ignored --nocapture --test-threads=1
+$env:MONDRIAN_UI_CAPTURE_DIR = Join-Path $PWD "target/ui-captures"
+cargo test --release -p mondrian-app --lib workspace_pixel_matrix -- --ignored --test-threads=1
+```
+
+The pixel matrix uses offscreen GPU targets. The companion test
+`inspector_drag_at_native_pixel_scales` checks input at rounded physical
+coordinates. Test moving a window between monitors separately.
+
+### Serial performance suite
+
 Prefer `scripts/perf/run-perf-suite.ps1` for the default serial suite. For
 manual App runs below, first build the same-profile packaged Preview worker
 with `cargo build -p mondrian-app --release -j 1 --bin mondrian` and the test

@@ -7175,8 +7175,8 @@ fn host_title_inspector_samples_exact_animation_without_recreating_fields() {
         fill_address.animation_track_id
     );
     let marker_key = format!("{size_key}.key");
-    fn number(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, f64)> {
-        if let Some(input) = root.as_any().and_then(|any| any.downcast_ref::<NumberInput<f64>>())
+    fn number(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, f32)> {
+        if let Some(input) = root.as_any().and_then(|any| any.downcast_ref::<NumberInput<f32>>())
             && input.control_inspection_key() == Some(key)
         {
             return Some((input.id(), input.committed_value()));
@@ -8235,7 +8235,7 @@ fn host_persists_workspace_preference_updates() {
     );
     let pending = PendingUiActions::default();
 
-    pending.push(Action::SwitchWorkspace(WorkspacePreset::Export));
+    pending.push(Action::SwitchWorkspace(WorkspacePreset::Color));
     let commands = host.drain_pending_actions(
         &pending,
         Rect::new(0.0, 0.0, 1280.0, 720.0),
@@ -8243,10 +8243,10 @@ fn host_persists_workspace_preference_updates() {
     );
 
     assert_eq!(commands, AppUiShellCommands::default());
-    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Export);
-    assert_eq!(host.preferences().workspace_preset, WorkspacePreset::Export);
+    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Color);
+    assert_eq!(host.preferences().workspace_preset, WorkspacePreset::Color);
     let loaded = load_app_ui_preferences_from(&path);
-    assert_eq!(loaded.workspace_preset, WorkspacePreset::Export);
+    assert_eq!(loaded.workspace_preset, WorkspacePreset::Color);
     assert_eq!(loaded.theme_preference, ThemePreference::Dark);
 
     std::fs::remove_file(path).ok();
@@ -8317,7 +8317,7 @@ fn host_persists_toggle_panel_hidden_custom_layout() {
 }
 
 #[test]
-fn host_persists_workspace_changes_from_panel_focus_fallback() {
+fn host_export_does_not_persist_a_workspace_change() {
     let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
     let path = temp_preferences_path("workspace-focus-preferences");
     let mut host = AppUiHost::new_with_preferences_path(
@@ -8347,7 +8347,7 @@ fn host_persists_workspace_changes_from_panel_focus_fallback() {
     );
     let pending = PendingUiActions::default();
 
-    pending.push(Action::FocusPanel(PanelKind::Export));
+    pending.push(crate::app_ui::panels::DetailPage::Overview.action());
     let commands = host.drain_pending_actions(
         &pending,
         Rect::new(0.0, 0.0, 1280.0, 720.0),
@@ -8355,11 +8355,14 @@ fn host_persists_workspace_changes_from_panel_focus_fallback() {
     );
 
     assert_eq!(commands, AppUiShellCommands::default());
-    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Export);
-    assert_eq!(host.preferences().workspace_preset, WorkspacePreset::Export);
+    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Editing);
+    assert_eq!(
+        host.preferences().workspace_preset,
+        WorkspacePreset::Editing
+    );
     assert_eq!(
         load_app_ui_preferences_from(&path).workspace_preset,
-        WorkspacePreset::Export
+        WorkspacePreset::Editing
     );
 
     std::fs::remove_file(path).ok();

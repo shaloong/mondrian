@@ -47,6 +47,13 @@ Segmented controls may present icons while retaining localized semantic names.
 The Layer and Basic Title arrangements compose these generic controls in the
 App UI, where stable author addresses and unit conversion belong.
 
+Inspector rows leave the difference between the row and field heights as
+clear space, including after multiline fields. In a narrow dock, labels move
+above the input and paired title fields stack. Measure the scroll extent
+using the same width and gaps as the painted controls. Timing, grading,
+audio routing and fades expand on request. Show existing automation when
+selecting a clip that already uses it.
+
 The Penpot components establish presentation and minimum interactive states.
 Actual responsive layout follows the runtime viewport, content measurements
 and accessibility scale.
@@ -74,7 +81,9 @@ Controls should consistently expose:
 - focused
 - disabled
 
-Visible focus rings are for keyboard traversal. Pointer focus owns input but should normally not show a ring.
+Show focus rings on Tab and Shift+Tab traversal. Opening a dialog, restoring
+focus after a menu or dialog, and clicking a control all keep keyboard input
+available without drawing a ring.
 
 ## Typography
 
@@ -84,9 +93,37 @@ Use compact type. No negative letter spacing. Tool surfaces, sidebars, compact p
 
 Panels use restrained backgrounds and separators. Avoid nested cards. Cards are for repeated items, modal contents, and framed tools only.
 
+Only show a dock selection underline when there are multiple tabs. Asset
+thumbnails reveal ordinary type badges on hover or selection. Keep offline
+and proxy warnings visible without interaction. Put proxy readiness in the
+asset hover details. Keep the project and sequence names in the title bar.
+The status bar reserves its trailing space for active audio warnings.
+
+## Progressive disclosure
+
+Export (Ctrl+Alt+X) opens over the current layout. Keep the sequence,
+format, range, preset and destination in the overview. Show validation and
+replacement prompts when relevant, and the queue when it has jobs. Open
+settings and job diagnostics on detail pages. Done and Escape return to the
+overview. Queue updates and closing the dialog preserve the draft.
+
+The mixer scrolls track, bus and output strips horizontally. Align each
+fader with its scale. Keep meters, numeric gain, mute and solo visible.
+Expand one strip at a time for trim, automation and routing. Expose the
+expanded state to assistive technology.
+
+Keep dialog actions below the scrolling form and the primary action at
+the trailing edge. Only the active tab participates in keyboard navigation.
+Measure workspace names with the trigger font after reserving space for
+menus and window controls. Open submenus toward the side with more room
+and use the same placement for painting and hit testing.
+
 ## Icons
 
 Use SVG/vector icons through the icon pipeline. Icon-only buttons need accessible names, usually from tooltip text.
+
+The app bundles [Lucide icons](../../LICENSES/LUCIDE.txt) as local SVGs.
+Register each asset in the app icon registry so it inherits the theme tint.
 
 ## Scrollbars
 

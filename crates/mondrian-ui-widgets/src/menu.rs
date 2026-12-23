@@ -292,7 +292,9 @@ impl Dropdown {
     }
 
     fn visible_item_count(&self) -> usize {
-        visible_item_count(self.items.len(), self.max_visible_items)
+        let requested = visible_item_count(self.items.len(), self.max_visible_items);
+        let height = self.menu_rect().height - MenuMetrics::current().popup_padding * 2.0;
+        requested.min((height / self.item_height()).round().max(1.0) as usize)
     }
 
     fn item_height(&self) -> f32 {
@@ -361,6 +363,7 @@ impl Dropdown {
                         children,
                         self.max_visible_items,
                         self.item_height(),
+                        self.overlay_viewport.get(),
                     );
                     if d == chain_path.len() - 1 {
                         return Some(sub);
@@ -2056,7 +2059,7 @@ mod tests {
             visual.popup_radius,
             theme.spacing.radius_lg.min(theme.spacing.radius_md)
         );
-        assert_eq!(visual.row_font_size, theme.typography.small.font_size);
+        assert_eq!(visual.row_font_size, theme.typography.body.font_size);
         assert_eq!(
             visual.shortcut_font_size,
             theme.typography.metadata.font_size
@@ -2086,9 +2089,11 @@ mod tests {
         };
         d.paint(&mut ctx);
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Very long trigger label that must not cover the arrow"]
+        assert_eq!(encoder.texts.len(), 1);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(
+            !prefix.is_empty()
+                && "Very long trigger label that must not cover the arrow".starts_with(prefix)
         );
         assert_eq!(encoder.triangles, 1);
         assert_eq!(encoder.clips, vec![Rect::new(8.0, 0.0, 40.0, 28.0)]);
@@ -2115,9 +2120,11 @@ mod tests {
         };
         d.paint(&mut ctx);
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Disabled trigger label that should stay clipped"]
+        assert_eq!(encoder.texts.len(), 1);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(
+            !prefix.is_empty()
+                && "Disabled trigger label that should stay clipped".starts_with(prefix)
         );
         assert_eq!(encoder.triangles, 0);
         assert_eq!(encoder.clips, vec![Rect::new(8.0, 0.0, 64.0, 28.0)]);
@@ -2262,6 +2269,25 @@ mod tests {
     }
 
     #[test]
+    fn long_menus_keep_hit_targets_inside_a_compact_viewport() {
+        let view = Rect::new(10.0, 10.0, 600.0, 230.0);
+        let parent = Rect::new(420.0, 190.0, 140.0, 28.0);
+        let entries =
+            vec![MenuItem::new("非常长的工作区名称".repeat(12), Action::SaveProject); 4];
+        let sub = geometry::submenu_rect(parent, &entries, 8, 28.0, Some(view));
+        assert!(sub.x >= view.x && sub.x + sub.width <= parent.x);
+        assert!(sub.y + sub.height <= view.y + view.height);
+        let mut d = Dropdown::new("Audio", entries.iter().cycle().take(24).cloned().collect())
+            .with_max_visible_items(24);
+        d.layout(parent);
+        d.overlay_viewport.set(Some(view));
+        assert!(d.menu_rect().width <= view.width);
+        assert!(d.max_scroll_y() > 0.0);
+        d.scroll_offset = d.max_scroll_y();
+        assert_eq!(d.item_at(d.item_rect(23).center()), Some(23));
+    }
+
+    #[test]
     fn anchored_menu_rect_ignores_invalid_viewports() {
         let anchor = Rect::new(20.0, 30.0, 120.0, 28.0);
         let expected = Rect::new(20.0, 58.0, 160.0, 80.0);
@@ -2395,10 +2421,9 @@ mod tests {
             MenuRowPaint { enabled: false, active: false, hovered: false },
         );
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Disabled option with a very long label"]
-        );
+        assert_eq!(encoder.texts.len(), 1);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(!prefix.is_empty() && "Disabled option with a very long label".starts_with(prefix));
         assert_eq!(encoder.clips, vec![Rect::new(20.0, 20.0, 44.0, 24.0)]);
         assert_eq!(encoder.clip_pops, 1);
         assert_eq!(encoder.lines, 0);
@@ -2491,10 +2516,10 @@ mod tests {
             MenuRowPaint { enabled: true, active: false, hovered: false },
         );
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Save Project With Long Label", "Ctrl+S"]
-        );
+        assert_eq!(encoder.texts.len(), 2);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(!prefix.is_empty() && "Save Project With Long Label".starts_with(prefix));
+        assert_eq!(encoder.texts[1], "Ctrl+S");
         assert_eq!(encoder.clips.len(), 2);
         assert!(encoder.clips[0].x < encoder.clips[1].x);
         assert_eq!(encoder.clip_pops, 2);
@@ -2515,6 +2540,23 @@ mod tests {
         iconized.layout(Rect::new(0.0, 0.0, 120.0, 28.0));
 
         assert!(iconized.menu_rect().width > plain.menu_rect().width);
+    }
+
+    #[test]
+    fn checked_workspace_name_fits_inside_popup_and_icon_padding() {
+        let label = "纪录片对白精剪 · Dialogue & Music 5.1 混音";
+        let mut item = MenuItem::new(label, Action::SaveProject);
+        item.checked = Some(true);
+        let mut dropdown = Dropdown::new("Audio", vec![item]);
+        dropdown.layout(Rect::new(0.0, 0.0, 110.0, 28.0));
+        let metrics = MenuMetrics::current();
+        let lane = dropdown.menu_rect().width
+            - 2.0 * (metrics.popup_padding + metrics.row_padding_x)
+            - metrics.row_icon_size
+            - metrics.row_icon_gap;
+        assert!(
+            lane >= crate::text_metrics::measure_single_line(label, metrics.measure_font_size).0
+        );
     }
 
     #[test]

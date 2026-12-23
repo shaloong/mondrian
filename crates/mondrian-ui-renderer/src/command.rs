@@ -91,6 +91,13 @@ pub enum DrawCommand {
         corner_radii: CornerRadii,
     },
 
+    /// Alternating squares anchored to the top-left of the full canvas.
+    CheckerTiles {
+        bounds: Rect,
+        color: Color,
+        tile: f32,
+    },
+
     /// Analytic soft shadow cast by a rounded rectangle.
     ///
     /// `bounds` describes the caster before offset/spread expansion.
@@ -291,6 +298,7 @@ pub fn diagnose_draw_commands(commands: &[DrawCommand]) -> DrawCommandDiagnostic
                     diagnostics.unresolved_raster_images.saturating_add(1);
             }
             DrawCommand::Rect { .. }
+            | DrawCommand::CheckerTiles { .. }
             | DrawCommand::SoftShadow { .. }
             | DrawCommand::GradientRect { .. }
             | DrawCommand::Image { .. }
@@ -640,6 +648,10 @@ impl DrawEncoder {
                     corner_radii.bottom_right *= scale;
                     corner_radii.bottom_left *= scale;
                 }
+                DrawCommand::CheckerTiles { bounds, tile, .. } => {
+                    rect(bounds);
+                    *tile *= scale;
+                }
                 DrawCommand::SoftShadow {
                     bounds,
                     corner_radius,
@@ -714,6 +726,10 @@ impl DrawCommandEncoder for DrawEncoder {
 
     fn draw_rect(&mut self, bounds: Rect, color: Color, corner_radius: f32) {
         self.draw_rect(bounds, color, corner_radius);
+    }
+
+    fn draw_checker_tiles(&mut self, bounds: Rect, color: Color, tile: f32) {
+        self.commands.push(DrawCommand::CheckerTiles { bounds, color, tile });
     }
 
     fn draw_rect_radii(&mut self, bounds: Rect, color: Color, radii: CornerRadii) {

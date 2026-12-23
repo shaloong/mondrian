@@ -347,14 +347,14 @@ fn preview_cache_checkbox_for(
 const CARD_MIN_WIDTH: f32 = 320.0;
 const CARD_WIDTH: f32 = 520.0;
 const CARD_MIN_HEIGHT: f32 = 320.0;
-const CARD_HEIGHT: f32 = 460.0;
+const CARD_HEIGHT: f32 = 432.0;
 const CONTENT_PADDING: f32 = 20.0;
-const FIELD_HEIGHT: f32 = 34.0;
+const FIELD_HEIGHT: f32 = 36.0;
 const DROPDOWN_HEIGHT: f32 = 28.0;
 const ROW_GAP: f32 = 12.0;
-const CHECKBOX_ROW_Y: f32 = 314.0;
-const ERROR_ROW_Y: f32 = 350.0;
-const BUTTON_WIDTH: f32 = 88.0;
+const CHECKBOX_ROW_Y: f32 = 288.0;
+const ERROR_ROW_Y: f32 = 320.0;
+const BUTTON_WIDTH: f32 = 108.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 8.0;
 const BUTTON_BOTTOM_INSET: f32 = 20.0;
@@ -362,12 +362,9 @@ const TITLE_FONT_SIZE: f32 = 18.0;
 const LABEL_FONT_SIZE: f32 = 12.0;
 const FIELD_LABEL_HEIGHT: f32 = LABEL_FONT_SIZE * 1.5;
 const LABEL_CONTROL_GAP: f32 = 4.0;
-const TITLE_BASELINE_Y: f32 = 22.0;
-const DESCRIPTION_BASELINE_Y: f32 = 46.0;
-const NAME_LABEL_Y: f32 = 76.0;
-const PRESET_LABEL_Y: f32 = 136.0;
-const AUDIO_LABEL_Y: f32 = 196.0;
-const COLOR_LABEL_Y: f32 = 252.0;
+const TITLE_BASELINE_Y: f32 = 0.0;
+const DESCRIPTION_BASELINE_Y: f32 = 28.0;
+const NAME_LABEL_Y: f32 = 70.0;
 
 pub struct NewProjectDialog {
     id: WidgetId,
@@ -485,7 +482,7 @@ impl NewProjectDialog {
             cancel_button: Button::new(cancel_text)
                 .secondary()
                 .on_click(app_shell_cancel_new_project_dialog_action()),
-            create_button: AppIcon::PlusFilled
+            create_button: AppIcon::Add
                 .text_button_or_label(&create_text)
                 .primary()
                 .on_click(app_shell_confirm_new_project_dialog_action()),
@@ -583,54 +580,65 @@ impl Widget for NewProjectDialog {
             content.width,
             FIELD_HEIGHT,
         ));
+        let spacing = &mondrian_ui_theme::current_theme().spacing;
         let half = (content.width - ROW_GAP) * 0.5;
+        let preset_y = NAME_LABEL_Y
+            + FIELD_LABEL_HEIGHT
+            + LABEL_CONTROL_GAP
+            + FIELD_HEIGHT
+            + spacing.inspector_content_margin;
+        let audio_y = preset_y
+            + FIELD_LABEL_HEIGHT
+            + LABEL_CONTROL_GAP
+            + FIELD_HEIGHT
+            + spacing.inspector_content_margin;
         self.frame_size_label.layout(Rect::new(
             content.x,
-            content.y + PRESET_LABEL_Y,
+            content.y + preset_y,
             half,
             FIELD_LABEL_HEIGHT,
         ));
         self.frame_rate_label_widget.layout(Rect::new(
             content.x + half + ROW_GAP,
-            content.y + PRESET_LABEL_Y,
+            content.y + preset_y,
             half,
             FIELD_LABEL_HEIGHT,
         ));
         self.resolution_dropdown.layout(Rect::new(
             content.x,
-            content.y + PRESET_LABEL_Y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
+            content.y + preset_y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
             half,
-            DROPDOWN_HEIGHT,
+            FIELD_HEIGHT,
         ));
         self.frame_rate_dropdown.layout(Rect::new(
             content.x + half + ROW_GAP,
-            content.y + PRESET_LABEL_Y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
+            content.y + preset_y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
             half,
-            DROPDOWN_HEIGHT,
+            FIELD_HEIGHT,
         ));
         self.audio_sample_rate_dropdown.layout(Rect::new(
             content.x,
-            content.y + AUDIO_LABEL_Y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
+            content.y + audio_y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
             half,
-            DROPDOWN_HEIGHT,
+            FIELD_HEIGHT,
         ));
         self.audio_label.layout(Rect::new(
             content.x,
-            content.y + AUDIO_LABEL_Y,
+            content.y + audio_y,
             half,
             FIELD_LABEL_HEIGHT,
         ));
         self.color_label.layout(Rect::new(
-            content.x,
-            content.y + COLOR_LABEL_Y,
-            content.width,
+            content.x + half + ROW_GAP,
+            content.y + audio_y,
+            half,
             FIELD_LABEL_HEIGHT,
         ));
         self.color_engine_dropdown.layout(Rect::new(
-            content.x,
-            content.y + COLOR_LABEL_Y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
-            content.width,
-            DROPDOWN_HEIGHT,
+            content.x + half + ROW_GAP,
+            content.y + audio_y + FIELD_LABEL_HEIGHT + LABEL_CONTROL_GAP,
+            half,
+            FIELD_HEIGHT,
         ));
         self.proxy_checkbox.layout(Rect::new(
             content.x,
@@ -716,6 +724,11 @@ impl Widget for NewProjectDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
 
         self.title_label.paint(ctx);
         self.description_label.paint(ctx);

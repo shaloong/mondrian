@@ -14,6 +14,8 @@ pub enum RenderMode {
     Line = 2,
     Image = 3,
     SoftShadow = 4,
+    /// Alternating cells. The local texture coordinates are in tile units.
+    CheckerTiles = 5,
 }
 
 /// UI 渲染的顶点格式 (64 bytes, packed).
@@ -27,7 +29,7 @@ pub enum RenderMode {
 ///   2: color
 ///   3: rect_size (pixels, for pixel-space rounded-rect SDF)
 ///   4: corner_radii_px (vec4: tl, tr, br, bl; 0 = sharp rect)
-///   5: render_mode (0 = shape, 1 = glyph, 2 = analytic line, 3 = full-color image, 4 = analytic shadow)
+///   5: render_mode (see [RenderMode])
 ///   6: blur_radius_px (only used by analytic shadow)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]

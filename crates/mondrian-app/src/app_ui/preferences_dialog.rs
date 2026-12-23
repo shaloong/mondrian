@@ -61,7 +61,7 @@ const NAV_BUTTON_GAP: f32 = 4.0;
 const SIDEBAR_WIDTH: f32 = 172.0;
 const SIDEBAR_PADDING: f32 = 14.0;
 const CONTENT_GAP: f32 = 16.0;
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 36.0;
 const BUTTON_WIDTH: f32 = 84.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_BOTTOM_INSET: f32 = 20.0;
@@ -581,6 +581,7 @@ impl PreferencesDialog {
             content_labels: Vec::new(),
             cache_pane,
             close_button: Button::new(pref_text(locale, "preferences-close"))
+                .primary()
                 .on_click(app_shell_close_modal_action()),
         };
         dialog.rebuild_content();
@@ -1174,15 +1175,16 @@ impl Widget for PreferencesDialog {
                 PreferencesDialogTab::Display => matches!(index, 2 | 3 | 5 | 6),
                 _ => false,
             };
+            let height = label.measure(LayoutConstraint::LOOSE).height.min(ROW_HEIGHT);
             label.layout(Rect::new(
                 content_x,
-                y,
+                y + (ROW_HEIGHT - height) * 0.5,
                 if beside_control {
                     116.0
                 } else {
                     content_width.max(0.0)
                 },
-                ROW_HEIGHT,
+                height,
             ));
         }
 
@@ -1379,6 +1381,11 @@ impl Widget for PreferencesDialog {
     fn paint(&self, ctx: &mut PaintContext) {
         // Step 1: full card — scrim + shadow + rounded-corner popover fill
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
 
         let tokens = &ctx.theme.colors;
 
@@ -1386,7 +1393,7 @@ impl Widget for PreferencesDialog {
         // right corners square where they meet the content area.
         let sidebar = Rect::new(self.card.x, self.card.y, SIDEBAR_WIDTH, self.card.height);
         let mut sidebar_bg = tokens.foreground;
-        sidebar_bg.a = 0.012;
+        sidebar_bg.a = 0.035;
         let radius = ctx.theme.spacing.radius_lg;
         ctx.encoder.draw_rect_radii(
             sidebar,
@@ -2651,7 +2658,6 @@ fn pref_value(locale: AppUiLocale, value: &str) -> String {
         "调色" => "command-workspace-color",
         "音频" => "command-workspace-audio",
         "合成" => "command-workspace-compositing",
-        "导出" => "command-workspace-export",
         _ => return value.to_owned(),
     };
     pref_text(locale, id)

@@ -55,7 +55,7 @@ impl WorkspaceNameDialog {
         Self {
             id: WidgetId::new(),
             mode,
-            surface: DialogSurface::new(Size::new(320.0, 222.0), Size::new(420.0, 222.0))
+            surface: DialogSurface::new(Size::new(320.0, 232.0), Size::new(480.0, 232.0))
                 .with_content_padding(20.0),
             bounds: Rect::ZERO,
             card: Rect::ZERO,
@@ -115,22 +115,22 @@ impl Widget for WorkspaceNameDialog {
         self.title.layout(Rect::new(content.x, content.y, content.width, 26.0));
         self.description
             .layout(Rect::new(content.x, content.y + 32.0, content.width, 40.0));
-        self.input.layout(Rect::new(content.x, content.y + 76.0, content.width, 28.0));
+        self.input.layout(Rect::new(content.x, content.y + 72.0, content.width, 34.0));
         self.error.layout(Rect::new(content.x, content.y + 109.0, content.width, 34.0));
         let button_width = ((content.width - 8.0) * 0.5).clamp(0.0, 108.0);
-        let button_y = content.y + content.height - 28.0;
+        let button_y = content.y + content.height - 32.0;
         let right = content.x + content.width;
         self.cancel.layout(Rect::new(
             right - 2.0 * button_width - 8.0,
             button_y,
             button_width,
-            28.0,
+            32.0,
         ));
         self.confirm.layout(Rect::new(
             right - button_width,
             button_y,
             button_width,
-            28.0,
+            32.0,
         ));
     }
 
@@ -181,6 +181,9 @@ impl Widget for WorkspaceNameDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        let content = self.surface.content_rect(self.card);
+        self.surface
+            .paint_action_divider(self.card, content.y + content.height - 32.0, ctx);
         for child in [
             &self.title as &dyn Widget,
             &self.description,

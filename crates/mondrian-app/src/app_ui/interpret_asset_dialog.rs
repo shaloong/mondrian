@@ -1124,30 +1124,33 @@ impl Widget for InterpretAssetDialog {
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
-        self.card = self.surface.card_rect(bounds);
+        self.card = self.surface.card_rect(bounds.inset(10.0, 10.0));
         let content = self.surface.content_rect(self.card);
         self.title_label.layout(Rect::new(
             content.x,
-            content.y + 18.0,
+            content.y,
             content.width,
             TITLE_FONT_SIZE * 1.4,
         ));
         self.asset_label.layout(Rect::new(
             content.x,
-            content.y + 48.0,
+            content.y + 28.0,
             content.width,
             BODY_FONT_SIZE * 1.6,
         ));
 
         let control_x = content.x + LABEL_COLUMN_WIDTH;
-        let control_width = (content.width - LABEL_COLUMN_WIDTH).max(160.0);
-        let mut row_y = content.y + 94.0;
+        let control_width = (content.width - LABEL_COLUMN_WIDTH).max(0.0);
+        let rows = if self.raw_active() { 7.0 } else { 4.0 };
+        let available = button_y_for_card(self.card) - content.y - 76.0;
+        let row_gap = ((available - 112.0) / rows - ROW_HEIGHT).clamp(4.0, ROW_GAP);
+        let mut row_y = content.y + 76.0;
         self.status_label
             .layout(Rect::new(content.x, row_y, LABEL_COLUMN_WIDTH, ROW_HEIGHT));
         self.status_value_label
             .layout(Rect::new(control_x, row_y, control_width, ROW_HEIGHT));
 
-        row_y += ROW_HEIGHT + ROW_GAP;
+        row_y += ROW_HEIGHT + row_gap;
         self.color_space_label
             .layout(Rect::new(content.x, row_y, LABEL_COLUMN_WIDTH, ROW_HEIGHT));
         self.color_space_dropdown.layout(Rect::new(
@@ -1157,7 +1160,7 @@ impl Widget for InterpretAssetDialog {
             ROW_HEIGHT,
         ));
 
-        row_y += ROW_HEIGHT + ROW_GAP;
+        row_y += ROW_HEIGHT + row_gap;
         self.range_label
             .layout(Rect::new(content.x, row_y, LABEL_COLUMN_WIDTH, ROW_HEIGHT));
         self.range_dropdown.layout(Rect::new(
@@ -1167,7 +1170,7 @@ impl Widget for InterpretAssetDialog {
             ROW_HEIGHT,
         ));
 
-        row_y += ROW_HEIGHT + ROW_GAP;
+        row_y += ROW_HEIGHT + row_gap;
         self.matrix_label
             .layout(Rect::new(content.x, row_y, LABEL_COLUMN_WIDTH, ROW_HEIGHT));
         self.matrix_dropdown.layout(Rect::new(
@@ -1178,7 +1181,7 @@ impl Widget for InterpretAssetDialog {
         ));
 
         if self.raw_active() {
-            row_y += ROW_HEIGHT + ROW_GAP;
+            row_y += ROW_HEIGHT + row_gap;
             self.raw_exposure_label.layout(Rect::new(
                 content.x,
                 row_y,
@@ -1191,7 +1194,7 @@ impl Widget for InterpretAssetDialog {
                 control_width.min(360.0),
                 ROW_HEIGHT,
             ));
-            row_y += ROW_HEIGHT + ROW_GAP;
+            row_y += ROW_HEIGHT + row_gap;
             self.raw_white_balance_label.layout(Rect::new(
                 content.x,
                 row_y,
@@ -1204,7 +1207,7 @@ impl Widget for InterpretAssetDialog {
                 control_width.min(360.0),
                 ROW_HEIGHT,
             ));
-            row_y += ROW_HEIGHT + ROW_GAP;
+            row_y += ROW_HEIGHT + row_gap;
             self.raw_quality_label.layout(Rect::new(
                 content.x,
                 row_y,
@@ -1219,17 +1222,17 @@ impl Widget for InterpretAssetDialog {
             ));
         }
 
-        row_y += ROW_HEIGHT + ROW_GAP;
+        row_y += ROW_HEIGHT + row_gap;
         self.diagnostics_label.layout(Rect::new(
             content.x,
             row_y,
             content.width,
-            (button_y_for_card(self.card) - row_y - ROW_GAP).max(120.0),
+            (button_y_for_card(self.card) - row_y - ROW_GAP).max(0.0),
         ));
 
         let button_y = button_y_for_card(self.card);
-        let cancel_x = self.card.x + self.card.width - CONTENT_PADDING - BUTTON_WIDTH;
-        let apply_x = cancel_x - BUTTON_GAP - BUTTON_WIDTH;
+        let apply_x = self.card.x + self.card.width - CONTENT_PADDING - BUTTON_WIDTH;
+        let cancel_x = apply_x - BUTTON_GAP - BUTTON_WIDTH;
         self.apply_button
             .layout(Rect::new(apply_x, button_y, BUTTON_WIDTH, BUTTON_HEIGHT));
         self.cancel_button
@@ -1285,6 +1288,11 @@ impl Widget for InterpretAssetDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
         self.title_label.paint(ctx);
         self.asset_label.paint(ctx);
         self.status_label.paint(ctx);

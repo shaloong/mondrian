@@ -15,14 +15,20 @@ pub(super) fn enabled_row(
     can_edit: bool,
 ) -> PropertyRow {
     let selection = model.selected_clip;
-    PropertyRow::new(
-        localizer.text("inspector-enabled"),
-        Box::new(
-            Checkbox::new(localizer.text("inspector-enable-effect"), model.enabled)
-                .enabled(can_edit)
-                .on_change(move |value| inspector_bool_action(selection, value)),
-        ),
-    )
+    let enabled = Checkbox::new(localizer.text("inspector-clip-enabled"), model.enabled)
+        .enabled(can_edit)
+        .on_change(move |value| inspector_bool_action(selection, value));
+    let mut controls = vec![FlexChild::flex(Box::new(enabled), 1.0)];
+    if model.layer_curve.is_some() {
+        let mut button = Button::new(localizer.text("inspector-animation-editor"))
+            .minimal()
+            .on_click(super::super::layer_curves::open_action());
+        if let Ok(icon) = AppIcon::FullScreen.vector_icon() {
+            button = button.with_leading_icon(icon);
+        }
+        controls.push(FlexChild::fixed(Box::new(button)));
+    }
+    PropertyRow::new("", Box::new(control_row(controls))).with_label_width(0.0)
 }
 
 pub(super) fn layer_section(
@@ -77,7 +83,7 @@ pub(super) fn layer_section(
         section.push_row(
             PropertyRow::new(&labels[1], Box::new(control_row(children)))
                 .with_label_width(label_width)
-                .with_height(current_theme().spacing.inspector_transform_row_height),
+                .with_height(current_theme().spacing.inspector_field_height),
         );
     }
     if show(&parameters.rotation) {
@@ -106,7 +112,7 @@ pub(super) fn layer_section(
         section.push_row(
             PropertyRow::new(&labels[2], Box::new(control_row(children)))
                 .with_label_width(label_width)
-                .with_height(current_theme().spacing.inspector_transform_row_height),
+                .with_height(current_theme().spacing.inspector_field_height),
         );
     }
     if show(&parameters.anchor) {
@@ -154,24 +160,29 @@ pub(super) fn layer_section(
                 FlexChild::fixed(Box::new(control_row(header))),
                 FlexChild::fixed(Box::new(field)),
             ])
-            .with_gap(2.0)
+            .with_gap(current_theme().spacing.xs)
             .with_align_items(AlignItems::Stretch);
+            let blend_label = property_label(&blend.row_label);
+            let header_height = current_theme().spacing.inspector_marker_size;
+            let inset = (header_height - blend_label.measure(LayoutConstraint::LOOSE).height)
+                .max(0.0)
+                * 0.5;
             let blend_column = FlexContainer::column(vec![
-                FlexChild::fixed(Box::new(property_label(&blend.row_label))),
-                FlexChild::fixed(Box::new(inspector_blend_mode_dropdown(
-                    blend,
-                    clip.clip_id,
-                    can_edit,
-                ))),
+                FlexChild::fixed(Box::new(blend_label.with_padding(0.0, inset))),
+                FlexChild::flex(
+                    Box::new(inspector_blend_mode_dropdown(blend, clip.clip_id, can_edit)),
+                    1.0,
+                ),
             ])
-            .with_gap(2.0)
+            .with_gap(current_theme().spacing.xs)
             .with_align_items(AlignItems::Stretch);
             let content = FlexContainer::row(vec![
                 FlexChild::flex(Box::new(opacity_column), 1.0),
                 FlexChild::flex(Box::new(blend_column), 2.0),
             ])
-            .with_gap(8.0)
-            .with_align_items(AlignItems::Start);
+            .stack_below(current_theme().spacing.inspector_field_height * 7.0)
+            .with_gap(current_theme().spacing.sm)
+            .with_align_items(AlignItems::Stretch);
             section.push_row(
                 PropertyRow::new("", Box::new(content))
                     .with_label_width(0.0)
@@ -182,7 +193,7 @@ pub(super) fn layer_section(
             children.push(FlexChild::flex(Box::new(field), 1.0));
             section.push_row(
                 PropertyRow::new(label, Box::new(control_row(children)))
-                    .with_height(current_theme().spacing.inspector_transform_row_height),
+                    .with_height(current_theme().spacing.inspector_field_height),
             );
         }
     }
@@ -206,7 +217,9 @@ fn property_label(text: &str) -> Label {
 }
 
 fn control_row(children: Vec<FlexChild>) -> FlexContainer {
-    FlexContainer::row(children).with_gap(6.0).with_align_items(AlignItems::Center)
+    FlexContainer::row(children)
+        .with_gap(current_theme().spacing.sm)
+        .with_align_items(AlignItems::Center)
 }
 
 fn number_field<T: mondrian_ui_widgets::NumberInputValue>(
@@ -327,7 +340,7 @@ fn vector_row(
         children.push(FlexChild::flex(Box::new(field), 1.0));
     }
     PropertyRow::new(label, Box::new(control_row(children)))
-        .with_height(current_theme().spacing.inspector_transform_row_height)
+        .with_height(current_theme().spacing.inspector_field_height)
 }
 
 /// The editable visible proportion is captured once for an entire drag. It

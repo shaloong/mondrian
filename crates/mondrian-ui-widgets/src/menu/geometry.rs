@@ -28,6 +28,7 @@ pub(crate) fn anchored_menu_rect(
     let right = viewport.x + viewport.width - metrics.viewport_margin;
     let top = viewport.y + metrics.viewport_margin;
     let bottom = viewport.y + viewport.height - metrics.viewport_margin;
+    let width = width.min((right - left).max(1.0));
     let x = anchor.x.clamp(left, (right - width).max(left));
     let below_y = anchor.y + anchor.height + gap;
     let above_y = anchor.y - gap - height;
@@ -55,7 +56,13 @@ pub(crate) fn rect_has_paintable_area(rect: Rect) -> bool {
 // ── Dropdown trigger geometry ────────────────────────────────────────────────────
 
 pub(crate) fn trigger_rect(bounds: Rect, trigger_style: DropdownTriggerStyle) -> Rect {
-    let height = trigger_height(trigger_style).min(bounds.height.max(0.0));
+    let height = match trigger_style {
+        DropdownTriggerStyle::Filled => {
+            mondrian_ui_theme::current_theme().spacing.inspector_field_height
+        }
+        DropdownTriggerStyle::MenuBar => trigger_height(trigger_style),
+    }
+    .min(bounds.height.max(0.0));
     Rect::new(
         bounds.x,
         bounds.y + ((bounds.height - height) * 0.5).max(0.0),
@@ -79,7 +86,12 @@ pub(crate) fn preferred_trigger_width(
 ) -> f32 {
     use crate::text_metrics::measure_single_line;
     let metrics = MenuMetrics::current();
-    let (label_width, _) = measure_single_line(label, metrics.measure_font_size);
+    let theme = mondrian_ui_theme::current_theme();
+    let size = match trigger_style {
+        DropdownTriggerStyle::Filled => theme.typography.body.font_size,
+        DropdownTriggerStyle::MenuBar => theme.typography.button.font_size,
+    };
+    let label_width = measure_single_line(label, size).0.ceil();
     match trigger_style {
         DropdownTriggerStyle::Filled => {
             let content_width = label_width + metrics.trigger_padding_x * 2.0 + metrics.arrow_space;
@@ -125,7 +137,12 @@ pub(crate) fn preferred_menu_width(
     };
     preferred_trigger_width(trigger_label, trigger_style, false)
         .max(metrics.min_width)
-        .max(longest_item + metrics.row_padding_x * 2.0 + icon_lane_width(items) + scrollbar)
+        .max(
+            longest_item
+                + (metrics.row_padding_x + metrics.popup_padding) * 2.0
+                + icon_lane_width(items)
+                + scrollbar,
+        )
 }
 
 pub(crate) fn menu_rect(
@@ -143,7 +160,7 @@ pub(crate) fn menu_rect(
         .unwrap_or(f32::MAX);
     let popup_max = metrics.popup_max_height.min(avail_height);
     let viewport_capped = (popup_max / item_height).floor().max(1.0) as usize;
-    let count = items.len().min(max_visible_items.max(1)).min(viewport_capped);
+    let count = visible_item_count(items.len(), max_visible_items).min(viewport_capped);
     let visible_height = count as f32 * item_height;
     let width = bounds.width.max(preferred_menu_width(
         items,
@@ -250,13 +267,13 @@ pub(crate) fn scroll_to_visible(
 
 // ── Submenu ─────────────────────────────────────────────────────────────────────────
 
-/// Compute the bounding rect for a submenu that opens to the right of
-/// `parent_item_rect`.
+/// Open on the side with room, keeping rows inside the same overlay as the parent.
 pub(crate) fn submenu_rect(
     parent_item_rect: Rect,
     children: &[MenuItem],
     max_visible_items: usize,
     item_height: f32,
+    viewport: Option<Rect>,
 ) -> Rect {
     let metrics = MenuMetrics::current();
     let count = children.len().min(max_visible_items);
@@ -266,13 +283,30 @@ pub(crate) fn submenu_rect(
         .filter(|c| !c.is_separator())
         .map(|item| menu_item_text_width_with_metrics(item, metrics))
         .fold(0.0, f32::max);
-    let width =
-        (longest + metrics.row_padding_x * 2.0 + metrics.row_icon_size + metrics.row_icon_gap)
-            .max(metrics.min_width);
-    Rect::new(
+    let width = (longest
+        + (metrics.row_padding_x + metrics.popup_padding) * 2.0
+        + metrics.row_icon_size
+        + metrics.row_icon_gap)
+        .max(metrics.min_width);
+    let mut rect = Rect::new(
         parent_item_rect.x + parent_item_rect.width,
         parent_item_rect.y - metrics.popup_padding,
         width,
         height,
-    )
+    );
+    if let Some(view) = viewport.filter(|view| rect_has_paintable_area(*view)) {
+        let area = view.inset(metrics.viewport_margin, metrics.viewport_margin);
+        let left = (parent_item_rect.x - area.x).max(0.0);
+        let right = (area.x + area.width - rect.x).max(0.0);
+        // Let the child overlap a very wide parent rather than collapsing
+        // the command labels to a few pixels at either edge.
+        let available = left.max(right).max(metrics.min_width).min(area.width.max(1.0));
+        rect.width = width.min(available);
+        if width > right && left > right {
+            rect.x = parent_item_rect.x - rect.width;
+        }
+        rect.x = rect.x.clamp(area.x, (area.x + area.width - rect.width).max(area.x));
+        rect.y = rect.y.clamp(area.y, (area.y + area.height - height).max(area.y));
+    }
+    rect
 }

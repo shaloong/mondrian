@@ -2775,10 +2775,8 @@ mod tests {
         assert!(!encoder.texts.iter().any(|text| text == "Effects"));
         assert!(!encoder.texts.iter().any(|text| text == "Effect browser"));
         assert_eq!(encoder.lines, 0);
-        assert!(
-            list.viewport.y < 56.0,
-            "embedded list should not reserve the full title/subtitle header"
-        );
+        assert_eq!(list.header.title_block_height(), 0.0);
+        assert_eq!(list.viewport.y, list.header.height());
     }
 
     #[test]

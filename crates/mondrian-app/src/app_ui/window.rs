@@ -2414,6 +2414,8 @@ fn prepare_initial_window_candidate(
                 .map_err(|error| format!("could not create startup Window: {error}"))?,
         );
         *last_stage = AppUiPreActiveWindowStartupStage::WindowCreated;
+        #[cfg(windows)]
+        fit_window_to_work_area(&startup_window, role, WorkspaceWindowPlacement::default());
 
         let instance_desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         let instance = wgpu::Instance::new(instance_desc);
@@ -5587,6 +5589,28 @@ impl Default for WorkspaceWindowPlacement {
 }
 
 impl WorkspaceWindowPlacement {
+    // Give an oversized workspace a usable restore size beneath the maximized window.
+    #[cfg(any(windows, test))]
+    fn fitted(
+        self,
+        available: winit::dpi::LogicalSize<f64>,
+    ) -> (winit::dpi::LogicalSize<f64>, bool) {
+        let normal = self.normal_size;
+        if normal.width <= available.width && normal.height <= available.height {
+            return (normal, false);
+        }
+        let fit = |requested: f64, limit: f64, min: f32| {
+            requested.min((limit * 0.9).floor()).max(f64::from(min)).min(limit)
+        };
+        (
+            winit::dpi::LogicalSize::new(
+                fit(normal.width, available.width, WORKSPACE_MIN_WIDTH),
+                fit(normal.height, available.height, WORKSPACE_MIN_HEIGHT),
+            ),
+            true,
+        )
+    }
+
     fn observe(&mut self, window: &winit::window::Window) {
         self.record(
             window.inner_size().to_logical(window.scale_factor()),
@@ -5617,19 +5641,59 @@ fn apply_window_role_chrome(
     window.set_minimized(false);
     // Remove Startup's fixed maximum before raising Workspace's minimum.
     window.set_max_inner_size(None::<winit::dpi::LogicalSize<f64>>);
-    window.set_min_inner_size(chrome.min_size.map(|(w, h)| logical_size(w, h)));
+    window.set_min_inner_size(None::<winit::dpi::LogicalSize<f64>>);
     window.set_title(chrome.title);
     window.set_transparent(chrome.transparent);
     window.set_decorations(chrome.decorations);
     window.set_resizable(chrome.resizable);
     apply_window_corner_preference(window, window_corner_preference_for_role(role));
-    let size = match role {
+    fit_window_to_work_area(window, role, workspace);
+}
+
+#[cfg(windows)]
+fn fit_window_to_work_area(
+    window: &winit::window::Window,
+    role: AppUiWindowRole,
+    workspace: WorkspaceWindowPlacement,
+) {
+    let chrome = window_chrome_for_role(role);
+    let scale = window.scale_factor();
+    let mut size = match role {
         AppUiWindowRole::Startup => logical_size(chrome.width, chrome.height),
         AppUiWindowRole::Workspace => workspace.normal_size,
     };
+    let mut minimum = chrome.min_size.map(|(w, h)| logical_size(w, h));
+    let mut maximize = role == AppUiWindowRole::Workspace && workspace.maximized;
+    if let Some(area) = platform_window_chrome::work_area(window) {
+        let available = winit::dpi::PhysicalSize::new(
+            (area.right - area.left) as u32,
+            (area.bottom - area.top) as u32,
+        )
+        .to_logical::<f64>(scale);
+        if let Some(min) = &mut minimum {
+            min.width = min.width.min(available.width);
+            min.height = min.height.min(available.height);
+        }
+        if role == AppUiWindowRole::Workspace {
+            let (normal, oversized) = workspace.fitted(available);
+            size = normal;
+            maximize |= oversized;
+        } else {
+            size.width = size.width.min(available.width);
+            size.height = size.height.min(available.height);
+        }
+        let pixels = size.to_physical::<i32>(scale);
+        window.set_outer_position(winit::dpi::PhysicalPosition::new(
+            area.left + (area.right - area.left - pixels.width) / 2,
+            area.top + (area.bottom - area.top - pixels.height) / 2,
+        ));
+    }
+    window.set_min_inner_size(minimum);
     let _ = window.request_inner_size(size);
-    window.set_max_inner_size(chrome.max_size.map(|(w, h)| logical_size(w, h)));
-    if role == AppUiWindowRole::Workspace && workspace.maximized {
+    if chrome.max_size.is_some() {
+        window.set_max_inner_size(Some(size));
+    }
+    if maximize {
         window.set_maximized(true);
     }
 }
@@ -6135,6 +6199,31 @@ mod platform_window_chrome {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
     use super::WindowCornerPreference;
+
+    pub(super) fn work_area(
+        window: &winit::window::Window,
+    ) -> Option<windows_sys::Win32::Foundation::RECT> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The active window owns this HWND. The output buffer is initialized
+        // with the matching size and remains live for the synchronous query.
+        unsafe {
+            let monitor = MonitorFromWindow(handle.hwnd.get() as _, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+        }
+        let area = info.rcWork;
+        (area.right > area.left && area.bottom > area.top).then_some(area)
+    }
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_DEFAULT: u32 = 0;

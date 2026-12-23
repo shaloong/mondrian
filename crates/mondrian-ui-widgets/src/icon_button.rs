@@ -240,6 +240,11 @@ impl Widget for IconButton {
             UiEvent::FocusGained { source } => {
                 self.focused = true;
                 self.focus_visible = source.is_focus_visible();
+                if *source == FocusSource::Programmatic {
+                    self.state = ButtonState::Normal;
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 self.state = ButtonState::Hovered;
                 if let Some(tooltip) = &self.tooltip {
                     ctx.tooltip.show(
@@ -697,6 +702,23 @@ mod tests {
         assert!(!button.focus_visible);
         assert!(ctx.tooltip.current().is_none());
         assert!(ctx.requests.repaint);
+    }
+
+    #[test]
+    fn programmatic_focus_is_silent_and_has_no_ring_or_hover_fill() {
+        let mut button = IconButton::new(test_icon()).with_tooltip("Close");
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = TooltipRecorder::default();
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &|_| {});
+        button.event(
+            &UiEvent::FocusGained { source: FocusSource::Programmatic },
+            &mut ctx,
+        );
+        assert!(button.focused);
+        assert!(!button.focus_visible);
+        assert_eq!(button.state(), ButtonState::Normal);
+        assert!(ctx.tooltip.current().is_none());
     }
 
     #[test]

@@ -221,10 +221,11 @@ impl DockSplitter {
                             self.ratio = rel.clamp(0.1, 0.9);
                         }
                     }
-                    let bounds = self.bounds;
-                    self.layout(bounds);
                     if (self.ratio - old_ratio).abs() > f32::EPSILON {
+                        self.layout(self.bounds);
                         ctx.request_repaint();
+                    } else {
+                        self.ratio = old_ratio;
                     }
                     return EventResult::Handled;
                 }

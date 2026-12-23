@@ -2084,7 +2084,7 @@ fn temporal_handle_large_curve_projection_smoke() {
             .map(|index| {
                 Keyframe::from_preset(
                     TimelineTime::new(index as i64, (count - 1) as i64).expect("time"),
-                    0.5f64,
+                    mondrian_core::automation::AnimationChannelValue::Number(0.5),
                     InterpolationType::Bezier,
                 )
             })

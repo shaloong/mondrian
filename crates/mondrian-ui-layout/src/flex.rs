@@ -101,8 +101,12 @@ impl FlexLayout {
         if is_row {
             let sizes = allocate_main_sizes(&measured, flex_grows, width, gap, true);
             for ((child, size), measured) in children.iter().zip(sizes).zip(&mut measured) {
-                *measured = child
-                    .measure(LayoutConstraint { min: Size::ZERO, max: Size::new(size, height) });
+                if size != width {
+                    *measured = child.measure(LayoutConstraint {
+                        min: Size::ZERO,
+                        max: Size::new(size, height),
+                    });
+                }
                 measured.width = size;
             }
         }
@@ -181,8 +185,13 @@ impl FlexLayout {
         let main_size = if is_row { inner.width } else { inner.height };
         let total_gap = self.gap * (n as f32 - 1.0).max(0.0);
         let main_sizes = allocate_main_sizes(&measured, flex_grows, main_size, total_gap, is_row);
-        if is_row {
+        // Stretch already fixes the cross-axis size. Re-measuring those
+        // subtrees cannot change the rectangles allocated below.
+        if is_row && self.align_items != AlignItems::Stretch {
             for ((child, width), size) in children.iter().zip(&main_sizes).zip(&mut measured) {
+                if *width == child_constraint.max.width {
+                    continue;
+                }
                 *size = child.measure(LayoutConstraint {
                     min: Size::ZERO,
                     max: Size::new(*width, inner.height.max(0.0)),
@@ -259,7 +268,7 @@ fn allocate_main_sizes(
     gap: f32,
     is_row: bool,
 ) -> Vec<f32> {
-    let preferred: Vec<f32> = measured
+    let mut preferred: Vec<f32> = measured
         .iter()
         .map(|size| if is_row { size.width } else { size.height })
         .collect();
@@ -278,23 +287,20 @@ fn allocate_main_sizes(
         .map(|(size, _)| *size)
         .sum();
     let deficit = (total + gap - available).max(0.0).min(flexible_basis);
+    for (size, grow) in preferred.iter_mut().zip(grows) {
+        let growth = if total_grow > 0.0 {
+            remaining * grow / total_grow
+        } else {
+            0.0
+        };
+        let shrink = if *grow > 0.0 && flexible_basis > 0.0 {
+            deficit * *size / flexible_basis
+        } else {
+            0.0
+        };
+        *size = (*size + growth - shrink).max(0.0);
+    }
     preferred
-        .iter()
-        .zip(grows)
-        .map(|(size, grow)| {
-            let growth = if total_grow > 0.0 {
-                remaining * grow / total_grow
-            } else {
-                0.0
-            };
-            let shrink = if *grow > 0.0 && flexible_basis > 0.0 {
-                deficit * size / flexible_basis
-            } else {
-                0.0
-            };
-            (size + growth - shrink).max(0.0)
-        })
-        .collect()
 }
 
 #[cfg(test)]

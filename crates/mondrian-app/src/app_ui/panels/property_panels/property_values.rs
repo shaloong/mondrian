@@ -15,11 +15,21 @@ pub(in crate::app_ui::panels) fn inspector_property_row(
             FlexContainer::row(vec![
                 FlexChild::flex(value, 1.0),
                 FlexChild::fixed(Box::new(
-                    Button::new(if current { "◆" } else { "◇" })
-                        .minimal()
-                        .active(current)
-                        .enabled(can_edit)
-                        .on_click(Some(toggle)),
+                    (if current {
+                        AppIcon::KeyframeFilled
+                    } else {
+                        AppIcon::KeyframeEmpty
+                    })
+                    .icon_button()
+                    .expect("bundled keyframe icon")
+                    .with_size(current_theme().spacing.inspector_marker_size)
+                    .with_tooltip(localizer.text(if current {
+                        "inspector-keyframe-current"
+                    } else {
+                        "inspector-keyframe-animated"
+                    }))
+                    .enabled(can_edit)
+                    .on_click(Some(toggle)),
                 )),
             ])
             .with_gap(4.0),
@@ -46,13 +56,17 @@ pub(in crate::app_ui::panels) fn inspector_property_row(
         FlexContainer::row(vec![
             FlexChild::flex(value, 1.0),
             FlexChild::fixed(Box::new(
-                Button::new(localizer.text("parameter-reset-to-default"))
-                    .minimal()
+                AppIcon::Undo
+                    .icon_button()
+                    .expect("bundled reset icon")
+                    .with_size(current_theme().spacing.inspector_marker_size)
+                    .with_tooltip(localizer.text("parameter-reset-to-default"))
                     .enabled(can_edit && property.can_reset && reset.is_some())
                     .on_click(reset),
             )),
         ])
-        .with_gap(mondrian_ui_theme::current_theme().spacing.xs),
+        .with_gap(current_theme().spacing.xs)
+        .with_align_items(AlignItems::Center),
     );
     let row = PropertyRow::new(label, value);
     let height = if matches!(&target, Some(InspectorPropertyTarget::Clip { .. }))
