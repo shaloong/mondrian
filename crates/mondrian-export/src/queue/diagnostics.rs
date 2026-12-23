@@ -236,6 +236,8 @@ pub enum ExportResidentEncodeBlocker {
     BroadcastQcObservationRequired,
     /// The prepared visual schedule has an ordered CPU complete-image effect.
     SequentialCpuEffects,
+    /// At least one selected visual closure requires a non-resident execution path.
+    VisualClosureUnsupported,
     /// Platform, driver, exact-device conversion, or encoder Session was unavailable.
     BackendUnavailable,
 }

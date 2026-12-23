@@ -10792,8 +10792,8 @@ fn preview_media_decode_access_mode_coverage_passes_with_scrub_and_still_samples
             scrub_cursor: PreviewDecodeAccessModeProfile {
                 frames: 1,
                 in_process_cpu_frames: 1,
-                bounded_any_seek_strategy_frames: 1,
-                any_seek_window_ms_max: 1,
+                bounded_keyframe_seek_strategy_frames: 1,
+                forward_decode_budget_frames_max: 48,
                 ..PreviewDecodeAccessModeProfile::default()
             },
             random_access_still: PreviewDecodeAccessModeProfile {
@@ -10857,8 +10857,8 @@ fn preview_decode_access_mode_queue_wait_failures_are_scoped_by_mode() {
                 queue_wait_total_us: 70_000,
                 queue_wait_max_us: 70_000,
                 queue_wait_last_us: 70_000,
-                bounded_any_seek_strategy_frames: 1,
-                any_seek_window_ms_max: 1,
+                bounded_keyframe_seek_strategy_frames: 1,
+                forward_decode_budget_frames_max: 48,
                 ..PreviewDecodeAccessModeProfile::default()
             },
             random_access_still: PreviewDecodeAccessModeProfile {
@@ -11154,8 +11154,8 @@ fn preview_playback_decode_failures_allow_non_playback_warnings() {
                     max_duration_us: 12_000,
                     last_duration_us: 12_000,
                     session_opened_frames: 1,
-                    bounded_any_seek_strategy_frames: 1,
-                    any_seek_window_ms_max: 1,
+                    bounded_keyframe_seek_strategy_frames: 1,
+                    forward_decode_budget_frames_max: 48,
                     work_classes: PreviewDecodeWorkClassProfiles {
                         session_opened: PreviewDecodeWorkLatencyProfile {
                             frames: 1,

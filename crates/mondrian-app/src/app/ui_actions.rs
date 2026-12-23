@@ -64,7 +64,7 @@ pub use super::product_action::{
     AUDIO_EDIT_PROCESSOR_RACK, AUDIO_NAMESPACE, CLIP_EDIT_NUMERIC_CURVE, CLIP_NAMESPACE,
     CLIP_SET_BLEND_MODE, CLIP_SET_ENABLED, CLIP_SET_SOLID_COLOR, CLIP_WRITE_PARAMETER_VALUES,
     EXPORT_CANCEL, EXPORT_CLEAR_TERMINAL_HISTORY, EXPORT_EDIT_DRAFT, EXPORT_ENQUEUE,
-    EXPORT_NAMESPACE, PROJECT_CREATE_WITH_SETTINGS, PROJECT_NAMESPACE,
+    EXPORT_NAMESPACE, EXPORT_RETRY, PROJECT_CREATE_WITH_SETTINGS, PROJECT_NAMESPACE,
     PROJECT_RECOVER_FROM_AUTOSAVE, PROJECT_UPDATE_COLOR_ENVIRONMENT,
     PROJECT_UPDATE_NEW_SEQUENCE_DEFAULTS, SEQUENCE_DELETE, SEQUENCE_DUPLICATE, SEQUENCE_NAMESPACE,
     SEQUENCE_NEW, SEQUENCE_OPEN_NESTED, SEQUENCE_RETURN_TO_PARENT, SEQUENCE_SET_ACTIVE_DEFAULT,
@@ -120,8 +120,6 @@ pub const APP_SHELL_CANCEL_NEW_PROJECT_DIALOG: &str = "cancel_new_project_dialog
 pub const APP_SHELL_OPEN_PROJECT_DIALOG: &str = "open_project_dialog";
 /// App-shell request to open one project from the app UI recent list.
 pub const APP_SHELL_OPEN_RECENT_PROJECT: &str = "open_recent_project";
-/// App-shell request to recover a project from a startup autosave candidate.
-pub const APP_SHELL_RECOVER_PROJECT: &str = "recover_project";
 /// App-shell request to inspect one recovery candidate before admission.
 pub const APP_SHELL_RECOVERY_DIALOG: &str = "recovery_dialog";
 /// App-shell request to confirm the currently inspected recovery candidate.
@@ -196,10 +194,13 @@ pub const APP_SHELL_CONFIRM_SEQUENCE_SETTINGS: &str = "confirm_sequence_settings
 pub const APP_SHELL_SEQUENCE_SETTINGS_TAB_CHANGED: &str = "sequence_settings_tab_changed";
 /// App-shell request to switch the active app UI preferences tab.
 pub const APP_SHELL_PREFERENCES_TAB_CHANGED: &str = "preferences_tab_changed";
+pub(crate) const APP_SHELL_PREVIEW_CACHE_PREFERENCES: &str = "preview_cache_preferences";
 /// App-shell request to switch the active app UI theme preset.
 pub const APP_SHELL_PREFERENCES_THEME_CHANGED: &str = "preferences_theme_changed";
 /// App-shell request to switch the machine-local UI language.
 pub const APP_SHELL_PREFERENCES_LOCALE_CHANGED: &str = "preferences_locale_changed";
+/// App-shell request to choose linked Inspector scale edits.
+pub const APP_SHELL_INSPECTOR_SCALE_LINK_CHANGED: &str = "inspector_scale_link_changed";
 /// App-shell request to switch the waveform display mode.
 pub const APP_SHELL_PREFERENCES_WAVEFORM_DISPLAY_CHANGED: &str =
     "preferences_waveform_display_changed";
@@ -256,9 +257,18 @@ pub const APP_SHELL_RELOCATE_PANEL: &str = "relocate_panel";
 pub enum PreferencesTabPayload {
     General,
     Media,
+    Cache,
     Display,
     Shortcuts,
     Developer,
+}
+
+/// Explicit preference or maintenance intent for the machine-local Preview cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PreviewCachePreferencesAction {
+    Change(super::preview_cache_policy::PreviewCachePolicyChange),
+    BrowseDirectory,
+    Clear,
 }
 
 /// Shell request to copy system info text to the native clipboard.
@@ -523,6 +533,9 @@ pub struct ExportOutputDialogPayload {
     pub default_file_name: String,
     /// Preferred container extension without a leading dot.
     pub extension: String,
+    /// If present the chosen route retries this exact attempt instead of editing the draft.
+    #[serde(default)]
+    pub retry_job_id: Option<JobId>,
 }
 
 /// One mutation to the shell-local new-project draft.
@@ -768,6 +781,22 @@ pub fn timeline_trim_selected_clips_to_playhead_action(edge: TimelineTrimPayload
 pub fn timeline_roll_selected_cut_to_playhead_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::EditSelection(
         TimelineSelectionEdit::RollCutToPlayhead,
+    ))
+    .into_external_action()
+}
+
+/// Build a source-window slip for the current Clip selection.
+pub fn timeline_slip_selected_clips_action(delta_frames: i64) -> Action {
+    ProductAction::Timeline(TimelineProductAction::EditSelection(
+        TimelineSelectionEdit::SlipClipsByFrames { delta_frames },
+    ))
+    .into_external_action()
+}
+
+/// Build a neighbour-constrained Slide for the current Clip selection.
+pub fn timeline_slide_selected_clips_action(delta_frames: i64) -> Action {
+    ProductAction::Timeline(TimelineProductAction::EditSelection(
+        TimelineSelectionEdit::SlideClipsByFrames { delta_frames },
     ))
     .into_external_action()
 }
@@ -1252,7 +1281,15 @@ pub fn export_cancel_action(job_id: JobId) -> Action {
     ProductAction::Export(ExportProductAction::Cancel(job_id)).into_external_action()
 }
 
-/// Build an action that clears retained terminal export evidence.
+/// Retry one retained immutable attempt.
+pub fn export_retry_action(job_id: JobId, output_path: Option<PathBuf>) -> Action {
+    super::product_action::ProductAction::Export(super::product_action::ExportProductAction::Retry(
+        super::product_action::ExportRetryPayload { job_id, output_path },
+    ))
+    .into_external_action()
+}
+
+/// Clear retained terminal export history.
 pub fn export_clear_terminal_history_action() -> Action {
     ProductAction::Export(ExportProductAction::ClearTerminalHistory).into_external_action()
 }
@@ -1423,11 +1460,6 @@ pub fn app_shell_open_project_dialog_action() -> Action {
 /// Build an app-shell request for opening one recent project path.
 pub fn app_shell_open_recent_project_action(payload: AppShellOpenRecentProjectPayload) -> Action {
     custom_app_shell_action_with_payload(APP_SHELL_OPEN_RECENT_PROJECT, payload)
-}
-
-/// Build an app-shell request for recovering one startup autosave candidate.
-pub fn app_shell_recover_project_action(payload: ProjectRecoverFromAutosavePayload) -> Action {
-    custom_app_shell_action_with_payload(APP_SHELL_RECOVER_PROJECT, payload)
 }
 
 /// Build an app-shell request for inspecting one startup recovery candidate.
@@ -1629,6 +1661,12 @@ pub fn app_shell_preferences_tab_changed_action(payload: PreferencesTabPayload) 
     custom_app_shell_action_with_payload(APP_SHELL_PREFERENCES_TAB_CHANGED, payload)
 }
 
+pub(crate) fn app_shell_preview_cache_preferences_action(
+    payload: PreviewCachePreferencesAction,
+) -> Action {
+    custom_app_shell_action_with_payload(APP_SHELL_PREVIEW_CACHE_PREFERENCES, payload)
+}
+
 /// Build an app-shell request for switching the app UI theme preference.
 pub fn app_shell_preferences_theme_changed_action(preference: ThemePreference) -> Action {
     custom_app_shell_action_with_payload(
@@ -1643,6 +1681,11 @@ pub fn app_shell_preferences_locale_changed_action(preference: AppUiLocalePrefer
         APP_SHELL_PREFERENCES_LOCALE_CHANGED,
         PreferencesLocalePayload { preference },
     )
+}
+
+/// Store the machine-local scale interaction mode.
+pub fn app_shell_inspector_scale_link_changed_action(linked: bool) -> Action {
+    custom_app_shell_action_with_payload(APP_SHELL_INSPECTOR_SCALE_LINK_CHANGED, linked)
 }
 
 /// Build an app-shell request for switching the waveform display mode.

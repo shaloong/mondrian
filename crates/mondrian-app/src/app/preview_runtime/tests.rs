@@ -658,8 +658,7 @@ fn naturally_ended_transport_promotes_its_exact_prepared_terminal_output() {
             "frame" => registered.frame -= 1,
             "quality" => registered.quality_revision += 1,
             "epoch" => {
-                registered.epoch = serde_json::from_value(serde_json::json!(intent.epoch.get() + 1))
-                    .expect("different epoch")
+                registered.epoch = mondrian_playback::PlaybackEngine::default().snapshot().epoch
             }
             _ => {}
         }
@@ -2245,8 +2244,7 @@ fn completed_gpu_evaluation_release_is_exact_and_preserves_other_owners() {
         ..output.clone()
     };
     assert!(!set.release_completed_gpu_evaluation(&wrong_output, intent));
-    let wrong_epoch =
-        serde_json::from_value(serde_json::json!(intent.epoch.get() + 1)).expect("distinct epoch");
+    let wrong_epoch = mondrian_playback::PlaybackEngine::default().snapshot().epoch;
     assert!(!set.release_completed_gpu_evaluation(
         &output,
         crate::app::preview_execution::PreviewPlaybackIntent { epoch: wrong_epoch, ..intent }
@@ -2821,6 +2819,458 @@ fn execute_preview_presentation_for_test_app<O: Clone>(
         state.preview_frame_execution_request(Instant::now()),
         crate::app::preview_runtime::PreviewPresentationCarrier::CpuRaster,
     )
+}
+
+fn await_source_raster(
+    runtime: &PreviewProductionRuntime<()>,
+    state: &AppState,
+) -> crate::app::preview_raster_frame::PreviewRasterFrame {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        runtime.pump_cpu_fallback_results();
+        runtime.poll_playback_work(
+            state.pending_playback_frame_demand_identity(),
+            state.preview_transport_intent(),
+        );
+        match execute_preview_presentation_for_test_app(runtime, state) {
+            PreviewPresentationState::Ready(candidate) => match candidate.into_value() {
+                PreviewPresentationContent::Raster(frame) => return frame,
+                other => panic!("expected source raster: {other:?}"),
+            },
+            PreviewPresentationState::Unavailable(reason) => {
+                panic!("source unavailable: {reason:?}")
+            }
+            _ => {
+                assert!(
+                    Instant::now() < deadline,
+                    "source did not become presentable"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+#[test]
+fn source_monitor_presents_file_pixels_without_changing_program_authority() {
+    use crate::app::product_action::{
+        AssetTargetPayload, ProductAction, ViewerProductAction, ViewerSourceCommand,
+        ViewerSourceControlPayload, ViewerSourceScrubPhase,
+    };
+    use mondrian_core::{FramePosition, TimelineTime};
+    use mondrian_playback::FramePresentationQuality;
+
+    let mut state = state_with_solid_color_clip(Color::from_rgba8(15, 45, 210, 255));
+    let root = tempfile::tempdir().expect("source fixture");
+    let path = root.path().join("red.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([230, 35, 18, 255]))
+        .save(&path)
+        .expect("write real source image");
+    let library = AssetLibrary::open(root.path().join("library")).expect("library");
+    let probe = mondrian_media::probe_media_info(&path).expect("probe actual source");
+    let asset_id = commit_preview_test_media(&library, path, probe);
+    state.test_set_asset_library(Some(library));
+    state.seek(4).expect("program seek");
+    let program_frame = state.current_frame();
+    let program_id = state.active_sequence_id().unwrap();
+    let generation = state.project_author_generation();
+    let program_ticket = state
+        .playback_frame_presentation_ticket(FramePresentationQuality::Ready)
+        .unwrap();
+    let runtime = PreviewProductionRuntime::<()>::with_direct_worker_count_for_test(
+        preview_decode_cpu_budget(),
+        1,
+    );
+
+    state
+        .dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::OpenSource(AssetTargetPayload {
+                asset_id,
+            }))
+            .into_external_action(),
+        )
+        .expect("open source");
+    let source_id = state.source_monitor_id().expect("source identity");
+    assert_ne!(source_id, program_id);
+    assert_eq!(state.current_frame(), program_frame);
+    assert_eq!(state.active_sequence_id(), Some(program_id));
+    assert!(state.complete_frame_presentation(program_ticket, Instant::now()).is_none());
+
+    let raster = await_source_raster(&runtime, &state);
+    let center = ((raster.height / 2 * raster.width + raster.width / 2) * 4) as usize;
+    assert!(raster.rgba[center] > raster.rgba[center + 2]);
+    let source_ticket = state
+        .playback_frame_presentation_ticket(FramePresentationQuality::Ready)
+        .unwrap();
+    assert!(state.complete_frame_presentation(source_ticket, Instant::now()).is_some());
+
+    let first_viewer_frame = state.viewer_frame();
+    crate::app::playback::tests::play_ready(&mut state);
+    let period = state.playback_engine.frame_period().expect("source grid");
+    let advance = state.advance_playback_clock(period + Duration::from_millis(1));
+    assert!(advance.frames_advanced > 0);
+    assert!(state.viewer_frame() > first_viewer_frame);
+    assert_eq!(state.current_frame(), program_frame);
+    state.pause().expect("pause source picture");
+
+    let control = |state: &mut AppState, command| {
+        state.dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::ControlSource(
+                ViewerSourceControlPayload { source_id, command },
+            ))
+            .into_external_action(),
+        )
+    };
+    let last = state.viewer_sequence().unwrap().last_content_frame().unwrap();
+    let target = last / 2;
+    control(&mut state, ViewerSourceCommand::Seek { frame: target }).expect("source direct seek");
+    assert_eq!(state.viewer_frame(), target);
+    control(&mut state, ViewerSourceCommand::StepForward).expect("source step");
+    let source_frame = state.viewer_frame();
+    control(&mut state, ViewerSourceCommand::MarkIn).expect("mark source in");
+    control(&mut state, ViewerSourceCommand::MarkOut).expect("mark source out");
+    let source = state.viewer_sequence().expect("source sequence");
+    assert_eq!(source.id, source_id);
+    let mark_duration = source.out_point().unwrap().checked_sub(source.in_point()).unwrap();
+    assert_eq!(
+        mark_duration,
+        TimelineTime::from_frame_position(FramePosition::new(1, source.time_base())).unwrap()
+    );
+    let gesture = mondrian_core::AuthoringGestureId::new();
+    let scrub = |phase| ViewerSourceCommand::Scrub { gesture, phase };
+    control(
+        &mut state,
+        scrub(ViewerSourceScrubPhase::Begin { frame: 0 }),
+    )
+    .expect("begin source scrub");
+    assert_eq!(state.viewer_frame(), 0);
+    assert_eq!(
+        state.last_timeline_seek_source,
+        crate::app::ui_actions::TimelineSeekSource::PointerDrag
+    );
+    control(
+        &mut state,
+        scrub(ViewerSourceScrubPhase::Update { frame: last }),
+    )
+    .expect("update source scrub");
+    assert_eq!(state.viewer_frame(), last);
+    control(&mut state, scrub(ViewerSourceScrubPhase::Cancel)).expect("cancel source scrub");
+    assert_eq!(state.viewer_frame(), source_frame);
+    assert_eq!(
+        state.last_timeline_seek_source,
+        crate::app::ui_actions::TimelineSeekSource::Settled
+    );
+    assert!(control(
+        &mut state,
+        scrub(ViewerSourceScrubPhase::Update { frame: 0 })
+    )
+    .is_err());
+    let gesture = mondrian_core::AuthoringGestureId::new();
+    control(
+        &mut state,
+        ViewerSourceCommand::Scrub {
+            gesture,
+            phase: ViewerSourceScrubPhase::Begin { frame: last },
+        },
+    )
+    .expect("begin another source scrub");
+    control(
+        &mut state,
+        ViewerSourceCommand::Scrub {
+            gesture,
+            phase: ViewerSourceScrubPhase::Finish { frame: source_frame },
+        },
+    )
+    .expect("settle exact source frame");
+    assert_eq!(state.viewer_frame(), source_frame);
+    assert_eq!(state.project_author_generation(), generation);
+    assert_eq!(state.current_frame(), program_frame);
+
+    control(&mut state, ViewerSourceCommand::ReturnProgram).expect("return Program");
+    assert_eq!(state.viewer_sequence().unwrap().id, program_id);
+    assert_eq!(state.viewer_frame(), program_frame);
+    assert_eq!(state.project_author_generation(), generation);
+    assert!(control(&mut state, ViewerSourceCommand::StepForward).is_err());
+    state
+        .dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::OpenSource(AssetTargetPayload {
+                asset_id,
+            }))
+            .into_external_action(),
+        )
+        .expect("reopen source");
+    assert_eq!(state.source_monitor_id(), Some(source_id));
+    assert_eq!(state.viewer_frame(), source_frame);
+    assert_eq!(
+        state
+            .viewer_sequence()
+            .unwrap()
+            .out_point()
+            .unwrap()
+            .checked_sub(state.viewer_sequence().unwrap().in_point())
+            .unwrap(),
+        mark_duration
+    );
+    assert_eq!(state.current_frame(), program_frame);
+    assert_eq!(state.project_author_generation(), generation);
+}
+
+#[test]
+#[ignore = "requires a real local GPU"]
+fn source_scrub_settles_real_bframe_video_at_exact_distinct_frames() {
+    use crate::app::headless_preview_presentation::{
+        present_headless_preview_candidate, HeadlessPreviewCandidate, HeadlessPreviewRuntime,
+    };
+    use crate::app::headless_viewer_gpu::{
+        HeadlessGpuCompletionDeadline, HeadlessViewerGpuAdapter,
+    };
+    use crate::app::product_action::{
+        AssetTargetPayload, ProductAction, ViewerProductAction, ViewerSourceCommand,
+        ViewerSourceControlPayload, ViewerSourceScrubPhase,
+    };
+    let mut state = state_with_solid_color_clip(Color::from_rgba8(15, 45, 210, 255));
+    let root = tempfile::tempdir().expect("source video fixture");
+    let movie = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/small/h264-bframes.mp4")
+        .canonicalize()
+        .expect("moving fixture path");
+    let library = AssetLibrary::open(root.path().join("library")).expect("library");
+    let probe = mondrian_media::probe_media_info(&movie).expect("probe actual H264 B-frames");
+    let native_rate = probe.primary_video().expect("video stream").frame_rate;
+    let asset_id = commit_preview_test_media(&library, movie, probe);
+    state.test_set_asset_library(Some(library));
+    state.seek(4).expect("program position");
+    let program_frame = state.current_frame();
+    let generation = state.project_author_generation();
+    state
+        .dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::OpenSource(AssetTargetPayload {
+                asset_id,
+            }))
+            .into_external_action(),
+        )
+        .expect("open actual source video");
+    let source_id = state.source_monitor_id().unwrap();
+    let sequence = state.viewer_sequence().unwrap();
+    if mondrian_core::Rational::SEQUENCE_FRAME_RATES.contains(&native_rate) {
+        assert_eq!(sequence.settings.frame_rate, native_rate);
+    }
+    let last = sequence.last_content_frame().unwrap();
+    assert!(last > 1, "moving fixture has multiple evaluation frames");
+    let runtime =
+        HeadlessPreviewRuntime::with_direct_worker_count_for_test(preview_decode_cpu_budget(), 1);
+    let mut gpu = HeadlessViewerGpuAdapter::new().expect("real GPU adapter");
+    let await_picture = |state: &mut AppState, gpu: &mut HeadlessViewerGpuAdapter| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let completion = HeadlessGpuCompletionDeadline::at(deadline);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "exact source picture did not settle"
+            );
+            runtime.poll_finished_outcome_with_budget(
+                8,
+                Duration::from_millis(5),
+                state.pending_playback_frame_demand_identity(),
+            );
+            match present_headless_preview_candidate(&runtime, state, gpu, completion)
+                .expect("present source through real GPU")
+            {
+                HeadlessPreviewCandidate::Presented { .. }
+                    if !gpu.has_submission_in_flight()
+                        && state.pending_playback_frame_demand_identity().is_none() =>
+                {
+                    let (key, resource) = runtime
+                        .registered_exact_current_gpu_output_artifact()
+                        .expect("exact physical source output");
+                    assert!(gpu.has_current_physical_output_artifact(&key, &resource));
+                    return (key, resource);
+                }
+                HeadlessPreviewCandidate::Unavailable(reason) => {
+                    panic!("source unavailable: {reason:?}")
+                }
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    };
+    let first = await_picture(&mut state, &mut gpu);
+    let gesture = mondrian_core::AuthoringGestureId::new();
+    let control = |state: &mut AppState, phase| {
+        state.dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::ControlSource(
+                ViewerSourceControlPayload {
+                    source_id,
+                    command: ViewerSourceCommand::Scrub { gesture, phase },
+                },
+            ))
+            .into_external_action(),
+        )
+    };
+    control(
+        &mut state,
+        ViewerSourceScrubPhase::Begin { frame: last / 2 },
+    )
+    .expect("start video scrub");
+    control(&mut state, ViewerSourceScrubPhase::Finish { frame: last })
+        .expect("settle video scrub");
+    let final_picture = await_picture(&mut state, &mut gpu);
+    assert_eq!(
+        (first.1.width, first.1.height),
+        (final_picture.1.width, final_picture.1.height)
+    );
+    assert_ne!(
+        first.0, final_picture.0,
+        "different decoded frame evaluations"
+    );
+    assert_ne!(
+        first.1.resource_key, final_picture.1.resource_key,
+        "distinct physical GPU publications"
+    );
+    assert_eq!(state.viewer_frame(), last);
+    assert_eq!(state.current_frame(), program_frame);
+    assert_eq!(state.project_author_generation(), generation);
+    // The real-GPU Adapter and decoder worker own native device leases.
+    // Exercise the normal explicit shutdown contract, including the decoder
+    // dependency barrier, rather than relying on test-process static teardown.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let barrier = gpu.release_preview_decoder_dependencies_until(deadline);
+    let preview_closed = runtime.shutdown_until(deadline);
+    let gpu_closed = gpu.shutdown_until(deadline);
+    let app_closed = state.shutdown_for_endurance(deadline);
+    assert!(barrier.is_complete(), "{barrier:?}");
+    assert!(
+        preview_closed.all_workers_terminated(),
+        "{preview_closed:?}"
+    );
+    assert!(gpu_closed.qualifies_normal_runtime(), "{gpu_closed:?}");
+    assert!(app_closed.all_resources_released(), "{app_closed:?}");
+}
+
+#[test]
+fn source_range_insert_and_overwrite_follow_program_track_controls_and_keep_marks() {
+    use crate::app::product_action::{
+        AssetTargetPayload, ProductAction, ViewerProductAction, ViewerSourceCommand,
+        ViewerSourceControlPayload,
+    };
+    use mondrian_core::{FramePosition, TimelineTime};
+
+    let mut state = state_with_solid_color_clip(Color::from_rgba8(15, 45, 210, 255));
+    let root = tempfile::tempdir().expect("source edit fixture");
+    let path = root.path().join("source.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([230, 35, 18, 255]))
+        .save(&path)
+        .expect("write real source image");
+    let library = AssetLibrary::open(root.path().join("library")).expect("library");
+    let probe = mondrian_media::probe_media_info(&path).expect("probe actual source");
+    let asset_id = commit_preview_test_media(&library, path, probe);
+    state.test_set_asset_library(Some(library));
+    let open = |state: &mut AppState| {
+        state.dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::OpenSource(AssetTargetPayload {
+                asset_id,
+            }))
+            .into_external_action(),
+        )
+    };
+    open(&mut state).expect("open source");
+    let monitor_id = state.source_monitor_id().unwrap();
+    let control = |state: &mut AppState, command| {
+        state.dispatch_action(
+            ProductAction::Viewer(ViewerProductAction::ControlSource(
+                ViewerSourceControlPayload { source_id: monitor_id, command },
+            ))
+            .into_external_action(),
+        )
+    };
+
+    let middle = state.viewer_sequence().unwrap().last_content_frame().unwrap() / 2;
+    control(&mut state, ViewerSourceCommand::Seek { frame: middle }).expect("source seek");
+    control(&mut state, ViewerSourceCommand::MarkIn).expect("source in");
+    control(&mut state, ViewerSourceCommand::MarkOut).expect("source out");
+    let bounds = state.source_selection_bounds().unwrap();
+    assert!(bounds.0 > TimelineTime::ZERO);
+    let duration = bounds.1.checked_sub(bounds.0).unwrap();
+    let program = state.active_sequence().unwrap();
+    let track_id = program.video_tracks[0].id;
+    let video_ids = program.video_tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+    let program_id = program.id;
+    let generation = state.project_author_generation();
+    for id in video_ids {
+        state.set_timeline_track_targeted(id, false).expect("untarget picture");
+    }
+    let projection = state.source_edit_projection().unwrap();
+    assert!(!projection.insert_enabled);
+    assert!(!projection.overwrite_enabled);
+    assert!(control(&mut state, ViewerSourceCommand::Insert).is_err());
+    assert_eq!(state.project_author_generation(), generation);
+    state.set_timeline_track_targeted(track_id, true).expect("target picture");
+
+    for command in [ViewerSourceCommand::Insert, ViewerSourceCommand::Overwrite] {
+        let at = TimelineTime::from_frame_position(FramePosition::new(
+            state.current_frame(),
+            state.active_sequence().unwrap().time_base(),
+        ))
+        .unwrap();
+        let projection = state.source_edit_projection().unwrap();
+        assert!(projection.insert_enabled && projection.overwrite_enabled);
+        assert_eq!(
+            projection.target_names,
+            vec![state.active_sequence().unwrap().video_tracks[0].name.clone()]
+        );
+        control(&mut state, command).expect("source range edit");
+        assert_eq!(state.active_sequence_id(), Some(program_id));
+        assert_eq!(state.source_monitor_id(), Some(monitor_id));
+        assert_eq!(state.source_selection_bounds(), Some(bounds));
+        let program = state.active_sequence().unwrap();
+        let placed = program.video_tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.media_asset_id() == Some(asset_id))
+            .expect("placed source occurrence");
+        assert_eq!(placed.position, at);
+        assert_eq!(placed.duration, duration);
+        assert_eq!(
+            placed.source_origin(),
+            TimelineTime::ZERO,
+            "a still only has a hold duration"
+        );
+        let program_after_edit = state.current_frame();
+        assert_ne!(
+            program_after_edit,
+            state.playback_engine.snapshot().position.frame
+        );
+        state
+            .dispatch_action(mondrian_editor_state::Action::Undo)
+            .expect("undo placement");
+        assert_eq!(
+            state.current_frame(),
+            program_after_edit,
+            "Undo keeps the Program coordinate"
+        );
+        assert!(!state.active_sequence().unwrap().video_tracks[0]
+            .clips
+            .iter()
+            .any(|clip| clip.media_asset_id() == Some(asset_id)));
+        open(&mut state).expect("reopen retained source after Undo");
+        assert_eq!(state.source_monitor_id(), Some(monitor_id));
+        assert_eq!(state.source_selection_bounds(), Some(bounds));
+        state
+            .dispatch_action(mondrian_editor_state::Action::Redo)
+            .expect("redo placement from Source");
+        assert_eq!(
+            state.current_frame(),
+            program_after_edit,
+            "Redo keeps the Program coordinate"
+        );
+        assert!(state.active_sequence().unwrap().video_tracks[0]
+            .clips
+            .iter()
+            .any(|clip| clip.media_asset_id() == Some(asset_id)));
+        state
+            .dispatch_action(mondrian_editor_state::Action::Undo)
+            .expect("reset before next placement");
+        open(&mut state).expect("reopen Source for next placement");
+    }
 }
 
 #[test]
@@ -5511,7 +5961,6 @@ fn test_preview_decode_diagnostics(
         seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
         forward_reuse_frame_window: 0,
         forward_decode_budget_frames: 0,
-        any_seek_window_ms: 0,
         scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
         hardware_decode_request: PreviewHardwareDecodeRequest::PreferGpuResident,
         hardware_decode_decision,
@@ -5748,10 +6197,9 @@ fn preview_diagnostics_count_decode_paths_and_duration() {
             selected_temporal_extent_source: PreviewTemporalExtentSource::FrameDuration,
             selection_clock: None,
             temporal_approximation: false,
-            seek_strategy: PreviewDecodeSeekStrategy::BoundedAnyFrame,
+            seek_strategy: PreviewDecodeSeekStrategy::BoundedKeyframe,
             forward_reuse_frame_window: 1,
             forward_decode_budget_frames: 8,
-            any_seek_window_ms: 120,
             scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             hardware_decode_request: PreviewHardwareDecodeRequest::Auto,
             hardware_decode_decision: PreviewHardwareDecodeDecision::CpuRgbaNotRequested,
@@ -5824,7 +6272,6 @@ fn preview_diagnostics_count_decode_paths_and_duration() {
             seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
             forward_reuse_frame_window: 3,
             forward_decode_budget_frames: 48,
-            any_seek_window_ms: 0,
             scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             hardware_decode_request: PreviewHardwareDecodeRequest::PreferGpuResident,
             hardware_decode_decision: PreviewHardwareDecodeDecision::CpuRgbaBackendBoundary,
@@ -5897,7 +6344,6 @@ fn preview_diagnostics_count_decode_paths_and_duration() {
             seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
             forward_reuse_frame_window: 0,
             forward_decode_budget_frames: 48,
-            any_seek_window_ms: 0,
             scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             hardware_decode_request: PreviewHardwareDecodeRequest::Auto,
             hardware_decode_decision: PreviewHardwareDecodeDecision::CpuRgbaNotRequested,
@@ -5970,7 +6416,6 @@ fn preview_diagnostics_count_decode_paths_and_duration() {
             seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
             forward_reuse_frame_window: 3,
             forward_decode_budget_frames: 48,
-            any_seek_window_ms: 0,
             scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             hardware_decode_request: PreviewHardwareDecodeRequest::PreferGpuResident,
             hardware_decode_decision: PreviewHardwareDecodeDecision::HardwareDecodeCpuTransfer,
@@ -6303,11 +6748,10 @@ fn preview_diagnostics_count_decode_paths_and_duration() {
     assert_eq!(scrub_profile.latency_buckets.le_1ms, 1);
     assert_eq!(scrub_profile.latency_buckets.total(), 1);
     assert_eq!(scrub_profile.seeked_frames, 1);
-    assert_eq!(scrub_profile.bounded_any_seek_strategy_frames, 1);
+    assert_eq!(scrub_profile.bounded_keyframe_seek_strategy_frames, 1);
     assert_eq!(scrub_profile.keyframe_seek_strategy_frames, 0);
     assert_eq!(scrub_profile.forward_reuse_frame_window_max, 1);
     assert_eq!(scrub_profile.forward_decode_budget_frames_max, 8);
-    assert_eq!(scrub_profile.any_seek_window_ms_max, 120);
     assert_eq!(scrub_profile.session_reused_frames, 0);
     assert_eq!(scrub_profile.session_opened_frames, 1);
     assert_eq!(scrub_profile.work_classes.reused_seek.frames, 0);
@@ -6766,7 +7210,7 @@ fn preview_decode_performance_report_fails_scrub_keyframe_seek_strategy() {
 
     assert_eq!(report.verdict, PreviewDecodePerformanceVerdict::Fail);
     assert!(report.checks.iter().any(|check| {
-        check.code == "preview_decode_scrub_cursor_bounded_any_seek_strategy"
+        check.code == "preview_decode_scrub_cursor_bounded_keyframe_seek_strategy"
             && check.severity == PreviewDecodePerformanceSeverity::Fail
             && check.observed == 0
             && check.limit == Some(1)
@@ -6779,11 +7223,11 @@ fn preview_decode_performance_report_fails_scrub_keyframe_seek_strategy() {
     assert!(report
         .actions
         .iter()
-        .any(|action| action.code == "route_scrub_decode_through_bounded_any_seek"));
+        .any(|action| action.code == "route_scrub_decode_through_bounded_keyframe_seek"));
 }
 
 #[test]
-fn preview_decode_performance_report_fails_scrub_without_any_seek_window() {
+fn preview_decode_performance_report_fails_scrub_without_forward_decode_budget() {
     let diagnostics = PreviewDiagnostics {
         decode_successes: 1,
         decode_in_process_cpu_frames: 1,
@@ -6792,10 +7236,9 @@ fn preview_decode_performance_report_fails_scrub_without_any_seek_window() {
             scrub_cursor: PreviewDecodeAccessModeProfile {
                 frames: 1,
                 in_process_cpu_frames: 1,
-                bounded_any_seek_strategy_frames: 1,
+                bounded_keyframe_seek_strategy_frames: 1,
                 forward_reuse_frame_window_max: 1,
-                forward_decode_budget_frames_max: 8,
-                any_seek_window_ms_max: 0,
+                forward_decode_budget_frames_max: 0,
                 seeked_frames: 1,
                 session_reused_frames: 1,
                 work_classes: test_zero_latency_preview_decode_work_classes(
@@ -6817,21 +7260,20 @@ fn preview_decode_performance_report_fails_scrub_without_any_seek_window() {
 
     assert_eq!(report.verdict, PreviewDecodePerformanceVerdict::Fail);
     assert!(report.checks.iter().any(|check| {
-        check.code == "preview_decode_scrub_cursor_any_seek_window_ms"
+        check.code == "preview_decode_scrub_cursor_forward_decode_budget"
             && check.severity == PreviewDecodePerformanceSeverity::Fail
             && check.observed == 0
             && check.limit == Some(1)
     }));
     assert!(report.root_causes.iter().any(|root| {
-        root.code == "preview_decode_scrub_cursor_missing_any_seek_window"
+        root.code == "preview_decode_scrub_cursor_missing_forward_decode_budget"
             && root.evidence.contains("scrub_frames=1")
-            && root.evidence.contains("any_seek_window_ms_max=0")
-            && root.evidence.contains("forward_decode_budget_frames_max=8")
+            && root.evidence.contains("forward_decode_budget_frames_max=0")
     }));
     assert!(report
         .actions
         .iter()
-        .any(|action| action.code == "restore_scrub_bounded_any_seek_window"));
+        .any(|action| action.code == "restore_scrub_forward_decode_budget"));
 }
 
 #[test]
@@ -10417,8 +10859,8 @@ fn preview_decode_report_separates_cold_session_readiness_from_steady_cadence() 
             },
             ..PreviewDecodeWorkClassProfiles::default()
         },
-        bounded_any_seek_strategy_frames: 2,
-        any_seek_window_ms_max: 500,
+        bounded_keyframe_seek_strategy_frames: 2,
+        forward_decode_budget_frames_max: 48,
         max_frame_stage_durations: PreviewDecodeStageDurations {
             session_open_us: 1_490_000,
             packet_decode_us: 10_000,
@@ -10987,8 +11429,8 @@ fn preview_decode_performance_report_classifies_queue_wait_bound_frame() {
                     queue_wait_total_us: 95_000,
                     queue_wait_max_us: 95_000,
                     queue_wait_last_us: 95_000,
-                    bounded_any_seek_strategy_frames: 1,
-                    any_seek_window_ms_max: 1,
+                    bounded_keyframe_seek_strategy_frames: 1,
+                    forward_decode_budget_frames_max: 48,
                     stage_durations: PreviewDecodeStageDurations {
                         packet_decode_us: 10_000,
                         swscale_us: 1_000,
@@ -11470,8 +11912,8 @@ fn preview_decode_performance_report_checks_access_mode_p95_upper_bounds() {
                     queue_wait_max_us: 70_000,
                     queue_wait_last_us: 60_000,
                     queue_wait_buckets: slow_buckets,
-                    bounded_any_seek_strategy_frames: 20,
-                    any_seek_window_ms_max: 1,
+                    bounded_keyframe_seek_strategy_frames: 20,
+                    forward_decode_budget_frames_max: 48,
                     session_reused_frames: 20,
                     forward_reused_frames: 20,
                     work_classes: PreviewDecodeWorkClassProfiles {
@@ -11588,7 +12030,7 @@ fn preview_decode_performance_report_excludes_expired_queue_wait_from_ready_p95(
         json["schema_version"],
         PREVIEW_DECODE_PERFORMANCE_REPORT_SCHEMA_VERSION
     );
-    assert_eq!(json["schema_version"], 39);
+    assert_eq!(json["schema_version"], 40);
     assert_eq!(json["summary"]["expired_queue_wait"]["samples"], 64);
     assert_eq!(
         json["summary"]["access_mode_profiles"]["playback_cursor"]["expired_queue_wait"]["buckets"]
@@ -12563,8 +13005,8 @@ fn preview_decode_bottleneck_uses_queue_wait_from_same_slowest_frame() {
                 last_duration_us: 120_000,
                 queue_wait_total_us: 201_000,
                 queue_wait_max_us: 200_000,
-                bounded_any_seek_strategy_frames: 1,
-                any_seek_window_ms_max: 1,
+                bounded_keyframe_seek_strategy_frames: 1,
+                forward_decode_budget_frames_max: 48,
                 session_reused_frames: 1,
                 forward_reused_frames: 1,
                 work_classes: PreviewDecodeWorkClassProfiles {
@@ -16866,7 +17308,16 @@ fn decoder_failure_memory_retries_same_key_after_public_seek() {
 }
 
 #[test]
-fn obsolete_decode_error_cannot_poison_rebound_media_demand() {
+fn terminal_decode_failures_are_scoped_to_the_current_media_demand() {
+    for reason in [
+        MediaPreviewFailureReason::DecodeError,
+        MediaPreviewFailureReason::ForwardDecodeBudgetExhausted,
+    ] {
+        assert_terminal_decode_failure_for_generation(reason);
+    }
+}
+
+fn assert_terminal_decode_failure_for_generation(reason: MediaPreviewFailureReason) {
     let service = WindowPreviewAdapter::new_without_workers_for_test();
     let result_tx = install_preview_result_channel_for_test(&service);
     let key = test_media_key(902);
@@ -16899,7 +17350,7 @@ fn obsolete_decode_error_cannot_poison_rebound_media_demand() {
     let mut old_result =
         test_successful_media_preview_result(&service, key.clone(), original_generation, 9);
     old_result.frame = None;
-    old_result.failure_reason = Some(MediaPreviewFailureReason::DecodeError);
+    old_result.failure_reason = Some(reason);
     old_result.error = Some("obsolete path outage".into());
     old_result.execution_id = Some(old_execution);
     result_tx.send(old_result).unwrap();
@@ -16915,7 +17366,7 @@ fn obsolete_decode_error_cannot_poison_rebound_media_demand() {
     let mut current_result =
         test_successful_media_preview_result(&service, key.clone(), current_generation, 10);
     current_result.frame = None;
-    current_result.failure_reason = Some(MediaPreviewFailureReason::DecodeError);
+    current_result.failure_reason = Some(reason);
     current_result.error = Some("current path outage".into());
     current_result.execution_id = Some(current_execution);
     result_tx.send(current_result).unwrap();
@@ -16933,6 +17384,9 @@ fn obsolete_decode_error_cannot_poison_rebound_media_demand() {
             .poll_finished_outcome_with_budget(8, Duration::from_millis(5), None)
             .visible_change
     );
+    let next_generation = service.scheduler.begin_generation();
+    service.execution.borrow_mut().invalidate(|| next_generation);
+    assert!(service.failed_media_key(&key).is_none());
     service.shutdown();
 }
 
@@ -18809,10 +19263,9 @@ fn scrub_adaptation_switches_for_hot_region_and_slow_latency() {
         selected_temporal_extent_source: PreviewTemporalExtentSource::FrameDuration,
         selection_clock: None,
         temporal_approximation: false,
-        seek_strategy: PreviewDecodeSeekStrategy::BoundedAnyFrame,
+        seek_strategy: PreviewDecodeSeekStrategy::BoundedKeyframe,
         forward_reuse_frame_window: 0,
         forward_decode_budget_frames: 0,
-        any_seek_window_ms: 0,
         scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
         hardware_decode_request: PreviewHardwareDecodeRequest::Auto,
         hardware_decode_decision: PreviewHardwareDecodeDecision::CpuRgbaNotRequested,

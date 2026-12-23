@@ -12,7 +12,7 @@ use mondrian_core::{AudioChannelLayout, ParameterId};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub(super) const PROTOCOL_VERSION: u32 = 59;
+pub(super) const PROTOCOL_VERSION: u32 = 60;
 const MAX_AUXILIARY_OUTPUT_BUSES: usize = 31;
 const MAX_AUXILIARY_OUTPUT_CHANNELS: usize =
     MAX_AUXILIARY_OUTPUT_BUSES * mondrian_core::audio_layout::MAX_AUDIO_CHANNELS as usize;

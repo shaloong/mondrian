@@ -967,15 +967,15 @@ reported as a no-op and the App must not create an Author Transaction for it.
 
 Product operations over the current selection enter the deep
 `timeline_selection_edit` Module through one closed `TimelineSelectionEdit`
-Interface. Link/Unlink, Trim-to-playhead, Roll-to-playhead, and batch Enabled
-changes carry no copied selection or Track projection. The Module resolves the
+Interface. Link/Unlink, Trim-to-playhead, Roll-to-playhead, frame Slip/Slide,
+and batch Enabled changes carry no copied selection or Track projection. The Module resolves the
 latest stable Clip IDs and playhead, retains primary-first selection order for
 anchor-sensitive edits, expands complete Link Groups where the structural edit
 requires synchronized placement changes,
 prepares the complete lock/geometry/no-op result, and only then invokes one
-Author Transaction. Trim and Roll admission reuse the same pure preparation
-Implementation that execution consumes; the UI does not maintain approximate
-edge or handle rules. Selection Trim uses the primary member as the linked
+Author Transaction. Structural availability and execution reuse the same
+domain preparation. The App captures admitted media extents when execution
+would extend a source window; availability does no Asset Library I/O. Selection Trim uses the primary member as the linked
 group anchor and preserves every member's exact pre-existing edge offset. A
 locked unselected Link Group member therefore blocks the complete Trim, while a
 repeated Enabled value returns
@@ -1028,16 +1028,23 @@ is already local and moves through Clip placement/local-origin mapping rather
 than having its keys rewritten. Navigation/range coordinates independently use
 `PreserveSequenceTime` or `FollowEdit`.
 
-The application Asset Adapter admits Insert only through an exact-time Product
-payload. It validates `at`, `source_in`, and `duration` in canonical
-`TimelineTime`, resolves all stable target/ripple Track IDs and current Asset
-evidence once, creates picture/audio placements and processing scopes, and
-invokes this operation inside one `AuthoringSession` transaction. It never
-reconstructs author time from a bare frame integer. A linked
-picture/audio insertion therefore advances Author Generation and Sequence
-Revision exactly once and is one Undo step. The old local overlap option is
-named `ClipOverlapMode::PushForward`; it is deliberately not presented as
-Insert Edit.
+The application Asset Adapter validates exact source intervals against the
+requested admitted picture and logical audio-component durations. Insert,
+drag/drop overwrite and staged file placement share the same prepared Asset
+source and Clip construction. Full placements retain each stream's own exact
+duration; no destination-frame rounding extends the physical media. Explicit
+source intervals fit every requested component. A newly inserted source
+window anchors Clip-local author time and its new audio scopes at the selected
+in-edge so later trims can restore preceding source handles without shifting
+existing samples. App resolves target/ripple Track IDs and Asset evidence,
+then publishes the complete placements in one AuthoringSession transaction.
+A linked insertion advances Author Generation and Sequence Revision once and
+is one Undo step. The Source monitor lowers its half-open selection once into
+this same Asset Adapter. Its first targeted Track of each available media kind
+receives the source; the existing Target/Sync-Lock closure independently
+controls Insert ripple. Unmarked A/V selects the common source extent; an
+explicit interval must fit the addressed components. Still-image selections
+carry a hold duration and a zero physical source origin. PushForward remains the local overlap mode.
 
 ### Cut and Overwrite Edits
 
@@ -1048,13 +1055,25 @@ keeps the left identity and forks fresh placement-local identities for the
 right fragment, clears the fragments' inner fades so a razor cut can never
 leave a dangling half-fade at the cut, and clears the right fragment's link
 group so multi-member regrouping stays an explicit caller decision. Roll
-selects the nearest executable adjacent cut and clamps it by exact source
-availability and a caller-declared positive minimum duration. Slip shifts only
-the source window and rejects Adjustment Layers with a typed
-`AdjustmentLayerSlip` because they have no bounded source. Slide requires
-exactly adjacent neighbours on both sides. Edge Trim is a pure preparation
-function returning `None` for a no-op; the two-phase gesture prepares against
-live state and commits the prepared replacement inside one transaction.
+chooses an adjacent cut and resolves the linked endpoints together. An explicit
+pointer Roll fixes the captured Clip edge regardless of the eventual pointer
+position. Slip and Slide capture the selected Clip references before pointer
+motion. The App resolves those references once into stable identities and
+rejects a changed Authoring Session, Sequence, generation or frame grid before
+committing. The widget projects the requested displacement and the same exact
+source-bounded cut transaction resolves the admitted mutation on release.
+Slide
+moves selected adjacent runs and trims their outer neighbours against the
+original placement state. Both use the same edge-motion bounds as ordinary
+Trim: exact affine source mapping, admitted source extent, minimum duration,
+and authored audio-scope origins. Linked members share one displacement;
+an incompatible or locked neighbour rejects the group. Slip moves only the
+source window, preserving reverse and held-sample ownership and the common
+source displacement of linked Clips. Generated or fixed content has no
+time-varying source to Slip. Offline media may retain its admitted window;
+unproven source expansion is unavailable. Prepared replacements publish in a
+single Author Transaction, including source validation of surviving Transitions.
+Ordinary edge gestures also stop at adjacent placements.
 
 Overlap admission for drops, moves, and paste lives in the `overwrite_edit`
 Module. `ClipOverlapMode::Overwrite` subtracts the merged focus ranges from

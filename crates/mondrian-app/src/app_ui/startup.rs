@@ -21,9 +21,9 @@ use std::sync::OnceLock;
 
 use crate::app::ui_actions::{
     app_shell_new_project_dialog_action, app_shell_open_project_dialog_action,
-    app_shell_open_recent_project_action, app_shell_quit_action, app_shell_recover_project_action,
-    app_shell_recovery_dialog_action, app_shell_window_drag_action,
-    project_create_with_settings_action, AppShellOpenRecentProjectPayload,
+    app_shell_open_recent_project_action, app_shell_quit_action, app_shell_recovery_dialog_action,
+    app_shell_window_drag_action, project_create_with_settings_action,
+    project_recover_from_autosave_action, AppShellOpenRecentProjectPayload,
     NewProjectDraftUpdatePayload, ProjectRecoverFromAutosavePayload,
     APP_SHELL_CANCEL_NEW_PROJECT_DIALOG, APP_SHELL_CLOSE_MODAL,
     APP_SHELL_CONFIRM_NEW_PROJECT_DIALOG, APP_SHELL_CONFIRM_RECOVERY_DIALOG, APP_SHELL_NAMESPACE,
@@ -335,7 +335,7 @@ impl AppUiStartupScreen {
                     return Ok(None);
                 };
                 self.modal = None;
-                Ok(Some(app_shell_recover_project_action(
+                Ok(Some(project_recover_from_autosave_action(
                     ProjectRecoverFromAutosavePayload { candidate },
                 )))
             }
@@ -997,8 +997,7 @@ mod tests {
     use super::*;
     use crate::app::ui_actions::{
         APP_SHELL_NAMESPACE, APP_SHELL_NEW_PROJECT_DIALOG, APP_SHELL_OPEN_PROJECT_DIALOG,
-        APP_SHELL_OPEN_RECENT_PROJECT, APP_SHELL_QUIT, APP_SHELL_RECOVER_PROJECT,
-        APP_SHELL_WINDOW_DRAG,
+        APP_SHELL_OPEN_RECENT_PROJECT, APP_SHELL_QUIT, APP_SHELL_WINDOW_DRAG,
     };
     use crate::app_ui::test_utils::{event_ctx, DummyFocus, DummyShortcut, DummyTooltip};
     use mondrian_editor_state::Action;
@@ -1419,14 +1418,10 @@ mod tests {
             )
             .expect("confirm recovery inspection")
             .expect("recovery project action");
-        let Action::Custom { namespace, name, payload } = resolved else {
-            panic!("expected confirmed recovery custom action");
-        };
-        assert_eq!(namespace, APP_SHELL_NAMESPACE);
-        assert_eq!(name, APP_SHELL_RECOVER_PROJECT);
-        let payload: ProjectRecoverFromAutosavePayload =
-            serde_json::from_value(payload).expect("confirmed recovery payload");
-        assert_eq!(payload.candidate, candidate);
+        assert_eq!(
+            resolved,
+            project_recover_from_autosave_action(ProjectRecoverFromAutosavePayload { candidate }),
+        );
         assert!(!screen.has_modal());
     }
 

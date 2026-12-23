@@ -8,8 +8,9 @@
 
 use super::{AppState, SelectedClipRef};
 use mondrian_core::automation::{
-    AnimationChannelValue, AnimationParameterAddress, InterpolationType, Keyframe,
-    ParameterInterpolation, PropertyBag, PropertyHost, PropertyMutation, PropertyValueType,
+    AnimatedProperty, AnimationChannelValue, AnimationParameterAddress, ChannelKeyframeEdit,
+    ChannelValueOffset, InterpolationType, Keyframe, PropertyBag, PropertyHost, PropertyMutation,
+    PropertyValueType,
 };
 use mondrian_core::{EffectId, KeyframeId, MondrianError, Result, TimeScale, TimelineTime};
 
@@ -132,7 +133,8 @@ impl AppState {
         edit: ClipNumericCurveEdit,
     ) -> Result<ClipNumericCurveEditOutcome> {
         let transition = super::video_transitions::editable_transition(self, id)?;
-        let (edit, source_key) = complete_curve_targets(&transition.properties, &address, edit)?;
+        let (edit, source_key) =
+            complete_curve_targets(&transition.properties, &address, None, edit)?;
         let generation = self.project_author_generation();
         let keyframe_id = self.commit_active_sequence_edit("调整转场关键帧", |sequence| {
             let transition = sequence
@@ -144,6 +146,7 @@ impl AppState {
                 &transition.properties,
                 None,
                 &address,
+                None,
                 edit,
                 source_key,
             )?;
@@ -170,7 +173,7 @@ impl AppState {
             .property_by_address(address)
             .ok_or_else(|| curve_error("Transition curve parameter is stale"))?;
         Ok(
-            !prepare_property_curve_edit(path, property, None, address, edit)?
+            !prepare_property_curve_edit(path, property, None, address, None, edit)?
                 .mutations
                 .is_empty(),
         )
@@ -186,11 +189,16 @@ impl AppState {
         &mut self,
         clip_id: mondrian_core::ClipId,
         address: AnimationParameterAddress,
+        channel_index: usize,
         edit: ClipNumericCurveEdit,
     ) -> Result<ClipNumericCurveEditOutcome> {
         let (_, clip) = numeric_curve_target(self, clip_id)?;
-        let (edit, source_key) =
-            complete_curve_targets(&clip.intrinsic_parameter_bag(), &address, edit)?;
+        let (edit, source_key) = complete_curve_targets(
+            &clip.intrinsic_parameter_bag(),
+            &address,
+            Some(channel_index),
+            edit,
+        )?;
         let generation = self.project_author_generation();
         let keyframe_id = self.commit_active_sequence_edit("调整关键帧", |sequence| {
             let clip = sequence
@@ -200,6 +208,7 @@ impl AppState {
                 &clip.intrinsic_parameter_bag(),
                 Some(numeric_curve_owner_range(clip)?),
                 &address,
+                Some(channel_index),
                 edit,
                 source_key,
             )?;
@@ -219,14 +228,19 @@ impl AppState {
         &self,
         clip_id: mondrian_core::ClipId,
         address: &AnimationParameterAddress,
+        channel_index: usize,
         edit: ClipNumericCurveEdit,
     ) -> Result<bool> {
         let (_, clip) = numeric_curve_target(self, clip_id)?;
-        Ok(
-            !prepare_curve_edit(&clip.intrinsic_parameter_bag(), clip, address, edit)?
-                .mutations
-                .is_empty(),
-        )
+        Ok(!prepare_curve_edit(
+            &clip.intrinsic_parameter_bag(),
+            clip,
+            address,
+            Some(channel_index),
+            edit,
+        )?
+        .mutations
+        .is_empty())
     }
 
     /// Edit one floating-point visual Effect curve through its stable instance address.
@@ -244,7 +258,7 @@ impl AppState {
                     "Effect {effect_id} does not belong to Clip {clip_id}"
                 ))
             })?;
-        let (edit, source_key) = complete_curve_targets(&effect.properties, &address, edit)?;
+        let (edit, source_key) = complete_curve_targets(&effect.properties, &address, None, edit)?;
         let generation = self.project_author_generation();
         let keyframe_id = self.commit_active_sequence_edit("调整特效关键帧", |sequence| {
             let clip = sequence
@@ -260,6 +274,7 @@ impl AppState {
                 &clip.effects[index].properties,
                 Some(numeric_curve_owner_range(clip)?),
                 &address,
+                None,
                 edit,
                 source_key,
             )?;
@@ -290,10 +305,62 @@ impl AppState {
                 ))
             })?;
         Ok(
-            !prepare_curve_edit(&effect.properties, clip, address, edit)?
+            !prepare_curve_edit(&effect.properties, clip, address, None, edit)?
                 .mutations
                 .is_empty(),
         )
+    }
+
+    /// Whether an intrinsic property supports a complete current-time key.
+    pub(crate) fn clip_current_key_toggle_available(
+        &self,
+        clip_id: mondrian_core::ClipId,
+        address: &AnimationParameterAddress,
+    ) -> bool {
+        let Ok((_, clip)) = numeric_curve_target(self, clip_id) else {
+            return false;
+        };
+        let bag = clip.intrinsic_parameter_bag();
+        bag.property_by_address(address).is_some_and(|(_, property)| {
+            property.descriptor.schema.is_animatable
+                && property.channel_count() > 0
+                && !property.descriptor.schema.allowed_interpolations.is_empty()
+        })
+    }
+
+    /// Toggle the entire intrinsic key, preserving all declared channels and
+    /// the evaluated value when the final key is removed.
+    pub(crate) fn toggle_clip_current_key(
+        &mut self,
+        clip_id: mondrian_core::ClipId,
+        address: AnimationParameterAddress,
+    ) -> Result<()> {
+        let (_, clip) = numeric_curve_target(self, clip_id)?;
+        if !self.clip_current_key_toggle_available(clip_id, &address) {
+            return Err(curve_error("Clip parameter is stale or not animatable"));
+        }
+        let sequence = self.active_sequence().ok_or_else(|| curve_error("no active Sequence"))?;
+        let time = clip.clamped_visual_author_time(
+            self.current_timeline_time()?.unwrap_or(sequence.playhead),
+        )?;
+        let bag = clip.intrinsic_parameter_bag();
+        let (path, property) = bag
+            .property_by_address(&address)
+            .ok_or_else(|| curve_error("Clip parameter is stale"))?;
+        let mutation = if !property.is_enabled() && property.is_animated() {
+            PropertyMutation::EnableAnimation { path: path.to_owned(), time }
+        } else {
+            current_key_toggle_mutation(path, property, time)?
+        };
+        self.commit_active_sequence_edit("切换片段关键帧", |sequence| {
+            let clip = sequence
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| MondrianError::ClipNotFound { clip_id: clip_id.to_string() })?;
+            clip.apply_property_mutation(mutation)?;
+            Ok(())
+        })?;
+        self.set_active_animation_property(clip_id, address);
+        Ok(())
     }
 
     /// Whether the current exact Effect key can be toggled without changing author state.
@@ -360,22 +427,7 @@ impl AppState {
                 "Effect parameter is not an animatable numeric scalar",
             ));
         }
-        let mutation = if property.keyframe_at(time).is_some() {
-            if property.keyframe_times().len() == 1 {
-                PropertyMutation::ClearAnimation { path: path.to_owned(), time }
-            } else {
-                PropertyMutation::RemoveKeyframe { path: path.to_owned(), time }
-            }
-        } else {
-            PropertyMutation::SetKeyframe {
-                path: path.to_owned(),
-                keyframe: Keyframe::from_preset(
-                    time,
-                    property.evaluate(time),
-                    property.default_interpolation()?,
-                ),
-            }
-        };
+        let mutation = current_key_toggle_mutation(path, property, time)?;
         self.commit_sequence_edit(sequence_id, "切换特效关键帧", |sequence| {
             let clip = sequence
                 .find_clip_mut(selection.clip_id)
@@ -392,6 +444,35 @@ impl AppState {
         self.set_active_animation_property(clip_id, address);
         Ok(true)
     }
+}
+
+/// Toggle the logical key groups at the exact current owner time.
+pub(super) fn current_key_toggle_mutation(
+    path: &str,
+    property: &AnimatedProperty,
+    time: TimelineTime,
+) -> Result<PropertyMutation> {
+    let keyframe_ids: std::collections::HashSet<_> = property
+        .channels()
+        .iter()
+        .filter_map(|channel| channel.keyframe_at(time).map(|key| key.id))
+        .collect();
+    Ok(if !keyframe_ids.is_empty() {
+        PropertyMutation::RemoveKeyframeGroups {
+            path: path.to_owned(),
+            keyframe_ids: keyframe_ids.into_iter().collect(),
+            retain_time: time,
+        }
+    } else {
+        PropertyMutation::SetKeyframe {
+            path: path.to_owned(),
+            keyframe: Keyframe::from_preset(
+                time,
+                property.evaluate(time),
+                property.default_interpolation()?,
+            ),
+        }
+    })
 }
 
 fn numeric_curve_target(
@@ -426,6 +507,7 @@ fn numeric_curve_target(
 fn complete_curve_targets(
     properties: &PropertyBag,
     address: &AnimationParameterAddress,
+    channel: Option<usize>,
     edit: ClipNumericCurveEdit,
 ) -> Result<(
     ClipNumericCurveEdit,
@@ -434,10 +516,11 @@ fn complete_curve_targets(
     let (_, property) = properties
         .property_by_address(address)
         .ok_or_else(|| curve_error("curve parameter is not owned by this target"))?;
+    let channel_index = validate_numeric_curve_property(property, address, channel)?;
     match edit {
         ClipNumericCurveEdit::EditHandle { keyframe_id, side, edit } => {
             let handle = property
-                .channel_keyframe_handle(0, keyframe_id, side)
+                .channel_keyframe_handle(channel_index, keyframe_id, side)
                 .ok_or_else(|| curve_error("Bezier owner or temporal side is stale"))?;
             if edit.time_offset.is_none() && edit.value_offset.is_none() {
                 return Err(curve_error("Bezier edit has no coordinates"));
@@ -455,9 +538,8 @@ fn complete_curve_targets(
             ))
         }
         ClipNumericCurveEdit::Move { keyframe_id, time, value } => {
-            validate_numeric_curve_property(property, address)?;
             let author_key = property
-                .channel(0)
+                .channel(channel_index)
                 .and_then(|channel| {
                     channel.keyframes().iter().find(|candidate| candidate.id == keyframe_id)
                 })
@@ -476,7 +558,10 @@ fn complete_curve_targets(
             let time = point.time;
             Ok((
                 ClipNumericCurveEdit::Upsert {
-                    keyframe_id: property.keyframe_at(time).map(|key| key.id),
+                    keyframe_id: property
+                        .channel(channel_index)
+                        .and_then(|channel| channel.keyframe_at(time))
+                        .map(|key| key.id),
                     point,
                 },
                 None,
@@ -492,6 +577,7 @@ fn prepare_resolved_curve_edit(
     properties: &PropertyBag,
     bounds: Option<mondrian_core::TimelineTimeRange>,
     address: &AnimationParameterAddress,
+    channel: Option<usize>,
     edit: ClipNumericCurveEdit,
     source_key: Option<Keyframe<AnimationChannelValue>>,
 ) -> Result<PreparedCurveEdit> {
@@ -502,7 +588,7 @@ fn prepare_resolved_curve_edit(
         let (path, property) = properties
             .property_by_address(address)
             .ok_or_else(|| curve_error("curve parameter is not owned by this target"))?;
-        validate_numeric_curve_property(property, address)?;
+        let channel_index = validate_numeric_curve_property(property, address, channel)?;
         if let Some(range) = bounds
             && (*time < range.start || *time > range.end()?)
         {
@@ -511,7 +597,7 @@ fn prepare_resolved_curve_edit(
         // Existing gesture keys retain origin controls; a late inserted key
         // carries its current metadata because the origin has no such key.
         key = property
-            .channel(0)
+            .channel(channel_index)
             .and_then(|channel| {
                 channel.keyframes().iter().find(|original| original.id == *keyframe_id)
             })
@@ -519,37 +605,29 @@ fn prepare_resolved_curve_edit(
             .unwrap_or(key);
         key.time = *time;
         key.value = value.clone();
-        return prepare_channel_key_position_edit(property, path, key);
+        return prepare_channel_key_position_edit(property, path, channel_index, key);
     }
     let (path, property) = properties
         .property_by_address(address)
         .ok_or_else(|| curve_error("curve parameter is not owned by this target"))?;
-    prepare_property_curve_edit(path, property, bounds, address, edit)
+    prepare_property_curve_edit(path, property, bounds, address, channel, edit)
 }
 
 fn prepare_channel_key_position_edit(
-    property: &mondrian_core::automation::AnimatedProperty,
+    property: &AnimatedProperty,
     path: &str,
-    key: Keyframe<AnimationChannelValue>,
+    channel_index: usize,
+    keyframe: Keyframe<AnimationChannelValue>,
 ) -> Result<PreparedCurveEdit> {
-    let channel = property.channel(0).ok_or_else(|| curve_error("author channel is missing"))?;
-    if channel.keyframe_at(key.time).is_some_and(|current| current.id != key.id) {
-        return Err(curve_error(
-            "keyframe cannot move onto an occupied author time",
-        ));
-    }
-    let keyframe_id = key.id;
-    let unchanged = channel.keyframes().iter().any(|current| current == &key);
-    let mutations = if unchanged {
-        Vec::new()
-    } else {
-        vec![PropertyMutation::SetChannelKeyframe {
-            path: path.to_owned(),
-            channel_index: 0,
-            keyframe: key,
-        }]
-    };
-    Ok(PreparedCurveEdit { mutations, keyframe_id })
+    let keyframe_id = keyframe.id;
+    prepare_channel_curve_command(
+        property,
+        path,
+        channel_index,
+        ChannelKeyframeEdit::SetKey { keyframe },
+        keyframe_id,
+        None,
+    )
 }
 
 fn numeric_curve_owner_range(
@@ -566,6 +644,7 @@ fn prepare_curve_edit(
     properties: &PropertyBag,
     clip: &mondrian_timeline::Clip,
     address: &AnimationParameterAddress,
+    channel: Option<usize>,
     edit: ClipNumericCurveEdit,
 ) -> Result<PreparedCurveEdit> {
     let (path, property) = properties.property_by_address(address).ok_or_else(|| {
@@ -575,13 +654,14 @@ fn prepare_curve_edit(
         ))
     })?;
     let range = numeric_curve_owner_range(clip)?;
-    prepare_property_curve_edit(path, property, Some(range), address, edit)
+    prepare_property_curve_edit(path, property, Some(range), address, channel, edit)
 }
 
 /// Derive display author state through the same preparation used by visual author commands.
 pub(crate) fn preview_numeric_curve_edit(
     property: &mondrian_core::automation::AnimatedProperty,
     bounds: Option<mondrian_core::TimelineTimeRange>,
+    channel_index: usize,
     edit: &crate::app::product_action::ClipCurveEditPayload,
 ) -> Result<mondrian_core::automation::AnimatedProperty> {
     property.validate()?;
@@ -591,6 +671,7 @@ pub(crate) fn preview_numeric_curve_edit(
         property,
         bounds,
         &property.address(),
+        Some(channel_index),
         edit,
     )?;
     let mut candidate = property.clone();
@@ -602,30 +683,25 @@ pub(crate) fn preview_numeric_curve_edit(
 }
 
 fn validate_numeric_curve_property(
-    property: &mondrian_core::automation::AnimatedProperty,
+    property: &AnimatedProperty,
     address: &AnimationParameterAddress,
-) -> Result<()> {
-    if !property.descriptor.schema.is_animatable || property.channel_count() != 1 {
+    channel: Option<usize>,
+) -> Result<usize> {
+    let channel_index = channel.unwrap_or(0);
+    if (channel.is_none() && property.channel_count() != 1)
+        || property.numeric_curve_contract(channel_index).is_none()
+    {
         return Err(curve_error(format!(
-            "parameter {} is not a single-channel animatable curve",
+            "parameter {} has no editable numeric curve for channel {channel_index}",
             address.parameter_id
         )));
     }
-    let value_type = property.value_type();
-    if !matches!(
-        value_type,
-        PropertyValueType::Float | PropertyValueType::Double | PropertyValueType::Int
-    ) {
-        return Err(curve_error(format!(
-            "parameter {} is not a floating-point curve",
-            address.parameter_id
-        )));
-    }
-    Ok(())
+    Ok(channel_index)
 }
 
 fn validate_curve_group_times(
-    property: &mondrian_core::automation::AnimatedProperty,
+    property: &AnimatedProperty,
+    channel_index: usize,
     ids: &[KeyframeId],
     range: Option<mondrian_core::TimelineTimeRange>,
 ) -> Result<()> {
@@ -634,7 +710,7 @@ fn validate_curve_group_times(
     };
     let end = range.end()?;
     let identities = ids.iter().copied().collect::<std::collections::HashSet<_>>();
-    if property.channels()[0]
+    if property.channels()[channel_index]
         .keyframes()
         .iter()
         .filter(|key| identities.contains(&key.id))
@@ -645,101 +721,117 @@ fn validate_curve_group_times(
     Ok(())
 }
 
+fn prepare_channel_curve_command(
+    property: &AnimatedProperty,
+    path: &str,
+    channel_index: usize,
+    edit: ChannelKeyframeEdit,
+    keyframe_id: KeyframeId,
+    bounds: Option<mondrian_core::TimelineTimeRange>,
+) -> Result<PreparedCurveEdit> {
+    let mut candidate = property.clone();
+    candidate.edit_channel_keyframes(channel_index, edit.clone())?;
+    if let ChannelKeyframeEdit::Translate { keyframe_ids, time_delta, .. } = &edit
+        && !time_delta.is_zero()
+    {
+        validate_curve_group_times(&candidate, channel_index, keyframe_ids, bounds)?;
+    }
+    let mutations = if candidate == *property {
+        Vec::new()
+    } else {
+        vec![PropertyMutation::EditChannelKeyframes { path: path.to_owned(), channel_index, edit }]
+    };
+    Ok(PreparedCurveEdit { mutations, keyframe_id })
+}
+
 fn prepare_property_curve_edit(
     path: &str,
-    property: &mondrian_core::automation::AnimatedProperty,
+    property: &AnimatedProperty,
     range: Option<mondrian_core::TimelineTimeRange>,
     address: &AnimationParameterAddress,
+    channel: Option<usize>,
     edit: ClipNumericCurveEdit,
 ) -> Result<PreparedCurveEdit> {
-    validate_numeric_curve_property(property, address)?;
+    let channel_index = validate_numeric_curve_property(property, address, channel)?;
+    let channel_keys = property.channels()[channel_index].keyframes();
+    let key_by_id = |id| {
+        channel_keys
+            .iter()
+            .find(|key| key.id == id)
+            .ok_or_else(|| curve_error("canonical channel key is stale"))
+    };
+    let prepare = |ids: &[KeyframeId], edit: ChannelKeyframeEdit| {
+        let keyframe_id =
+            ids.first().copied().ok_or_else(|| curve_error("key selection is empty"))?;
+        prepare_channel_curve_command(property, path, channel_index, edit, keyframe_id, range)
+    };
+    let check_time = |time| {
+        if let Some(range) = range
+            && (time < range.start || time > range.end()?)
+        {
+            return Err(curve_error("curve time is outside the owner interval"));
+        }
+        Ok(())
+    };
     match edit {
         ClipNumericCurveEdit::TransformMany { keyframe_ids, time_delta, value_delta, steps } => {
-            let keyframe_id = keyframe_ids
-                .first()
-                .copied()
-                .ok_or_else(|| curve_error("key selection is empty"))?;
-            let mut candidate = property.clone();
-            candidate.transform_keyframes(&keyframe_ids, 0, time_delta, value_delta, steps)?;
-            validate_curve_group_times(&candidate, &keyframe_ids, range)?;
-            Ok(PreparedCurveEdit {
-                mutations: vec![PropertyMutation::TransformKeyframes {
-                    path: path.to_owned(),
-                    channel_index: 0,
-                    keyframe_ids,
+            prepare(
+                &keyframe_ids,
+                ChannelKeyframeEdit::Translate {
+                    keyframe_ids: keyframe_ids.clone(),
                     time_delta,
-                    value_delta,
-                    steps,
-                }],
-                keyframe_id,
-            })
+                    value_offset: Some(ChannelValueOffset { delta: value_delta, steps }),
+                },
+            )
         }
-        ClipNumericCurveEdit::OffsetValuesMany { keyframe_ids, delta, steps } => {
-            let keyframe_id = keyframe_ids
-                .first()
-                .copied()
-                .ok_or_else(|| curve_error("key selection is empty"))?;
-            let mut candidate = property.clone();
-            candidate.offset_keyframe_values(&keyframe_ids, 0, delta, steps)?;
-            Ok(PreparedCurveEdit {
-                mutations: vec![PropertyMutation::OffsetKeyframeValues {
-                    path: path.to_owned(),
-                    channel_index: 0,
-                    keyframe_ids,
-                    delta,
-                    steps,
-                }],
-                keyframe_id,
-            })
-        }
-        ClipNumericCurveEdit::ShiftMany { keyframe_ids, delta } => {
-            let keyframe_id = keyframe_ids
-                .first()
-                .copied()
-                .ok_or_else(|| curve_error("key selection is empty"))?;
-            let mut candidate = property.clone();
-            candidate.shift_keyframes(&keyframe_ids, delta)?;
-            validate_curve_group_times(&candidate, &keyframe_ids, range)?;
-            Ok(PreparedCurveEdit {
-                mutations: vec![PropertyMutation::ShiftKeyframes {
-                    path: path.to_owned(),
-                    keyframe_ids,
-                    delta,
-                }],
-                keyframe_id,
-            })
-        }
+        ClipNumericCurveEdit::OffsetValuesMany { keyframe_ids, delta, steps } => prepare(
+            &keyframe_ids,
+            ChannelKeyframeEdit::Translate {
+                keyframe_ids: keyframe_ids.clone(),
+                time_delta: TimelineTime::ZERO,
+                value_offset: Some(ChannelValueOffset { delta, steps }),
+            },
+        ),
+        ClipNumericCurveEdit::ShiftMany { keyframe_ids, delta } => prepare(
+            &keyframe_ids,
+            ChannelKeyframeEdit::Translate {
+                keyframe_ids: keyframe_ids.clone(),
+                time_delta: delta,
+                value_offset: None,
+            },
+        ),
         ClipNumericCurveEdit::RemoveMany { keyframe_ids, retain_time } => {
-            if let Some(range) = range
-                && (retain_time < range.start || retain_time > range.end()?)
-            {
-                return Err(curve_error(
-                    "retained evaluation time is outside the owner interval",
-                ));
-            }
-            let keyframe_id = keyframe_ids
-                .first()
-                .copied()
-                .ok_or_else(|| curve_error("key selection is empty"))?;
-            let mut candidate = property.clone();
-            candidate.remove_keyframes(&keyframe_ids, retain_time)?;
-            Ok(PreparedCurveEdit {
-                mutations: vec![PropertyMutation::RemoveKeyframes {
-                    path: path.to_owned(),
-                    keyframe_ids,
-                    retain_time,
-                }],
-                keyframe_id,
-            })
+            check_time(retain_time)?;
+            prepare(
+                &keyframe_ids,
+                ChannelKeyframeEdit::Remove { keyframe_ids: keyframe_ids.clone(), retain_time },
+            )
         }
+        ClipNumericCurveEdit::Remove { keyframe_id } => {
+            let key = key_by_id(keyframe_id)?;
+            prepare(
+                &[keyframe_id],
+                ChannelKeyframeEdit::Remove {
+                    keyframe_ids: vec![keyframe_id],
+                    retain_time: key.time,
+                },
+            )
+        }
+        ClipNumericCurveEdit::SetInterpolation { keyframe_id, interpolation } => prepare(
+            &[keyframe_id],
+            ChannelKeyframeEdit::Interpolation { keyframe_ids: vec![keyframe_id], interpolation },
+        ),
+        ClipNumericCurveEdit::SetInterpolations { keyframe_ids, interpolation } => prepare(
+            &keyframe_ids,
+            ChannelKeyframeEdit::Interpolation {
+                keyframe_ids: keyframe_ids.clone(),
+                interpolation,
+            },
+        ),
         ClipNumericCurveEdit::EditHandle { keyframe_id, side, edit } => {
-            let key = property.channels()[0]
-                .keyframes()
-                .iter()
-                .find(|key| key.id == keyframe_id)
-                .ok_or_else(|| curve_error("Bezier owner key is stale"))?;
+            let key = key_by_id(keyframe_id)?;
             let original = property
-                .channel_keyframe_handle(0, keyframe_id, side)
+                .channel_keyframe_handle(channel_index, keyframe_id, side)
                 .ok_or_else(|| curve_error("Bezier handle has no editable segment"))?;
             if edit.time_offset.is_none() && edit.value_offset.is_none() {
                 return Err(curve_error("Bezier edit has no coordinates"));
@@ -748,170 +840,71 @@ fn prepare_property_curve_edit(
                 time_offset: edit.time_offset.unwrap_or(original.time_offset),
                 value_offset: edit.value_offset.unwrap_or(original.value_offset),
             };
-            let mutations = if handle == original {
+            if handle == original {
+                return Ok(PreparedCurveEdit { mutations: Vec::new(), keyframe_id });
+            }
+            let (interp_in, interp_out) = match side {
+                mondrian_core::BezierHandleSide::Incoming => (
+                    mondrian_core::KeyframeInterpolation::Bezier(handle),
+                    key.interp_out,
+                ),
+                mondrian_core::BezierHandleSide::Outgoing => (
+                    key.interp_in,
+                    mondrian_core::KeyframeInterpolation::Bezier(handle),
+                ),
+            };
+            let mutation = PropertyMutation::UpdateChannelKeyframeHandles {
+                path: path.to_owned(),
+                time: key.time,
+                channel_index,
+                interp_in,
+                interp_out,
+            };
+            let mut candidate = property.clone();
+            candidate.apply_mutation(mutation.clone())?;
+            let mutations = if candidate == *property {
                 Vec::new()
             } else {
-                let (interp_in, interp_out) = match side {
-                    mondrian_core::BezierHandleSide::Incoming => (
-                        mondrian_core::KeyframeInterpolation::Bezier(handle),
-                        key.interp_out,
-                    ),
-                    mondrian_core::BezierHandleSide::Outgoing => (
-                        key.interp_in,
-                        mondrian_core::KeyframeInterpolation::Bezier(handle),
-                    ),
-                };
-                vec![PropertyMutation::UpdateChannelKeyframeHandles {
-                    path: path.to_owned(),
-                    time: key.time,
-                    channel_index: 0,
-                    interp_in,
-                    interp_out,
-                }]
+                vec![mutation]
             };
             Ok(PreparedCurveEdit { mutations, keyframe_id })
         }
-        ClipNumericCurveEdit::SetInterpolation { keyframe_id, interpolation } => {
-            prepare_property_curve_edit(
-                path,
-                property,
-                range,
-                address,
-                ClipNumericCurveEdit::SetInterpolations {
-                    keyframe_ids: vec![keyframe_id],
-                    interpolation,
-                },
-            )
-        }
-        ClipNumericCurveEdit::SetInterpolations { keyframe_ids, interpolation } => {
-            let keyframe_id = keyframe_ids
-                .first()
-                .copied()
-                .ok_or_else(|| curve_error("interpolation selection is empty"))?;
-            if !property
-                .descriptor
-                .schema
-                .allowed_interpolations
-                .contains(&schema_interpolation(interpolation))
-            {
-                return Err(curve_error(format!(
-                    "parameter {} does not allow {interpolation:?}",
-                    address.parameter_id
-                )));
-            }
-            let mut candidate = property.clone();
-            candidate.update_keyframes_interpolation(&keyframe_ids, interpolation)?;
-            Ok(PreparedCurveEdit {
-                mutations: if candidate == *property {
-                    Vec::new()
-                } else {
-                    vec![PropertyMutation::UpdateKeyframesInterpolation {
-                        path: path.to_owned(),
-                        keyframe_ids,
-                        interpolation,
-                    }]
-                },
-                keyframe_id,
-            })
-        }
-        ClipNumericCurveEdit::Remove { keyframe_id } => {
-            let keyframe = property.keyframe_by_id(keyframe_id).ok_or_else(|| {
-                curve_error(format!(
-                    "keyframe {keyframe_id} is stale or is not a complete key of parameter {}",
-                    address.parameter_id
-                ))
-            })?;
-            let mutation = if property.keyframe_times().len() == 1 {
-                PropertyMutation::ClearAnimation { path: path.to_owned(), time: keyframe.time }
-            } else {
-                PropertyMutation::RemoveKeyframe { path: path.to_owned(), time: keyframe.time }
-            };
-            Ok(PreparedCurveEdit { mutations: vec![mutation], keyframe_id })
-        }
         ClipNumericCurveEdit::Move { keyframe_id, time, value } => {
-            let mut keyframe = property
-                .channel(0)
-                .and_then(|channel| channel.keyframes().iter().find(|key| key.id == keyframe_id))
-                .cloned()
-                .ok_or_else(|| curve_error("canonical channel key is stale"))?;
-            if let (Some(time), Some(range)) = (time, range) {
-                let end = range.end()?;
-                if time < range.start || time > end {
-                    return Err(curve_error("curve move time is outside the owner interval"));
-                }
+            let mut keyframe = key_by_id(keyframe_id)?.clone();
+            if let Some(time) = time {
+                check_time(time)?;
+                keyframe.time = time;
             }
-            keyframe.time = time.unwrap_or(keyframe.time);
-            keyframe.value = value.unwrap_or(keyframe.value);
-            prepare_channel_key_position_edit(property, path, keyframe)
+            if let Some(value) = value {
+                keyframe.value = value;
+            }
+            prepare_channel_key_position_edit(property, path, channel_index, keyframe)
         }
         ClipNumericCurveEdit::Upsert { keyframe_id, point } => {
-            if let Some(range) = range
-                && (point.time < range.start || point.time > range.end()?)
-            {
-                return Err(curve_error(
-                    "curve insert time is outside the owner interval",
-                ));
-            }
-            prepare_key_position_edit(property, path, keyframe_id, point.time, point.value)
+            check_time(point.time)?;
+            let channel = &property.channels()[channel_index];
+            let existing = if let Some(id) = keyframe_id {
+                channel.keyframes().iter().find(|key| key.id == id)
+            } else {
+                channel.keyframe_at(point.time)
+            };
+            let mut keyframe = if let Some(existing) = existing {
+                existing.clone()
+            } else {
+                let mut new = Keyframe::from_preset(
+                    point.time,
+                    point.value.clone(),
+                    property.default_interpolation()?,
+                );
+                if let Some(id) = keyframe_id {
+                    new.id = id;
+                }
+                new
+            };
+            keyframe.time = point.time;
+            keyframe.value = point.value;
+            prepare_channel_key_position_edit(property, path, channel_index, keyframe)
         }
-    }
-}
-
-fn prepare_key_position_edit(
-    property: &mondrian_core::automation::AnimatedProperty,
-    path: &str,
-    keyframe_id: Option<KeyframeId>,
-    target_time: TimelineTime,
-    target_value: AnimationChannelValue,
-) -> Result<PreparedCurveEdit> {
-    let channel = property.channel(0).ok_or_else(|| curve_error("author channel is missing"))?;
-    let existing = if let Some(keyframe_id) = keyframe_id {
-        let keyframe = channel.keyframes().iter().find(|key| key.id == keyframe_id).cloned();
-        if property
-            .channel(0)
-            .and_then(|channel| channel.keyframe_at(target_time))
-            .is_some_and(|candidate| candidate.id != keyframe_id)
-        {
-            return Err(curve_error(format!(
-                "keyframe {keyframe_id} cannot move onto an occupied author time"
-            )));
-        }
-        keyframe
-    } else {
-        channel.keyframe_at(target_time).cloned()
-    };
-
-    if let Some(mut keyframe) = existing {
-        keyframe.time = target_time;
-        keyframe.value = target_value;
-        return prepare_channel_key_position_edit(property, path, keyframe);
-    }
-
-    let mut keyframe =
-        Keyframe::from_preset(target_time, target_value, property.default_interpolation()?);
-    if let Some(reserved_id) = keyframe_id {
-        keyframe.id = reserved_id;
-    }
-    let keyframe_id = keyframe.id;
-    Ok(PreparedCurveEdit {
-        mutations: vec![PropertyMutation::SetChannelKeyframe {
-            path: path.to_owned(),
-            channel_index: 0,
-            keyframe,
-        }],
-        keyframe_id,
-    })
-}
-
-fn schema_interpolation(interpolation: InterpolationType) -> ParameterInterpolation {
-    match interpolation {
-        InterpolationType::Hold => ParameterInterpolation::Hold,
-        InterpolationType::Linear => ParameterInterpolation::Linear,
-        InterpolationType::Bezier
-        | InterpolationType::AutoBezier
-        | InterpolationType::ContinuousBezier
-        | InterpolationType::EaseIn
-        | InterpolationType::EaseOut => ParameterInterpolation::Bezier,
     }
 }
 
@@ -946,9 +939,13 @@ fn curve_value(value_type: PropertyValueType, value: f64) -> Result<AnimationCha
         ));
     }
     match value_type {
-        PropertyValueType::Float | PropertyValueType::Double => {
-            Ok(AnimationChannelValue::Number(value))
-        }
+        PropertyValueType::Float
+        | PropertyValueType::Double
+        | PropertyValueType::Vec2
+        | PropertyValueType::Vec3
+        | PropertyValueType::Vec4
+        | PropertyValueType::DoubleVec2
+        | PropertyValueType::DoubleVec3 => Ok(AnimationChannelValue::Number(value)),
         PropertyValueType::Int if value.round().abs() <= 9_007_199_254_740_992.0 => {
             Ok(AnimationChannelValue::Integer(value.round() as i64))
         }
@@ -970,7 +967,8 @@ mod tests {
     use super::*;
     use mondrian_core::automation::PropertyValue;
     use mondrian_core::automation::{
-        ExactBezierHandle, KeyframeInterpolation, KeyframeTemporalFlags, PropertyHost,
+        ExactBezierHandle, KeyframeInterpolation, KeyframeTemporalFlags, ParameterInterpolation,
+        PropertyHost,
     };
     use mondrian_core::{AssetId, Rational};
     use mondrian_effects::{EffectNodeExt, EffectType};
@@ -1041,6 +1039,7 @@ mod tests {
             let generation = state.project_author_generation();
             let action = |keyframe_ids| {
                 clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+                    channel_index: 0,
                     clip_id: selection.clip_id,
                     parameter: address.clone(),
                     edit: ClipCurveEditPayload::RemoveMany {
@@ -1217,7 +1216,7 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&payload).expect("encode"))
                     .expect("decode exact coordinates");
             assert_eq!(decoded, payload);
-            let preview = preview_numeric_curve_edit(&property, Some(range), &decoded)
+            let preview = preview_numeric_curve_edit(&property, Some(range), 0, &decoded)
                 .expect("legal absolute value beyond soft view");
             let key = preview.keyframe_by_id(id).expect("reserved stable key");
             assert_eq!(key.time, time);
@@ -1226,6 +1225,7 @@ mod tests {
             assert!(preview_numeric_curve_edit(
                 &property,
                 Some(range),
+                0,
                 &ClipCurveEditPayload::Upsert {
                     keyframe_id: None,
                     point: ClipCurveAuthorPoint { time, value: invalid }
@@ -1235,6 +1235,7 @@ mod tests {
             assert!(preview_numeric_curve_edit(
                 &property,
                 Some(range),
+                0,
                 &ClipCurveEditPayload::Upsert {
                     keyframe_id: None,
                     point: ClipCurveAuthorPoint {
@@ -1270,6 +1271,7 @@ mod tests {
                     mondrian_core::TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE)
                         .expect("owner range"),
                 ),
+                0,
                 &ClipCurveEditPayload::Upsert {
                     keyframe_id: None,
                     point: ClipCurveAuthorPoint { time, value },
@@ -2036,6 +2038,7 @@ mod tests {
                     ParameterGestureAction::BeginCurve {
                         gesture_id: id,
                         target: ParameterCurveGestureTarget::Clip {
+                            channel_index: 0,
                             clip_id: selection.clip_id,
                             parameter: parameter.clone(),
                         },
@@ -2049,6 +2052,7 @@ mod tests {
                         ParameterGestureAction::Update {
                             gesture_id: id,
                             edit: ParameterGestureEdit::ClipCurve(ClipEditNumericCurvePayload {
+                                channel_index: 0,
                                 clip_id: selection.clip_id,
                                 parameter: parameter.clone(),
                                 edit: ClipCurveEditPayload::Upsert {
@@ -2329,6 +2333,80 @@ mod tests {
     }
 
     #[test]
+    fn intrinsic_vector_key_toggle_uses_exact_owner_time_and_complete_channels() {
+        use crate::app::product_action::{
+            ClipParameterTargetPayload, ClipProductAction, ProductAction,
+        };
+        let (mut state, selection, base) = state_with_clip();
+        let path = Transform2D::SCALE_PATH;
+        let expected = PropertyValue::Vec2(glam::Vec2::new(1.5, -0.75));
+        state
+            .mutate_clip_property(
+                selection,
+                PropertyMutation::SetStaticValue { path: path.to_owned(), value: expected.clone() },
+                "fixture scale",
+            )
+            .unwrap();
+        let property = |state: &AppState| {
+            state
+                .clip_snapshot(selection)
+                .unwrap()
+                .intrinsic_parameter_bag()
+                .property(path)
+                .unwrap()
+                .clone()
+        };
+        let address = state
+            .clip_snapshot(selection)
+            .unwrap()
+            .intrinsic_parameter_bag()
+            .address_for_path(path)
+            .unwrap();
+        let action = ProductAction::Clip(ClipProductAction::ToggleCurrentKey(
+            ClipParameterTargetPayload {
+                clip_id: selection.clip_id,
+                parameter: address.clone(),
+            },
+        ));
+        let wire = action.clone().into_external_action();
+        assert_eq!(ProductAction::decode_external(&wire).unwrap(), Some(action));
+        state.seek(7).unwrap();
+        assert!(state.clip_current_key_toggle_available(selection.clip_id, &address));
+        state.dispatch_action(wire.clone()).unwrap();
+        let first = property(&state);
+        let key = first.keyframe_at(tt(7, base)).unwrap();
+        assert_eq!(key.value, expected);
+        assert!(first.is_enabled());
+        for channel in first.channels() {
+            assert_eq!(channel.keyframe_at(tt(7, base)).unwrap().id, key.id);
+        }
+        state.seek(11).unwrap();
+        state.dispatch_action(wire.clone()).unwrap();
+        assert_eq!(
+            property(&state).keyframe_times(),
+            vec![tt(7, base), tt(11, base)]
+        );
+        state.dispatch_action(wire.clone()).unwrap();
+        assert_eq!(property(&state).keyframe_times(), vec![tt(7, base)]);
+        state.seek(7).unwrap();
+        state.dispatch_action(wire.clone()).unwrap();
+        let clear = property(&state);
+        assert!(!clear.is_enabled());
+        assert!(!clear.is_animated());
+        assert_eq!(clear.static_value(), &expected);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(
+            property(&state).keyframe_at(tt(7, base)).unwrap().id,
+            key.id
+        );
+        state.active_sequence_mut_uncommitted().unwrap().video_tracks[0].is_locked = true;
+        let generation = state.project_author_generation();
+        assert!(!state.clip_current_key_toggle_available(selection.clip_id, &address));
+        assert!(state.dispatch_action(wire).is_err());
+        assert_eq!(state.project_author_generation(), generation);
+    }
+
+    #[test]
     fn effect_key_toggle_uses_exact_playhead_time_and_restores_original_property() {
         let (mut state, selection, time_base) = state_with_clip();
         let (effect_id, address) = effect_curve_target(&mut state, selection);
@@ -2372,6 +2450,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address.clone(),
+                0,
                 ClipNumericCurveEdit::SetInterpolation {
                     keyframe_id,
                     interpolation: InterpolationType::AutoBezier,
@@ -2386,6 +2465,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address,
+                0,
                 ClipNumericCurveEdit::SetInterpolation {
                     keyframe_id,
                     interpolation: InterpolationType::AutoBezier,
@@ -2440,6 +2520,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address.clone(),
+                0,
                 ClipNumericCurveEdit::Upsert {
                     keyframe_id: Some(middle_id),
                     point: crate::app::test_curve_authoring::curve_author_point(
@@ -2504,6 +2585,7 @@ mod tests {
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             for invalid_time in [true, false] {
                 let mut action = clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+                    channel_index: 0,
                     clip_id: selection.clip_id,
                     parameter: address.clone(),
                     edit: ClipCurveEditPayload::Move {
@@ -2565,6 +2647,7 @@ mod tests {
                 .edit_clip_numeric_curve(
                     selection.clip_id,
                     address.clone(),
+                    0,
                     ClipNumericCurveEdit::Move { keyframe_id, time: None, value: None }
                 )
                 .expect("unchanged move")
@@ -2575,6 +2658,7 @@ mod tests {
                 .edit_clip_numeric_curve(
                     selection.clip_id,
                     address.clone(),
+                    0,
                     ClipNumericCurveEdit::Move { keyframe_id, time: Some(invalid), value: None },
                 )
                 .expect_err("time outside the owner interval rejects");
@@ -2584,6 +2668,7 @@ mod tests {
                 .edit_clip_numeric_curve(
                     selection.clip_id,
                     address.clone(),
+                    0,
                     ClipNumericCurveEdit::Move {
                         keyframe_id,
                         time: None,
@@ -2596,6 +2681,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address,
+                0,
                 ClipNumericCurveEdit::Move {
                     keyframe_id: KeyframeId::new(),
                     time: None,
@@ -2645,6 +2731,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address.clone(),
+                0,
                 ClipNumericCurveEdit::Upsert {
                     keyframe_id: Some(first_id),
                     point: crate::app::test_curve_authoring::curve_author_point(
@@ -2661,6 +2748,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address,
+                0,
                 ClipNumericCurveEdit::Remove { keyframe_id: KeyframeId::new() },
             )
             .expect_err("stale identity rejects");
@@ -2689,6 +2777,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address.clone(),
+                0,
                 ClipNumericCurveEdit::Upsert {
                     keyframe_id: None,
                     point: crate::app::test_curve_authoring::curve_author_point(
@@ -2709,6 +2798,7 @@ mod tests {
             .edit_clip_numeric_curve(
                 selection.clip_id,
                 address,
+                0,
                 ClipNumericCurveEdit::Remove { keyframe_id: inserted.keyframe_id },
             )
             .expect("remove");

@@ -25,16 +25,21 @@ use state::{
     push_terminal, push_terminal_identity, retain_failure, retain_failure_entry, retire_deferred,
     touch_asset, PendingThumbnail, ThumbnailCacheEntry, ThumbnailDispatchOutcome,
     ThumbnailFailureKey, ThumbnailJob, ThumbnailRequestKey, ThumbnailResult, ThumbnailState,
-    ThumbnailWorkerIdentity,
+    ThumbnailWork, ThumbnailWorkResult, ThumbnailWorkerIdentity,
 };
 
 #[path = "thumbnail_service/analysis.rs"]
 mod analysis;
 #[path = "thumbnail_service/lifecycle.rs"]
 mod lifecycle;
+#[path = "thumbnail_service/source_observation.rs"]
+mod source_observation;
 #[path = "thumbnail_service/state.rs"]
 mod state;
 pub use lifecycle::{ThumbnailShutdownEvidence, ThumbnailShutdownUnavailable};
+pub use source_observation::{
+    AssetFileStatus, AssetProxyRequest, AssetProxyStatus, AssetSourceDemand,
+};
 #[cfg(test)]
 #[path = "thumbnail_service/tests.rs"]
 mod tests;
@@ -46,6 +51,7 @@ const THUMBNAIL_TERMINAL_CAPACITY: usize = 512;
 const THUMBNAIL_PENDING_CAPACITY: usize = 512;
 const THUMBNAIL_JOB_QUEUE_CAPACITY: usize = 16;
 const THUMBNAIL_MAX_DEFERRED_DISPATCH_PER_POLL: usize = 8;
+const SOURCE_OBSERVATION_DISPATCH_PER_POLL: usize = 4;
 const THUMBNAIL_MAX_COMPLETED_RESULTS_PER_POLL: usize = 8;
 const THUMBNAIL_COMPLETED_RESULTS_POLL_BUDGET: Duration = Duration::from_micros(2_000);
 
@@ -54,6 +60,8 @@ const THUMBNAIL_COMPLETED_RESULTS_POLL_BUDGET: Duration = Duration::from_micros(
 pub enum ThumbnailFailureReason {
     /// Source path is missing or inaccessible.
     MissingSourceFile,
+    /// Source exists but its exact open-file revision cannot authorize reuse.
+    SourceRevisionUnavailable,
     /// Asset ingest has no primary video stream contract.
     MissingVideoStreamContract,
     /// Non-color YUV data cannot be interpreted as a presentation thumbnail.
@@ -87,6 +95,7 @@ impl ThumbnailFailureReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::MissingSourceFile => "missing_source_file",
+            Self::SourceRevisionUnavailable => "source_revision_unavailable",
             Self::MissingVideoStreamContract => "missing_video_stream_contract",
             Self::NonColorDataUnsupported => "non_color_data_unsupported",
             Self::InputColorRejected => "input_color_rejected",
@@ -225,6 +234,10 @@ pub struct ThumbnailDiagnostics {
     pub cache_byte_budget: usize,
     /// Admitted requests without a terminal result.
     pub pending_requests: usize,
+    /// Outstanding read-only source observations on the same worker.
+    pub source_observations_pending: usize,
+    /// The worker is currently acquiring an open-file observation.
+    pub source_observing: bool,
     /// Admitted requests waiting before physical execution.
     pub queued_requests: usize,
     /// Admitted requests waiting for worker transport capacity.
@@ -270,8 +283,8 @@ pub enum ThumbnailWorkerPhase {
 /// Production owner for asset-thumbnail execution.
 pub struct AssetThumbnailService {
     state: Mutex<ThumbnailState>,
-    jobs: Mutex<Option<mpsc::SyncSender<ThumbnailJob>>>,
-    results: Mutex<Option<mpsc::Receiver<ThumbnailResult>>>,
+    jobs: Mutex<Option<mpsc::SyncSender<ThumbnailWork>>>,
+    results: Mutex<Option<mpsc::Receiver<ThumbnailWorkResult>>>,
     lifecycle: Mutex<lifecycle::ThumbnailLifecycle>,
     dispatch_gate: Arc<ThumbnailDispatchGate>,
     worker_activity: Arc<SingleWorkerActivity<ThumbnailWorkerIdentity>>,
@@ -281,6 +294,7 @@ struct ThumbnailDispatchGate {
     enabled: Mutex<bool>,
     changed: Condvar,
     shutdown: AtomicBool,
+    observing_source: AtomicBool,
 }
 
 impl ThumbnailDispatchGate {
@@ -289,6 +303,7 @@ impl ThumbnailDispatchGate {
             enabled: Mutex::new(true),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            observing_source: AtomicBool::new(false),
         })
     }
 
@@ -352,6 +367,7 @@ impl AssetThumbnailService {
         state.failure_lru.clear();
         state.pending.clear();
         state.active.clear();
+        state.sources.clear();
     }
 
     /// Apply product resource policy while preserving thumbnail-owned
@@ -386,6 +402,114 @@ impl AssetThumbnailService {
         }
     }
 
+    fn publish_source_observation(
+        &self,
+        result: source_observation::SourceObservationResult,
+    ) -> bool {
+        let asset_id = result.asset_id;
+        let path = result.path.clone();
+        let fingerprint = match &result.status {
+            AssetFileStatus::Present(fingerprint) if fingerprint.authorizes_reuse() => {
+                Some(*fingerprint)
+            }
+            _ => None,
+        };
+        let current = |candidate_path: &std::path::Path, revision: MediaFileFingerprint| {
+            candidate_path == path && fingerprint == Some(revision)
+        };
+        let mut state = self.state.lock();
+        if state.closed || !state.sources.publish(result, Instant::now()) {
+            return false;
+        }
+        for (key, pending) in &state.pending {
+            if key.asset_id == asset_id && !current(&key.path, key.fingerprint) {
+                pending.cancellation.cancel();
+            }
+        }
+        if state
+            .active
+            .get(&asset_id)
+            .is_some_and(|key| !current(&key.path, key.fingerprint))
+        {
+            state.active.remove(&asset_id);
+        }
+        if state
+            .cache
+            .get(&asset_id)
+            .is_some_and(|entry| !current(&entry.key.path, entry.key.fingerprint))
+            && let Some(old) = state.cache.remove(&asset_id)
+        {
+            state.cached_bytes = state.cached_bytes.saturating_sub(old.frame.reserved_bytes());
+            state.cache_lru.retain(|id| *id != asset_id);
+        }
+        if state
+            .failures
+            .get(&asset_id)
+            .is_some_and(|entry| !current(&entry.key.path, entry.key.fingerprint))
+        {
+            state.failures.remove(&asset_id);
+            state.failure_lru.retain(|id| *id != asset_id);
+        }
+        true
+    }
+
+    /// Keep one presentation observation per Asset in the current browser
+    /// folder. No filesystem work occurs in this owner call.
+    pub fn reconcile_file_sources(&self, demands: &[AssetSourceDemand<'_>]) {
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.sources.reconcile(demands, Instant::now());
+        }
+        self.dispatch_source_observations(SOURCE_OBSERVATION_DISPATCH_PER_POLL);
+    }
+
+    /// Last completed read-only file fact. The next observation is admitted
+    /// non-blockingly and shares the same worker and result transport.
+    pub fn source_status(&self, asset: &AssetRecord) -> AssetFileStatus {
+        let Some(path) = asset.file_path() else {
+            return AssetFileStatus::Unobserved;
+        };
+        let mut state = self.state.lock();
+        if state.closed {
+            return AssetFileStatus::Unobserved;
+        }
+        state.sources.observe(asset.id, path, Instant::now())
+    }
+
+    /// Current observed proxy readiness for the exact visible source demand.
+    pub fn proxy_status(&self, asset: &AssetRecord) -> AssetProxyStatus {
+        self.state.lock().sources.proxy_status(asset)
+    }
+
+    fn dispatch_source_observations(&self, limit: usize) -> bool {
+        let mut state = self.state.lock();
+        if state.closed {
+            return false;
+        }
+        state.sources.refresh_due(Instant::now());
+        let mut changed = false;
+        for _ in 0..limit {
+            let Some(job) = state.sources.next_job() else {
+                break;
+            };
+            match self.send_work(ThumbnailWork::Observe(job)) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(ThumbnailWork::Observe(job))) => {
+                    state.sources.requeue(job);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(ThumbnailWork::Observe(job))) => {
+                    changed |= state.sources.disconnected(job, Instant::now());
+                }
+                Err(_) => unreachable!("only an observation was sent"),
+            }
+        }
+        changed
+    }
+
     /// Resolve or admit the exact thumbnail request without waiting for media work.
     pub fn thumbnail_for_asset(&self, asset: &AssetRecord) -> ThumbnailLookupState {
         if self.dispatch_gate.shutdown.load(Ordering::Acquire) {
@@ -404,19 +528,48 @@ impl AssetThumbnailService {
         let Some(path) = asset.file_path().map(std::path::Path::to_path_buf) else {
             return ThumbnailLookupState::Unavailable;
         };
-        if let Err(error) = std::fs::metadata(&path) {
-            return self.retain_immediate_failure(
-                asset.id,
-                path.clone(),
-                MediaFileFingerprint::default(),
-                None,
-                ThumbnailFailure::new(
-                    ThumbnailFailureReason::MissingSourceFile,
-                    format!("thumbnail source is unavailable: {error}"),
-                ),
-            );
-        }
-        let fingerprint = MediaFileFingerprint::capture(&path);
+        let fingerprint = match self.source_status(asset) {
+            AssetFileStatus::Unobserved => return ThumbnailLookupState::Loading,
+            AssetFileStatus::Present(fingerprint) if fingerprint.authorizes_reuse() => fingerprint,
+            AssetFileStatus::Present(fingerprint) => {
+                return self.retain_immediate_failure(
+                    asset.id,
+                    path,
+                    fingerprint,
+                    None,
+                    ThumbnailFailure::new(
+                        ThumbnailFailureReason::SourceRevisionUnavailable,
+                        "source revision could not be established",
+                    ),
+                );
+            }
+            AssetFileStatus::WorkerUnavailable => {
+                return self.retain_immediate_failure(
+                    asset.id,
+                    path,
+                    MediaFileFingerprint::default(),
+                    None,
+                    ThumbnailFailure::new(
+                        ThumbnailFailureReason::WorkerUnavailable,
+                        "asset source observation worker unavailable",
+                    ),
+                );
+            }
+            status => {
+                let detail = match status {
+                    AssetFileStatus::Missing => "thumbnail source is missing".to_owned(),
+                    AssetFileStatus::Unavailable(detail) => detail,
+                    _ => unreachable!("present and unobserved outcomes handled above"),
+                };
+                return self.retain_immediate_failure(
+                    asset.id,
+                    path,
+                    MediaFileFingerprint::default(),
+                    None,
+                    ThumbnailFailure::new(ThumbnailFailureReason::MissingSourceFile, detail),
+                );
+            }
+        };
         let color = match ThumbnailColorContract::resolve(asset, &context) {
             Ok(color) => color,
             Err(failure) => {
@@ -476,10 +629,10 @@ impl AssetThumbnailService {
     }
 
     fn poll_finished_with_budget(&self, max_results: usize, time_budget: Duration) -> bool {
+        let mut changed = self.dispatch_source_observations(SOURCE_OBSERVATION_DISPATCH_PER_POLL);
         self.dispatch_deferred(THUMBNAIL_MAX_DEFERRED_DISPATCH_PER_POLL);
         let started = Instant::now();
         let results = self.results.lock();
-        let mut changed = false;
         let mut drained = 0;
         let mut budget_exhausted = false;
         while drained < max_results {
@@ -495,9 +648,13 @@ impl AssetThumbnailService {
                 Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
             };
             drained += 1;
-            changed |= self.publish(result);
+            changed |= match result {
+                ThumbnailWorkResult::Decode(result) => self.publish(*result),
+                ThumbnailWorkResult::Observe(result) => self.publish_source_observation(result),
+            };
         }
         drop(results);
+        changed |= self.dispatch_source_observations(SOURCE_OBSERVATION_DISPATCH_PER_POLL);
         self.dispatch_deferred(THUMBNAIL_MAX_DEFERRED_DISPATCH_PER_POLL);
         changed || budget_exhausted || (max_results > 0 && drained == max_results)
     }
@@ -529,6 +686,8 @@ impl AssetThumbnailService {
             cached_bytes: state.cached_bytes,
             cache_byte_budget: state.cache_byte_budget,
             pending_requests: state.pending.len(),
+            source_observations_pending: state.sources.pending_count(),
+            source_observing: self.dispatch_gate.observing_source.load(Ordering::Acquire),
             queued_requests: state
                 .pending
                 .len()

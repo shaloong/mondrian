@@ -485,6 +485,20 @@ pub struct ExportPreset {
 }
 
 impl ExportPreset {
+    /// Whether this artifact publishes a single replaceable direct file.
+    /// Immutable directories (image sequences, stems and package deliverables)
+    /// always use create-only publication.
+    pub fn supports_replace_existing(&self) -> bool {
+        match &self.artifact {
+            ExportArtifactEncoding::MediaFile(_) => true,
+            ExportArtifactEncoding::ProfessionalDelivery(delivery) => {
+                delivery.profile == ProfessionalDeliveryProfile::As11X9NabaHd720p5994
+            }
+            ExportArtifactEncoding::ImageSequence { .. }
+            | ExportArtifactEncoding::AudioStems { .. } => false,
+        }
+    }
+
     /// Return the encoded-media contract when this preset publishes one file.
     pub const fn media_file(&self) -> Option<&EncodedMediaOutput> {
         match &self.artifact {

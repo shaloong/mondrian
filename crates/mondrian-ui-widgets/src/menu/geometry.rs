@@ -72,14 +72,23 @@ pub(crate) fn trigger_padding_x(trigger_style: DropdownTriggerStyle) -> f32 {
     MenuMetrics::current().trigger_padding_x(trigger_style)
 }
 
-pub(crate) fn preferred_trigger_width(label: &str, trigger_style: DropdownTriggerStyle) -> f32 {
+pub(crate) fn preferred_trigger_width(
+    label: &str,
+    trigger_style: DropdownTriggerStyle,
+    compact: bool,
+) -> f32 {
     use crate::text_metrics::measure_single_line;
     let metrics = MenuMetrics::current();
     let (label_width, _) = measure_single_line(label, metrics.measure_font_size);
     match trigger_style {
-        DropdownTriggerStyle::Filled => metrics
-            .min_width
-            .max(label_width + metrics.trigger_padding_x * 2.0 + metrics.arrow_space),
+        DropdownTriggerStyle::Filled => {
+            let content_width = label_width + metrics.trigger_padding_x * 2.0 + metrics.arrow_space;
+            if compact {
+                content_width
+            } else {
+                metrics.min_width.max(content_width)
+            }
+        }
         DropdownTriggerStyle::MenuBar => {
             (label_width + trigger_padding_x(trigger_style) * 2.0).max(28.0)
         }
@@ -114,7 +123,7 @@ pub(crate) fn preferred_menu_width(
     } else {
         0.0
     };
-    preferred_trigger_width(trigger_label, trigger_style)
+    preferred_trigger_width(trigger_label, trigger_style, false)
         .max(metrics.min_width)
         .max(longest_item + metrics.row_padding_x * 2.0 + icon_lane_width(items) + scrollbar)
 }

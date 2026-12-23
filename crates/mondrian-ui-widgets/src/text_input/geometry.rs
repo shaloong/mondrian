@@ -24,9 +24,10 @@ pub(super) fn compute_text_geometry(
     metrics: TextInputMetrics,
 ) -> TextInputGeometry {
     let font_size = metrics.font_size;
-    let content_left = bounds.x + metrics.padding_x;
-    let content_right = (bounds.x + bounds.width - metrics.padding_x).max(content_left);
-    let visible_width = (bounds.width - metrics.padding_x * 2.0).max(1.0);
+    let content_left = bounds.x + metrics.padding_x + metrics.leading_reserved;
+    let content_right =
+        (bounds.x + bounds.width - metrics.padding_x - metrics.trailing_reserved).max(content_left);
+    let visible_width = (content_right - content_left).max(1.0);
     let text_x = content_left - scroll_x;
     let text_y = bounds.y + (bounds.height - line_height(font_size)).max(0.0) * 0.5;
     let preedit_w = preedit.map_or(0.0, |text| measure_text_width(text, font_size));

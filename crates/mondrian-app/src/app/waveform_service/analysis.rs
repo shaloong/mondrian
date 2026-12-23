@@ -141,14 +141,21 @@ pub(super) fn slice_and_resample(
     end_secs: f64,
     pixel_width: u32,
 ) -> Vec<f32> {
-    let total_secs = source.total_frames as f64 / source.sample_rate as f64;
-    let start = (start_secs.max(0.0) / total_secs.max(f64::EPSILON)).clamp(0.0, 1.0);
-    let end =
-        (end_secs.max(start_secs).min(total_secs) / total_secs.max(f64::EPSILON)).clamp(start, 1.0);
     let len = source.envelope.len();
+    if len == 0 || !start_secs.is_finite() || !end_secs.is_finite() {
+        return Vec::new();
+    }
+    let total_secs = (source.total_frames as f64 / source.sample_rate as f64).max(f64::EPSILON);
+    let start = (start_secs.min(end_secs) / total_secs).clamp(0.0, 1.0);
+    let end = (start_secs.max(end_secs) / total_secs).clamp(start, 1.0);
+
     let start_index = ((start * len as f64).floor() as usize).min(len.saturating_sub(1));
     let end_index = ((end * len as f64).ceil() as usize).clamp(start_index + 1, len);
-    resample_peaks(&source.envelope[start_index..end_index], pixel_width)
+    let mut peaks = resample_peaks(&source.envelope[start_index..end_index], pixel_width);
+    if start_secs > end_secs {
+        peaks.reverse();
+    }
+    peaks
 }
 
 pub(super) fn resample_peaks(peaks: &[f32], target_width: u32) -> Vec<f32> {

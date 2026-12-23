@@ -455,9 +455,7 @@ mod tests {
             );
         }
         let mut value = fixture();
-        value.resolved.epoch =
-            serde_json::from_value(serde_json::json!(value.original.epoch.get() + 1))
-                .expect("different epoch");
+        value.resolved.epoch = PlaybackEngine::default().snapshot().epoch;
         assert!(value.completion().is_err());
         let value = fixture();
         assert!(HeadlessAvPictureCompletion::new(

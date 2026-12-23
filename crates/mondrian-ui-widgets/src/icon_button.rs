@@ -27,6 +27,7 @@ pub struct IconButton {
     focused: bool,
     focus_visible: bool,
     visual: Cell<IconButtonVisualTokens>,
+    preferred_size: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +72,7 @@ impl IconButton {
             focused: false,
             focus_visible: false,
             visual: Cell::new(IconButtonVisualTokens::default()),
+            preferred_size: None,
         }
     }
 
@@ -89,6 +91,27 @@ impl IconButton {
     pub fn with_tooltip(mut self, tooltip: impl Into<String>) -> Self {
         self.tooltip = Some(tooltip.into());
         self
+    }
+
+    /// Prefer a compact square control size.
+    pub fn with_size(mut self, size: f32) -> Self {
+        self.preferred_size = Some(size.max(1.0));
+        self
+    }
+
+    /// Update the retained presentation without rebuilding the interactive owner.
+    pub fn set_icon_and_tooltip(&mut self, icon: VectorIcon, tooltip: String) -> bool {
+        let changed = self.icon != icon || self.tooltip.as_deref() != Some(tooltip.as_str());
+        if changed {
+            self.icon = icon;
+            self.tooltip = Some(tooltip);
+        }
+        changed
+    }
+
+    /// Stable inspection key used by product presentation updates.
+    pub fn control_inspection_key(&self) -> Option<&str> {
+        self.inspection_identity.key()
     }
 
     /// Set whether the button accepts input and participates in focus.
@@ -138,13 +161,22 @@ impl IconButton {
 }
 
 impl Widget for IconButton {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> WidgetId {
         self.id
     }
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
         let visual = self.visual.get();
-        constraint.constrain(Size::new(visual.size, visual.size))
+        let size = self.preferred_size.unwrap_or(visual.size);
+        constraint.constrain(Size::new(size, size))
     }
 
     fn layout(&mut self, bounds: Rect) {
@@ -274,11 +306,14 @@ impl Widget for IconButton {
             paint_focus_ring(ctx, self.bounds, visual.radius);
         }
         let icon_color = color_with_alpha(icon_color, visual.icon_alpha);
-        self.icon.paint(
-            ctx,
-            self.bounds.inset(visual.icon_inset, visual.icon_inset),
-            icon_color,
-        );
+        let icon_inset = if self.preferred_size.is_some() {
+            let inner = self.bounds.width.min(self.bounds.height);
+            let standard_icon_size = (visual.size - 2.0 * visual.icon_inset).max(1.0);
+            ((inner - standard_icon_size) * 0.5).max(0.0)
+        } else {
+            visual.icon_inset
+        };
+        self.icon.paint(ctx, self.bounds.inset(icon_inset, icon_inset), icon_color);
     }
 
     fn hit_test(&self, point: Point) -> bool {

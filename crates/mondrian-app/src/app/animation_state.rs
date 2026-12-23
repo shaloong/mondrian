@@ -199,10 +199,13 @@ impl AppState {
 
         let current = selected
             .iter()
-            .filter_map(|selection| {
+            .flat_map(|selection| {
                 property_bag
                     .property_by_address(&selection.property.property)
-                    .and_then(|(_, property)| property.keyframe_by_id(selection.keyframe_id))
+                    .into_iter()
+                    .flat_map(|(_, property)| property.channels())
+                    .flat_map(|channel| channel.keyframes())
+                    .filter(|keyframe| keyframe.id == selection.keyframe_id)
                     .map(|keyframe| {
                         interpolation_mode_from_keyframe(
                             keyframe.interp_in,
@@ -237,10 +240,13 @@ impl AppState {
         let property_bag = clip.property_bag().ok()?;
         let mut modes = selected
             .iter()
-            .filter_map(|selection| {
+            .flat_map(|selection| {
                 property_bag
                     .property_by_address(&selection.property.property)
-                    .and_then(|(_, property)| property.keyframe_by_id(selection.keyframe_id))
+                    .into_iter()
+                    .flat_map(|(_, property)| property.channels())
+                    .flat_map(|channel| channel.keyframes())
+                    .filter(|keyframe| keyframe.id == selection.keyframe_id)
                     .map(|keyframe| {
                         interpolation_mode_from_keyframe(
                             keyframe.interp_in,
@@ -337,7 +343,7 @@ impl AppState {
         Ok(true)
     }
 
-    /// Resolve a complete canonical clipboard candidate without publishing UI state.
+    /// Resolve canonical logical key groups without publishing UI state.
     pub(super) fn prepare_animation_keyframes(
         property_bag: &mondrian_core::automation::PropertyBag,
         selected: Vec<AnimationKeyframeSelection>,
@@ -358,20 +364,20 @@ impl AppState {
         for (address, ids) in owners {
             let (_, property) =
                 property_bag.property_by_address(&address).ok_or_else(stale_selection)?;
-            let groups =
-                property.capture_complete_keyframes(&ids).map_err(|_| stale_selection())?;
+            let groups = property.capture_keyframe_groups(&ids).map_err(|_| stale_selection())?;
             for keys in groups {
-                let time = keys.first().ok_or_else(stale_selection)?.time;
-                resolved.push((address.clone(), time, keys));
+                let time = keys.first().ok_or_else(stale_selection)?.keyframe.time;
+                resolved.push((address.clone(), time, property.channel_count(), keys));
             }
         }
         let anchor_time =
-            resolved.iter().map(|(_, time, _)| *time).min().ok_or_else(stale_selection)?;
+            resolved.iter().map(|(_, time, _, _)| *time).min().ok_or_else(stale_selection)?;
         let mut entries = Vec::with_capacity(resolved.len());
-        for (property, time, channel_keyframes) in resolved {
+        for (property, time, source_channel_count, channel_keyframes) in resolved {
             entries.push(AnimationClipboardEntry {
                 property,
                 relative_time: time.checked_sub(anchor_time)?,
+                source_channel_count,
                 channel_keyframes,
             });
         }
@@ -425,23 +431,26 @@ impl AppState {
                             ),
                         })?
                 };
-            let (path, _) =
-                property_bag.property_by_address(&destination_property).ok_or_else(|| {
-                    mondrian_core::MondrianError::WorkflowStepFailed {
-                        step_id: "paste_animation_keyframes".to_owned(),
-                        reason: format!(
-                            "目标参数实例 {} / {} 已失效",
-                            destination_property.animation_track_id,
-                            destination_property.parameter_id
-                        ),
-                    }
+            let (path, destination) = property_bag
+                .property_by_address(&destination_property)
+                .ok_or_else(|| mondrian_core::MondrianError::WorkflowStepFailed {
+                    step_id: "paste_animation_keyframes".to_owned(),
+                    reason: format!(
+                        "目标参数实例 {} / {} 已失效",
+                        destination_property.animation_track_id, destination_property.parameter_id
+                    ),
                 })?;
+            if destination.channel_count() != entry.source_channel_count {
+                return Err(
+                    super::curve_clipboard::CurveClipboardError::IncompatibleClipboard.into_core(),
+                );
+            }
             let id = KeyframeId::new();
             let time = destination_clip_time.checked_add(entry.relative_time)?;
             let mut keys = entry.channel_keyframes;
             for key in &mut keys {
-                key.id = id;
-                key.time = time;
+                key.keyframe.id = id;
+                key.keyframe.time = time;
             }
             batches.entry(path.to_owned()).or_default().push(keys);
             selections.push(AnimationKeyframeSelection {
@@ -455,7 +464,7 @@ impl AppState {
 
         let mutations = batches
             .into_iter()
-            .map(|(path, keyframes)| PropertyMutation::PasteCompleteKeyframes { path, keyframes })
+            .map(|(path, keyframes)| PropertyMutation::PasteKeyframeGroups { path, keyframes })
             .collect();
         self.mutate_clip_properties(selection, mutations, "粘贴关键帧")?;
         self.set_animation_keyframe_selection(selections);

@@ -82,6 +82,7 @@ pub struct Dropdown {
     hover_depth: Option<(usize, usize)>,
     overlay_viewport: Cell<Option<Rect>>,
     trigger_style: DropdownTriggerStyle,
+    compact_trigger: bool,
 }
 
 impl Dropdown {
@@ -120,6 +121,7 @@ impl Dropdown {
             hover_depth: None,
             overlay_viewport: Cell::new(None),
             trigger_style: DropdownTriggerStyle::Filled,
+            compact_trigger: false,
         }
     }
 
@@ -210,6 +212,13 @@ impl Dropdown {
         self
     }
 
+    /// Measure the closed trigger by its content in compact toolbars.
+    /// The open menu keeps the usual popup width and row layout.
+    pub fn with_compact_trigger(mut self) -> Self {
+        self.compact_trigger = true;
+        self
+    }
+
     /// Whether the popup menu is currently open.
     pub fn is_open(&self) -> bool {
         self.open
@@ -279,7 +288,7 @@ impl Dropdown {
     }
 
     fn preferred_trigger_width(&self) -> f32 {
-        preferred_trigger_width(&self.label, self.trigger_style)
+        preferred_trigger_width(&self.label, self.trigger_style, self.compact_trigger)
     }
 
     fn visible_item_count(&self) -> usize {
@@ -2004,6 +2013,20 @@ mod tests {
 
         assert_eq!(open, closed);
         assert_eq!(open, Size::new(160.0, 28.0));
+    }
+
+    #[test]
+    fn compact_dropdown_trigger_does_not_shrink_popup() {
+        let mut dropdown = Dropdown::new(
+            "Cut",
+            vec![MenuItem::new("Long workspace name", Action::Copy)],
+        )
+        .with_compact_trigger();
+        let size = dropdown.measure(LayoutConstraint::LOOSE);
+        let metrics = MenuMetrics::current();
+        assert!(size.width < metrics.min_width);
+        dropdown.layout(Rect::new(0.0, 0.0, size.width, size.height));
+        assert!(dropdown.menu_rect().width >= metrics.min_width);
     }
 
     #[test]

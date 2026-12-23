@@ -66,7 +66,7 @@ pub(super) fn paint_multiline(ctx: &mut PaintContext, snapshot: MultilinePaintSn
     // ── 1. Selection highlights (under text) ──
     if snapshot.enabled && snapshot.has_selection {
         for sel_rect in &snapshot.geometry.selection_rects {
-            ctx.encoder.draw_rect(*sel_rect, tokens.primary, 0.0);
+            ctx.encoder.draw_rect(*sel_rect, tokens.text_selection_background(), 0.0);
         }
     }
 
@@ -116,7 +116,7 @@ pub(super) fn paint_multiline(ctx: &mut PaintContext, snapshot: MultilinePaintSn
                 Point::new(origin.x, underline_y),
                 Point::new(origin.x + underline_w, underline_y),
                 1.0,
-                tokens.primary,
+                tokens.ring,
             );
         }
     }
@@ -133,7 +133,7 @@ pub(super) fn paint_multiline(ctx: &mut PaintContext, snapshot: MultilinePaintSn
             let caret_color = if snapshot.read_only {
                 tokens.text_tertiary
             } else if snapshot.has_selection {
-                tokens.primary
+                tokens.ring
             } else {
                 tokens.foreground
             };

@@ -759,7 +759,11 @@ fn execute_export_gpu_output_boundary_with_backend(
                     let actual = readback_plan
                         .unpack_mapped_rgba8(mapped)
                         .map_err(|_| ExportGpuOutputFallbackReason::ReadbackUnpackFailed)?;
-                    frame_contract.pack_rgba8(actual.rgba())?
+                    // The RGBA8 boundary and FFmpeg RGBA8 pipe have identical
+                    // packed storage. The readback plan stripped row padding;
+                    // move that allocation into the pipe rather than copying it.
+                    debug_assert_eq!(frame_contract, ExportFrameContract::EncodedRgba8Unorm);
+                    actual.into_rgba()
                 }
                 GpuColorFrameTextureFormat::Rgba32Float
                     if matches!(frame_contract, ExportFrameContract::EncodedRgba16Unorm)

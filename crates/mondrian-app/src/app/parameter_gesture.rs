@@ -216,6 +216,8 @@ pub(crate) enum ParameterCurveGestureTarget {
     Clip {
         clip_id: ClipId,
         parameter: AnimationParameterAddress,
+        #[serde(default)]
+        channel_index: usize,
     },
     Effect {
         clip_id: ClipId,
@@ -233,21 +235,28 @@ pub(crate) enum ParameterCurveGestureTarget {
 
 impl ParameterCurveGestureTarget {
     fn target(&self) -> ParameterGestureTarget {
-        let (owner, parameter) = match self {
-            Self::Clip { clip_id, parameter } => (ParameterOwner::Clip(*clip_id), parameter),
+        let (owner, parameter, channels) = match self {
+            Self::Clip { clip_id, parameter, channel_index } => (
+                ParameterOwner::Clip(*clip_id),
+                parameter,
+                Some(vec![*channel_index]),
+            ),
             Self::Effect { clip_id, effect_id, parameter } => (
                 ParameterOwner::Effect { clip_id: *clip_id, effect_id: *effect_id },
                 parameter,
+                None,
             ),
-            Self::VideoTransition { transition_id, parameter } => {
-                (ParameterOwner::VideoTransition(*transition_id), parameter)
-            }
+            Self::VideoTransition { transition_id, parameter } => (
+                ParameterOwner::VideoTransition(*transition_id),
+                parameter,
+                None,
+            ),
             Self::Audio { target } => return ParameterGestureTarget::AudioCurve(target.clone()),
         };
         ParameterGestureTarget::Visual(VisualParameterGestureTarget {
             owner,
             kind: ParameterGestureKind::NumericCurve,
-            parameters: vec![(parameter.clone(), None)],
+            parameters: vec![(parameter.clone(), channels)],
         })
     }
 }
@@ -443,6 +452,7 @@ impl ParameterGestureEdit {
             Self::AudioCurve(edit) => ParameterGestureTarget::AudioCurve(edit.target.clone()),
             Self::AudioScalar(edit) => ParameterGestureTarget::AudioScalar(edit.target.clone()),
             Self::ClipCurve(edit) => ParameterCurveGestureTarget::Clip {
+                channel_index: edit.channel_index,
                 clip_id: edit.clip_id,
                 parameter: edit.parameter.clone(),
             }
@@ -812,9 +822,13 @@ impl AppState {
                         .find_clip(clip_id)
                         .ok_or_else(|| gesture_error("missing curve Clip"))?;
                     let bag = clip.intrinsic_parameter_bag();
-                    target.parameters.iter().all(|(address, _)| {
-                        bag.property_by_address(address)
-                            .is_some_and(|(_, property)| property.descriptor.schema.is_animatable)
+                    target.parameters.iter().all(|(address, channels)| {
+                        bag.property_by_address(address).is_some_and(|(_, property)| {
+                            channels.as_ref().is_some_and(|channels| {
+                                channels.len() == 1
+                                    && property.numeric_curve_contract(channels[0]).is_some()
+                            })
+                        })
                     })
                 }
                 ParameterOwner::Effect { clip_id, effect_id } => {
@@ -1380,10 +1394,12 @@ mod tests {
                 let parameter = value.writes[0].parameter().clone();
                 (
                     ParameterCurveGestureTarget::Clip {
+                        channel_index: 0,
                         clip_id: value.clip_id,
                         parameter: parameter.clone(),
                     },
                     ParameterGestureEdit::ClipCurve(ClipEditNumericCurvePayload {
+                        channel_index: 0,
                         clip_id: value.clip_id,
                         parameter: parameter.clone(),
                         edit: ClipCurveEditPayload::Upsert {
@@ -1446,7 +1462,7 @@ mod tests {
         target: &ParameterCurveGestureTarget,
     ) -> mondrian_core::automation::AnimatedProperty {
         match target {
-            ParameterCurveGestureTarget::Clip { clip_id, parameter } => state
+            ParameterCurveGestureTarget::Clip { clip_id, parameter, .. } => state
                 .active_sequence()
                 .expect("Sequence")
                 .find_clip(*clip_id)

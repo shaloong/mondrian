@@ -1,11 +1,11 @@
 //! Product Adapter for Asset-backed professional Insert Edit.
 
 use super::product_action::TimelineInsertAssetPayload;
+use super::timeline_asset_placement::{AssetPlacementRange, PreparedAssetClipSource};
 use super::AppState;
 use mondrian_assets::AssetKind;
 use mondrian_core::{
-    events::AppEvent, AudioSourceComponentId, ClipLinkGroupId, FramePosition, FrameRounding,
-    MondrianError, TimelineTime,
+    events::AppEvent, FramePosition, FrameRounding, MondrianError, TimelineTime, TimelineTimeRange,
 };
 use mondrian_timeline::{
     apply_insert_edit, Clip, InsertEditOutcome, InsertEditPlacement, InsertEditRequest,
@@ -35,7 +35,7 @@ impl AppState {
         &mut self,
         payload: TimelineInsertAssetPayload,
     ) -> mondrian_core::Result<InsertEditOutcome> {
-        let asset = self.prepare_insert_asset(&payload)?;
+        let source = self.prepare_insert_asset(&payload)?;
 
         let timeline_state_policy = payload.timeline_state_policy;
         let insert_at = payload.at;
@@ -53,66 +53,21 @@ impl AppState {
         let (sequence_id, outcome) =
             self.commit_active_sequence_edit("插入编辑", move |sequence| {
                 let at = payload.at;
-                let source_in = payload.source_in;
                 let duration = payload.duration;
-                let media_probe = asset.media_probe();
-
                 let mut placements = Vec::with_capacity(2);
-                let mut link_group = None;
-                if payload.video_target_track_id.is_some()
-                    && payload.audio_target_track_id.is_some()
-                {
-                    link_group = Some(ClipLinkGroupId::new());
-                }
-
+                let link_group = source.linked_group();
                 if let Some(track_id) = payload.video_target_track_id {
-                    let mut clip = create_asset_clip(
-                        asset.kind.clone(),
-                        asset.id,
-                        TimelineTime::ZERO,
-                        duration,
-                    )?;
-                    clip.set_source_origin(source_in)?;
-                    clip.label = Some(asset.name.clone());
-                    clip.link_group = link_group;
-                    if let Some(video) = media_probe.and_then(|probe| probe.primary_video()) {
-                        auto_fit_picture(
-                            sequence,
-                            &mut clip,
-                            mondrian_core::ResolvedPictureGeometry::resolve(
-                                mondrian_core::Resolution {
-                                    width: video.width,
-                                    height: video.height,
-                                },
-                                video.picture,
-                                None,
-                                None,
-                            )
-                            .map_err(|error| {
-                                insert_error(format!("素材图片解释不受支持：{error}"))
-                            })?,
-                        )?;
-                    }
                     placements.push(InsertEditPlacement {
                         track_id,
                         offset: TimelineTime::ZERO,
-                        clip,
+                        clip: source.video_clip(sequence, TimelineTime::ZERO, link_group)?,
                     });
                 }
-
                 if let Some(track_id) = payload.audio_target_track_id {
-                    let mut clip = Clip::new(asset.id, TimelineTime::ZERO, duration)?;
-                    clip.set_source_origin(source_in)?;
-                    clip.label = Some(asset.name.clone());
-                    clip.link_group = link_group;
-                    sequence.attach_default_media_audio_component(
-                        &mut clip,
-                        AudioSourceComponentId::primary(),
-                    )?;
                     placements.push(InsertEditPlacement {
                         track_id,
                         offset: TimelineTime::ZERO,
-                        clip,
+                        clip: source.audio_clip(sequence, TimelineTime::ZERO, link_group)?,
                     });
                 }
 
@@ -146,7 +101,7 @@ impl AppState {
     fn prepare_insert_asset(
         &self,
         payload: &TimelineInsertAssetPayload,
-    ) -> mondrian_core::Result<mondrian_assets::AssetRecord> {
+    ) -> mondrian_core::Result<PreparedAssetClipSource> {
         if payload.at.is_negative()
             || payload.source_in.is_negative()
             || payload.duration <= TimelineTime::ZERO
@@ -164,19 +119,19 @@ impl AppState {
             .ok_or_else(|| MondrianError::AssetNotFound {
                 asset_id: payload.asset_id.to_string(),
             })?;
-        validate_asset_targets(&asset, payload)?;
-        validate_source_interval(
-            asset.kind.clone(),
-            asset.media_probe().map(|probe| probe.duration),
-            payload.source_in,
-            payload.duration,
-            sequence.time_base().to_f64(),
-        )?;
-        Ok(asset)
+        PreparedAssetClipSource::new(
+            &asset,
+            AssetPlacementRange::Selected(TimelineTimeRange::new(
+                payload.source_in,
+                payload.duration,
+            )?),
+            payload.video_target_track_id.is_some(),
+            payload.audio_target_track_id.is_some(),
+        )
     }
 }
 
-fn validate_insert_tracks(
+pub(super) fn validate_insert_tracks(
     sequence: &mondrian_timeline::Sequence,
     payload: &TimelineInsertAssetPayload,
 ) -> mondrian_core::Result<()> {
@@ -195,26 +150,11 @@ fn validate_insert_tracks(
             "every target Track must belong to the ripple closure",
         ));
     }
-    if let Some(track_id) = payload.video_target_track_id {
-        let track = sequence
-            .video_tracks
-            .iter()
-            .find(|track| track.id == track_id)
-            .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
-        if track.is_locked {
-            return Err(MondrianError::TrackLocked { track_id: track_id.to_string() });
-        }
-    }
-    if let Some(track_id) = payload.audio_target_track_id {
-        let track = sequence
-            .audio_tracks
-            .iter()
-            .find(|track| track.id == track_id)
-            .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
-        if track.is_locked {
-            return Err(MondrianError::TrackLocked { track_id: track_id.to_string() });
-        }
-    }
+    validate_asset_target_tracks(
+        sequence,
+        payload.video_target_track_id,
+        payload.audio_target_track_id,
+    )?;
     for track_id in ripple_tracks {
         let track = sequence
             .video_tracks
@@ -229,100 +169,39 @@ fn validate_insert_tracks(
     Ok(())
 }
 
-fn validate_asset_targets(
-    asset: &mondrian_assets::AssetRecord,
-    payload: &TimelineInsertAssetPayload,
+/// Shared direct-placement Track contract for explicit Insert and Overwrite.
+pub(super) fn validate_asset_target_tracks(
+    sequence: &mondrian_timeline::Sequence,
+    video_target: Option<mondrian_core::TrackId>,
+    audio_target: Option<mondrian_core::TrackId>,
 ) -> mondrian_core::Result<()> {
-    match asset.kind {
-        AssetKind::Audio => {
-            if payload.video_target_track_id.is_some() || payload.audio_target_track_id.is_none() {
-                return Err(insert_error(
-                    "an audio Asset requires exactly one audio target Track",
-                ));
-            }
-            let media_probe = asset.media_probe().ok_or_else(|| {
-                insert_error("the selected audio Asset has no coherent media probe")
-            })?;
-            if media_probe.primary_audio().is_none() {
-                return Err(insert_error(
-                    "the selected audio Asset has no audio stream to insert",
-                ));
-            }
+    if video_target.is_none() && audio_target.is_none() {
+        return Err(insert_error("placement requires a target Track"));
+    }
+    if let Some(track_id) = video_target {
+        let track = sequence
+            .video_tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
+        if track.is_locked {
+            return Err(MondrianError::TrackLocked { track_id: track_id.to_string() });
         }
-        AssetKind::Video => {
-            if payload.video_target_track_id.is_none() {
-                return Err(insert_error("a video Asset requires a video target Track"));
-            }
-            let media_probe = asset.media_probe().ok_or_else(|| {
-                insert_error("the selected video Asset has no coherent media probe")
-            })?;
-            if media_probe.primary_video().is_none() {
-                return Err(insert_error(
-                    "the selected video Asset has no video stream to insert",
-                ));
-            }
-            if payload.audio_target_track_id.is_some() && !media_probe.has_audio {
-                return Err(insert_error(
-                    "the selected video Asset has no audio component to insert",
-                ));
-            }
-        }
-        AssetKind::StillImage => {
-            if payload.video_target_track_id.is_none() || payload.audio_target_track_id.is_some() {
-                return Err(insert_error(
-                    "a still-image Asset requires exactly one video target Track",
-                ));
-            }
-            if asset.media_probe().and_then(|probe| probe.primary_video()).is_none() {
-                return Err(insert_error(
-                    "the selected still-image Asset has no coherent picture probe",
-                ));
-            }
-        }
-        AssetKind::AdjustmentLayer | AssetKind::SolidColor => {
-            if payload.video_target_track_id.is_none() || payload.audio_target_track_id.is_some() {
-                return Err(insert_error(
-                    "generated visual Assets require exactly one video target Track",
-                ));
-            }
+    }
+    if let Some(track_id) = audio_target {
+        let track = sequence
+            .audio_tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
+        if track.is_locked {
+            return Err(MondrianError::TrackLocked { track_id: track_id.to_string() });
         }
     }
     Ok(())
 }
 
-fn validate_source_interval(
-    kind: AssetKind,
-    available: Option<std::time::Duration>,
-    source_in: TimelineTime,
-    duration: TimelineTime,
-    frame_seconds: f64,
-) -> mondrian_core::Result<()> {
-    if matches!(
-        kind,
-        AssetKind::StillImage | AssetKind::AdjustmentLayer | AssetKind::SolidColor
-    ) {
-        if !source_in.is_zero() {
-            return Err(insert_error(
-                "still and generated visual Assets do not admit a non-zero source in",
-            ));
-        }
-        return Ok(());
-    }
-    let available = available.ok_or_else(|| {
-        insert_error("file-backed media has no coherent probe for source-range validation")
-    })?;
-    let requested_end = source_in.checked_add(duration)?.to_f64();
-    let tolerance = frame_seconds.abs() * 0.5;
-    if available.is_zero() || requested_end > available.as_secs_f64() + tolerance {
-        return Err(insert_error(format!(
-            "selected source interval ends at {requested_end:.6}s but probed media ends at {:.6}s",
-            available.as_secs_f64()
-        )));
-    }
-    Ok(())
-}
-
-fn create_asset_clip(
+pub(super) fn create_asset_clip(
     kind: AssetKind,
     asset_id: mondrian_core::AssetId,
     position: TimelineTime,

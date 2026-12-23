@@ -21,6 +21,7 @@ use crate::app::ui_actions::{
     timeline_clear_in_out_points_action, timeline_create_basic_title_action,
     timeline_extract_range_action, timeline_lift_range_action, timeline_link_selected_clips_action,
     timeline_roll_selected_cut_to_playhead_action, timeline_set_selected_clips_enabled_action,
+    timeline_slide_selected_clips_action, timeline_slip_selected_clips_action,
     timeline_trim_selected_clips_to_playhead_action, timeline_unlink_selected_clips_action,
     viewer_cycle_zoom_action,
 };
@@ -122,6 +123,10 @@ pub(super) fn extension_policy(id: &str) -> Option<ExtensionPolicy> {
         | "timeline.trim_in_to_playhead"
         | "timeline.trim_out_to_playhead"
         | "timeline.roll_cut_to_playhead"
+        | "timeline.slip_source_earlier"
+        | "timeline.slip_source_later"
+        | "timeline.slide_earlier"
+        | "timeline.slide_later"
         | "timeline.clear_in_out"
         | "timeline.lift_range"
         | "timeline.extract_range" => Edit,
@@ -421,6 +426,44 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             timeline_roll_selected_cut_to_playhead_action,
         ),
         command(
+            "timeline.slip_source_earlier",
+            "源窗口前移一帧",
+            "源窗口前移一帧",
+            AppUiCommandCategory::Timeline,
+            Some(ShortcutBinding::new(
+                KeyCode::Left,
+                Modifiers { alt: true, ..Modifiers::none() },
+            )),
+            action_slip_source_earlier,
+        ),
+        command(
+            "timeline.slip_source_later",
+            "源窗口后移一帧",
+            "源窗口后移一帧",
+            AppUiCommandCategory::Timeline,
+            Some(ShortcutBinding::new(
+                KeyCode::Right,
+                Modifiers { alt: true, ..Modifiers::none() },
+            )),
+            action_slip_source_later,
+        ),
+        command(
+            "timeline.slide_earlier",
+            "滑动剪辑向前一帧",
+            "滑动剪辑向前一帧",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_slide_earlier,
+        ),
+        command(
+            "timeline.slide_later",
+            "滑动剪辑向后一帧",
+            "滑动剪辑向后一帧",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_slide_later,
+        ),
+        command(
             "timeline.clear_in_out",
             "清除入点和出点",
             "清除入点和出点",
@@ -510,8 +553,8 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
         ),
         command(
             "workspace.editing",
-            "编辑工作区",
-            "编辑",
+            "基础工作区",
+            "基础",
             AppUiCommandCategory::Workspace,
             Some(ShortcutBinding::new(KeyCode::Digit1, ctrl_alt())),
             action_workspace_editing,
@@ -534,8 +577,8 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
         ),
         command(
             "workspace.compositing",
-            "合成工作区",
-            "合成",
+            "特效工作区",
+            "特效",
             AppUiCommandCategory::Workspace,
             Some(ShortcutBinding::new(KeyCode::Digit4, ctrl_alt())),
             action_workspace_compositing,
@@ -733,6 +776,18 @@ fn action_trim_in_to_playhead() -> Action {
 }
 fn action_trim_out_to_playhead() -> Action {
     timeline_trim_selected_clips_to_playhead_action(TimelineTrimPayloadEdge::Out)
+}
+fn action_slip_source_earlier() -> Action {
+    timeline_slip_selected_clips_action(-1)
+}
+fn action_slip_source_later() -> Action {
+    timeline_slip_selected_clips_action(1)
+}
+fn action_slide_earlier() -> Action {
+    timeline_slide_selected_clips_action(-1)
+}
+fn action_slide_later() -> Action {
+    timeline_slide_selected_clips_action(1)
 }
 fn action_go_to_start() -> Action {
     Action::GoToStart

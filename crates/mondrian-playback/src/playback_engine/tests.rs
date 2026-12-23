@@ -368,7 +368,7 @@ fn preview_resolution_scale_exposes_exact_adapter_divisors() {
 #[test]
 fn frame_delivery_round_trips_opaque_demand_identity() {
     let identity = FrameDemandIdentity {
-        epoch: PlaybackEpoch(7),
+        epoch: PlaybackEpoch::fixture(7),
         quality_revision: 3,
         sequence: FrameDemandSequence(11),
         target_frame: 42,
@@ -384,7 +384,7 @@ fn frame_delivery_round_trips_opaque_demand_identity() {
 fn presentation_ticket_classifies_completion_at_the_final_deadline() {
     let demand = FrameDemand {
         kind: FrameDemandKind::TimedPlayback,
-        epoch: PlaybackEpoch(7),
+        epoch: PlaybackEpoch::fixture(7),
         quality_revision: 3,
         sequence: FrameDemandSequence(11),
         sequence_id: None,
@@ -509,7 +509,11 @@ fn authoritative_phase_lowers_directly_to_nearest_audio_sample() {
     assert_eq!(anchor.sample(), 1_602);
     assert_eq!(anchor.rate(), sample_rate);
     assert_eq!(
-        engine.authoritative_audio_sample_position_at(PlaybackEpoch(99), ts(0), sample_rate),
+        engine.authoritative_audio_sample_position_at(
+            PlaybackEpoch::fixture(99),
+            ts(0),
+            sample_rate
+        ),
         Err(PlaybackError::MismatchedPlaybackEpoch)
     );
 }
@@ -2049,6 +2053,40 @@ fn seek_invalidates_old_epoch_delivery() {
 }
 
 #[test]
+fn independent_transports_cannot_complete_each_others_frame_demands() {
+    let mut program = engine();
+    let mut source = engine();
+    let binding = timeline_binding(100);
+    let position = FramePosition::new(10, Rational::new(1, 25));
+    program.seek_timeline(binding, position, ts(0)).unwrap();
+    source.seek_timeline(binding, position, ts(0)).unwrap();
+    let program_demand = program.pending_frame_demand().unwrap();
+    let source_demand = source.pending_frame_demand().unwrap();
+
+    assert_eq!(program_demand.epoch.get(), source_demand.epoch.get());
+    assert_ne!(program_demand.identity(), source_demand.identity());
+    assert_eq!(program.clone().pending_frame_demand(), Some(program_demand));
+
+    let ticket =
+        FramePresentationTicket::for_demand(program_demand, FramePresentationQuality::Ready);
+    assert_eq!(
+        source.frame_presentation_delivery_kind(ticket, ts(0)).unwrap(),
+        None
+    );
+    let foreign =
+        FrameDeliveryCandidate::for_demand(program_demand.identity(), FrameDeliveryKind::Ready)
+            .complete_at(ts(0));
+    assert!(!source.observe_frame_delivery(foreign).unwrap().accepted());
+    assert_eq!(source.pending_frame_demand(), Some(source_demand));
+
+    let local =
+        FrameDeliveryCandidate::for_demand(source_demand.identity(), FrameDeliveryKind::Ready)
+            .complete_at(ts(0));
+    assert!(source.observe_frame_delivery(local).unwrap().accepted());
+    assert_eq!(program.pending_frame_demand(), Some(program_demand));
+}
+
+#[test]
 fn atomic_running_seek_rotates_one_epoch_and_publishes_priming_demand() {
     let mut engine = engine();
     engine
@@ -3442,7 +3480,7 @@ fn native_audio_control_hold_rejects_stale_or_unqualified_evidence_without_phase
     let mut observation = audio_observation(&value, 2_880, ts(50));
     observation.estimated_latency_frames = 480;
     let mut wrong_epoch = observation;
-    wrong_epoch.epoch = PlaybackEpoch(999);
+    wrong_epoch.epoch = PlaybackEpoch::fixture(999);
     let mut counter_regression = observation;
     counter_regression.consumed_frames = 2_399;
     let mut uncertainty = observation;

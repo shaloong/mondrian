@@ -44,6 +44,7 @@ pub enum ShellModal {
     ExtensionComputing(Box<super::extensions::ReviewSurface>),
     ExtensionTool(Box<super::extensions::ToolDialog>),
     ClapPortPreset(Box<super::clap_port_preset_dialog::ClapPortPresetDialog>),
+    WorkspaceName(Box<super::workspace_dialog::WorkspaceNameDialog>),
 }
 
 impl ShellModal {
@@ -289,6 +290,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().id(),
             Self::ExtensionTool(dialog) => dialog.id(),
             Self::ClapPortPreset(dialog) => dialog.id(),
+            Self::WorkspaceName(dialog) => dialog.id(),
         }
     }
 
@@ -312,6 +314,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().measure(constraint),
             Self::ExtensionTool(dialog) => dialog.measure(constraint),
             Self::ClapPortPreset(dialog) => dialog.measure(constraint),
+            Self::WorkspaceName(dialog) => dialog.measure(constraint),
         }
     }
 
@@ -335,6 +338,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view_mut().layout(bounds),
             Self::ExtensionTool(dialog) => dialog.layout(bounds),
             Self::ClapPortPreset(dialog) => dialog.layout(bounds),
+            Self::WorkspaceName(dialog) => dialog.layout(bounds),
         }
     }
 
@@ -358,6 +362,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view_mut().event(event, ctx),
             Self::ExtensionTool(dialog) => dialog.event(event, ctx),
             Self::ClapPortPreset(dialog) => dialog.event(event, ctx),
+            Self::WorkspaceName(dialog) => dialog.event(event, ctx),
         }
     }
 
@@ -381,6 +386,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().paint(ctx),
             Self::ExtensionTool(dialog) => dialog.paint(ctx),
             Self::ClapPortPreset(dialog) => dialog.paint(ctx),
+            Self::WorkspaceName(dialog) => dialog.paint(ctx),
         }
     }
 
@@ -404,6 +410,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().hit_test(point),
             Self::ExtensionTool(dialog) => dialog.hit_test(point),
             Self::ClapPortPreset(dialog) => dialog.hit_test(point),
+            Self::WorkspaceName(dialog) => dialog.hit_test(point),
         }
     }
 
@@ -431,6 +438,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().can_focus(),
             Self::ExtensionTool(dialog) => dialog.can_focus(),
             Self::ClapPortPreset(dialog) => dialog.can_focus(),
+            Self::WorkspaceName(dialog) => dialog.can_focus(),
         }
     }
 
@@ -454,6 +462,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().accepts_text_input(),
             Self::ExtensionTool(dialog) => dialog.accepts_text_input(),
             Self::ClapPortPreset(dialog) => dialog.accepts_text_input(),
+            Self::WorkspaceName(dialog) => dialog.accepts_text_input(),
         }
     }
 
@@ -477,6 +486,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().child_count(),
             Self::ExtensionTool(dialog) => dialog.child_count(),
             Self::ClapPortPreset(dialog) => dialog.child_count(),
+            Self::WorkspaceName(dialog) => dialog.child_count(),
         }
     }
 
@@ -500,6 +510,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view().child(index),
             Self::ExtensionTool(dialog) => dialog.child(index),
             Self::ClapPortPreset(dialog) => dialog.child(index),
+            Self::WorkspaceName(dialog) => dialog.child(index),
         }
     }
 
@@ -523,6 +534,7 @@ impl Widget for ShellModal {
             Self::ExtensionScript(dialog) => dialog.view_mut().child_mut(index),
             Self::ExtensionTool(dialog) => dialog.child_mut(index),
             Self::ClapPortPreset(dialog) => dialog.child_mut(index),
+            Self::WorkspaceName(dialog) => dialog.child_mut(index),
         }
     }
 }

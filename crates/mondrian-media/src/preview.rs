@@ -11,10 +11,8 @@ use crate::decoder::{
 };
 use ffmpeg_next as ffmpeg;
 use mondrian_core::types::ColorSpace;
-use mondrian_core::{
-    FrameRounding, MondrianError, Rational, Result, SourceSampleTarget, TimelineTime,
-};
 pub use mondrian_core::{MediaFileChangeStamp, MediaFileFingerprint, MediaFileObjectIdentity};
+use mondrian_core::{MondrianError, Rational, Result, SourceSampleTarget, TimelineTime};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -157,8 +155,6 @@ const PREVIEW_SCRUB_MIN_FORWARD_DECODE_BUDGET_FRAMES: usize = 12;
 const PREVIEW_SCRUB_SEEK_BUDGET_PADDING_FRAMES: usize = 16;
 const PREVIEW_SCRUB_HOT_FORWARD_DECODE_BUDGET_FRAMES: usize = 72;
 const PREVIEW_SCRUB_RECOVERY_FORWARD_DECODE_BUDGET_FRAMES: usize = 48;
-const PREVIEW_SCRUB_HOT_ANY_SEEK_WINDOW_MS: u64 = 250;
-const PREVIEW_SCRUB_RECOVERY_ANY_SEEK_WINDOW_MS: u64 = 180;
 const PREVIEW_SEEK_INDEX_CACHE_CAPACITY: usize = 32;
 const PREVIEW_PLAYBACK_SESSION_RING_CAPACITY: usize = 8;
 // Session-local forward reuse is an optimization, not an independent
@@ -197,7 +193,6 @@ const PREVIEW_EXACT_SEEK_FULL_DECODE_PREROLL_FRAMES: i64 = 64;
 const PREVIEW_MAX_SELECT_DISTANCE_SECS: f64 = 0.100;
 const PREVIEW_PLAYBACK_FORWARD_REUSE_FRAMES: i64 = 48;
 const PREVIEW_SCRUB_FORWARD_REUSE_FRAMES: i64 = 2;
-const PREVIEW_SCRUB_ANY_SEEK_WINDOW_MS: u64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PreviewDecodeBackend {
@@ -281,8 +276,8 @@ pub enum PreviewDecodeSeekStrategy {
     /// Seek to a preceding keyframe and decode forward for exact frame selection.
     #[default]
     KeyframeBefore,
-    /// Seek close to the target using FFmpeg's any-frame seek flag for low-latency interaction.
-    BoundedAnyFrame,
+    /// Seek from a nearby decode root with a bounded interactive work budget.
+    BoundedKeyframe,
 }
 
 /// Source of keyframe seek-index evidence available to a preview decode session.
@@ -508,7 +503,7 @@ impl PreviewDecodeSeekStrategy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::KeyframeBefore => "KeyframeBefore",
-            Self::BoundedAnyFrame => "BoundedAnyFrame",
+            Self::BoundedKeyframe => "BoundedKeyframe",
         }
     }
 }
@@ -855,9 +850,7 @@ struct PreviewDecodeAccessPolicy {
     forward_reuse_frame_window: i64,
     forward_decode_budget_frames: usize,
     use_playback_ring: bool,
-    keyframe_only: bool,
     seek_strategy: PreviewDecodeSeekStrategy,
-    any_seek_window_ms: u64,
     scrub_adaptive_class: PreviewScrubAdaptiveClass,
 }
 
@@ -869,9 +862,7 @@ impl PreviewDecodeAccessPolicy {
                 forward_reuse_frame_window: PREVIEW_PLAYBACK_FORWARD_REUSE_FRAMES,
                 forward_decode_budget_frames: PREVIEW_EXACT_FORWARD_DECODE_BUDGET_FRAMES,
                 use_playback_ring: true,
-                keyframe_only: false,
                 seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
-                any_seek_window_ms: 0,
                 scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             },
             PreviewDecodeAccessMode::ScrubCursor => Self {
@@ -879,9 +870,7 @@ impl PreviewDecodeAccessPolicy {
                 forward_reuse_frame_window: PREVIEW_SCRUB_FORWARD_REUSE_FRAMES,
                 forward_decode_budget_frames: PREVIEW_SCRUB_FORWARD_DECODE_BUDGET_FRAMES,
                 use_playback_ring: false,
-                keyframe_only: true,
-                seek_strategy: PreviewDecodeSeekStrategy::BoundedAnyFrame,
-                any_seek_window_ms: PREVIEW_SCRUB_ANY_SEEK_WINDOW_MS,
+                seek_strategy: PreviewDecodeSeekStrategy::BoundedKeyframe,
                 scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             },
             PreviewDecodeAccessMode::RandomAccessStillFrame => Self {
@@ -889,9 +878,7 @@ impl PreviewDecodeAccessPolicy {
                 forward_reuse_frame_window: 0,
                 forward_decode_budget_frames: PREVIEW_EXACT_FORWARD_DECODE_BUDGET_FRAMES,
                 use_playback_ring: false,
-                keyframe_only: false,
                 seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
-                any_seek_window_ms: 0,
                 scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             },
         }
@@ -908,22 +895,16 @@ impl PreviewDecodeAccessPolicy {
                 self.forward_decode_budget_frames = self
                     .forward_decode_budget_frames
                     .min(PREVIEW_SCRUB_HOT_FORWARD_DECODE_BUDGET_FRAMES);
-                self.any_seek_window_ms =
-                    self.any_seek_window_ms.min(PREVIEW_SCRUB_HOT_ANY_SEEK_WINDOW_MS);
             }
             PreviewScrubAdaptiveClass::SlowLatency => {
                 self.forward_decode_budget_frames = self
                     .forward_decode_budget_frames
                     .min(PREVIEW_SCRUB_RECOVERY_FORWARD_DECODE_BUDGET_FRAMES);
-                self.any_seek_window_ms =
-                    self.any_seek_window_ms.min(PREVIEW_SCRUB_RECOVERY_ANY_SEEK_WINDOW_MS);
             }
             PreviewScrubAdaptiveClass::Recovery => {
                 self.forward_decode_budget_frames = self
                     .forward_decode_budget_frames
                     .min(PREVIEW_SCRUB_RECOVERY_FORWARD_DECODE_BUDGET_FRAMES);
-                self.any_seek_window_ms =
-                    self.any_seek_window_ms.min(PREVIEW_SCRUB_RECOVERY_ANY_SEEK_WINDOW_MS);
             }
         }
         self
@@ -1466,9 +1447,6 @@ pub struct PreviewDecodeDiagnostics {
     /// Maximum decoded frames allowed while scanning forward for this access mode.
     #[serde(default)]
     pub forward_decode_budget_frames: u32,
-    /// Bounded-any seek window from the access-mode policy, in milliseconds.
-    #[serde(default)]
-    pub any_seek_window_ms: u64,
     /// Adaptive scrub pressure applied by the caller.
     #[serde(default)]
     pub scrub_adaptive_class: PreviewScrubAdaptiveClass,
@@ -1637,7 +1615,6 @@ impl PreviewDecodeDiagnostics {
             seek_strategy: PreviewDecodeSeekStrategy::KeyframeBefore,
             forward_reuse_frame_window: 0,
             forward_decode_budget_frames: 0,
-            any_seek_window_ms: 0,
             scrub_adaptive_class: PreviewScrubAdaptiveClass::Normal,
             hardware_decode_request: PreviewHardwareDecodeRequest::Auto,
             hardware_decode_decision: PreviewHardwareDecodeDecision::CpuRgbaNotRequested,
@@ -1775,7 +1752,6 @@ impl PreviewDecodeDiagnostics {
         self.forward_reuse_frame_window = policy.forward_reuse_frame_window;
         self.forward_decode_budget_frames =
             policy.forward_decode_budget_frames.min(u32::MAX as usize) as u32;
-        self.any_seek_window_ms = policy.any_seek_window_ms;
         self.scrub_adaptive_class = policy.scrub_adaptive_class;
         self
     }
@@ -2123,23 +2099,6 @@ fn source_sample_to_time_base_ticks(
         ));
     }
     Ok(frame)
-}
-
-fn duration_to_time_base_ticks(
-    duration: TimelineTime,
-    time_base_num: i64,
-    time_base_den: i64,
-) -> std::result::Result<i64, String> {
-    if duration.is_negative() || time_base_num <= 0 || time_base_den <= 0 {
-        return Err(format!(
-            "invalid duration {duration} or FFmpeg time base {time_base_num}/{time_base_den}"
-        ));
-    }
-    let rate = Rational::new(time_base_den, time_base_num);
-    duration
-        .to_frame_position(rate, FrameRounding::Ceil)
-        .map(|position| position.frame)
-        .map_err(|error| format!("duration cannot project to FFmpeg ticks: {error}"))
 }
 
 fn ffmpeg_source_time_arg(

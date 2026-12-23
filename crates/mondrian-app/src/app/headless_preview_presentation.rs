@@ -177,7 +177,7 @@ pub(crate) fn present_headless_preview_candidate_at(
 ) -> anyhow::Result<HeadlessPreviewCandidate> {
     apply_headless_gpu_resource_facts(preview, state, gpu)?;
     let observation_started = Instant::now();
-    let observed_frame = state.current_frame();
+    let observed_frame = state.viewer_frame();
     let candidate = present_headless_preview_candidate_inner(
         preview,
         state,
@@ -986,7 +986,7 @@ pub(crate) fn drive_headless_gpu_submission(
                     .filter(|key| headless_gpu_output_is_exact_current(preview, gpu, key));
                 let exact_intent = gpu.matches_consumer_intent(
                     submission_id,
-                    state.current_frame(),
+                    state.viewer_frame(),
                     state.pending_playback_frame_demand_identity(),
                 );
                 let candidate = if output_key.filter(|_| exact_intent).is_some() {
@@ -1131,7 +1131,7 @@ pub(crate) fn drive_headless_gpu_submission(
                         && completed.frame.presentation_ticket().is_none(),
                     "prepared Headless successor retained incompatible publication authority"
                 );
-                if completed.frame.frame == state.current_frame()
+                if completed.frame.frame == state.viewer_frame()
                     && state.pending_playback_frame_demand_identity().is_none()
                     && headless_gpu_output_is_exact_current(
                         preview,
@@ -1182,7 +1182,7 @@ pub(crate) fn drive_headless_gpu_submission(
                             preview,
                             gpu,
                             &completed.frame.output_key,
-                        ) && completed.frame.frame == state.current_frame()
+                        ) && completed.frame.frame == state.viewer_frame()
                             && state.pending_playback_frame_demand_identity().is_none_or(
                                 |pending| {
                                     completed

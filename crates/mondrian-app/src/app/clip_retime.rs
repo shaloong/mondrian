@@ -1,15 +1,18 @@
 //! Product adapter for constant Clip playback rate and picture holds.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::time::Duration;
 
-use mondrian_assets::AssetKind;
 use mondrian_core::{timeline_data::ClipContent, ClipId, MondrianError, TimeScale, TimelineTime};
 use mondrian_timeline::{
     apply_clip_constant_retime, clip_selection_unit, ClipConstantRetime, ClipConstantRetimeRequest,
     Sequence,
 };
 
-use super::video_transitions::validate_retimed_transition_handles_with_extents;
+#[cfg(test)]
+use super::clip_source::source_duration_from_probe;
+use super::video_transitions::validate_transition_handles_with_extents;
 use super::AppState;
 
 impl AppState {
@@ -46,7 +49,7 @@ impl AppState {
         let sequence_id = before.id;
         let source_extents = self.resolved_retime_source_extents(before, &clip_ids)?;
         let transition_extents =
-            self.resolved_retimed_transition_source_extents(before, &clip_ids)?;
+            self.resolved_transition_source_extents_for_clips(before, &clip_ids)?;
         // Retime invalidates current media/audio execution. A failed stop must
         // reject the author transaction instead of leaving old transport bound
         // to newly retimed content.
@@ -68,7 +71,7 @@ impl AppState {
                     &outcome.changed_clip_ids,
                     &source_extents,
                 )?;
-                validate_retimed_transition_handles_with_extents(
+                validate_transition_handles_with_extents(
                     sequence,
                     &outcome.changed_clip_ids,
                     &transition_extents,
@@ -117,7 +120,7 @@ impl AppState {
         let sequence_id = before.id;
         let source_extents = self.resolved_retime_source_extents(before, &[clip_id])?;
         let transition_extents =
-            self.resolved_retimed_transition_source_extents(before, &[clip_id])?;
+            self.resolved_transition_source_extents_for_clips(before, &[clip_id])?;
         self.stop()?;
         let changed =
             self.commit_sequence_edit(sequence_id, "创建定格帧", move |sequence| {
@@ -136,7 +139,7 @@ impl AppState {
                     &outcome.changed_clip_ids,
                     &source_extents,
                 )?;
-                validate_retimed_transition_handles_with_extents(
+                validate_transition_handles_with_extents(
                     sequence,
                     &outcome.changed_clip_ids,
                     &transition_extents,
@@ -175,50 +178,14 @@ impl AppState {
         clip: &mondrian_timeline::Clip,
         is_video: bool,
     ) -> mondrian_core::Result<TimelineTime> {
-        match &clip.content {
-            ClipContent::NestedSequence { sequence_id, .. } => self
-                .sequence_by_id(*sequence_id)
-                .ok_or_else(|| {
-                    retime_error(format!(
-                        "nested Sequence {sequence_id} is unavailable for retime validation"
-                    ))
-                })?
-                .total_duration(),
-            ClipContent::Media { asset_id, .. } => {
-                let library = self.asset_library().ok_or_else(|| {
-                    retime_error("Asset Library is unavailable for retime validation")
-                })?;
-                let asset = library.get_asset(*asset_id)?.ok_or_else(|| {
-                    retime_error(format!(
-                        "Asset {asset_id} is unavailable for retime validation"
-                    ))
-                })?;
-                if asset.kind == AssetKind::StillImage {
-                    return Err(retime_error(format!(
-                        "still-image Clip {} cannot use a nonzero playback rate",
-                        clip.id
-                    )));
-                }
-                let media_probe = asset.media_probe().ok_or_else(|| {
-                    retime_error(format!(
-                        "Asset {asset_id} has no coherent media probe for retime validation"
-                    ))
-                })?;
-                let stream_duration = if is_video {
-                    media_probe.primary_video().and_then(|stream| stream.duration)
-                } else {
-                    media_probe.primary_audio().and_then(|stream| stream.duration)
-                };
-                duration_to_timeline_time(
-                    stream_duration
-                        .filter(|duration| !duration.is_zero())
-                        .or((!media_probe.duration.is_zero()).then_some(media_probe.duration)),
-                )
-            }
-            ClipContent::SolidColor { .. }
-            | ClipContent::BasicTitle { .. }
-            | ClipContent::AdjustmentLayer { .. } => Err(retime_error(format!(
-                "Clip {} has no finite source extent for retime validation",
+        match self.cut_source_extent(clip, is_video)? {
+            mondrian_timeline::CutSourceExtent::Finite(duration) => Ok(duration),
+            mondrian_timeline::CutSourceExtent::ExistingWindow => Err(retime_error(format!(
+                "Clip {} has no admitted finite source extent for retime validation",
+                clip.id
+            ))),
+            mondrian_timeline::CutSourceExtent::Timeless => Err(retime_error(format!(
+                "Clip {} has no time-varying source for retime validation",
                 clip.id
             ))),
         }
@@ -306,13 +273,6 @@ fn validate_retime_content(
         }
     }
     Ok(())
-}
-
-fn duration_to_timeline_time(duration: Option<Duration>) -> mondrian_core::Result<TimelineTime> {
-    let duration = duration.ok_or_else(|| retime_error("retime source duration is unknown"))?;
-    let nanos = i64::try_from(duration.as_nanos())
-        .map_err(|_| retime_error("source duration exceeds exact Timeline Time range"))?;
-    Ok(TimelineTime::new(nanos, 1_000_000_000)?)
 }
 
 fn no_active_sequence() -> MondrianError {
@@ -562,10 +522,17 @@ mod tests {
     }
 
     #[test]
-    fn resolved_transition_handle_overflow_rejects_retime_atomically() {
+    fn resolved_transition_handle_overflow_rejects_retime_and_slip_atomically() {
         let (root, asset_library, asset_id) = retime_media_fixture();
         let mut state = AppState::new();
-        let mut sequence = Sequence::new("retime transition");
+        let mut sequence = Sequence::with_settings(
+            "retime and slip transition",
+            mondrian_timeline::sequence::SequenceSettings {
+                frame_rate: Rational::FPS_25,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let time_base = sequence.time_base();
         let mut left =
             Clip::new(asset_id, TimelineTime::ZERO, frame_time(20, time_base)).expect("left Clip");
@@ -613,6 +580,15 @@ mod tests {
             state.authoring_history().expect("history").diagnostics().undo_entries,
             history_before
         );
+        assert!(state.slip_clips_bulk_by_frames(&[left_id], 100).is_err());
+        assert_eq!(
+            state.active_sequence().unwrap().find_clip(left_id).unwrap().source_origin(),
+            TimelineTime::ZERO
+        );
+        assert_eq!(
+            state.authoring_history().unwrap().diagnostics().undo_entries,
+            history_before
+        );
         drop(state);
         std::fs::remove_dir_all(root).expect("remove media fixture");
     }
@@ -620,6 +596,25 @@ mod tests {
     fn frame_time(frame: i64, time_base: Rational) -> TimelineTime {
         TimelineTime::from_frame_position(FramePosition::new(frame, time_base))
             .expect("exact frame time")
+    }
+
+    #[test]
+    fn picture_source_duration_prefers_native_exact_ticks() {
+        let (root, library, asset_id) = retime_media_fixture();
+        let asset = library.get_asset(asset_id).unwrap().unwrap();
+        let mut probe = asset.media_probe().unwrap().clone();
+        let exact = TimelineTime::new(59_999, 30_000).unwrap();
+        probe.video_streams[0].exact_duration = Some(exact);
+        assert_eq!(
+            source_duration_from_probe(&probe, true).unwrap(),
+            Some(exact)
+        );
+        assert_eq!(
+            source_duration_from_probe(&probe, false).unwrap(),
+            Some(TimelineTime::from_duration(Duration::from_secs(2)).unwrap())
+        );
+        drop(library);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn retime_media_fixture() -> (std::path::PathBuf, std::sync::Arc<AssetLibrary>, AssetId) {

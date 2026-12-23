@@ -250,10 +250,10 @@ fn transition_curve_without_numeric_display_contract_keeps_unbounded_author_time
         value: None,
     };
     let changed =
-        crate::app::preview_numeric_curve_edit(&property, chart.time_bounds, &edit).unwrap();
+        crate::app::preview_numeric_curve_edit(&property, chart.time_bounds, 0, &edit).unwrap();
     assert_eq!(changed.keyframe_by_id(id).unwrap().time, seconds(-7));
     assert!(
-        crate::app::preview_numeric_curve_edit(&property, Some(visible), &edit).is_err(),
+        crate::app::preview_numeric_curve_edit(&property, Some(visible), 0, &edit).is_err(),
         "Clip bounds still constrain the same shared preparation"
     );
 }
@@ -500,6 +500,7 @@ fn transition_curve_clipboard_crosses_real_clip_clock_without_rounding_or_span_c
     let clip_action = |operation| {
         ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(
             ClipCurveClipboardPayload {
+                channel_index: None,
                 clip_id,
                 parameter: clip_address.clone(),
                 operation,
@@ -591,7 +592,7 @@ fn transition_inspector_projects_sequence_time_and_original_property_identity() 
     let original = model(&state);
     assert!(original.selected_clip.is_none());
     assert!(original.effects.is_empty() && original.clip_properties.is_empty());
-    assert!(original.visual_parameters.is_none());
+    assert!(original.layer.is_none());
     let transition = original.video_transition.unwrap();
     assert_eq!(transition.properties.len(), 2);
     let gain = transition.properties.iter().find(|property| property.path == "gain").unwrap();

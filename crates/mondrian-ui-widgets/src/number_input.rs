@@ -11,13 +11,19 @@ use mondrian_ui_core::{EventResult, UiEvent, Widget};
 
 use crate::TextInput;
 
+mod drag;
 mod model;
 
+use crate::ValueEdit;
+use drag::NumericDrag;
 use model::NumberInputModel;
 pub use model::{NumberInputValue, NumericInputAdjustment};
 
 /// Adapter that maps the current numeric value to an editor [`Action`].
 pub type NumberInputChangeAction<T = f64> = dyn Fn(T) -> Option<Action>;
+
+/// Adapter for an independent numeric edit or one captured pointer gesture.
+pub type NumberInputEditAction<T = f64> = dyn Fn(ValueEdit, T) -> Option<Action>;
 
 /// Single-line numeric input.
 pub struct NumberInput<T: NumberInputValue = f64> {
@@ -27,7 +33,10 @@ pub struct NumberInput<T: NumberInputValue = f64> {
     focused: bool,
     focus_visible: bool,
     width: f32,
+    preferred_height: Option<f32>,
     on_change: Option<Box<NumberInputChangeAction<T>>>,
+    on_edit: Option<Box<NumberInputEditAction<T>>>,
+    drag: Option<NumericDrag<T>>,
     accessible_name: Option<String>,
 }
 
@@ -43,21 +52,47 @@ impl<T: NumberInputValue> NumberInput<T> {
             focused: false,
             focus_visible: false,
             width: 200.0,
+            preferred_height: None,
             on_change: None,
+            on_edit: None,
+            drag: None,
             accessible_name: None,
         }
     }
 
     /// Set the placeholder shown when the field is empty.
     pub fn with_placeholder(mut self, placeholder: impl Into<String>) -> Self {
-        let text = self.input.text().to_owned();
-        self.input = TextInput::new(placeholder).with_text(text);
+        self.input.set_placeholder(placeholder);
         self
     }
 
     /// Set the preferred layout width.
     pub fn with_width(mut self, width: f32) -> Self {
         self.width = width.max(1.0);
+        self
+    }
+
+    /// Set a preferred field height without changing the shared text viewport.
+    pub fn with_height(mut self, height: f32) -> Self {
+        self.preferred_height = Some(height.max(1.0));
+        self
+    }
+
+    /// Inline non-editable axis/unit labels. With a pointer edit adapter these
+    /// labels also act as drag handles, leaving ordinary text selection intact.
+    pub fn with_affixes(mut self, prefix: impl Into<String>, suffix: impl Into<String>) -> Self {
+        self.input = self.input.with_affixes(prefix, suffix);
+        self
+    }
+
+    /// Dispatch independent numeric edits and captured drag phases through
+    /// one callback. This takes precedence over an ordinary change callback.
+    pub fn on_edit<F, R>(mut self, action: F) -> Self
+    where
+        F: Fn(ValueEdit, T) -> R + 'static,
+        R: Into<Option<Action>>,
+    {
+        self.on_edit = Some(Box::new(move |phase, value| action(phase, value).into()));
         self
     }
 
@@ -100,6 +135,19 @@ impl<T: NumberInputValue> NumberInput<T> {
         self
     }
 
+    /// Stable inspection key used by product presentation updates.
+    pub fn control_inspection_key(&self) -> Option<&str> {
+        self.inspection_identity.key()
+    }
+
+    /// Whether the point lies in an enabled non-text numeric drag handle.
+    pub fn drag_handle_contains(&self, position: Point) -> bool {
+        self.on_edit.is_some()
+            && self.input.can_focus()
+            && !self.input.is_composing()
+            && self.input.affix_contains(position)
+    }
+
     /// Current raw text.
     pub fn text(&self) -> &str {
         self.input.text()
@@ -140,6 +188,10 @@ impl<T: NumberInputValue> NumberInput<T> {
     }
 
     fn dispatch_value(&self, value: T, ctx: &mut EventContext) {
+        if self.on_edit.is_some() {
+            self.dispatch_edit(ValueEdit::Single, value, ctx);
+            return;
+        }
         if let Some(factory) = &self.on_change
             && let Some(action) = factory(value)
         {
@@ -206,6 +258,14 @@ impl<T: NumberInputValue> NumberInput<T> {
 }
 
 impl<T: NumberInputValue> Widget for NumberInput<T> {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> WidgetId {
         self.input.id()
     }
@@ -213,7 +273,8 @@ impl<T: NumberInputValue> Widget for NumberInput<T> {
     fn measure(&self, constraint: LayoutConstraint) -> Size {
         constraint.constrain(Size::new(
             self.width,
-            self.input.measure(LayoutConstraint::LOOSE).height,
+            self.preferred_height
+                .unwrap_or_else(|| self.input.measure(LayoutConstraint::LOOSE).height),
         ))
     }
 
@@ -221,7 +282,18 @@ impl<T: NumberInputValue> Widget for NumberInput<T> {
         self.input.layout(bounds);
     }
 
+    fn has_active_pointer_interaction(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    fn has_transient_interaction(&self) -> bool {
+        self.drag.is_some() || self.input.has_transient_interaction()
+    }
+
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if let Some(result) = self.route_drag_event(event, ctx) {
+            return result;
+        }
         if self.input.is_composing() && matches!(event, UiEvent::KeyDown { .. }) {
             return self.input.event(event, ctx);
         }
@@ -334,7 +406,7 @@ impl<T: NumberInputValue> Widget for NumberInput<T> {
     }
 
     fn control_inspection_state(&self) -> Option<mondrian_ui_core::ControlInspectionState> {
-        if self.focused && !self.can_inspect_text_draft() {
+        if self.drag.is_some() || (self.focused && !self.can_inspect_text_draft()) {
             return None;
         }
         let mut state = self.inspection_identity.inspect(
@@ -401,6 +473,10 @@ impl<T: NumberInputValue> Widget for NumberInput<T> {
         })
     }
 
+    fn accessibility_bounds(&self) -> Option<Rect> {
+        self.input.accessibility_bounds()
+    }
+
     fn accepts_text_input(&self) -> bool {
         self.input.accepts_text_input()
     }
@@ -450,6 +526,80 @@ mod tests {
             },
             ctx,
         );
+    }
+
+    #[test]
+    fn affix_drag_uses_typed_steps_release_coordinate_and_cancel_boundary() {
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        let output = Rc::clone(&phases);
+        let mut input = NumberInput::new(10_i64, -100, 100)
+            .with_step(2)
+            .with_affixes("X", "px")
+            .on_edit(move |phase, value| {
+                output.borrow_mut().push((phase, value));
+                Action::ToggleFullscreen
+            });
+        layout(&mut input);
+        let start = (0..120)
+            .map(|x| Point::new(x as f32, 14.0))
+            .find(|point| input.input.affix_contains(*point))
+            .expect("affix lane");
+        let dispatch = |_: Action| {};
+        let mut focus = DummyFocus;
+        let mut shortcuts = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcuts, &mut tooltip, &dispatch);
+        let press = UiEvent::MouseDown {
+            position: start,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        input.event(&press, &mut ctx);
+        assert!(input.has_transient_interaction());
+        let end = Point::new(start.x + 9.0, start.y);
+        input.event(
+            &UiEvent::MouseUp {
+                position: end,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        let first = phases.borrow();
+        let ValueEdit::Begin(id) = first[0].0 else {
+            panic!("gesture begin");
+        };
+        assert_eq!(
+            first.as_slice(),
+            &[
+                (ValueEdit::Begin(id), 10),
+                (ValueEdit::Update(id), 16),
+                (ValueEdit::Finish(id), 16),
+            ]
+        );
+        drop(first);
+        assert!(!input.has_transient_interaction());
+        input.event(&press, &mut ctx);
+        input.event(
+            &UiEvent::MouseMove {
+                position: Point::new(start.x - 6.0, start.y),
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(input.committed_value(), 12);
+        input.event(
+            &UiEvent::KeyDown { key: KeyCode::Escape, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert_eq!(input.committed_value(), 16);
+        let phases = phases.borrow();
+        let ValueEdit::Begin(second) = phases[3].0 else {
+            panic!("second gesture");
+        };
+        assert_eq!(phases[5], (ValueEdit::Cancel(second), 16));
+        assert!(!input.has_transient_interaction());
+        assert!(!input.text().contains("px"));
     }
 
     #[test]

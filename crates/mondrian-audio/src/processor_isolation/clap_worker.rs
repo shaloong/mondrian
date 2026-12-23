@@ -64,6 +64,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, ThreadId};
 
+#[path = "clap_worker/author_state_entry.rs"]
+mod author_state_entry;
 #[path = "clap_worker/beat_position.rs"]
 mod beat_position;
 #[path = "clap_worker/native_author.rs"]
@@ -2110,6 +2112,7 @@ fn prepare_loaded_on_main(
             native_object,
             native_binding: None,
             native_author_delivery: None,
+            prepared_author_entry: None,
             parameter_signatures,
             parameter_observation_revision: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -2164,6 +2167,7 @@ struct ClapWorker {
     native_object: crate::NativeAudioObjectObservation,
     native_binding: Option<crate::NativeAudioObjectBindReceipt>,
     native_author_delivery: Option<native_author::PendingDelivery>,
+    prepared_author_entry: Option<author_state_entry::PreparedClapAuthorEntry>,
     parameter_signatures: Vec<parameter_observations::ParameterSignature>,
     // Observation freshness only, never author acceptance or ClosedEmpty proof.
     parameter_observation_revision: Option<u64>,
@@ -2817,12 +2821,17 @@ impl ClapWorker {
         if !self.native_editor_binding_matches(binding) {
             return Ok(Err(Outcome::Refused(Refusal::OwnerChanged)));
         }
-        if clap_editor_open_blocked(
-            &self.instance,
-            &self.gui,
-            &self.shared,
-            &self.configuration_phase,
-        )? {
+        if self
+            .prepared_author_entry
+            .as_ref()
+            .is_some_and(|entry| !entry.installed(self.native_binding))
+            || clap_editor_open_blocked(
+                &self.instance,
+                &self.gui,
+                &self.shared,
+                &self.configuration_phase,
+            )?
+        {
             return Ok(Err(Outcome::Refused(Refusal::ConfigurationPending)));
         }
         let preflight = self.gui.prepare_open(&mut self.instance, binding)?;
@@ -2890,11 +2899,15 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         &mut self,
     ) -> Result<Option<Box<dyn super::IsolatedAudioProcessorMainRole + '_>>, AudioProcessorHostError>
     {
-        // A new CLAP instance is initially Stopped but can acquire its original
-        // DSP scheduling role for Ready. A committed seed instead waits for the
-        // next explicit Enter; these facts already belong to the retained owner.
+        // Keep unpublished preparations and stopped lifecycle work on the
+        // main role. Once installed, active parameter flush must be serviced
+        // even while Playback is idle and no first signal coordinate exists.
+        // ClapSignalFields still rejects PCM before its explicit Enter.
         if self.configuration_phase.blocked_request().is_none()
-            && !(self.configuration_seed.is_some() && self.last_end.is_none())
+            && self
+                .prepared_author_entry
+                .as_ref()
+                .is_none_or(|entry| entry.installed(self.native_binding))
         {
             if self.processor.is_none() {
                 return Err(unavailable("CLAP processor is closed"));
@@ -2915,6 +2928,7 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
             receiver: std::cell::RefCell::new(&mut self.log_receiver),
             binding: self.native_binding,
             author_delivery: &self.native_author_delivery,
+            prepared_author_entry: &self.prepared_author_entry,
         })))
     }
 
@@ -2965,6 +2979,7 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
                 receiver: std::cell::RefCell::new(&mut self.log_receiver),
                 binding: self.native_binding,
                 author_delivery: &self.native_author_delivery,
+                prepared_author_entry: &self.prepared_author_entry,
             }),
             processing: Box::new(ClapDspRole { native, signal }),
         })
@@ -3140,6 +3155,13 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
                 ..Default::default()
             })
         })
+    }
+
+    fn prepare_native_author_state_entry(
+        &mut self,
+        request: crate::NativeAudioAuthorStateEntryRequest<'_>,
+    ) -> Result<crate::NativeAudioAuthorStateEntryOutcome, AudioProcessorHostError> {
+        super::worker::with_native_control_pool(|| self.prepare_clap_author_state_entry(request))
     }
 
     fn native_configuration_cohort(&self) -> Option<super::NativeRequestCohort> {
@@ -3467,6 +3489,9 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
     }
 
     fn enter_state(&mut self, start_sample: i64) -> Result<(), AudioProcessorHostError> {
+        if self.enter_prepared_clap_author_state(start_sample)? {
+            return Ok(());
+        }
         if let Some(request) = self.pending_reprepare() {
             return Err(AudioProcessorHostError::ReprepareRequired(request));
         }
@@ -6318,6 +6343,183 @@ mod tests {
         request
     }
 
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn clap_shared_state_entry_restores_both_actual_processors_before_signal() {
+        use crate::{
+            NativeAudioAuthorDeliveryState as Delivery,
+            NativeAudioAuthorStateEntryOutcome as Outcome,
+            NativeAudioAuthorStateEntryRequest as Entry,
+            NativeAudioAuthorStateEntrySource as Source, NativeAudioObjectBindOutcome,
+            NativeAudioObjectBindRequest as Bind, NativeAudioObservationConsumption as Consumption,
+            NativeAudioReenteredAuthorAcknowledgement, NativeConfigurationFormat,
+        };
+        use clack_extensions::state::HostStateImpl;
+        use mondrian_core::{AudioProcessorBindingId, ParameterId};
+        let native_main = initialize_native_main().unwrap();
+        let create = || {
+            let mut request = parameter_site_request();
+            request.native_lane = clap_native_worker_lane_profile().unwrap();
+            let entry = PluginEntry::load_from_clack::<SinglePluginEntry<AutomatedGainPlugin>>(
+                c"/test/clap-shared-author-entry",
+            )
+            .unwrap();
+            prepare_loaded_on_main(
+                native_main.clone(),
+                request,
+                entry,
+                c"org.mondrian.test.automated-gain",
+                None,
+                None,
+                ClapMainAudioInput::Present,
+                Some(0),
+                &[parameter_site_descriptor()],
+                &[1],
+                &[],
+            )
+            .unwrap()
+        };
+        let mut selected = create();
+        let mut peer = create();
+        let auxiliary = AudioProcessorAuxiliaryInputContract::default();
+        let ids = [ParameterId::new_static("clap.param.1")];
+        let render = selected.render;
+        let process = |worker: &mut ClapWorker, start| {
+            let mut samples = [1.0_f32; 8];
+            worker
+                .process(IsolatedAudioProcessorWorkerBlock::new(
+                    start,
+                    4,
+                    render,
+                    &mut samples,
+                    &auxiliary,
+                    &[],
+                    &ids,
+                    &[],
+                ))
+                .unwrap();
+            samples
+        };
+        let bind = |worker: &mut ClapWorker| {
+            let binding = Bind {
+                binding: AudioProcessorBindingId::new(),
+                expected_object: worker.native_audio_object_observation().unwrap().unwrap(),
+            };
+            assert!(matches!(
+                worker.bind_native_audio_object(binding).unwrap(),
+                NativeAudioObjectBindOutcome::Bound(_)
+            ));
+            binding
+        };
+        for worker in [&mut selected, &mut peer] {
+            worker.enter_state(0).unwrap();
+            assert_eq!(process(worker, 0), [1.0; 8]);
+        }
+        let mut selected_binding = bind(&mut selected);
+        let mut peer_binding = bind(&mut peer);
+        for (start, gain, enter_signal) in [
+            (4, 0.375_f32, true),
+            (8, 0.625_f32, false),
+            (8, 0.75_f32, true),
+        ] {
+            let configuration = gain.to_le_bytes();
+            // Exercise actual fixture state and the same main-thread dirty
+            // callback source that a plugin-owned preset uses.
+            {
+                let _audio_role = selected.shared.enter_audio_thread();
+                selected.processor.as_mut().unwrap().ensure_processing_stopped();
+            }
+            let handle = selected.instance.plugin_handle();
+            let extension = ClapProjectState::query(&handle).unwrap();
+            extension.load(&handle, &mut configuration.as_slice()).unwrap();
+            selected.instance.access_handler(|main| main.mark_dirty());
+            let observation = selected
+                .poll_native_observations(Consumption::DrainAuthor(selected_binding))
+                .unwrap()
+                .author
+                .unwrap();
+            let Delivery::Delivered(delivery) = observation.delivery else {
+                panic!("expected retained CLAP terminal delivery");
+            };
+            assert!(!observation.source.closed_empty());
+            assert_eq!(
+                delivery.configuration.as_ref().unwrap().bytes(),
+                &configuration
+            );
+            let revision = std::num::NonZeroU64::new(delivery.revision).unwrap();
+            let peer_revision = peer.author_source_status().revision();
+            let wrong_peer = Entry {
+                binding: peer_binding,
+                source: Source::CanonicalPeer { revision: peer_revision.checked_add(1).unwrap() },
+                format: NativeConfigurationFormat::ClapState,
+                configuration: &configuration,
+            };
+            assert!(matches!(
+                peer.prepare_native_author_state_entry(wrong_peer).unwrap(),
+                Outcome::Refused(_)
+            ));
+            let selected_request = Entry {
+                binding: selected_binding,
+                source: Source::SelectedTerminal { revision },
+                format: NativeConfigurationFormat::ClapState,
+                configuration: &configuration,
+            };
+            let Outcome::Prepared(selected_receipt) =
+                selected.prepare_native_author_state_entry(selected_request).unwrap()
+            else {
+                panic!("selected retained terminal state must prepare");
+            };
+            let Outcome::Prepared(peer_receipt) = peer
+                .prepare_native_author_state_entry(Entry {
+                    binding: peer_binding,
+                    source: Source::CanonicalPeer { revision: peer_revision },
+                    format: NativeConfigurationFormat::ClapState,
+                    configuration: &configuration,
+                })
+                .unwrap()
+            else {
+                panic!("canonical peer must restore state");
+            };
+            assert_eq!(selected_receipt.object(), selected_binding.expected_object);
+            assert_eq!(peer_receipt.object(), peer_binding.expected_object);
+            assert!(selected.enter_state(start).is_err());
+            selected_binding = bind(&mut selected);
+            peer_binding = bind(&mut peer);
+            let ack = NativeAudioReenteredAuthorAcknowledgement {
+                preparation: selected_receipt,
+                installed_binding: selected_binding,
+            };
+            let acknowledged = selected
+                .poll_native_observations(Consumption::AcknowledgeReenteredAuthor(ack))
+                .unwrap()
+                .author
+                .unwrap();
+            assert_eq!(acknowledged.delivery, Delivery::ReenteredAcknowledged(ack));
+            for (worker, binding) in [(&mut selected, selected_binding), (&mut peer, peer_binding)]
+            {
+                assert!(
+                    worker.native_control_only_role().unwrap().is_none(),
+                    "an accepted configuration must permit idle active flush"
+                );
+                {
+                    let split = worker.split_native_processing().unwrap();
+                    assert!(split.main.native_author_binding_matches(binding).unwrap());
+                    assert!(split
+                        .main
+                        .native_editor_open_delivery(binding)
+                        .unwrap()
+                        .is_some_and(|delivery| delivery == Delivery::Preserved));
+                }
+                if enter_signal {
+                    worker.enter_state(start).unwrap();
+                    assert_eq!(process(worker, start), [gain; 8]);
+                } else {
+                    assert_eq!(worker.last_end, None);
+                }
+            }
+        }
+    }
+
     fn parameter_site_error(
         result: Result<Box<dyn IsolatedAudioProcessorWorker>, AudioProcessorHostError>,
     ) -> String {
@@ -8686,6 +8888,7 @@ struct ClapMainRole<'a> {
     receiver: std::cell::RefCell<&'a mut super::native_audio_log::NativeAudioLogReceiver>,
     binding: Option<crate::NativeAudioObjectBindReceipt>,
     author_delivery: &'a Option<native_author::PendingDelivery>,
+    prepared_author_entry: &'a Option<author_state_entry::PreparedClapAuthorEntry>,
 }
 
 impl super::IsolatedAudioProcessorMainRole for ClapMainRole<'_> {
@@ -8766,7 +8969,11 @@ impl super::IsolatedAudioProcessorMainRole for ClapMainRole<'_> {
     ) -> Result<bool, AudioProcessorHostError> {
         Ok(
             clap_editor_binding_matches(self.binding, self.object, request)
-                && self.author_delivery.is_none(),
+                && self.author_delivery.is_none()
+                && self
+                    .prepared_author_entry
+                    .as_ref()
+                    .is_none_or(|entry| entry.installed(self.binding)),
         )
     }
 
@@ -8851,6 +9058,11 @@ impl super::IsolatedAudioProcessorMainRole for ClapMainRole<'_> {
 
 impl ClapMainRole<'_> {
     fn retained_author_delivery(&self) -> crate::NativeAudioAuthorDeliveryState {
+        if let Some(entry) = self.prepared_author_entry.as_ref()
+            && entry.awaiting_ack()
+        {
+            return entry.delivery();
+        }
         self.author_delivery.as_ref().map_or(
             crate::NativeAudioAuthorDeliveryState::Preserved,
             native_author::PendingDelivery::projection,

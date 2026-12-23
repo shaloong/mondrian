@@ -180,10 +180,12 @@ impl Vst3Worker {
         let receipt = Receipt {
             source_binding: request.binding,
             source: request.source,
+            format: request.format,
             object,
             configuration_sha256: digest,
             configuration_bytes: request.configuration.len(),
             contract: self.contract,
+            observed_tail: self.contract.tail(),
         };
         self.prepared_author_entry = Some(PreparedAuthorEntry {
             receipt,

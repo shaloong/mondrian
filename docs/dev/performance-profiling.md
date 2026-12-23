@@ -322,17 +322,14 @@ with `max_frame_stage_durations` and `max_frame_bottleneck`; those fields come
 from the same decoded frame. `queue_wait_max_us` may come from another job and
 is worker-pressure evidence, not automatically the slowest frame's bottleneck.
 Access-mode profiles also include seek-strategy counters. `ScrubCursor` samples
-must use `bounded_any_seek_strategy_frames`; if scrub frames show
+must use `bounded_keyframe_seek_strategy_frames`; if scrub frames show
 `keyframe_seek_strategy_frames`, the access-mode routing is wrong and the test
 should fail before anyone tunes codec threads, proxy thresholds, color, or
 renderer code.
-`preview_decode_report` schema 39 records the media-layer policy contract
+`preview_decode_report` schema 40 records the media-layer policy contract
 observed by each access mode: `forward_reuse_frame_window_max`,
-`forward_decode_budget_frames_max`, and `any_seek_window_ms_max`. A healthy
-`ScrubCursor` sample must have a non-zero `any_seek_window_ms_max`; otherwise
-the report fails with `preview_decode_scrub_cursor_any_seek_window_ms` because
-the UI would be claiming low-latency bounded-any seeking without carrying the
-actual bounded seek window through diagnostics.
+`forward_decode_budget_frames_max`. A healthy `ScrubCursor` sample must
+carry a non-zero forward-decoding work budget.
 For `ScrubCursor`, `forward_decode_budget_frames_max` is the maximum effective
 per-request budget observed after media adapts the base scrub policy from
 probe-backed/session-observed seek-index evidence. It is not a static constant:
@@ -352,8 +349,8 @@ container/probe stream index or the media-layer path/fingerprint/stream cache.
 only after decoding packets; this is useful evidence, but not a substitute for
 fast open-time probe-backed GOP maps on scrub-heavy media.
 `seek_index_available_frames > 0` with low `seek_index_used_frames` means the
-current bounded-any seek window could not use the known anchors; inspect
-`seek_us`, `packet_decode_us`, and the seek-window policy before increasing
+current request did not use an indexed anchor; inspect
+`seek_us`, `packet_decode_us`, and index coverage before increasing
 worker counts.
 Access-mode profiles also aggregate the hardware decode contract:
 `native_decoder_active_frames`, `zero_copy_active_frames`,
@@ -380,7 +377,7 @@ from the active sequence frame duration, with conservative min/max bounds, so
 slow playback at 24 fps and 60 fps playback are judged against different
 budgets. Treat playback deadline pressure as a reason to improve proxy/hardware
 decode/drop policy, not as a reason to increase speculative prefetch.
-`preview_decode_report` schema 39 also includes `playback_schedule`, the
+`preview_decode_report` schema 40 also includes `playback_schedule`, the
 app-owned playback-clock contract used by the scheduler. It records the last
 current-frame deadline budget, the dynamic forward-prefetch horizon/window, and
 invalid frame-rate counters. It also records `current_decode_decisions`,

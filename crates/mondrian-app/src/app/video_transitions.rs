@@ -8,7 +8,6 @@ use crate::app::AppMessage;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
 };
 
 use mondrian_core::{
@@ -103,21 +102,21 @@ impl VideoTransitionHandleDiagnosticsCache {
 }
 
 impl AppState {
-    /// Revalidate only Transitions affected by a retime when their current
+    /// Capture source facts for Transitions affected by a cut or retime when their current
     /// external source extents are resolvable.
     ///
     /// Unresolved media remains recoverable author intent. A resolved but
     /// insufficient handle range rejects the author transaction.
-    pub(crate) fn resolved_retimed_transition_source_extents(
+    pub(crate) fn resolved_transition_source_extents_for_clips(
         &self,
         sequence: &mondrian_timeline::sequence::Sequence,
-        retimed_clip_ids: &[ClipId],
+        changed_clip_ids: &[ClipId],
     ) -> mondrian_core::Result<HashMap<ClipId, Option<TimelineTimeRange>>> {
-        let retimed = retimed_clip_ids.iter().copied().collect::<HashSet<_>>();
+        let changed = changed_clip_ids.iter().copied().collect::<HashSet<_>>();
         let mut extents = HashMap::new();
         for transition in sequence.video_transitions.iter().filter(|transition| {
             transition.is_enabled
-                && (retimed.contains(&transition.left) || retimed.contains(&transition.right))
+                && (changed.contains(&transition.left) || changed.contains(&transition.right))
         }) {
             let (_, _, left, right) =
                 transition_endpoints(sequence, transition.left, transition.right)?;
@@ -134,15 +133,15 @@ impl AppState {
     }
 }
 
-pub(super) fn validate_retimed_transition_handles_with_extents(
+pub(super) fn validate_transition_handles_with_extents(
     sequence: &mondrian_timeline::sequence::Sequence,
-    retimed_clip_ids: &[ClipId],
+    changed_clip_ids: &[ClipId],
     source_extents: &HashMap<ClipId, Option<TimelineTimeRange>>,
 ) -> mondrian_core::Result<()> {
-    let retimed = retimed_clip_ids.iter().copied().collect::<HashSet<_>>();
+    let changed = changed_clip_ids.iter().copied().collect::<HashSet<_>>();
     for transition in sequence.video_transitions.iter().filter(|transition| {
         transition.is_enabled
-            && (retimed.contains(&transition.left) || retimed.contains(&transition.right))
+            && (changed.contains(&transition.left) || changed.contains(&transition.right))
     }) {
         let (_, _, left, right) =
             transition_endpoints(sequence, transition.left, transition.right)?;
@@ -153,9 +152,9 @@ pub(super) fn validate_retimed_transition_handles_with_extents(
         };
         if !handles_satisfy(transition, left, right, *left_extent, *right_extent)? {
             return Err(MondrianError::WorkflowStepFailed {
-                step_id: "clip_retime_transition_handles".to_owned(),
+                step_id: "clip_edit_transition_handles".to_owned(),
                 reason: format!(
-                    "retime would exceed the resolved source handles of Transition {}",
+                    "edit would exceed the resolved source handles of Transition {}",
                     transition.id
                 ),
             });
@@ -659,16 +658,20 @@ impl AppState {
                 if video.total_frames == Some(1) {
                     return Ok(None);
                 }
-                let Some(duration) = video.duration.filter(|duration| !duration.is_zero()) else {
+                let duration = if let Some(exact) =
+                    video.exact_duration.filter(|duration| *duration > TimelineTime::ZERO)
+                {
+                    exact
+                } else if let Some(measured) = video.duration.filter(|duration| !duration.is_zero())
+                {
+                    TimelineTime::from_duration(measured)?
+                } else {
                     return Err(MondrianError::WorkflowStepFailed {
                         step_id: "video_transition_source_extent".to_owned(),
                         reason: format!("Transition video-stream duration is unknown: {asset_id}"),
                     });
                 };
-                Ok(Some(TimelineTimeRange::new(
-                    TimelineTime::ZERO,
-                    timeline_time_from_duration(duration)?,
-                )?))
+                Ok(Some(TimelineTimeRange::new(TimelineTime::ZERO, duration)?))
             }
         }
     }
@@ -874,15 +877,6 @@ fn intersect_ranges(
         start,
         end.checked_sub(start)?,
     )?))
-}
-
-fn timeline_time_from_duration(duration: Duration) -> mondrian_core::Result<TimelineTime> {
-    let nanos = duration.as_nanos();
-    let numerator = i64::try_from(nanos).map_err(|_| MondrianError::WorkflowStepFailed {
-        step_id: "video_transition_source_extent".to_owned(),
-        reason: "source duration exceeds exact Timeline Time range".to_owned(),
-    })?;
-    Ok(TimelineTime::new(numerator, 1_000_000_000)?)
 }
 
 fn no_active_sequence() -> MondrianError {

@@ -60,7 +60,12 @@ pub(super) fn animate_title_input(
             )))
         } else {
             ProductAction::Clip(ClipProductAction::EditNumericCurve(Box::new(
-                ClipEditNumericCurvePayload { clip_id: clip, parameter: parameter.clone(), edit },
+                ClipEditNumericCurvePayload {
+                    clip_id: clip,
+                    parameter: parameter.clone(),
+                    channel_index: 0,
+                    edit,
+                },
             )))
         };
         state.dispatch_action(action.into_external_action()).unwrap();

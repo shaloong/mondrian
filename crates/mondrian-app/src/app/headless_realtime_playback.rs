@@ -393,6 +393,20 @@ pub(crate) fn wait_for_headless_preview_revision(
     if let Some(max_wait) =
         headless_preview_wait_budget(deadline, Instant::now(), needs_follow_up_poll)
     {
+        // Windows address-wait timeouts are quantized by the system clock.
+        // A one-millisecond timeout can consume a whole 60 Hz frame. The
+        // Window adapter already uses high-resolution deadline pacing; give
+        // the bounded Headless poll the same precision. Revisions are a
+        // level predicate, so a completion published during the timer wait
+        // remains available to the next bounded poll.
+        #[cfg(windows)]
+        {
+            if watch.revision() != drain_target_revision
+                || super::viewer_gpu_device_progress::wait_with_high_resolution_timer(max_wait)
+            {
+                return;
+            }
+        }
         let _ = watch.wait_for_change(drain_target_revision, max_wait);
     }
 }
@@ -4297,7 +4311,7 @@ mod tests {
     #[test]
     fn current_gpu_observation_upgrades_an_attempt_after_demand_consumption() {
         let intent = HeadlessGpuCandidateIntent {
-            epoch: serde_json::from_str("7").expect("epoch"),
+            epoch: HeadlessGpuCandidateIntent::from_state(&AppState::new()).epoch,
             quality_revision: 3,
             frame: 41,
             pending_demand: None,
@@ -4406,7 +4420,7 @@ mod tests {
     #[test]
     fn settled_picture_preserves_only_the_verified_exact_physical_binding() {
         let intent = HeadlessGpuCandidateIntent {
-            epoch: serde_json::from_str("7").expect("epoch"),
+            epoch: HeadlessGpuCandidateIntent::from_state(&AppState::new()).epoch,
             quality_revision: 3,
             frame: 41,
             pending_demand: None,
@@ -4463,7 +4477,7 @@ mod tests {
             HeadlessGpuCandidateIntent { frame: 42, ..intent },
             HeadlessGpuCandidateIntent { quality_revision: 4, ..intent },
             HeadlessGpuCandidateIntent {
-                epoch: serde_json::from_str("8").expect("new epoch"),
+                epoch: HeadlessGpuCandidateIntent::from_state(&AppState::new()).epoch,
                 ..intent
             },
         ] {

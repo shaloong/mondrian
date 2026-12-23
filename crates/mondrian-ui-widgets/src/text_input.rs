@@ -67,6 +67,8 @@ pub(super) struct TextInputMetrics {
     padding_x: f32,
     padding_y: f32,
     caret_width: f32,
+    leading_reserved: f32,
+    trailing_reserved: f32,
 }
 
 impl TextInputMetrics {
@@ -76,6 +78,8 @@ impl TextInputMetrics {
             padding_x: theme.spacing.text_input_padding_x,
             padding_y: theme.spacing.text_input_padding_y,
             caret_width: theme.spacing.text_input_caret_width,
+            leading_reserved: 0.0,
+            trailing_reserved: 0.0,
         }
     }
 
@@ -92,6 +96,8 @@ impl Default for TextInputMetrics {
             padding_x: 8.0,
             padding_y: 4.0,
             caret_width: 2.0,
+            leading_reserved: 0.0,
+            trailing_reserved: 0.0,
         }
     }
 }
@@ -167,6 +173,8 @@ pub struct TextInput {
     edit: TextEditState,
     undo_stack: TextUndoStack<TextEditState>,
     placeholder: String,
+    prefix: String,
+    suffix: String,
     bounds: Rect,
     enabled: bool,
     focused: bool,
@@ -190,6 +198,8 @@ impl TextInput {
             edit: TextEditState::default(),
             undo_stack: TextUndoStack::new(),
             placeholder: placeholder.into(),
+            prefix: String::new(),
+            suffix: String::new(),
             bounds: Rect::ZERO,
             enabled: true,
             focused: false,
@@ -214,6 +224,65 @@ impl TextInput {
         self.clear_local_history();
         self.sync_edit_session_origin_to_programmatic_text();
         self
+    }
+
+    /// Non-editable inline labels reserve geometry from the same text viewport.
+    pub(crate) fn with_affixes(
+        mut self,
+        prefix: impl Into<String>,
+        suffix: impl Into<String>,
+    ) -> Self {
+        self.prefix = prefix.into();
+        self.suffix = suffix.into();
+        self.update_scroll(TextInputMetrics::current());
+        self
+    }
+
+    fn with_affix_metrics(&self, mut metrics: TextInputMetrics) -> TextInputMetrics {
+        let reserved = |label: &str| {
+            if label.is_empty() {
+                0.0
+            } else {
+                measure_text_width(label, metrics.font_size) + metrics.padding_x * 0.5
+            }
+        };
+        let leading = reserved(&self.prefix);
+        let trailing = reserved(&self.suffix);
+        // Keep an editable value lane even when a parent compresses the field.
+        let available =
+            (self.bounds.width - 2.0 * metrics.padding_x - 2.0 * metrics.font_size).max(0.0);
+        let total = leading + trailing;
+        let factor = if total > 0.0 {
+            (available / total).min(1.0)
+        } else {
+            0.0
+        };
+        metrics.leading_reserved = leading * factor;
+        metrics.trailing_reserved = trailing * factor;
+        metrics
+    }
+
+    fn affix_rects(&self, metrics: TextInputMetrics) -> (Rect, Rect) {
+        let prefix = Rect::new(
+            self.bounds.x + metrics.padding_x,
+            self.bounds.y,
+            metrics.leading_reserved,
+            self.bounds.height,
+        );
+        let suffix = Rect::new(
+            self.bounds.x + self.bounds.width - metrics.padding_x - metrics.trailing_reserved,
+            self.bounds.y,
+            metrics.trailing_reserved,
+            self.bounds.height,
+        );
+        (prefix, suffix)
+    }
+
+    pub(crate) fn affix_contains(&self, point: Point) -> bool {
+        let (prefix, suffix) =
+            self.affix_rects(self.with_affix_metrics(TextInputMetrics::current()));
+        (prefix.width > 0.0 && prefix.contains(point))
+            || (suffix.width > 0.0 && suffix.contains(point))
     }
 
     /// Set whether the input accepts text, pointer, IME, and focus input.
@@ -523,6 +592,7 @@ impl TextInput {
     }
 
     fn text_geometry(&self, metrics: TextInputMetrics) -> TextInputGeometry {
+        let metrics = self.with_affix_metrics(metrics);
         compute_text_geometry(
             self.bounds,
             self.scroll_x.get(),
@@ -539,7 +609,7 @@ impl TextInput {
             self.scroll_x.get(),
             0.0,
             None,
-            TextInputMetrics::current(),
+            self.with_affix_metrics(TextInputMetrics::current()),
         )
         .visible_width
     }
@@ -551,7 +621,7 @@ impl TextInput {
             self.scroll_x.get(),
             0.0,
             None,
-            TextInputMetrics::current(),
+            self.with_affix_metrics(TextInputMetrics::current()),
         )
         .content_left
     }
@@ -563,7 +633,7 @@ impl TextInput {
             self.scroll_x.get(),
             0.0,
             None,
-            TextInputMetrics::current(),
+            self.with_affix_metrics(TextInputMetrics::current()),
         )
         .content_right
     }
@@ -585,7 +655,7 @@ impl TextInput {
     }
 
     fn text_x_from_pointer(&self, position: Point) -> f32 {
-        let metrics = TextInputMetrics::current();
+        let metrics = self.with_affix_metrics(TextInputMetrics::current());
         let Some(line) = self.edit.line_geometry(metrics.font_size, None) else {
             return 0.0;
         };
@@ -606,6 +676,7 @@ impl TextInput {
     }
 
     fn update_scroll(&self, metrics: TextInputMetrics) {
+        let metrics = self.with_affix_metrics(metrics);
         let Some(line) = self.edit.line_geometry(metrics.font_size, None) else {
             return;
         };
@@ -1121,7 +1192,7 @@ impl Widget for TextInput {
     }
 
     fn paint(&self, ctx: &mut PaintContext) {
-        let metrics = TextInputMetrics::from_theme(ctx.theme);
+        let metrics = self.with_affix_metrics(TextInputMetrics::from_theme(ctx.theme));
         let selection = self.edit.selection_geometry(metrics.font_size);
         let caret_text_x = selection.as_ref().map_or(0.0, |selection| selection.line.caret_x);
         let geometry = compute_text_geometry(
@@ -1161,6 +1232,31 @@ impl Widget for TextInput {
                 preedit: self.composition.is_active().then(|| self.composition.preedit()),
             },
         );
+        let (prefix, suffix) = self.affix_rects(metrics);
+        let color = if self.enabled {
+            ctx.theme.colors.text_secondary
+        } else {
+            ctx.theme.colors.text_tertiary
+        };
+        for (label, rect, trailing) in [(&self.prefix, prefix, false), (&self.suffix, suffix, true)]
+        {
+            if rect.width <= 0.0 || label.is_empty() {
+                continue;
+            }
+            let x = if trailing {
+                (rect.x + rect.width - measure_text_width(label, metrics.font_size)).max(rect.x)
+            } else {
+                rect.x
+            };
+            ctx.push_clip(rect);
+            ctx.encoder.draw_text(
+                label,
+                metrics.font_size,
+                Point::new(x, geometry.text_origin.y),
+                color,
+            );
+            ctx.pop_clip();
+        }
     }
 
     fn hit_test(&self, point: Point) -> bool {
@@ -2856,6 +2952,32 @@ mod tests {
         let expected_scroll =
             (measure_text_width(text, metrics.font_size) - ti.visible_width()).max(0.0);
         assert!((ti.scroll_x.get() - expected_scroll).abs() <= 0.1);
+    }
+
+    #[test]
+    fn affixes_reserve_text_geometry_without_joining_the_editable_value() {
+        let mut plain = TextInput::new("").with_text("123.45");
+        let mut decorated = TextInput::new("").with_text("123.45").with_affixes("X", "%");
+        let bounds = Rect::new(0.0, 0.0, 140.0, 32.0);
+        plain.layout(bounds);
+        decorated.layout(bounds);
+        assert_eq!(decorated.text(), plain.text());
+        assert!(decorated.content_left() > plain.content_left());
+        assert!(decorated.content_right() < plain.content_right());
+        let caret = decorated.cursor_area(TextInputMetrics::current());
+        assert!(caret.x >= decorated.content_left());
+        assert!(caret.x + caret.width <= decorated.content_right());
+        let (prefix, suffix) =
+            decorated.affix_rects(decorated.with_affix_metrics(TextInputMetrics::current()));
+        assert!(decorated.affix_contains(prefix.center()));
+        assert!(decorated.affix_contains(suffix.center()));
+        assert!(!decorated.affix_contains(Point::new(
+            (decorated.content_left() + decorated.content_right()) * 0.5,
+            bounds.center().y
+        )));
+        decorated.layout(Rect::new(0.0, 0.0, 30.0, 32.0));
+        assert!(decorated.visible_width() > 0.0);
+        assert_eq!(decorated.text(), "123.45");
     }
 
     #[test]

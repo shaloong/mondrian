@@ -1687,14 +1687,15 @@ tolerance from nominal rate or mutable diagnostics.
 Every preview decode diagnostic emitted by `mondrian-media` must carry the
 resolved access-mode policy contract alongside the observed result:
 `seek_strategy`, `forward_reuse_frame_window`,
-`forward_decode_budget_frames`, `any_seek_window_ms`, `requested_pts`,
+`forward_decode_budget_frames`, `requested_pts`,
 `selected_pts`, `selected_duration_pts`,
 `selected_temporal_extent_source`, and `temporal_approximation`. App/UI
 performance reports may aggregate those fields, but must not reconstruct them
 from app conditionals. This keeps policy bugs diagnosable: for example, a scrub
-sample that reports `BoundedAnyFrame` with a zero `any_seek_window_ms` is a
+sample that reports `BoundedKeyframe` with a zero `forward_decode_budget_frames` is a
 broken media contract, not a UI presentation issue. A deterministic exact-path
-`TemporalMismatch` is retained only for the current Preview generation. One
+`TemporalMismatch` or spent forward-work budget is retained only for the current
+Preview generation. One
 refresh publishes the failed/Unavailable state; subsequent evaluation of the
 same media key does not resubmit identical work, while a new generation remains
 eligible to retry.
@@ -1702,15 +1703,16 @@ Each in-process preview decode session also maintains a session-local,
 incremental keyframe seek index from video packet metadata observed during real
 decode work. The index may bound later seeks to an already-known keyframe
 anchor. When bounded scrub has index evidence, it selects the nearest keyframe,
-seeks toward that timestamp with keyframe-safe backward semantics, and requests
-FFmpeg `NonKey` discard as an optimization. Hardware decoders are not required
-to honor that discard hint: the warm phase accepts the first valid decoded
-frame within the adjacent indexed-GOP radius, preventing a slow-result feedback
-loop from making the same target permanently exhaust a smaller recovery budget.
+seeks toward that timestamp with keyframe-safe backward semantics, and decodes
+normal picture dependencies. Codec-level NonKey discard can hold reordered output
+until the next GOP (observed with native CUDA HEVC). The warm phase accepts the
+first valid decoded frame within the adjacent indexed-GOP radius, preserving the
+bounded request budget without waiting for another keyframe.
 Diagnostics preserve both requested and selected PTS plus
 `temporal_approximation`; presentation policy reports the result as Degraded
-rather than claiming frame accuracy. `AVSEEK_FLAG_ANY` is
-reserved for the unindexed bounded-window fallback. The index must not perform
+rather than claiming frame accuracy. A demux seek without index evidence also
+uses keyframe-safe backward semantics. The forward work limit counts decoded
+frames and submitted packets independently of seek distance. The index must not perform
 a blocking whole-file scan on first frame or
 pretend that unknown GOP structure is known. This is a CPU fallback bridge
 toward a real GOP/keyframe map: future probe-backed indexes and hardware
@@ -3622,7 +3624,7 @@ Interactive scrub uses app-selected adaptive hints rather than a separate decode
 API. The app preview service observes recent scrub seek locality and scrub
 decode latency, then tags `PreviewDecodeRequest` with a
 `PreviewScrubAdaptiveClass`. The media layer preserves the requested frame
-semantics but may tighten bounded-any seek windows and forward-scan budgets for
+semantics but may tighten forward-scan budgets for
 hot or slow scrub regions. This avoids long UI-blocking scrub attempts while
 keeping settled still-frame requests exact. Do not implement scrub speedups by
 silently changing color interpretation or by shrinking decoded media geometry

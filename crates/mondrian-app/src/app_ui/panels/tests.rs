@@ -483,7 +483,7 @@ fn demo_panel_models_cover_primary_editor_surfaces() {
     assert!(!models.timeline.tracks.is_empty());
     let opacity_curve = models
         .inspector
-        .opacity_curve
+        .layer_curve
         .as_ref()
         .expect("selected demo Clip exposes its opacity curve");
     assert_eq!(
@@ -1332,6 +1332,201 @@ fn inspector_parameter_locale_preserves_title_author_keys_and_history() {
 }
 
 #[test]
+fn inspector_title_layout_routes_named_alignment_and_exact_typed_number_transactions() {
+    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+    use mondrian_ui_widgets::{NumberInput, SegmentedButtonGroup};
+
+    fn find(widget: &dyn Widget, label: &str) -> Option<WidgetId> {
+        if widget.accessibility().is_some_and(|node| node.name.as_deref() == Some(label))
+            && widget.as_any().is_some_and(|any| {
+                any.is::<NumberInput<f64>>()
+                    || any.is::<NumberInput<i64>>()
+                    || any.is::<SegmentedButtonGroup>()
+            })
+        {
+            return Some(widget.id());
+        }
+        (0..widget.child_count()).find_map(|index| find(widget.child(index)?, label))
+    }
+
+    let mut sequence = Sequence::new("Title authoring");
+    let track_id = sequence.video_tracks[0].id;
+    let clip = Clip::new_basic_title(
+        "Title",
+        mondrian_core::default_basic_title_font_family(),
+        TimelineTime::ZERO,
+        TimelineTime::ONE,
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.selection.selected_clips =
+        vec![SelectedClipRef { track_id, clip_id, is_video_track: true }];
+    let before = state.active_sequence().unwrap().clone();
+    let localizer = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let model = InspectorPanelModel::from_app_state(&state, &localizer);
+    let mut panel = inspector_panel(&model, &localizer);
+    panel.layout(Rect::new(0.0, 0.0, 374.0, 1000.0));
+    let size_id = find(&panel, "Font size").expect("compact font size");
+    let weight_id = find(&panel, "Font weight").expect("compact exact font weight");
+    let horizontal_id = find(&panel, "Horizontal alignment").expect("horizontal icon group");
+    let vertical_id = find(&panel, "Vertical alignment").expect("vertical icon group");
+    assert_ne!(horizontal_id, vertical_id);
+    let actions = RefCell::new(Vec::new());
+    let dispatch = |action| actions.borrow_mut().push(action);
+    let mut focus = DummyFocus;
+    let mut shortcut = DummyShortcut;
+    let mut tooltip = DummyTooltip;
+    let mut requests = EventRequests::default();
+    let mut ctx = event_ctx(
+        &mut focus,
+        &mut shortcut,
+        &mut tooltip,
+        &mut requests,
+        &dispatch,
+    );
+    {
+        let mut tree = WidgetTreeView::new(&mut panel);
+        let size = tree
+            .get(size_id)
+            .unwrap()
+            .as_any()
+            .unwrap()
+            .downcast_ref::<NumberInput<f64>>()
+            .unwrap();
+        let weight = tree
+            .get(weight_id)
+            .unwrap()
+            .as_any()
+            .unwrap()
+            .downcast_ref::<NumberInput<i64>>()
+            .unwrap();
+        let size_bounds = size.accessibility_bounds().unwrap();
+        let weight_bounds = weight.accessibility_bounds().unwrap();
+        assert!(size_bounds.width > 0.0 && weight_bounds.width > 0.0);
+        assert_eq!(size_bounds.y, weight_bounds.y);
+        assert!(size_bounds.x + size_bounds.width <= weight_bounds.x);
+        assert!(size.range().0 < size.range().1 && weight.range().0 < weight.range().1);
+        let group = tree
+            .get_mut(horizontal_id)
+            .unwrap()
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut::<SegmentedButtonGroup>()
+            .unwrap();
+        let point = group.segment_rect(0).center();
+        group.event(
+            &UiEvent::MouseDown {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        group.event(
+            &UiEvent::MouseUp {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+    }
+    let action = actions.borrow().first().cloned().expect("title author action");
+    state.dispatch_action(action).unwrap();
+    let updated = InspectorPanelModel::from_app_state(&state, &localizer);
+    let horizontal = updated
+        .clip_properties
+        .iter()
+        .find(|property| property.path == mondrian_core::BasicTitle::HORIZONTAL_ALIGN_PATH)
+        .unwrap();
+    assert_eq!(horizontal.value, PropertyValue::Enum("left".to_owned()));
+    assert!(state.undo_timeline().unwrap());
+    assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&before));
+}
+
+#[test]
+fn inspector_title_font_catalog_preserves_unavailable_names_and_routes_exact_family() {
+    use crate::app::preview_title_task::TitleFontCatalogState;
+    use mondrian_ui_widgets::Dropdown;
+
+    fn find_picker(widget: &mut dyn Widget) -> Option<&mut Dropdown> {
+        if widget
+            .accessibility()
+            .is_some_and(|node| node.name.as_deref() == Some("Installed font families"))
+        {
+            return widget.as_any_mut()?.downcast_mut::<Dropdown>();
+        }
+        let index = (0..widget.child_count()).find(|&index| {
+            fn contains(node: &dyn Widget) -> bool {
+                node.accessibility()
+                    .is_some_and(|access| access.name.as_deref() == Some("Installed font families"))
+                    || (0..node.child_count()).any(|i| node.child(i).is_some_and(contains))
+            }
+            widget.child(index).is_some_and(contains)
+        })?;
+        find_picker(widget.child_mut(index)?)
+    }
+
+    let mut sequence = Sequence::new("Font selection");
+    let track_id = sequence.video_tracks[0].id;
+    let clip = Clip::new_basic_title(
+        "Text",
+        "Missing Font",
+        TimelineTime::ZERO,
+        TimelineTime::ONE,
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.selection.selected_clips =
+        vec![SelectedClipRef { track_id, clip_id, is_video_track: true }];
+    let localizer = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut model = InspectorPanelModel::from_app_state(&state, &localizer);
+    let current = model
+        .clip_properties
+        .iter()
+        .find(|p| p.path == mondrian_core::BasicTitle::FONT_FAMILY_PATH)
+        .unwrap();
+    assert_eq!(
+        current.value,
+        PropertyValue::Text("Missing Font".to_owned())
+    );
+    model.title_font_catalog =
+        TitleFontCatalogState::Ready(vec!["Family A".to_owned(), "Family B".to_owned()].into());
+    let mut panel = inspector_panel(&model, &localizer);
+    let picker = find_picker(&mut panel).expect("font catalog picker");
+    assert!(picker.is_enabled());
+    assert_eq!(picker.items().len(), 2);
+    assert!(picker.items().iter().all(|item| item.checked == Some(false)));
+    let first = &picker.items()[0];
+    let action = first.action().cloned().expect("stable family action");
+    state.dispatch_action(action).unwrap();
+    let updated = InspectorPanelModel::from_app_state(&state, &localizer);
+    let current = updated
+        .clip_properties
+        .iter()
+        .find(|p| p.path == mondrian_core::BasicTitle::FONT_FAMILY_PATH)
+        .unwrap();
+    assert_eq!(current.value, PropertyValue::Text(first.label.clone()));
+    assert!(state.undo_timeline().unwrap());
+    let restored = InspectorPanelModel::from_app_state(&state, &localizer);
+    let current = restored
+        .clip_properties
+        .iter()
+        .find(|p| p.path == mondrian_core::BasicTitle::FONT_FAMILY_PATH)
+        .unwrap();
+    assert_eq!(
+        current.value,
+        PropertyValue::Text("Missing Font".to_owned())
+    );
+}
+
+#[test]
 fn inspector_model_exposes_basic_title_properties_in_canonical_order() {
     let mut sequence = Sequence::new("Inspector Basic Title");
     let track_id = sequence.video_tracks[0].id;
@@ -1394,10 +1589,22 @@ fn dock_tabs_project_locale_without_changing_panel_identity() {
             None,
             None,
             Some(localizer),
+            LayerCurveChannel::default(),
         )
     };
     let english_models = models_for(&english);
     let chinese_models = models_for(&chinese);
+    for (models, locale) in [(&english_models, &english), (&chinese_models, &chinese)] {
+        assert_eq!(models.assets.rename_label, locale.text("asset-rename"));
+        assert_eq!(
+            models.effects.empty_state_copy[0],
+            locale.text("effect-empty")
+        );
+        assert_eq!(
+            models.effects.empty_state_copy[1],
+            locale.text("effect-no-results")
+        );
+    }
     assert_eq!(english_models.panel_title(PanelKind::Viewer), "Viewer");
     assert_eq!(
         english_models.panel_title(PanelKind::Inspector),
@@ -1660,7 +1867,7 @@ fn app_state_models_are_safe_without_an_open_project() {
     );
     assert!(!models.inspector.is_editable);
     assert_eq!(models.inspector.edit_disabled_reason, None);
-    assert_eq!(models.inspector.opacity, 100.0);
+    assert!(models.inspector.layer.is_none());
     assert!(models.inspector.effects.is_empty());
     assert!(models.export.sequences.is_empty());
     assert!(!models.export.can_enqueue());
@@ -2452,11 +2659,12 @@ fn export_panel_formats_structured_queue_status_and_diagnostics() {
         .replace(['\u{2068}', '\u{2069}'], "");
     assert!(color_diagnostics.contains("metadata 1 / overrides 1 / policy 0 / data 0 / rejected 0"));
     assert!(color_diagnostics.contains("assets 2 / issues warn 2 missing-cicp 1 decoder 1"));
-    assert!(color_diagnostics.contains("Color: Failed"));
+    assert!(color_diagnostics.contains("Color path checks: Warning"));
+    assert!(color_diagnostics.contains("GPU scheduling checks: Failed"));
     let chinese = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
     let chinese_diagnostics = export_job_color_diagnostics_label(diagnostics, &chinese)
         .expect("Chinese diagnostic summary");
-    assert!(chinese_diagnostics.contains("色彩："));
+    assert!(chinese_diagnostics.contains("色彩路径核查："));
     assert!(chinese_diagnostics.contains("失败"));
     assert!(chinese_diagnostics.contains("asset_color_diagnostics_warning"));
 
@@ -2464,6 +2672,33 @@ fn export_panel_formats_structured_queue_status_and_diagnostics() {
     assert!(color_diagnostics.contains("export_gpu_color_stage_blocked"));
     assert!(color_diagnostics.contains("actions inspect_asset_color_warning_evidence"));
     assert!(color_diagnostics.contains("GPU blockers shader 0, resource 0, wrapper 0, pipeline 1"));
+
+    let mut transferred = ExportJobColorDiagnostics::default();
+    transferred.record_frame_diagnostics(
+        Default::default(),
+        mondrian_renderer::color::RenderColorStageDiagnostics {
+            total_stages: 3,
+            gpu_color_stages: 1,
+            upload_stages: 1,
+            readback_stages: 1,
+            ..Default::default()
+        },
+        mondrian_renderer::TimelineCompositeDiagnostics {
+            elements: 1,
+            float_linear_composites: 1,
+            ..Default::default()
+        },
+    );
+    let transferred_label = export_job_color_diagnostics_label(transferred, &localizer)
+        .expect("transfer-only diagnostics")
+        .replace(['\u{2068}', '\u{2069}'], "");
+    assert!(transferred_label.contains("Color path checks: Passed"));
+    assert!(transferred_label.contains("GPU scheduling checks: Failed"));
+    assert!(transferred_label.contains("export_transfer_stage_present"));
+    assert_eq!(
+        transferred.health_report("qualification").unwrap().verdict,
+        mondrian_export::ExportColorHealthVerdict::Fail
+    );
 
     let broadcast_qc = export_job_broadcast_qc_label(
         Some(&mondrian_broadcast::BroadcastQcReport {
@@ -2515,6 +2750,91 @@ fn app_ui_content_factory_covers_every_panel_kind() {
 }
 
 #[test]
+fn source_frame_feedback_updates_existing_number_and_slider_controls() {
+    let mut model = AppUiPanelModels::demo().viewer;
+    model.source = Some(ViewerSourceModel {
+        id: SequenceId::new(),
+        frame: 0,
+        last_frame: 100,
+        available: true,
+        in_label: "0".to_owned(),
+        out_label: "100".to_owned(),
+        target_names: Vec::new(),
+        insert_enabled: false,
+        overwrite_enabled: false,
+    });
+    let source = model.source.as_ref().unwrap();
+    let frame_key = source.frame_control_key();
+    let scrub_key = source.scrub_control_key();
+    let mut widget = viewer_panel_content(&model, AppUiLocale::EnUs);
+    fn number(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, i64)> {
+        if let Some(input) = root.as_any().and_then(|any| any.downcast_ref::<NumberInput<i64>>())
+            && input.control_inspection_key() == Some(key)
+        {
+            return Some((input.id(), input.committed_value()));
+        }
+        (0..root.child_count()).find_map(|i| number(root.child(i)?, key))
+    }
+    fn slider(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, f32)> {
+        if let Some(slider) = root.as_any().and_then(|any| any.downcast_ref::<Slider>())
+            && slider.control_inspection_state().is_some_and(|state| state.key == key)
+        {
+            return Some((slider.id(), slider.value()));
+        }
+        (0..root.child_count()).find_map(|i| slider(root.child(i)?, key))
+    }
+    let (number_id, value) = number(&*widget, &frame_key).unwrap();
+    let (slider_id, ratio) = slider(&*widget, &scrub_key).unwrap();
+    assert_eq!((value, ratio), (0, 0.0));
+    model.source.as_mut().unwrap().frame = 63;
+    assert!(crate::app_ui::shell::update_viewer_widgets(
+        &mut *widget,
+        &model
+    ));
+    assert_eq!(number(&*widget, &frame_key), Some((number_id, 63)));
+    assert_eq!(slider(&*widget, &scrub_key), Some((slider_id, 0.63)));
+}
+
+#[test]
+fn source_viewer_uses_remaining_panel_height_and_full_width() {
+    let mut model = AppUiPanelModels::demo().viewer;
+    model.source = Some(ViewerSourceModel {
+        id: SequenceId::new(),
+        frame: 0,
+        last_frame: 100,
+        available: true,
+        in_label: "0".to_owned(),
+        out_label: "100".to_owned(),
+        target_names: Vec::new(),
+        insert_enabled: false,
+        overwrite_enabled: false,
+    });
+    for locale in [AppUiLocale::EnUs, AppUiLocale::ZhCn] {
+        let mut panel = viewer_panel_content(&model, locale);
+        for height in [300.0, 560.0] {
+            let bounds = Rect::new(20.0, 40.0, 800.0, height);
+            panel.layout(bounds);
+            let viewer = panel.child(1).unwrap().accessibility_bounds().unwrap();
+            assert_eq!(viewer.x, bounds.x);
+            assert_eq!(viewer.width, bounds.width);
+            assert!(viewer.height > 0.0 && viewer.y > bounds.y);
+            assert!((viewer.y + viewer.height - bounds.y - bounds.height).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn normalized_source_scrub_selects_bounded_integer_frames_for_long_media() {
+    for last in [0, 1, i64::from(u32::MAX), i64::MAX] {
+        assert_eq!(source_frame_at_scrub_ratio(last, 0.0), 0);
+        assert_eq!(source_frame_at_scrub_ratio(last, 1.0), last);
+        let lower = source_frame_at_scrub_ratio(last, 0.3);
+        let upper = source_frame_at_scrub_ratio(last, 0.7);
+        assert!(0 <= lower && lower <= upper && upper <= last);
+    }
+}
+
+#[test]
 fn demo_timeline_model_has_valid_frame_ranges() {
     let model = demo_timeline_model();
     let mut max_end = 0;
@@ -2529,6 +2849,86 @@ fn demo_timeline_model_has_valid_frame_ranges() {
 
     assert!(model.playhead_frame >= 0);
     assert!(model.playhead_frame <= max_end);
+}
+
+#[test]
+fn empty_assets_panel_activates_import_for_its_current_folder() {
+    let folder = Some("rushes".to_owned());
+    let model = AssetGridModel::new("Assets", Vec::new())
+        .with_filter_placeholder("Search")
+        .accepts_file_drop(true)
+        .with_current_folder_id(folder.clone());
+    let mut grid = asset_grid(&model);
+    let bounds = Rect::new(0.0, 0.0, 360.0, 240.0);
+    grid.layout(bounds);
+    let actions = RefCell::new(Vec::<Action>::new());
+    let dispatch = |action| actions.borrow_mut().push(action);
+    let mut focus = DummyFocus;
+    let mut shortcut = DummyShortcut;
+    let mut tooltip = DummyTooltip;
+    let mut requests = EventRequests::default();
+    let mut ctx = event_ctx(
+        &mut focus,
+        &mut shortcut,
+        &mut tooltip,
+        &mut requests,
+        &dispatch,
+    );
+    let position = bounds.center();
+    let down = UiEvent::MouseDown {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+    };
+    let up = UiEvent::MouseUp {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+    };
+    grid.event(&down, &mut ctx);
+    grid.event(&up, &mut ctx);
+    assert!(
+        actions.borrow().is_empty(),
+        "single click only focuses the browser"
+    );
+    grid.event(&down, &mut ctx);
+    grid.event(&up, &mut ctx);
+    let expected = app_shell_import_media_dialog_action_with_target(ImportMediaDialogPayload {
+        folder_id: folder,
+    });
+    assert_eq!(actions.borrow().as_slice(), std::slice::from_ref(&expected));
+    grid.event(
+        &UiEvent::FocusGained { source: mondrian_ui_core::FocusSource::Keyboard },
+        &mut ctx,
+    );
+    grid.event(
+        &UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+        &mut ctx,
+    );
+    assert_eq!(actions.borrow().as_slice(), &[expected.clone(), expected]);
+
+    let model = AssetGridModel::new(
+        "Assets",
+        vec![AssetGridItem::new(
+            "media",
+            "Media",
+            current_theme().colors.media_video,
+        )],
+    )
+    .with_filter_placeholder("Search")
+    .accepts_file_drop(true);
+    let mut filtered = asset_grid(&model);
+    filtered.set_filter_query("no matching item");
+    filtered.layout(bounds);
+    filtered.event(&down, &mut ctx);
+    filtered.event(&up, &mut ctx);
+    filtered.event(&down, &mut ctx);
+    filtered.event(&up, &mut ctx);
+    assert_eq!(
+        actions.borrow().len(),
+        2,
+        "filtered results must never open import"
+    );
 }
 
 #[test]
@@ -2918,7 +3318,15 @@ fn assets_panel_file_card_context_menu_dispatches_interpret_first() {
     std::fs::write(&path, b"fixture").expect("write media");
     let asset = test_video_asset(path.clone());
     let asset_id = asset.id;
-    let item = asset_grid_item_from_asset(asset, None, false, None, None);
+    let item = asset_grid_item_from_asset(
+        asset,
+        None,
+        false,
+        true,
+        ProxyGenerationPresentation::Idle,
+        None,
+        None,
+    );
     let model = AssetGridModel::new("Assets", vec![item]);
     let mut grid = asset_grid(&model);
     grid.layout(Rect::new(0.0, 0.0, 360.0, 240.0));
@@ -3037,6 +3445,17 @@ fn assets_panel_inline_rename_dispatches_asset_rename_action() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+struct ObservedAssetSource(crate::app::thumbnail_service::AssetFileStatus);
+
+impl AssetThumbnailSource for ObservedAssetSource {
+    fn source_status(&self, _: &AssetRecord) -> crate::app::thumbnail_service::AssetFileStatus {
+        self.0.clone()
+    }
+    fn thumbnail_for_asset(&self, _: &AssetRecord) -> AssetThumbnailState {
+        AssetThumbnailState::Unavailable
+    }
+}
+
 #[test]
 fn assets_panel_offline_file_card_context_menu_includes_relink() {
     let root = unique_temp_dir("asset-panel-offline-context-menu");
@@ -3050,16 +3469,26 @@ fn assets_panel_offline_file_card_context_menu_includes_relink() {
         engine: mondrian_core::ColorEngine::mondrian_standard(),
         working_color_space: WorkingColorSpace::LinearP3D65,
     };
-    let item = asset_grid_item_from_asset(asset, None, false, Some(&input_pipeline), None);
+    let source = ObservedAssetSource(crate::app::thumbnail_service::AssetFileStatus::Missing);
+    let item = asset_grid_item_from_asset(
+        asset,
+        Some(&source),
+        false,
+        true,
+        ProxyGenerationPresentation::Idle,
+        Some(&input_pipeline),
+        None,
+    );
 
     assert_eq!(badge_labels(&item), ["视频", "离线"]);
     assert_eq!(item.badges[1].tone, AssetGridBadgeTone::Warning);
-    assert_eq!(item.context_menu_items.len(), 5);
+    assert_eq!(item.context_menu_items.len(), 6);
     assert_eq!(item.context_menu_items[0].label, "解释素材...");
     assert_eq!(item.context_menu_items[1].label, "在文件管理器中显示");
     assert_eq!(item.context_menu_items[2].label, "重新链接媒体...");
-    assert!(item.context_menu_items[3].is_separator());
-    assert_eq!(item.context_menu_items[4].label, "删除素材");
+    assert_eq!(item.context_menu_items[3].label, "启用代理模式");
+    assert!(item.context_menu_items[4].is_separator());
+    assert_eq!(item.context_menu_items[5].label, "删除素材");
     let Action::Custom { namespace, name, payload } =
         item.context_menu_items[2].action().expect("relink shell action")
     else {
@@ -3096,6 +3525,193 @@ fn assets_panel_offline_file_card_context_menu_includes_relink() {
 }
 
 #[test]
+fn assets_panel_proxy_ready_badge_requires_completed_observation() {
+    use crate::app::thumbnail_service::{AssetFileStatus, AssetProxyStatus};
+    struct Source(AssetProxyStatus);
+    impl AssetThumbnailSource for Source {
+        fn source_status(&self, _: &AssetRecord) -> AssetFileStatus {
+            AssetFileStatus::Unobserved
+        }
+        fn proxy_status(&self, _: &AssetRecord) -> AssetProxyStatus {
+            self.0.clone()
+        }
+        fn thumbnail_for_asset(&self, _: &AssetRecord) -> AssetThumbnailState {
+            AssetThumbnailState::Unavailable
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("source.mov");
+    std::fs::write(&path, b"asset grid projection fixture").unwrap();
+    let asset = test_video_asset(path);
+    for (status, label, tone) in [
+        (
+            AssetProxyStatus::Checking,
+            "代理模式",
+            AssetGridBadgeTone::Accent,
+        ),
+        (
+            AssetProxyStatus::Ready,
+            "代理就绪",
+            AssetGridBadgeTone::Success,
+        ),
+        (
+            AssetProxyStatus::Missing,
+            "代理未生成",
+            AssetGridBadgeTone::Warning,
+        ),
+        (
+            AssetProxyStatus::Stale,
+            "代理已过期",
+            AssetGridBadgeTone::Warning,
+        ),
+        (
+            AssetProxyStatus::Unavailable("invalid contract".into()),
+            "代理不可用",
+            AssetGridBadgeTone::Warning,
+        ),
+    ] {
+        let source = Source(status);
+        let item = asset_grid_item_from_asset(
+            asset.clone(),
+            Some(&source),
+            true,
+            true,
+            ProxyGenerationPresentation::Idle,
+            None,
+            None,
+        );
+        assert_eq!(badge_labels(&item), ["视频", label]);
+        assert_eq!(item.badges[1].tone, tone);
+        let disabled = asset_grid_item_from_asset(
+            asset.clone(),
+            Some(&source),
+            false,
+            true,
+            ProxyGenerationPresentation::Idle,
+            None,
+            None,
+        );
+        assert_eq!(badge_labels(&disabled), ["视频"]);
+    }
+}
+
+#[test]
+fn assets_panel_generation_phase_and_failure_are_distinct_from_artifact_readiness() {
+    use crate::app::thumbnail_service::{AssetFileStatus, AssetProxyStatus};
+    struct Source(mondrian_media::MediaFileFingerprint, AssetProxyStatus);
+    impl AssetThumbnailSource for Source {
+        fn source_status(&self, _: &AssetRecord) -> AssetFileStatus {
+            AssetFileStatus::Present(self.0)
+        }
+        fn proxy_status(&self, _: &AssetRecord) -> AssetProxyStatus {
+            self.1.clone()
+        }
+        fn thumbnail_for_asset(&self, _: &AssetRecord) -> AssetThumbnailState {
+            AssetThumbnailState::Unavailable
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("shot.mov");
+    std::fs::write(&path, b"source revision fixture").unwrap();
+    let asset = test_video_asset(path.clone());
+    let source = Source(
+        mondrian_media::MediaFileFingerprint::capture(&path),
+        AssetProxyStatus::Missing,
+    );
+    let retry_possible = |item: &AssetGridItem| {
+        item.context_menu_items.iter().any(|entry| entry.label == "重新生成代理")
+    };
+    for (generation, label, retry, tone) in [
+        (
+            ProxyGenerationPresentation::Queued,
+            "代理排队中",
+            false,
+            AssetGridBadgeTone::Accent,
+        ),
+        (
+            ProxyGenerationPresentation::Running,
+            "代理生成中",
+            false,
+            AssetGridBadgeTone::Accent,
+        ),
+        (
+            ProxyGenerationPresentation::Yielding,
+            "代理暂停中",
+            false,
+            AssetGridBadgeTone::Accent,
+        ),
+        (
+            ProxyGenerationPresentation::Failed("transcode error".into()),
+            "代理生成失败",
+            true,
+            AssetGridBadgeTone::Error,
+        ),
+        (
+            ProxyGenerationPresentation::Idle,
+            "代理未生成",
+            true,
+            AssetGridBadgeTone::Warning,
+        ),
+    ] {
+        let item = asset_grid_item_from_asset(
+            asset.clone(),
+            Some(&source),
+            true,
+            true,
+            generation.clone(),
+            None,
+            None,
+        );
+        assert_eq!(badge_labels(&item), ["视频", label]);
+        assert_eq!(item.badges[1].tone, tone);
+        assert_eq!(retry_possible(&item), retry);
+        if let ProxyGenerationPresentation::Failed(detail) = generation {
+            assert_eq!(item.detail.as_deref(), Some(detail.as_str()));
+        }
+    }
+    let ready = Source(source.0, AssetProxyStatus::Ready);
+    let suspended = asset_grid_item_from_asset(
+        asset.clone(),
+        Some(&ready),
+        true,
+        false,
+        ProxyGenerationPresentation::Idle,
+        None,
+        None,
+    );
+    assert_eq!(badge_labels(&suspended), ["视频", "项目已关闭代理"]);
+    assert!(!retry_possible(&suspended));
+    assert!(suspended
+        .context_menu_items
+        .iter()
+        .any(|entry| entry.label == "关闭代理模式" && entry.enabled));
+    let inactive = asset_grid_item_from_asset(
+        asset.clone(),
+        Some(&ready),
+        false,
+        false,
+        ProxyGenerationPresentation::Idle,
+        None,
+        None,
+    );
+    assert!(inactive
+        .context_menu_items
+        .iter()
+        .any(|entry| entry.label == "启用代理模式" && !entry.enabled));
+    let item = asset_grid_item_from_asset(
+        asset,
+        Some(&ready),
+        true,
+        true,
+        ProxyGenerationPresentation::Running,
+        None,
+        None,
+    );
+    assert_eq!(badge_labels(&item), ["视频", "代理就绪"]);
+    assert!(!retry_possible(&item));
+}
+
+#[test]
 fn assets_panel_online_video_card_context_menu_toggles_proxy_mode() {
     let root = unique_temp_dir("asset-panel-proxy-menu");
     std::fs::create_dir_all(&root).expect("create temp root");
@@ -3103,16 +3719,28 @@ fn assets_panel_online_video_card_context_menu_toggles_proxy_mode() {
     std::fs::write(&media_path, b"not decoded in this view-model test").expect("write media");
     let asset = test_video_asset(media_path.clone());
     let asset_id = asset.id;
-    let item = asset_grid_item_from_asset(asset.clone(), None, false, None, None);
+    let source = ObservedAssetSource(crate::app::thumbnail_service::AssetFileStatus::Present(
+        mondrian_media::MediaFileFingerprint::capture(&media_path),
+    ));
+    let item = asset_grid_item_from_asset(
+        asset.clone(),
+        Some(&source),
+        false,
+        true,
+        ProxyGenerationPresentation::Idle,
+        None,
+        None,
+    );
 
     assert_eq!(badge_labels(&item), ["视频"]);
-    assert_eq!(item.context_menu_items.len(), 5);
+    assert_eq!(item.context_menu_items.len(), 6);
     assert_eq!(item.context_menu_items[0].label, "解释素材...");
     assert_eq!(item.context_menu_items[1].label, "在文件管理器中显示");
-    assert_eq!(item.context_menu_items[2].label, "启用代理模式");
-    assert!(item.context_menu_items[3].is_separator());
+    assert_eq!(item.context_menu_items[2].label, "重新链接媒体...");
+    assert_eq!(item.context_menu_items[3].label, "启用代理模式");
+    assert!(item.context_menu_items[4].is_separator());
     let Action::Custom { namespace, name, payload } =
-        item.context_menu_items[2].action().expect("proxy mode action")
+        item.context_menu_items[3].action().expect("proxy mode action")
     else {
         panic!("expected proxy mode custom action");
     };
@@ -3123,12 +3751,20 @@ fn assets_panel_online_video_card_context_menu_toggles_proxy_mode() {
     assert_eq!(payload.asset_id, asset_id);
     assert!(payload.enabled);
 
-    let proxied = asset_grid_item_from_asset(asset, None, true, None, None);
-    assert_eq!(badge_labels(&proxied), ["视频", "代理"]);
-    assert_eq!(proxied.badges[1].tone, AssetGridBadgeTone::Success);
-    assert_eq!(proxied.context_menu_items[2].label, "关闭代理模式");
+    let proxied = asset_grid_item_from_asset(
+        asset,
+        Some(&source),
+        true,
+        true,
+        ProxyGenerationPresentation::Idle,
+        None,
+        None,
+    );
+    assert_eq!(badge_labels(&proxied), ["视频", "代理模式"]);
+    assert_eq!(proxied.badges[1].tone, AssetGridBadgeTone::Accent);
+    assert_eq!(proxied.context_menu_items[3].label, "关闭代理模式");
     let Action::Custom { payload, .. } =
-        proxied.context_menu_items[2].action().expect("proxy mode action")
+        proxied.context_menu_items[3].action().expect("proxy mode action")
     else {
         panic!("expected proxy mode custom action");
     };
@@ -3422,6 +4058,58 @@ fn timeline_model_rejects_stale_clip_refs() {
             old_duration_frames: 24,
             new_start_frame: 4,
             new_duration_frames: 20,
+        })
+        .is_none());
+}
+
+#[test]
+fn precision_panel_maps_all_captured_view_refs_on_original_grid() {
+    let mut sequence = Sequence::new("precision mapping");
+    let tb = sequence.time_base();
+    let track_id = sequence.video_tracks[0].id;
+    let clips = [0, 20].map(|frame| {
+        Clip::new(
+            AssetId::new(),
+            TimelineTime::from_frame_position(FramePosition::new(frame, tb)).unwrap(),
+            TimelineTime::from_frame_position(FramePosition::new(20, tb)).unwrap(),
+        )
+        .unwrap()
+    });
+    let ids = clips.each_ref().map(|clip| clip.id);
+    for clip in clips {
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+    }
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    let model = TimelinePanelModel::from_app_state(&state);
+    let track_index = model.track_refs.iter().position(|track| track.track_id == track_id).unwrap();
+    let refs = [0, 1].map(|clip_index| TimelineClipRef { track_index, clip_index });
+    let action = model
+        .precision_edit_action(WidgetTimelinePrecisionEdit::Slide {
+            clips: refs.to_vec(),
+            delta_frames: -2,
+        })
+        .expect("mapped stable proposal");
+    let Some(ProductAction::Timeline(TimelineProductAction::PrecisionEdit(payload))) =
+        ProductAction::decode_external(&action).unwrap()
+    else {
+        panic!("wrong precision action");
+    };
+    assert_eq!(payload.scope, TimelineEditScope::capture(&state).unwrap());
+    assert_eq!(
+        payload.edit,
+        TimelinePrecisionEdit::Slide {
+            clip_ids: ids.to_vec(),
+            delta: FramePosition::new(-2, tb),
+        }
+    );
+    assert!(model
+        .precision_edit_action(WidgetTimelinePrecisionEdit::Slip {
+            clips: vec![
+                refs[0],
+                TimelineClipRef { track_index, clip_index: usize::MAX }
+            ],
+            delta_frames: 1,
         })
         .is_none());
 }
@@ -3902,6 +4590,31 @@ fn timeline_panel_context_menu_add_track_emits_typed_timeline_actions() {
 }
 
 #[test]
+fn layer_numeric_projection_preserves_author_bits_with_compact_display_units() {
+    assert_eq!(super::compact_layer_value(0.6, 100.0), 60.0);
+    assert_eq!(super::compact_layer_value(0.84, 100.0), 84.0);
+    assert_eq!(super::compact_layer_value(0.1, 1.0), 0.1);
+    for value in [
+        -0.0_f32,
+        0.0,
+        0.1,
+        0.6,
+        0.84,
+        1.25,
+        -2.5,
+        f32::from_bits(0x3f800003),
+        f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+    ] {
+        for scale in [1.0, 100.0] {
+            let projected = super::compact_layer_value(value, scale);
+            assert_eq!(((projected / scale) as f32).to_bits(), value.to_bits());
+        }
+    }
+}
+
+#[test]
 fn timeline_panel_track_header_drag_emits_typed_move_track_action() {
     let model = demo_timeline_model();
     let moved = model.track_identity(TimelineTrackRef { track_index: 1 }).expect("track");
@@ -3910,6 +4623,12 @@ fn timeline_panel_track_header_drag_emits_typed_move_track_action() {
     let dispatch = |action| actions.borrow_mut().push(action);
     let mut panel = timeline_panel(&model, &Localizer::new(AppUiLocale::ZhCn).expect("catalog"));
     panel.layout(mondrian_ui_core::types::Rect::new(0.0, 0.0, 520.0, 220.0));
+
+    let spacing = &current_theme().spacing;
+    let track_top = spacing.timeline_toolbar_height + spacing.timeline_ruler_height;
+    let track_height = panel.track_height();
+    let drag_from = Point::new(12.0, track_top + track_height * 1.5);
+    let drag_to = Point::new(12.0, track_top + track_height * 0.75);
 
     let mut focus = DummyFocus;
     let mut shortcut = DummyShortcut;
@@ -3925,22 +4644,19 @@ fn timeline_panel_track_header_drag_emits_typed_move_track_action() {
 
     panel.event(
         &UiEvent::MouseDown {
-            position: timeline_content_point(12.0, 105.0),
+            position: drag_from,
             button: MouseButton::Left,
             modifiers: Modifiers::none(),
         },
         &mut ctx,
     );
     panel.event(
-        &UiEvent::MouseMove {
-            position: timeline_content_point(12.0, 55.0),
-            modifiers: Modifiers::none(),
-        },
+        &UiEvent::MouseMove { position: drag_to, modifiers: Modifiers::none() },
         &mut ctx,
     );
     panel.event(
         &UiEvent::MouseUp {
-            position: timeline_content_point(12.0, 55.0),
+            position: drag_to,
             button: MouseButton::Left,
             modifiers: Modifiers::none(),
         },
@@ -4483,6 +5199,34 @@ fn timeline_edit_command_mapping_emits_selection_trim_and_enable_actions() {
         ))
     );
 
+    for delta_frames in [-1, 1] {
+        let slip = timeline_edit_command_action(
+            &model,
+            TimelineEditCommand::SlipSelection { delta_frames },
+        )
+        .expect("slip action");
+        assert_eq!(
+            ProductAction::decode_external(&slip).unwrap().unwrap(),
+            ProductAction::Timeline(TimelineProductAction::EditSelection(
+                TimelineSelectionEdit::SlipClipsByFrames { delta_frames }
+            ))
+        );
+    }
+
+    for delta_frames in [-1, 1] {
+        let slide = timeline_edit_command_action(
+            &model,
+            TimelineEditCommand::SlideSelection { delta_frames },
+        )
+        .expect("slide action");
+        assert_eq!(
+            ProductAction::decode_external(&slide).unwrap().unwrap(),
+            ProductAction::Timeline(TimelineProductAction::EditSelection(
+                TimelineSelectionEdit::SlideClipsByFrames { delta_frames }
+            ))
+        );
+    }
+
     let disable_action =
         timeline_edit_command_action(&model, TimelineEditCommand::DisableSelection)
             .expect("selected enabled action");
@@ -4633,11 +5377,14 @@ fn app_state_models_map_sequence_selection_and_basic_inspector_values() {
     assert!(models.inspector.is_editable);
     assert_eq!(models.inspector.edit_disabled_reason, None);
     assert!(!models.inspector.enabled);
-    assert_eq!(models.inspector.opacity, 100.0);
+    assert_eq!(
+        models.inspector.layer.as_ref().unwrap().opacity_percent,
+        100.0
+    );
     assert_eq!(
         models
             .inspector
-            .opacity_curve
+            .layer_curve
             .as_ref()
             .expect("opacity curve")
             .keys
@@ -4653,13 +5400,22 @@ fn app_state_models_map_sequence_selection_and_basic_inspector_values() {
     assert_eq!(playing_models.viewer.status_tone, ViewerStatusTone::Accent);
     assert!(playing_models.viewer.playing);
     assert_eq!(models.inspector.tint.to_rgba8(), color.to_rgba8());
-    assert_eq!(models.inspector.position_x, 192.0);
-    assert_eq!(models.inspector.position_y, 108.0);
-    assert_eq!(models.inspector.scale_x_percent, 125.0);
-    assert_eq!(models.inspector.scale_y_percent, 75.0);
-    assert_eq!(models.inspector.anchor_x, 320.0);
-    assert_eq!(models.inspector.anchor_y, 180.0);
-    assert_eq!(models.inspector.rotation_degrees, 15.0);
+    assert_eq!(models.inspector.layer.as_ref().unwrap().position[0], 192.0);
+    assert_eq!(models.inspector.layer.as_ref().unwrap().position[1], 108.0);
+    assert_eq!(
+        models.inspector.layer.as_ref().unwrap().scale_percent[0],
+        125.0
+    );
+    assert_eq!(
+        models.inspector.layer.as_ref().unwrap().scale_percent[1],
+        75.0
+    );
+    assert_eq!(models.inspector.layer.as_ref().unwrap().anchor[0], 320.0);
+    assert_eq!(models.inspector.layer.as_ref().unwrap().anchor[1], 180.0);
+    assert_eq!(
+        models.inspector.layer.as_ref().unwrap().rotation_degrees,
+        15.0
+    );
     assert_eq!(models.inspector.in_frame, 4.0);
     assert_eq!(models.inspector.out_frame, 22.0);
     assert_eq!(models.inspector.max_frame, 22.0);
@@ -5042,6 +5798,7 @@ fn app_state_models_surface_viewer_color_rejection() {
             None,
             Some(&RejectedPreview),
             Some(&english),
+            LayerCurveChannel::default(),
         );
     assert_eq!(localized.viewer.status, "Color interpretation rejected");
     assert_eq!(localized.viewer.fit_label, "Fit");
@@ -5263,7 +6020,7 @@ fn app_state_models_read_opacity_keyframes_as_curve_points() {
 
     let models = AppUiPanelModels::from_app_state(&state);
 
-    let opacity_curve = models.inspector.opacity_curve.expect("opacity curve");
+    let opacity_curve = models.inspector.layer_curve.expect("opacity curve");
     assert_eq!(
         opacity_curve.keys.iter().map(|key| key.point).collect::<Vec<_>>(),
         vec![
@@ -5274,6 +6031,30 @@ fn app_state_models_read_opacity_keyframes_as_curve_points() {
     );
     assert!(opacity_curve.keys.iter().all(|key| key.keyframe_id.is_some()));
     assert_eq!(opacity_curve.display_points.len(), 129);
+}
+
+#[test]
+fn flat_layer_curve_uses_project_extent_for_initial_value_view() {
+    let sequence = Sequence::new("Layer curve view");
+    let clip = Clip::new_solid_color(
+        AssetId::new(),
+        Color::WHITE,
+        TimelineTime::ZERO,
+        TimelineTime::ONE,
+    )
+    .unwrap();
+    let resolution = sequence.settings.resolution;
+    let graph = LayerCurveChannel::PositionY
+        .project(&clip, sequence.time_base(), TimelineTime::ZERO, resolution)
+        .unwrap();
+    assert_eq!(graph.channel_index, 1);
+    let value = graph.display_points[0].y;
+    let visible = graph.value_axis.soft_range();
+    let half_height = f64::from(resolution.height) / 2.0;
+    assert!(visible.min <= value - half_height);
+    assert!(visible.max >= value + half_height);
+    let hard = graph.value_axis.hard_range();
+    assert!((hard.min..=hard.max).contains(&value));
 }
 
 #[test]
@@ -5301,7 +6082,7 @@ fn app_state_models_synthesize_opacity_curve_endpoints_from_evaluated_values() {
 
     let models = AppUiPanelModels::from_app_state(&state);
 
-    let opacity_curve = models.inspector.opacity_curve.expect("opacity curve");
+    let opacity_curve = models.inspector.layer_curve.expect("opacity curve");
     assert_eq!(
         opacity_curve.keys.iter().map(|key| key.point).collect::<Vec<_>>(),
         vec![
@@ -5544,7 +6325,7 @@ fn asset_browser_locale_changes_copy_without_changing_folder_or_asset_actions() 
         Some(&library),
         None,
         None,
-        None,
+        AssetProxyProjection::Intent(None),
         None,
         Some(&english),
     );
@@ -5552,14 +6333,14 @@ fn asset_browser_locale_changes_copy_without_changing_folder_or_asset_actions() 
         Some(&library),
         None,
         None,
-        None,
+        AssetProxyProjection::Intent(None),
         None,
         Some(&chinese),
     );
     assert_eq!(english_root.subtitle, "Project library");
     assert_eq!(
         english_root.empty_state_copy[0],
-        "Drop media here to start editing"
+        "Double-click to import media"
     );
     assert_eq!(chinese_root.empty_state_copy[2], "没有匹配的素材");
     assert_eq!(
@@ -5601,7 +6382,7 @@ fn asset_browser_locale_changes_copy_without_changing_folder_or_asset_actions() 
         Some(&library),
         Some(&folder_id),
         None,
-        None,
+        AssetProxyProjection::Intent(None),
         None,
         Some(&english),
     );
@@ -5609,7 +6390,7 @@ fn asset_browser_locale_changes_copy_without_changing_folder_or_asset_actions() 
         Some(&library),
         Some(&folder_id),
         None,
-        None,
+        AssetProxyProjection::Intent(None),
         None,
         Some(&chinese),
     );
@@ -6545,6 +7326,7 @@ fn inspector_qualifier_sample_editor_preserves_typed_stable_address_and_validity
         step: None,
         can_reset: true,
         is_animatable: false,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -6738,6 +7520,7 @@ fn inspector_effect_curve_editor_dispatches_structured_curve_value() {
         step: None,
         can_reset: true,
         is_animatable: false,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -6868,6 +7651,7 @@ fn inspector_effect_vec3_property_widget_dispatches_component_change() {
         step: Some(0.01),
         can_reset: true,
         is_animatable: true,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -7092,6 +7876,7 @@ fn inspector_vector_slider_uses_its_own_channel_contract() {
         step: Some(0.01),
         can_reset: true,
         is_animatable: true,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -7453,6 +8238,7 @@ fn precise_inspector_entry_commits_and_undoes_exact_integer_and_double_values() 
             step: (name == "double").then_some(0.1),
             can_reset: true,
             is_animatable: true,
+            keyframe_state: None,
             numeric_curve: None,
             parametric_selection: Default::default(),
             parametric_channel_labels: None,
@@ -7570,6 +8356,7 @@ fn inspector_effect_float_property_text_input_preserves_value_between_steps() {
         step: Some(0.25),
         can_reset: true,
         is_animatable: true,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -7678,6 +8465,7 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         step: Some(0.1),
         can_reset: true,
         is_animatable: true,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -7789,6 +8577,7 @@ fn inspector_effect_float_property_keyboard_nudge_sanitizes_descriptor_bounds() 
         step: Some(0.25),
         can_reset: true,
         is_animatable: true,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -7886,6 +8675,7 @@ fn inspector_effect_int_property_number_input_defaults_to_unit_step() {
         step: None,
         can_reset: true,
         is_animatable: false,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: None,
@@ -8358,6 +9148,7 @@ fn effect_vector_controls_preserve_current_siblings_keys_and_exact_history() {
                     step: None,
                     can_reset: true,
                     is_animatable: true,
+                    keyframe_state: None,
                     numeric_curve: None,
                     parametric_selection: Default::default(),
                     parametric_channel_labels: None,
@@ -8508,16 +9299,46 @@ fn effect_vector_controls_preserve_current_siblings_keys_and_exact_history() {
     }
 }
 
+fn inspector_number_by_key<'a>(
+    widget: &'a mut dyn Widget,
+    key: &str,
+) -> Option<&'a mut dyn Widget> {
+    let matched = widget.as_any().is_some_and(|any| {
+        any.downcast_ref::<NumberInput<f32>>()
+            .is_some_and(|input| input.control_inspection_key() == Some(key))
+            || any
+                .downcast_ref::<NumberInput<f64>>()
+                .is_some_and(|input| input.control_inspection_key() == Some(key))
+    });
+    if matched {
+        return Some(widget);
+    }
+    let index = (0..widget.child_count()).find(|&index| {
+        fn contains(widget: &dyn Widget, key: &str) -> bool {
+            widget.as_any().is_some_and(|any| {
+                any.downcast_ref::<NumberInput<f32>>()
+                    .is_some_and(|input| input.control_inspection_key() == Some(key))
+                    || any
+                        .downcast_ref::<NumberInput<f64>>()
+                        .is_some_and(|input| input.control_inspection_key() == Some(key))
+            }) || (0..widget.child_count())
+                .any(|i| widget.child(i).is_some_and(|child| contains(child, key)))
+        }
+        widget.child(index).is_some_and(|child| contains(child, key))
+    })?;
+    inspector_number_by_key(widget.child_mut(index)?, key)
+}
+
 #[test]
 fn inspector_axis_controls_preserve_concurrent_siblings_and_canonical_percent_bits() {
     let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
-    for (row, path, index, text, expected) in [
-        (2, Transform2D::POSITION_PATH, 0, "42.25", 42.25_f32),
-        (3, Transform2D::POSITION_PATH, 1, "42.25", 42.25_f32),
-        (4, Transform2D::SCALE_PATH, 0, "125", 1.25_f32),
-        (5, Transform2D::SCALE_PATH, 1, "125", 1.25_f32),
-        (6, Transform2D::ANCHOR_POINT_PATH, 0, "42.25", 42.25_f32),
-        (7, Transform2D::ANCHOR_POINT_PATH, 1, "42.25", 42.25_f32),
+    for (path, index, text, expected) in [
+        (Transform2D::POSITION_PATH, 0, "42.25", 42.25_f32),
+        (Transform2D::POSITION_PATH, 1, "42.25", 42.25_f32),
+        (Transform2D::SCALE_PATH, 0, "125", 1.25_f32),
+        (Transform2D::SCALE_PATH, 1, "125", 1.25_f32),
+        (Transform2D::ANCHOR_POINT_PATH, 0, "42.25", 42.25_f32),
+        (Transform2D::ANCHOR_POINT_PATH, 1, "42.25", 42.25_f32),
     ] {
         let original = glam::Vec2::new(f32::from_bits(0x3f800003), f32::from_bits(0x3f800001));
         let opacity = f32::from_bits(0x3e800001);
@@ -8546,18 +9367,19 @@ fn inspector_axis_controls_preserve_concurrent_siblings_and_canonical_percent_bi
             vec![SelectedClipRef { track_id, is_video_track: true, clip_id }];
         let mut model = AppUiPanelModels::from_app_state(&state).inspector;
         assert_eq!(
-            ((model.opacity / 100.0) as f32).to_bits(),
+            ((model.layer.as_ref().unwrap().opacity_percent / 100.0) as f32).to_bits(),
             opacity.to_bits()
         );
         assert_eq!(
-            ((model.scale_x_percent / 100.0) as f32).to_bits(),
+            ((model.layer.as_ref().unwrap().scale_percent[0] / 100.0) as f32).to_bits(),
             original.x.to_bits()
         );
         assert_eq!(
-            ((model.scale_y_percent / 100.0) as f32).to_bits(),
+            ((model.layer.as_ref().unwrap().scale_percent[1] / 100.0) as f32).to_bits(),
             original.y.to_bits()
         );
-        // Keep the two style rows and real transform controls; omit optional menus.
+        // Verify independent sparse-axis semantics with the proportion control unlocked.
+        model.scale_linked = false;
         model.shows_tint = false;
         model.blend_mode = None;
         let parameter = state
@@ -8582,8 +9404,13 @@ fn inspector_axis_controls_preserve_concurrent_siblings_and_canonical_percent_bi
             )
             .expect("concurrent sibling edit");
         let mut before = state.active_sequence().expect("sequence").clone();
-        let widget = panel.child_mut(row).expect("transform control");
-        widget.layout(Rect::new(0.0, 0.0, 220.0, 28.0));
+        let axis = ["X", "Y"][index];
+        let key = format!(
+            "inspector.layer.{}.{}.{}.{}",
+            clip_id, parameter.animation_track_id, parameter.parameter_id, axis
+        );
+        let widget = inspector_number_by_key(&mut panel, &key).expect("stable transform control");
+        widget.layout(Rect::new(0.0, 0.0, 220.0, 32.0));
         let actions = RefCell::new(Vec::new());
         let dispatch = |action| actions.borrow_mut().push(action);
         let mut focus = DummyFocus;
@@ -8599,7 +9426,7 @@ fn inspector_axis_controls_preserve_concurrent_siblings_and_canonical_percent_bi
         );
         widget.event(
             &UiEvent::MouseDown {
-                position: Point::new(190.0, 14.0),
+                position: Point::new(110.0, 16.0),
                 button: MouseButton::Left,
                 modifiers: Modifiers::none(),
             },
@@ -8639,6 +9466,83 @@ fn inspector_axis_controls_preserve_concurrent_siblings_and_canonical_percent_bi
         before.revision = undone.revision;
         assert_eq!(state.active_sequence().expect("sequence"), &before);
     }
+}
+
+#[test]
+fn inspector_linked_scale_text_edit_preserves_proportion_in_one_author_transaction() {
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut sequence = Sequence::new("linked scale");
+    let mut clip = Clip::new_solid_color(
+        AssetId::new(),
+        Color::WHITE,
+        TimelineTime::ZERO,
+        TimelineTime::ONE,
+    )
+    .unwrap();
+    let original = glam::Vec2::new(1.5, -0.75);
+    clip.transform.set_scale(original);
+    let clip_id = clip.id;
+    let address = clip
+        .intrinsic_parameter_bag()
+        .address_for_path(Transform2D::SCALE_PATH)
+        .unwrap();
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.select_clip_by_id(clip_id).unwrap();
+    let model = AppUiPanelModels::from_app_state(&state).inspector;
+    assert!(model.scale_linked);
+    let mut panel = inspector_panel(&model, &chinese_localizer());
+    let key = format!(
+        "inspector.layer.{}.{}.{}.X",
+        clip_id, address.animation_track_id, address.parameter_id
+    );
+    let widget = inspector_number_by_key(&mut panel, &key).expect("scale X field");
+    widget.layout(Rect::new(0.0, 0.0, 220.0, 32.0));
+    let actions = RefCell::new(Vec::new());
+    let dispatch = |action| actions.borrow_mut().push(action);
+    let mut focus = DummyFocus;
+    let mut shortcut = DummyShortcut;
+    let mut tooltip = DummyTooltip;
+    let mut requests = EventRequests::default();
+    let mut ctx = event_ctx(
+        &mut focus,
+        &mut shortcut,
+        &mut tooltip,
+        &mut requests,
+        &dispatch,
+    );
+    for event in [
+        UiEvent::MouseDown {
+            position: Point::new(110.0, 16.0),
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        },
+        UiEvent::KeyDown {
+            key: KeyCode::A,
+            modifiers: crate::app_ui::test_utils::primary_text_modifiers(),
+        },
+        UiEvent::TextInput("300".to_owned()),
+        UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+    ] {
+        widget.event(&event, &mut ctx);
+    }
+    assert_eq!(actions.borrow().len(), 1);
+    let generation = state.project_author_generation();
+    state.dispatch_action(actions.borrow()[0].clone()).unwrap();
+    assert_eq!(state.project_author_generation(), generation + 1);
+    let scale = |state: &AppState| {
+        state
+            .active_sequence()
+            .unwrap()
+            .find_clip(clip_id)
+            .unwrap()
+            .transform
+            .get_scale(TimelineTime::ZERO)
+    };
+    assert_eq!(scale(&state), glam::Vec2::new(3.0, -1.5));
+    assert!(state.undo_timeline().unwrap());
+    assert_eq!(scale(&state), original);
 }
 
 #[test]
@@ -8843,6 +9747,10 @@ fn app_state_timeline_model_uses_app_command_availability_for_locked_tracks() {
         TimelineEditCommand::TrimSelectionInToPlayhead,
         TimelineEditCommand::TrimSelectionOutToPlayhead,
         TimelineEditCommand::RollSelectedCutToPlayhead,
+        TimelineEditCommand::SlipSelection { delta_frames: -1 },
+        TimelineEditCommand::SlipSelection { delta_frames: 1 },
+        TimelineEditCommand::SlideSelection { delta_frames: -1 },
+        TimelineEditCommand::SlideSelection { delta_frames: 1 },
         TimelineEditCommand::EnableSelection,
         TimelineEditCommand::DisableSelection,
     ] {
@@ -9109,6 +10017,7 @@ fn live_visual_curve_samples_equal_real_author_results() {
                         state
                             .dispatch_action(clip_edit_numeric_curve_action(
                                 ClipEditNumericCurvePayload {
+                                    channel_index: 0,
                                     clip_id,
                                     parameter: initial.property.clone(),
                                     edit: ClipCurveEditPayload::SetInterpolation {
@@ -9304,6 +10213,7 @@ fn live_visual_curve_return_to_origin_restores_exact_author_coordinates() {
                 gesture_id,
                 target: ParameterCurveGestureTarget::Clip {
                     clip_id,
+                    channel_index: model.channel_index,
                     parameter: model.property.clone(),
                 },
             }
@@ -9328,8 +10238,13 @@ fn live_visual_curve_return_to_origin_restores_exact_author_coordinates() {
         else {
             panic!("Clip curve expected")
         };
-        crate::app::preview_numeric_curve_edit(&preview_source, model.time_bounds, &payload.edit)
-            .expect("absolute author candidate admission");
+        crate::app::preview_numeric_curve_edit(
+            &preview_source,
+            model.time_bounds,
+            model.channel_index,
+            &payload.edit,
+        )
+        .expect("absolute author candidate admission");
         preview_numeric_curve_points(
             &model,
             &mut preview_source,
@@ -9414,6 +10329,7 @@ fn inspector_curve_edit_action_uses_stable_typed_payload_for_selected_clip() {
         })
         .expect("canonical source key");
     let model = InspectorCurveModel {
+        channel_index: 0,
         selected_keyframe_ids: Vec::new(),
         author_time: TimelineTime::ZERO,
         frame_time_step: TimelineTime::new(1, 30).expect("fixture grid"),
@@ -9489,6 +10405,7 @@ fn inspector_curve_edit_action_uses_stable_typed_payload_for_selected_clip() {
 
     let boundary_keyframe_id = KeyframeId::new();
     let boundary_model = InspectorCurveModel {
+        channel_index: 0,
         selected_keyframe_ids: Vec::new(),
         author_time: TimelineTime::ZERO,
         frame_time_step: TimelineTime::new(1, 30).expect("fixture grid"),
@@ -9565,7 +10482,7 @@ fn visual_curve_single_axis_drag_preserves_exact_untouched_author_coordinate() {
         state.select_clip_by_id(clip_id).expect("select");
         let model = AppUiPanelModels::from_app_state(&state)
             .inspector
-            .opacity_curve
+            .layer_curve
             .expect("projected curve");
         let index = model
             .keys
@@ -9772,7 +10689,7 @@ fn inspector_dense_curve_reordering_preserves_exact_steps_and_durable_history() 
         state.select_clip_by_id(clip_id).expect("selection");
         let original = state.active_sequence().expect("origin").clone();
         let models = AppUiPanelModels::from_app_state(&state);
-        let frame = models.inspector.opacity_curve.as_ref().expect("model").frame_time_step;
+        let frame = models.inspector.layer_curve.as_ref().expect("model").frame_time_step;
         let mut panel = inspector_panel(&models.inspector, &chinese_localizer());
         let id = find_curve(&panel).expect("actual dense Inspector");
         let mut tree = WidgetTreeView::new(&mut panel);
@@ -10377,7 +11294,7 @@ fn inspector_boundary_key_preview_matches_canonical_owner_model() {
             state.dispatch_action(action).expect("move real key to owner boundary");
         }
         let current = AppUiPanelModels::from_app_state(&state);
-        let model = current.inspector.opacity_curve.as_ref().expect("canonical moved curve");
+        let model = current.inspector.layer_curve.as_ref().expect("canonical moved curve");
         let moved = model.curve_source.keyframe_by_id(ids[1]).expect("same middle key");
         assert_eq!(
             moved.time,
@@ -10418,7 +11335,7 @@ fn inspector_boundary_key_preview_matches_canonical_owner_model() {
             editor(curve).points(),
             models
                 .inspector
-                .opacity_curve
+                .layer_curve
                 .as_ref()
                 .expect("origin")
                 .keys
@@ -10451,7 +11368,7 @@ fn inspector_boundary_key_preview_matches_canonical_owner_model() {
             editor(curve).points(),
             models
                 .inspector
-                .opacity_curve
+                .layer_curve
                 .as_ref()
                 .expect("origin")
                 .keys
@@ -11521,6 +12438,7 @@ fn inspector_actions_without_selection_produce_no_command() {
         None
     );
     let curve_model = InspectorCurveModel {
+        channel_index: 0,
         selected_keyframe_ids: Vec::new(),
         author_time: TimelineTime::ZERO,
         frame_time_step: TimelineTime::new(1, 30).expect("fixture grid"),
@@ -11581,28 +12499,23 @@ fn inspector_panel_locked_target_controls_do_not_dispatch() {
         edit_disabled_reason: Some("所选剪辑所在轨道已锁定".to_owned()),
         enabled: true,
         blend_mode: None,
-        opacity: 100.0,
+        layer: Some(InspectorLayerModel::default()),
+        scale_linked: true,
         tint: Color::from_rgba8(64, 128, 192, 255),
         shows_tint: true,
-        position_x: 0.0,
-        position_y: 0.0,
-        scale_x_percent: 100.0,
-        scale_y_percent: 100.0,
-        anchor_x: 0.0,
-        anchor_y: 0.0,
-        rotation_degrees: 0.0,
         clip_actions: None,
-        visual_parameters: None,
         in_frame: 0.0,
         out_frame: 30.0,
         max_frame: 60.0,
         timeline_time_base: Rational::new(1, 25),
         source_timing: None,
         tint_area_mode: ColorPickerAreaMode::Wheel,
-        opacity_curve: None,
+        layer_curve_channel: LayerCurveChannel::default(),
+        layer_curve: None,
         audio_components: Vec::new(),
         audio_processor_racks: Vec::new(),
         clip_properties: Vec::new(),
+        title_font_catalog: Default::default(),
         effects: Vec::new(),
         grade: InspectorGradeHierarchyModel::default(),
         masks: Vec::new(),
@@ -11973,28 +12886,23 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
         edit_disabled_reason: None,
         enabled: true,
         blend_mode: None,
-        opacity: 100.0,
+        layer: Some(InspectorLayerModel::default()),
+        scale_linked: true,
         tint: Color::from_rgba8(64, 128, 192, 255),
         shows_tint: true,
-        position_x: 0.0,
-        position_y: 0.0,
-        scale_x_percent: 100.0,
-        scale_y_percent: 100.0,
-        anchor_x: 0.0,
-        anchor_y: 0.0,
-        rotation_degrees: 0.0,
         clip_actions: None,
-        visual_parameters: None,
         in_frame: 0.0,
         out_frame: 30.0,
         max_frame: 60.0,
         timeline_time_base: Rational::new(1, 25),
         source_timing: None,
         tint_area_mode: ColorPickerAreaMode::Wheel,
-        opacity_curve: None,
+        layer_curve_channel: LayerCurveChannel::default(),
+        layer_curve: None,
         audio_components: Vec::new(),
         audio_processor_racks: Vec::new(),
         clip_properties: Vec::new(),
+        title_font_catalog: Default::default(),
         effects: vec![InspectorEffectModel {
             has_image_inputs: false,
             buttons: Vec::new(),
@@ -14467,6 +15375,7 @@ fn owned_panel_status_real_locale_projection_does_not_translate_user_clip_or_seq
                 None,
                 None,
                 Some(&localizer),
+                LayerCurveChannel::default(),
             );
         let mut timeline = timeline_panel(&models.timeline, &localizer);
         let painted = owned_panel_status_painted_text(&mut timeline);

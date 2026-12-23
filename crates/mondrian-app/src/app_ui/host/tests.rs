@@ -482,6 +482,153 @@ fn workspace_app_state() -> AppState {
     state
 }
 
+#[test]
+fn cache_preferences_page_saves_next_start_policy_and_clears_only_active_owned_frames() {
+    use crate::app::preview_cache_policy::{
+        policy_path_in, read_policy, update_policy, PreviewCachePolicyChange,
+    };
+    use crate::app::preview_render_cache::PreviewCacheClearState;
+    use crate::app::ui_actions::{
+        app_shell_preferences_action, app_shell_preferences_tab_changed_action,
+        app_shell_preview_cache_preferences_action, PreferencesTabPayload,
+        PreviewCachePreferencesAction,
+    };
+    use mondrian_core::{WorkingColorSpace, WorkingRgbaF32Frame};
+    use mondrian_render_cache::{
+        TimelineRenderCacheFormat, TimelineRenderCacheFrame, TimelineRenderCacheIdentity,
+        TimelineRenderCacheService, TimelineRenderCacheSubmission,
+    };
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let preferences = temp.path().join("ui.json");
+    let policy_path = policy_path_in(temp.path()).unwrap();
+    let active_root = temp.path().join("active-cache");
+    let next_root = temp.path().join("next-cache");
+    update_policy(
+        &policy_path,
+        PreviewCachePolicyChange::Directory(Some(active_root.clone())),
+    )
+    .unwrap();
+    let saved = update_policy(&policy_path, PreviewCachePolicyChange::ReserveGiB(0)).unwrap();
+    let active_config = saved.resolved_config().unwrap();
+    std::fs::create_dir_all(&active_root).unwrap();
+    let foreign = active_root.join("foreign-user-file.txt");
+    std::fs::write(&foreign, b"retain").unwrap();
+
+    // Populate one real owned artifact before acquiring the editor's worker.
+    let service = TimelineRenderCacheService::start(active_config.clone()).unwrap();
+    let materialization =
+        mondrian_renderer::ResolvedVisualNodeMaterializationIdentity::from_canonical_bytes(
+            b"cache-preferences-host",
+        );
+    let identity = TimelineRenderCacheIdentity::for_resolved_visual(
+        mondrian_renderer::ResolvedVisualFrameIdentity::from_materialization(materialization),
+        2,
+        1,
+        TimelineRenderCacheFormat::LosslessRgba32FloatZstd,
+        mondrian_core::ColorFrameAlphaFormats::ALL,
+        mondrian_core::ImageSampling::UNIT_SQUARE,
+    );
+    let frame = TimelineRenderCacheFrame::new(
+        identity,
+        WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width: 2,
+            height: 1,
+            data: vec![[0.25, 0.5, 1.0, 1.0]; 2],
+            color_space: WorkingColorSpace::LinearRec709,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        service.publish(frame),
+        TimelineRenderCacheSubmission::Scheduled
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while service.diagnostics().publications == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(service.shutdown_and_wait().all_workers_terminated());
+
+    let state = workspace_app_state();
+    let generation = state.project_author_generation();
+    let mut host = host_without_preview_workers(state, preferences);
+    host.preview_service
+        .install_timeline_render_cache_for_test(active_config.clone())
+        .unwrap();
+    let bounds = Rect::new(0.0, 0.0, 1400.0, 900.0);
+    let pending = PendingUiActions::default();
+    pending.push(app_shell_preferences_action());
+    pending.push(app_shell_preferences_tab_changed_action(
+        PreferencesTabPayload::Cache,
+    ));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(host.root.cache_preferences_open());
+    assert_eq!(
+        host.root.cache_preferences_model().saved,
+        Some(Ok(saved.clone()))
+    );
+
+    let action = |change| {
+        app_shell_preview_cache_preferences_action(PreviewCachePreferencesAction::Change(change))
+    };
+    pending.push(action(PreviewCachePolicyChange::Directory(Some(
+        next_root.clone(),
+    ))));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(
+        read_policy(&policy_path).unwrap().directory,
+        Some(next_root.clone())
+    );
+    assert!(!next_root.exists());
+    assert_eq!(
+        host.root.cache_preferences_model().runtime.active_config,
+        Some(active_config.clone())
+    );
+
+    let next_capacity = saved.capacity_gib + 1;
+    pending.push(action(PreviewCachePolicyChange::CapacityGiB(next_capacity)));
+    pending.push(action(PreviewCachePolicyChange::ReserveGiB(u64::MAX)));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let observed = read_policy(&policy_path).unwrap();
+    assert_eq!(observed.capacity_gib, next_capacity);
+    assert_eq!(observed.reserve_gib, saved.reserve_gib);
+    assert!(host.root.cache_preferences_model().error.is_some());
+
+    pending.push(app_shell_preview_cache_preferences_action(
+        PreviewCachePreferencesAction::Clear,
+    ));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(
+        host.root.cache_preferences_model().runtime.clear,
+        PreviewCacheClearState::Pending
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        host.poll_background_tasks(bounds);
+        let runtime = host.root.cache_preferences_model().runtime;
+        match runtime.clear {
+            PreviewCacheClearState::Completed(removed) => {
+                assert_eq!(removed.entries, 1);
+                assert!(removed.bytes > 0);
+                assert_eq!(runtime.diagnostics.resident_entries, 0);
+                assert_eq!(runtime.active_config, Some(active_config.clone()));
+                break;
+            }
+            PreviewCacheClearState::Pending => {}
+            other => panic!("unexpected clear terminal: {other:?}"),
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"retain");
+    assert!(!next_root.exists());
+    assert_eq!(host.app_state().project_author_generation(), generation);
+    host.preview_service.shutdown();
+}
+
 fn workspace_app_state_with_timed_solid() -> AppState {
     let mut state = workspace_app_state();
     let sequence = state.active_sequence_mut_uncommitted().expect("active Sequence");
@@ -503,11 +650,12 @@ fn workspace_app_state_with_timed_solid() -> AppState {
 }
 
 fn workspace_host_without_preview_workers(name: &str) -> AppUiHost {
-    let mut host = AppUiHost::new_with_preferences_path(
-        workspace_app_state(),
-        AppUiPreferences::default(),
-        temp_preferences_path(name),
-    );
+    host_without_preview_workers(workspace_app_state(), temp_preferences_path(name))
+}
+
+fn host_without_preview_workers(state: AppState, preferences_path: PathBuf) -> AppUiHost {
+    let mut host =
+        AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), preferences_path);
     host.preview_service.shutdown();
     host.preview_service = Box::new(WindowPreviewAdapter::new_without_workers_for_test());
     let transport_intent = host.app_state.borrow().preview_transport_intent();
@@ -2834,9 +2982,15 @@ fn host_recovers_autosave_candidate_and_records_recent_project() {
     );
     let pending = PendingUiActions::default();
 
-    pending.push(crate::app::ui_actions::app_shell_recover_project_action(
+    pending.push(crate::app::ui_actions::app_shell_recovery_dialog_action(
         crate::app::ui_actions::ProjectRecoverFromAutosavePayload { candidate },
     ));
+    let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(host.startup.has_modal());
+    assert_eq!(host.mode(), AppUiMode::Startup);
+
+    pending.push(crate::app::ui_actions::app_shell_confirm_recovery_dialog_action());
     let commands = host.drain_pending_actions(
         &pending,
         Rect::new(0.0, 0.0, 1280.0, 720.0),
@@ -2862,6 +3016,51 @@ fn host_recovers_autosave_candidate_and_records_recent_project() {
         host.preferences().recent_projects,
         vec![project_file.clone()]
     );
+
+    cleanup_project_file(&project_file);
+    let _ = std::fs::remove_file(preferences_path);
+}
+
+#[test]
+fn host_recovery_confirmation_refreshes_invalidated_candidate() {
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let project_file = create_project_file("recover-host-stale");
+    let mut autosave_state = AppState::new();
+    autosave_state.open_project_file(project_file.clone()).expect("open project");
+    let sequence_id = autosave_state.active_sequence().expect("active sequence").id;
+    autosave_state
+        .rename_sequence(sequence_id, "Unsaved Edit")
+        .expect("rename sequence");
+    let autosave_file = autosave_state.write_autosave_snapshot(2, 7).expect("write autosave");
+    let candidate = discover_crash_recovery_candidates()
+        .into_iter()
+        .find(|candidate| candidate.autosave_file == autosave_file)
+        .expect("exact recovery candidate");
+    drop(autosave_state);
+
+    let preferences_path = temp_preferences_path("recover-stale-preferences");
+    let mut host = AppUiHost::new_with_preferences_path(
+        AppState::new(),
+        AppUiPreferences::default(),
+        preferences_path.clone(),
+    );
+    assert!(host.recovery_candidates.iter().any(|item| item == &candidate));
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    pending.push(crate::app::ui_actions::app_shell_recovery_dialog_action(
+        crate::app::ui_actions::ProjectRecoverFromAutosavePayload { candidate },
+    ));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(host.startup.has_modal());
+
+    std::fs::remove_file(&autosave_file).expect("invalidate inspected snapshot");
+    pending.push(crate::app::ui_actions::app_shell_confirm_recovery_dialog_action());
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+
+    assert_eq!(host.mode(), AppUiMode::Startup);
+    assert!(host.app_state().current_project_path().is_none());
+    assert!(host.app_state().status_hint().is_some_and(|(_, is_error)| *is_error));
+    assert!(!host.recovery_candidates.iter().any(|item| item.autosave_file == autosave_file));
 
     cleanup_project_file(&project_file);
     let _ = std::fs::remove_file(preferences_path);
@@ -2946,8 +3145,10 @@ fn host_builds_root_from_persisted_workspace_preference() {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: Default::default(),
             audio_output_device: Default::default(),
@@ -3067,7 +3268,9 @@ fn host_builds_root_from_persisted_custom_workspace_layout() {
             shortcut_overrides: Vec::new(),
             floating_tools: Vec::new(),
             custom_workspace_layout: Some(layout.clone()),
+            named_workspaces: Default::default(),
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: Default::default(),
             audio_output_device: Default::default(),
@@ -3328,6 +3531,7 @@ fn full_transfer_curve_rejects_insertion_without_capture_or_history_changes() {
     state
         .dispatch_action(clip_edit_numeric_curve_action(
             ClipEditNumericCurvePayload {
+                channel_index: 0,
                 clip_id,
                 parameter: opacity.clone(),
                 edit: ClipCurveEditPayload::Upsert {
@@ -5538,6 +5742,7 @@ fn curve_release_refresh_keyboard_matrix(shape: bool) {
         state
             .dispatch_action(clip_edit_numeric_curve_action(
                 ClipEditNumericCurvePayload {
+                    channel_index: 0,
                     clip_id,
                     parameter: parameter.clone(),
                     edit: ClipCurveEditPayload::Upsert {
@@ -5738,6 +5943,7 @@ fn inspector_curve_capture_owner_matrix(structured: bool, boundaries: std::ops::
             state
                 .dispatch_action(clip_edit_numeric_curve_action(
                     ClipEditNumericCurvePayload {
+                        channel_index: 0,
                         clip_id,
                         parameter: parameter.clone(),
                         edit: ClipCurveEditPayload::Upsert {
@@ -5755,6 +5961,7 @@ fn inspector_curve_capture_owner_matrix(structured: bool, boundaries: std::ops::
                 state
                     .dispatch_action(clip_edit_numeric_curve_action(
                         ClipEditNumericCurvePayload {
+                            channel_index: 0,
                             clip_id,
                             parameter: parameter.clone(),
                             edit: ClipCurveEditPayload::Upsert {
@@ -5976,6 +6183,7 @@ fn inspector_curve_capture_owner_matrix(structured: bool, boundaries: std::ops::
                 enabled: true,
             }),
             _ => clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+                channel_index: 0,
                 clip_id,
                 parameter: parameter.clone(),
                 edit: ClipCurveEditPayload::Upsert {
@@ -6050,22 +6258,29 @@ fn inspector_curve_capture_owner_matrix(structured: bool, boundaries: std::ops::
     }
 }
 
-fn inspector_slider(widget: &dyn Widget, in_inspector: bool) -> Option<mondrian_ui_core::WidgetId> {
-    let in_inspector = in_inspector || widget.panel_kind() == Some(PanelKind::Inspector);
-    if in_inspector
-        && widget
-            .accessibility()
-            .is_some_and(|node| node.role == mondrian_ui_core::AccessibilityRole::Slider)
+// Select the actual stable opacity owner rather than whichever Slider happens
+// to appear first in the current Inspector composition. The drag hit region is
+// the same shared NumberInput affix contract used to route physical input.
+fn inspector_opacity_drag(widget: &dyn Widget) -> Option<(mondrian_ui_core::WidgetId, Point)> {
+    use mondrian_ui_widgets::NumberInput;
+    if let Some(input) = widget.as_any().and_then(|any| any.downcast_ref::<NumberInput<f64>>())
+        && input.control_inspection_key().is_some_and(|key| {
+            key.starts_with("inspector.layer.")
+                && key.ends_with(".mondrian.transform.opacity.value")
+        })
+        && let Some(bounds) = input.accessibility_bounds()
     {
-        return Some(widget.id());
+        let y = bounds.center().y;
+        let point = (0..bounds.width.ceil() as u32)
+            .map(|offset| Point::new(bounds.x + offset as f32 + 0.5, y))
+            .find(|point| input.drag_handle_contains(*point))?;
+        return Some((input.id(), point));
     }
-    (0..widget.child_count()).find_map(|index| {
-        widget.child(index).and_then(|child| inspector_slider(child, in_inspector))
-    })
+    (0..widget.child_count()).find_map(|index| inspector_opacity_drag(widget.child(index)?))
 }
 
 #[test]
-fn inspector_slider_capture_survives_author_refresh_until_release() {
+fn inspector_number_drag_capture_survives_author_refresh_until_release() {
     use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
     use mondrian_ui_events::EventRouter;
 
@@ -6086,20 +6301,8 @@ fn inspector_slider_capture_survives_author_refresh_until_release() {
             temp_preferences_path("slider-refresh"),
         );
         TreeWalker::layout(host.active_root_mut(), bounds);
-        let slider_id = inspector_slider(host.active_root(), false).expect("Inspector slider");
-        let point = {
-            let tree = WidgetTreeView::new(host.active_root_mut());
-            let slider = tree.get(slider_id).expect("slider");
-            (0..720)
-                .step_by(4)
-                .find_map(|y| {
-                    (0..1280).step_by(4).find_map(|x| {
-                        let point = Point::new(x as f32, y as f32);
-                        slider.hit_test(point).then_some(point)
-                    })
-                })
-                .expect("visible slider point")
-        };
+        let (input_id, point) =
+            inspector_opacity_drag(host.active_root()).expect("visible opacity drag handle");
         let pending = PendingUiActions::default();
         let dispatch = |action| pending.push(action);
         let mut router = EventRouter::new(host.active_root().id());
@@ -6115,8 +6318,23 @@ fn inspector_slider_capture_survives_author_refresh_until_release() {
             ),
             EventResult::Handled
         );
-        assert_eq!(router.captured(), Some(slider_id));
+        assert_eq!(router.captured(), Some(input_id));
         let before = host.app_state().active_sequence().expect("Sequence").clone();
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+        assert!(host.app_state().parameter_gesture_is_current());
+        assert!(host
+            .app_state()
+            .active_sequence()
+            .unwrap()
+            .author_state_eq_ignoring_revision(&before));
+        router.route(
+            UiEvent::MouseMove {
+                position: Point::new(point.x - 1000.0, point.y),
+                modifiers: Modifiers::default(),
+            },
+            &mut WidgetTreeView::new(host.active_root_mut()),
+            &dispatch,
+        );
         host.window_preview_state.replace(ViewerPreviewState::Loading);
         host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
         assert!(
@@ -6132,14 +6350,14 @@ fn inspector_slider_capture_survives_author_refresh_until_release() {
             "real author edit"
         );
         assert!(
-            WidgetTreeView::new(host.active_root_mut()).get(slider_id).is_some(),
+            WidgetTreeView::new(host.active_root_mut()).get(input_id).is_some(),
             "author refresh must retain the captured Inspector control"
         );
         let before_move = host.app_state().active_sequence().expect("Sequence").clone();
         assert_eq!(
             router.route(
                 UiEvent::MouseMove {
-                    position: Point::new(point.x + 24.0, point.y),
+                    position: Point::new(point.x - 24.0, point.y),
                     modifiers: Modifiers::default()
                 },
                 &mut WidgetTreeView::new(host.active_root_mut()),
@@ -6153,13 +6371,13 @@ fn inspector_slider_capture_survives_author_refresh_until_release() {
             &before_move,
             "continued live author edit"
         );
-        assert_eq!(router.captured(), Some(slider_id));
+        assert_eq!(router.captured(), Some(input_id));
         router.route(
             if lose_focus {
                 UiEvent::FocusLost
             } else {
                 UiEvent::MouseUp {
-                    position: point,
+                    position: Point::new(point.x - 24.0, point.y),
                     button: MouseButton::Left,
                     modifiers: Modifiers::default(),
                 }
@@ -6170,19 +6388,22 @@ fn inspector_slider_capture_survives_author_refresh_until_release() {
         assert_eq!(router.captured(), None);
         host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
         assert!(
-            WidgetTreeView::new(host.active_root_mut()).get(slider_id).is_none(),
-            "deferred models must refresh after release"
+            WidgetTreeView::new(host.active_root_mut())
+                .get(input_id)
+                .is_none_or(|field| !field.has_active_pointer_interaction())
+                && !host.app_state().parameter_gesture_is_current(),
+            "deferred models must settle after release"
         );
         let completed_drag = host.app_state().active_sequence().expect("drag").clone();
-        assert!(host.app_state.borrow_mut().undo_timeline().expect("undo slider gesture"));
+        assert!(host.app_state.borrow_mut().undo_timeline().expect("undo numeric gesture"));
         assert!(
             host.app_state()
                 .active_sequence()
                 .expect("Sequence")
                 .author_state_eq_ignoring_revision(&before),
-            "one Undo must restore the complete drag, including its first pointer-down edit"
+            "one Undo must restore the complete drag, including all captured value edits"
         );
-        assert!(host.app_state.borrow_mut().redo_timeline().expect("redo slider gesture"));
+        assert!(host.app_state.borrow_mut().redo_timeline().expect("redo numeric gesture"));
         assert!(host
             .app_state()
             .active_sequence()
@@ -6192,8 +6413,8 @@ fn inspector_slider_capture_survives_author_refresh_until_release() {
 }
 
 #[test]
-fn inspector_slider_escape_restores_author_history_and_original_redo_through_real_router() {
-    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+fn inspector_number_drag_escape_restores_author_history_and_original_redo_through_real_router() {
+    use mondrian_ui_core::tree::WidgetTreeView;
     use mondrian_ui_events::EventRouter;
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
@@ -6219,20 +6440,8 @@ fn inspector_slider_escape_restores_author_history_and_original_redo_through_rea
         temp_preferences_path("slider-escape"),
     );
     TreeWalker::layout(host.active_root_mut(), bounds);
-    let slider_id = inspector_slider(host.active_root(), false).expect("slider");
-    let point = {
-        let tree = WidgetTreeView::new(host.active_root_mut());
-        let slider = tree.get(slider_id).expect("slider");
-        (0..720)
-            .step_by(4)
-            .find_map(|y| {
-                (0..1280).step_by(4).find_map(|x| {
-                    let point = Point::new(x as f32, y as f32);
-                    slider.hit_test(point).then_some(point)
-                })
-            })
-            .expect("visible slider point")
-    };
+    let (input_id, point) =
+        inspector_opacity_drag(host.active_root()).expect("visible opacity drag handle");
     let pending = PendingUiActions::default();
     let dispatch = |action| pending.push(action);
     let mut router = EventRouter::new(host.active_root().id());
@@ -6243,7 +6452,7 @@ fn inspector_slider_escape_restores_author_history_and_original_redo_through_rea
             modifiers: Modifiers::none(),
         },
         UiEvent::MouseMove {
-            position: Point::new(point.x + 24.0, point.y),
+            position: Point::new(point.x - 24.0, point.y),
             modifiers: Modifiers::none(),
         },
     ] {
@@ -6257,8 +6466,8 @@ fn inspector_slider_escape_restores_author_history_and_original_redo_through_rea
         );
         host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
     }
-    assert_eq!(router.captured(), Some(slider_id));
-    assert_eq!(router.focused(), Some(slider_id));
+    assert_eq!(router.captured(), Some(input_id));
+    assert_eq!(router.focused(), Some(input_id));
     assert!(!host
         .app_state()
         .active_sequence()
@@ -6322,7 +6531,7 @@ fn inspector_slider_escape_restores_author_history_and_original_redo_through_rea
 }
 
 #[test]
-fn undo_during_a_net_zero_slider_drag_restores_previous_command_and_retires_capture() {
+fn undo_during_a_net_zero_number_drag_restores_previous_command_and_retires_capture() {
     use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
     use mondrian_ui_events::EventRouter;
     let _guard = crate::app_ui::test_utils::theme_test_guard();
@@ -6348,20 +6557,8 @@ fn undo_during_a_net_zero_slider_drag_restores_previous_command_and_retires_capt
         temp_preferences_path("net-zero-slider-undo"),
     );
     TreeWalker::layout(host.active_root_mut(), bounds);
-    let slider_id = inspector_slider(host.active_root(), false).expect("opacity slider");
-    let point = {
-        let tree = WidgetTreeView::new(host.active_root_mut());
-        let slider = tree.get(slider_id).expect("slider");
-        (0..720)
-            .step_by(4)
-            .find_map(|y| {
-                (0..1280).step_by(4).find_map(|x| {
-                    let point = Point::new(x as f32, y as f32);
-                    slider.hit_test(point).then_some(point)
-                })
-            })
-            .expect("visible slider point")
-    };
+    let (input_id, point) =
+        inspector_opacity_drag(host.active_root()).expect("visible opacity drag handle");
     let pending = PendingUiActions::default();
     let dispatch = |action| pending.push(action);
     let mut router = EventRouter::new(host.active_root().id());
@@ -6375,16 +6572,22 @@ fn undo_during_a_net_zero_slider_drag_restores_previous_command_and_retires_capt
         &dispatch,
     );
     host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    router.route(
+        UiEvent::MouseMove {
+            position: Point::new(point.x - 24.0, point.y),
+            modifiers: Modifiers::none(),
+        },
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        &dispatch,
+    );
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
     assert!(!host
         .app_state()
         .active_sequence()
         .expect("changed")
         .author_state_eq_ignoring_revision(&baseline));
     router.route(
-        UiEvent::MouseMove {
-            position: Point::new(10_000.0, point.y),
-            modifiers: Modifiers::none(),
-        },
+        UiEvent::MouseMove { position: point, modifiers: Modifiers::none() },
         &mut WidgetTreeView::new(host.active_root_mut()),
         &dispatch,
     );
@@ -6394,7 +6597,7 @@ fn undo_during_a_net_zero_slider_drag_restores_previous_command_and_retires_capt
         .active_sequence()
         .expect("net zero")
         .author_state_eq_ignoring_revision(&baseline));
-    assert_eq!(router.captured(), Some(slider_id));
+    assert_eq!(router.captured(), Some(input_id));
     assert!(host.app_state().parameter_gesture_is_current());
     assert_eq!(
         host.app_state().authoring_history().expect("history").undo_description(),
@@ -6408,7 +6611,7 @@ fn undo_during_a_net_zero_slider_drag_restores_previous_command_and_retires_capt
         .expect("Undo baseline")
         .author_state_eq_ignoring_revision(&original));
     assert!(host.app_state().active_parameter_gesture.is_none());
-    assert!(WidgetTreeView::new(host.active_root_mut()).get(slider_id).is_none());
+    assert!(WidgetTreeView::new(host.active_root_mut()).get(input_id).is_none());
     for event in [
         UiEvent::MouseMove { position: point, modifiers: Modifiers::none() },
         UiEvent::MouseUp {
@@ -6445,7 +6648,7 @@ fn undo_during_a_net_zero_slider_drag_restores_previous_command_and_retires_capt
 }
 
 #[test]
-fn invalid_parameter_gesture_discards_captured_slider_and_refuses_late_writes() {
+fn invalid_parameter_gesture_discards_captured_number_drag_and_refuses_late_writes() {
     use crate::app::ui_actions::{
         track_set_author_control_action, TrackAuthorControl, TrackSetAuthorControlPayload,
     };
@@ -6466,20 +6669,8 @@ fn invalid_parameter_gesture_discards_captured_slider_and_refuses_late_writes() 
             temp_preferences_path("stale-parameter-gesture"),
         );
         TreeWalker::layout(host.active_root_mut(), bounds);
-        let slider_id = inspector_slider(host.active_root(), false).expect("slider");
-        let point = {
-            let tree = WidgetTreeView::new(host.active_root_mut());
-            let slider = tree.get(slider_id).expect("slider");
-            (0..720)
-                .step_by(4)
-                .find_map(|y| {
-                    (0..1280).step_by(4).find_map(|x| {
-                        let point = Point::new(x as f32, y as f32);
-                        slider.hit_test(point).then_some(point)
-                    })
-                })
-                .expect("visible point")
-        };
+        let (input_id, point) =
+            inspector_opacity_drag(host.active_root()).expect("visible opacity drag handle");
         let pending = PendingUiActions::default();
         let dispatch = |action| pending.push(action);
         let mut router = EventRouter::new(host.active_root().id());
@@ -6490,7 +6681,7 @@ fn invalid_parameter_gesture_discards_captured_slider_and_refuses_late_writes() 
                 modifiers: Modifiers::none(),
             },
             UiEvent::MouseMove {
-                position: Point::new(point.x + 24.0, point.y),
+                position: Point::new(point.x - 24.0, point.y),
                 modifiers: Modifiers::none(),
             },
         ] {
@@ -6501,7 +6692,7 @@ fn invalid_parameter_gesture_discards_captured_slider_and_refuses_late_writes() 
             );
             host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
         }
-        assert_eq!(router.captured(), Some(slider_id));
+        assert_eq!(router.captured(), Some(input_id));
         assert!(host.app_state().parameter_gesture_is_current());
         pending.push(if lock {
             track_set_author_control_action(TrackSetAuthorControlPayload {
@@ -6523,7 +6714,7 @@ fn invalid_parameter_gesture_discards_captured_slider_and_refuses_late_writes() 
         host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
         assert!(host.app_state().active_parameter_gesture.is_none());
         assert!(
-            WidgetTreeView::new(host.active_root_mut()).get(slider_id).is_none(),
+            WidgetTreeView::new(host.active_root_mut()).get(input_id).is_none(),
             "invalid author owner must not preserve captured stale controls"
         );
         let after_invalidation =
@@ -6716,6 +6907,430 @@ fn assert_root_menu_router_switch(method: RootMenuSwitch) {
         &[crate::app::ui_actions::app_shell_about_action()]
     );
     assert_eq!(router.captured(), None);
+}
+
+#[test]
+fn host_intrinsic_inspector_refresh_retains_fields_and_current_key_marker() {
+    use mondrian_core::automation::{Keyframe, PropertyHost, PropertyMutation, PropertyValue};
+    use mondrian_timeline::clip::Transform2D;
+    use mondrian_ui_widgets::{IconButton, NumberInput};
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = workspace_app_state();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    let tb = sequence.time_base();
+    let time = |frame| TimelineTime::from_frame_position(FramePosition::new(frame, tb)).unwrap();
+    let mut clip = Clip::new_solid_color(AssetId::new(), Color::WHITE, time(0), time(20)).unwrap();
+    let parameter = clip
+        .intrinsic_parameter_bag()
+        .address_for_path(Transform2D::POSITION_PATH)
+        .unwrap();
+    for (frame, value) in [(0, glam::Vec2::ZERO), (10, glam::Vec2::new(100.0, 50.0))] {
+        clip.apply_property_mutation(PropertyMutation::SetKeyframe {
+            path: Transform2D::POSITION_PATH.to_owned(),
+            keyframe: Keyframe::linear(time(frame), PropertyValue::Vec2(value)),
+        })
+        .unwrap();
+    }
+    let clip_id = clip.id;
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    state.select_clip_by_id(clip_id).unwrap();
+    state.seek(0).unwrap();
+    let mut host = host_without_preview_workers(state, temp.path().join("preferences.json"));
+    let bounds = Rect::new(0.0, 0.0, 1600.0, 900.0);
+    TreeWalker::layout(host.active_root_mut(), bounds);
+    let field_key = |part| {
+        format!(
+            "inspector.layer.{}.{}.{}.{}",
+            clip_id, parameter.animation_track_id, parameter.parameter_id, part
+        )
+    };
+    let x_key = field_key("X");
+    let marker_key = field_key("key");
+    fn numeric(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, f32)> {
+        if let Some(input) = root.as_any().and_then(|any| any.downcast_ref::<NumberInput<f32>>())
+            && input.control_inspection_key() == Some(key)
+        {
+            return Some((input.id(), input.committed_value()));
+        }
+        (0..root.child_count()).find_map(|i| numeric(root.child(i)?, key))
+    }
+    fn marker(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, String)> {
+        if let Some(button) = root.as_any().and_then(|any| any.downcast_ref::<IconButton>())
+            && button.control_inspection_key() == Some(key)
+        {
+            return Some((button.id(), button.accessibility()?.name?));
+        }
+        (0..root.child_count()).find_map(|i| marker(root.child(i)?, key))
+    }
+    let (input_id, value) = numeric(host.active_root(), &x_key).expect("position field");
+    assert_eq!(value, 0.0);
+    let (marker_id, initial) = marker(host.active_root(), &marker_key).expect("filled key marker");
+    host.app_state.borrow_mut().seek(5).unwrap();
+    host.refresh_preview_state_without_rebuild();
+    assert_eq!(numeric(host.active_root(), &x_key), Some((input_id, 50.0)));
+    let (same_marker, between) = marker(host.active_root(), &marker_key).unwrap();
+    assert_eq!(same_marker, marker_id);
+    assert_ne!(between, initial);
+    host.app_state.borrow_mut().seek(10).unwrap();
+    host.refresh_preview_state_without_rebuild();
+    assert_eq!(numeric(host.active_root(), &x_key), Some((input_id, 100.0)));
+    assert_eq!(
+        marker(host.active_root(), &marker_key),
+        Some((marker_id, initial))
+    );
+    let generation = host.app_state().project_author_generation();
+    let pending = PendingUiActions::default();
+    pending.push(crate::app::ui_actions::app_shell_inspector_scale_link_changed_action(false));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(!host.preferences().inspector_scale_linked);
+    assert!(
+        !load_app_ui_preferences_from(&temp.path().join("preferences.json")).inspector_scale_linked
+    );
+    assert_eq!(host.app_state().project_author_generation(), generation);
+}
+
+#[test]
+fn host_layer_curve_channel_selection_and_drag_preserve_group_identity() {
+    use crate::app_ui::panels::LayerCurveChannel;
+    use mondrian_core::automation::{Keyframe, PropertyHost, PropertyMutation, PropertyValue};
+    use mondrian_timeline::clip::Transform2D;
+    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+    use mondrian_ui_events::EventRouter;
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = workspace_app_state();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    let time_base = sequence.time_base();
+    let time =
+        |frame| TimelineTime::from_frame_position(FramePosition::new(frame, time_base)).unwrap();
+    let mut clip = Clip::new_solid_color(AssetId::new(), Color::WHITE, time(0), time(20)).unwrap();
+    let clip_id = clip.id;
+    let mut middle = None;
+    for (frame, value) in [
+        (0, glam::Vec2::ZERO),
+        (10, glam::Vec2::new(10.0, 50.0)),
+        (20, glam::Vec2::new(20.0, 100.0)),
+    ] {
+        let key = Keyframe::linear(time(frame), PropertyValue::Vec2(value));
+        if frame == 10 {
+            middle = Some(key.id);
+        }
+        clip.apply_property_mutation(PropertyMutation::SetKeyframe {
+            path: Transform2D::POSITION_PATH.into(),
+            keyframe: key,
+        })
+        .unwrap();
+    }
+    let middle = middle.unwrap();
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    state.select_clip_by_id(clip_id).unwrap();
+    let mut host = host_without_preview_workers(state, temp.path().join("preferences.json"));
+    let bounds = Rect::new(0.0, 0.0, 1280.0, 1600.0);
+    TreeWalker::layout(host.active_root_mut(), bounds);
+    let generation = host.app_state().project_author_generation();
+    let pending = PendingUiActions::default();
+    pending.push(LayerCurveChannel::PositionY.action());
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(host.app_state().project_author_generation(), generation);
+    let curve_id = panel_curve_with_point_count(host.active_root(), PanelKind::Inspector, false, 3)
+        .expect("selected Y curve");
+    let (point, moved) = {
+        let tree = WidgetTreeView::new(host.active_root_mut());
+        let widget = tree.get(curve_id).unwrap();
+        let editor = widget
+            .as_any()
+            .unwrap()
+            .downcast_ref::<mondrian_ui_widgets::CurveEditor>()
+            .unwrap();
+        assert_eq!(editor.points()[1].y, 50.0);
+        let point = editor.point_position(editor.points()[1]);
+        assert!(widget.hit_test(point));
+        (
+            point,
+            editor.point_position(mondrian_ui_widgets::CurvePoint::new(0.65, 70.0)),
+        )
+    };
+    let before = host.app_state().active_sequence().unwrap().clone();
+    let dispatch = |action| pending.push(action);
+    let mut router = EventRouter::new(host.active_root().id());
+    for event in [
+        UiEvent::MouseDown {
+            position: point,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        },
+        UiEvent::MouseMove { position: moved, modifiers: Modifiers::none() },
+        UiEvent::MouseUp {
+            position: moved,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        },
+    ] {
+        router.route(
+            event,
+            &mut WidgetTreeView::new(host.active_root_mut()),
+            &dispatch,
+        );
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    }
+    assert!(router.captured().is_none());
+    let bag = host
+        .app_state()
+        .active_sequence()
+        .unwrap()
+        .find_clip(clip_id)
+        .unwrap()
+        .intrinsic_parameter_bag();
+    let property = bag.property(Transform2D::POSITION_PATH).unwrap();
+    let key = property.keyframe_by_id(middle).expect("shared group retains identity");
+    let PropertyValue::Vec2(value) = key.value else {
+        panic!("position");
+    };
+    assert_eq!(value.x, 10.0);
+    assert_ne!(value.y, 50.0);
+    assert_ne!(key.time, time(10));
+    assert_eq!(host.app_state().project_author_generation(), generation + 1);
+    pending.push(Action::Undo);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(host
+        .app_state()
+        .active_sequence()
+        .unwrap()
+        .author_state_eq_ignoring_revision(&before));
+    pending.push(LayerCurveChannel::PositionX.action());
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let curve_id = panel_curve_with_point_count(host.active_root(), PanelKind::Inspector, false, 3)
+        .expect("selected X curve");
+    let tree = WidgetTreeView::new(host.active_root_mut());
+    let editor = tree
+        .get(curve_id)
+        .unwrap()
+        .as_any()
+        .unwrap()
+        .downcast_ref::<mondrian_ui_widgets::CurveEditor>()
+        .unwrap();
+    assert_eq!(editor.points()[1].y, 10.0);
+}
+
+#[test]
+fn host_title_inspector_samples_exact_animation_without_recreating_fields() {
+    use mondrian_core::automation::{Keyframe, PropertyHost, PropertyMutation, PropertyValue};
+    use mondrian_core::BasicTitle;
+    use mondrian_ui_widgets::{ColorPickerTrigger, IconButton, NumberInput};
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = workspace_app_state();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    let time_base = sequence.time_base();
+    let time =
+        |frame| TimelineTime::from_frame_position(FramePosition::new(frame, time_base)).unwrap();
+    let mut clip = Clip::new_basic_title(
+        "Animated title",
+        mondrian_core::default_basic_title_font_family(),
+        time(0),
+        time(20),
+    )
+    .unwrap();
+    let size_address = clip
+        .intrinsic_parameter_bag()
+        .address_for_path(BasicTitle::FONT_SIZE_PATH)
+        .unwrap();
+    let fill_address =
+        clip.intrinsic_parameter_bag().address_for_path(BasicTitle::FILL_PATH).unwrap();
+    for (frame, size, color) in [
+        (0, 100.0, Color::from_rgba8(0, 0, 0, 255)),
+        (10, 200.0, Color::from_rgba8(255, 255, 255, 255)),
+    ] {
+        clip.apply_property_mutation(PropertyMutation::SetKeyframe {
+            path: BasicTitle::FONT_SIZE_PATH.to_owned(),
+            keyframe: Keyframe::linear(time(frame), PropertyValue::Float(size)),
+        })
+        .unwrap();
+        clip.apply_property_mutation(PropertyMutation::SetKeyframe {
+            path: BasicTitle::FILL_PATH.to_owned(),
+            keyframe: Keyframe::linear(time(frame), PropertyValue::Color(color)),
+        })
+        .unwrap();
+    }
+    let clip_id = clip.id;
+    let expected_fill =
+        clip.intrinsic_parameter_bag().evaluate(BasicTitle::FILL_PATH, time(5)).unwrap();
+    let PropertyValue::Color(expected_fill) = expected_fill else {
+        panic!("fill");
+    };
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    state.select_clip_by_id(clip_id).unwrap();
+    state.seek(0).unwrap();
+    let mut host = host_without_preview_workers(state, temp.path().join("preferences.json"));
+    let bounds = Rect::new(0.0, 0.0, 1600.0, 1000.0);
+    TreeWalker::layout(host.active_root_mut(), bounds);
+    let generation = host.app_state().project_author_generation();
+    let size_key = format!(
+        "inspector.title.{clip_id}.{}",
+        size_address.animation_track_id
+    );
+    let fill_key = format!(
+        "inspector.title.{clip_id}.{}",
+        fill_address.animation_track_id
+    );
+    let marker_key = format!("{size_key}.key");
+    fn number(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, f64)> {
+        if let Some(input) = root.as_any().and_then(|any| any.downcast_ref::<NumberInput<f64>>())
+            && input.control_inspection_key() == Some(key)
+        {
+            return Some((input.id(), input.committed_value()));
+        }
+        (0..root.child_count()).find_map(|i| number(root.child(i)?, key))
+    }
+    fn fill(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, Color)> {
+        if let Some(input) = root.as_any().and_then(|any| any.downcast_ref::<ColorPickerTrigger>())
+            && input.control_inspection_key() == Some(key)
+        {
+            return Some((input.id(), input.color()));
+        }
+        (0..root.child_count()).find_map(|i| fill(root.child(i)?, key))
+    }
+    fn marker(root: &dyn Widget, key: &str) -> Option<(mondrian_ui_core::WidgetId, String)> {
+        if let Some(button) = root.as_any().and_then(|any| any.downcast_ref::<IconButton>())
+            && button.control_inspection_key() == Some(key)
+        {
+            return Some((button.id(), button.accessibility()?.name?));
+        }
+        (0..root.child_count()).find_map(|i| marker(root.child(i)?, key))
+    }
+    let (size_id, size) = number(host.active_root(), &size_key).expect("font size field");
+    assert_eq!(size, 100.0);
+    let (fill_id, _) = fill(host.active_root(), &fill_key).expect("title fill");
+    let (marker_id, initial) = marker(host.active_root(), &marker_key).expect("current title key");
+    host.app_state.borrow_mut().seek(5).unwrap();
+    host.refresh_preview_state_without_rebuild();
+    assert_eq!(
+        number(host.active_root(), &size_key),
+        Some((size_id, 150.0))
+    );
+    assert_eq!(
+        fill(host.active_root(), &fill_key),
+        Some((fill_id, expected_fill))
+    );
+    let (same_marker, middle) = marker(host.active_root(), &marker_key).unwrap();
+    assert_eq!(same_marker, marker_id);
+    assert_ne!(middle, initial);
+    host.app_state.borrow_mut().seek(10).unwrap();
+    host.refresh_preview_state_without_rebuild();
+    assert_eq!(
+        number(host.active_root(), &size_key),
+        Some((size_id, 200.0))
+    );
+    assert_eq!(
+        marker(host.active_root(), &marker_key),
+        Some((marker_id, initial))
+    );
+    assert_eq!(host.app_state().project_author_generation(), generation);
+    host.preview_service.shutdown();
+}
+
+#[test]
+fn host_precision_roll_retains_pointer_owner_through_selection_refresh() {
+    use mondrian_ui_core::tree::WidgetTreeView;
+    use mondrian_ui_core::types::KeyCode;
+    use mondrian_ui_events::EventRouter;
+    use mondrian_ui_widgets::{TimelineClipRef, TimelineTool};
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = workspace_app_state();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    let tb = sequence.time_base();
+    let time = |frame| TimelineTime::from_frame_position(FramePosition::new(frame, tb)).unwrap();
+    let clips = [0, 20, 40].map(|frame| {
+        Clip::new_solid_color(
+            AssetId::new(),
+            Color::from_rgba8(24, 80, 160, 255),
+            time(frame),
+            time(20),
+        )
+        .unwrap()
+    });
+    let middle = clips[1].id;
+    for clip in clips {
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+    }
+    let mut host = host_without_preview_workers(state, temp.path().join("preferences.json"));
+    let bounds = Rect::new(0.0, 0.0, 1600.0, 900.0);
+    TreeWalker::layout(host.active_root_mut(), bounds);
+    let (timeline_id, start, scale) = {
+        let timeline = crate::app_ui::shell::find_timeline_view(host.active_root()).unwrap();
+        let rect = (0..8)
+            .find_map(|track_index| {
+                timeline.clip_bounds(TimelineClipRef { track_index, clip_index: 2 })?;
+                timeline.clip_bounds(TimelineClipRef { track_index, clip_index: 1 })
+            })
+            .expect("visible three-clip track");
+        (
+            timeline.id(),
+            Point::new(rect.x + 1.0, rect.center().y),
+            timeline.pixels_per_frame(),
+        )
+    };
+    let pending = PendingUiActions::default();
+    let dispatch = |action| pending.push(action);
+    let mut router = EventRouter::new(host.active_root().id());
+    assert!(router.focus_widget(
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        timeline_id,
+        &dispatch
+    ));
+    let modifier = Modifiers::none();
+    router.route(
+        UiEvent::KeyDown { key: KeyCode::R, modifiers: modifier },
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        &dispatch,
+    );
+    assert_eq!(
+        crate::app_ui::shell::find_timeline_view(host.active_root())
+            .unwrap()
+            .active_tool(),
+        TimelineTool::Roll
+    );
+    let generation = host.app_state().project_author_generation();
+    router.route(
+        UiEvent::MouseDown {
+            position: start,
+            button: MouseButton::Left,
+            modifiers: modifier,
+        },
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        &dispatch,
+    );
+    assert_eq!(router.captured(), Some(timeline_id));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    host.refresh_if_dirty(bounds);
+    assert!(host.has_transient_interaction());
+    assert_eq!(host.app_state().project_author_generation(), generation);
+    assert!(host.app_state().selected_clips().iter().any(|clip| clip.clip_id == middle));
+    let end = Point::new(start.x + 5.0 * scale, start.y);
+    router.route(
+        UiEvent::MouseUp {
+            position: end,
+            button: MouseButton::Left,
+            modifiers: modifier,
+        },
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        &dispatch,
+    );
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    host.refresh_if_dirty(bounds);
+    assert!(router.captured().is_none());
+    assert!(!host.has_transient_interaction());
+    assert_eq!(
+        host.app_state().active_sequence().unwrap().video_tracks[0].clips[1].position,
+        time(25)
+    );
+    assert!(host.app_state.borrow_mut().undo_timeline().unwrap());
+    assert_eq!(
+        host.app_state().active_sequence().unwrap().video_tracks[0].clips[1].position,
+        time(20)
+    );
 }
 
 #[test]
@@ -7482,6 +8097,114 @@ fn host_applies_and_persists_shortcut_preference_updates() {
 }
 
 #[test]
+fn named_workspace_dialog_and_persistence_round_trip_through_host() {
+    use crate::app_ui::workspace_dialog::{self, workspace_action};
+    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+    use mondrian_ui_core::types::KeyCode;
+    use mondrian_ui_core::FocusManager;
+    use mondrian_ui_events::EventRouter;
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preferences.json");
+    let mut host = AppUiHost::new_with_preferences_path(
+        workspace_app_state(),
+        AppUiPreferences::default(),
+        path.clone(),
+    );
+    let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    let pending = PendingUiActions::default();
+    let drain = |host: &mut AppUiHost| {
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+        TreeWalker::layout(host.root_mut(), bounds);
+    };
+    let fill_name = |host: &mut AppUiHost, name: &str| {
+        let scope = host.root().keyboard_focus_scope().expect("name dialog");
+        let (input_id, point) = {
+            let tree = WidgetTreeView::new(host.active_root_mut());
+            let input = tree.get(scope).expect("dialog").child(2).expect("name input");
+            let rect = input.accessibility_bounds().expect("input bounds");
+            (
+                input.id(),
+                Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+            )
+        };
+        let mut router = EventRouter::new(host.active_root().id());
+        let dispatch = |action| pending.push(action);
+        for event in [
+            UiEvent::MouseDown {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::KeyDown {
+                key: KeyCode::A,
+                modifiers: crate::app_ui::test_utils::primary_text_modifiers(),
+            },
+            UiEvent::TextInput(name.to_owned()),
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+        ] {
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &dispatch,
+            );
+        }
+        assert_eq!(router.focus_manager().focused_widget(), Some(input_id));
+        drain(host);
+        assert!(host.root().keyboard_focus_scope().is_none());
+    };
+
+    TreeWalker::layout(host.root_mut(), bounds);
+    pending.push(workspace_action(workspace_dialog::NEW));
+    drain(&mut host);
+    let scope = host.root().keyboard_focus_scope();
+    assert!(scope.is_some());
+    pending.push(workspace_action(workspace_dialog::CONFIRM));
+    drain(&mut host);
+    assert_eq!(
+        host.root().keyboard_focus_scope(),
+        scope,
+        "invalid name retains dialog"
+    );
+    fill_name(&mut host, "Assembly");
+    let WorkspacePreset::Named(id) = host.root().workspace_preset() else {
+        panic!("saved name");
+    };
+    drag_first_splitter_to(host.root_mut(), 0.72);
+    host.sync_workspace_layout_from_root();
+    let expected = host.root().workspace_layout().unwrap();
+    pending.push(workspace_action(workspace_dialog::RENAME));
+    drain(&mut host);
+    fill_name(&mut host, "Cut");
+    let loaded = load_app_ui_preferences_from(&path);
+    assert_eq!(loaded.workspace_preset, WorkspacePreset::Named(id));
+    assert_eq!(loaded.named_workspaces.get(id).unwrap().name, "Cut");
+    assert_eq!(loaded.named_workspaces.get(id).unwrap().layout, expected);
+    drop(host);
+    let mut host =
+        AppUiHost::new_with_preferences_path(workspace_app_state(), loaded, path.clone());
+    TreeWalker::layout(host.root_mut(), bounds);
+    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Named(id));
+    assert_eq!(host.root().workspace_layout(), Some(expected.clone()));
+    pending.push(Action::SwitchWorkspace(WorkspacePreset::Audio));
+    drain(&mut host);
+    pending.push(Action::SwitchWorkspace(WorkspacePreset::Named(id)));
+    drain(&mut host);
+    assert_eq!(host.root().workspace_layout(), Some(expected));
+    pending.push(workspace_action(workspace_dialog::DELETE));
+    drain(&mut host);
+    let loaded = load_app_ui_preferences_from(&path);
+    assert_eq!(loaded.workspace_preset, WorkspacePreset::Custom);
+    assert!(loaded.custom_workspace_layout.is_some());
+    assert!(loaded.named_workspaces.is_empty());
+}
+
+#[test]
 fn host_persists_workspace_preference_updates() {
     let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
     let path = temp_preferences_path("workspace-preferences");
@@ -7497,8 +8220,10 @@ fn host_persists_workspace_preference_updates() {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: Default::default(),
             audio_output_device: Default::default(),
@@ -7607,8 +8332,10 @@ fn host_persists_workspace_changes_from_panel_focus_fallback() {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: Default::default(),
             audio_output_device: Default::default(),

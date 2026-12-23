@@ -119,6 +119,7 @@ pub(super) fn execute_professional_delivery_export(
             height: delivery.resolution.height,
         },
         export_color_context,
+        false,
         cancel,
         || execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel),
         &mut visual_session,

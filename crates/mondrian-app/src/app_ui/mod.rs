@@ -17,6 +17,7 @@ mod audio_mixer;
 mod audio_processor_rack;
 mod audio_sidechain;
 mod background_runtime;
+mod cache_preferences;
 mod clap_port_preset_dialog;
 mod clip_menu;
 mod color_management_controls;
@@ -80,4 +81,6 @@ pub mod window_controls;
 pub(crate) mod window_generation_history;
 #[cfg(any(test, feature = "validation"))]
 pub(crate) mod window_outer_receipt;
+pub mod workspace_catalog;
+mod workspace_dialog;
 pub mod workspace_layout;

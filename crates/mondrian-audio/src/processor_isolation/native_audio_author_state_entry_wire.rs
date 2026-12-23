@@ -92,17 +92,16 @@ pub(super) fn write_request(
     writer: &mut impl Write,
     request: &NativeAudioAuthorStateEntryRequest<'_>,
 ) -> io::Result<()> {
-    if request.configuration.is_empty() || request.configuration.len() > MAX_STATE {
+    if (request.format == NativeConfigurationFormat::Vst3ComponentAndController
+        && request.configuration.is_empty())
+        || request.configuration.len() > MAX_STATE
+    {
         return Err(invalid("state-entry configuration exceeds bounded codec"));
     }
     write_header(writer, 0)?;
     super::native_audio_object_wire::write_bind_request(writer, request.binding)?;
     write_source(writer, request.source)?;
-    let format: u32 = match request.format {
-        NativeConfigurationFormat::Vst3ComponentAndController => 1,
-        NativeConfigurationFormat::ClapState => 2,
-    };
-    writer.write_all(&format.to_le_bytes())?;
+    write_format(writer, request.format)?;
     writer.write_all(&(request.configuration.len() as u64).to_le_bytes())?;
     writer.write_all(request.configuration)?;
     writer.flush()
@@ -114,13 +113,11 @@ pub(super) fn read_request(reader: &mut impl Read) -> io::Result<OwnedStateEntry
     }
     let binding = super::native_audio_object_wire::read_bind_request(reader)?;
     let source = read_source(reader)?;
-    let format = match read32(reader)? {
-        1 => NativeConfigurationFormat::Vst3ComponentAndController,
-        2 => NativeConfigurationFormat::ClapState,
-        _ => return Err(invalid("state-entry configuration format")),
-    };
+    let format = read_format(reader)?;
     let length = read_extent(reader)?;
-    if length == 0 || length > MAX_STATE {
+    if (format == NativeConfigurationFormat::Vst3ComponentAndController && length == 0)
+        || length > MAX_STATE
+    {
         return Err(invalid("state-entry request extent"));
     }
     let mut configuration = Vec::new();
@@ -135,12 +132,58 @@ pub(super) fn read_request(reader: &mut impl Read) -> io::Result<OwnedStateEntry
     Ok(OwnedStateEntry { binding, source, format, configuration })
 }
 
+fn write_format(writer: &mut impl Write, format: NativeConfigurationFormat) -> io::Result<()> {
+    let tag: u32 = match format {
+        NativeConfigurationFormat::Vst3ComponentAndController => 1,
+        NativeConfigurationFormat::ClapState => 2,
+    };
+    writer.write_all(&tag.to_le_bytes())
+}
+
+fn read_format(reader: &mut impl Read) -> io::Result<NativeConfigurationFormat> {
+    match read32(reader)? {
+        1 => Ok(NativeConfigurationFormat::Vst3ComponentAndController),
+        2 => Ok(NativeConfigurationFormat::ClapState),
+        _ => Err(invalid("state-entry configuration format")),
+    }
+}
+
+fn write_tail(writer: &mut impl Write, tail: AudioProcessorTail) -> io::Result<()> {
+    let (tag, frames): (u32, u64) = match tail {
+        AudioProcessorTail::None => (0, 0),
+        AudioProcessorTail::Finite(frames) => (1, frames as u64),
+        AudioProcessorTail::Infinite => (2, 0),
+    };
+    writer.write_all(&tag.to_le_bytes())?;
+    writer.write_all(&frames.to_le_bytes())
+}
+
+fn read_tail(reader: &mut impl Read) -> io::Result<AudioProcessorTail> {
+    match (read32(reader)?, read_extent(reader)?) {
+        (0, 0) => Ok(AudioProcessorTail::None),
+        (1, frames) if frames != 0 => Ok(AudioProcessorTail::Finite(frames)),
+        (2, 0) => Ok(AudioProcessorTail::Infinite),
+        _ => Err(invalid("state-entry observed tail")),
+    }
+}
+
 pub(super) fn validate_receipt(receipt: NativeAudioAuthorStateEntryReceipt) -> io::Result<()> {
-    if receipt.source_binding.expected_object.process_id() != receipt.object.process_id()
-        || receipt.object.object_serial() <= receipt.source_binding.expected_object.object_serial()
-        || receipt.configuration_bytes == 0
+    let old = receipt.source_binding.expected_object;
+    let valid_object = match receipt.format {
+        NativeConfigurationFormat::Vst3ComponentAndController => {
+            receipt.object.process_id() == old.process_id()
+                && receipt.object.object_serial() > old.object_serial()
+        }
+        NativeConfigurationFormat::ClapState => receipt.object == old,
+    };
+    if !valid_object
+        || (receipt.format == NativeConfigurationFormat::Vst3ComponentAndController
+            && receipt.configuration_bytes == 0)
         || receipt.configuration_bytes > MAX_STATE
         || !receipt.contract.requires_state_entry()
+        || matches!(receipt.observed_tail, AudioProcessorTail::Finite(0))
+        || (receipt.format == NativeConfigurationFormat::Vst3ComponentAndController
+            && receipt.observed_tail != receipt.contract.tail())
     {
         return Err(invalid(
             "state-entry actual incarnation/configuration/contract",
@@ -156,6 +199,7 @@ pub(super) fn write_receipt(
     validate_receipt(receipt)?;
     super::native_audio_object_wire::write_bind_request(writer, receipt.source_binding)?;
     write_source(writer, receipt.source)?;
+    write_format(writer, receipt.format)?;
     // Reuse the exact existing object codec by its typed binding field.
     super::native_audio_object_wire::write_bind_request(
         writer,
@@ -168,13 +212,8 @@ pub(super) fn write_receipt(
     writer.write_all(&receipt.configuration_sha256)?;
     let contract = receipt.contract;
     writer.write_all(&(contract.algorithmic_latency_frames() as u64).to_le_bytes())?;
-    let (tail, frames): (u32, u64) = match contract.tail() {
-        AudioProcessorTail::None => (0, 0),
-        AudioProcessorTail::Finite(frames) => (1, frames as u64),
-        AudioProcessorTail::Infinite => (2, 0),
-    };
-    writer.write_all(&tail.to_le_bytes())?;
-    writer.write_all(&frames.to_le_bytes())?;
+    write_tail(writer, contract.tail())?;
+    write_tail(writer, receipt.observed_tail)?;
     let flags: u32 = u32::from(contract.requires_state_entry())
         | (u32::from(contract.realtime_capable()) << 1)
         | (u32::from(contract.offline_capable()) << 2);
@@ -187,6 +226,7 @@ pub(super) fn read_receipt(
 ) -> io::Result<NativeAudioAuthorStateEntryReceipt> {
     let source_binding = super::native_audio_object_wire::read_bind_request(reader)?;
     let source = read_source(reader)?;
+    let format = read_format(reader)?;
     let fresh = super::native_audio_object_wire::read_bind_request(reader)?;
     if fresh.binding != source_binding.binding {
         return Err(invalid("state-entry reused object field ID"));
@@ -195,14 +235,8 @@ pub(super) fn read_receipt(
     let mut configuration_sha256 = [0; 32];
     reader.read_exact(&mut configuration_sha256)?;
     let latency = read_extent(reader)?;
-    let tail_tag = read32(reader)?;
-    let frames = read_extent(reader)?;
-    let tail = match (tail_tag, frames) {
-        (0, 0) => AudioProcessorTail::None,
-        (1, frames) if frames != 0 => AudioProcessorTail::Finite(frames),
-        (2, 0) => AudioProcessorTail::Infinite,
-        _ => return Err(invalid("state-entry observed tail")),
-    };
+    let tail = read_tail(reader)?;
+    let observed_tail = read_tail(reader)?;
     let flags = read32(reader)?;
     if flags & !7 != 0 || flags & 1 == 0 {
         return Err(invalid("state-entry observed flags"));
@@ -220,10 +254,12 @@ pub(super) fn read_receipt(
     let receipt = NativeAudioAuthorStateEntryReceipt {
         source_binding,
         source,
+        format,
         object: fresh.expected_object,
         configuration_sha256,
         configuration_bytes,
         contract,
+        observed_tail,
     };
     validate_receipt(receipt)?;
     Ok(receipt)
@@ -306,9 +342,11 @@ mod state_entry_contract_tests {
             source: NativeAudioAuthorStateEntrySource::SelectedTerminal {
                 revision: NonZeroU64::new(19).expect("delivered source revision"),
             },
+            format: NativeConfigurationFormat::Vst3ComponentAndController,
             object: object(12),
             configuration_sha256: [37; 32],
             configuration_bytes: 92,
+            observed_tail: AudioProcessorTail::None,
             contract: AudioProcessorExecutionContract::new(
                 0,
                 AudioProcessorTail::None,
@@ -406,6 +444,32 @@ mod state_entry_contract_tests {
         })
         .is_err());
     }
+    #[test]
+    fn clap_state_entry_preserves_actual_object_identity_on_reset() {
+        let original = receipt();
+        let reset = NativeAudioAuthorStateEntryReceipt {
+            format: NativeConfigurationFormat::ClapState,
+            object: original.source_binding.expected_object,
+            observed_tail: AudioProcessorTail::Finite(41),
+            ..original
+        };
+        let outcome = NativeAudioAuthorStateEntryOutcome::Prepared(reset);
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, outcome).expect("same-object reset receipt");
+        assert_eq!(read_reply(&mut Cursor::new(bytes)).unwrap(), outcome);
+        assert_eq!(reset.observed_tail(), AudioProcessorTail::Finite(41));
+        assert!(validate_receipt(NativeAudioAuthorStateEntryReceipt {
+            object: original.object,
+            ..reset
+        })
+        .is_err());
+        assert!(validate_receipt(NativeAudioAuthorStateEntryReceipt {
+            format: original.format,
+            ..reset
+        })
+        .is_err());
+    }
+
     #[test]
     fn native_state_entry_wire_roundtrips_each_typed_refusal_and_failed_child_never_prepared() {
         use NativeAudioAuthorStateEntryRefusal::*;

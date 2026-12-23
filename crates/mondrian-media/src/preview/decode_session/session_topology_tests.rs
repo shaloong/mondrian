@@ -103,6 +103,65 @@ fn native_ffv1_exact_budget_is_not_a_terminal_frame_boundary() {
     }
 }
 
+#[test]
+#[ignore = "requires the actual 4K60 Main10 fixture with a four-second GOP and native hardware decode"]
+fn native_long_gop_scrub_produces_frame_within_hot_budget() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_REALTIME_4K60_MEDIA_PATH").expect("explicit long-GOP media"),
+    );
+    let mut context = PreviewDecodeSessionContext::new();
+    let request_for = |index, mode| {
+        let mut request = PreviewDecodeRequest::new(
+            &path,
+            SourceSampleTarget::covering(mondrian_core::TimelineTime::new(index, 60).unwrap()),
+            mode,
+            PreviewSourceColorContract::automatic(ColorSpace::Rec709, DecodedVideoRange::Limited),
+        )
+        .with_field_processing(PreviewSourceFieldProcessing::Progressive)
+        .with_fingerprint(MediaFileFingerprint::capture(&path))
+        .with_adaptive_hints(PreviewDecodeAdaptiveHints {
+            scrub_class: PreviewScrubAdaptiveClass::HotRegion,
+            ..PreviewDecodeAdaptiveHints::default()
+        })
+        .with_hardware_decode_request(PreviewHardwareDecodeRequest::RequireGpuResident);
+        request.representation = PreviewDecodeRepresentation::NativeSurface;
+        request
+    };
+    for index in [79, 197, 321, 79] {
+        let outcome = context
+            .decode_cancellable(
+                request_for(index, PreviewDecodeAccessMode::ScrubCursor),
+                || false,
+            )
+            .unwrap_or_else(|error| panic!("bounded scrub at {index} must present: {error}"));
+        let PreviewDecodeOutcome::NativeGpuFrame(frame) = outcome else {
+            panic!("bounded scrub must retain the hardware decode path");
+        };
+        assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
+        assert!(frame.diagnostics.selected_pts.is_some());
+        assert!(
+            frame.diagnostics.decoded_frame_count <= frame.diagnostics.forward_decode_budget_frames
+        );
+        drop(frame);
+
+        let outcome = context
+            .decode_cancellable(
+                request_for(index, PreviewDecodeAccessMode::RandomAccessStillFrame),
+                || false,
+            )
+            .unwrap_or_else(|error| panic!("exact settlement at {index} must decode: {error}"));
+        let PreviewDecodeOutcome::NativeGpuFrame(frame) = outcome else {
+            panic!("exact settlement must retain the hardware decode path");
+        };
+        assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
+        assert_eq!(
+            frame.diagnostics.selected_pts,
+            frame.diagnostics.requested_pts
+        );
+        assert!(!frame.diagnostics.temporal_approximation);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires actual VideoToolbox and the sixty-frame Main10 motion/B fixture"]

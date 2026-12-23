@@ -82,6 +82,7 @@ fn focused_numeric_curve_copy_uses_complete_local_selection() {
     let mut editor = numeric_curve_editor(
         &localizer,
         Some(ParameterCurveGestureTarget::Clip {
+            channel_index: 0,
             clip_id: selection.clip_id,
             parameter: model.property.clone(),
         }),
@@ -274,7 +275,11 @@ fn temporal_insert_draft_never_paints_another_keys_controls() {
     let localizer = Localizer::new(crate::app_ui::localization::AppUiLocale::EnUs).expect("locale");
     let mut editor = numeric_curve_editor(
         &localizer,
-        Some(ParameterCurveGestureTarget::Clip { clip_id, parameter: model.property.clone() }),
+        Some(ParameterCurveGestureTarget::Clip {
+            clip_id,
+            parameter: model.property.clone(),
+            channel_index: 0,
+        }),
         model.clone(),
         true,
         None,
@@ -370,6 +375,7 @@ fn fixture_curve_editor(selection: SelectedClipRef, model: &InspectorCurveModel)
     let mut editor = numeric_curve_editor(
         &localizer,
         Some(ParameterCurveGestureTarget::Clip {
+            channel_index: 0,
             clip_id: selection.clip_id,
             parameter: model.property.clone(),
         }),
@@ -2376,7 +2382,11 @@ fn temporal_handles_route_into_one_reversible_author_gesture() {
             Localizer::new(crate::app_ui::localization::AppUiLocale::EnUs).expect("locale");
         let mut editor = numeric_curve_editor(
             &localizer,
-            Some(ParameterCurveGestureTarget::Clip { clip_id, parameter: model.property.clone() }),
+            Some(ParameterCurveGestureTarget::Clip {
+                clip_id,
+                parameter: model.property.clone(),
+                channel_index: 0,
+            }),
             model.clone(),
             true,
             None,

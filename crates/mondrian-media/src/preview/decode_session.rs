@@ -548,16 +548,15 @@ impl PreviewDecodeSessionContext {
                     self.decoder_thread_limit,
                     should_cancel,
                 ) {
-                    Ok(outcome) => Ok(mark_runtime_hardware_fallback(
-                        outcome,
-                        requested_hardware,
-                    )),
-                    Err(software_error) => Err(MondrianError::DecodeFailed {
-                        asset_id: request.path.display().to_string(),
-                        reason: format!(
-                            "hardware-preferred decode failed ({hardware_error}); bounded software recovery also failed ({software_error})"
-                        ),
-                    }),
+                    Ok(outcome) => Ok(mark_runtime_hardware_fallback(outcome, requested_hardware)),
+                    Err(software_error) => {
+                        tracing::debug!(
+                            %hardware_error,
+                            %software_error,
+                            "software recovery after hardware failure also failed"
+                        );
+                        Err(software_error)
+                    }
                 }
             }
             Err(error) => Err(error),
@@ -2030,11 +2029,6 @@ impl PreviewDecodeSession {
         let decode_target_pts = policy.decode_target_pts(stream_target_pts);
         let selection_frame_duration_pts =
             self.field_processor.selection_duration_pts(self.frame_duration_pts);
-        self.decoder.skip_frame(if policy.keyframe_only {
-            ffmpeg::codec::discard::Discard::NonKey
-        } else {
-            ffmpeg::codec::discard::Discard::Default
-        });
         if adaptive_hints.playback_direction == PreviewPlaybackDirection::Forward
             && !self.retains_still_predecessors(access_mode)
         {
@@ -2695,76 +2689,29 @@ impl PreviewDecodeSession {
             }
         }
 
-        let (min_ts, seek_target_ts, max_ts, seek_flags, mut used_anchor_pts) = match policy
-            .seek_strategy
+        // A bounded work budget limits packets submitted to the codec, not
+        // the distance a demux seek can travel. Even in approximate scrub,
+        // entering a dependent picture without its decode root is invalid.
+        if policy.seek_strategy == PreviewDecodeSeekStrategy::BoundedKeyframe
+            && allow_nearer_locator
+            && !self.field_processor.requires_temporal_preroll()
         {
-            PreviewDecodeSeekStrategy::KeyframeBefore => {
-                // Container indexes identify decode timestamps, not the target
-                // picture's presentation timestamp. Seek the known key packet
-                // itself; some demuxers otherwise land on a dependent packet
-                // between that root and the requested PTS.
-                let seek_target = seek_anchor_pts.unwrap_or(target_pts);
-                (
-                    seek_anchor_pts.unwrap_or(i64::MIN),
-                    seek_target,
-                    seek_target,
-                    ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
-                    seek_anchor_pts,
-                )
-            }
-            PreviewDecodeSeekStrategy::BoundedAnyFrame => {
-                let window_numerator = i64::try_from(policy.any_seek_window_ms).map_err(|_| {
-                    MondrianError::DecodeFailed {
-                        asset_id: self.path.display().to_string(),
-                        reason: format!(
-                            "seek window {} ms exceeds exact time range",
-                            policy.any_seek_window_ms
-                        ),
-                    }
-                })?;
-                let seek_window = TimelineTime::new(window_numerator, 1_000).map_err(|error| {
-                    MondrianError::DecodeFailed {
-                        asset_id: self.path.display().to_string(),
-                        reason: format!("invalid exact seek window: {error}"),
-                    }
-                })?;
-                let seek_window_pts = duration_to_time_base_ticks(
-                    seek_window,
-                    i64::from(self.stream_tb.numerator()),
-                    i64::from(self.stream_tb.denominator()),
-                )
-                .map_err(|reason| MondrianError::DecodeFailed {
-                    asset_id: self.path.display().to_string(),
-                    reason,
-                })?
-                .max(1);
-                let window_min_ts = target_pts.saturating_sub(seek_window_pts);
-                let used_anchor_pts = seek_anchor_pts.filter(|anchor| {
-                    *anchor <= target_pts
-                        && pts_distance_to_frames(
-                            target_pts.saturating_sub(*anchor),
-                            self.frame_duration_pts,
-                        ) <= policy.forward_decode_budget_frames
-                });
-                if let Some(anchor_pts) = used_anchor_pts {
-                    (
-                        anchor_pts,
-                        anchor_pts,
-                        anchor_pts,
-                        ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
-                        Some(anchor_pts),
-                    )
-                } else {
-                    (
-                        window_min_ts,
-                        target_pts,
-                        target_pts.saturating_add(seek_window_pts),
-                        ffmpeg::ffi::AVSEEK_FLAG_ANY,
-                        None,
-                    )
-                }
-            }
-        };
+            seek_anchor_pts = self.seek_index.nearest_keyframe(target_pts).filter(|anchor| {
+                // A sparse session index may contain only the origin. Let the
+                // demuxer discover a closer root rather than presenting the
+                // same distant picture for an entire unindexed recording.
+                self.seek_index.source == PreviewSeekIndexSource::ProbeBacked
+                    || pts_distance_to_frames(
+                        target_pts.abs_diff(*anchor).min(i64::MAX as u64) as i64,
+                        self.frame_duration_pts,
+                    ) <= policy.forward_decode_budget_frames
+            });
+        }
+        let seek_target_ts = seek_anchor_pts.unwrap_or(target_pts);
+        let min_ts = seek_anchor_pts.unwrap_or(i64::MIN);
+        let max_ts = seek_target_ts;
+        let seek_flags = ffmpeg::ffi::AVSEEK_FLAG_BACKWARD;
+        let mut used_anchor_pts = seek_anchor_pts;
 
         self.at_demux_origin = false;
         self.interrupt_state.set_checkpoint(PreviewDecodeCancellationCheckpoint::Seek);
@@ -2927,7 +2874,10 @@ impl PreviewDecodeSession {
         candidates.duplicate_pts = self.duplicate_decoded_pts;
         let mut frames_decoded: usize = 0;
         let mut video_packets_submitted: usize = seek_resolution.probe_work_units;
-        let mut awaiting_seek_root = seek_resolution.anchor_pts.is_some();
+        let mut awaiting_seek_root = seek_resolution.anchor_pts.is_some()
+            || (policy.access_mode == PreviewDecodeAccessMode::ScrubCursor
+                && !self.at_demux_origin
+                && self.last_pts.is_none());
         let mut non_reference_discard_until_pts = exact_seek_non_reference_discard_until_pts(
             policy,
             stream_target_pts,
@@ -2944,12 +2894,16 @@ impl PreviewDecodeSession {
             non_reference_discard_until_pts = None;
             candidates.retain_still_predecessors = true;
         }
-        self.decoder.skip_frame(
-            non_reference_discard_until_pts
-                .map_or(ffmpeg::codec::discard::Discard::Default, |_| {
-                    ffmpeg::codec::discard::Discard::NonReference
-                }),
-        );
+        let discard = if non_reference_discard_until_pts.is_some() {
+            ffmpeg::codec::discard::Discard::NonReference
+        } else {
+            // Scrub approximation is a presentation policy. Discarding non-key
+            // pictures can hold the first reordered output until the next GOP,
+            // even though the current root was valid. Decode its dependencies
+            // normally and stop on the first admissible observed candidate.
+            ffmpeg::codec::discard::Discard::Default
+        };
+        self.decoder.skip_frame(discard);
         let selection_scale = self.field_processor.selection_scale();
         let exact_select_distance_pts = self
             .field_processor
@@ -2961,15 +2915,6 @@ impl PreviewDecodeSession {
                     .saturating_mul(selection_scale)
                     .max(1),
             );
-        let max_select_distance_pts = if policy.keyframe_only {
-            self.seek_index
-                .adjacent_keyframe_radius(stream_target_pts)
-                .map(|radius| radius.saturating_mul(selection_scale))
-                .unwrap_or(exact_select_distance_pts)
-                .max(exact_select_distance_pts)
-        } else {
-            exact_select_distance_pts
-        };
         let choose_and_convert = |session: &mut Self,
                                   candidates: &RetainedDecodedCandidateWindow|
          -> Result<
@@ -3012,6 +2957,17 @@ impl PreviewDecodeSession {
                 reason: "temporal selector lost its retained decoded-frame candidate".to_owned(),
             })?;
 
+            let max_select_distance_pts =
+                if policy.access_mode == PreviewDecodeAccessMode::ScrubCursor {
+                    session
+                        .seek_index
+                        .adjacent_keyframe_radius(stream_target_pts)
+                        .map(|radius| radius.saturating_mul(selection_scale))
+                        .unwrap_or(exact_select_distance_pts)
+                        .max(exact_select_distance_pts)
+                } else {
+                    exact_select_distance_pts
+                };
             if !decoded_temporal_candidate_within_selection_distance(
                 selected_extent,
                 target_pts,
@@ -3173,7 +3129,8 @@ impl PreviewDecodeSession {
             // after the target (HEVC CRA leading pictures need the prior GOP).
             // Every retreat is strictly earlier and spends the existing budget.
             let missing_key_root = awaiting_seek_root && !packet.is_key();
-            let root_presents_after_target = !policy.keyframe_only
+            let root_presents_after_target = policy.access_mode
+                != PreviewDecodeAccessMode::ScrubCursor
                 && frames_decoded == 0
                 && candidates.before().is_none()
                 && packet.is_key()
@@ -3182,6 +3139,7 @@ impl PreviewDecodeSession {
                 let earlier = seek_resolution
                     .anchor_pts
                     .and_then(|anchor| anchor.checked_sub(1))
+                    .or_else(|| seek_resolution.anchor_pts.is_none().then_some(stream_target_pts))
                     .and_then(|before| self.seek_index.keyframe_at_or_before(before));
                 if let Some(earlier) = earlier {
                     video_packets_submitted = video_packets_submitted.saturating_add(1);
@@ -3398,7 +3356,6 @@ pub(super) fn exact_seek_non_reference_discard_until_pts(
     frame_duration_pts: i64,
 ) -> Option<i64> {
     (policy.access_mode == PreviewDecodeAccessMode::RandomAccessStillFrame
-        && !policy.keyframe_only
         && policy.seek_strategy == PreviewDecodeSeekStrategy::KeyframeBefore)
         .then(|| {
             target_pts.saturating_sub(
@@ -4042,6 +3999,23 @@ mod scrub_target_tests {
         let index = PreviewSeekIndex::from_probe_keyframes(vec![-41, 79]);
         assert_eq!(index.keyframe_at_or_before(7), Some(-41));
         assert_eq!(policy.decode_target_pts(7), 7);
+        assert_eq!(index.nearest_keyframe(7), Some(-41));
+    }
+
+    #[test]
+    fn scrub_seek_root_is_nearest_even_beyond_forward_work_budget() {
+        let index = PreviewSeekIndex::from_probe_keyframes(vec![0, 240, 480]);
+        let policy =
+            PreviewDecodeAccessPolicy::for_access_mode(PreviewDecodeAccessMode::ScrubCursor)
+                .apply_adaptive_hints(PreviewDecodeAdaptiveHints {
+                    scrub_class: PreviewScrubAdaptiveClass::SlowLatency,
+                    ..PreviewDecodeAdaptiveHints::default()
+                });
+        let distance = policy.forward_decode_budget_frames as i64 + 1;
+        assert_eq!(index.nearest_keyframe(distance), Some(0));
+        assert_eq!(index.nearest_keyframe(240 - distance), Some(240));
+        assert_eq!(index.nearest_keyframe(120), Some(0));
+        assert_eq!(PreviewSeekIndex::default().nearest_keyframe(7), None);
     }
 }
 

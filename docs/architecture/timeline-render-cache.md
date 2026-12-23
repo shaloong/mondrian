@@ -84,7 +84,12 @@ is absent or relative). A missing absolute root disables this optional cache.
 The working directory is never used as a fallback. Project proxy locations
 and the in-memory frame store have separate owners and budgets.
 
-Run the following commands with the editor closed. The configure example
+Preferences displays the current store, occupancy and hit/miss counters. Saved
+policy edits take effect at next startup. Online clear runs on the existing
+cache worker, under the store's writer ownership, and reports its own terminal
+result. Active Preview may repopulate cleared entries.
+
+Run the following CLI commands with the editor closed. The configure example
 uses the platform default path, a 20 GiB logical budget and 2 GiB of reserved
 free space. Replace `default` with a quoted absolute directory to move future
 writes. A path change leaves the previous directory untouched.

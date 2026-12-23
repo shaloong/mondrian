@@ -301,6 +301,14 @@ impl Slider {
 }
 
 impl Widget for Slider {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> WidgetId {
         self.id
     }
@@ -351,7 +359,8 @@ impl Widget for Slider {
                 self.update_value(position, ctx);
                 EventResult::Handled
             }
-            UiEvent::MouseUp { button: MouseButton::Left, .. } if self.dragging => {
+            UiEvent::MouseUp { position, button: MouseButton::Left, .. } if self.dragging => {
+                self.update_value(position, ctx);
                 self.finish_edit(ctx);
                 self.dragging = false;
                 ctx.release_pointer_capture(self.id);
@@ -1206,6 +1215,45 @@ mod tests {
         );
 
         assert_eq!(s.value(), 51.0);
+    }
+
+    #[test]
+    fn slider_finish_uses_captured_release_coordinate_without_a_move_event() {
+        let edits = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let captured = edits.clone();
+        let mut slider = Slider::new(0.0, 0.0, 1.0).on_edit(move |edit, value| {
+            captured.borrow_mut().push((edit, value));
+            None::<Action>
+        });
+        let bounds = Rect::new(0.0, 0.0, 240.0, 32.0);
+        slider.layout(bounds);
+        let mut ctx = event_ctx();
+        let release = Point::new(bounds.x + bounds.width, bounds.center().y);
+        let expected = slider
+            .model
+            .value_at_ratio(slider.geometry.get().ratio_at_position(bounds, release));
+        slider.event(
+            &UiEvent::MouseDown {
+                position: bounds.center(),
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        slider.event(
+            &UiEvent::MouseUp {
+                position: release,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert!(!slider.has_active_pointer_interaction());
+        assert_eq!(slider.value(), expected);
+        let edits = edits.borrow();
+        let (phase, value) = edits.last().expect("finished gesture");
+        assert!(matches!(phase, ValueEdit::Finish(_)));
+        assert_eq!(*value, expected);
     }
 
     #[test]

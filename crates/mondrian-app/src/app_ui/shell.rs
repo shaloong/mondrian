@@ -25,6 +25,10 @@ use mondrian_ui_widgets::{
 use std::path::Path;
 
 use super::floating_tools::{self, FloatingTools};
+use super::workspace_catalog::{
+    selected_workspace_layout, NamedWorkspaceCatalog, WorkspaceEditError,
+};
+use super::workspace_dialog::{WorkspaceNameDialog, WorkspaceNameMode};
 use crate::app::product_action::{
     AudioInstallClapLibraryPayload, AudioInstallVst3PluginPayload, AudioProductAction,
     ProductAction, VisualEffectInstallOpenFxBundlePayload, VisualEffectProductAction,
@@ -33,17 +37,16 @@ use crate::app::ui_actions::{
     app_shell_export_portable_package_action,
     app_shell_preferences_display_management_changed_action, assets_import_files_action,
     assets_relink_asset_action, assets_set_interpretation_action, export_edit_draft_action,
-    project_create_with_settings_action, project_recover_from_autosave_action,
-    project_update_color_environment_action, sequence_update_settings_action,
-    AppShellCopySystemInfoPayload, AppShellInterpretAssetDialogPayload,
-    AppShellOpenRecentProjectPayload, AppShellRelinkAssetDialogPayload,
-    AppShellRelocatePanelPayload, AppShellRevealInFileManagerPayload, AssetsImportFilesPayload,
-    AssetsRelinkAssetPayload, DockDropAreaPayload, ExportDraftEdit, ExportOutputDialogPayload,
-    ImportMediaDialogPayload, InterpretAssetDraftUpdatePayload, NewProjectDraftUpdatePayload,
-    PreferencesTabPayload, ProjectRecoverFromAutosavePayload, ProjectSettingsDraftUpdatePayload,
-    ProjectUpdateColorEnvironmentPayload, SequenceSettingsDraftUpdatePayload,
-    SequenceSettingsTabPayload, ViewerSetZoomScalePayload, APP_SHELL_ABOUT,
-    APP_SHELL_CANCEL_NEW_PROJECT_DIALOG, APP_SHELL_CLOSE_MODAL,
+    project_create_with_settings_action, project_update_color_environment_action,
+    sequence_update_settings_action, AppShellCopySystemInfoPayload,
+    AppShellInterpretAssetDialogPayload, AppShellOpenRecentProjectPayload,
+    AppShellRelinkAssetDialogPayload, AppShellRelocatePanelPayload,
+    AppShellRevealInFileManagerPayload, AssetsImportFilesPayload, AssetsRelinkAssetPayload,
+    DockDropAreaPayload, ExportDraftEdit, ExportOutputDialogPayload, ImportMediaDialogPayload,
+    InterpretAssetDraftUpdatePayload, NewProjectDraftUpdatePayload, PreferencesTabPayload,
+    ProjectSettingsDraftUpdatePayload, ProjectUpdateColorEnvironmentPayload,
+    SequenceSettingsDraftUpdatePayload, SequenceSettingsTabPayload, ViewerSetZoomScalePayload,
+    APP_SHELL_ABOUT, APP_SHELL_CANCEL_NEW_PROJECT_DIALOG, APP_SHELL_CLOSE_MODAL,
     APP_SHELL_CONFIRM_INTERPRET_ASSET_DIALOG, APP_SHELL_CONFIRM_NEW_PROJECT_DIALOG,
     APP_SHELL_CONFIRM_PROJECT_SETTINGS, APP_SHELL_CONFIRM_SEQUENCE_SETTINGS,
     APP_SHELL_COPY_SYSTEM_INFO, APP_SHELL_EXPORT_OUTPUT_DIALOG,
@@ -55,11 +58,11 @@ use crate::app::ui_actions::{
     APP_SHELL_OPEN_PROJECT_DIALOG, APP_SHELL_OPEN_RECENT_PROJECT, APP_SHELL_PREFERENCES,
     APP_SHELL_PREFERENCES_SELECT_DISPLAY_ICC_PROFILE, APP_SHELL_PREFERENCES_TAB_CHANGED,
     APP_SHELL_PROJECT_SETTINGS, APP_SHELL_PROJECT_SETTINGS_DRAFT_CHANGED,
-    APP_SHELL_RECOVER_PROJECT, APP_SHELL_RELINK_ASSET_DIALOG, APP_SHELL_RELOCATE_PANEL,
-    APP_SHELL_REVEAL_IN_FILE_MANAGER, APP_SHELL_SAVE_PROJECT_AS_DIALOG,
-    APP_SHELL_SELECT_CUSTOM_OCIO_CONFIG, APP_SHELL_SEQUENCE_SETTINGS,
-    APP_SHELL_SEQUENCE_SETTINGS_DRAFT_CHANGED, APP_SHELL_SEQUENCE_SETTINGS_TAB_CHANGED,
-    VIEWER_CYCLE_ZOOM, VIEWER_NAMESPACE, VIEWER_SET_ZOOM_SCALE,
+    APP_SHELL_RELINK_ASSET_DIALOG, APP_SHELL_RELOCATE_PANEL, APP_SHELL_REVEAL_IN_FILE_MANAGER,
+    APP_SHELL_SAVE_PROJECT_AS_DIALOG, APP_SHELL_SELECT_CUSTOM_OCIO_CONFIG,
+    APP_SHELL_SEQUENCE_SETTINGS, APP_SHELL_SEQUENCE_SETTINGS_DRAFT_CHANGED,
+    APP_SHELL_SEQUENCE_SETTINGS_TAB_CHANGED, VIEWER_CYCLE_ZOOM, VIEWER_NAMESPACE,
+    VIEWER_SET_ZOOM_SCALE,
 };
 use crate::app::waveform_service::AudioWaveformSource;
 use crate::app::{AppState, StatusLogEntry};
@@ -74,7 +77,8 @@ use crate::app_ui::new_project_dialog::{default_project_file_name, AppUiNewProje
 use crate::app_ui::notifications::NotificationOverlay;
 use crate::app_ui::panels::{
     build_dock_tree_for_preset, build_dock_tree_from_layout, AppUiPanelModels,
-    AssetThumbnailSource, ScopesPanelModel, ViewerPanelModel, ViewerPreviewSource,
+    AssetThumbnailSource, LayerCurveChannel, ScopesPanelModel, ViewerPanelModel,
+    ViewerPreviewSource,
 };
 use crate::app_ui::pending_close_dialog::PendingCloseDialogAction;
 use crate::app_ui::preferences_dialog::{AppUiPreferencesModel, PreferencesDialogTab};
@@ -87,7 +91,7 @@ use mondrian_core::{ColorSpace, MondrianError, Result, WorkingColorSpace};
 
 /// Default file extension for Mondrian project containers.
 pub const PROJECT_FILE_EXTENSION: &str = "mdp";
-const STATUS_BAR_HEIGHT: f32 = 24.0;
+const STATUS_BAR_HEIGHT: f32 = 22.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DockPanelState {
@@ -186,6 +190,7 @@ struct StatusBarModel {
     is_error: bool,
     is_busy: bool,
     context: String,
+    audio_notice: Option<&'static str>,
 }
 
 impl Default for StatusBarModel {
@@ -195,6 +200,7 @@ impl Default for StatusBarModel {
             is_error: false,
             is_busy: false,
             context: String::new(),
+            audio_notice: None,
         }
     }
 }
@@ -231,19 +237,19 @@ impl StatusBar {
     }
 
     fn accessible_history_name(&self) -> String {
+        let status = self.model.audio_notice.map_or_else(
+            || self.model.message.clone(),
+            |notice| format!("{} · {}", self.model.message, self.localizer.text(notice)),
+        );
         if !self.history_open {
-            return self.localizer.format_text(
-                "status-history-accessibility",
-                "status",
-                &self.model.message,
-            );
+            return self.localizer.format_text("status-history-accessibility", "status", &status);
         }
         let mut message = AppMessage::new(if self.history.is_empty() {
             "status-history-accessibility-empty"
         } else {
             "status-history-accessibility-open"
         })
-        .with_text("status", &self.model.message);
+        .with_text("status", &status);
         if !self.history.is_empty() {
             let entries = self
                 .history
@@ -433,11 +439,14 @@ impl Widget for StatusBar {
         let text_y = self.bounds.y + ((self.bounds.height - font_size) * 0.5).max(0.0);
 
         let content_width = (self.bounds.width - padding * 2.0).max(0.0);
-        let context_text = if self.model.context.is_empty() {
-            String::new()
+        let audio_notice = self.model.audio_notice.map(|id| self.localizer.text(id));
+        let context = audio_notice.as_deref().unwrap_or(&self.model.context);
+        let context_max_width = if audio_notice.is_some() {
+            content_width * 0.55
         } else {
-            elide_text_to_width(&self.model.context, font_size, content_width * 0.38)
+            content_width * 0.38
         };
+        let context_text = elide_text_to_width(context, font_size, context_max_width);
         let context_width = estimate_text_width(&context_text, font_size);
         let message_max_width = if context_text.is_empty() {
             content_width
@@ -461,7 +470,11 @@ impl Widget for StatusBar {
                 &context_text,
                 font_size,
                 Point::new(context_x, text_y),
-                colors.muted_foreground,
+                if audio_notice.is_some() {
+                    colors.warning
+                } else {
+                    colors.muted_foreground
+                },
             );
         }
         ctx.pop_clip();
@@ -582,7 +595,28 @@ fn status_bar_model(state: &AppState, localizer: &Localizer) -> StatusBarModel {
         })
         .unwrap_or_else(|| localizer.text("status-no-project"));
 
-    StatusBarModel { message, is_error, is_busy, context }
+    StatusBarModel {
+        message,
+        is_error,
+        is_busy,
+        context,
+        audio_notice: audio_playback_notice(state.requested_audio_playback_state()),
+    }
+}
+
+/// Temporary device/PCM conditions are independent of author notifications
+/// and export progress. Only audible playback needs an attention indicator.
+fn audio_playback_notice(
+    state: Option<mondrian_media::AudioPlaybackState>,
+) -> Option<&'static str> {
+    use mondrian_media::AudioPlaybackState;
+    match state? {
+        AudioPlaybackState::ExecutionUnavailable => Some("status-audio-execution-unavailable"),
+        AudioPlaybackState::DeviceUnavailable => Some("status-audio-device-unavailable"),
+        AudioPlaybackState::Recovering => Some("status-audio-recovering"),
+        AudioPlaybackState::RenderBlocked => Some("status-audio-render-blocked"),
+        _ => None,
+    }
 }
 
 fn active_export_status_text(
@@ -705,13 +739,6 @@ pub fn try_resolve_app_shell_action(
             let payload: AppShellOpenRecentProjectPayload = serde_json::from_value(payload)
                 .map_err(|err| app_shell_action_error(&name, err))?;
             Ok(Some(Action::OpenProject(payload.project_file)))
-        }
-        Action::Custom { namespace, name, payload }
-            if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_RECOVER_PROJECT =>
-        {
-            let payload: ProjectRecoverFromAutosavePayload = serde_json::from_value(payload)
-                .map_err(|err| app_shell_action_error(&name, err))?;
-            Ok(Some(project_recover_from_autosave_action(payload)))
         }
         Action::Custom { namespace, name, payload }
             if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_IMPORT_MEDIA_DIALOG =>
@@ -907,9 +934,13 @@ pub fn try_resolve_app_shell_action(
                 .map_err(|error| native_shell_error(&name, error))?
                 .into_selection()
                 .map(|path| {
-                    export_edit_draft_action(ExportDraftEdit::OutputPath(
-                        path.display().to_string(),
-                    ))
+                    if let Some(job_id) = payload.retry_job_id {
+                        crate::app::ui_actions::export_retry_action(job_id, Some(path))
+                    } else {
+                        export_edit_draft_action(ExportDraftEdit::OutputPath(
+                            path.display().to_string(),
+                        ))
+                    }
                 }))
         }
         Action::Custom { namespace, name, .. }
@@ -1126,11 +1157,13 @@ pub struct AppUiAppRoot {
     notification_session_id: Option<AuthoringSessionId>,
     models: AppUiPanelModels,
     asset_folder_id: Option<String>,
+    layer_curve_channel: LayerCurveChannel,
     preferences_model: AppUiPreferencesModel,
     localizer: Localizer,
     audio_output_device_catalog: AudioOutputDeviceCatalogState,
     workspace_preset: WorkspacePreset,
     custom_workspace_layout: Option<AppUiWorkspaceLayout>,
+    named_workspaces: NamedWorkspaceCatalog,
     viewer_zoom_mode: ViewerZoomMode,
     active_sequence: Option<Sequence>,
     project_color_environment: mondrian_core::ProjectColorEnvironment,
@@ -1524,8 +1557,10 @@ impl AppUiAppRoot {
                 thumbnails,
                 preview,
                 Some(&localizer),
+                LayerCurveChannel::default(),
             );
         models.timeline.waveform_display = preferences.waveform_display;
+        models.inspector.scale_linked = preferences.inspector_scale_linked;
         models.timeline.waveform_source = waveform_source;
         apply_video_scopes_preferences(&mut models, state, preferences);
         apply_viewer_canvas_background(&mut models, preferences.viewer_canvas_background);
@@ -1560,6 +1595,7 @@ impl AppUiAppRoot {
             preferences_model,
             preferences.workspace_preset,
             preferences.custom_workspace_layout.clone(),
+            preferences.named_workspaces.clone(),
             status_model,
         );
         root.set_floating(preferences.floating_tools.clone());
@@ -1605,6 +1641,7 @@ impl AppUiAppRoot {
             AppUiPreferencesModel::default(),
             workspace_preset,
             None,
+            NamedWorkspaceCatalog::default(),
             StatusBarModel::default(),
         )
     }
@@ -1612,9 +1649,10 @@ impl AppUiAppRoot {
     fn new_with_preferences(
         title_bar: TitleBar,
         mut models: AppUiPanelModels,
-        preferences_model: AppUiPreferencesModel,
-        workspace_preset: WorkspacePreset,
+        mut preferences_model: AppUiPreferencesModel,
+        mut workspace_preset: WorkspacePreset,
         custom_workspace_layout: Option<AppUiWorkspaceLayout>,
+        named_workspaces: NamedWorkspaceCatalog,
         status_bar_model: StatusBarModel,
     ) -> Self {
         let viewer_zoom_mode = ViewerZoomMode::Fit;
@@ -1623,10 +1661,20 @@ impl AppUiAppRoot {
             crate::app::preview_native_gui::PreviewNativeGuiRegistry::default(),
         );
         bind_native_visual_gui_models(&mut models, &native_visual_gui);
+        if let WorkspacePreset::Named(id) = workspace_preset
+            && named_workspaces.get(id).is_none()
+        {
+            workspace_preset = WorkspacePreset::Editing;
+        }
+        preferences_model.workspace = named_workspaces.label(workspace_preset);
         let dock = build_dock_tree_for_workspace(
             models.clone(),
             workspace_preset,
-            custom_workspace_layout.as_ref(),
+            selected_workspace_layout(
+                workspace_preset,
+                custom_workspace_layout.as_ref(),
+                &named_workspaces,
+            ),
         );
         let audio_output_device_catalog = preferences_model.audio_output_device_catalog.clone();
         let localizer =
@@ -1654,11 +1702,13 @@ impl AppUiAppRoot {
             notification_session_id: None,
             models,
             asset_folder_id: None,
+            layer_curve_channel: LayerCurveChannel::default(),
             preferences_model,
             localizer,
             audio_output_device_catalog,
             workspace_preset,
             custom_workspace_layout,
+            named_workspaces,
             viewer_zoom_mode,
             active_sequence: None,
             project_color_environment: mondrian_core::ProjectColorEnvironment::default(),
@@ -1678,7 +1728,7 @@ impl AppUiAppRoot {
         root
     }
 
-    /// Current built-in workspace preset used by the dock tree.
+    /// Current workspace identity used by the dock tree.
     pub fn workspace_preset(&self) -> WorkspacePreset {
         self.workspace_preset
     }
@@ -1688,12 +1738,22 @@ impl AppUiAppRoot {
         self.custom_workspace_layout.as_ref()
     }
 
+    pub(super) fn named_workspaces(&self) -> &NamedWorkspaceCatalog {
+        &self.named_workspaces
+    }
+
+    fn selected_saved_layout(&self) -> Option<&AppUiWorkspaceLayout> {
+        selected_workspace_layout(
+            self.workspace_preset,
+            self.custom_workspace_layout.as_ref(),
+            &self.named_workspaces,
+        )
+    }
+
     /// Capture the live dock tree as a persistable workspace layout.
     pub fn workspace_layout(&self) -> Option<AppUiWorkspaceLayout> {
         let layout = AppUiWorkspaceLayout::from_dock(&self.dock)?;
-        if self.workspace_preset == WorkspacePreset::Custom
-            && let Some(previous) = self.custom_workspace_layout.as_ref()
-        {
+        if let Some(previous) = self.selected_saved_layout() {
             return Some(layout.with_panel_metadata_from(previous));
         }
         Some(layout)
@@ -1715,6 +1775,13 @@ impl AppUiAppRoot {
         let layout = self.workspace_layout();
         self.title_bar
             .refresh_shell_menu_checked_state(self.workspace_preset, layout.as_ref());
+        self.preferences_model.workspace = self.named_workspaces.label(self.workspace_preset);
+        self.title_bar.refresh_workspace_selector(
+            self.workspace_preset,
+            self.custom_workspace_layout.is_some(),
+            &self.named_workspaces,
+            &self.localizer,
+        );
         self.title_bar.menu_bar_mut().set_macro_recording(self.macro_recorder.is_some());
     }
 
@@ -1724,23 +1791,33 @@ impl AppUiAppRoot {
         let Some(layout) = self.workspace_layout() else {
             return false;
         };
-        let promoted = self.workspace_preset != WorkspacePreset::Custom
+        let promoted = !self.workspace_preset.is_custom_layout()
             && !self.current_split_layout_matches_builtin_preset();
         if promoted {
             self.workspace_preset = WorkspacePreset::Custom;
-            self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
         }
-
-        if self.workspace_preset != WorkspacePreset::Custom {
-            return false;
-        }
-
-        let changed = promoted || self.custom_workspace_layout.as_ref() != Some(&layout);
-        if changed {
-            self.custom_workspace_layout = Some(layout);
+        let changed = match self.workspace_preset {
+            WorkspacePreset::Named(id) => self.named_workspaces.update_layout(id, layout),
+            WorkspacePreset::Custom => {
+                if self.custom_workspace_layout.as_ref() == Some(&layout) {
+                    false
+                } else {
+                    self.custom_workspace_layout = Some(layout);
+                    true
+                }
+            }
+            _ => false,
+        };
+        if changed || promoted {
             self.refresh_shell_menu_checked_state();
         }
+        changed || promoted
+    }
 
+    /// Select the Layer graph; the next normal model projection uses this channel.
+    pub(crate) fn set_layer_curve_channel(&mut self, channel: LayerCurveChannel) -> bool {
+        let changed = self.layer_curve_channel != channel;
+        self.layer_curve_channel = channel;
         changed
     }
 
@@ -2311,6 +2388,7 @@ impl AppUiAppRoot {
     /// Replace panel contents from a fresh model snapshot while preserving the
     /// root widget id and menu state.
     pub fn set_models(&mut self, mut models: AppUiPanelModels) {
+        models.inspector.title_font_catalog = self.models.inspector.title_font_catalog.clone();
         bind_native_visual_gui_models(&mut models, &self.native_visual_gui);
         if self
             .modal
@@ -2353,7 +2431,7 @@ impl AppUiAppRoot {
         let mut dock = build_dock_tree_for_workspace(
             self.models.clone(),
             self.workspace_preset,
-            self.custom_workspace_layout.as_ref(),
+            self.selected_saved_layout(),
         );
         if let Some(previous) = find_viewer_surface(&self.dock) {
             restore_viewer_keyboard_identity(&mut dock, previous);
@@ -2407,8 +2485,10 @@ impl AppUiAppRoot {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             custom_workspace_layout: self.custom_workspace_layout.clone(),
+            named_workspaces: self.named_workspaces.clone(),
             floating_tools: self.floating_layouts(),
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: self.models.inspector.scale_linked,
             viewer_canvas_background: self.models.viewer.canvas_background,
             video_scopes: self.models.scopes.settings,
             audio_output_device: Default::default(),
@@ -2425,6 +2505,16 @@ impl AppUiAppRoot {
         self.models
             .extensions
             .refresh_cursor(roots, state, &self.localizer, layout_changed);
+    }
+
+    /// Repaint a changed realtime audio notice without rebuilding editor panels.
+    pub(super) fn refresh_audio_playback_notice(&mut self, state: &AppState) -> bool {
+        let notice = audio_playback_notice(state.requested_audio_playback_state());
+        if self.status_bar.model.audio_notice == notice {
+            return false;
+        }
+        self.status_bar.model.audio_notice = notice;
+        true
     }
 
     /// Refresh only playback-frame dependent UI state.
@@ -2456,6 +2546,37 @@ impl AppUiAppRoot {
         self.models.viewer = viewer;
         self.models.timeline.playhead_frame = frame;
         self.models.timeline.refresh_effect_markers(state, preview);
+        if self.models.inspector.refresh_layer_presentation(state)
+            && let (Some(layer), Some(selection)) = (
+                self.models.inspector.layer.as_ref(),
+                self.models.inspector.selected_clip,
+            )
+        {
+            for root in std::iter::once(&mut self.dock as &mut dyn Widget)
+                .chain(self.floating.iter_mut().map(|group| group as &mut dyn Widget))
+            {
+                super::panels::update_inspector_layer_widgets(
+                    root,
+                    layer,
+                    selection,
+                    &self.localizer,
+                );
+            }
+        }
+        if self.models.inspector.refresh_title_presentation(state)
+            && let Some(selection) = self.models.inspector.selected_clip
+        {
+            for root in std::iter::once(&mut self.dock as &mut dyn Widget)
+                .chain(self.floating.iter_mut().map(|group| group as &mut dyn Widget))
+            {
+                super::panels::update_inspector_title_widgets(
+                    root,
+                    &self.models.inspector.clip_properties,
+                    selection,
+                    &self.localizer,
+                );
+            }
+        }
         let can_edit = self.models.inspector.is_editable;
         let selection = self.models.inspector.selected_clip;
         let mut inspector_visibility_changed = false;
@@ -2527,6 +2648,7 @@ impl AppUiAppRoot {
             &mut self.dock,
             frame,
             &self.models.timeline.effect_markers,
+            &self.models.timeline.playhead_label(),
         );
         preview_waiting
     }
@@ -2637,8 +2759,10 @@ impl AppUiAppRoot {
                 thumbnails,
                 preview,
                 Some(&localizer),
+                self.layer_curve_channel,
             );
         models.timeline.waveform_display = preferences.waveform_display;
+        models.inspector.scale_linked = preferences.inspector_scale_linked;
         models.timeline.waveform_source = waveform_source;
         apply_video_scopes_preferences(&mut models, state, preferences);
         apply_viewer_canvas_background(&mut models, preferences.viewer_canvas_background);
@@ -2663,6 +2787,7 @@ impl AppUiAppRoot {
                 self.audio_output_device_catalog.clone(),
             );
         let mut preferences_model = preferences_model;
+        preferences_model.workspace = self.named_workspaces.label(self.workspace_preset);
         preferences_model.audio_output_layout = preferences.audio_output_layout;
         if preferences.locale_preference == self.preferences_model.locale_preference {
             preferences_model.locale_preference = self.preferences_model.locale_preference;
@@ -2675,6 +2800,7 @@ impl AppUiAppRoot {
         }
         preferences_model
             .set_display_output_snapshot(self.preferences_model.display_output_snapshot.clone());
+        preferences_model.cache_preferences = self.preferences_model.cache_preferences.clone();
         self.preferences_model = preferences_model.clone();
         self.title_bar.menu_bar_mut().set_locale(preferences_model.locale);
         self.sync_notifications(state, preferences_model.locale);
@@ -2748,6 +2874,54 @@ impl AppUiAppRoot {
         self.status_bar.next_notification_deadline()
     }
 
+    pub(crate) fn needs_title_font_catalog(&self) -> bool {
+        self.models
+            .inspector
+            .clip_properties
+            .iter()
+            .any(|property| property.path == mondrian_core::BasicTitle::FONT_FAMILY_PATH)
+    }
+
+    /// Retain presentation-only catalog facts until the normal admitted root
+    /// refresh can rebuild controls without discarding current input drafts.
+    pub(crate) fn set_title_font_catalog(
+        &mut self,
+        catalog: crate::app::preview_title_task::TitleFontCatalogState,
+    ) -> bool {
+        if self.models.inspector.title_font_catalog == catalog {
+            return false;
+        }
+        self.models.inspector.title_font_catalog = catalog;
+        self.needs_title_font_catalog()
+    }
+
+    pub(crate) fn cache_preferences_open(&self) -> bool {
+        self.modal
+            .as_ref()
+            .and_then(ShellModal::as_preferences)
+            .is_some_and(|dialog| dialog.active_tab() == PreferencesDialogTab::Cache)
+    }
+
+    pub(crate) fn cache_preferences_model(
+        &self,
+    ) -> super::cache_preferences::CachePreferencesModel {
+        self.preferences_model.cache_preferences.clone()
+    }
+
+    pub(crate) fn set_cache_preferences_model(
+        &mut self,
+        model: super::cache_preferences::CachePreferencesModel,
+    ) -> bool {
+        if self.preferences_model.cache_preferences == model {
+            return false;
+        }
+        self.preferences_model.cache_preferences = model.clone();
+        if let Some(dialog) = self.modal.as_mut().and_then(ShellModal::as_preferences_mut) {
+            dialog.set_cache_model(model);
+        }
+        true
+    }
+
     /// Publish one device-catalog observation without rebuilding editor panels.
     pub fn set_audio_output_device_catalog(&mut self, catalog: AudioOutputDeviceCatalogState) {
         if self.audio_output_device_catalog == catalog {
@@ -2784,7 +2958,7 @@ impl AppUiAppRoot {
             }
             // Command and shortcut activation have no pointer-up event to capture
             // the selected tab before the host persists workspace preferences.
-            if self.workspace_preset == WorkspacePreset::Custom {
+            if self.workspace_preset.is_custom_layout() {
                 self.sync_custom_workspace_layout_from_dock();
             }
         }
@@ -2820,8 +2994,7 @@ impl AppUiAppRoot {
     }
 
     fn set_floating(&mut self, layouts: Vec<FloatingToolLayout>) {
-        let layouts =
-            FloatingToolLayout::sanitize_groups(layouts, self.custom_workspace_layout.as_ref());
+        let layouts = FloatingToolLayout::sanitize_groups(layouts, self.selected_saved_layout());
         self.floating =
             layouts.into_iter().filter_map(|layout| self.mount_floating(layout)).collect();
     }
@@ -2926,7 +3099,7 @@ impl AppUiAppRoot {
         }
         // Even when a preset is showing, a saved Custom tree may own the tab.
         // Retire that slot before mounting the floating view.
-        let live = self.workspace_preset == WorkspacePreset::Custom;
+        let live = self.workspace_preset.is_custom_layout();
         let saved = if live {
             self.workspace_layout()
         } else {
@@ -3045,9 +3218,12 @@ impl AppUiAppRoot {
             return false;
         };
 
-        self.workspace_preset = WorkspacePreset::Custom;
-        self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
-        self.custom_workspace_layout = Some(next_layout);
+        if let WorkspacePreset::Named(id) = self.workspace_preset {
+            self.named_workspaces.update_layout(id, next_layout);
+        } else {
+            self.workspace_preset = WorkspacePreset::Custom;
+            self.custom_workspace_layout = Some(next_layout);
+        }
         self.remove_floating(panel);
         self.dock = dock;
         self.refresh_shell_menu_checked_state();
@@ -3057,19 +3233,112 @@ impl AppUiAppRoot {
         true
     }
 
-    /// Switch to a built-in workspace preset and rebuild the dock tree from the
-    /// current shell models.
+    /// Switch to a workspace, capturing the previous layout before changing selection.
     pub fn switch_workspace(&mut self, preset: WorkspacePreset) {
+        if let WorkspacePreset::Named(id) = preset
+            && (self.named_workspaces.get(id).is_none() || self.workspace_preset == preset)
+        {
+            return;
+        }
+        self.sync_custom_workspace_layout_from_dock();
         self.workspace_preset = preset;
-        self.preferences_model.workspace = preset.display_name().to_owned();
+        // A named layout may contain a tool that was floated in another workspace.
+        // The chosen dock owns that mount. Preserve unrelated floating views.
+        let conflicts: Vec<_> = self
+            .floating
+            .iter()
+            .flat_map(|group| group.snapshot().tabs)
+            .map(PanelKind::Extension)
+            .filter(|panel| {
+                self.selected_saved_layout().is_some_and(|layout| layout.contains_panel(*panel))
+            })
+            .collect();
+        for panel in conflicts {
+            self.remove_floating(panel);
+        }
         self.dock = build_dock_tree_for_workspace(
             self.models.clone(),
             preset,
-            self.custom_workspace_layout.as_ref(),
+            self.selected_saved_layout(),
         );
         self.refresh_shell_menu_checked_state();
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
+        }
+    }
+
+    fn create_named_workspace(&mut self, name: &str) -> Result<(), WorkspaceEditError> {
+        if self.workspace_preset.is_custom_layout() {
+            self.sync_custom_workspace_layout_from_dock();
+        }
+        let layout = self.workspace_layout().ok_or(WorkspaceEditError::InvalidLayout)?;
+        let id = self.named_workspaces.create(name, layout)?;
+        self.workspace_preset = WorkspacePreset::Named(id);
+        self.refresh_shell_menu_checked_state();
+        Ok(())
+    }
+
+    fn rename_workspace(&mut self, id: uuid::Uuid, name: &str) -> Result<(), WorkspaceEditError> {
+        self.named_workspaces.rename(id, name)?;
+        self.refresh_shell_menu_checked_state();
+        Ok(())
+    }
+
+    fn delete_active_named_workspace(&mut self) {
+        let WorkspacePreset::Named(id) = self.workspace_preset else {
+            return;
+        };
+        // Keep the live arrangement usable as an unnamed draft after removing its name.
+        self.custom_workspace_layout = self
+            .workspace_layout()
+            .or_else(|| self.named_workspaces.get(id).map(|workspace| workspace.layout.clone()));
+        self.named_workspaces.remove(id);
+        self.workspace_preset = WorkspacePreset::Custom;
+        self.refresh_shell_menu_checked_state();
+    }
+
+    fn handle_workspace_command(&mut self, name: &str) {
+        use super::workspace_dialog as commands;
+        match name {
+            commands::NEW if self.modal.is_none() => {
+                self.show_modal(ShellModal::WorkspaceName(Box::new(
+                    WorkspaceNameDialog::new(WorkspaceNameMode::Create, "", &self.localizer),
+                )));
+            }
+            commands::RENAME if self.modal.is_none() => {
+                if let WorkspacePreset::Named(id) = self.workspace_preset
+                    && let Some(workspace) = self.named_workspaces.get(id)
+                {
+                    self.show_modal(ShellModal::WorkspaceName(Box::new(
+                        WorkspaceNameDialog::new(
+                            WorkspaceNameMode::Rename(id),
+                            &workspace.name,
+                            &self.localizer,
+                        ),
+                    )));
+                }
+            }
+            commands::DELETE if self.modal.is_none() => self.delete_active_named_workspace(),
+            commands::CONFIRM => {
+                let Some(ShellModal::WorkspaceName(dialog)) = &self.modal else {
+                    return;
+                };
+                let mode = dialog.mode();
+                let name = dialog.name().to_owned();
+                let result = match mode {
+                    WorkspaceNameMode::Create => self.create_named_workspace(&name),
+                    WorkspaceNameMode::Rename(id) => self.rename_workspace(id, &name),
+                };
+                match result {
+                    Ok(()) => self.modal = None,
+                    Err(error) => {
+                        if let Some(ShellModal::WorkspaceName(dialog)) = &mut self.modal {
+                            dialog.set_error(error, &self.localizer);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3108,6 +3377,19 @@ impl AppUiAppRoot {
             }
             Action::SwitchWorkspace(preset) => {
                 self.switch_workspace(preset);
+                Ok(None)
+            }
+            Action::Custom { namespace, name, .. }
+                if namespace == APP_SHELL_NAMESPACE
+                    && matches!(
+                        name.as_str(),
+                        super::workspace_dialog::NEW
+                            | super::workspace_dialog::RENAME
+                            | super::workspace_dialog::DELETE
+                            | super::workspace_dialog::CONFIRM
+                    ) =>
+            {
+                self.handle_workspace_command(&name);
                 Ok(None)
             }
             Action::Custom { namespace, name, payload }
@@ -3625,7 +3907,7 @@ impl AppUiAppRoot {
     }
 
     fn current_split_layout_matches_builtin_preset(&self) -> bool {
-        if self.workspace_preset == WorkspacePreset::Custom {
+        if self.workspace_preset.is_custom_layout() {
             return true;
         }
         let default = build_dock_tree_for_preset(self.models.clone(), self.workspace_preset);
@@ -3638,7 +3920,7 @@ fn build_dock_tree_for_workspace(
     preset: WorkspacePreset,
     custom_layout: Option<&AppUiWorkspaceLayout>,
 ) -> DockSplitter {
-    if preset == WorkspacePreset::Custom
+    if preset.is_custom_layout()
         && let Some(layout) = custom_layout
         && let Some(dock) = build_dock_tree_from_layout(models.clone(), layout)
     {
@@ -3705,7 +3987,13 @@ fn update_timeline_playhead_widgets(
     widget: &mut dyn Widget,
     frame: i64,
     effect_markers: &[f64],
+    header_label: &str,
 ) -> bool {
+    if let Some(panel) = widget.as_any_mut().and_then(|any| any.downcast_mut::<DockPanel>())
+        && panel.tab_kinds().contains(&PanelKind::Timeline)
+    {
+        panel.set_header_annotation(PanelKind::Timeline, header_label);
+    }
     if let Some(timeline) = widget.as_any_mut().and_then(|any| any.downcast_mut::<TimelineView>()) {
         timeline.set_playhead_frame(frame);
         timeline.set_effect_markers(effect_markers);
@@ -3715,13 +4003,34 @@ fn update_timeline_playhead_widgets(
     let mut updated = false;
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index) {
-            updated |= update_timeline_playhead_widgets(child, frame, effect_markers);
+            updated |= update_timeline_playhead_widgets(child, frame, effect_markers, header_label);
         }
     }
     updated
 }
 
-fn update_viewer_widgets(widget: &mut dyn Widget, model: &ViewerPanelModel) -> bool {
+pub(super) fn update_viewer_widgets(widget: &mut dyn Widget, model: &ViewerPanelModel) -> bool {
+    if let Some(source) = model.source.as_ref()
+        && let Some(slider) = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<mondrian_ui_widgets::Slider>())
+        && !slider.has_active_pointer_interaction()
+        && slider
+            .control_inspection_state()
+            .is_some_and(|state| state.key == source.scrub_control_key())
+    {
+        return slider.set_value(source.scrub_ratio());
+    }
+    if let Some(source) = model.source.as_ref()
+        && let Some(input) = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<mondrian_ui_widgets::NumberInput<i64>>())
+        && input
+            .control_inspection_state()
+            .is_some_and(|state| state.key == source.frame_control_key())
+    {
+        return input.set_unfocused_value(source.frame);
+    }
     if let Some(viewer) = widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>()) {
         viewer.set_playback_frame_content_state(
             model.status.clone(),
@@ -4395,11 +4704,10 @@ mod tests {
         app_shell_new_project_draft_changed_action, app_shell_open_project_dialog_action,
         app_shell_open_recent_project_action, app_shell_preferences_action,
         app_shell_preferences_tab_changed_action, app_shell_project_settings_action,
-        app_shell_project_settings_draft_changed_action, app_shell_recover_project_action,
-        app_shell_relink_asset_dialog_action, app_shell_relocate_panel_action,
-        app_shell_reveal_in_file_manager_action, app_shell_save_project_as_dialog_action,
-        app_shell_select_custom_ocio_config_action, app_shell_sequence_settings_action,
-        app_shell_sequence_settings_draft_changed_action,
+        app_shell_project_settings_draft_changed_action, app_shell_relink_asset_dialog_action,
+        app_shell_relocate_panel_action, app_shell_reveal_in_file_manager_action,
+        app_shell_save_project_as_dialog_action, app_shell_select_custom_ocio_config_action,
+        app_shell_sequence_settings_action, app_shell_sequence_settings_draft_changed_action,
         app_shell_sequence_settings_tab_changed_action, viewer_cycle_zoom_action,
         viewer_set_zoom_scale_action, AppShellInterpretAssetDialogPayload,
         AppShellOpenRecentProjectPayload, AppShellRelinkAssetDialogPayload,
@@ -5031,6 +5339,53 @@ mod tests {
     }
 
     #[test]
+    fn named_workspaces_keep_identity_through_layout_edits_and_rename() {
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        assert_eq!(
+            root.create_named_workspace("  ",),
+            Err(WorkspaceEditError::EmptyName)
+        );
+        root.create_named_workspace("  Assembly  ").unwrap();
+        let WorkspacePreset::Named(id) = root.workspace_preset() else {
+            panic!("named selection");
+        };
+        assert_eq!(root.named_workspaces().get(id).unwrap().name, "Assembly");
+        assert_eq!(
+            root.create_named_workspace("assembly"),
+            Err(WorkspaceEditError::DuplicateName)
+        );
+
+        assert!(root.hide_panel(PanelKind::Inspector));
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Named(id));
+        let named_layout = root.workspace_layout().unwrap();
+        root.switch_workspace(WorkspacePreset::Audio);
+        root.create_named_workspace("Mix").unwrap();
+        let other = root.workspace_preset();
+        root.switch_workspace(WorkspacePreset::Named(id));
+        assert_ne!(root.workspace_preset(), other);
+        assert_eq!(root.workspace_layout().unwrap(), named_layout);
+        let label = "音频"; // A literal name must never be translated as the built-in audio preset.
+        root.rename_workspace(id, label).unwrap();
+        let english = Localizer::new(AppUiLocale::EnUs).unwrap();
+        assert_eq!(
+            root.named_workspaces().label(root.workspace_preset()).localized(&english),
+            label
+        );
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Named(id));
+        root.delete_active_named_workspace();
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Custom);
+        assert_eq!(root.custom_workspace_layout(), Some(&named_layout));
+        assert!(root.named_workspaces().get(id).is_none());
+        root.switch_workspace(WorkspacePreset::Named(id));
+        assert_eq!(
+            root.workspace_preset(),
+            WorkspacePreset::Custom,
+            "unknown id cannot replace active workspace"
+        );
+    }
+
+    #[test]
     fn app_root_switch_workspace_rebuilds_dock_without_editor_action() {
         let platform = FakePlatform::default();
         let mut root = AppUiAppRoot::demo();
@@ -5280,7 +5635,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_app_shell_recover_project_returns_project_recovery_action() {
+    fn shell_preserves_typed_project_recovery_action() {
         let platform = FakePlatform::default();
         let payload = ProjectRecoverFromAutosavePayload {
             candidate: CrashRecoveryCandidate {
@@ -5299,7 +5654,7 @@ mod tests {
         };
 
         let action = resolve_app_shell_action(
-            app_shell_recover_project_action(payload.clone()),
+            crate::app::ui_actions::project_recover_from_autosave_action(payload.clone()),
             &platform,
             None,
         )
@@ -6824,6 +7179,35 @@ mod tests {
             assert!(root.status_bar.history_open);
             root.refresh_playback_frame_from_app_state(&state, None);
             assert_eq!(root.status_bar.model.message, localizer.message(current));
+        }
+    }
+
+    #[test]
+    fn audio_playback_notice_projects_only_recovery_or_failure_conditions() {
+        use mondrian_media::AudioPlaybackState::*;
+        for (state, expected) in [
+            (None, None),
+            (Some(Idle), None),
+            (Some(WaitingForSource), None),
+            (Some(Prerolling), None),
+            (Some(Active), None),
+            (
+                Some(ExecutionUnavailable),
+                Some("status-audio-execution-unavailable"),
+            ),
+            (
+                Some(DeviceUnavailable),
+                Some("status-audio-device-unavailable"),
+            ),
+            (Some(Recovering), Some("status-audio-recovering")),
+            (Some(RenderBlocked), Some("status-audio-render-blocked")),
+        ] {
+            assert_eq!(audio_playback_notice(state), expected);
+        }
+        for locale in [AppUiLocale::ZhCn, AppUiLocale::EnUs] {
+            let localizer = Localizer::new(locale).unwrap();
+            let label = localizer.text("status-audio-device-unavailable");
+            assert_ne!(label, "status-audio-device-unavailable");
         }
     }
 
@@ -9860,6 +10244,38 @@ mod tests {
     }
 
     #[test]
+    fn resolve_export_retry_dialog_routes_to_original_job_not_draft() {
+        let expected = PathBuf::from("E:/renders/alternate.mp4");
+        let platform = FakePlatform {
+            open_paths: None,
+            save_path: Some(expected.clone()),
+            ..FakePlatform::default()
+        };
+        let job_id = mondrian_core::JobId::new();
+        let action = resolve_app_shell_action(
+            app_shell_export_output_dialog_action(ExportOutputDialogPayload {
+                default_file_name: "rough-cut.mp4".to_owned(),
+                extension: "mp4".to_owned(),
+                retry_job_id: Some(job_id),
+            }),
+            &platform,
+            None,
+        )
+        .expect("retry path");
+        assert_eq!(
+            crate::app::product_action::ProductAction::decode_external(&action).unwrap(),
+            Some(crate::app::product_action::ProductAction::Export(
+                crate::app::product_action::ExportProductAction::Retry(
+                    crate::app::product_action::ExportRetryPayload {
+                        job_id,
+                        output_path: Some(expected),
+                    },
+                ),
+            )),
+        );
+    }
+
+    #[test]
     fn resolve_app_shell_export_output_dialog_returns_draft_update() {
         let platform = FakePlatform {
             open_paths: None,
@@ -9871,6 +10287,7 @@ mod tests {
             app_shell_export_output_dialog_action(ExportOutputDialogPayload {
                 default_file_name: "rough-cut.mp4".to_owned(),
                 extension: ".MP4".to_owned(),
+                retry_job_id: None,
             }),
             &platform,
             None,
@@ -10024,7 +10441,7 @@ mod tests {
         assert!(!root.dock().hit_test(Point::new(12.0, 720.0 - STATUS_BAR_HEIGHT + 1.0)));
         assert_eq!(
             root.status_bar.bounds,
-            Rect::new(0.0, 696.0, 1280.0, STATUS_BAR_HEIGHT)
+            Rect::new(0.0, 720.0 - STATUS_BAR_HEIGHT, 1280.0, STATUS_BAR_HEIGHT)
         );
         assert_eq!(root.child_count(), 3);
     }

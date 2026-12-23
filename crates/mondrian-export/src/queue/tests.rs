@@ -269,10 +269,12 @@ fn preflight_timeline_visual_range(
             .map_err(|error| {
                 JobExecutionResult::Failed(format!("invalid root Program color context: {error}"))
             })?,
+        false,
         cancel,
         || execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel),
         visual_session,
     )
+    .map(|_| ())
 }
 
 #[test]
@@ -1684,6 +1686,49 @@ fn single_program_stem_rejects_an_exhausted_runtime_grant() {
 }
 
 #[test]
+#[ignore = "requires production audio export encoders and verifies the actual recovered artifact"]
+fn retry_after_exhausted_audio_runtime_publishes_real_stem_artifact() {
+    assert!(ffmpeg_is_available_for_test(), "real retry requires FFmpeg");
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("retry.wavstems");
+    let mut config = dummy_config(&output.to_string_lossy());
+    config.preset = crate::preset::ExportPreset::audio_stems_pcm24();
+    let queue = RenderQueue::new();
+    let mut policy = service::ExportExecutionResourcePolicy::default();
+    policy.audio_runtime_grant.max_runtime_occurrences = 0;
+    queue.set_resource_policy(policy);
+    let id = queue.enqueue(RenderJob::new(config)).unwrap();
+    assert!(wait_until(10_000, || queue
+        .list_jobs()
+        .iter()
+        .any(|job| job.id == id && job.status.is_terminal())));
+    let result = queue.list_jobs().into_iter().find(|job| job.id == id).unwrap();
+    assert!(
+        matches!(&result.status, JobStatus::Failed(failure) if failure.detail.contains("audio runtime RuntimeOccurrences"))
+    );
+    assert!(result.can_retry);
+    assert!(!output.exists());
+
+    queue.set_resource_policy(service::ExportExecutionResourcePolicy::default());
+    let retry = queue.retry(id, None).expect("retry after restoring resource capacity");
+    assert_ne!(retry, id);
+    assert!(!queue.can_retry(id));
+    assert!(wait_until(10_000, || queue
+        .list_jobs()
+        .iter()
+        .any(|job| job.id == retry && job.status.is_terminal())));
+    let retried = queue.list_jobs().into_iter().find(|job| job.id == retry).unwrap();
+    assert!(
+        matches!(retried.status, JobStatus::Completed),
+        "{retried:?}"
+    );
+    assert!(output.join(crate::audio_stems::AUDIO_STEM_MANIFEST_FILE_NAME).is_file());
+    assert!(!retried.can_retry);
+    let shutdown = queue.shutdown_and_wait(Duration::from_secs(2));
+    assert!(shutdown.all_resources_released(), "{shutdown:?}");
+}
+
+#[test]
 fn queue_publishes_all_program_outputs_with_one_resident_stem_runtime() {
     if !ffmpeg_is_available_for_test() {
         eprintln!("skipping audio-stem integration test: FFmpeg unavailable");
@@ -1905,6 +1950,13 @@ fn ffmpeg_executor_publishes_probe_qualified_h264_media() {
     let output = directory.path().join("qualified.mp4");
     let mut config = dummy_config(&output.to_string_lossy());
     config.preset.resolution = Some(crate::preset::Resolution { width: 256, height: 256 });
+    // Fractional-rate video and AAC packet boundaries need independently
+    // finite inputs. The requested range must publish every video frame.
+    let frame_count = 12;
+    config.timeline.sequence.settings.frame_rate = Rational::new(30_000, 1_001);
+    let time_base = config.timeline.sequence.time_base();
+    config.timeline.sequence.in_point = Some(TimelineTime::ZERO);
+    config.timeline.sequence.out_point = Some(tt(frame_count - 1, time_base));
     refresh_test_execution_snapshot(&mut config.timeline, true);
     let job = RenderJob::new(config);
     let mut latest_diagnostics = None;
@@ -1922,6 +1974,29 @@ fn ffmpeg_executor_publishes_probe_qualified_h264_media() {
         "{result:?}"
     );
     assert!(output.is_file());
+    let inventory = mondrian_media::ffprobe_command()
+        .expect("qualified ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "json",
+        ])
+        .arg(&output)
+        .output()
+        .expect("count published video frames");
+    assert!(inventory.status.success());
+    let inventory: serde_json::Value =
+        serde_json::from_slice(&inventory.stdout).expect("structured video frame count");
+    assert_eq!(
+        inventory["streams"][0]["nb_read_frames"],
+        frame_count.to_string()
+    );
     let analysis = latest_diagnostics
         .and_then(|diagnostics| diagnostics.audio)
         .expect("Program audio analysis evidence");
@@ -2382,6 +2457,83 @@ fn resident_video_admission_is_exact_and_resource_bounded() {
         Err(ExportResidentEncodeBlocker::ResourceGrant),
         "an opportunistic resident route yields to realtime GPU priority"
     );
+}
+
+#[test]
+fn resident_visual_preflight_requires_gpu_admission_for_the_entire_selected_range() {
+    use mondrian_effects::{
+        register_effect_definition, EffectColorDomainContract, EffectDefinition,
+        EffectExecutionContract, EffectExecutionModes, EffectNode, EffectRenderOp, EffectType,
+    };
+
+    let effect_type = EffectType::External(format!("test.export.resident.cpu.{}", AssetId::new()));
+    register_effect_definition(
+        EffectDefinition::new(
+            effect_type.key(),
+            "CPU-only color effect",
+            Default::default(),
+            EffectColorDomainContract::SCENE_LINEAR,
+        )
+        .with_execution_contract(EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            ..EffectExecutionContract::IDENTITY
+        })
+        .with_graph_builder(Arc::new(|_, _, graph| {
+            graph.append_unary(EffectRenderOp::Vignette { intensity: 0.2, feather: 0.75 });
+            Ok(())
+        })),
+    )
+    .unwrap();
+    let mut sequence = Sequence::new("mixed resident range");
+    let time_base = sequence.time_base();
+    for (start, color) in [
+        (0, mondrian_core::Color::BLACK),
+        (2, mondrian_core::Color::WHITE),
+    ] {
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            color,
+            tt(start, time_base),
+            tt(2, time_base),
+        )
+        .unwrap();
+        if start > 0 {
+            clip.add_effect_node(EffectNode::new(effect_type.clone()));
+        }
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+    }
+    let mut timeline = TimelineExportSnapshot {
+        sequence,
+        sequences: Vec::new(),
+        media: HashMap::new(),
+        color_environment: mondrian_core::ProjectColorEnvironment::default(),
+        prepared_execution: None,
+        range: TimelineExportRange::WorkArea { start_frame: 0, end_frame_exclusive: 2 },
+    };
+    let color_context = timeline
+        .sequence
+        .settings
+        .root_program_color_context(&timeline.color_environment)
+        .unwrap();
+    let cancellation = ExecutionCancellationToken::new();
+    for (end, expected) in [(2, true), (4, false)] {
+        timeline.range = TimelineExportRange::WorkArea { start_frame: 0, end_frame_exclusive: end };
+        let range = compute_timeline_render_range(&timeline).unwrap();
+        let mut visual_session = captured_visual_session_for_test(&mut timeline);
+        let supports_resident = preflight_timeline_visual_range_at_resolution(
+            &timeline,
+            range,
+            timeline.sequence.settings.field_order,
+            timeline.sequence.settings.resolution,
+            color_context.clone(),
+            true,
+            &cancellation,
+            || true,
+            &mut visual_session,
+        )
+        .expect("both ranges have an exact working render path");
+        assert_eq!(supports_resident, expected, "selected end={end}");
+    }
 }
 
 #[test]

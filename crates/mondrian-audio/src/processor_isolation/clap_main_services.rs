@@ -295,6 +295,27 @@ impl<'a> ClapHostMainThread<'a> {
         flushed_through: Option<u64>,
         covered: ParamRescanFlags,
     ) -> bool {
+        self.acknowledge_verified_controls(observed, flushed_through, covered, false)
+    }
+
+    /// The inactive restore has been verified against the exact accepted state
+    /// and parameter structure. Its own dirty/rescan notices are already
+    /// represented by that transaction; a later or unrelated edit stays live.
+    pub(super) fn acknowledge_verified_restore_notifications(
+        &self,
+        observed: super::clap_parameter_source::ClapParameterSourceSnapshot,
+        flushed_through: Option<u64>,
+    ) -> bool {
+        self.acknowledge_verified_controls(observed, flushed_through, ParamRescanFlags::all(), true)
+    }
+
+    fn acknowledge_verified_controls(
+        &self,
+        observed: super::clap_parameter_source::ClapParameterSourceSnapshot,
+        flushed_through: Option<u64>,
+        covered: ParamRescanFlags,
+        restored_configuration: bool,
+    ) -> bool {
         use super::clap_parameter_source::ClapParameterControlKind;
         if self.ensure_main().is_err()
             || self.shared.services.active.load(Ordering::Acquire)
@@ -320,6 +341,13 @@ impl<'a> ClapHostMainThread<'a> {
             match record.kind {
                 ClapParameterControlKind::Rescan { flags }
                     if flags & !covered.bits() == 0
+                        && record.sequence > previous
+                        && record.sequence <= observed.revision =>
+                {
+                    Some(record.sequence)
+                }
+                ClapParameterControlKind::StateDirty
+                    if restored_configuration
                         && record.sequence > previous
                         && record.sequence <= observed.revision =>
                 {

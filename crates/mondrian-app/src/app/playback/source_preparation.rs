@@ -75,7 +75,7 @@ impl AudioPreparationBinding {
     }
 
     pub(super) fn matches(&self, state: &AppState) -> mondrian_core::Result<bool> {
-        let Some(sequence) = state.active_sequence() else {
+        let Some(sequence) = state.viewer_sequence() else {
             return Ok(false);
         };
         if state.authoring_session_id() != Some(self.session)

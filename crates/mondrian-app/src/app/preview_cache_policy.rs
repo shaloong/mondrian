@@ -8,30 +8,42 @@ use serde::{Deserialize, Serialize};
 
 use super::preview_render_cache::DEFAULT_QUEUE_CAPACITY;
 
-const GIB: u64 = 1 << 30;
+pub(crate) const GIB: u64 = 1 << 30;
+pub(crate) const MAX_GIB: u64 = u64::MAX / GIB;
 const ARTIFACT_LIMIT: u64 = 256 << 20;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Policy {
-    directory: Option<PathBuf>,
-    capacity_gib: u64,
-    reserve_gib: u64,
+pub(crate) struct PreviewCachePolicy {
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) capacity_gib: u64,
+    pub(crate) reserve_gib: u64,
 }
 
-impl Default for Policy {
+/// Explicit edits to the machine-local cache policy. Each write reloads the
+/// current file and changes only the selected field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PreviewCachePolicyChange {
+    Directory(Option<PathBuf>),
+    CapacityGiB(u64),
+    ReserveGiB(u64),
+    Reset,
+}
+
+impl Default for PreviewCachePolicy {
     fn default() -> Self {
         Self { directory: None, capacity_gib: 20, reserve_gib: 2 }
     }
 }
 
-impl Policy {
+impl PreviewCachePolicy {
     fn resolve(
-        self,
+        &self,
         platform_root: impl FnOnce() -> Option<PathBuf>,
     ) -> io::Result<TimelineRenderCacheConfig> {
         let root = self
             .directory
+            .clone()
             .or_else(platform_root)
             .ok_or_else(|| io::Error::other("no absolute user cache directory available"))?;
         let bytes =
@@ -45,6 +57,10 @@ impl Policy {
         .map_err(io::Error::other)?;
         config.min_free_bytes = bytes(self.reserve_gib)?;
         Ok(config)
+    }
+
+    pub(crate) fn resolved_config(&self) -> io::Result<TimelineRenderCacheConfig> {
+        self.resolve(platform_root)
     }
 }
 
@@ -62,24 +78,68 @@ fn platform_root() -> Option<PathBuf> {
     }
 }
 
-fn policy_path() -> Option<PathBuf> {
-    let base = super::app_data_dir();
+pub(crate) fn policy_path_in(base: &Path) -> Option<PathBuf> {
     base.is_absolute().then(|| base.join("preview-cache.json"))
 }
 
+fn policy_path() -> Option<PathBuf> {
+    policy_path_in(&super::app_data_dir())
+}
+
+fn decode_policy(path: &Path) -> io::Result<PreviewCachePolicy> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PreviewCachePolicy::default()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn read_policy(path: &Path) -> io::Result<PreviewCachePolicy> {
+    let policy = decode_policy(path)?;
+    policy.resolved_config()?;
+    Ok(policy)
+}
+
 fn read_config(path: &Path) -> io::Result<TimelineRenderCacheConfig> {
-    let policy: Policy = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Policy::default(),
-        Err(error) => return Err(error),
+    decode_policy(path)?.resolved_config()
+}
+
+fn write_policy(path: &Path, policy: &PreviewCachePolicy) -> io::Result<TimelineRenderCacheConfig> {
+    let config = policy.resolved_config()?;
+    let bytes = serde_json::to_vec_pretty(policy)?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing cache settings directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    mondrian_storage::write_durable_file_atomically(path, &bytes).map_err(io::Error::other)?;
+    Ok(config)
+}
+
+pub(crate) fn update_policy(
+    path: &Path,
+    change: PreviewCachePolicyChange,
+) -> io::Result<PreviewCachePolicy> {
+    let mut policy = match change {
+        PreviewCachePolicyChange::Reset => PreviewCachePolicy::default(),
+        _ => read_policy(path)?,
     };
-    policy.resolve(platform_root)
+    match change {
+        PreviewCachePolicyChange::Directory(directory) => policy.directory = directory,
+        PreviewCachePolicyChange::CapacityGiB(capacity) => policy.capacity_gib = capacity,
+        PreviewCachePolicyChange::ReserveGiB(reserve) => policy.reserve_gib = reserve,
+        PreviewCachePolicyChange::Reset => {}
+    }
+    write_policy(path, &policy)?;
+    Ok(policy)
 }
 
 pub(super) fn load() -> io::Result<TimelineRenderCacheConfig> {
     match policy_path() {
         Some(path) => read_config(&path),
-        None => Policy::default().resolve(platform_root),
+        None => PreviewCachePolicy::default().resolve(platform_root),
     }
 }
 
@@ -125,19 +185,15 @@ fn configure(path: &Path, arguments: &[OsString]) -> io::Result<TimelineRenderCa
     };
     let parse = |s: &OsString| s.to_str().and_then(|n| n.parse::<u64>().ok()).ok_or_else(usage);
     let policy = match arguments {
-        [op] if op == "reset" => Policy::default(),
-        [op, dir, capacity, reserve] if op == "configure" => Policy {
+        [op] if op == "reset" => PreviewCachePolicy::default(),
+        [op, dir, capacity, reserve] if op == "configure" => PreviewCachePolicy {
             directory: (dir != "default").then(|| PathBuf::from(dir)),
             capacity_gib: parse(capacity)?,
             reserve_gib: parse(reserve)?,
         },
         _ => return Err(usage()),
     };
-    let bytes = serde_json::to_vec_pretty(&policy)?;
-    let config = policy.resolve(platform_root)?;
-    std::fs::create_dir_all(path.parent().ok_or_else(usage)?)?;
-    mondrian_storage::write_durable_file_atomically(path, &bytes).map_err(io::Error::other)?;
-    Ok(config)
+    write_policy(path, &policy)
 }
 
 #[cfg(test)]
@@ -148,17 +204,49 @@ mod tests {
     fn rejects_relative_root_and_overflow_even_with_a_valid_platform_root() {
         let temp = tempfile::tempdir().unwrap();
         for policy in [
-            Policy {
+            PreviewCachePolicy {
                 directory: Some("relative".into()),
-                ..Policy::default()
+                ..PreviewCachePolicy::default()
             },
-            Policy { capacity_gib: 0, ..Policy::default() },
-            Policy { capacity_gib: u64::MAX, ..Policy::default() },
-            Policy { reserve_gib: u64::MAX, ..Policy::default() },
+            PreviewCachePolicy { capacity_gib: 0, ..PreviewCachePolicy::default() },
+            PreviewCachePolicy {
+                capacity_gib: u64::MAX,
+                ..PreviewCachePolicy::default()
+            },
+            PreviewCachePolicy {
+                reserve_gib: u64::MAX,
+                ..PreviewCachePolicy::default()
+            },
         ] {
             assert!(policy.resolve(|| Some(temp.path().to_owned())).is_err());
         }
-        assert!(Policy::default().resolve(|| None).is_err());
+        assert!(PreviewCachePolicy::default().resolve(|| None).is_err());
+    }
+
+    #[test]
+    fn individual_ui_changes_share_the_cli_policy_and_reset_a_malformed_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = policy_path_in(temp.path()).unwrap();
+        let root = temp.path().join("custom");
+        let configured = update_policy(
+            &path,
+            PreviewCachePolicyChange::Directory(Some(root.clone())),
+        )
+        .unwrap();
+        let capacity = configured.capacity_gib + 1;
+        let configured =
+            update_policy(&path, PreviewCachePolicyChange::CapacityGiB(capacity)).unwrap();
+        assert_eq!(configured.directory, Some(root.clone()));
+        assert_eq!(configured.capacity_gib, capacity);
+        assert!(update_policy(&path, PreviewCachePolicyChange::ReserveGiB(MAX_GIB + 1)).is_err());
+        assert_eq!(read_policy(&path).unwrap(), configured);
+        assert_eq!(read_config(&path).unwrap().root, root);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(update_policy(&path, PreviewCachePolicyChange::CapacityGiB(capacity)).is_err());
+        assert_eq!(
+            update_policy(&path, PreviewCachePolicyChange::Reset).unwrap(),
+            PreviewCachePolicy::default()
+        );
     }
 
     #[test]

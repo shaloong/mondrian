@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn aggregates_clock_delivery_seek_phase_and_underrun_evidence() {
-        let epoch = PlaybackEpoch(7);
+        let epoch = PlaybackEpoch::fixture(7);
         let mut collector = PlaybackEvidenceCollector::new(PlaybackEvidenceConfig {
             event_capacity: 16,
             sample_capacity: 8,
@@ -1304,7 +1304,7 @@ mod tests {
 
     #[test]
     fn records_exact_playback_rate_transitions() {
-        let epoch = PlaybackEpoch(17);
+        let epoch = PlaybackEpoch::fixture(17);
         let mut collector = PlaybackEvidenceCollector::default();
         let forward = snapshot(
             epoch,
@@ -1329,7 +1329,7 @@ mod tests {
 
     #[test]
     fn residency_keeps_sub_microsecond_deltas_until_report_quantization() {
-        let epoch = PlaybackEpoch(8);
+        let epoch = PlaybackEpoch::fixture(8);
         let mut collector = PlaybackEvidenceCollector::default();
         let playing = snapshot(
             epoch,
@@ -1350,7 +1350,7 @@ mod tests {
 
     #[test]
     fn preview_scale_reduction_aggregates_survive_detailed_event_eviction() {
-        let epoch = PlaybackEpoch(1);
+        let epoch = PlaybackEpoch::fixture(1);
         let mut collector = PlaybackEvidenceCollector::new(PlaybackEvidenceConfig {
             event_capacity: 1,
             sample_capacity: 1,
@@ -1381,7 +1381,7 @@ mod tests {
     #[test]
     fn accepted_nonready_delivery_survives_long_normal_event_tail() {
         for capacity in [1, 2, 8] {
-            let epoch = PlaybackEpoch(41);
+            let epoch = PlaybackEpoch::fixture(41);
             let mut collector = PlaybackEvidenceCollector::new(PlaybackEvidenceConfig {
                 event_capacity: capacity,
                 sample_capacity: 1,
@@ -1429,7 +1429,7 @@ mod tests {
     #[test]
     fn saturated_nonready_retention_keeps_first_and_recent_receipts() {
         for capacity in [1, 2, 8] {
-            let epoch = PlaybackEpoch(42);
+            let epoch = PlaybackEpoch::fixture(42);
             let mut collector = PlaybackEvidenceCollector::new(PlaybackEvidenceConfig {
                 event_capacity: capacity,
                 sample_capacity: 1,
@@ -1511,7 +1511,7 @@ mod tests {
 
     #[test]
     fn retention_is_bounded_and_non_monotonic_observations_are_rejected() {
-        let epoch = PlaybackEpoch(1);
+        let epoch = PlaybackEpoch::fixture(1);
         let mut collector = PlaybackEvidenceCollector::new(PlaybackEvidenceConfig {
             event_capacity: 2,
             sample_capacity: 1,
@@ -1538,7 +1538,7 @@ mod tests {
 
     #[test]
     fn distinguishes_single_frame_advancement_from_clock_skips() {
-        let epoch = PlaybackEpoch(4);
+        let epoch = PlaybackEpoch::fixture(4);
         let mut collector = PlaybackEvidenceCollector::default();
         let playing = |frame| {
             snapshot(
@@ -1556,7 +1556,7 @@ mod tests {
             .observe_snapshot(
                 at(200),
                 snapshot(
-                    PlaybackEpoch(5),
+                    PlaybackEpoch::fixture(5),
                     20,
                     TransportState::Playing,
                     Some(ClockMaster::Synthetic),
@@ -1595,7 +1595,7 @@ mod tests {
 
     #[test]
     fn reverse_clock_advancement_uses_absolute_directional_distance() {
-        let epoch = PlaybackEpoch(19);
+        let epoch = PlaybackEpoch::fixture(19);
         let mut collector = PlaybackEvidenceCollector::default();
         let reverse = |frame| {
             let mut snapshot = snapshot(
@@ -1644,7 +1644,7 @@ mod tests {
 
     #[test]
     fn terminal_demand_is_not_reissued_by_a_later_snapshot() {
-        let epoch = PlaybackEpoch(3);
+        let epoch = PlaybackEpoch::fixture(3);
         let mut collector = PlaybackEvidenceCollector::default();
         let playing = snapshot(
             epoch,
@@ -1673,7 +1673,7 @@ mod tests {
 
     #[test]
     fn delivery_event_preserves_exact_deadline_boundaries_and_terminal_phase() {
-        let epoch = PlaybackEpoch(16);
+        let epoch = PlaybackEpoch::fixture(16);
         let mut collector = PlaybackEvidenceCollector::default();
         for (sequence, completed_ns, kind) in [
             (1, 4, FrameDeliveryKind::Ready),
@@ -1755,7 +1755,7 @@ mod tests {
     #[test]
     fn mismatched_consumed_demand_fails_before_evidence_mutation() {
         let mut application = delivery_application(
-            PlaybackEpoch(17),
+            PlaybackEpoch::fixture(17),
             1,
             FramePosition::new(0, Rational::new(1, 25)),
             at_ns(1),
@@ -1773,7 +1773,7 @@ mod tests {
 
     #[test]
     fn phase_error_uses_ceil_microseconds_at_the_twenty_millisecond_boundary() {
-        let epoch = PlaybackEpoch(10);
+        let epoch = PlaybackEpoch::fixture(10);
         let mut collector = PlaybackEvidenceCollector::default();
         for (sequence, completed_ns, phase_ns) in
             [(1, 1, 19_999_999), (2, 2, 20_000_000), (3, 3, 20_000_001)]
@@ -1797,7 +1797,7 @@ mod tests {
 
     #[test]
     fn audio_phase_error_adds_uncertainty_before_threshold_quantization() {
-        let epoch = PlaybackEpoch(11);
+        let epoch = PlaybackEpoch::fixture(11);
         let mut collector = PlaybackEvidenceCollector::default();
         collector
             .observe_delivery(delivery_application(
@@ -1817,7 +1817,7 @@ mod tests {
 
     #[test]
     fn fractional_target_uses_the_same_floor_nanosecond_grid_as_clock_phase() {
-        let epoch = PlaybackEpoch(12);
+        let epoch = PlaybackEpoch::fixture(12);
         let mut collector = PlaybackEvidenceCollector::default();
         collector
             .observe_delivery(delivery_application(
@@ -1836,7 +1836,7 @@ mod tests {
 
     #[test]
     fn phase_preflight_failure_is_transactional() {
-        let epoch = PlaybackEpoch(13);
+        let epoch = PlaybackEpoch::fixture(13);
         let mut collector = PlaybackEvidenceCollector::default();
         let before = collector.report();
         for kind in [FrameDeliveryKind::Ready, FrameDeliveryKind::Late] {
@@ -1860,7 +1860,7 @@ mod tests {
 
     #[test]
     fn playing_delivery_without_clock_phase_is_reported_unproven() {
-        let epoch = PlaybackEpoch(14);
+        let epoch = PlaybackEpoch::fixture(14);
         let mut collector = PlaybackEvidenceCollector::default();
         collector
             .observe_delivery(delivery_application(
@@ -1884,7 +1884,7 @@ mod tests {
 
     #[test]
     fn paused_seeks_after_continuous_playback_are_phase_not_applicable() {
-        let epoch = PlaybackEpoch(15);
+        let epoch = PlaybackEpoch::fixture(15);
         let mut collector = PlaybackEvidenceCollector::default();
         collector
             .observe_delivery(delivery_application(

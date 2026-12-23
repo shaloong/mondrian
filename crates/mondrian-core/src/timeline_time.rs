@@ -64,6 +64,12 @@ impl TimelineTime {
         normalize_i128(numerator, i128::from(value.time_base.den))
     }
 
+    /// Convert a measured nonnegative duration to exact rational author time.
+    pub fn from_duration(value: std::time::Duration) -> Result<Self, TimelineTimeError> {
+        let nanos = i128::try_from(value.as_nanos()).map_err(|_| TimelineTimeError::Overflow)?;
+        normalize_i128(nanos, 1_000_000_000)
+    }
+
     /// Resolve author time once onto an integer frame evaluation grid.
     pub fn to_frame_position(
         self,
@@ -599,6 +605,20 @@ pub(crate) fn gcd_u128(mut left: u128, mut right: u128) -> u128 {
 mod tests {
     use super::*;
     use crate::Rational;
+
+    #[test]
+    fn measured_duration_preserves_exact_nanoseconds_and_reduces_before_range_check() {
+        let duration = std::time::Duration::new(2, 17);
+        assert_eq!(
+            TimelineTime::from_duration(duration).unwrap(),
+            TimelineTime::new(2_000_000_017, 1_000_000_000).unwrap()
+        );
+        let seconds = i64::MAX as u64;
+        assert_eq!(
+            TimelineTime::from_duration(std::time::Duration::from_secs(seconds)).unwrap(),
+            TimelineTime::new(i64::MAX, 1).unwrap()
+        );
+    }
 
     #[test]
     fn frame_projection_preserves_exact_integer_and_field_coordinates() {

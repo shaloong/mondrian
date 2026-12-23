@@ -761,6 +761,8 @@ pub(super) fn edit_command_has_local_target(
         TimelineEditCommand::PasteAtPlayhead
         | TimelineEditCommand::MarkInAtPlayhead
         | TimelineEditCommand::MarkOutAtPlayhead
+        | TimelineEditCommand::Undo
+        | TimelineEditCommand::Redo
         | TimelineEditCommand::TogglePlayback => true,
         TimelineEditCommand::ClearInOutPoints => {
             context.in_point_frame > 0 || context.has_out_point
@@ -780,6 +782,8 @@ pub(super) fn edit_command_has_local_target(
         | TimelineEditCommand::TrimSelectionInToPlayhead
         | TimelineEditCommand::TrimSelectionOutToPlayhead
         | TimelineEditCommand::RollSelectedCutToPlayhead
+        | TimelineEditCommand::SlipSelection { .. }
+        | TimelineEditCommand::SlideSelection { .. }
         | TimelineEditCommand::EnableSelection
         | TimelineEditCommand::DisableSelection => context.selected_clip.is_some(),
         TimelineEditCommand::LinkSelection => {

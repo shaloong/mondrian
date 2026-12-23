@@ -32,6 +32,9 @@ use super::viewer_gpu_submission::{ViewerGpuSubmissionId, VIEWER_GPU_SUBMISSION_
 
 const VIEWER_GPU_PROGRESS_SLOT_CAPACITY: usize = VIEWER_GPU_SUBMISSION_CAPACITY;
 const DEFAULT_VIEWER_GPU_WAIT_QUANTUM: Duration = Duration::from_millis(8);
+// A polled-only fence must leave most of a 60 Hz frame for rendering and
+// publication. A native completion hint can interrupt the longer idle pace.
+const UNHINTED_VIEWER_GPU_SUBMISSION_WAIT_QUANTUM: Duration = Duration::from_millis(2);
 // Admission is acquired before a device-generation worker exists and stays in
 // that worker through retirement. Repeated rebuild/teardown therefore cannot
 // accumulate an unbounded number of detached progress domains or envelopes.
@@ -142,6 +145,16 @@ pub(crate) struct ViewerGpuDeviceProgressPolicy {
 }
 
 impl ViewerGpuDeviceProgressPolicy {
+    fn for_submission(self, has_native_wake: bool) -> Self {
+        if has_native_wake {
+            self
+        } else {
+            Self {
+                wait_quantum: self.wait_quantum.min(UNHINTED_VIEWER_GPU_SUBMISSION_WAIT_QUANTUM),
+            }
+        }
+    }
+
     #[cfg(test)]
     fn new(wait_quantum: Duration) -> Result<Self, ViewerGpuDeviceProgressPolicyError> {
         if wait_quantum.is_zero() {
@@ -1404,7 +1417,7 @@ where
                 submission_index,
                 callback_observed,
                 queued_at,
-                native_wake: _native_wake,
+                native_wake,
                 _slot,
             } => {
                 tracing::debug!(
@@ -1414,7 +1427,7 @@ where
                 );
                 drive_viewer_gpu_submission(
                     &mut driver,
-                    policy,
+                    policy.for_submission(native_wake.is_some()),
                     &observation_sender,
                     &wake,
                     &health,
@@ -2214,6 +2227,19 @@ mod tests {
             }
             worker.shutdown().expect("consume worker");
         }
+    }
+
+    #[test]
+    fn polled_submissions_use_shorter_pacing_without_changing_idle_or_native_wake() {
+        let policy = ViewerGpuDeviceProgressPolicy::default();
+        assert_eq!(policy.wait_quantum, DEFAULT_VIEWER_GPU_WAIT_QUANTUM);
+        assert_eq!(policy.for_submission(true), policy);
+        assert_eq!(
+            policy.for_submission(false).wait_quantum,
+            UNHINTED_VIEWER_GPU_SUBMISSION_WAIT_QUANTUM,
+        );
+        let shorter = ViewerGpuDeviceProgressPolicy::new(Duration::from_millis(1)).unwrap();
+        assert_eq!(shorter.for_submission(false), shorter);
     }
 
     #[test]

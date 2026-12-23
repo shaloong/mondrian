@@ -2386,7 +2386,7 @@ mod tests {
 
     fn demand(sequence: u64) -> MediaWorkDemandId {
         MediaWorkDemandId::for_preview_generation(
-            PlaybackEpoch(sequence),
+            PlaybackEpoch::fixture(sequence),
             sequence,
             i64::try_from(sequence).unwrap_or(i64::MAX),
         )

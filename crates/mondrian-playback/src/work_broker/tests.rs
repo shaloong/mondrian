@@ -101,7 +101,7 @@ impl Drop for DropTrackedPayload {
 
 fn demand_identity(sequence: u64) -> FrameDemandIdentity {
     FrameDemandIdentity {
-        epoch: crate::PlaybackEpoch(1),
+        epoch: crate::PlaybackEpoch::fixture(1),
         quality_revision: 0,
         sequence: crate::FrameDemandSequence(sequence),
         target_frame: 0,

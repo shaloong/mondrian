@@ -55,7 +55,7 @@ pub(super) fn paint_text_input(ctx: &mut PaintContext, snapshot: TextInputPaintS
         for span in snapshot.selection_spans {
             ctx.encoder.draw_rect(
                 Rect::new(text_x + span.x, sel_y, span.width, sel_h),
-                tokens.primary,
+                tokens.text_selection_background(),
                 0.0,
             );
         }
@@ -96,13 +96,13 @@ pub(super) fn paint_text_input(ctx: &mut PaintContext, snapshot: TextInputPaintS
                 Point::new(preedit_x, underline_y),
                 Point::new(preedit_x + underline_w, underline_y),
                 1.0,
-                tokens.primary,
+                tokens.ring,
             );
         }
 
         if snapshot.cursor_visible {
             let cursor_color = if snapshot.has_selection {
-                tokens.primary
+                tokens.ring
             } else {
                 tokens.foreground
             };
@@ -124,6 +124,8 @@ mod tests {
         clips: Vec<Rect>,
         clip_pops: usize,
         rects: Vec<Rect>,
+        rect_colors: Vec<mondrian_core::Color>,
+        text_colors: Vec<mondrian_core::Color>,
         lines: Vec<(Point, Point, f32)>,
         texts: Vec<(String, Point)>,
     }
@@ -137,8 +139,9 @@ mod tests {
             self.clip_pops += 1;
         }
 
-        fn draw_rect(&mut self, bounds: Rect, _color: mondrian_core::Color, _corner_radius: f32) {
+        fn draw_rect(&mut self, bounds: Rect, color: mondrian_core::Color, _corner_radius: f32) {
             self.rects.push(bounds);
+            self.rect_colors.push(color);
         }
 
         fn draw_line(
@@ -156,8 +159,9 @@ mod tests {
             text: &str,
             _font_size: f32,
             position: Point,
-            _color: mondrian_core::Color,
+            color: mondrian_core::Color,
         ) {
+            self.text_colors.push(color);
             self.texts.push((text.into(), position));
         }
 
@@ -206,6 +210,33 @@ mod tests {
         };
         paint_text_input(&mut ctx, snapshot);
         encoder
+    }
+
+    #[test]
+    fn selected_text_retains_ordinary_foreground_over_translucent_highlight() {
+        let spans = [mondrian_ui_text::SingleLineTextSelectionSpan { x: 0.0, width: 8.0 }];
+        for preset in [ThemePreset::Dark, ThemePreset::Light] {
+            let theme = preset.build();
+            let mut snapshot = paint_snapshot(true, true, false, "abc", "");
+            snapshot.selection_spans = &spans;
+            snapshot.has_selection = true;
+            let mut encoder = RecordingEncoder::default();
+            paint_text_input(
+                &mut PaintContext {
+                    pixels_per_point: 1.0,
+                    encoder: &mut encoder,
+                    theme: &theme,
+                    clip_rect: Rect::new(0.0, 0.0, 400.0, 200.0),
+                },
+                snapshot,
+            );
+            assert_eq!(
+                encoder.rect_colors.last(),
+                Some(&theme.colors.text_selection_background())
+            );
+            assert!(encoder.rect_colors.last().unwrap().a < 1.0);
+            assert_eq!(encoder.text_colors, [theme.colors.foreground]);
+        }
     }
 
     #[test]

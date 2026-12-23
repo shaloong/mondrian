@@ -61,9 +61,8 @@ use super::{
     PreviewSeekIndexCachePolicy, PreviewSeekIndexDiagnostics, PreviewSeekIndexSource,
     PreviewSeekResolution, PreviewSourceColorContract, RgbaFrame,
     PREVIEW_EXACT_FORWARD_DECODE_BUDGET_FRAMES, PREVIEW_NATIVE_DECODE_EXTRA_HW_FRAMES,
-    PREVIEW_PLAYBACK_FORWARD_REUSE_FRAMES, PREVIEW_SCRUB_ANY_SEEK_WINDOW_MS,
-    PREVIEW_SCRUB_FORWARD_DECODE_BUDGET_FRAMES, PREVIEW_SCRUB_FORWARD_REUSE_FRAMES,
-    PREVIEW_SCRUB_HOT_ANY_SEEK_WINDOW_MS, PREVIEW_SCRUB_HOT_FORWARD_DECODE_BUDGET_FRAMES,
+    PREVIEW_PLAYBACK_FORWARD_REUSE_FRAMES, PREVIEW_SCRUB_FORWARD_DECODE_BUDGET_FRAMES,
+    PREVIEW_SCRUB_FORWARD_REUSE_FRAMES, PREVIEW_SCRUB_HOT_FORWARD_DECODE_BUDGET_FRAMES,
     PREVIEW_SCRUB_UNINDEXED_FORWARD_DECODE_BUDGET_FRAMES,
 };
 #[cfg(mondrian_ffmpeg_7_1)]
@@ -1314,8 +1313,8 @@ fn preview_decode_access_mode_names_and_defaults_are_stable() {
         "KeyframeBefore"
     );
     assert_eq!(
-        PreviewDecodeSeekStrategy::BoundedAnyFrame.as_str(),
-        "BoundedAnyFrame"
+        PreviewDecodeSeekStrategy::BoundedKeyframe.as_str(),
+        "BoundedKeyframe"
     );
 }
 
@@ -1368,12 +1367,10 @@ fn preview_decode_access_mode_policies_are_distinct() {
         PREVIEW_EXACT_FORWARD_DECODE_BUDGET_FRAMES
     );
     assert!(playback.use_playback_ring);
-    assert!(!playback.keyframe_only);
     assert_eq!(
         playback.seek_strategy,
         PreviewDecodeSeekStrategy::KeyframeBefore
     );
-    assert_eq!(playback.any_seek_window_ms, 0);
 
     assert_eq!(
         scrub.forward_reuse_frame_window,
@@ -1385,12 +1382,10 @@ fn preview_decode_access_mode_policies_are_distinct() {
     );
     assert!(scrub.forward_decode_budget_frames < playback.forward_decode_budget_frames);
     assert!(!scrub.use_playback_ring);
-    assert!(scrub.keyframe_only);
     assert_eq!(
         scrub.seek_strategy,
-        PreviewDecodeSeekStrategy::BoundedAnyFrame
+        PreviewDecodeSeekStrategy::BoundedKeyframe
     );
-    assert_eq!(scrub.any_seek_window_ms, PREVIEW_SCRUB_ANY_SEEK_WINDOW_MS);
 
     assert_eq!(still.forward_reuse_frame_window, 0);
     assert_eq!(
@@ -1398,12 +1393,10 @@ fn preview_decode_access_mode_policies_are_distinct() {
         PREVIEW_EXACT_FORWARD_DECODE_BUDGET_FRAMES
     );
     assert!(!still.use_playback_ring);
-    assert!(!still.keyframe_only);
     assert_eq!(
         still.seek_strategy,
         PreviewDecodeSeekStrategy::KeyframeBefore
     );
-    assert_eq!(still.any_seek_window_ms, 0);
 }
 
 #[test]
@@ -1518,9 +1511,8 @@ fn scrub_policy_applies_adaptive_latency_hints() {
     );
     assert_eq!(
         slow.seek_strategy,
-        PreviewDecodeSeekStrategy::BoundedAnyFrame
+        PreviewDecodeSeekStrategy::BoundedKeyframe
     );
-    assert!(slow.any_seek_window_ms > 0);
     assert!(slow.forward_decode_budget_frames > 0);
 
     let hot = scrub.adapt_for_request(
@@ -1537,7 +1529,6 @@ fn scrub_policy_applies_adaptive_latency_hints() {
         PreviewScrubAdaptiveClass::HotRegion
     );
     assert!(hot.forward_decode_budget_frames <= PREVIEW_SCRUB_HOT_FORWARD_DECODE_BUDGET_FRAMES);
-    assert!(hot.any_seek_window_ms <= PREVIEW_SCRUB_HOT_ANY_SEEK_WINDOW_MS);
 }
 
 #[test]
@@ -1765,7 +1756,7 @@ fn rgba_frame_diagnostics_record_seek_index_evidence() {
     );
     assert_eq!(
         frame.diagnostics.seek_strategy,
-        PreviewDecodeSeekStrategy::BoundedAnyFrame
+        PreviewDecodeSeekStrategy::BoundedKeyframe
     );
     assert_eq!(
         frame.diagnostics.forward_reuse_frame_window,
@@ -1774,10 +1765,6 @@ fn rgba_frame_diagnostics_record_seek_index_evidence() {
     assert_eq!(
         frame.diagnostics.forward_decode_budget_frames,
         PREVIEW_SCRUB_FORWARD_DECODE_BUDGET_FRAMES as u32
-    );
-    assert_eq!(
-        frame.diagnostics.any_seek_window_ms,
-        PREVIEW_SCRUB_ANY_SEEK_WINDOW_MS
     );
     assert_eq!(frame.diagnostics.seek_index_keyframes, 4);
     assert_eq!(frame.diagnostics.seek_index_observed_packets, 12);
@@ -2166,7 +2153,6 @@ fn rgba_frame_diagnostics_record_cpu_residency_and_cache_hits() {
     );
     assert_eq!(frame.diagnostics.forward_reuse_frame_window, 0);
     assert_eq!(frame.diagnostics.forward_decode_budget_frames, 0);
-    assert_eq!(frame.diagnostics.any_seek_window_ms, 0);
     let reused = frame
         .clone()
         .with_session_disposition(PreviewDecodeSessionDisposition::Reused)
@@ -2201,7 +2187,6 @@ fn rgba_frame_diagnostics_record_cpu_residency_and_cache_hits() {
         ring_hit.diagnostics.forward_decode_budget_frames,
         PREVIEW_EXACT_FORWARD_DECODE_BUDGET_FRAMES as u32
     );
-    assert_eq!(ring_hit.diagnostics.any_seek_window_ms, 0);
     assert_eq!(ring_hit.diagnostics.requested_pts, Some(24_000));
     assert_eq!(ring_hit.diagnostics.selected_pts, Some(18_000));
     assert!(ring_hit.diagnostics.temporal_approximation);

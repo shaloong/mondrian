@@ -13,6 +13,10 @@ pub(super) use curves::*;
 
 mod property_values;
 pub(crate) use property_values::*;
+mod layer;
+pub(crate) use layer::update_inspector_layer_widgets;
+mod title;
+pub(crate) use title::update_inspector_title_widgets;
 
 use super::*;
 use crate::app::parameter_gesture::{
@@ -22,6 +26,20 @@ use crate::app_ui::localization::keyframe_interpolation_message_id;
 use mondrian_core::automation::AnimationChannelValue;
 use mondrian_ui_widgets::CurveGestureEvent;
 use mondrian_ui_widgets::{CurvePointTarget, CurvePreview, CurveTangent};
+
+/// Traverse the retained Inspector subtree only, including any root container
+/// leading to it. Presentation updates never enter another dock panel.
+fn visit_inspector_widgets(widget: &mut dyn Widget, visit: &mut impl FnMut(&mut dyn Widget)) {
+    if widget.panel_kind().is_some_and(|kind| kind != PanelKind::Inspector) {
+        return;
+    }
+    visit(widget);
+    for index in 0..widget.child_count() {
+        if let Some(child) = widget.child_mut(index) {
+            visit_inspector_widgets(child, visit);
+        }
+    }
+}
 
 pub(in crate::app_ui) fn inspector_panel(
     model: &InspectorPanelModel,
@@ -85,19 +103,6 @@ pub(in crate::app_ui) fn inspector_panel(
         return panel;
     }
     let selected_clip = model.selected_clip;
-    let opacity_parameter =
-        model.visual_parameters.as_ref().and_then(|targets| targets.opacity.clone());
-    let position_x_parameter =
-        model.visual_parameters.as_ref().and_then(|targets| targets.position.clone());
-    let position_y_parameter = position_x_parameter.clone();
-    let scale_x_parameter =
-        model.visual_parameters.as_ref().and_then(|targets| targets.scale.clone());
-    let scale_y_parameter = scale_x_parameter.clone();
-    let anchor_x_parameter =
-        model.visual_parameters.as_ref().and_then(|targets| targets.anchor.clone());
-    let anchor_y_parameter = anchor_x_parameter.clone();
-    let rotation_parameter =
-        model.visual_parameters.as_ref().and_then(|targets| targets.rotation.clone());
     let has_target = selected_clip.is_some();
     let can_edit = has_target && model.is_editable;
     let subtitle = model.edit_disabled_reason.clone().unwrap_or_else(|| {
@@ -130,10 +135,11 @@ pub(in crate::app_ui) fn inspector_panel(
         }
         return panel;
     }
-    let curve = if let Some(curve_model) = model.opacity_curve.clone() {
+    let curve = if let Some(curve_model) = model.layer_curve.clone() {
         numeric_curve_editor(
             localizer,
             selected_clip.map(|selection| ParameterCurveGestureTarget::Clip {
+                channel_index: curve_model.channel_index,
                 clip_id: selection.clip_id,
                 parameter: curve_model.property.clone(),
             }),
@@ -144,6 +150,7 @@ pub(in crate::app_ui) fn inspector_panel(
             move |curve, keyframe_ids, interpolation| {
                 selected_clip.map(|selection| {
                     clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+                        channel_index: curve.channel_index,
                         clip_id: selection.clip_id,
                         parameter: curve.property.clone(),
                         edit: ClipCurveEditPayload::SetInterpolations {
@@ -156,72 +163,37 @@ pub(in crate::app_ui) fn inspector_panel(
         )
     } else {
         CurveEditor::with_points(vec![
-            CurvePoint::new(0.0, model.opacity / 100.0),
-            CurvePoint::new(1.0, model.opacity / 100.0),
+            CurvePoint::new(
+                0.0,
+                model.layer.as_ref().map_or(1.0, |layer| layer.opacity_percent / 100.0),
+            ),
+            CurvePoint::new(
+                1.0,
+                model.layer.as_ref().map_or(1.0, |layer| layer.opacity_percent / 100.0),
+            ),
         ])
         .disabled()
     };
-    let mut style_section = PropertySection::new(localizer.text("inspector-clip-style"))
-        .with_row(PropertyRow::new(
-            localizer.text("inspector-enabled"),
-            Box::new(
-                Checkbox::new(localizer.text("inspector-enable-effect"), model.enabled)
-                    .enabled(can_edit)
-                    .on_change(move |value| inspector_bool_action(selected_clip, value)),
-            ),
-        ))
-        .with_row(PropertyRow::new(
-            localizer.text("inspector-opacity"),
-            numeric_slider_input_control(
-                model.opacity,
-                0.0,
-                100.0,
-                Some(1.0),
-                0,
-                can_edit,
-                move |value| {
-                    inspector_parameter_action(
-                        selected_clip,
-                        opacity_parameter.clone(),
-                        PropertyValue::Float((value / 100.0) as f32),
-                    )
-                },
-            ),
-        ));
-    if let (Some(selection), Some(blend_mode)) = (selected_clip, model.blend_mode.as_ref()) {
-        style_section = style_section.with_row(PropertyRow::new(
-            &blend_mode.row_label,
-            Box::new(inspector_blend_mode_dropdown(
-                blend_mode,
-                selection.clip_id,
-                can_edit,
-            )),
-        ));
+    let mut panel = PropertyPanel::with_options(
+        localizer.text("inspector-title"),
+        PropertyPanelOptions {
+            margin: current_theme().spacing.inspector_content_margin,
+            ..PropertyPanelOptions::default()
+        },
+    )
+    .with_subtitle(subtitle)
+    .with_embedded_panel_chrome();
+    if model.layer.is_some() {
+        panel = panel.with_section(layer::layer_section(model, localizer, can_edit));
+    } else {
+        panel = panel.with_section(
+            PropertySection::new(localizer.text("inspector-clip-style"))
+                .with_row(layer::enabled_row(model, localizer, can_edit)),
+        );
     }
-    if model.shows_tint {
-        let mut tint = color_picker_trigger(model.tint).enabled(can_edit);
-        tint.picker_mut().set_area_mode(model.tint_area_mode);
-        style_section = style_section.with_row(PropertyRow::new(
-            localizer.text("inspector-color"),
-            Box::new(tint.on_change(move |color| inspector_color_action(selected_clip, color))),
-        ));
-    }
-    let mut panel = PropertyPanel::new(localizer.text("inspector-title"))
-        .with_subtitle(subtitle)
-        .with_embedded_panel_chrome()
-        .with_section(style_section);
 
     if !model.clip_properties.is_empty() {
-        let mut section = PropertySection::new(localizer.text("inspector-basic-title"));
-        for property in &model.clip_properties {
-            section = section.with_row(clip_property_row(
-                localizer,
-                property,
-                can_edit,
-                selected_clip,
-            ));
-        }
-        panel = panel.with_section(section);
+        panel = panel.with_section(title::title_section(model, localizer, can_edit));
     }
 
     if !model.audio_components.is_empty() {
@@ -467,154 +439,6 @@ pub(in crate::app_ui) fn inspector_panel(
         &model.audio_processor_racks,
         can_edit,
         localizer,
-    );
-
-    panel = panel.with_section(
-        PropertySection::new(localizer.text("inspector-transform"))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-position-x"),
-                numeric_slider_input_control_with_hard_range(
-                    model.position_x,
-                    -4096.0,
-                    4096.0,
-                    -1_000_000.0,
-                    1_000_000.0,
-                    Some(1.0),
-                    0,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_channel_action(
-                            selected_clip,
-                            position_x_parameter.clone(),
-                            0,
-                            f64::from(value),
-                        )
-                    },
-                ),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-position-y"),
-                numeric_slider_input_control_with_hard_range(
-                    model.position_y,
-                    -4096.0,
-                    4096.0,
-                    -1_000_000.0,
-                    1_000_000.0,
-                    Some(1.0),
-                    0,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_channel_action(
-                            selected_clip,
-                            position_y_parameter.clone(),
-                            1,
-                            f64::from(value),
-                        )
-                    },
-                ),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-scale-x"),
-                numeric_slider_input_control_with_hard_range(
-                    model.scale_x_percent,
-                    -400.0,
-                    400.0,
-                    -100_000.0,
-                    100_000.0,
-                    Some(1.0),
-                    0,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_channel_action(
-                            selected_clip,
-                            scale_x_parameter.clone(),
-                            0,
-                            value / 100.0,
-                        )
-                    },
-                ),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-scale-y"),
-                numeric_slider_input_control_with_hard_range(
-                    model.scale_y_percent,
-                    -400.0,
-                    400.0,
-                    -100_000.0,
-                    100_000.0,
-                    Some(1.0),
-                    0,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_channel_action(
-                            selected_clip,
-                            scale_y_parameter.clone(),
-                            1,
-                            value / 100.0,
-                        )
-                    },
-                ),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-anchor-x"),
-                numeric_slider_input_control_with_hard_range(
-                    model.anchor_x,
-                    -4096.0,
-                    4096.0,
-                    -1_000_000.0,
-                    1_000_000.0,
-                    Some(1.0),
-                    0,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_channel_action(
-                            selected_clip,
-                            anchor_x_parameter.clone(),
-                            0,
-                            f64::from(value),
-                        )
-                    },
-                ),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-anchor-y"),
-                numeric_slider_input_control_with_hard_range(
-                    model.anchor_y,
-                    -4096.0,
-                    4096.0,
-                    -1_000_000.0,
-                    1_000_000.0,
-                    Some(1.0),
-                    0,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_channel_action(
-                            selected_clip,
-                            anchor_y_parameter.clone(),
-                            1,
-                            f64::from(value),
-                        )
-                    },
-                ),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("inspector-rotation"),
-                numeric_slider_input_control(
-                    model.rotation_degrees,
-                    -180.0,
-                    180.0,
-                    Some(0.1),
-                    1,
-                    can_edit,
-                    move |value| {
-                        inspector_parameter_action(
-                            selected_clip,
-                            rotation_parameter.clone(),
-                            PropertyValue::Float(value),
-                        )
-                    },
-                ),
-            )),
     );
 
     if let Some(actions) = &model.clip_actions {
@@ -1267,11 +1091,28 @@ pub(in crate::app_ui) fn inspector_panel(
         }
     }
 
-    panel.with_section(
-        PropertySection::new(localizer.text("inspector-animation")).with_row(
-            PropertyRow::new(localizer.text("inspector-curve"), Box::new(curve)).with_height(118.0),
-        ),
-    )
+    if model.layer.is_some() {
+        let selected = model.layer_curve_channel;
+        let items = LayerCurveChannel::ALL
+            .into_iter()
+            .map(|channel| {
+                MenuItem::new(localizer.text(channel.label_id()), channel.action())
+                    .checked(channel == selected)
+            })
+            .collect();
+        panel.with_section(
+            PropertySection::new(localizer.text("inspector-animation"))
+                .with_row(PropertyRow::new(
+                    localizer.text("inspector-curve"),
+                    Box::new(Dropdown::new(localizer.text(selected.label_id()), items)),
+                ))
+                .with_row(
+                    PropertyRow::new("", Box::new(curve)).with_label_width(0.0).with_height(118.0),
+                ),
+        )
+    } else {
+        panel
+    }
 }
 
 fn inspector_group_indent(depth: usize) -> f32 {
@@ -1617,8 +1458,7 @@ where
             slider = slider.with_step(ratio_step);
         }
     }
-    let slider_action = Rc::clone(&action);
-    let author_interaction = std::cell::Cell::new(false);
+    let author_adapter = parameter_value_edit_adapter(Rc::clone(&action));
     let slider_value = Rc::clone(&presented_value);
     let drag_origin = std::cell::Cell::new(None);
     slider = slider.on_edit(move |phase, ratio| {
@@ -1638,45 +1478,7 @@ where
                 }
             }
         }
-        if author_interaction.get() {
-            let boundary = match phase {
-                ValueEdit::Finish(gesture_id) => {
-                    Some(ParameterGestureAction::Finish { gesture_id })
-                }
-                ValueEdit::Cancel(gesture_id) => {
-                    Some(ParameterGestureAction::Cancel { gesture_id })
-                }
-                _ => None,
-            };
-            if let Some(boundary) = boundary {
-                author_interaction.set(false);
-                return Some(boundary.action());
-            }
-        }
-        let action = slider_action(slider_value.get());
-        let Some(edit) = action.as_ref().and_then(ParameterGestureEdit::from_action) else {
-            return if matches!(phase, ValueEdit::Finish(_)) {
-                None
-            } else {
-                action
-            };
-        };
-        match phase {
-            ValueEdit::Single => action,
-            ValueEdit::Begin(gesture_id) => {
-                author_interaction.set(true);
-                Some(ParameterGestureAction::Begin { gesture_id, edit }.action())
-            }
-            ValueEdit::Update(gesture_id) => {
-                Some(ParameterGestureAction::Update { gesture_id, edit }.action())
-            }
-            ValueEdit::Finish(gesture_id) => {
-                Some(ParameterGestureAction::Finish { gesture_id }.action())
-            }
-            ValueEdit::Cancel(gesture_id) => {
-                Some(ParameterGestureAction::Cancel { gesture_id }.action())
-            }
-        }
+        author_adapter(phase, slider_value.get())
     });
 
     let mut input = NumberInput::new(value, hard_min, hard_max)
@@ -1714,6 +1516,55 @@ where
         },
         bounds: mondrian_ui_core::Rect::ZERO,
     })
+}
+
+/// Translate the shared widget ValueEdit phases into the existing App author gesture.
+fn parameter_value_edit_adapter<T: 'static>(
+    action: Rc<dyn Fn(T) -> Option<Action>>,
+) -> impl Fn(mondrian_ui_widgets::ValueEdit, T) -> Option<Action> {
+    let author_interaction = std::cell::Cell::new(false);
+    move |phase, value| {
+        use mondrian_ui_widgets::ValueEdit;
+        if author_interaction.get() {
+            let boundary = match phase {
+                ValueEdit::Finish(gesture_id) => {
+                    Some(ParameterGestureAction::Finish { gesture_id })
+                }
+                ValueEdit::Cancel(gesture_id) => {
+                    Some(ParameterGestureAction::Cancel { gesture_id })
+                }
+                _ => None,
+            };
+            if let Some(boundary) = boundary {
+                author_interaction.set(false);
+                return Some(boundary.action());
+            }
+        }
+        let action = action(value);
+        let Some(edit) = action.as_ref().and_then(ParameterGestureEdit::from_action) else {
+            return if matches!(phase, ValueEdit::Finish(_)) {
+                None
+            } else {
+                action
+            };
+        };
+        match phase {
+            ValueEdit::Single => action,
+            ValueEdit::Begin(gesture_id) => {
+                author_interaction.set(true);
+                Some(ParameterGestureAction::Begin { gesture_id, edit }.action())
+            }
+            ValueEdit::Update(gesture_id) => {
+                Some(ParameterGestureAction::Update { gesture_id, edit }.action())
+            }
+            ValueEdit::Finish(gesture_id) => {
+                Some(ParameterGestureAction::Finish { gesture_id }.action())
+            }
+            ValueEdit::Cancel(gesture_id) => {
+                Some(ParameterGestureAction::Cancel { gesture_id }.action())
+            }
+        }
+    }
 }
 
 // The scalar here is the latest UI intent, not proof that an author command
@@ -2316,7 +2167,7 @@ fn numeric_tangents(
         Err(_) => return Vec::new(),
     };
     property
-        .channel_keyframe_controls(0)
+        .channel_keyframe_controls(model.channel_index)
         .filter(|control| control.key_time >= model.visible_range.start && control.key_time <= end)
         .filter_map(|control| {
             crate::app_ui::curve_tangents::project(
@@ -2538,7 +2389,18 @@ fn inspector_toggle_key_action(target: &InspectorPropertyTarget) -> Option<Actio
                 },
             ),
         ),
-        InspectorPropertyTarget::Clip { .. } | InspectorPropertyTarget::Mask { .. } => None,
+        InspectorPropertyTarget::Clip { clip_id, parameter } => Some(
+            ProductAction::Clip(
+                crate::app::product_action::ClipProductAction::ToggleCurrentKey(
+                    crate::app::product_action::ClipParameterTargetPayload {
+                        clip_id: *clip_id,
+                        parameter: parameter.clone(),
+                    },
+                ),
+            )
+            .into_external_action(),
+        ),
+        InspectorPropertyTarget::Mask { .. } => None,
     }
 }
 

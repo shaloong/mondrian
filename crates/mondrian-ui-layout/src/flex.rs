@@ -79,7 +79,7 @@ impl FlexLayout {
 
     /// Measure content at the available width, including wrapping after row
     /// flex allocation. Fixed children retain their preferred main-axis size;
-    /// flexible row children share growth and shrink to fit the remaining lane.
+    /// flexible children share growth and shrink to fit the remaining lane.
     pub fn measure_with_flex(
         &self,
         constraint: LayoutConstraint,
@@ -277,11 +277,7 @@ fn allocate_main_sizes(
         .filter(|(_, grow)| **grow > 0.0)
         .map(|(size, _)| *size)
         .sum();
-    let deficit = if is_row {
-        (total + gap - available).max(0.0).min(flexible_basis)
-    } else {
-        0.0
-    };
+    let deficit = (total + gap - available).max(0.0).min(flexible_basis);
     preferred
         .iter()
         .zip(grows)
@@ -604,6 +600,26 @@ mod tests {
         assert_eq!(rects[1].width, 60.0);
         assert_eq!(rects[1].x, 140.0);
         assert_eq!(rects[1].x + rects[1].width, 200.0);
+    }
+
+    #[test]
+    fn column_shrinks_flexible_content_while_preserving_fixed_controls_and_gap() {
+        let header = TestWidget {
+            id: WidgetId::new(),
+            preferred: Size::new(120.0, 100.0),
+        };
+        let viewer = TestWidget {
+            id: WidgetId::new(),
+            preferred: Size::new(300.0, 240.0),
+        };
+        let mut layout = FlexLayout::column();
+        layout.gap = 8.0;
+        let children: Vec<&dyn Widget> = vec![&header, &viewer];
+        let parent = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let rects = layout.compute_with_flex(parent, &children, &[0.0, 1.0]);
+        assert_eq!(rects[0].height, header.preferred.height);
+        assert_eq!(rects[1].y, rects[0].height + layout.gap);
+        assert_eq!(rects[1].height, parent.height - rects[1].y);
     }
 
     #[test]

@@ -247,6 +247,29 @@ impl TimelineRenderCacheStore {
         self.entries.len() as u64
     }
 
+    /// Clear recognized artifacts while this worker owns the namespace lock.
+    /// A partially failed clear retains accurate residency for every removed
+    /// indexed artifact. A complete clear invalidates the whole local index.
+    pub(crate) fn clear_owned_artifacts(&mut self) -> std::io::Result<TimelineRenderCacheUsage> {
+        let mut usage = TimelineRenderCacheUsage { entries: 0, bytes: 0 };
+        let namespace = self.namespace_root.clone();
+        visit_artifacts(&namespace, |path, identity, metadata| {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    usage.entries += 1;
+                    usage.bytes = usage.bytes.saturating_add(metadata.len());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            self.remove_index_entry(identity);
+            Ok(())
+        })?;
+        self.entries.clear();
+        self.resident_bytes = 0;
+        Ok(usage)
+    }
+
     pub(crate) const fn resident_bytes(&self) -> u64 {
         self.resident_bytes
     }

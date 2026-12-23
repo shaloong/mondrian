@@ -68,7 +68,11 @@ see the [Extension guide](../extensions/README.md) for the optional Web runtime.
 Check that `pkg-config --modversion libavcodec` reports major 62. If the
 distribution ships an older FFmpeg, use the same
 [FFmpeg 8 build script](../../scripts/build-linux-ffmpeg.sh) as CI with its
-private development prefix.
+private development prefix. The Linux product recipe provisions pinned NVIDIA
+codec headers in its build directory and enables dynamically loaded NVDEC/NVENC
+without the CUDA toolkit. Hardware execution still depends on the actual GPU,
+driver and media contract. Distribution-provided FFmpeg builds without these
+features use the CPU path.
 
 On macOS, use the same FFmpeg major as CI and expose its keg-only prefix:
 

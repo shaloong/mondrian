@@ -61,8 +61,11 @@ the typed author action does not imply that those controls are already exposed.
 The status bar remains the persistent summary of current work. Its status
 history is available by clicking the bar; the App retains at most 64
 messages and the popover shows eight at a time with wheel navigation. Active
-export progress cannot conceal a newer error status. This gives professional
-users a quiet, recoverable message surface while editing. The App emits
+export progress cannot conceal a newer error status. When transport requests
+PCM, the status bar independently projects device or execution availability,
+recovery and blocked rendering from the existing Audio Playback owner. The
+notice clears on recovery or intentional idle/shuttle mute without creating
+an author edit or repeated notification. The App emits
 language-neutral terminal notification facts for completed media imports,
 manual saves, Exports, portable Project packages, and their failures; Autosave failures and failed Timeline
 file placement are also eligible. The UI formats them with the current Fluent
@@ -363,9 +366,13 @@ current capability claim.
 Basic Title Inspector rows use the same definition-backed property projection
 and `ClipProductAction` parameter-write Interface as Transform/Opacity; the panel does not own a parallel
 title draft or reconstruct property ranges/options. Text is multiline, the
-concrete font family remains editable regardless of display length, and
-font-size/fill/tracking/line-height animation is evaluated at exact Clip
-visual author time. The panel maps the Sequence playhead once through the
+concrete font family remains editable regardless of display length. A lazy
+catalog job enumerates actual installed family names on the existing Preview
+title raster worker, using the same font database as subsequent shaping.
+Catalog completion wakes the product without granting frame-delivery authority.
+The selected exact family remains authored even when absent on this machine.
+The Inspector projection samples font-size/fill/tracking/line-height at exact
+Clip visual author time. The panel maps the Sequence playhead once through the
 selected Clip and uses that same coordinate for built-in Transform/Opacity,
 Basic Title, effect, and curve controls. A mutation validates Track lock and the complete
 candidate title before recording one Sequence snapshot. The generic legacy
@@ -376,7 +383,13 @@ The Transform Inspector exposes the complete authored spatial value rather
 than a UI-only uniform approximation. Position X/Y are sequence-canvas pixels,
 Anchor X/Y are full source-authoring pixels, Scale X/Y are independent percent
 views of the unitless domain values, and Rotation is degrees. Editing one
-vector component preserves the other component. Preview Full/1/2/1/4,
+vector component preserves the other component when scale linking is inactive.
+The link is a machine-local presentation preference. Linked scale captures
+the signed ratio once for the gesture and submits a single sparse channel
+batch through the existing parameter transaction. Complete-key markers use
+the intrinsic Property Bag at the current exact author time. Playback retains
+the Layer controls and updates their idle values and marker visuals.
+Preview Full/1/2/1/4,
 proxy/original selection, and Viewer Fit zoom change only execution or
 presentation sampling and never rewrite these controls.
 
@@ -743,11 +756,12 @@ Undo step only when membership actually changes.
 
 All current-selection editorial commands share the closed
 `TimelineSelectionEdit` Interface: Link, Unlink, Trim-to-playhead,
-Roll-to-playhead, and Set Enabled. The Widget never transports its selected ID
+Roll-to-playhead, frame Slip/Slide, and Set Enabled. The Widget never transports its selected ID
 list or a Track-lock snapshot. The deep App Module resolves current Session
 selection/playhead state, keeps the primary Clip first for anchor-sensitive
 edits, expands structural Link Groups where synchronized placement changes
-require it, and uses the same pure Trim/Roll preparation as execution. A linked
+require it, and projects structural cut-edit admission without resolving
+media on each UI refresh. Execution captures source evidence before commit. A linked
 Trim clamps one exact group delta against all members and retains existing J/L
 or sample offsets; the Widget does not align edges or choose a second policy.
 Product availability is therefore a projection of the owning Module rather than
@@ -1479,7 +1493,16 @@ admission and transport, generation cancellation, weighted raster LRU, failure
 memory, and terminal diagnostics. It constructs the full typed request identity
 from `AssetId`, path, complete `MediaFileFingerprint`, and the resolved
 thumbnail color contract; UI code never invents a file-revision hash. The
-adapter converts the validated sRGB `ThumbnailRasterFrame` to `RasterImage`
+same worker observes file revisions and proxy manifest readiness for the current
+browser folder. Bounded transport, request tickets and periodic refresh admit
+only current source and configuration observations. The asset card combines
+the authored proxy preference and project policy with these artifact facts and
+the matching generation attempt's phase or failure. Retry is a product action
+on the generation owner and does not edit the authored proxy preference.
+Preview captures its own exact source and artifact observation; admission
+reuses it without repeating synchronous probes, while the worker validates
+source and artifact identity at execution/publication.
+The adapter converts the validated sRGB `ThumbnailRasterFrame` to `RasterImage`
 without copying its `Arc<[u8]>` and cannot manufacture a second cache or
 scheduling rule.
 
@@ -1589,6 +1612,15 @@ and external-obligation count. App does not interpret or recompute QC. The
 local panel deliberately has no generic broadcaster-default toggle: an approved
 profile must arrive through deployment/profile management, while the external
 Product Action already provides the typed product Seam.
+
+The delivery form presents preset, input range, destination and queue controls
+before detailed encoding settings. Professional metadata controls are shown
+when required by the selected delivery profile. The destination text widget
+commits through the draft adapter on Enter; the file dialog is an independent
+action. Admission errors retain their typed, localized App message. Queue color
+diagnostics project color-path checks and GPU scheduling checks independently
+from the same strict report, while its complete qualification verdict and
+broadcast QC remain authoritative.
 
 The export panel obtains delivery readiness from
 `mondrian_export::resolve_export_delivery`, the same pure Interface enforced by
@@ -1972,19 +2004,16 @@ both Adapters: Window ends the current preparation turn, while Headless returns
 the same typed Viewer backpressure used by presentation-capacity admission. It
 does not terminalize the device generation or fail an opportunistic successor.
 
-The dedicated non-UI worker first issues bounded eight-millisecond
-`PollType::Wait` calls for that exact index. A wait timeout means “continue
-driving this submission”; it is neither semantic completion nor a renewed
-publication deadline. `WaitSucceeded` is likewise non-authoritative: if the
-shared queue bound the callback conservatively to later work, the worker
-continues bounded latest-submission waits until the exact callback marks its
-cleanup ticket. Only that callback may stage typed completion in
-`ViewerGpuSubmissionLifecycle`, but it never wakes an Adapter directly. wgpu
-may invoke work-done before device-lost in the same `Device::poll`, so the
-worker re-reads shared generation health after poll returns and emits a
-post-poll barrier only for a healthy callback. Until that barrier arrives,
-Adapter polling observes deadlines/quarantine without consuming the staged
-notice. The worker's shared panic-isolated wake Seam maps to one typed Window event;
+The dedicated non-UI worker checks the exact index with zero-timeout
+`PollType::Wait`, pacing incomplete checks outside the device resource lock.
+Polled-only active submissions use a 2 ms ceiling and native wake-assisted
+submissions retain the 8 ms ceiling. A wait timeout continues progress
+without renewing the publication deadline. The exact fence or observed
+callback supplies completion evidence, and the worker re-reads shared
+generation health after the poll so device loss dominates. The Adapter
+consumes completion only after the matching post-poll barrier and can
+retire the exact submission from the fence if its callback is deferred.
+The worker's shared panic-isolated wake Seam maps to one typed Window event;
 Headless maps it to the Preview work revision. Neither product event loop owns
 a second `Device::poll` policy for Viewer-submission completion or requests
 whole-window redraw merely to make progress. Renderer-owned optional timestamp
@@ -2891,7 +2920,11 @@ its separate typed shape authoring interface.
 Value-widget callbacks and their action helpers take stable owner targets only;
 no ignored property-path argument or captured alias is retained. Basic Title
 multiline presentation resolves the title-text definition identity and uses the
-projected property label for its input hint. External resource file paths remain
+projected property label for its input hint. Layer and Basic Title animated
+controls share the complete-key marker projection at exact author time. Retained
+numeric controls and closed color triggers receive sampled values in place;
+focused drafts and open color popups retain local interaction ownership.
+External resource file paths remain
 authored resource values, distinct from removed UI routing aliases.
 
 Undo/Redo pauses the Playback-owned transport at its authoritative current
@@ -2903,9 +2936,10 @@ Clip-local author time rather than silently targeting an earlier key.
 ### Refresh admission during pointer editing
 
 `Widget::has_active_pointer_interaction` reports local unfinished pointer
-input, independently of keyboard focus and accessibility presentation. Slider
-and CurveEditor report their actual drag state and clear it on release,
-focus loss, or disable; CurveEditor also clears it on Escape cancellation. AppUiHost includes this signal in its
+input, independently of keyboard focus and accessibility presentation. Slider,
+affix-driven NumberInput, and CurveEditor report their actual drag state and
+clear it on release or focus loss. Numeric and curve gestures also settle
+Escape cancellation through their owner transaction. AppUiHost includes this signal in its
 recursive transient-interaction admission check. Author actions still commit
 and synchronize Preview intent immediately; a same-mode full model rebuild is
 deferred until the gesture ends. The existing bounded Preview/frame projection
@@ -3447,8 +3481,8 @@ Visual and audio tangent adapters consume Core's ordered control iterator,
 filter exact owner times to the viewport, and retain KeyframeId ownership.
 The Widget owns a linear-size ID-to-display-slot index; no author callback
 interprets the current slot as a key identity. Virtual viewport anchors have
-no author identity and never acquire another key's controls. The scalar visual
-model reads its admitted single channel directly with exact-time partition
+no author identity and never acquire another key's controls. The visual
+model reads the addressed numeric channel directly with exact-time partition
 boundaries; it preserves real keys at either viewport edge and uses virtual
 anchors only where no real key exists. Outside keys remain in the canonical
 source for interpolation and neighboring control spans. Presets derive from
@@ -3654,9 +3688,13 @@ projection APIs only for graph geometry. Core now retains exact Integer channel
 keys; preview/source reads and value nudges retain those bits independently of
 whether adjacent integer values occupy the same floating screen coordinate.
 
-### Exact scalar curve action coordinates
+### Exact numeric curve action coordinates
 
-Scalar curve author points and move payloads carry `AnimationChannelValue`.
+Curve author points and move payloads carry `AnimationChannelValue`. The Layer
+selector is shell-local and projects one numeric channel with its explicit
+schema index. Core maintains one exact time for every member of a logical key
+identity. Time moves and deletion affect the selected group; values, handles
+and interpolation affect the addressed channel.
 The inspector projects the raw author channel for geometry and comparison;
 pointer candidates carry absolute coordinates, retaining the exact original
 owner time and raw value for unchanged axes. Sparse direct actions resolve
@@ -3971,10 +4009,11 @@ old view. This projection changes no author state and adds no clipboard authorit
 ### Lossless visual curve clipboard
 
 Focused and global visual key Copy/Paste share the sole private App clipboard.
-Its transient payload stores complete canonical channel groups, preserving raw
-author values and per-channel metadata. The App renews one identity per complete
-property key and rebases exact owner time, then delegates batched admission to
-Core. Focused paste validates the entire owner extent before author publication.
+Its transient payload stores canonical logical groups with explicit member
+indices and source schema width, preserving raw author values and metadata.
+The App renews one identity per group and rebases exact owner time, then
+delegates batched admission to Core. Paste replaces only addressed channel/time
+slots; a focused graph requires every group to include its channel. Focused paste validates the entire owner extent before author publication.
 Selection changes only after the single author commit; refused paste retains
 clipboard, selection, history and generation. Undo and saved Redo use normal
 author history and durable project snapshots, without serializing clipboard UI
@@ -3982,7 +4021,7 @@ state or introducing a second animation interpretation.
 
 ### Focused curve Cut
 
-Curve clipboard commands explicitly carry Copy, Cut or Paste plus the current complete stable selection. Exact Ctrl/Cmd+X is consumed by its focused owner, including empty selection and active drafts. Numeric intrinsic/effect curve menus dispatch the same closed owner-qualified Cut request. Capture preparation is pure: the App resolves every raw key first, then removes the group in one author transaction and publishes the sole clipboard only after success. Track locks, stale owners/keys and incomplete selections retain clipboard and history. Removed selection entries are cleared only for the addressed property; other parameter selections remain intact. Undo and saved Redo use ordinary author history; clipboard content remains transient and is cleared on fresh project reopen.
+Curve clipboard commands explicitly carry Copy, Cut or Paste plus stable group identities; intrinsic graphs also carry their focused channel. Exact Ctrl/Cmd+X is consumed by its focused owner, including empty selection and active drafts. Numeric intrinsic/effect curve menus dispatch the same closed owner-qualified Cut request. Capture preparation is pure: the App resolves every raw key first, then removes the group in one author transaction and publishes the sole clipboard only after success. Track locks, stale owners or keys, and selections invalid for the focused scope retain clipboard and history. Removed selection entries are cleared only for the addressed property; other parameter selections remain intact. Undo and saved Redo use ordinary author history; clipboard content remains transient and is cleared on fresh project reopen.
 
 ### Command menus and editing focus
 

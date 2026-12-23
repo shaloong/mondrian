@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use std::{fs, path::Path, path::PathBuf};
 
 #[cfg(test)]
-use mondrian_core::automation::PropertyValue;
+use mondrian_core::automation::{Keyframe, PropertyValue};
 
 use mondrian_assets::{AssetKind, AssetLibrary};
 use mondrian_audio::{
@@ -16,7 +16,7 @@ use mondrian_audio::{
 };
 use mondrian_core::{
     automation::{
-        interpolation_mode_from_keyframe, AnimationParameterAddress, InterpolationType, Keyframe,
+        interpolation_mode_from_keyframe, AnimationParameterAddress, InterpolationType,
         PropertyHost, PropertyMutation,
     },
     events::{AppEvent, EventBus},
@@ -60,7 +60,7 @@ pub use reference_output::{
 };
 
 const PROJECT_EXTENSION: &str = "mdp";
-const DEFAULT_VISUAL_PLACEMENT_DURATION_SECS: f64 = 5.0;
+const DEFAULT_VISUAL_PLACEMENT_DURATION_SECS: i64 = 5;
 const MAX_STATUS_LOG_ENTRIES: usize = 64;
 #[cfg(all(test, windows))]
 const AUDIO_OUTPUT_LAYOUT: AudioChannelLayout =
@@ -136,6 +136,7 @@ pub use messages::{AppMessage, AppMessageValue};
 pub(crate) mod audio_input_observation;
 mod clip_clipboard;
 mod clip_retime;
+mod clip_source;
 mod curve_clipboard;
 mod dynamic_hdr_authoring;
 #[cfg(any(test, feature = "validation"))]
@@ -231,7 +232,7 @@ pub(crate) mod owned_worker_lifecycle;
 mod playback_acceptance;
 pub(crate) mod playback_preview;
 pub(crate) mod preview_access_mode;
-mod preview_cache_policy;
+pub(crate) mod preview_cache_policy;
 pub(crate) mod preview_cpu_execution;
 pub(crate) mod preview_cpu_fallback_task;
 pub(crate) mod preview_decode_residency;
@@ -285,6 +286,7 @@ pub mod proxy_generation;
 mod reference_output;
 mod selection;
 mod single_worker_activity;
+mod source_monitor;
 pub mod thumbnail_service;
 mod timeline_asset_placement;
 mod timeline_clip_gesture;
@@ -331,10 +333,10 @@ pub use selection::{
 // Timeline edit algorithms live in mondrian-timeline; the App Adapter keeps
 // gesture, selection, and frame-grid policy on top of them.
 pub(crate) use mondrian_timeline::{
-    apply_roll_edit, apply_sequence_track_conflicts_for_focus_group, apply_slide_edit,
-    apply_slip_edit, apply_split_edit, apply_track_conflicts_for_focus_group, clip_selection_unit,
-    expand_clip_selection_units, prepare_trimmed_clip_at_time, resolve_track_conflicts,
-    resolve_track_overlaps, CutEditError, RollEditRequest, SlideEditRequest, SlipEditRequest,
+    apply_sequence_track_conflicts_for_focus_group, apply_slip_edits, apply_split_edit,
+    apply_track_conflicts_for_focus_group, clip_selection_unit, expand_clip_selection_units,
+    prepare_roll_edit, prepare_slide_edit, prepare_trimmed_clip_at_time, resolve_track_conflicts,
+    resolve_track_overlaps, CutEditError, RollEditBoundary, RollEditRequest, SlipEditRequest,
     SplitEditRequest,
 };
 pub use video_transitions::VideoTransitionHandleState;
@@ -343,9 +345,7 @@ pub use video_transitions::VideoTransitionHandleState;
 pub struct DraggingAsset {
     pub asset_id: AssetId,
     pub name: String,
-    pub kind: AssetKind,
-    pub duration: Duration,
-    pub has_linked_audio: bool,
+    pub duration: TimelineTime,
 }
 
 /// Container of canonical visual animation properties in the active Sequence.
@@ -428,8 +428,9 @@ pub enum AnimationBubbleHost {
 pub struct AnimationClipboardEntry {
     pub property: AnimationParameterAddress,
     pub relative_time: TimelineTime,
-    /// Complete schema-ordered canonical keys, preserving per-channel metadata.
-    pub channel_keyframes: Vec<Keyframe<mondrian_core::automation::AnimationChannelValue>>,
+    /// Exact original schema width and participating channels of this key group.
+    pub source_channel_count: usize,
+    pub channel_keyframes: Vec<mondrian_core::automation::IndexedChannelKeyframe>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -567,6 +568,7 @@ pub struct AppState {
     // 播放状态
     /// Sole authority for transport position, epoch, and Clock Master.
     playback_engine: PlaybackEngine,
+    source_monitor: Option<source_monitor::SourceMonitor>,
     /// Bounded production Adapter for versioned Playback Evidence.
     playback_evidence: PlaybackEvidenceCollector,
     /// High-water mark preventing evidence from regressing between event-loop ticks.
@@ -817,6 +819,7 @@ impl AppState {
             gallery_comparison: None,
             reference_output: reference_output::AppReferenceOutputService::default(),
             playback_engine: PlaybackEngine::default(),
+            source_monitor: None,
             playback_evidence: PlaybackEvidenceCollector::default(),
             playback_evidence_now: MonotonicTimestamp::ZERO,
             playback_observation_instant_anchor,
@@ -1113,8 +1116,22 @@ impl AppState {
         origin: ProxyGenerationOrigin,
     ) -> ProxyGenerationRequestOutcome {
         let outcome = self.proxy_generation.request(asset_id, source_path, config, color, origin);
-        let _ = self.refresh_internal_execution_resource_decision();
+        self.refresh_proxy_resource_decision_after_request(&outcome);
         outcome
+    }
+
+    fn refresh_proxy_resource_decision_after_request(
+        &self,
+        outcome: &ProxyGenerationRequestOutcome,
+    ) {
+        if matches!(
+            outcome,
+            ProxyGenerationRequestOutcome::Admitted { .. }
+                | ProxyGenerationRequestOutcome::Deduplicated { promoted: true }
+                | ProxyGenerationRequestOutcome::Failed(_)
+        ) {
+            let _ = self.refresh_internal_execution_resource_decision();
+        }
     }
 
     #[cfg(test)]
@@ -1447,6 +1464,19 @@ impl AppState {
         self.proxy_generation.diagnostics()
     }
 
+    /// Current exact generation phase or failure for a browser-observed source.
+    pub(crate) fn proxy_generation_presentation(
+        &self,
+        asset_id: AssetId,
+        source_path: &Path,
+        fingerprint: mondrian_media::MediaFileFingerprint,
+        config: &mondrian_media::ProxyConfig,
+        color: mondrian_media::ProxyColorContract,
+    ) -> proxy_generation::ProxyGenerationPresentation {
+        self.proxy_generation
+            .presentation(asset_id, source_path, fingerprint, config, color)
+    }
+
     /// Whether newly imported video media should enter proxy playback and start proxy generation.
     pub fn should_auto_generate_proxy_for_import(&self) -> bool {
         self.project_settings().proxy_enabled
@@ -1470,32 +1500,41 @@ impl AppState {
             .is_some_and(|session| session.is_asset_proxy_mode(asset_id))
     }
 
-    pub fn set_asset_proxy_mode(&mut self, asset_id: AssetId, enabled: bool) {
-        if let Some(result) = self
-            .authoring
-            .as_mut()
-            .map(|session| session.set_asset_proxy_mode(asset_id, enabled))
-        {
-            match result {
-                Ok(Some(commit)) => {
-                    if let Err(error) = self.consume_authoring_commit(commit) {
-                        self.set_status_hint(
-                            AppMessage::new("status-proxy-binding-failed")
-                                .with_text("error", error.to_string()),
-                            true,
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
+    /// Commit proxy preference independently from media generation. A failed
+    /// runtime rebind is reported to the caller after the author commit.
+    pub fn set_asset_proxy_mode(
+        &mut self,
+        asset_id: AssetId,
+        enabled: bool,
+    ) -> mondrian_core::Result<()> {
+        let session = self.authoring.as_mut().ok_or_else(|| {
+            mondrian_core::MondrianError::WorkflowStepFailed {
+                step_id: "set_asset_proxy_mode".into(),
+                reason: "no open authoring Session".into(),
+            }
+        })?;
+        match session.set_asset_proxy_mode(asset_id, enabled) {
+            Ok(Some(commit)) => {
+                if let Err(error) = self.consume_authoring_commit(commit) {
                     self.set_status_hint(
-                        AppMessage::new("status-proxy-switch-failed")
+                        AppMessage::new("status-proxy-binding-failed")
                             .with_text("error", error.to_string()),
                         true,
                     );
+                    return Err(error);
                 }
             }
+            Ok(None) => {}
+            Err(error) => {
+                self.set_status_hint(
+                    AppMessage::new("status-proxy-switch-failed")
+                        .with_text("error", error.to_string()),
+                    true,
+                );
+                return Err(error);
+            }
         }
+        Ok(())
     }
 }
 

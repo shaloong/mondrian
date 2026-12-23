@@ -7,6 +7,7 @@
 
 mod model;
 mod paint;
+mod precision;
 mod transition;
 
 use std::path::PathBuf;
@@ -31,6 +32,8 @@ use crate::text_metrics::measure_single_line;
 use crate::{ContextMenu, MenuItem, VectorIcon};
 
 use self::model as timeline_model;
+use self::precision::PrecisionDrag;
+pub use self::precision::TimelinePrecisionEdit;
 
 const TIMELINE_SNAP_THRESHOLD_PX: f32 = 8.0;
 const TIMELINE_IN_OUT_MARKER_HIT_RADIUS: f32 = 5.0;
@@ -49,7 +52,6 @@ struct TimelineMetrics {
     tool_button_size: f32,
     tool_button_gap: f32,
     toolbar_height: f32,
-    toolbar_group_gap: f32,
     content_trailing_padding: f32,
     min_track_height: f32,
     max_track_height: f32,
@@ -74,14 +76,13 @@ impl TimelineMetrics {
             tool_button_size: spacing.timeline_tool_button_size,
             tool_button_gap: spacing.timeline_tool_button_gap,
             toolbar_height: spacing.timeline_toolbar_height,
-            toolbar_group_gap: spacing.timeline_toolbar_group_gap,
             content_trailing_padding: spacing.timeline_content_trailing_padding,
             min_track_height: spacing.timeline_min_track_height,
             max_track_height: spacing.timeline_max_track_height,
             track_header_min_width: spacing.timeline_track_header_min_width,
             default_track_height: spacing.timeline_track_height,
             default_header_width: spacing
-                .timeline_track_label_width
+                .timeline_track_header_width
                 .max(spacing.timeline_track_header_min_width),
             default_ruler_height: spacing.timeline_ruler_height,
             default_pixels_per_frame: spacing.timeline_default_pixels_per_frame,
@@ -344,6 +345,10 @@ pub enum TimelineEditCommand {
     TrimSelectionOutToPlayhead,
     /// Roll the selected edit point to the playhead frame.
     RollSelectedCutToPlayhead,
+    /// Nudge selected Clip source windows while retaining their placement.
+    SlipSelection { delta_frames: i64 },
+    /// Slide selected Clip placements and their outside neighbours.
+    SlideSelection { delta_frames: i64 },
     /// Enable the current timeline clip selection.
     EnableSelection,
     /// Disable the current timeline clip selection.
@@ -364,6 +369,10 @@ pub enum TimelineEditCommand {
     MarkOutAtPlayhead,
     /// Clear the sequence in/out range.
     ClearInOutPoints,
+    /// Undo one committed authoring action.
+    Undo,
+    /// Redo one undone authoring action.
+    Redo,
     /// Toggle timeline playback from focused timeline keyboard input.
     TogglePlayback,
 }
@@ -376,6 +385,12 @@ pub enum TimelineTool {
     /// Split clips at the clicked frame by seeking there and dispatching
     /// [`TimelineEditCommand::SplitAtPlayhead`].
     Blade,
+    /// Roll the exact adjacent edge of a Clip.
+    Roll,
+    /// Change source range without moving the placement.
+    Slip,
+    /// Move placements while adjusting neighbouring cut edges.
+    Slide,
 }
 
 /// Icon slot for timeline toolbar controls.
@@ -386,6 +401,8 @@ pub enum TimelineToolbarIconSlot {
     Snapping,
     MarkInAtPlayhead,
     MarkOutAtPlayhead,
+    Undo,
+    Redo,
 }
 
 /// Icon slot for timeline track-header controls.
@@ -783,7 +800,34 @@ impl TimelineTrack {
 /// playhead is being dragged. Keeps a fast drag from issuing one seek (and
 /// one decode-cancel/generation rotation) per input event; the release
 /// dispatches the exact final position as `Settled`.
-const DRAG_SEEK_COALESCE_FRAMES: i64 = 4;
+/// Distance in evaluation frames before a pointer seek should replace work
+/// in flight. Both timeline and compact source navigation land the final
+/// released position independently of this coalescing threshold.
+pub const DRAG_SEEK_COALESCE_FRAMES: i64 = 4;
+
+/// Localized timeline chrome that does not have a single edit-command label.
+#[derive(Debug, Clone)]
+pub struct TimelineChromeLabels {
+    pub snapping: String,
+    pub new_track: String,
+    pub video_track: String,
+    pub audio_track: String,
+    pub add_cross_dissolve: String,
+    pub open_nested_sequence: String,
+}
+
+impl Default for TimelineChromeLabels {
+    fn default() -> Self {
+        Self {
+            snapping: "吸附 (S)".into(),
+            new_track: "新建".into(),
+            video_track: "视频轨道".into(),
+            audio_track: "音频轨道".into(),
+            add_cross_dissolve: "添加交叉溶解".into(),
+            open_nested_sequence: "打开嵌套序列".into(),
+        }
+    }
+}
 
 /// Scrollable, zoomable timeline surface.
 pub struct TimelineView {
@@ -831,6 +875,7 @@ pub struct TimelineView {
     track_drag: Option<TimelineTrackDrag>,
     clip_drag: Option<TimelineClipDrag>,
     trim_drag: Option<TimelineTrimDrag>,
+    precision_drag: Option<PrecisionDrag>,
     transition_resize_drag: Option<TimelineTransitionResizeDrag>,
     scrollbar_drag: Option<TimelineScrollbarDrag>,
     pointer_capture_active: bool,
@@ -849,11 +894,15 @@ pub struct TimelineView {
     on_edit_command: Option<Box<TimelineEditCommandAction>>,
     on_edit_command_available: Option<Box<TimelineEditCommandAvailability>>,
     on_edit_command_shortcut: Option<Box<TimelineEditCommandShortcut>>,
+    edit_command_labels: Vec<(TimelineEditCommand, String)>,
+    chrome_labels: TimelineChromeLabels,
     on_seek: Option<Box<TimelineSeekAction>>,
     on_asset_drop: Option<Box<TimelineAssetDropAction>>,
     on_file_drop: Option<Box<TimelineFileDropAction>>,
     on_clip_move: Option<Box<TimelineClipMoveAction>>,
     on_clip_trim: Option<Box<TimelineClipTrimAction>>,
+    on_precision_edit: Option<Box<dyn Fn(TimelinePrecisionEdit) -> Option<Action>>>,
+    tool_labels: Vec<(TimelineTool, String)>,
     on_transition_select: Option<Box<TimelineTransitionAction>>,
     on_transition_resize: Option<Box<TimelineTransitionResizeAction>>,
     on_cut_transition_create: Option<Box<TimelineCutAction>>,
@@ -1000,6 +1049,7 @@ impl TimelineView {
             track_drag: None,
             clip_drag: None,
             trim_drag: None,
+            precision_drag: None,
             transition_resize_drag: None,
             scrollbar_drag: None,
             pointer_capture_active: false,
@@ -1018,11 +1068,15 @@ impl TimelineView {
             on_edit_command: None,
             on_edit_command_available: None,
             on_edit_command_shortcut: None,
+            edit_command_labels: Vec::new(),
+            chrome_labels: TimelineChromeLabels::default(),
             on_seek: None,
             on_asset_drop: None,
             on_file_drop: None,
             on_clip_move: None,
             on_clip_trim: None,
+            on_precision_edit: None,
+            tool_labels: Vec::new(),
             on_transition_select: None,
             on_transition_resize: None,
             on_cut_transition_create: None,
@@ -1129,6 +1183,7 @@ impl TimelineView {
             self.track_drag = None;
             self.clip_drag = None;
             self.trim_drag = None;
+            self.precision_drag = None;
             self.transition_resize_drag = None;
             self.scrollbar_drag = None;
             self.context_menu = None;
@@ -1334,6 +1389,29 @@ impl TimelineView {
         self
     }
 
+    /// Provide a localized presentation label for a semantic editing command.
+    pub fn with_edit_command_label(
+        mut self,
+        command: TimelineEditCommand,
+        label: impl Into<String>,
+    ) -> Self {
+        let label = label.into();
+        if let Some((_, existing)) =
+            self.edit_command_labels.iter_mut().find(|(candidate, _)| *candidate == command)
+        {
+            *existing = label;
+        } else {
+            self.edit_command_labels.push((command, label));
+        }
+        self
+    }
+
+    /// Supply localized labels for the remaining structural menu and toolbar elements.
+    pub fn with_chrome_labels(mut self, labels: TimelineChromeLabels) -> Self {
+        self.chrome_labels = labels;
+        self
+    }
+
     /// Set a shortcut label factory for edit-command context menu rows.
     pub fn on_edit_command_shortcut(
         mut self,
@@ -1392,6 +1470,23 @@ impl TimelineView {
         R: Into<Option<Action>>,
     {
         self.on_clip_trim = Some(Box::new(move |trim, clip| action(trim, clip).into()));
+        self
+    }
+
+    /// Enable precision edit tools and emit a domain-light captured-operand request.
+    pub fn on_precision_edit<F, R>(mut self, action: F) -> Self
+    where
+        F: Fn(TimelinePrecisionEdit) -> R + 'static,
+        R: Into<Option<Action>>,
+    {
+        self.on_precision_edit = Some(Box::new(move |edit| action(edit).into()));
+        self
+    }
+
+    /// Provide a localized name for a timeline pointer tool.
+    pub fn with_tool_label(mut self, tool: TimelineTool, label: impl Into<String>) -> Self {
+        self.tool_labels.retain(|(candidate, _)| *candidate != tool);
+        self.tool_labels.push((tool, label.into()));
         self
     }
 
@@ -1513,7 +1608,11 @@ impl TimelineView {
 
     /// Restore local timeline UI state after rebuilding from fresh models.
     pub fn restore_state(&mut self, state: &TimelineViewState) {
-        self.active_tool = state.active_tool;
+        self.active_tool = if state.active_tool.is_precision() && self.on_precision_edit.is_none() {
+            TimelineTool::Select
+        } else {
+            state.active_tool
+        };
         self.pixels_per_frame = state
             .pixels_per_frame
             .clamp(TIMELINE_MIN_PIXELS_PER_FRAME, TIMELINE_MAX_PIXELS_PER_FRAME);
@@ -1818,7 +1917,7 @@ impl TimelineView {
 
     fn snap_targets(
         &self,
-        excluded_clip: Option<TimelineClipRef>,
+        excluded_clips: &[TimelineClipRef],
         include_playhead: bool,
     ) -> Vec<TimelineSnapTarget> {
         let mut targets = Vec::new();
@@ -1842,7 +1941,7 @@ impl TimelineView {
         for (track_index, track) in self.tracks.iter().enumerate() {
             for (clip_index, clip) in track.clips.iter().enumerate() {
                 let clip_ref = TimelineClipRef { track_index, clip_index };
-                if excluded_clip == Some(clip_ref) {
+                if excluded_clips.contains(&clip_ref) {
                     continue;
                 }
                 targets.push(TimelineSnapTarget {
@@ -1864,11 +1963,20 @@ impl TimelineView {
         excluded_clip: Option<TimelineClipRef>,
         include_playhead: bool,
     ) -> Option<TimelineSnapResult> {
+        self.snap_frame_excluding(frame, excluded_clip.as_slice(), include_playhead)
+    }
+
+    fn snap_frame_excluding(
+        &self,
+        frame: i64,
+        excluded_clips: &[TimelineClipRef],
+        include_playhead: bool,
+    ) -> Option<TimelineSnapResult> {
         if !self.snapping_enabled {
             return None;
         }
         let threshold = self.snap_threshold_frames();
-        self.snap_targets(excluded_clip, include_playhead)
+        self.snap_targets(excluded_clips, include_playhead)
             .into_iter()
             .filter_map(|target| {
                 let delta_frames = target.frame - frame;
@@ -1887,17 +1995,31 @@ impl TimelineView {
         start_frame: i64,
         duration_frames: i64,
     ) -> Option<TimelineSnapResult> {
+        self.snap_clip_start_excluding(
+            std::slice::from_ref(&clip_ref),
+            start_frame,
+            duration_frames,
+        )
+    }
+
+    fn snap_clip_start_excluding(
+        &self,
+        clips: &[TimelineClipRef],
+        start_frame: i64,
+        duration_frames: i64,
+    ) -> Option<TimelineSnapResult> {
         if !self.snapping_enabled {
             return None;
         }
-        let start_snap = self.snap_frame(start_frame, Some(clip_ref), true);
+        let start_snap = self.snap_frame_excluding(start_frame, clips, true);
         let end_frame = start_frame.saturating_add(duration_frames.max(1));
         let end_snap =
-            self.snap_frame(end_frame, Some(clip_ref), true).map(|snap| TimelineSnapResult {
-                frame: snap.frame.saturating_sub(duration_frames.max(1)).max(0),
-                target: snap.target,
-                delta_frames: snap.delta_frames,
-            });
+            self.snap_frame_excluding(end_frame, clips, true)
+                .map(|snap| TimelineSnapResult {
+                    frame: snap.frame.saturating_sub(duration_frames.max(1)).max(0),
+                    target: snap.target,
+                    delta_frames: snap.delta_frames,
+                });
         [start_snap, end_snap]
             .into_iter()
             .flatten()
@@ -2017,14 +2139,25 @@ impl TimelineView {
             .unwrap_or(Rect::ZERO)
     }
 
-    fn toolbar_left_buttons() -> [TimelineToolbarButton; 5] {
+    fn toolbar_left_buttons() -> [TimelineToolbarButton; 7] {
         [
             TimelineToolbarButton::Tool(TimelineTool::Select),
             TimelineToolbarButton::Tool(TimelineTool::Blade),
             TimelineToolbarButton::Snapping,
             TimelineToolbarButton::Edit(TimelineEditCommand::MarkInAtPlayhead),
             TimelineToolbarButton::Edit(TimelineEditCommand::MarkOutAtPlayhead),
+            TimelineToolbarButton::Edit(TimelineEditCommand::Undo),
+            TimelineToolbarButton::Edit(TimelineEditCommand::Redo),
         ]
+    }
+
+    fn toolbar_buttons(&self) -> impl Iterator<Item = TimelineToolbarButton> {
+        let precision = self.on_precision_edit.is_some().then_some([
+            TimelineToolbarButton::Tool(TimelineTool::Roll),
+            TimelineToolbarButton::Tool(TimelineTool::Slip),
+            TimelineToolbarButton::Tool(TimelineTool::Slide),
+        ]);
+        Self::toolbar_left_buttons().into_iter().chain(precision.into_iter().flatten())
     }
 
     fn toolbar_left_limit(&self) -> f32 {
@@ -2038,10 +2171,7 @@ impl TimelineView {
         let y = self.toolbar_rect.y + (self.toolbar_rect.height - size) * 0.5;
         let limit = self.toolbar_left_limit();
         let mut x = self.toolbar_rect.x + 8.0;
-        for (index, candidate) in Self::toolbar_left_buttons().into_iter().enumerate() {
-            if index == 3 {
-                x += metrics.toolbar_group_gap;
-            }
+        for candidate in self.toolbar_buttons() {
             let rect = Rect::new(x, y, size, size);
             if candidate == button {
                 return (rect.x + rect.width <= limit).then_some(rect);
@@ -2055,7 +2185,7 @@ impl TimelineView {
         if !self.toolbar_rect.contains(point) {
             return None;
         }
-        Self::toolbar_left_buttons().into_iter().find(|button| {
+        self.toolbar_buttons().find(|button| {
             self.toolbar_button_rect(*button).is_some_and(|rect| rect.contains(point))
         })
     }
@@ -2087,6 +2217,12 @@ impl TimelineView {
             TimelineToolbarButton::Edit(TimelineEditCommand::MarkOutAtPlayhead) => {
                 Some(TimelineToolbarIconSlot::MarkOutAtPlayhead)
             }
+            TimelineToolbarButton::Edit(TimelineEditCommand::Undo) => {
+                Some(TimelineToolbarIconSlot::Undo)
+            }
+            TimelineToolbarButton::Edit(TimelineEditCommand::Redo) => {
+                Some(TimelineToolbarIconSlot::Redo)
+            }
             _ => None,
         }
     }
@@ -2096,16 +2232,31 @@ impl TimelineView {
         let label = match button {
             TimelineToolbarButton::Tool(TimelineTool::Select) => "选择工具 (V)",
             TimelineToolbarButton::Tool(TimelineTool::Blade) => "剃刀工具 (B)",
-            TimelineToolbarButton::Snapping => "吸附 (S)",
+            TimelineToolbarButton::Tool(TimelineTool::Roll) => "滚动修剪 (R)",
+            TimelineToolbarButton::Tool(TimelineTool::Slip) => "滑移源窗口 (Y)",
+            TimelineToolbarButton::Tool(TimelineTool::Slide) => "滑动剪辑 (U)",
+            TimelineToolbarButton::Snapping => self.chrome_labels.snapping.as_str(),
             TimelineToolbarButton::Edit(TimelineEditCommand::MarkInAtPlayhead) => "标记入点",
             TimelineToolbarButton::Edit(TimelineEditCommand::MarkOutAtPlayhead) => "标记出点",
+            TimelineToolbarButton::Edit(TimelineEditCommand::Undo) => "撤销",
+            TimelineToolbarButton::Edit(TimelineEditCommand::Redo) => "重做",
             _ => return None,
         };
         let label = if let TimelineToolbarButton::Edit(command) = button {
+            let label = self
+                .edit_command_labels
+                .iter()
+                .find_map(|(candidate, label)| (*candidate == command).then_some(label.as_str()))
+                .unwrap_or(label);
             self.edit_command_shortcut(command).map_or_else(
                 || label.to_owned(),
                 |shortcut| format!("{label} ({shortcut})"),
             )
+        } else if let TimelineToolbarButton::Tool(tool) = button {
+            self.tool_labels
+                .iter()
+                .find_map(|(candidate, name)| (*candidate == tool).then_some(name.clone()))
+                .unwrap_or_else(|| label.to_owned())
         } else {
             label.to_owned()
         };
@@ -2616,6 +2767,7 @@ impl TimelineView {
         };
         let Some(_clip) = self.clip(drag.clip_ref) else {
             self.trim_drag = None;
+            self.precision_drag = None;
             self.active_snap = None;
             return false;
         };
@@ -2940,10 +3092,18 @@ impl TimelineView {
     }
 
     fn set_active_tool(&mut self, tool: TimelineTool, ctx: &mut EventContext) -> EventResult {
+        if tool.is_precision() && self.on_precision_edit.is_none() {
+            return EventResult::Ignored;
+        }
         if self.active_tool != tool {
+            if self.clip_drag.is_some() || self.trim_drag.is_some() || self.precision_drag.is_some()
+            {
+                self.release_timeline_pointer_capture(ctx);
+            }
             self.active_tool = tool;
             self.clip_drag = None;
             self.trim_drag = None;
+            self.precision_drag = None;
             ctx.request_repaint();
         }
         EventResult::Handled
@@ -3067,6 +3227,11 @@ impl TimelineView {
     }
 
     fn edit_menu_item(&self, label: &str, command: TimelineEditCommand) -> MenuItem {
+        let label = self
+            .edit_command_labels
+            .iter()
+            .find_map(|(candidate, value)| (*candidate == command).then_some(value.as_str()))
+            .unwrap_or(label);
         let mut item = Self::menu_item(label, self.edit_command_action(command));
         if !self.edit_command_enabled(command) {
             item = item.disabled();
@@ -3115,6 +3280,22 @@ impl TimelineView {
                 "滚动剪辑点到播放头",
                 TimelineEditCommand::RollSelectedCutToPlayhead,
             ),
+            self.edit_menu_item(
+                "源窗口前移一帧",
+                TimelineEditCommand::SlipSelection { delta_frames: -1 },
+            ),
+            self.edit_menu_item(
+                "源窗口后移一帧",
+                TimelineEditCommand::SlipSelection { delta_frames: 1 },
+            ),
+            self.edit_menu_item(
+                "滑动剪辑向前一帧",
+                TimelineEditCommand::SlideSelection { delta_frames: -1 },
+            ),
+            self.edit_menu_item(
+                "滑动剪辑向后一帧",
+                TimelineEditCommand::SlideSelection { delta_frames: 1 },
+            ),
             MenuItem::separator(),
             self.edit_menu_item("启用剪辑", TimelineEditCommand::EnableSelection),
             self.edit_menu_item("禁用剪辑", TimelineEditCommand::DisableSelection),
@@ -3134,7 +3315,7 @@ impl TimelineView {
         {
             items.push(MenuItem::separator());
             items.push(self.edit_menu_item(
-                "打开嵌套序列",
+                &self.chrome_labels.open_nested_sequence,
                 TimelineEditCommand::OpenNestedSequence(clip_ref),
             ));
         }
@@ -3160,7 +3341,7 @@ impl TimelineView {
     fn cut_context_menu_items(&self, cut_ref: TimelineCutRef) -> Vec<MenuItem> {
         let action = self.on_cut_transition_create.as_ref().and_then(|factory| factory(cut_ref));
         vec![
-            Self::menu_item("添加交叉溶解", action),
+            Self::menu_item(&self.chrome_labels.add_cross_dissolve, action),
             MenuItem::separator(),
             self.edit_menu_item("在播放头处分割", TimelineEditCommand::SplitAtPlayhead),
             self.edit_menu_item("标记入点", TimelineEditCommand::MarkInAtPlayhead),
@@ -3174,10 +3355,16 @@ impl TimelineView {
         // Only include "新建" submenu when track-add callback is registered.
         if self.on_track_add.is_some() {
             items.push(MenuItem::submenu(
-                "新建",
+                &self.chrome_labels.new_track,
                 vec![
-                    Self::menu_item("视频轨道", self.track_add_action(TimelineTrackKind::Video)),
-                    Self::menu_item("音频轨道", self.track_add_action(TimelineTrackKind::Audio)),
+                    Self::menu_item(
+                        &self.chrome_labels.video_track,
+                        self.track_add_action(TimelineTrackKind::Video),
+                    ),
+                    Self::menu_item(
+                        &self.chrome_labels.audio_track,
+                        self.track_add_action(TimelineTrackKind::Audio),
+                    ),
                 ],
             ));
             items.push(MenuItem::separator());
@@ -3202,6 +3389,22 @@ impl TimelineView {
             self.edit_menu_item(
                 "滚动所选剪辑点到播放头",
                 TimelineEditCommand::RollSelectedCutToPlayhead,
+            ),
+            self.edit_menu_item(
+                "源窗口前移一帧",
+                TimelineEditCommand::SlipSelection { delta_frames: -1 },
+            ),
+            self.edit_menu_item(
+                "源窗口后移一帧",
+                TimelineEditCommand::SlipSelection { delta_frames: 1 },
+            ),
+            self.edit_menu_item(
+                "滑动剪辑向前一帧",
+                TimelineEditCommand::SlideSelection { delta_frames: -1 },
+            ),
+            self.edit_menu_item(
+                "滑动剪辑向后一帧",
+                TimelineEditCommand::SlideSelection { delta_frames: 1 },
             ),
             MenuItem::separator(),
             self.edit_menu_item("启用所选", TimelineEditCommand::EnableSelection),
@@ -3455,7 +3658,7 @@ impl TimelineView {
             1.0,
             color_with_alpha(colors.border, 0.72),
         );
-        for button in Self::toolbar_left_buttons() {
+        for button in self.toolbar_buttons() {
             self.paint_toolbar_button(ctx, button);
         }
     }
@@ -3550,6 +3753,26 @@ impl TimelineView {
             }
             TimelineToolbarButton::Edit(TimelineEditCommand::MarkOutAtPlayhead) => {
                 self.paint_toolbar_marker(ctx, rect, false, color);
+            }
+            TimelineToolbarButton::Edit(TimelineEditCommand::Undo | TimelineEditCommand::Redo) => {
+                let redo = button == TimelineToolbarButton::Edit(TimelineEditCommand::Redo);
+                let center = rect.center();
+                let direction = if redo { 1.0 } else { -1.0 };
+                let tip = Point::new(center.x + direction * 6.0, center.y);
+                let tail = Point::new(center.x - direction * 6.0, center.y);
+                ctx.encoder.draw_line(tail, tip, 1.5, color);
+                ctx.encoder.draw_line(
+                    tip,
+                    Point::new(center.x + direction, center.y - 4.0),
+                    1.5,
+                    color,
+                );
+                ctx.encoder.draw_line(
+                    tip,
+                    Point::new(center.x + direction, center.y + 4.0),
+                    1.5,
+                    color,
+                );
             }
             TimelineToolbarButton::Snapping => {
                 self.paint_toolbar_magnet(ctx, rect, color);
@@ -3717,6 +3940,9 @@ impl TimelineView {
                     1.2,
                     icon,
                 );
+            }
+            TimelineTool::Roll | TimelineTool::Slip | TimelineTool::Slide => {
+                self.paint_precision_tool_icon(ctx, rect, tool, icon);
             }
             TimelineTool::Blade => {
                 ctx.encoder.draw_line(
@@ -4460,26 +4686,37 @@ impl TimelineView {
         }
         ctx.encoder.draw_rect(rect, fill, 5.0);
 
-        if clip.kind == TimelineClipKind::Audio {
-            let peaks: Option<Vec<f32>> = if !clip.waveform_peaks.is_empty() {
-                Some(clip.waveform_peaks.clone())
+        if clip.kind == TimelineClipKind::Audio
+            && let Some(columns) = paint::WaveformColumns::visible(
+                rect,
+                self.body_rect.intersection(&ctx.clip_rect),
+                self.waveform_display,
+            )
+        {
+            let emphasized = selected || hovered || dragging;
+            if !clip.waveform_peaks.is_empty() {
+                self.paint_audio_waveform(ctx, columns, emphasized, |index| {
+                    columns.full_clip_peak(&clip.waveform_peaks, index)
+                });
             } else if let (Some(asset_id), Some(source_selection), Some(lookup)) = (
                 clip.asset_id,
                 clip.source_selection.as_ref(),
                 self.waveform_lookup.as_ref(),
             ) {
-                lookup(
+                let (start, end) =
+                    columns.source_interval(clip.source_start_secs, clip.source_end_secs);
+                if let Some(peaks) = lookup(
                     asset_id,
                     source_selection,
-                    clip.source_start_secs,
-                    clip.source_end_secs,
-                    rect.width as u32,
-                )
-            } else {
-                None
-            };
-            if let Some(ref peaks) = peaks {
-                self.paint_audio_waveform(ctx, rect, peaks, selected || hovered || dragging);
+                    start,
+                    end,
+                    u32::try_from(columns.count).unwrap_or(u32::MAX),
+                ) && !peaks.is_empty()
+                {
+                    self.paint_audio_waveform(ctx, columns, emphasized, |index| {
+                        peaks[index * peaks.len() / columns.count]
+                    });
+                }
             }
         }
         if clip.nested && rect.width >= 28.0 && rect.height >= 18.0 {
@@ -4614,60 +4851,28 @@ impl TimelineView {
     fn paint_audio_waveform(
         &self,
         ctx: &mut PaintContext,
-        rect: Rect,
-        peaks: &[f32],
+        columns: paint::WaveformColumns,
         emphasized: bool,
+        peak_at: impl Fn(usize) -> f32,
     ) {
-        let mode = self.waveform_display;
-        let vpad = match mode {
-            WaveformDisplay::BottomAligned => 2.0,
-            WaveformDisplay::Centered => (rect.height * 0.24).min(10.0),
-        };
-        let inner = rect.inset(6.0, vpad);
-        if inner.width <= 2.0 || inner.height <= 4.0 || peaks.is_empty() {
-            return;
-        }
+        let inner = columns.inner;
         let mut color = ctx.theme.colors.foreground;
         color.a = if emphasized { 0.46 } else { 0.30 };
-        let column_count = inner.width.floor().max(1.0) as usize;
-
-        match mode {
-            WaveformDisplay::BottomAligned => {
-                let baseline = inner.y + inner.height;
-                for column in 0..column_count {
-                    let sample_index = ((column as f32 / column_count as f32) * peaks.len() as f32)
-                        .floor()
-                        .min((peaks.len() - 1) as f32)
-                        as usize;
-                    let peak = peaks[sample_index].clamp(0.0, 1.0);
-                    let amplitude = (peak * inner.height).max(1.0);
-                    let x = inner.x + column as f32 + 0.5;
-                    ctx.encoder.draw_line(
-                        Point::new(x, baseline - amplitude),
-                        Point::new(x, baseline),
-                        1.0,
-                        color,
-                    );
+        for index in 0..columns.count {
+            let peak = peak_at(index).clamp(0.0, 1.0);
+            let x = columns.x(index);
+            let (top, bottom) = match self.waveform_display {
+                WaveformDisplay::BottomAligned => {
+                    let baseline = inner.y + inner.height;
+                    (baseline - (peak * inner.height).max(1.0), baseline)
                 }
-            }
-            WaveformDisplay::Centered => {
-                let mid_y = inner.y + inner.height * 0.5;
-                for column in 0..column_count {
-                    let sample_index = ((column as f32 / column_count as f32) * peaks.len() as f32)
-                        .floor()
-                        .min((peaks.len() - 1) as f32)
-                        as usize;
-                    let peak = peaks[sample_index].clamp(0.0, 1.0);
+                WaveformDisplay::Centered => {
+                    let mid_y = inner.y + inner.height * 0.5;
                     let half_height = (peak * inner.height * 0.5).max(1.0);
-                    let x = inner.x + column as f32 + 0.5;
-                    ctx.encoder.draw_line(
-                        Point::new(x, mid_y - half_height),
-                        Point::new(x, mid_y + half_height),
-                        1.0,
-                        color,
-                    );
+                    (mid_y - half_height, mid_y + half_height)
                 }
-            }
+            };
+            ctx.encoder.draw_line(Point::new(x, top), Point::new(x, bottom), 1.0, color);
         }
     }
 
@@ -4908,6 +5113,7 @@ impl Widget for TimelineView {
             self.track_drag = None;
             self.clip_drag = None;
             self.trim_drag = None;
+            self.precision_drag = None;
             self.transition_resize_drag = None;
             self.scrollbar_drag = None;
             self.hovered_clip = None;
@@ -4965,6 +5171,9 @@ impl Widget for TimelineView {
                 self.track_drag = None;
                 self.clip_drag = None;
                 self.trim_drag = None;
+                if self.precision_drag.take().is_some() {
+                    self.release_timeline_pointer_capture(ctx);
+                }
                 self.transition_resize_drag = None;
                 self.scrollbar_drag = None;
                 if let Some(transition_ref) = self.hit_transition(*position) {
@@ -5155,6 +5364,30 @@ impl Widget for TimelineView {
                     self.request_timeline_pointer_capture(ctx);
                     return result;
                 }
+                if self.active_tool.is_precision()
+                    && let Some(clip_ref) = self.hit_clip(*position)
+                {
+                    if modifiers.ctrl || modifiers.meta {
+                        return self.select_clip_from_input(
+                            clip_ref,
+                            TimelineClipSelectionMode::Toggle,
+                            ctx,
+                        );
+                    }
+                    let result = if self.clip(clip_ref).is_some_and(|clip| clip.selected) {
+                        EventResult::Handled
+                    } else {
+                        self.select_clip_from_input(
+                            clip_ref,
+                            TimelineClipSelectionMode::Replace,
+                            ctx,
+                        )
+                    };
+                    if self.start_precision_drag(clip_ref, *position) {
+                        self.request_timeline_pointer_capture(ctx);
+                    }
+                    return result;
+                }
                 if let Some(transition_ref) = self.hit_transition(*position) {
                     let result = self.select_transition_from_input(transition_ref, ctx);
                     if let Some(edge) = self.hit_transition_edge(transition_ref, *position) {
@@ -5217,6 +5450,7 @@ impl Widget for TimelineView {
                     || self.track_drag.is_some()
                     || self.clip_drag.is_some()
                     || self.trim_drag.is_some()
+                    || self.precision_drag.is_some()
                     || self.transition_resize_drag.is_some()
                     || self.scrollbar_drag.is_some();
                 if !self.bounds.contains(*position) && !active_drag {
@@ -5251,6 +5485,10 @@ impl Widget for TimelineView {
                 }
                 if self.clip_drag.is_some() {
                     self.drag_clip_to(*position, ctx);
+                    return EventResult::Handled;
+                }
+                if self.precision_drag.is_some() {
+                    self.drag_precision_to(*position, ctx);
                     return EventResult::Handled;
                 }
                 if self.trim_drag.is_some() {
@@ -5333,6 +5571,14 @@ impl Widget for TimelineView {
                 self.release_timeline_pointer_capture(ctx);
                 return EventResult::Handled;
             }
+            UiEvent::MouseUp { button: MouseButton::Left, position, .. }
+                if self.precision_drag.is_some() =>
+            {
+                self.drag_precision_to(*position, ctx);
+                self.finish_precision_drag(ctx);
+                self.release_timeline_pointer_capture(ctx);
+                return EventResult::Handled;
+            }
             UiEvent::MouseUp { button: MouseButton::Left, .. } if self.trim_drag.is_some() => {
                 self.finish_trim_drag(ctx);
                 self.release_timeline_pointer_capture(ctx);
@@ -5368,6 +5614,7 @@ impl Widget for TimelineView {
                 self.track_drag = None;
                 self.clip_drag = None;
                 self.trim_drag = None;
+                self.precision_drag = None;
                 self.transition_resize_drag = None;
                 self.scrollbar_drag = None;
                 self.context_menu = None;
@@ -5379,8 +5626,18 @@ impl Widget for TimelineView {
                 return EventResult::Handled;
             }
             UiEvent::KeyDown { key, modifiers } if self.focused => {
+                if *key == KeyCode::Escape && self.precision_drag.is_some() {
+                    self.precision_drag = None;
+                    self.active_snap = None;
+                    self.release_timeline_pointer_capture(ctx);
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if !modifiers.ctrl && !modifiers.meta && !modifiers.alt && !modifiers.shift {
                     match key {
+                        KeyCode::R => return self.set_active_tool(TimelineTool::Roll, ctx),
+                        KeyCode::Y => return self.set_active_tool(TimelineTool::Slip, ctx),
+                        KeyCode::U => return self.set_active_tool(TimelineTool::Slide, ctx),
                         KeyCode::V => return self.set_active_tool(TimelineTool::Select, ctx),
                         KeyCode::B => return self.set_active_tool(TimelineTool::Blade, ctx),
                         KeyCode::S => return self.toggle_snapping(ctx),
@@ -5453,6 +5710,7 @@ impl Widget for TimelineView {
             self.ruler_rect.height + self.body_rect.height,
         ));
         self.paint_snap_guide(ctx);
+        self.paint_precision_drag(ctx);
         self.paint_playhead(ctx);
         ctx.pop_clip();
 
@@ -5600,7 +5858,7 @@ mod tests {
     fn timeline_content_point(x: f32, y: f32) -> Point {
         const LEGACY_TIMELINE_HEADER_WIDTH: f32 = 96.0;
         old_timeline_point(
-            x + TimelineMetrics::current().track_header_min_width - LEGACY_TIMELINE_HEADER_WIDTH,
+            x + TimelineMetrics::current().default_header_width - LEGACY_TIMELINE_HEADER_WIDTH,
             y,
         )
     }
@@ -8044,11 +8302,14 @@ mod tests {
             "V1",
             vec![TimelineClip::new("Long", 0, 320)],
         )]);
-        view.layout(Rect::new(0.0, 0.0, 420.0, 160.0));
+        view.layout(Rect::new(0.0, 0.0, 640.0, 160.0));
         let start = view
             .horizontal_scrollbar_handle_rect(TimelineScrollbarDragKind::TrailingHandle)
             .expect("wide timeline should show trailing zoom handle")
             .center();
+        let thumb = view.horizontal_scrollbar_thumb_rect().expect("visible navigator thumb");
+        let min_thumb = TimelineMetrics::current().scrollbar_min_thumb;
+        assert!(thumb.width > min_thumb + 18.0);
         let target = Point::new(start.x - 18.0, start.y);
 
         let mut focus = DummyFocus;
@@ -8343,6 +8604,8 @@ mod tests {
                 TimelineToolbarButton::Snapping,
                 TimelineToolbarButton::Edit(TimelineEditCommand::MarkInAtPlayhead),
                 TimelineToolbarButton::Edit(TimelineEditCommand::MarkOutAtPlayhead),
+                TimelineToolbarButton::Edit(TimelineEditCommand::Undo),
+                TimelineToolbarButton::Edit(TimelineEditCommand::Redo),
             ]
         );
         let timeline_menu_items = view.timeline_context_menu_items();
@@ -8382,7 +8645,7 @@ mod tests {
     }
 
     #[test]
-    fn timeline_toolbar_mark_buttons_dispatch_commands() {
+    fn timeline_toolbar_mark_and_history_buttons_dispatch_commands() {
         let commands = Rc::new(RefCell::new(Vec::new()));
         let recorded = Rc::clone(&commands);
         let actions = RefCell::new(Vec::new());
@@ -8393,6 +8656,8 @@ mod tests {
                 TimelineEditCommand::SplitAtPlayhead => Some(Action::SplitClipAtPlayhead),
                 TimelineEditCommand::MarkInAtPlayhead => Some(Action::MarkInAtPlayhead),
                 TimelineEditCommand::MarkOutAtPlayhead => Some(Action::MarkOutAtPlayhead),
+                TimelineEditCommand::Undo => Some(Action::Undo),
+                TimelineEditCommand::Redo => Some(Action::Redo),
                 _ => None,
             }
         });
@@ -8433,7 +8698,20 @@ mod tests {
             &dispatch,
         );
 
-        for position in [mark_in, mark_out] {
+        let undo = view
+            .toolbar_button_rect(TimelineToolbarButton::Edit(TimelineEditCommand::Undo))
+            .unwrap()
+            .center();
+        let redo = view
+            .toolbar_button_rect(TimelineToolbarButton::Edit(TimelineEditCommand::Redo))
+            .unwrap()
+            .center();
+        let metrics = TimelineMetrics::current();
+        assert_eq!(
+            redo.x - undo.x,
+            metrics.tool_button_size + metrics.tool_button_gap
+        );
+        for position in [mark_in, mark_out, undo, redo] {
             assert_eq!(
                 view.event(
                     &UiEvent::MouseDown {
@@ -8453,11 +8731,18 @@ mod tests {
             &[
                 TimelineEditCommand::MarkInAtPlayhead,
                 TimelineEditCommand::MarkOutAtPlayhead,
+                TimelineEditCommand::Undo,
+                TimelineEditCommand::Redo,
             ]
         );
         assert_eq!(
             actions.borrow().as_slice(),
-            &[Action::MarkInAtPlayhead, Action::MarkOutAtPlayhead]
+            &[
+                Action::MarkInAtPlayhead,
+                Action::MarkOutAtPlayhead,
+                Action::Undo,
+                Action::Redo
+            ]
         );
     }
 
@@ -8737,6 +9022,10 @@ mod tests {
                 TimelineEditCommand::TrimSelectionInToPlayhead => Some(Action::Cut),
                 TimelineEditCommand::TrimSelectionOutToPlayhead => Some(Action::Copy),
                 TimelineEditCommand::RollSelectedCutToPlayhead => Some(Action::SaveProject),
+                TimelineEditCommand::SlipSelection { .. }
+                | TimelineEditCommand::SlideSelection { .. }
+                | TimelineEditCommand::Undo
+                | TimelineEditCommand::Redo => None,
                 TimelineEditCommand::EnableSelection => Some(Action::Play),
                 TimelineEditCommand::DisableSelection => Some(Action::Pause),
                 TimelineEditCommand::MarkInAtPlayhead => Some(Action::MarkInAtPlayhead),
@@ -8863,6 +9152,10 @@ mod tests {
             TimelineEditCommand::TrimSelectionInToPlayhead => Some(Action::Cut),
             TimelineEditCommand::TrimSelectionOutToPlayhead => Some(Action::Copy),
             TimelineEditCommand::RollSelectedCutToPlayhead => Some(Action::SaveProject),
+            TimelineEditCommand::SlipSelection { .. }
+            | TimelineEditCommand::SlideSelection { .. }
+            | TimelineEditCommand::Undo
+            | TimelineEditCommand::Redo => None,
             TimelineEditCommand::EnableSelection => Some(Action::Play),
             TimelineEditCommand::DisableSelection => Some(Action::Pause),
             TimelineEditCommand::MarkInAtPlayhead => Some(Action::MarkInAtPlayhead),
@@ -8929,17 +9222,18 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_shortcuts_come_from_host_callback() {
-        let view =
-            timeline()
-                .on_edit_command(|_| Action::Copy)
-                .on_edit_command_shortcut(|command| match command {
-                    TimelineEditCommand::CopySelection => Some("Host+Copy".to_owned()),
-                    _ => None,
-                });
+    fn context_menu_labels_and_shortcuts_come_from_host() {
+        let view = timeline()
+            .on_edit_command(|_| Action::Copy)
+            .with_edit_command_label(TimelineEditCommand::CopySelection, "Localized copy")
+            .on_edit_command_shortcut(|command| match command {
+                TimelineEditCommand::CopySelection => Some("Host+Copy".to_owned()),
+                _ => None,
+            });
 
         let items = view.clip_context_menu_items();
 
+        assert_eq!(items[1].label, "Localized copy");
         assert_eq!(items[0].shortcut, None);
         assert_eq!(items[1].shortcut.as_deref(), Some("Host+Copy"));
         assert_eq!(items[2].shortcut, None);
@@ -8958,6 +9252,10 @@ mod tests {
             TimelineEditCommand::TrimSelectionInToPlayhead => Some(Action::Cut),
             TimelineEditCommand::TrimSelectionOutToPlayhead => Some(Action::Copy),
             TimelineEditCommand::RollSelectedCutToPlayhead => Some(Action::SaveProject),
+            TimelineEditCommand::SlipSelection { .. }
+            | TimelineEditCommand::SlideSelection { .. }
+            | TimelineEditCommand::Undo
+            | TimelineEditCommand::Redo => None,
             TimelineEditCommand::EnableSelection => Some(Action::Play),
             TimelineEditCommand::DisableSelection => Some(Action::Pause),
             TimelineEditCommand::MarkInAtPlayhead => Some(Action::MarkInAtPlayhead),
@@ -9019,6 +9317,10 @@ mod tests {
             TimelineEditCommand::TrimSelectionInToPlayhead => Some(Action::Cut),
             TimelineEditCommand::TrimSelectionOutToPlayhead => Some(Action::Copy),
             TimelineEditCommand::RollSelectedCutToPlayhead => Some(Action::SaveProject),
+            TimelineEditCommand::SlipSelection { .. }
+            | TimelineEditCommand::SlideSelection { .. }
+            | TimelineEditCommand::Undo
+            | TimelineEditCommand::Redo => None,
             TimelineEditCommand::EnableSelection => Some(Action::Play),
             TimelineEditCommand::DisableSelection => Some(Action::Pause),
             _ => None,
@@ -9076,6 +9378,10 @@ mod tests {
             "V1",
             vec![TimelineClip::new("Nested", 0, 24).nested(true)],
         )])
+        .with_chrome_labels(TimelineChromeLabels {
+            open_nested_sequence: "Localized nested sequence".into(),
+            ..TimelineChromeLabels::default()
+        })
         .on_edit_command(|command| match command {
             TimelineEditCommand::OpenNestedSequence(_) => {
                 Some(Action::OpenProject("nested".into()))
@@ -9088,7 +9394,7 @@ mod tests {
 
         let open = items
             .iter()
-            .find(|item| item.label == "打开嵌套序列")
+            .find(|item| item.label == "Localized nested sequence")
             .expect("open nested menu item");
         assert!(open.enabled);
     }
@@ -9111,21 +9417,28 @@ mod tests {
 
     #[test]
     fn right_click_timeline_empty_space_context_menu_can_add_track() {
-        let view = timeline().on_track_add(|kind| match kind {
-            TimelineTrackKind::Video => Action::Play,
-            TimelineTrackKind::Audio => Action::Pause,
-        });
+        let view = timeline()
+            .with_chrome_labels(TimelineChromeLabels {
+                new_track: "New".into(),
+                video_track: "Video Track".into(),
+                audio_track: "Audio Track".into(),
+                ..TimelineChromeLabels::default()
+            })
+            .on_track_add(|kind| match kind {
+                TimelineTrackKind::Video => Action::Play,
+                TimelineTrackKind::Audio => Action::Pause,
+            });
         let items = view.timeline_context_menu_items();
-        // "新建" should be a submenu with video and audio track children.
+        // "New" should be a submenu with video and audio track children.
         assert!(!items.is_empty());
-        assert_eq!(items[0].label, "新建");
+        assert_eq!(items[0].label, "New");
         match &items[0].kind {
             MenuItemKind::Submenu { children } => {
                 assert_eq!(children.len(), 2);
-                assert_eq!(children[0].label, "视频轨道");
-                assert_eq!(children[1].label, "音频轨道");
+                assert_eq!(children[0].label, "Video Track");
+                assert_eq!(children[1].label, "Audio Track");
             }
-            _ => panic!("expected 新建 submenu"),
+            _ => panic!("expected New submenu"),
         }
     }
 
@@ -9223,7 +9536,7 @@ mod tests {
         assert_eq!(
             view.event(
                 &UiEvent::MouseDown {
-                    position: Point::new(39.0, 15.0),
+                    position: view.tool_button_rect(TimelineTool::Blade).center(),
                     button: MouseButton::Left,
                     modifiers: Modifiers::none(),
                 },
@@ -9251,6 +9564,93 @@ mod tests {
         );
         assert_eq!(view.active_tool(), TimelineTool::Blade);
         assert!(actions.borrow().is_empty());
+    }
+
+    #[test]
+    fn precision_tools_capture_edge_and_selection_and_use_release_coordinate() {
+        let proposals = Rc::new(RefCell::new(Vec::new()));
+        let out = Rc::clone(&proposals);
+        let mut view = TimelineView::new(vec![TimelineTrack::video(
+            "V1",
+            vec![
+                TimelineClip::new("Left", 0, 20),
+                TimelineClip::new("Middle", 20, 20).selected(true),
+                TimelineClip::new("Right", 40, 20).selected(true),
+            ],
+        )])
+        .with_pixels_per_frame(8.0)
+        .on_precision_edit(move |edit| {
+            out.borrow_mut().push(edit);
+            Action::Pause
+        });
+        view.layout(Rect::new(0.0, 0.0, 800.0, 200.0));
+        view.snapping_enabled = false;
+        let actions = RefCell::new(Vec::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let mut ctx = dispatching_ctx(
+            &mut focus,
+            &mut shortcut,
+            &mut tooltip,
+            &mut requests,
+            &dispatch,
+        );
+        view.event(&UiEvent::focus_gained_keyboard(), &mut ctx);
+        let middle = TimelineClipRef { track_index: 0, clip_index: 1 };
+        let right = TimelineClipRef { track_index: 0, clip_index: 2 };
+        let y = view.clip_bounds(middle).unwrap().center().y;
+        let edge = Point::new(view.frame_to_x(20) + 1.0, y);
+        let body = Point::new(view.frame_to_x(30), y);
+        let mouse = |position| UiEvent::MouseDown {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        let release = |position| UiEvent::MouseUp {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        let key = |key| UiEvent::KeyDown { key, modifiers: Modifiers::none() };
+        view.event(&key(KeyCode::R), &mut ctx);
+        assert_eq!(view.active_tool(), TimelineTool::Roll);
+        view.event(&mouse(edge), &mut ctx);
+        view.event(&release(Point::new(edge.x + 25.0 * 8.0, y)), &mut ctx);
+        assert_eq!(
+            proposals.borrow().as_slice(),
+            &[TimelinePrecisionEdit::Roll {
+                clip_ref: middle,
+                edge: TimelineTrimEdge::In,
+                frame: 45,
+            }]
+        );
+        view.event(&key(KeyCode::Y), &mut ctx);
+        view.event(&mouse(body), &mut ctx);
+        view.event(&release(Point::new(body.x - 3.0 * 8.0, y)), &mut ctx);
+        assert_eq!(
+            proposals.borrow()[1],
+            TimelinePrecisionEdit::Slip { clips: vec![middle, right], delta_frames: -3 }
+        );
+        view.event(&key(KeyCode::U), &mut ctx);
+        view.event(&mouse(body), &mut ctx);
+        view.event(&key(KeyCode::Escape), &mut ctx);
+        view.event(&release(Point::new(body.x + 4.0 * 8.0, y)), &mut ctx);
+        assert_eq!(proposals.borrow().len(), 2);
+        view.event(&mouse(body), &mut ctx);
+        view.event(&release(Point::new(body.x + 4.0 * 8.0, y)), &mut ctx);
+        assert_eq!(
+            proposals.borrow()[2],
+            TimelinePrecisionEdit::Slide { clips: vec![middle, right], delta_frames: 4 }
+        );
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[Action::Pause, Action::Pause, Action::Pause]
+        );
+        assert!(view.precision_drag.is_none());
+        assert!(!view.pointer_capture_active);
     }
 
     #[test]
@@ -9346,7 +9746,7 @@ mod tests {
 
         view.event(
             &UiEvent::MouseDown {
-                position: Point::new(39.0, 15.0),
+                position: view.tool_button_rect(TimelineTool::Blade).center(),
                 button: MouseButton::Left,
                 modifiers: Modifiers::none(),
             },
@@ -9994,6 +10394,89 @@ mod tests {
     }
 
     #[test]
+    fn long_waveform_draws_only_visible_columns_at_their_original_source_time() {
+        let view = TimelineView::new(vec![TimelineTrack::audio("A1", Vec::new())]);
+        let theme = ThemePreset::Dark.build();
+        let mut encoder = RecordingEncoder::default();
+        let rect = Rect::new(-1000.0, 20.0, 2012.0, 30.0);
+        let viewport = Rect::new(6.0, 0.0, 20.0, 100.0);
+        let mut ctx = PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: viewport,
+        };
+        let columns = paint::WaveformColumns::visible(rect, viewport, view.waveform_display)
+            .expect("visible waveform");
+        assert_eq!(columns.count, viewport.width as usize);
+        assert_eq!(columns.source_interval(10.0, 210.0), (110.0, 112.0));
+        assert_eq!(columns.source_interval(210.0, 10.0), (110.0, 108.0));
+        let peaks = [0.1, 0.2, 0.6, 0.9];
+        view.paint_audio_waveform(&mut ctx, columns, false, |index| {
+            columns.full_clip_peak(&peaks, index)
+        });
+        assert_eq!(encoder.lines, viewport.width as usize);
+        assert!(encoder.line_commands.iter().all(|(start, end, _, _)| {
+            start.x >= viewport.x
+                && start.x < viewport.x + viewport.width
+                && (end.y - start.y - 0.6 * columns.inner.height).abs() < 0.0001
+        }));
+        assert!(paint::WaveformColumns::visible(
+            rect,
+            Rect::new(5000.0, 0.0, 20.0, 100.0),
+            view.waveform_display,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn waveform_lookup_receives_only_visible_source_interval_and_width() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let calls = Rc::new(Cell::new(None));
+        let mut view = TimelineView::new(vec![TimelineTrack::audio("A1", Vec::new())])
+            .with_waveform_lookup({
+                let calls = Rc::clone(&calls);
+                move |_, _, start, end, width| {
+                    calls.set(Some((start, end, width)));
+                    Some(vec![0.5; width as usize])
+                }
+            });
+        let rect = Rect::new(-1000.0, 20.0, 2012.0, 30.0);
+        let viewport = Rect::new(6.0, 0.0, 20.0, 100.0);
+        view.body_rect = viewport;
+        let clip = TimelineClip::new("Long WAV", 0, 20000)
+            .kind(TimelineClipKind::Audio)
+            .with_source_identity(
+                AssetId::new(),
+                mondrian_core::AudioSourceSelection::new(
+                    0,
+                    mondrian_core::ChannelLayout::Mono,
+                    mondrian_core::MediaFileFingerprint::default(),
+                ),
+                210.0,
+                10.0,
+            );
+        let theme = ThemePreset::Dark.build();
+        let mut encoder = RecordingEncoder::default();
+        let mut ctx = PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: viewport,
+        };
+        view.paint_clip(
+            &mut ctx,
+            TimelineClipRef { track_index: 0, clip_index: 0 },
+            &clip,
+            rect,
+            false,
+        );
+        assert_eq!(calls.get(), Some((110.0, 108.0, viewport.width as u32)));
+        assert_eq!(encoder.lines, viewport.width as usize);
+    }
+
+    #[test]
     fn waveform_peaks_are_clamped_and_painted_inside_clip() {
         let view = TimelineView::new(vec![TimelineTrack::audio("A1", Vec::new())]);
         let clip = TimelineClip::new("Wave", 0, 20).with_waveform_peaks(vec![-1.0, 0.5, 2.0]);
@@ -10008,7 +10491,11 @@ mod tests {
             clip_rect: Rect::new(0.0, 0.0, 80.0, 80.0),
         };
 
-        view.paint_audio_waveform(&mut ctx, rect, &clip.waveform_peaks, false);
+        let columns = paint::WaveformColumns::visible(rect, ctx.clip_rect, view.waveform_display)
+            .expect("visible waveform");
+        view.paint_audio_waveform(&mut ctx, columns, false, |index| {
+            columns.full_clip_peak(&clip.waveform_peaks, index)
+        });
 
         assert_eq!(encoder.line_commands.len(), inner.width.floor() as usize);
         assert!(
