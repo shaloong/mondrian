@@ -3651,6 +3651,35 @@ fn audio_curve_late_release_cannot_commit_after_track_lock() {
     audio_curve_router_lifecycle(4);
 }
 
+fn expand_first_mixer_strip(host: &mut AppUiHost, bounds: Rect) {
+    fn disclosure(widget: &dyn Widget, in_mixer: bool) -> Option<Point> {
+        let in_mixer = in_mixer || widget.panel_kind() == Some(PanelKind::Mixer);
+        if in_mixer
+            && widget.accessibility().is_some_and(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.state.expanded == Some(false)
+            })
+        {
+            return widget.accessibility_bounds().map(|rect| rect.center());
+        }
+        (0..widget.child_count()).find_map(|i| disclosure(widget.child(i)?, in_mixer))
+    }
+
+    TreeWalker::layout(host.active_root_mut(), bounds);
+    let position = disclosure(host.active_root(), false).expect("first mixer strip disclosure");
+    let mut router = mondrian_ui_events::EventRouter::new(host.active_root().id());
+    let pending = PendingUiActions::default();
+    let button = MouseButton::Left;
+    let modifiers = Modifiers::none();
+    for event in [
+        UiEvent::MouseDown { position, button, modifiers },
+        UiEvent::MouseUp { position, button, modifiers },
+    ] {
+        inspection_key_event(host, &mut router, &pending, bounds, event);
+    }
+    TreeWalker::layout(host.active_root_mut(), bounds);
+}
+
 fn audio_curve_router_lifecycle(boundary: usize) {
     use crate::app::ui_actions::audio_automation_edit_action;
     use mondrian_core::{ExactAutomationKeyframe, TimeScale};
@@ -3701,7 +3730,7 @@ fn audio_curve_router_lifecycle(boundary: usize) {
         },
         temp_preferences_path("audio-curve-intervening-edit"),
     );
-    TreeWalker::layout(host.active_root_mut(), bounds);
+    expand_first_mixer_strip(&mut host, bounds);
     let curve_id = panel_curve_with_point_count(host.active_root(), PanelKind::Mixer, false, 3)
         .expect("actual Mixer automation curve");
     let point = {
@@ -3979,7 +4008,7 @@ fn assert_focused_audio_curve_clipboard(cut: bool, paste: bool, locked: bool) {
         },
         temp_preferences_path("focused-audio-clipboard"),
     );
-    TreeWalker::layout(host.active_root_mut(), bounds);
+    expand_first_mixer_strip(&mut host, bounds);
     fn find_audio_curve(widget: &dyn Widget, in_mixer: bool) -> Option<mondrian_ui_core::WidgetId> {
         let in_mixer = in_mixer || widget.panel_kind() == Some(PanelKind::Mixer);
         if in_mixer
@@ -13346,11 +13375,18 @@ impl AudioScalarDragFixture {
         value_db
     }
 
-    fn new(field: AudioScalarDragField) -> Self {
+    fn new(field: AudioScalarDragField, bounds: Rect) -> Self {
         if matches!(field, AudioScalarDragField::Sidechain) {
             return Self::new_sidechain();
         }
-        Self::new_mixer(field)
+        let mut fixture = Self::new_mixer(field);
+        if matches!(
+            field,
+            AudioScalarDragField::Trim | AudioScalarDragField::Route
+        ) {
+            expand_first_mixer_strip(&mut fixture.host, bounds);
+        }
+        fixture
     }
 
     fn new_sidechain() -> Self {
@@ -13423,7 +13459,24 @@ impl AudioScalarDragFixture {
         let initial = self.value();
         let id = audio_scalar_drag_slider(self.host.active_root(), self.panel, false, initial)
             .expect("actual numeric pair with exact canonical baseline");
-        let positions = rack_static_gesture_pointer_positions(&mut self.host, id, bounds);
+        let positions = if matches!(self.field, AudioScalarDragField::Fader) {
+            use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+            let tree = WidgetTreeView::new(self.host.active_root_mut());
+            let rect = tree
+                .get(id)
+                .and_then(|slider| slider.accessibility_bounds())
+                .expect("vertical fader bounds");
+            [0.75, 0.5, 0.25].map(|ratio| {
+                let point = Point::new(rect.center().x, rect.y + rect.height * ratio);
+                assert_eq!(
+                    mondrian_ui_events::hit_test::hit_test_deepest(&tree, point),
+                    Some(id)
+                );
+                point
+            })
+        } else {
+            rack_static_gesture_pointer_positions(&mut self.host, id, bounds)
+        };
         for (index, position) in positions.into_iter().enumerate() {
             let before = self.value();
             inspection_key_event(
@@ -13503,7 +13556,7 @@ fn audio_scalar_drag_slider(
 fn assert_audio_scalar_drag_one_undo(field: AudioScalarDragField) {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let bounds = Rect::new(0.0, 0.0, 2560.0, 3600.0);
-    let mut fixture = AudioScalarDragFixture::new(field);
+    let mut fixture = AudioScalarDragFixture::new(field, bounds);
     let original = fixture.host.app_state().active_sequence().expect("origin").clone();
     let history = fixture.host.app_state().authoring_history().expect("history").diagnostics();
     let pending = PendingUiActions::default();
@@ -13540,7 +13593,7 @@ fn assert_audio_scalar_drag_one_undo(field: AudioScalarDragField) {
 fn assert_audio_scalar_second_drag_escape(field: AudioScalarDragField) {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let bounds = Rect::new(0.0, 0.0, 2560.0, 3600.0);
-    let mut fixture = AudioScalarDragFixture::new(field);
+    let mut fixture = AudioScalarDragFixture::new(field, bounds);
     let pending = PendingUiActions::default();
     let mut router = mondrian_ui_events::EventRouter::new(fixture.host.active_root().id());
     fixture.drag(&mut router, &pending, bounds, true);
@@ -13620,7 +13673,7 @@ fn audio_scalar_route_second_drag_escape_preserves_origin_and_history() {
 fn assert_audio_scalar_keyboard_stays_discrete(field: AudioScalarDragField) {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let bounds = Rect::new(0.0, 0.0, 2560.0, 3600.0);
-    let mut fixture = AudioScalarDragFixture::new(field);
+    let mut fixture = AudioScalarDragFixture::new(field, bounds);
     TreeWalker::layout(fixture.host.active_root_mut(), bounds);
     let initial = fixture.value();
     let original = fixture.host.app_state().active_sequence().expect("origin").clone();

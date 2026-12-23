@@ -230,6 +230,12 @@ fn parameter_reset_inspector_routes_localized_keyboard_and_disables_default_or_l
                         &mut tree,
                         &dispatch,
                     );
+                    assert!(actions.borrow().is_empty(), "reset fires on release");
+                    router.route(
+                        UiEvent::KeyUp { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                        &mut tree,
+                        &dispatch,
+                    );
                     let actions = actions.borrow();
                     assert_eq!(actions.len(), usize::from(changed && can_edit));
                     if let Some(action) = actions.first() {
@@ -2090,6 +2096,30 @@ fn viewer_control_action_maps_every_transport_control() {
     }
 }
 
+// Read the visible rows at each position. Offscreen rows emit no draw commands.
+fn export_dialog_text(dialog: &mut DetailDialog) -> String {
+    let mut text = owned_panel_status_painted_text(dialog);
+    let body = dialog.child_count() - 2;
+    loop {
+        let scroll = dialog
+            .child_mut(body)
+            .and_then(|widget| widget.as_any_mut())
+            .and_then(|widget| widget.downcast_mut::<mondrian_ui_widgets::ScrollView>())
+            .expect("export form scroll view");
+        if scroll.is_at_bottom() {
+            scroll.set_scroll_offset(Default::default());
+            break;
+        }
+        let mut offset = scroll.scroll_offset();
+        let previous = offset.y;
+        offset.y += 160.0;
+        scroll.set_scroll_offset(offset);
+        assert!(scroll.scroll_offset().y > previous);
+        text.extend(owned_panel_status_painted_text(dialog));
+    }
+    text.join(" ")
+}
+
 #[test]
 fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_demand() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
@@ -2101,7 +2131,7 @@ fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_
         let mut model = ExportPanelModel::from_app_state_with_localizer(&state, &localizer);
         let mut panel =
             DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
-        let overview = owned_panel_status_painted_text(&mut panel).join(" ");
+        let overview = export_dialog_text(&mut panel);
         assert!(overview.contains("Deliverable"));
         assert!(overview.contains(&localizer.text("export-open-details")));
         assert!(overview.contains(&localizer.text("export-replace-existing-once")));
@@ -2110,8 +2140,7 @@ fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_
         no_path.can_replace_output = false;
         let mut empty =
             DetailDialog::new(DetailPage::Overview, &no_path, &localizer).expect("overview");
-        assert!(!owned_panel_status_painted_text(&mut empty)
-            .join(" ")
+        assert!(!export_dialog_text(&mut empty)
             .contains(&localizer.text("export-replace-existing-once")));
         for hidden in [
             "export-video-codec",
@@ -2146,14 +2175,14 @@ fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_
             (DetailPage::Delivery, "export-import-anc", "export-remove"),
         ] {
             let mut dialog = DetailDialog::new(page, &model, &localizer).expect("settings");
-            let text = owned_panel_status_painted_text(&mut dialog).join(" ");
+            let text = export_dialog_text(&mut dialog);
             assert!(text.contains(&localizer.text(visible)), "{visible}: {text}");
             assert!(!text.contains(&localizer.text(hidden)), "{hidden}: {text}");
         }
         model.delivery_error = Some("Invalid delivery".into());
         let mut panel =
             DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
-        let text = owned_panel_status_painted_text(&mut panel).join(" ");
+        let text = export_dialog_text(&mut panel);
         assert!(text.contains("Invalid delivery"), "{text}");
         let primary = panel.child(2).expect("queue button");
         assert!(primary.accessibility().expect("button").state.disabled);
@@ -2184,15 +2213,15 @@ fn export_queue_keeps_diagnostics_in_the_job_dialog() {
     let mut overview =
         DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
     let mut dialog = DetailDialog::new(DetailPage::Job(id), &model, &localizer).expect("job");
-    let summary = owned_panel_status_painted_text(&mut overview).join(" ");
+    let summary = export_dialog_text(&mut overview);
     let form_id = |view: &DetailDialog| view.child(1).expect("scroll").child(0).expect("form").id();
     let original = form_id(&overview);
     let mut progressed = model.clone();
     progressed.jobs[0].progress_percent = 73;
     assert!(overview.refresh(&model, &progressed, &localizer));
     assert_eq!(form_id(&overview), original);
-    assert!(owned_panel_status_painted_text(&mut overview).join(" ").contains("73%"));
-    let details = owned_panel_status_painted_text(&mut dialog).join(" ");
+    assert!(export_dialog_text(&mut overview).contains("73%"));
+    let details = export_dialog_text(&mut dialog);
     for value in [
         "Color diagnostics",
         "Broadcast QC",
@@ -2214,13 +2243,14 @@ fn mixer_discloses_only_the_requested_channels_routes() {
     state.test_set_sequence(Some(Sequence::new("Mix")));
     let localizer = chinese_localizer();
     let mut model = AudioMixerPanelModel::from_app_state(&state, &localizer);
+    let bounds = Rect::new(0.0, 0.0, 720.0, 1600.0);
     let overview =
-        owned_panel_status_painted_text(&mut audio_mixer_panel(&model, &localizer)).join(" ");
+        panel_text_in_bounds(&mut audio_mixer_panel(&model, &localizer), bounds).join(" ");
     assert!(overview.contains(&localizer.text("mixer-routing-details")));
     assert!(!overview.contains(&localizer.text("mixer-pass-signal")));
     model.expanded = Some(model.channels[0].owner);
     let expanded =
-        owned_panel_status_painted_text(&mut audio_mixer_panel(&model, &localizer)).join(" ");
+        panel_text_in_bounds(&mut audio_mixer_panel(&model, &localizer), bounds).join(" ");
     assert_eq!(
         expanded.matches(&localizer.text("mixer-pass-signal")).count(),
         model.channels[0].outbound_routes.len()
@@ -15373,7 +15403,10 @@ impl mondrian_ui_core::DrawCommandEncoder for OwnedPanelStatusPaintEncoder {
 }
 
 pub(super) fn owned_panel_status_painted_text(widget: &mut dyn Widget) -> Vec<String> {
-    let bounds = Rect::new(0.0, 0.0, 720.0, 420.0);
+    panel_text_in_bounds(widget, Rect::new(0.0, 0.0, 720.0, 420.0))
+}
+
+fn panel_text_in_bounds(widget: &mut dyn Widget, bounds: Rect) -> Vec<String> {
     widget.layout(bounds);
     let theme = mondrian_ui_theme::ThemePreset::Dark.build();
     let mut encoder = OwnedPanelStatusPaintEncoder::default();
