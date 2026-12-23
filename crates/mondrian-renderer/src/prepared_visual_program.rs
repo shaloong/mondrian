@@ -4374,12 +4374,24 @@ pub(crate) mod tests {
 
     #[test]
     fn keyers_remain_reachable_and_execute_in_export_plan() {
-        for (effect_type, keyed_pixel) in [
-            (EffectType::ChromaKey, [0.0, 1.0, 0.0, 0.5]),
-            (EffectType::LumaKey, [0.0, 0.0, 0.0, 0.5]),
+        let mut luma_key = EffectNode::with_defaults(EffectType::LumaKey);
+        luma_key
+            .set_static_value_by_parameter(
+                &EffectType::LumaKey
+                    .parameter_id("threshold_levels")
+                    .expect("threshold parameter ID"),
+                mondrian_core::automation::PropertyValue::Float(255.0),
+            )
+            .expect("author Luma Key threshold");
+        for (effect_type, effect, keyed_pixel) in [
+            (
+                EffectType::ChromaKey,
+                EffectNode::with_defaults(EffectType::ChromaKey),
+                [0.0, 1.0, 0.0, 0.5],
+            ),
+            (EffectType::LumaKey, luma_key, [0.0, 0.0, 0.0, 0.5]),
         ] {
-            let sequence =
-                single_solid_sequence(Some(EffectNode::with_defaults(effect_type.clone())));
+            let sequence = single_solid_sequence(Some(effect));
             let program = prepare_stable(&sequence);
             let plan = evaluate_prepared_visual_program(
                 &program,
