@@ -158,6 +158,7 @@ impl AppState {
         self.clip_numeric_curve_edit_would_change(
             payload.clip_id,
             &payload.parameter,
+            payload.channel_index,
             numeric_curve_edit_from_payload(&payload.edit)?,
         )
     }
@@ -167,7 +168,12 @@ impl AppState {
         payload: ClipEditNumericCurvePayload,
     ) -> Result<super::animation_authoring::ClipNumericCurveEditOutcome> {
         let edit = numeric_curve_edit_from_payload(&payload.edit)?;
-        self.edit_clip_numeric_curve(payload.clip_id, payload.parameter, edit)
+        self.edit_clip_numeric_curve(
+            payload.clip_id,
+            payload.parameter,
+            payload.channel_index,
+            edit,
+        )
     }
 }
 

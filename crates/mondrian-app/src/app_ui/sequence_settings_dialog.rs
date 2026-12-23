@@ -1336,9 +1336,12 @@ impl SequenceSettingsDialog {
                 .with_font_size(LABEL_FONT_SIZE)
                 .with_padding(0.0, 0.0)
                 .wrapped(),
-            cancel_button: Button::new(cancel_text).on_click(app_shell_close_modal_action()),
+            cancel_button: Button::new(cancel_text)
+                .secondary()
+                .on_click(app_shell_close_modal_action()),
             apply_button: AppIcon::Save
                 .text_button_or_label(&apply_text)
+                .primary()
                 .on_click(app_shell_confirm_sequence_settings_action()),
         }
     }

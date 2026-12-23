@@ -71,6 +71,7 @@ use mondrian_timeline::{
 use mondrian_ui_core::types::SplitDirection;
 use mondrian_ui_core::Widget;
 use mondrian_ui_core::{DragPayload, RasterImageColorSpace};
+use mondrian_ui_layout::AlignItems;
 use mondrian_ui_theme::current_theme;
 use mondrian_ui_widgets::dock_splitter::DockSplitter;
 use mondrian_ui_widgets::dock_tab_bar::TabInfo;
@@ -83,22 +84,27 @@ use mondrian_ui_widgets::{
     PropertyPanel, PropertyPanelOptions, PropertyRow, PropertySection, RasterImage, ScrollView,
     Slider, TextInput, TimelineAssetDrop, TimelineClip, TimelineClipKind, TimelineClipMove,
     TimelineClipRef, TimelineClipSelectionMode, TimelineClipTrim, TimelineCutRef,
-    TimelineEditCommand, TimelineFileDrop, TimelineInOutPoint, TimelineSeek,
-    TimelineSeekSource as WidgetTimelineSeekSource, TimelineToolbarIconSlot, TimelineTrack,
-    TimelineTrackControl, TimelineTrackControlIconSlot, TimelineTrackMove, TimelineTrackRef,
-    TimelineTransition, TimelineTransitionRef, TimelineTransitionResize, TimelineTrimEdge,
-    TimelineView, VideoScopesSettings, VideoScopesSurface, VideoScopesTextureSet,
-    ViewerCanvasBackground, ViewerClipTransform, ViewerClipTransformEdit, ViewerComparisonLayout,
-    ViewerComparisonReference, ViewerControl, ViewerFrameContent, ViewerPowerWindow,
-    ViewerPowerWindowBezierPoint, ViewerPowerWindowShape, ViewerStatusTone, ViewerSurface,
-    WaveformDisplay,
+    TimelineEditCommand, TimelineFileDrop, TimelineInOutPoint,
+    TimelinePrecisionEdit as WidgetTimelinePrecisionEdit, TimelineSeek,
+    TimelineSeekSource as WidgetTimelineSeekSource, TimelineTool, TimelineToolbarIconSlot,
+    TimelineTrack, TimelineTrackControl, TimelineTrackControlIconSlot, TimelineTrackMove,
+    TimelineTrackRef, TimelineTransition, TimelineTransitionRef, TimelineTransitionResize,
+    TimelineTrimEdge, TimelineView, ValueEdit, VideoScopesSettings, VideoScopesSurface,
+    VideoScopesTextureSet, ViewerCanvasBackground, ViewerClipTransform, ViewerClipTransformEdit,
+    ViewerComparisonLayout, ViewerComparisonReference, ViewerControl, ViewerFrameContent,
+    ViewerPowerWindow, ViewerPowerWindowBezierPoint, ViewerPowerWindowShape, ViewerStatusTone,
+    ViewerSurface, WaveformDisplay,
 };
 
 use crate::app::exporting::{builtin_export_presets, export_preset_extension};
 use crate::app::preview_unavailability::{PreviewUnavailability, PreviewUnavailabilityDisposition};
 use crate::app::product_action::{
-    GradeAddEffectPayload, GradeCreateDefinitionPayload, GradeProductAction, ProductAction,
+    AssetTargetPayload, GradeAddEffectPayload, GradeCreateDefinitionPayload, GradeProductAction,
+    ProductAction, TimelineEditScope, TimelinePrecisionEdit, TimelinePrecisionEditPayload,
+    TimelineProductAction, ViewerProductAction, ViewerSourceCommand, ViewerSourceControlPayload,
+    ViewerSourceScrubPhase,
 };
+use crate::app::proxy_generation::ProxyGenerationPresentation;
 pub use crate::app::thumbnail_service::{
     ThumbnailFailure as AssetThumbnailFailure,
     ThumbnailFailureReason as AssetThumbnailFailureReason,
@@ -123,7 +129,8 @@ use crate::app::ui_actions::{
     timeline_move_clip_action, timeline_open_nested_sequence_action,
     timeline_roll_selected_cut_to_playhead_action, timeline_seek_with_source_action,
     timeline_select_clip_action, timeline_set_in_out_point_action,
-    timeline_set_selected_clips_enabled_action, timeline_trim_clips_action,
+    timeline_set_selected_clips_enabled_action, timeline_slide_selected_clips_action,
+    timeline_slip_selected_clips_action, timeline_trim_clips_action,
     timeline_trim_selected_clips_to_playhead_action, timeline_unlink_selected_clips_action,
     track_add_action, track_move_action, track_set_author_control_action,
     track_set_edit_policy_action, video_transition_create_cross_dissolve_action,
@@ -230,6 +237,29 @@ use crate::app_ui::workspace_layout::{
 /// a thumbnail is unavailable. The panel adapter stays read-only and never
 /// decodes media directly.
 pub trait AssetThumbnailSource {
+    /// Retire observations outside the current asset-browser folder.
+    fn reconcile_file_sources(
+        &self,
+        _assets: &[crate::app::thumbnail_service::AssetSourceDemand<'_>],
+    ) {
+    }
+
+    /// Latest background file observation. Unknown is not an online claim.
+    fn source_status(
+        &self,
+        _asset: &AssetRecord,
+    ) -> crate::app::thumbnail_service::AssetFileStatus {
+        crate::app::thumbnail_service::AssetFileStatus::Unobserved
+    }
+
+    /// Last exact proxy readiness observation for the visible media source.
+    fn proxy_status(
+        &self,
+        _asset: &AssetRecord,
+    ) -> crate::app::thumbnail_service::AssetProxyStatus {
+        crate::app::thumbnail_service::AssetProxyStatus::NotRequested
+    }
+
     /// Return the current thumbnail lifecycle state for an asset.
     fn thumbnail_for_asset(&self, asset: &AssetRecord) -> AssetThumbnailState;
 }
@@ -395,6 +425,7 @@ impl AppUiPanelModels {
             thumbnails,
             preview,
             None,
+            LayerCurveChannel::default(),
         )
     }
 
@@ -405,6 +436,7 @@ impl AppUiPanelModels {
         thumbnails: Option<&dyn AssetThumbnailSource>,
         preview: Option<&dyn ViewerPreviewSource>,
         localizer: Option<&Localizer>,
+        layer_curve_channel: LayerCurveChannel,
     ) -> Self {
         let default_localizer = localizer.is_none().then(|| {
             Localizer::new(AppUiLocale::ZhCn).expect("bundled Chinese catalog must be valid")
@@ -425,7 +457,7 @@ impl AppUiPanelModels {
                 state.asset_library(),
                 asset_folder_id,
                 thumbnails,
-                Some(state.proxy_mode_assets()),
+                AssetProxyProjection::State(state),
                 Some(&input_pipeline),
                 localizer,
             ),
@@ -433,7 +465,11 @@ impl AppUiPanelModels {
             viewer,
             scopes,
             timeline: TimelinePanelModel::from_app_state_with_preview(state, preview),
-            inspector: InspectorPanelModel::from_app_state(state, inspector_localizer),
+            inspector: InspectorPanelModel::from_app_state_with_layer_curve(
+                state,
+                inspector_localizer,
+                layer_curve_channel,
+            ),
             mixer: AudioMixerPanelModel::from_app_state(state, inspector_localizer),
             export: ExportPanelModel::from_app_state_with_localizer(state, inspector_localizer),
             node_graph: NodeGraphPanelModel::from_app_state_with_localizer(
@@ -613,6 +649,7 @@ pub struct PanelListModel {
     pub subtitle: String,
     pub items: Vec<PanelListItem>,
     pub filter_placeholder: Option<String>,
+    empty_state_copy: [String; 2],
 }
 
 /// Asset-browser card-grid data independent from a concrete widget instance.
@@ -624,6 +661,7 @@ pub struct AssetGridModel {
     pub filter_placeholder: Option<String>,
     pub accepts_file_drop: bool,
     pub current_folder_id: Option<String>,
+    rename_label: String,
     selection_delete_label: String,
     context_menu_items: Vec<MenuItem>,
     empty_state_copy: [String; 4],
@@ -638,6 +676,7 @@ impl AssetGridModel {
             filter_placeholder: None,
             accepts_file_drop: false,
             current_folder_id: None,
+            rename_label: "Rename".to_owned(),
             selection_delete_label: "Delete selected".to_owned(),
             context_menu_items: Vec::new(),
             empty_state_copy: [
@@ -697,7 +736,7 @@ impl AssetGridModel {
             library,
             current_folder_id,
             thumbnails,
-            proxy_mode_assets,
+            AssetProxyProjection::Intent(proxy_mode_assets),
             input_pipeline,
             None,
         )
@@ -707,7 +746,7 @@ impl AssetGridModel {
         library: Option<&AssetLibrary>,
         current_folder_id: Option<&str>,
         thumbnails: Option<&dyn AssetThumbnailSource>,
-        proxy_mode_assets: Option<&BTreeSet<AssetId>>,
+        proxy: AssetProxyProjection<'_>,
         input_pipeline: Option<&AppShellInputColorPipelineDiagnostics>,
         localizer: Option<&Localizer>,
     ) -> Self {
@@ -715,15 +754,12 @@ impl AssetGridModel {
         let title = asset_text(localizer, "panel-assets", "Assets");
         let library_label = asset_text(localizer, "asset-library", "项目素材库");
         let search = asset_text(localizer, "asset-search", "搜索素材");
+        let rename_label = asset_text(localizer, "asset-rename", "Rename");
         let selection_delete_label =
             asset_text(localizer, "asset-delete-selected", "Delete selected");
         let empty_state_copy = [
-            asset_text(localizer, "asset-empty-title", "拖入媒体开始编辑"),
-            asset_text(
-                localizer,
-                "asset-empty-description",
-                "支持视频、音频、图片与序列",
-            ),
+            asset_text(localizer, "asset-empty-title", "双击面板导入素材"),
+            asset_text(localizer, "asset-empty-description", "或将文件拖到这里"),
             asset_text(localizer, "asset-no-results-title", "没有匹配的素材"),
             asset_text(
                 localizer,
@@ -732,6 +768,9 @@ impl AssetGridModel {
             ),
         ];
         let Some(library) = library else {
+            if let Some(source) = thumbnails {
+                source.reconcile_file_sources(&[]);
+            }
             return AssetGridModel::new(
                 title,
                 vec![asset_empty_item(
@@ -744,13 +783,16 @@ impl AssetGridModel {
             )
             .with_subtitle(library_label)
             .with_filter_placeholder(search)
-            .with_selection_delete_label(selection_delete_label)
+            .with_context_action_labels(rename_label, selection_delete_label)
             .with_empty_state_copy(empty_state_copy);
         };
 
         let folders = match library.list_folders() {
             Ok(folders) => folders,
             Err(err) => {
+                if let Some(source) = thumbnails {
+                    source.reconcile_file_sources(&[]);
+                }
                 return AssetGridModel::new(
                     title,
                     vec![asset_empty_item(
@@ -763,13 +805,16 @@ impl AssetGridModel {
                 )
                 .with_subtitle(library_label)
                 .with_filter_placeholder(search)
-                .with_selection_delete_label(selection_delete_label)
+                .with_context_action_labels(rename_label, selection_delete_label)
                 .with_empty_state_copy(empty_state_copy);
             }
         };
         let assets = match library.list_assets() {
             Ok(assets) => assets,
             Err(err) => {
+                if let Some(source) = thumbnails {
+                    source.reconcile_file_sources(&[]);
+                }
                 return AssetGridModel::new(
                     title,
                     vec![asset_empty_item(
@@ -782,7 +827,7 @@ impl AssetGridModel {
                 )
                 .with_subtitle(library_label)
                 .with_filter_placeholder(search)
-                .with_selection_delete_label(selection_delete_label)
+                .with_context_action_labels(rename_label, selection_delete_label)
                 .with_empty_state_copy(empty_state_copy);
             }
         };
@@ -798,7 +843,7 @@ impl AssetGridModel {
             assets,
             current_folder,
             thumbnails,
-            proxy_mode_assets,
+            proxy,
             input_pipeline,
             localizer,
         );
@@ -810,7 +855,7 @@ impl AssetGridModel {
                 .with_filter_placeholder(search)
                 .accepts_file_drop(true)
                 .with_current_folder_id(current_folder_id)
-                .with_selection_delete_label(selection_delete_label)
+                .with_context_action_labels(rename_label, selection_delete_label)
                 .with_context_menu_items(context_menu_items)
                 .with_empty_state_copy(empty_state_copy);
         }
@@ -820,7 +865,7 @@ impl AssetGridModel {
             .with_filter_placeholder(search)
             .accepts_file_drop(true)
             .with_current_folder_id(current_folder_id)
-            .with_selection_delete_label(selection_delete_label)
+            .with_context_action_labels(rename_label, selection_delete_label)
             .with_context_menu_items(context_menu_items)
             .with_empty_state_copy(empty_state_copy)
     }
@@ -830,8 +875,9 @@ impl AssetGridModel {
         self
     }
 
-    fn with_selection_delete_label(mut self, label: String) -> Self {
-        self.selection_delete_label = label;
+    fn with_context_action_labels(mut self, rename: String, selection_delete: String) -> Self {
+        self.rename_label = rename;
+        self.selection_delete_label = selection_delete;
         self
     }
 
@@ -857,6 +903,7 @@ impl PanelListModel {
             subtitle: String::new(),
             items,
             filter_placeholder: None,
+            empty_state_copy: ["No items".to_owned(), "No matches".to_owned()],
         }
     }
 
@@ -971,7 +1018,7 @@ impl PanelListModel {
             items
         };
 
-        PanelListModel::new(
+        let mut model = PanelListModel::new(
             localizer.map_or_else(
                 || "Effects".to_owned(),
                 |localizer| localizer.text("panel-effects"),
@@ -981,7 +1028,15 @@ impl PanelListModel {
         .with_filter_placeholder(localizer.map_or_else(
             || "搜索效果".to_owned(),
             |localizer| localizer.text("effect-search"),
-        ))
+        ));
+        model.empty_state_copy = [
+            localizer.map_or_else(|| "没有可用效果".to_owned(), |l| l.text("effect-empty")),
+            localizer.map_or_else(
+                || "没有匹配的效果".to_owned(),
+                |l| l.text("effect-no-results"),
+            ),
+        ];
+        model
     }
 }
 
@@ -1023,6 +1078,7 @@ fn effect_category_order(categories: &[String]) -> (u8, u8) {
 #[derive(Debug, Clone)]
 pub struct ViewerPanelModel {
     pub title: String,
+    pub source: Option<ViewerSourceModel>,
     pub status: String,
     pub status_tone: ViewerStatusTone,
     pub resolution_label: String,
@@ -1053,6 +1109,38 @@ pub struct ViewerPanelModel {
     pub power_window: Option<ViewerPowerWindowModel>,
     /// Selected visible Clip transform projected at the current author time.
     pub clip_transform: Option<ViewerClipTransformModel>,
+}
+
+/// Source controls are a projection of its independent paused transport.
+#[derive(Debug, Clone)]
+pub struct ViewerSourceModel {
+    id: mondrian_core::SequenceId,
+    pub(super) frame: i64,
+    last_frame: i64,
+    available: bool,
+    in_label: String,
+    out_label: String,
+    target_names: Vec<String>,
+    insert_enabled: bool,
+    overwrite_enabled: bool,
+}
+
+impl ViewerSourceModel {
+    pub(super) fn frame_control_key(&self) -> String {
+        format!("viewer.source.frame:{}", self.id)
+    }
+
+    pub(super) fn scrub_control_key(&self) -> String {
+        format!("viewer.source.scrub:{}", self.id)
+    }
+
+    pub(super) fn scrub_ratio(&self) -> f32 {
+        if self.last_frame <= 0 {
+            0.0
+        } else {
+            (self.frame.clamp(0, self.last_frame) as f64 / self.last_frame as f64) as f32
+        }
+    }
 }
 
 /// App-owned identity plus domain-light Viewer geometry for one Power Window.
@@ -1116,6 +1204,11 @@ impl ViewerPanelModel {
         state: &AppState,
         localizer: Option<&Localizer>,
     ) {
+        if self.source.as_ref().map(|source| source.id)
+            != current.source.as_ref().map(|source| source.id)
+        {
+            return;
+        }
         self.frame_content = current.frame_content.clone();
         self.canvas_background = current.canvas_background;
         self.transparent_canvas = current.transparent_canvas;
@@ -1198,31 +1291,64 @@ impl ViewerPanelModel {
         preview: Option<&dyn ViewerPreviewSource>,
         localizer: Option<&Localizer>,
     ) -> Self {
-        let Some(sequence) = state.active_sequence() else {
+        let Some(sequence) = state.viewer_sequence() else {
             return Self::empty_with_locale(localizer);
         };
+        let source_id = state.source_monitor_id();
         let resolution = sequence.settings.resolution;
-        let current_frame = state.current_frame();
+        let current_frame = state.viewer_frame();
         let position_label = sequence
             .settings
             .timeline_display_contract()
             .ok()
-            .and_then(|display| {
-                display.format_frame_offset(current_frame).ok().map(|label| {
-                    match display.format() {
-                        TimelineDisplayFormat::Frames => format!("F{label}"),
-                        TimelineDisplayFormat::Timecode(_) => label,
-                    }
-                })
-            })
+            .map(|display| timeline_position_label(display, current_frame))
             .unwrap_or_else(|| "--:--:--:--".to_owned());
-        let Ok(duration_frame) = sequence.total_duration().and_then(|time| {
-            time.to_frame_position(sequence.settings.frame_rate, FrameRounding::Ceil)
-                .map_err(Into::into)
-        }) else {
+        let Ok(total_time) = sequence.total_duration() else {
+            return Self::empty_with_locale(localizer);
+        };
+        let Ok(duration_frame) =
+            total_time.to_frame_position(sequence.settings.frame_rate, FrameRounding::Ceil)
+        else {
             return Self::empty_with_locale(localizer);
         };
         let duration_frame = duration_frame.frame.max(0);
+        let source_bounds = state.source_selection_bounds();
+        let source = source_id.map(|id| {
+            let label = |time: TimelineTime| {
+                sequence
+                    .settings
+                    .timeline_display_contract()
+                    .ok()
+                    .and_then(|display| {
+                        time.to_frame_position(sequence.settings.frame_rate, FrameRounding::Ceil)
+                            .ok()
+                            .map(|position| timeline_position_label(display, position.frame))
+                    })
+                    .unwrap_or_else(|| "--:--:--:--".to_owned())
+            };
+            let projection = state.source_edit_projection();
+            let (in_label, out_label) = source_bounds.map_or_else(
+                || ("--:--:--:--".to_owned(), "--:--:--:--".to_owned()),
+                |(start, end)| (label(start), label(end)),
+            );
+            ViewerSourceModel {
+                id,
+                frame: current_frame,
+                available: state.source_transport_available(),
+                last_frame: duration_frame.saturating_sub(1).max(0),
+                in_label,
+                out_label,
+                target_names: projection
+                    .as_ref()
+                    .map_or_else(Vec::new, |projection| projection.target_names.clone()),
+                insert_enabled: projection
+                    .as_ref()
+                    .is_some_and(|projection| projection.insert_enabled),
+                overwrite_enabled: projection
+                    .as_ref()
+                    .is_some_and(|projection| projection.overwrite_enabled),
+            }
+        });
         let fps = sequence.settings.frame_rate.to_f64();
         let preview_state = preview.map(|preview| preview.viewer_preview_for_state(state));
         let color_rejection = preview.and_then(ViewerPreviewSource::viewer_color_rejection);
@@ -1242,30 +1368,33 @@ impl ViewerPanelModel {
             | ViewerPreviewState::StaleTransparent
             | ViewerPreviewState::Loading => None,
         });
-        let comparison_reference = state.gallery_comparison().and_then(|comparison| {
-            let layout = match comparison.layout {
-                crate::app::product_action::GalleryComparisonLayout::WipeVertical { position } => {
-                    ViewerComparisonLayout::WipeVertical { position }
-                }
-                crate::app::product_action::GalleryComparisonLayout::WipeHorizontal {
-                    position,
-                } => ViewerComparisonLayout::WipeHorizontal { position },
-                crate::app::product_action::GalleryComparisonLayout::SplitVertical => {
-                    ViewerComparisonLayout::SplitVertical
-                }
-                crate::app::product_action::GalleryComparisonLayout::SplitHorizontal => {
-                    ViewerComparisonLayout::SplitHorizontal
-                }
-            };
-            RasterImage::new(
-                format!("gallery.still:{}", comparison.still_id),
-                comparison.width,
-                comparison.height,
-                RasterImageColorSpace::Srgb,
-                std::sync::Arc::clone(&comparison.rgba),
-            )
-            .map(|frame| ViewerComparisonReference { frame, layout })
-        });
+        let comparison_reference = state
+            .gallery_comparison()
+            .filter(|_| source_id.is_none())
+            .and_then(|comparison| {
+                let layout = match comparison.layout {
+                    crate::app::product_action::GalleryComparisonLayout::WipeVertical {
+                        position,
+                    } => ViewerComparisonLayout::WipeVertical { position },
+                    crate::app::product_action::GalleryComparisonLayout::WipeHorizontal {
+                        position,
+                    } => ViewerComparisonLayout::WipeHorizontal { position },
+                    crate::app::product_action::GalleryComparisonLayout::SplitVertical => {
+                        ViewerComparisonLayout::SplitVertical
+                    }
+                    crate::app::product_action::GalleryComparisonLayout::SplitHorizontal => {
+                        ViewerComparisonLayout::SplitHorizontal
+                    }
+                };
+                RasterImage::new(
+                    format!("gallery.still:{}", comparison.still_id),
+                    comparison.width,
+                    comparison.height,
+                    RasterImageColorSpace::Srgb,
+                    std::sync::Arc::clone(&comparison.rgba),
+                )
+                .map(|frame| ViewerComparisonReference { frame, layout })
+            });
         let transparent_canvas = matches!(
             preview_state,
             Some(ViewerPreviewState::Transparent | ViewerPreviewState::StaleTransparent)
@@ -1300,6 +1429,7 @@ impl ViewerPanelModel {
             viewer_processor_progress_status(state, status, status_tone, localizer);
         Self {
             title: sequence.name.clone(),
+            source,
             status,
             status_tone,
             resolution_label: format!(
@@ -1307,7 +1437,19 @@ impl ViewerPanelModel {
                 resolution.width, resolution.height, fps
             ),
             position_label,
-            duration_label: viewer_frame_count(duration_frame, localizer),
+            duration_label: if source_id.is_some() {
+                source_bounds
+                    .and_then(|(start, end)| end.checked_sub(start).ok())
+                    .and_then(|duration| {
+                        duration
+                            .to_frame_position(sequence.settings.frame_rate, FrameRounding::Ceil)
+                            .ok()
+                    })
+                    .map(|position| viewer_frame_count(position.frame, localizer))
+                    .unwrap_or_else(|| "--".to_owned())
+            } else {
+                viewer_frame_count(duration_frame, localizer)
+            },
             zoom_label: viewer_text(localizer, "viewer-fit", "适合"),
             fit_label: viewer_text(localizer, "viewer-fit", "适合"),
             zoom_scale: None,
@@ -1345,8 +1487,14 @@ impl ViewerPanelModel {
             color_rejection,
             color_pipeline_status: preview
                 .and_then(ViewerPreviewSource::viewer_color_pipeline_status),
-            power_window: viewer_power_window_model(state, sequence),
-            clip_transform: viewer_clip_transform_model(state, sequence),
+            power_window: source_id
+                .is_none()
+                .then(|| viewer_power_window_model(state, sequence))
+                .flatten(),
+            clip_transform: source_id
+                .is_none()
+                .then(|| viewer_clip_transform_model(state, sequence))
+                .flatten(),
         }
     }
 
@@ -1358,6 +1506,7 @@ impl ViewerPanelModel {
     fn empty_with_locale(localizer: Option<&Localizer>) -> Self {
         Self {
             title: viewer_text(localizer, "panel-viewer", "预览"),
+            source: None,
             status: viewer_text(localizer, "viewer-no-sequence", "没有序列"),
             status_tone: ViewerStatusTone::Neutral,
             resolution_label: viewer_text(localizer, "viewer-no-signal", "无信号"),
@@ -1682,7 +1831,7 @@ pub struct TimelinePanelModel {
     pub enabled: bool,
     /// Language-neutral empty or invalid status, formatted using the current UI locale.
     pub empty_message: Option<AppMessage>,
-    menu_scope: Option<super::clip_menu::Scope>,
+    edit_scope: Option<TimelineEditScope>,
     edit_availability: Option<TimelineEditAvailability>,
     track_refs: Vec<AppTimelineTrackRef>,
     clip_refs: Vec<Vec<ClipId>>,
@@ -1703,7 +1852,7 @@ impl Default for TimelinePanelModel {
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: None,
-            menu_scope: None,
+            edit_scope: None,
             edit_availability: None,
             track_refs: Vec::new(),
             clip_refs: Vec::new(),
@@ -1727,6 +1876,10 @@ struct TimelineEditAvailability {
     trim_in_to_playhead: bool,
     trim_out_to_playhead: bool,
     roll_cut_to_playhead: bool,
+    slip_earlier: bool,
+    slip_later: bool,
+    slide_earlier: bool,
+    slide_later: bool,
     set_selected_enabled: bool,
     mark_in: bool,
     mark_out: bool,
@@ -1734,6 +1887,8 @@ struct TimelineEditAvailability {
     lift_range: bool,
     extract_range: bool,
     toggle_playback: bool,
+    undo: bool,
+    redo: bool,
 }
 
 impl TimelineEditAvailability {
@@ -1758,6 +1913,13 @@ impl TimelineEditAvailability {
                 &timeline_roll_selected_cut_to_playhead_action(),
                 state,
             ),
+            slip_earlier: app_state_action_enabled(&timeline_slip_selected_clips_action(-1), state),
+            slip_later: app_state_action_enabled(&timeline_slip_selected_clips_action(1), state),
+            slide_earlier: app_state_action_enabled(
+                &timeline_slide_selected_clips_action(-1),
+                state,
+            ),
+            slide_later: app_state_action_enabled(&timeline_slide_selected_clips_action(1), state),
             set_selected_enabled: selected_clip_tracks_are_editable(state),
             mark_in: app_state_action_enabled(&Action::MarkInAtPlayhead, state),
             mark_out: app_state_action_enabled(&Action::MarkOutAtPlayhead, state),
@@ -1765,6 +1927,8 @@ impl TimelineEditAvailability {
             lift_range: app_state_action_enabled(&timeline_lift_range_action(), state),
             extract_range: app_state_action_enabled(&timeline_extract_range_action(), state),
             toggle_playback: app_state_action_enabled(&Action::TogglePlay, state),
+            undo: app_state_action_enabled(&Action::Undo, state),
+            redo: app_state_action_enabled(&Action::Redo, state),
         }
     }
 
@@ -1780,6 +1944,20 @@ impl TimelineEditAvailability {
             TimelineEditCommand::TrimSelectionInToPlayhead => self.trim_in_to_playhead,
             TimelineEditCommand::TrimSelectionOutToPlayhead => self.trim_out_to_playhead,
             TimelineEditCommand::RollSelectedCutToPlayhead => self.roll_cut_to_playhead,
+            TimelineEditCommand::SlipSelection { delta_frames } => {
+                if delta_frames < 0 {
+                    self.slip_earlier
+                } else {
+                    delta_frames > 0 && self.slip_later
+                }
+            }
+            TimelineEditCommand::SlideSelection { delta_frames } => {
+                if delta_frames < 0 {
+                    self.slide_earlier
+                } else {
+                    delta_frames > 0 && self.slide_later
+                }
+            }
             TimelineEditCommand::EnableSelection | TimelineEditCommand::DisableSelection => {
                 self.set_selected_enabled
             }
@@ -1791,6 +1969,8 @@ impl TimelineEditAvailability {
             TimelineEditCommand::MarkOutAtPlayhead => self.mark_out,
             TimelineEditCommand::ClearInOutPoints => self.clear_in_out,
             TimelineEditCommand::TogglePlayback => self.toggle_playback,
+            TimelineEditCommand::Undo => self.undo,
+            TimelineEditCommand::Redo => self.redo,
         }
     }
 }
@@ -1801,7 +1981,22 @@ struct AppTimelineTrackRef {
     is_video_track: bool,
 }
 
+fn timeline_position_label(display: TimelineDisplayContract, frame: i64) -> String {
+    display
+        .format_frame_offset(frame)
+        .ok()
+        .map(|label| match display.format() {
+            TimelineDisplayFormat::Frames => format!("F{label}"),
+            TimelineDisplayFormat::Timecode(_) => label,
+        })
+        .unwrap_or_else(|| "--:--:--:--".to_owned())
+}
+
 impl TimelinePanelModel {
+    pub(crate) fn playhead_label(&self) -> String {
+        timeline_position_label(self.timeline_display, self.playhead_frame)
+    }
+
     /// Snapshot the app timeline with app-level command availability.
     pub fn from_app_state(state: &AppState) -> Self {
         Self::from_app_state_with_preview(state, None)
@@ -1968,7 +2163,7 @@ impl TimelinePanelModel {
             timeline_display: display.unwrap_or_default(),
             enabled: display_valid,
             empty_message,
-            menu_scope: None,
+            edit_scope: None,
             edit_availability: None,
             track_refs,
             clip_refs,
@@ -1990,7 +2185,7 @@ impl TimelinePanelModel {
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: Some(AppMessage::new("timeline-empty-no-sequence")),
-            menu_scope: None,
+            edit_scope: None,
             edit_availability: Some(TimelineEditAvailability::default()),
             track_refs: Vec::new(),
             clip_refs: Vec::new(),
@@ -2009,7 +2204,7 @@ impl TimelinePanelModel {
     }
 
     fn with_app_edit_availability(mut self, state: &AppState) -> Self {
-        self.menu_scope = super::clip_menu::Scope::capture(state);
+        self.edit_scope = TimelineEditScope::capture(state);
         self.edit_availability = Some(TimelineEditAvailability::from_app_state(state));
         self
     }
@@ -2194,6 +2389,48 @@ impl TimelinePanelModel {
         })
     }
 
+    fn precision_edit_action(&self, proposal: WidgetTimelinePrecisionEdit) -> Option<Action> {
+        let scope = self.edit_scope?;
+        let rate = self.timeline_display.frame_rate();
+        let grid = Rational::new(rate.den, rate.num);
+        let edit = match proposal {
+            WidgetTimelinePrecisionEdit::Roll { clip_ref, edge, frame } => {
+                TimelinePrecisionEdit::Roll {
+                    clip_id: self.clip_id(clip_ref)?,
+                    edge: match edge {
+                        TimelineTrimEdge::In => TimelineTrimPayloadEdge::In,
+                        TimelineTrimEdge::Out => TimelineTrimPayloadEdge::Out,
+                    },
+                    position: FramePosition::new(frame, grid),
+                }
+            }
+            WidgetTimelinePrecisionEdit::Slip { clips, delta_frames } => {
+                TimelinePrecisionEdit::Slip {
+                    clip_ids: clips
+                        .into_iter()
+                        .map(|clip| self.clip_id(clip))
+                        .collect::<Option<Vec<_>>>()?,
+                    delta: FramePosition::new(delta_frames, grid),
+                }
+            }
+            WidgetTimelinePrecisionEdit::Slide { clips, delta_frames } => {
+                TimelinePrecisionEdit::Slide {
+                    clip_ids: clips
+                        .into_iter()
+                        .map(|clip| self.clip_id(clip))
+                        .collect::<Option<Vec<_>>>()?,
+                    delta: FramePosition::new(delta_frames, grid),
+                }
+            }
+        };
+        Some(
+            ProductAction::Timeline(TimelineProductAction::PrecisionEdit(
+                TimelinePrecisionEditPayload { scope, edit },
+            ))
+            .into_external_action(),
+        )
+    }
+
     fn trim_payload(&self, trim: TimelineClipTrim) -> Option<TimelineTrimClipsPayload> {
         let clip_id = self.clip_id(trim.clip_ref)?;
         let edge = match trim.edge {
@@ -2229,9 +2466,106 @@ pub struct InspectorCurveKeyModel {
     pub point: CurvePoint,
 }
 
+/// Shell-local selection of a Layer numeric parameter and its declared channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LayerCurveChannel {
+    #[default]
+    Opacity,
+    PositionX,
+    PositionY,
+    ScaleX,
+    ScaleY,
+    Rotation,
+    AnchorX,
+    AnchorY,
+}
+
+pub(crate) const SELECT_LAYER_CURVE_CHANNEL: &str = "select_layer_curve_channel";
+
+impl LayerCurveChannel {
+    const ALL: [Self; 8] = [
+        Self::Opacity,
+        Self::PositionX,
+        Self::PositionY,
+        Self::ScaleX,
+        Self::ScaleY,
+        Self::Rotation,
+        Self::AnchorX,
+        Self::AnchorY,
+    ];
+
+    fn label_id(self) -> &'static str {
+        match self {
+            Self::Opacity => "inspector-opacity",
+            Self::PositionX => "inspector-position-x",
+            Self::PositionY => "inspector-position-y",
+            Self::ScaleX => "inspector-curve-scale-x",
+            Self::ScaleY => "inspector-curve-scale-y",
+            Self::Rotation => "inspector-rotation",
+            Self::AnchorX => "inspector-anchor-x",
+            Self::AnchorY => "inspector-anchor-y",
+        }
+    }
+
+    pub(crate) fn action(self) -> Action {
+        Action::Custom {
+            namespace: crate::app::ui_actions::APP_SHELL_NAMESPACE.into(),
+            name: SELECT_LAYER_CURVE_CHANNEL.into(),
+            payload: serde_json::to_value(self).expect("layer channel is serializable"),
+        }
+    }
+
+    fn project(
+        self,
+        clip: &Clip,
+        time_base: Rational,
+        author_time: TimelineTime,
+        resolution: mondrian_core::Resolution,
+    ) -> Option<InspectorCurveModel> {
+        let (path, channel_index, static_half_span) = match self {
+            Self::Opacity => return opacity_curve_model_for_clip(clip, time_base, author_time),
+            Self::PositionX => (
+                Transform2D::POSITION_PATH,
+                0,
+                f64::from(resolution.width) / 2.0,
+            ),
+            Self::PositionY => (
+                Transform2D::POSITION_PATH,
+                1,
+                f64::from(resolution.height) / 2.0,
+            ),
+            Self::ScaleX => (Transform2D::SCALE_PATH, 0, 1.0),
+            Self::ScaleY => (Transform2D::SCALE_PATH, 1, 1.0),
+            Self::Rotation => (Transform2D::ROTATION_PATH, 0, 180.0),
+            Self::AnchorX => (
+                Transform2D::ANCHOR_POINT_PATH,
+                0,
+                f64::from(resolution.width) / 2.0,
+            ),
+            Self::AnchorY => (
+                Transform2D::ANCHOR_POINT_PATH,
+                1,
+                f64::from(resolution.height) / 2.0,
+            ),
+        };
+        let bag = clip.transform.to_property_bag();
+        numeric_curve_model_for_channel(
+            bag.property(path)?,
+            channel_index,
+            clip,
+            time_base,
+            author_time,
+            static_half_span,
+        )
+    }
+}
+
 /// Stable author target plus editable keys and read-only evaluated samples.
 #[derive(Debug, Clone)]
 pub struct InspectorCurveModel {
+    /// Declared channel represented by this curve.
+    pub channel_index: usize,
     /// Explicit owner selection projected after author commands such as Paste.
     pub selected_keyframe_ids: Vec<KeyframeId>,
     /// Current exact owner author time, retained when a selection removes every key.
@@ -2255,19 +2589,140 @@ pub struct InspectorCurveModel {
     pub display_points: Vec<CurvePoint>,
 }
 
+/// Current author-time key presence projected from the intrinsic Property Bag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorKeyframeState {
+    Static,
+    Animated,
+    Current,
+}
+
+impl InspectorKeyframeState {
+    fn from_property(
+        property: &mondrian_core::automation::AnimatedProperty,
+        author_time: TimelineTime,
+    ) -> Option<Self> {
+        (property.descriptor.schema.is_animatable
+            && property.channel_count() > 0
+            && !property.descriptor.schema.allowed_interpolations.is_empty())
+        .then(|| {
+            if !property.is_enabled() {
+                Self::Static
+            } else if property.keyframe_at(author_time).is_some() {
+                Self::Current
+            } else {
+                Self::Animated
+            }
+        })
+    }
+}
+
+/// One visual parameter and the corresponding current-time animation state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorVisualParameter {
+    pub address: AnimationParameterAddress,
+    pub keyframe: Option<InspectorKeyframeState>,
+}
+
 /// Stable Clip-owned parameter targets projected for direct Inspector gestures.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InspectorVisualParameterTargets {
-    /// Transform opacity parameter, present for every visual Clip.
-    pub opacity: Option<AnimationParameterAddress>,
-    /// Transform position parameter, absent for Clip kinds that expose opacity only.
-    pub position: Option<AnimationParameterAddress>,
-    /// Transform scale parameter, absent for Clip kinds that expose opacity only.
-    pub scale: Option<AnimationParameterAddress>,
-    /// Transform anchor parameter, absent for Clip kinds that expose opacity only.
-    pub anchor: Option<AnimationParameterAddress>,
-    /// Transform rotation parameter, absent for Clip kinds that expose opacity only.
-    pub rotation: Option<AnimationParameterAddress>,
+    pub opacity: Option<InspectorVisualParameter>,
+    pub position: Option<InspectorVisualParameter>,
+    pub scale: Option<InspectorVisualParameter>,
+    pub anchor: Option<InspectorVisualParameter>,
+    pub rotation: Option<InspectorVisualParameter>,
+}
+
+/// The visual layer's evaluated Inspector values and stable editing identities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectorLayerModel {
+    pub position: [f64; 2],
+    pub scale_percent: [f64; 2],
+    pub rotation_degrees: f64,
+    pub anchor: [f64; 2],
+    pub opacity_percent: f64,
+    pub parameters: InspectorVisualParameterTargets,
+}
+
+impl Default for InspectorLayerModel {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 2],
+            scale_percent: [100.0; 2],
+            rotation_degrees: 0.0,
+            anchor: [0.0; 2],
+            opacity_percent: 100.0,
+            parameters: InspectorVisualParameterTargets::default(),
+        }
+    }
+}
+
+/// Present an authoring f32 in display units using a compact decimal
+/// whenever its inverse conversion recovers the same stored bits. The shared
+/// NumberInput can keep its exact editing contract without displaying
+/// widening artifacts such as 60.00000238418579 percent.
+fn compact_layer_value(value: f32, scale: f64) -> f64 {
+    let exact = f64::from(value) * scale;
+    let mut decimal_scale = 1.0;
+    for _ in 0..=f32::DIGITS + 2 {
+        let candidate = (exact * decimal_scale).round() / decimal_scale;
+        if ((candidate / scale) as f32).to_bits() == value.to_bits() {
+            return candidate;
+        }
+        decimal_scale *= 10.0;
+    }
+    exact
+}
+
+impl InspectorLayerModel {
+    fn project(clip: &Clip, author_time: TimelineTime) -> Self {
+        let bag = clip.intrinsic_parameter_bag();
+        let parameter = |path| {
+            let address = bag.address_for_path(path)?;
+            let (_, property) = bag.property_by_address(&address)?;
+            let keyframe = InspectorKeyframeState::from_property(property, author_time);
+            Some(InspectorVisualParameter { address, keyframe })
+        };
+        let position = clip
+            .transform
+            .get_position(author_time)
+            .to_array()
+            .map(|value| compact_layer_value(value, 1.0));
+        let scale_percent = clip
+            .transform
+            .get_scale(author_time)
+            .to_array()
+            .map(|value| compact_layer_value(value, 100.0));
+        let anchor = clip
+            .transform
+            .get_anchor_point(author_time)
+            .to_array()
+            .map(|value| compact_layer_value(value, 1.0));
+        let rotation_degrees = bag
+            .evaluate(Transform2D::ROTATION_PATH, author_time)
+            .and_then(|value| value.as_f32())
+            .map(|value| compact_layer_value(value, 1.0))
+            .unwrap_or(0.0);
+        Self {
+            position,
+            scale_percent,
+            rotation_degrees,
+            anchor,
+            opacity_percent: compact_layer_value(
+                clip.transform.evaluate_opacity(author_time),
+                100.0,
+            )
+            .clamp(0.0, 100.0),
+            parameters: InspectorVisualParameterTargets {
+                opacity: parameter(Transform2D::OPACITY_PATH),
+                position: parameter(Transform2D::POSITION_PATH),
+                scale: parameter(Transform2D::SCALE_PATH),
+                anchor: parameter(Transform2D::ANCHOR_POINT_PATH),
+                rotation: parameter(Transform2D::ROTATION_PATH),
+            },
+        }
+    }
 }
 
 /// Inspector fixture data independent from a concrete property widget tree.
@@ -2293,28 +2748,14 @@ pub struct InspectorPanelModel {
     pub enabled: bool,
     /// Video Clip blend-mode override and localized menu presentation.
     pub blend_mode: Option<InspectorBlendModeModel>,
-    /// Opacity shown in UI percent units.
-    pub opacity: f64,
+    /// Visual layer controls, absent for audio-only selections.
+    pub layer: Option<InspectorLayerModel>,
+    /// Machine-local proportion-link interaction mode.
+    pub scale_linked: bool,
     /// Solid/tint color shown by the color trigger.
     pub tint: Color,
     /// Whether the selected Clip owns the editable solid-color property.
     pub shows_tint: bool,
-    /// Horizontal transform position in sequence pixels.
-    pub position_x: f32,
-    /// Vertical transform position in sequence pixels.
-    pub position_y: f32,
-    /// Horizontal transform scale shown in UI percent units.
-    pub scale_x_percent: f64,
-    /// Vertical transform scale shown in UI percent units.
-    pub scale_y_percent: f64,
-    /// Horizontal anchor coordinate in source-authoring pixels.
-    pub anchor_x: f32,
-    /// Vertical anchor coordinate in source-authoring pixels.
-    pub anchor_y: f32,
-    /// Transform rotation shown in degrees.
-    pub rotation_degrees: f32,
-    /// Stable author targets for direct visual parameter gestures.
-    pub visual_parameters: Option<InspectorVisualParameterTargets>,
     /// Clip in point shown as an absolute timeline frame.
     pub in_frame: f32,
     /// Clip out point shown as an absolute timeline frame.
@@ -2327,14 +2768,17 @@ pub struct InspectorPanelModel {
     pub source_timing: Option<InspectorSourceTimingModel>,
     /// Preferred color-picker area style for this inspector instance.
     pub tint_area_mode: ColorPickerAreaMode,
-    /// Opacity animation projected through stable property/key identities.
-    pub opacity_curve: Option<InspectorCurveModel>,
+    /// One selected Layer curve projected through stable parameter/channel/key identities.
+    pub(crate) layer_curve_channel: LayerCurveChannel,
+    pub layer_curve: Option<InspectorCurveModel>,
     /// Placement-local audio Component Edits and their source choices.
     pub audio_components: Vec<InspectorAudioComponentModel>,
     /// Unique Clip Processing Scope Racks projected through the shared Rack Module.
     pub(crate) audio_processor_racks: Vec<AudioProcessorRackModel>,
     /// Definition-backed properties owned by the selected Clip content.
     pub clip_properties: Vec<InspectorEffectPropertyModel>,
+    /// Machine-local font catalog projected from the existing title worker.
+    pub(crate) title_font_catalog: crate::app::preview_title_task::TitleFontCatalogState,
     /// Effects currently attached to the selected clip.
     pub effects: Vec<InspectorEffectModel>,
     /// Sequence-owned clip/group/timeline Grade Graph hierarchy.
@@ -2577,6 +3021,8 @@ pub struct InspectorEffectPropertyModel {
     pub can_reset: bool,
     /// Whether the property supports animation.
     pub is_animatable: bool,
+    /// Complete intrinsic key state at the author time, when exposed by this pane.
+    pub(crate) keyframe_state: Option<InspectorKeyframeState>,
     /// Exact numeric key state and sampled curve for scalar Effect parameters.
     pub numeric_curve: Option<InspectorPropertyCurveModel>,
     pub(super) parametric_selection: parametric_editor::PointSelection,
@@ -2653,6 +3099,7 @@ fn inspector_property_model(
         step: numeric.and_then(|contract| contract.step),
         can_reset: !property.is_at_default(),
         is_animatable: property.descriptor.schema.is_animatable,
+        keyframe_state: None,
         numeric_curve: None,
         parametric_selection: Default::default(),
         parametric_channel_labels: property
@@ -2799,6 +3246,69 @@ pub(super) enum InspectorPresentationChange<'a> {
 }
 
 impl InspectorPanelModel {
+    /// Refresh only intrinsic layer values/key markers from the current Program time.
+    /// The live widget adapter preserves active drafts and captured pointer ownership.
+    pub(super) fn refresh_layer_presentation(&mut self, state: &AppState) -> bool {
+        let Some(selection) = self.selected_clip.filter(|selection| selection.is_video_track)
+        else {
+            return false;
+        };
+        let Some(sequence) = state.active_sequence() else {
+            return false;
+        };
+        let Some(clip) = sequence.find_clip(selection.clip_id) else {
+            return false;
+        };
+        let time = state.current_timeline_time().ok().flatten().unwrap_or(sequence.playhead);
+        let author_time = clip.clamped_visual_author_time(time).unwrap_or(clip.clip_time_in);
+        let next = InspectorLayerModel::project(clip, author_time);
+        if self.layer.as_ref() == Some(&next) {
+            return false;
+        }
+        self.layer = Some(next);
+        true
+    }
+
+    /// Refresh only animated title presentation. Stable addresses and locale
+    /// metadata remain intact; no shaping or preview computation runs here.
+    pub(super) fn refresh_title_presentation(&mut self, state: &AppState) -> bool {
+        let Some(selection) = self.selected_clip else {
+            return false;
+        };
+        if self.clip_properties.is_empty() {
+            return false;
+        }
+        let Some(sequence) = state.active_sequence() else {
+            return false;
+        };
+        let Some(clip) = sequence.find_clip(selection.clip_id) else {
+            return false;
+        };
+        let Some(title) = clip.content.basic_title() else {
+            return false;
+        };
+        let time = state.current_timeline_time().ok().flatten().unwrap_or(sequence.playhead);
+        let author_time = clip.clamped_visual_author_time(time).unwrap_or(clip.clip_time_in);
+        let bag = title.property_bag();
+        let mut changed = false;
+        for model in &mut self.clip_properties {
+            if model.keyframe_state.is_none() {
+                continue;
+            }
+            let Some((_, property)) = bag.property_by_address(&model.address) else {
+                continue;
+            };
+            let next = property.evaluate(author_time);
+            let marker = InspectorKeyframeState::from_property(property, author_time);
+            if model.value != next || model.keyframe_state != marker {
+                model.value = next;
+                model.keyframe_state = marker;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn refresh_parameter_presentation(
         &mut self,
         state: &AppState,
@@ -3057,6 +3567,14 @@ impl InspectorPanelModel {
     }
 
     pub fn from_app_state(state: &AppState, localizer: &Localizer) -> Self {
+        Self::from_app_state_with_layer_curve(state, localizer, LayerCurveChannel::default())
+    }
+
+    fn from_app_state_with_layer_curve(
+        state: &AppState,
+        localizer: &Localizer,
+        layer_curve_channel: LayerCurveChannel,
+    ) -> Self {
         let Some(sequence) = state.active_sequence() else {
             return Self::empty();
         };
@@ -3078,29 +3596,28 @@ impl InspectorPanelModel {
 
         let time = state.current_timeline_time().ok().flatten().unwrap_or(sequence.playhead);
         let clip_author_time = clip.clamped_visual_author_time(time).unwrap_or(clip.clip_time_in);
-        let opacity = (f64::from(clip.transform.evaluate_opacity(clip_author_time)) * 100.0)
-            .clamp(0.0, 100.0);
-        let position = clip.transform.get_position(clip_author_time);
-        let scale = clip.transform.get_scale(clip_author_time);
-        let anchor = clip.transform.get_anchor_point(clip_author_time);
-        let intrinsic_parameters = clip.intrinsic_parameter_bag();
-        let visual_parameters = InspectorVisualParameterTargets {
-            opacity: intrinsic_parameters.address_for_path(Transform2D::OPACITY_PATH),
-            position: intrinsic_parameters.address_for_path(Transform2D::POSITION_PATH),
-            scale: intrinsic_parameters.address_for_path(Transform2D::SCALE_PATH),
-            anchor: intrinsic_parameters.address_for_path(Transform2D::ANCHOR_POINT_PATH),
-            rotation: intrinsic_parameters.address_for_path(Transform2D::ROTATION_PATH),
-        };
+        let layer = resolved_selection
+            .is_video_track
+            .then(|| InspectorLayerModel::project(clip, clip_author_time));
         let is_editable = !selected_clip_track_is_locked(state, resolved_selection);
         let clip_properties = clip
             .content
             .basic_title()
             .map(|title| {
+                let bag = title.property_bag();
                 mondrian_core::BasicTitle::PROPERTY_PATHS
                     .iter()
                     .filter_map(|path| {
-                        title.property_bag().property(path).map(|property| {
-                            inspector_property_model(path, property, clip_author_time, localizer)
+                        bag.property(path).map(|property| {
+                            let mut model = inspector_property_model(
+                                path,
+                                property,
+                                clip_author_time,
+                                localizer,
+                            );
+                            model.keyframe_state =
+                                InspectorKeyframeState::from_property(property, clip_author_time);
+                            model
                         })
                     })
                     .collect()
@@ -3123,30 +3640,23 @@ impl InspectorPanelModel {
             blend_mode: resolved_selection
                 .is_video_track
                 .then(|| inspector_blend_mode_model(clip.blend_mode, localizer)),
-            opacity,
+            scale_linked: true,
             tint: clip
                 .content
                 .solid_color()
                 .or_else(|| timeline_clip_color(clip, resolved_selection.is_video_track))
                 .unwrap_or_else(|| current_theme().colors.media_video),
             shows_tint: clip.is_solid_color(),
-            position_x: position.x,
-            position_y: position.y,
-            scale_x_percent: f64::from(scale.x) * 100.0,
-            scale_y_percent: f64::from(scale.y) * 100.0,
-            anchor_x: anchor.x,
-            anchor_y: anchor.y,
-            rotation_degrees: clip_rotation_degrees(clip, time),
             clip_actions: if resolved_selection.is_video_track
                 && is_editable
                 && state.selection.selected_clips.len() == 1
-                && visual_parameters.scale.is_some()
+                && layer.as_ref().is_some_and(|layer| layer.parameters.scale.is_some())
             {
                 super::extensions::ClipActions::project(state, localizer.locale())
             } else {
                 None
             },
-            visual_parameters: Some(visual_parameters),
+            layer,
             in_frame: clip
                 .position
                 .to_frame_position(sequence.settings.frame_rate, FrameRounding::Nearest)
@@ -3177,11 +3687,18 @@ impl InspectorPanelModel {
                 time,
             ),
             tint_area_mode: ColorPickerAreaMode::Wheel,
-            opacity_curve: opacity_curve_model_for_clip(
-                clip,
-                sequence.time_base(),
-                clip_author_time,
-            ),
+            layer_curve_channel,
+            layer_curve: resolved_selection
+                .is_video_track
+                .then(|| {
+                    layer_curve_channel.project(
+                        clip,
+                        sequence.time_base(),
+                        clip_author_time,
+                        sequence.settings.resolution,
+                    )
+                })
+                .flatten(),
             audio_components: inspector_audio_components(
                 state,
                 sequence,
@@ -3218,6 +3735,7 @@ impl InspectorPanelModel {
                 racks
             },
             clip_properties,
+            title_font_catalog: Default::default(),
             effects: clip
                 .effects
                 .iter()
@@ -3328,7 +3846,7 @@ impl InspectorPanelModel {
                 .collect(),
         };
         let selected = state.selected_animation_keyframes_for_clip(clip.id);
-        for curve in model.opacity_curve.iter_mut().chain(
+        for curve in model.layer_curve.iter_mut().chain(
             model
                 .effects
                 .iter_mut()
@@ -3339,7 +3857,13 @@ impl InspectorPanelModel {
         ) {
             curve.selected_keyframe_ids = selected
                 .iter()
-                .filter(|selection| selection.property.property == curve.property)
+                .filter(|selection| {
+                    selection.property.property == curve.property
+                        && curve
+                            .keys
+                            .iter()
+                            .any(|key| key.keyframe_id == Some(selection.keyframe_id))
+                })
                 .map(|selection| selection.keyframe_id)
                 .collect();
         }
@@ -3357,28 +3881,23 @@ impl InspectorPanelModel {
             edit_disabled_reason: None,
             enabled: false,
             blend_mode: None,
-            opacity: 100.0,
+            layer: None,
+            scale_linked: true,
             tint: Color::from_rgba8(128, 128, 128, 255),
             shows_tint: false,
-            position_x: 0.0,
-            position_y: 0.0,
-            scale_x_percent: 100.0,
-            scale_y_percent: 100.0,
-            anchor_x: 0.0,
-            anchor_y: 0.0,
-            rotation_degrees: 0.0,
             clip_actions: None,
-            visual_parameters: None,
             in_frame: 0.0,
             out_frame: 1.0,
             max_frame: 1.0,
             timeline_time_base: Rational::new(1, 25),
             source_timing: None,
             tint_area_mode: ColorPickerAreaMode::Wheel,
-            opacity_curve: None,
+            layer_curve_channel: LayerCurveChannel::default(),
+            layer_curve: None,
             audio_components: Vec::new(),
             audio_processor_racks: Vec::new(),
             clip_properties: Vec::new(),
+            title_font_catalog: Default::default(),
             effects: Vec::new(),
             grade: InspectorGradeHierarchyModel::default(),
             masks: Vec::new(),
@@ -3397,28 +3916,27 @@ impl InspectorPanelModel {
             edit_disabled_reason: None,
             enabled: true,
             blend_mode: None,
-            opacity: 72.0,
+            layer: Some(InspectorLayerModel {
+                position: [12.0, -8.0],
+                opacity_percent: 72.0,
+                ..InspectorLayerModel::default()
+            }),
+            scale_linked: true,
             tint: Color::from_rgba8(132, 180, 255, 220),
             shows_tint: true,
-            position_x: 12.0,
-            position_y: -8.0,
-            scale_x_percent: 100.0,
-            scale_y_percent: 100.0,
-            anchor_x: 0.0,
-            anchor_y: 0.0,
-            rotation_degrees: 0.0,
             clip_actions: None,
-            visual_parameters: None,
             in_frame: 0.0,
             out_frame: 96.0,
             max_frame: 240.0,
             timeline_time_base: Rational::new(1, 25),
             source_timing: None,
             tint_area_mode: ColorPickerAreaMode::Wheel,
-            opacity_curve: None,
+            layer_curve_channel: LayerCurveChannel::default(),
+            layer_curve: None,
             audio_components: Vec::new(),
             audio_processor_racks: Vec::new(),
             clip_properties: Vec::new(),
+            title_font_catalog: Default::default(),
             effects: Vec::new(),
             grade: InspectorGradeHierarchyModel::default(),
             masks: Vec::new(),
@@ -3443,6 +3961,8 @@ pub struct ExportPanelModel {
     pub dynamic_hdr: ExportDynamicHdrModel,
     pub range: TimelineExportRange,
     pub output_path: String,
+    pub output_policy: mondrian_export::preset::ExportOutputPolicy,
+    pub can_replace_output: bool,
     /// Explicit immutable ANC selection; clones retain the owner cheaply.
     pub ancillary: Option<crate::app::exporting::ImportedAncillaryProgram>,
     /// Shared Export selection/profile preflight failure for the attachment.
@@ -3496,12 +4016,14 @@ pub struct ExportSequenceOptionModel {
 pub struct ExportJobModel {
     pub id: JobId,
     pub title: String,
+    pub output_path: PathBuf,
     pub status: String,
     pub color_diagnostics: Option<String>,
     /// Frozen broadcaster-profile report summary, when QC was requested.
     pub broadcast_qc: Option<String>,
     pub progress_percent: u8,
     pub can_cancel: bool,
+    pub can_retry: bool,
     pub is_completed: bool,
 }
 
@@ -3727,10 +4249,10 @@ impl ExportPanelModel {
         let jobs = jobs
             .into_iter()
             .rev()
-            .take(6)
             .map(|job| ExportJobModel {
                 id: job.id,
                 title: export_job_title(job.output_path.as_path()),
+                output_path: job.output_path,
                 status: export_job_status_label(&job.status, job.progress, localizer),
                 color_diagnostics: export_job_color_diagnostics_label(
                     job.diagnostics.color,
@@ -3741,8 +4263,11 @@ impl ExportPanelModel {
                     localizer,
                 ),
                 progress_percent: (job.progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u8,
-                can_cancel: job.status.can_cancel(),
-                is_completed: job.status.is_terminal(),
+                can_cancel: job.status.can_cancel()
+                    && job.publication
+                        != mondrian_export::queue::ExportPublicationState::Committing,
+                can_retry: job.can_retry,
+                is_completed: matches!(job.status, JobStatus::Completed),
             })
             .collect();
 
@@ -3758,6 +4283,8 @@ impl ExportPanelModel {
             dynamic_hdr,
             range: state.export_draft.range,
             output_path: state.export_draft.output_path.clone(),
+            output_policy: state.export_draft_output_policy(),
+            can_replace_output: state.can_replace_export_output(),
             ancillary,
             ancillary_error,
             regulatory_pse: state.export_draft.regulatory_pse.clone(),
@@ -3809,8 +4336,9 @@ impl ExportPanelModel {
         }
     }
 
-    /// Materialize this snapshot for non-interactive callers. The product button
-    /// uses EnqueueDraft so large ANC payloads are frozen only at dispatch.
+    /// Materialize a create-only snapshot for non-interactive callers. The
+    /// product button uses EnqueueDraft to consume one-shot replacement
+    /// authority and freeze large ANC payloads only at dispatch.
     pub fn enqueue_request(&self) -> Option<TimelineExportRequest> {
         let preset = self.selected_preset()?.clone();
         let sequence_id = self.selected_sequence_id?;
@@ -3940,7 +4468,9 @@ pub fn build_dock_tree_for_preset(
     preset: WorkspacePreset,
 ) -> DockSplitter {
     match preset {
-        WorkspacePreset::Editing | WorkspacePreset::Custom => editing_workspace(models),
+        WorkspacePreset::Editing | WorkspacePreset::Custom | WorkspacePreset::Named(_) => {
+            editing_workspace(models)
+        }
         WorkspacePreset::Color => color_workspace(models),
         WorkspacePreset::Audio => audio_workspace(models),
         WorkspacePreset::Compositing => compositing_workspace(models),
@@ -4119,19 +4649,24 @@ fn slot_with_tabs(mut tab_kinds: Vec<PanelKind>, models: AppUiPanelModels) -> Bo
             panel_kind: Some(*kind),
         })
         .collect();
-    Box::new(
-        DockPanel::new(owner, tabs, move |kind, _active| {
-            panel_content_for_slot(kind, &models)
+    let timeline_annotation = tab_kinds
+        .contains(&PanelKind::Timeline)
+        .then(|| models.timeline.playhead_label());
+    let mut panel = DockPanel::new(owner, tabs, move |kind, _active| {
+        panel_content_for_slot(kind, &models)
+    })
+    .with_compact_header(tab_kinds.as_slice() == [PanelKind::Timeline]);
+    if let Some(annotation) = timeline_annotation {
+        panel = panel.with_header_annotation(PanelKind::Timeline, &annotation);
+    }
+    Box::new(panel.on_panel_drop(|panel, target, area, tab_index| {
+        app_shell_relocate_panel_action(AppShellRelocatePanelPayload {
+            panel,
+            target,
+            area: dock_drop_area_payload(area),
+            tab_index,
         })
-        .on_panel_drop(|panel, target, area, tab_index| {
-            app_shell_relocate_panel_action(AppShellRelocatePanelPayload {
-                panel,
-                target,
-                area: dock_drop_area_payload(area),
-                tab_index,
-            })
-        }),
-    )
+    }))
 }
 
 fn dock_drop_area_payload(area: DockPanelDropArea) -> DockDropAreaPayload {
@@ -4147,8 +4682,8 @@ fn dock_drop_area_payload(area: DockPanelDropArea) -> DockDropAreaPayload {
 fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn Widget> {
     match kind {
         PanelKind::Assets => Box::new(ScrollView::new(Some(Box::new(asset_grid(&models.assets))))),
-        PanelKind::Effects => Box::new(panel_list(&models.effects)),
-        PanelKind::Viewer => Box::new(viewer_panel(&models.viewer)),
+        PanelKind::Effects => Box::new(effect_panel_list(&models.effects)),
+        PanelKind::Viewer => viewer_panel_content(&models.viewer, models.locale),
         PanelKind::Scopes => Box::new(scopes_panel(&models.scopes)),
         PanelKind::Timeline => {
             let localizer =
@@ -4194,6 +4729,186 @@ fn scopes_panel(model: &ScopesPanelModel) -> VideoScopesSurface {
     }
 }
 
+fn viewer_source_action(
+    source_id: mondrian_core::SequenceId,
+    command: ViewerSourceCommand,
+) -> Action {
+    ProductAction::Viewer(ViewerProductAction::ControlSource(
+        ViewerSourceControlPayload { source_id, command },
+    ))
+    .into_external_action()
+}
+
+// Pointer navigation is normalized to screen geometry; the selected evaluation
+// coordinate is always an integer. The adjacent NumberInput also permits exact
+// keyboard access to every frame, independent of the scrub track's resolution.
+fn source_frame_at_scrub_ratio(last_frame: i64, ratio: f32) -> i64 {
+    if last_frame <= 0 || !ratio.is_finite() || ratio <= 0.0 {
+        0
+    } else if ratio >= 1.0 {
+        last_frame
+    } else {
+        ((f64::from(ratio) * last_frame as f64).round() as i64).clamp(0, last_frame)
+    }
+}
+
+fn viewer_panel_content(model: &ViewerPanelModel, locale: AppUiLocale) -> Box<dyn Widget> {
+    let viewer = Box::new(viewer_panel(model));
+    let Some(source) = model.source.as_ref() else {
+        return viewer;
+    };
+    let source_id = source.id;
+    let localizer = Localizer::new(locale).expect("bundled UI catalogs must be valid");
+    let control = |label: String, command| {
+        FlexChild::fixed(Box::new(
+            Button::new(label)
+                .enabled(source.available || command == ViewerSourceCommand::ReturnProgram)
+                .on_click(viewer_source_action(source_id, command)),
+        ))
+    };
+    let spacing = &current_theme().spacing;
+    let header = FlexContainer::row(vec![
+        FlexChild::flex(
+            Box::new(Label::new(format!(
+                "{} · {}",
+                localizer.text("viewer-source"),
+                model.title
+            ))),
+            1.0,
+        ),
+        control(
+            localizer.text("viewer-source-return"),
+            ViewerSourceCommand::ReturnProgram,
+        ),
+    ])
+    .with_gap(spacing.sm);
+    let mut frame_input = NumberInput::new(source.frame, 0, source.last_frame)
+        .with_width(spacing.interact_height * 3.0)
+        .with_step(1)
+        .enabled(source.available)
+        .on_change(move |frame| {
+            viewer_source_action(source_id, ViewerSourceCommand::Seek { frame })
+        });
+    frame_input.set_accessible_name(Some(localizer.text("viewer-source-frame")));
+    frame_input.set_control_inspection_key(Some(source.frame_control_key()));
+    let marks = FlexContainer::row(vec![
+        FlexChild::fixed(Box::new(Label::new(localizer.text("viewer-source-frame")))),
+        FlexChild::flex(Box::new(frame_input), 1.0),
+        control(
+            localizer.text("viewer-source-in"),
+            ViewerSourceCommand::MarkIn,
+        ),
+        control(
+            localizer.text("viewer-source-out"),
+            ViewerSourceCommand::MarkOut,
+        ),
+        control(
+            localizer.text("viewer-source-clear"),
+            ViewerSourceCommand::ClearMarks,
+        ),
+    ])
+    .with_gap(spacing.sm);
+    let range_label = format!(
+        "{} {}   {} {}",
+        localizer.text("viewer-source-in"),
+        source.in_label,
+        localizer.text("viewer-source-out"),
+        source.out_label
+    );
+    let target_names = if source.target_names.is_empty() {
+        localizer.text("viewer-source-no-targets")
+    } else {
+        source.target_names.join(" · ")
+    };
+    let edit = |key, command, enabled| {
+        FlexChild::fixed(Box::new(
+            Button::new(localizer.text(key))
+                .enabled(enabled)
+                .on_click(viewer_source_action(source_id, command)),
+        ))
+    };
+    let edits = FlexContainer::row(vec![
+        FlexChild::flex(
+            Box::new(Label::new(format!(
+                "{} · {target_names}",
+                localizer.text("viewer-source-targets")
+            ))),
+            1.0,
+        ),
+        edit(
+            "viewer-source-insert",
+            ViewerSourceCommand::Insert,
+            source.insert_enabled,
+        ),
+        edit(
+            "viewer-source-overwrite",
+            ViewerSourceCommand::Overwrite,
+            source.overwrite_enabled,
+        ),
+    ])
+    .with_gap(spacing.sm);
+    let last_frame = source.last_frame;
+    let last_pointer_frame = std::cell::Cell::new(None::<i64>);
+    let mut scrub = Slider::new(source.scrub_ratio(), 0.0, 1.0)
+        .with_control_inspection_key(Some(source.scrub_control_key()))
+        .with_step((1.0 / last_frame.max(1) as f32).max(f32::EPSILON))
+        .enabled(source.available && last_frame > 0)
+        .on_edit(move |edit, ratio| {
+            let frame = source_frame_at_scrub_ratio(last_frame, ratio);
+            let (gesture, phase) = match edit {
+                ValueEdit::Single => {
+                    return Some(viewer_source_action(
+                        source_id,
+                        ViewerSourceCommand::Seek { frame },
+                    ))
+                }
+                ValueEdit::Begin(gesture) => {
+                    last_pointer_frame.set(Some(frame));
+                    (gesture, ViewerSourceScrubPhase::Begin { frame })
+                }
+                ValueEdit::Update(gesture) => {
+                    if last_pointer_frame.get().is_some_and(|last| {
+                        frame.abs_diff(last)
+                            < mondrian_ui_widgets::timeline_view::DRAG_SEEK_COALESCE_FRAMES as u64
+                    }) {
+                        return None;
+                    }
+                    last_pointer_frame.set(Some(frame));
+                    (gesture, ViewerSourceScrubPhase::Update { frame })
+                }
+                ValueEdit::Finish(gesture) => {
+                    last_pointer_frame.set(None);
+                    (gesture, ViewerSourceScrubPhase::Finish { frame })
+                }
+                ValueEdit::Cancel(gesture) => {
+                    last_pointer_frame.set(None);
+                    (gesture, ViewerSourceScrubPhase::Cancel)
+                }
+            };
+            Some(viewer_source_action(
+                source_id,
+                ViewerSourceCommand::Scrub { gesture, phase },
+            ))
+        });
+    scrub.set_accessible_name(Some(localizer.text("viewer-source-scrub")));
+    let chrome = FlexContainer::column(vec![
+        FlexChild::fixed(Box::new(header)),
+        FlexChild::fixed(Box::new(marks)),
+        FlexChild::fixed(Box::new(scrub)),
+        FlexChild::fixed(Box::new(Label::new(range_label))),
+        FlexChild::fixed(Box::new(edits)),
+    ])
+    .with_gap(spacing.xs)
+    .with_padding(spacing.xs);
+    Box::new(
+        FlexContainer::column(vec![
+            FlexChild::fixed(Box::new(chrome)),
+            FlexChild::flex(viewer, 1.0),
+        ])
+        .with_align_items(AlignItems::Stretch),
+    )
+}
+
 fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
     let surface = ViewerSurface::new(model.title.clone(), model.width, model.height)
         .with_status(model.status.clone())
@@ -4208,8 +4923,26 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
         .with_preview_quality_label(model.preview_quality_label.clone())
         .with_canvas_background(model.canvas_background)
         .playing(model.playing)
-        .enabled(model.enabled)
-        .on_control(viewer_control_action)
+        .enabled(model.enabled && model.source.as_ref().is_none_or(|source| source.available))
+        .playback_available(model.source.as_ref().is_none_or(|source| source.available))
+        .on_control({
+            let source_id = model.source.as_ref().map(|source| source.id);
+            move |control| match source_id {
+                Some(source_id) => viewer_source_action(
+                    source_id,
+                    match control {
+                        ViewerControl::MarkIn => ViewerSourceCommand::MarkIn,
+                        ViewerControl::MarkOut => ViewerSourceCommand::MarkOut,
+                        ViewerControl::JumpStart => ViewerSourceCommand::JumpStart,
+                        ViewerControl::StepBack => ViewerSourceCommand::StepBack,
+                        ViewerControl::StepForward => ViewerSourceCommand::StepForward,
+                        ViewerControl::JumpEnd => ViewerSourceCommand::JumpEnd,
+                        ViewerControl::PlayPause => ViewerSourceCommand::TogglePlayback,
+                    },
+                ),
+                None => viewer_control_action(control),
+            }
+        })
         .on_zoom(|scale| viewer_set_zoom_scale_action(ViewerSetZoomScalePayload { scale }))
         .on_preview_quality(|scale| {
             viewer_set_preview_resolution_scale_action(ViewerSetPreviewResolutionScalePayload {
@@ -4311,6 +5044,8 @@ fn with_timeline_toolbar_icons(mut timeline: TimelineView) -> TimelineView {
         (TimelineToolbarIconSlot::SelectTool, AppIcon::CursorFilled),
         (TimelineToolbarIconSlot::BladeTool, AppIcon::Cut),
         (TimelineToolbarIconSlot::Snapping, AppIcon::Magnet),
+        (TimelineToolbarIconSlot::Undo, AppIcon::Undo),
+        (TimelineToolbarIconSlot::Redo, AppIcon::Redo),
         (
             TimelineToolbarIconSlot::MarkInAtPlayhead,
             AppIcon::BracketsLeft,
@@ -4367,40 +5102,143 @@ fn asset_grid_item_from_asset(
     asset: AssetRecord,
     thumbnails: Option<&dyn AssetThumbnailSource>,
     proxy_mode: bool,
+    proxy_project_enabled: bool,
+    generation: ProxyGenerationPresentation,
     input_pipeline: Option<&AppShellInputColorPipelineDiagnostics>,
     localizer: Option<&Localizer>,
 ) -> AssetGridItem {
     let badge = asset_kind_badge(&asset.kind, localizer);
     let accent = asset_kind_accent(&asset.kind);
     let icon = asset_kind_icon(&asset.kind);
+    use crate::app::thumbnail_service::{AssetFileStatus, AssetProxyStatus};
+    let source_status = thumbnails.map_or(AssetFileStatus::Unobserved, |source| {
+        source.source_status(&asset)
+    });
     let thumbnail_state = thumbnails.map(|source| source.thumbnail_for_asset(&asset));
-    let context_menu_items =
-        asset_grid_asset_context_menu_items(&asset, proxy_mode, input_pipeline, localizer);
-    let offline = asset_is_offline(&asset);
-    let proxied = proxy_mode && matches!(asset.kind, AssetKind::Video);
+    let proxy_requested = proxy_mode && matches!(asset.kind, AssetKind::Video);
+    let proxy_status = thumbnails.map(|source| source.proxy_status(&asset)).unwrap_or_default();
+    let retry = proxy_requested
+        && proxy_project_enabled
+        && matches!(&source_status, AssetFileStatus::Present(fingerprint) if fingerprint.authorizes_reuse())
+        && !generation.is_active()
+        && proxy_status != AssetProxyStatus::Ready
+        && (matches!(
+            proxy_status,
+            AssetProxyStatus::Missing | AssetProxyStatus::Stale | AssetProxyStatus::Unavailable(_)
+        ) || matches!(generation, ProxyGenerationPresentation::Failed(_)));
+    let context_menu_items = asset_grid_asset_context_menu_items(
+        &asset,
+        proxy_mode,
+        proxy_project_enabled,
+        retry,
+        input_pipeline,
+        localizer,
+    );
     let duration_label = asset
         .media_probe()
         .map(|probe| asset_duration_label(probe.duration))
         .unwrap_or_default();
+    let activate = if matches!(
+        asset.kind,
+        AssetKind::Video | AssetKind::StillImage | AssetKind::Audio
+    ) && asset.media_probe().is_some()
+    {
+        ProductAction::Viewer(ViewerProductAction::OpenSource(AssetTargetPayload {
+            asset_id: asset.id,
+        }))
+        .into_external_action()
+    } else {
+        assets_prepare_drag_action(AssetsPrepareDragPayload { asset_id: asset.id })
+    };
     let mut item = AssetGridItem::new(asset.id.to_string(), asset.name, accent)
         .with_subtitle(duration_label)
         .with_badge(badge)
         .with_drag_payload(DragPayload::Asset(asset.id))
-        .with_activate_action(assets_prepare_drag_action(AssetsPrepareDragPayload {
-            asset_id: asset.id,
-        }))
+        .with_activate_action(activate)
         .with_context_menu(context_menu_items)
         .renamable(true);
-    if offline {
-        item = item.with_badge_tone(
-            asset_text(localizer, "asset-offline", "离线"),
-            AssetGridBadgeTone::Warning,
-        );
-    } else if proxied {
-        item = item.with_badge_tone(
-            asset_text(localizer, "asset-proxy", "代理"),
-            AssetGridBadgeTone::Success,
-        );
+    match source_status {
+        AssetFileStatus::Missing => {
+            item = item.with_badge_tone(
+                asset_text(localizer, "asset-offline", "离线"),
+                AssetGridBadgeTone::Warning,
+            );
+        }
+        AssetFileStatus::Unavailable(detail) => {
+            item = item.with_detail(detail).with_badge_tone(
+                asset_text(localizer, "asset-source-unavailable", "无法访问"),
+                AssetGridBadgeTone::Warning,
+            );
+        }
+        AssetFileStatus::WorkerUnavailable => {
+            item = item.with_badge_tone(
+                asset_text(localizer, "asset-source-unavailable", "无法访问"),
+                AssetGridBadgeTone::Warning,
+            );
+        }
+        AssetFileStatus::Present(_) | AssetFileStatus::Unobserved
+            if proxy_requested && !proxy_project_enabled =>
+        {
+            item = item.with_badge_tone(
+                asset_text(localizer, "asset-proxy-project-disabled", "项目已关闭代理"),
+                AssetGridBadgeTone::Warning,
+            );
+        }
+        AssetFileStatus::Present(_) | AssetFileStatus::Unobserved if proxy_requested => {
+            let (id, fallback, tone) = match (proxy_status, generation) {
+                (AssetProxyStatus::Ready, _) => {
+                    ("asset-proxy-ready", "代理就绪", AssetGridBadgeTone::Success)
+                }
+                (_, ProxyGenerationPresentation::Queued) => (
+                    "asset-proxy-queued",
+                    "代理排队中",
+                    AssetGridBadgeTone::Accent,
+                ),
+                (_, ProxyGenerationPresentation::Running) => (
+                    "asset-proxy-generating",
+                    "代理生成中",
+                    AssetGridBadgeTone::Accent,
+                ),
+                (_, ProxyGenerationPresentation::Yielding) => (
+                    "asset-proxy-yielding",
+                    "代理暂停中",
+                    AssetGridBadgeTone::Accent,
+                ),
+                (_, ProxyGenerationPresentation::Failed(detail)) => {
+                    item = item.with_detail(detail);
+                    (
+                        "asset-proxy-failed",
+                        "代理生成失败",
+                        AssetGridBadgeTone::Error,
+                    )
+                }
+                (AssetProxyStatus::Missing, _) => (
+                    "asset-proxy-missing",
+                    "代理未生成",
+                    AssetGridBadgeTone::Warning,
+                ),
+                (AssetProxyStatus::Stale, _) => (
+                    "asset-proxy-stale",
+                    "代理已过期",
+                    AssetGridBadgeTone::Warning,
+                ),
+                (AssetProxyStatus::Unavailable(detail), _) => {
+                    item = item.with_detail(detail);
+                    (
+                        "asset-proxy-unavailable",
+                        "代理不可用",
+                        AssetGridBadgeTone::Warning,
+                    )
+                }
+                (AssetProxyStatus::Checking | AssetProxyStatus::NotRequested, _) => (
+                    "asset-proxy-requested",
+                    "代理模式",
+                    AssetGridBadgeTone::Accent,
+                ),
+            };
+            item = item.with_badge_tone(asset_text(localizer, id, fallback), tone);
+        }
+        _ => {}
     }
     if let Some(state) = thumbnail_state {
         item = match state {
@@ -4422,6 +5260,8 @@ fn asset_grid_item_from_asset(
 fn asset_grid_asset_context_menu_items(
     asset: &AssetRecord,
     proxy_mode: bool,
+    proxy_project_enabled: bool,
+    retry_proxy: bool,
     input_pipeline: Option<&AppShellInputColorPipelineDiagnostics>,
     localizer: Option<&Localizer>,
 ) -> Vec<MenuItem> {
@@ -4461,17 +5301,18 @@ fn asset_grid_asset_context_menu_items(
             ),
             AppIcon::FolderOpenFilled,
         ));
-        if asset_is_offline(asset) {
-            items.push(asset_menu_item(
-                MenuItem::new(
-                    asset_text(localizer, "asset-relink", "重新链接媒体..."),
-                    app_shell_relink_asset_dialog_action(AppShellRelinkAssetDialogPayload {
-                        asset_id: asset.id,
-                    }),
-                ),
-                AppIcon::Import,
-            ));
-        } else if matches!(asset.kind, AssetKind::Video) {
+        items.push(asset_menu_item(
+            MenuItem::new(
+                asset_text(localizer, "asset-relink", "重新链接媒体..."),
+                app_shell_relink_asset_dialog_action(AppShellRelinkAssetDialogPayload {
+                    asset_id: asset.id,
+                }),
+            ),
+            AppIcon::Import,
+        ));
+        // Per-Asset proxy mode is a persisted preference, including while
+        // the file is offline. Actual readiness and retry are separate facts.
+        if matches!(asset.kind, AssetKind::Video) {
             let (label, enabled) = if proxy_mode {
                 (
                     asset_text(localizer, "asset-disable-proxy", "关闭代理模式"),
@@ -4483,13 +5324,30 @@ fn asset_grid_asset_context_menu_items(
                     true,
                 )
             };
+            let item = MenuItem::new(
+                label,
+                assets_set_proxy_mode_action(AssetsSetProxyModePayload {
+                    asset_id: asset.id,
+                    enabled,
+                }),
+            );
+            let item = if enabled && !proxy_project_enabled {
+                item.disabled()
+            } else {
+                item
+            };
+            items.push(asset_menu_item(item, AppIcon::Film));
+        }
+        if retry_proxy {
             items.push(asset_menu_item(
                 MenuItem::new(
-                    label,
-                    assets_set_proxy_mode_action(AssetsSetProxyModePayload {
-                        asset_id: asset.id,
-                        enabled,
-                    }),
+                    asset_text(localizer, "asset-retry-proxy", "重新生成代理"),
+                    ProductAction::Asset(
+                        crate::app::product_action::AssetProductAction::RetryProxy(
+                            AssetTargetPayload { asset_id: asset.id },
+                        ),
+                    )
+                    .into_external_action(),
                 ),
                 AppIcon::Film,
             ));
@@ -4506,8 +5364,91 @@ fn asset_grid_asset_context_menu_items(
     items
 }
 
-fn asset_is_offline(asset: &AssetRecord) -> bool {
-    asset.file_path().is_some_and(|path| !path.exists())
+/// Browser projection combines author proxy intent with the existing generation
+/// configuration. Color and revision admission remain in the media services.
+#[derive(Clone, Copy)]
+enum AssetProxyProjection<'a> {
+    State(&'a AppState),
+    Intent(Option<&'a BTreeSet<AssetId>>),
+}
+
+impl AssetProxyProjection<'_> {
+    fn project_enabled(self) -> bool {
+        match self {
+            Self::State(state) => state.project_settings().proxy_enabled,
+            Self::Intent(_) => true,
+        }
+    }
+
+    fn enabled(self, id: AssetId) -> bool {
+        match self {
+            Self::State(state) => state.proxy_mode_assets().contains(&id),
+            Self::Intent(ids) => ids.is_some_and(|ids| ids.contains(&id)),
+        }
+    }
+
+    fn demands<'a>(
+        self,
+        assets: impl Iterator<Item = &'a AssetRecord>,
+    ) -> Vec<crate::app::thumbnail_service::AssetSourceDemand<'a>> {
+        use crate::app::proxy_generation::{
+            resolve_app_state_proxy_input_color, resolve_asset_proxy_color_contract,
+        };
+        use crate::app::thumbnail_service::{AssetProxyRequest, AssetSourceDemand};
+
+        let context = match self {
+            Self::State(state)
+                if self.project_enabled() && !state.proxy_mode_assets().is_empty() =>
+            {
+                let config = state
+                    .proxy_config()
+                    .freeze_cache_root()
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| error.to_string());
+                let color = resolve_app_state_proxy_input_color(state);
+                let revisions = state
+                    .proxy_generation_diagnostics()
+                    .terminal_records
+                    .into_iter()
+                    .map(|record| (record.asset_id, record.terminal_sequence))
+                    .collect::<HashMap<AssetId, u64>>();
+                Some((config, color, revisions))
+            }
+            _ => None,
+        };
+        assets
+            .map(|asset| {
+                let proxy = match &context {
+                    Some((config, color, revisions))
+                        if self.enabled(asset.id) && matches!(asset.kind, AssetKind::Video) =>
+                    {
+                        let contract = config.as_ref().and_then(|config| {
+                            let color = color.as_ref()?;
+                            Ok((config, color))
+                        });
+                        match contract {
+                            Ok((config, color)) => {
+                                match resolve_asset_proxy_color_contract(asset, color) {
+                                    Ok(color) => AssetProxyRequest::Check {
+                                        config: config.clone(),
+                                        color,
+                                        terminal_sequence: revisions
+                                            .get(&asset.id)
+                                            .copied()
+                                            .unwrap_or_default(),
+                                    },
+                                    Err(detail) => AssetProxyRequest::Unavailable(detail),
+                                }
+                            }
+                            Err(detail) => AssetProxyRequest::Unavailable(detail.clone()),
+                        }
+                    }
+                    _ => AssetProxyRequest::NotRequested,
+                };
+                AssetSourceDemand { asset, proxy }
+            })
+            .collect()
+    }
 }
 
 fn asset_grid_items_from_library_records(
@@ -4515,47 +5456,75 @@ fn asset_grid_items_from_library_records(
     assets: Vec<AssetRecord>,
     current_folder: Option<&FolderRecord>,
     thumbnails: Option<&dyn AssetThumbnailSource>,
-    proxy_mode_assets: Option<&BTreeSet<AssetId>>,
+    proxy: AssetProxyProjection<'_>,
     input_pipeline: Option<&AppShellInputColorPipelineDiagnostics>,
     localizer: Option<&Localizer>,
 ) -> Vec<AssetGridItem> {
     let mut items =
         Vec::with_capacity(folders.len() + assets.len() + usize::from(current_folder.is_some()));
     let parent_id = current_folder.map(|folder| folder.id.as_str());
+    let mut attempts = HashMap::new();
+    if let Some(source) = thumbnails {
+        let visible = assets.iter().filter(|asset| asset.folder_id.as_deref() == parent_id);
+        let demands = proxy.demands(visible);
+        source.reconcile_file_sources(&demands);
+        if let AssetProxyProjection::State(state) = proxy {
+            use crate::app::thumbnail_service::{AssetFileStatus, AssetProxyRequest};
+            for demand in &demands {
+                if let AssetProxyRequest::Check { config, color, .. } = &demand.proxy
+                    && let AssetFileStatus::Present(fingerprint) =
+                        source.source_status(demand.asset)
+                    && let Some(path) = demand.asset.file_path()
+                {
+                    let attempt = state.proxy_generation_presentation(
+                        demand.asset.id,
+                        path,
+                        fingerprint,
+                        config,
+                        *color,
+                    );
+                    if attempt != ProxyGenerationPresentation::Idle {
+                        attempts.insert(demand.asset.id, attempt);
+                    }
+                }
+            }
+        }
+    }
+    let mut direct_counts = HashMap::<&str, usize>::new();
+    for parent in folders
+        .iter()
+        .filter_map(|folder| folder.parent_id.as_deref())
+        .chain(assets.iter().filter_map(|asset| asset.folder_id.as_deref()))
+    {
+        *direct_counts.entry(parent).or_default() += 1;
+    }
     if let Some(folder) = current_folder {
         items.push(asset_grid_parent_item(folder.parent_id.clone(), localizer));
     }
     for folder in folders.iter().filter(|folder| folder.parent_id.as_deref() == parent_id) {
-        let item_count = asset_folder_direct_item_count(folders, &assets, folder);
+        let item_count = direct_counts.get(folder.id.as_str()).copied().unwrap_or_default();
         items.push(asset_grid_item_from_folder(folder, item_count, localizer));
     }
+    drop(direct_counts);
     items.extend(
         assets
             .into_iter()
             .filter(|asset| asset.folder_id.as_deref() == parent_id)
             .map(|asset| {
-                let proxy_mode = proxy_mode_assets.is_some_and(|ids| ids.contains(&asset.id));
-                asset_grid_item_from_asset(asset, thumbnails, proxy_mode, input_pipeline, localizer)
+                let proxy_mode = proxy.enabled(asset.id);
+                let generation = attempts.remove(&asset.id).unwrap_or_default();
+                asset_grid_item_from_asset(
+                    asset,
+                    thumbnails,
+                    proxy_mode,
+                    proxy.project_enabled(),
+                    generation,
+                    input_pipeline,
+                    localizer,
+                )
             }),
     );
     items
-}
-
-fn asset_folder_direct_item_count(
-    folders: &[FolderRecord],
-    assets: &[AssetRecord],
-    folder: &FolderRecord,
-) -> usize {
-    let folder_id = folder.id.as_str();
-    let child_folders = folders
-        .iter()
-        .filter(|child| child.parent_id.as_deref() == Some(folder_id))
-        .count();
-    let child_assets = assets
-        .iter()
-        .filter(|asset| asset.folder_id.as_deref() == Some(folder_id))
-        .count();
-    child_folders + child_assets
 }
 
 fn asset_grid_parent_item(
@@ -5139,21 +6108,20 @@ fn selected_clip_tracks_are_editable(state: &AppState) -> bool {
     })
 }
 
-fn panel_list(model: &PanelListModel) -> PanelList {
+fn effect_panel_list(model: &PanelListModel) -> PanelList {
     let mut list = PanelList::new(model.title.clone(), model.items.clone())
         .with_subtitle(model.subtitle.clone())
-        .with_embedded_panel_chrome();
+        .with_embedded_panel_chrome()
+        .with_empty_state_copy(&model.empty_state_copy[0], &model.empty_state_copy[1])
+        .with_row_height(30.0);
     if let Some(placeholder) = &model.filter_placeholder {
         list = list.with_filter(placeholder.clone());
     }
-    if model.title == "Effects" {
-        list = list.with_row_height(30.0);
-        if let (Ok(collapsed), Ok(expanded)) = (
-            AppIcon::CaretRight.vector_icon(),
-            AppIcon::CaretDown.vector_icon(),
-        ) {
-            list = list.with_tree_icons(collapsed, expanded);
-        }
+    if let (Ok(collapsed), Ok(expanded)) = (
+        AppIcon::CaretRight.vector_icon(),
+        AppIcon::CaretDown.vector_icon(),
+    ) {
+        list = list.with_tree_icons(collapsed, expanded);
     }
     list
 }
@@ -5168,11 +6136,18 @@ fn asset_grid(model: &AssetGridModel) -> AssetGrid {
             &model.empty_state_copy[2],
             &model.empty_state_copy[3],
         )
+        .with_rename_label(&model.rename_label)
         .on_rename(asset_grid_rename_action);
     if let Some(placeholder) = &model.filter_placeholder {
         grid = grid.with_filter(placeholder.clone());
     }
     if model.accepts_file_drop {
+        if let Ok(icon) = AppIcon::Film.vector_icon() {
+            grid = grid.with_empty_state_icon(icon);
+        }
+        grid = grid.on_empty_activate(app_shell_import_media_dialog_action_with_target(
+            ImportMediaDialogPayload { folder_id: model.current_folder_id.clone() },
+        ));
         let drop_folder_id = model.current_folder_id.clone();
         let selection_delete_label = model.selection_delete_label.clone();
         grid = grid
@@ -5584,7 +6559,7 @@ use property_panels::*;
 pub(super) use property_panels::{inspector_panel, replace_inspector_button_row};
 pub(crate) use property_panels::{
     replace_inspector_effect_parameter_rows, replace_inspector_transition_parameter_rows,
-    update_inspector_choice_widget,
+    update_inspector_choice_widget, update_inspector_layer_widgets, update_inspector_title_widgets,
 };
 mod video_transitions;
 

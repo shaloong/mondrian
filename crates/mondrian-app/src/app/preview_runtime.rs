@@ -3238,6 +3238,15 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
     }
 
+    /// Request machine-local title catalog discovery without affecting frame identity.
+    pub(crate) fn request_title_font_catalog(&self) {
+        self.title_task.borrow_mut().request_font_catalog();
+    }
+
+    pub(crate) fn title_font_catalog(&self) -> super::preview_title_task::TitleFontCatalogState {
+        self.title_task.borrow().font_catalog().clone()
+    }
+
     fn pump_processor_source_requests(&self) -> PreviewWorkPoll {
         let mut outcome = PreviewWorkPoll::default();
         // Observe title completion before servicing dependent source waits.
@@ -3621,6 +3630,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             }
         }
         outcome
+    }
+
+    pub(crate) fn request_preview_cache_clear(&self) {
+        self.timeline_render_cache.borrow_mut().request_clear();
+    }
+
+    pub(crate) fn preview_cache_status(
+        &self,
+    ) -> super::preview_render_cache::PreviewCacheRuntimeStatus {
+        self.timeline_render_cache.borrow().status()
     }
 
     fn pump_timeline_render_cache_results(&self) -> PreviewWorkPoll {

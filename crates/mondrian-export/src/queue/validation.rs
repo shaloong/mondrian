@@ -193,6 +193,7 @@ pub fn export_ordered_working_frame_validation(
         mondrian_core::timeline_data::FieldOrder::Progressive,
         resolution,
         color_context.clone(),
+        false,
         &cancellation,
         || true,
         &mut visual_session,

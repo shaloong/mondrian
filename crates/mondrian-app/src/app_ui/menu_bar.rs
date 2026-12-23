@@ -12,9 +12,11 @@ use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_widgets::menu::{Dropdown, DropdownTriggerStyle, MenuItem, MenuItemKind};
 
+use crate::app::product_action::SequenceTargetPayload;
 use crate::app::ui_actions::app_shell_install_openfx_bundle_dialog_action;
 use crate::app::ui_actions::app_shell_install_openfx_generator_dialog_action;
 use crate::app::ui_actions::app_shell_install_openfx_retimer_dialog_action;
+use crate::app::ui_actions::{sequence_return_to_parent_action, sequence_switch_active_action};
 use crate::app::AppState;
 use crate::app_ui::action_availability::app_state_action_enabled;
 use crate::app_ui::commands::{default_commands, AppUiCommandDescriptor};
@@ -43,7 +45,7 @@ pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
 }
 
 // Project labels once after merging all contributions, including nested menus.
-fn menu_structure() -> Vec<(&'static str, Vec<MenuItem>)> {
+fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)> {
     let commands = default_commands();
     let command_menu_item = |id: &str| {
         let command = commands
@@ -83,6 +85,8 @@ fn menu_structure() -> Vec<(&'static str, Vec<MenuItem>)> {
                 .with_message_id("menu-export"),
                 MenuItem::separator(),
                 command_menu_item("file.project_settings"),
+                MenuItem::submenu("序列", sequence_navigation_items(state))
+                    .with_message_id("menu-sequences"),
                 command_menu_item("file.sequence_settings"),
                 command_menu_item("file.musical_time"),
                 MenuItem::separator(),
@@ -208,17 +212,48 @@ fn menu_structure() -> Vec<(&'static str, Vec<MenuItem>)> {
     ]
 }
 
+fn sequence_navigation_items(state: Option<&AppState>) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::new("返回父序列", sequence_return_to_parent_action())
+            .with_message_id("menu-return-parent-sequence"),
+    ];
+    if let Some(state) = state.filter(|state| !state.sequences().is_empty()) {
+        items.push(MenuItem::separator());
+        let mut name_counts = std::collections::HashMap::new();
+        for sequence in state.sequences() {
+            *name_counts.entry(sequence.name.as_str()).or_insert(0) += 1;
+        }
+        for (index, sequence) in state.sequences().iter().enumerate() {
+            let label = if name_counts[sequence.name.as_str()] > 1 {
+                format!("{} ({})", sequence.name, index + 1)
+            } else {
+                sequence.name.clone()
+            };
+            items.push(
+                MenuItem::new(
+                    label,
+                    sequence_switch_active_action(SequenceTargetPayload {
+                        sequence_id: sequence.id,
+                    }),
+                )
+                .checked(state.active_sequence_id() == Some(sequence.id)),
+            );
+        }
+    }
+    items
+}
+
 /// Default Mondrian menu structure with user shortcut overrides applied.
 pub fn default_menu_items_with_shortcut_overrides(
     overrides: &[AppUiShortcutOverride],
 ) -> Vec<(&'static str, Vec<MenuItem>)> {
-    apply_shortcut_overrides_to_menu_items(menu_structure(), overrides)
+    apply_shortcut_overrides_to_menu_items(menu_structure(None), overrides)
 }
 
 /// Default Mondrian menu structure with application-state availability applied.
 ///
-/// The semantic menu table stays stable; this adapter only disables rows that
-/// cannot produce a useful editor action for the supplied state snapshot.
+/// Sequence choices use the current document; action availability is derived
+/// through the same command admission as other menu rows.
 pub fn default_menu_items_for_app_state(state: &AppState) -> Vec<(&'static str, Vec<MenuItem>)> {
     default_menu_items_for_app_state_with_shortcut_overrides(state, &[])
 }
@@ -228,7 +263,7 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
     state: &AppState,
     overrides: &[AppUiShortcutOverride],
 ) -> Vec<(&'static str, Vec<MenuItem>)> {
-    let mut items = menu_structure()
+    let mut items = menu_structure(Some(state))
         .into_iter()
         .map(|(label, items)| {
             (
@@ -960,7 +995,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            submenu_item(&menu_items, "窗口", "工作区", "编辑").checked,
+            submenu_item(&menu_items, "窗口", "工作区", "基础").checked,
             Some(true)
         );
         assert_eq!(
@@ -998,7 +1033,7 @@ mod tests {
         assert_eq!(menu_item(&menu_items, "窗口", "效果").checked, Some(false));
         assert_eq!(menu_item(&menu_items, "窗口", "预览").checked, Some(true));
         assert_eq!(
-            submenu_item(&menu_items, "窗口", "工作区", "编辑").checked,
+            submenu_item(&menu_items, "窗口", "工作区", "基础").checked,
             Some(false)
         );
         assert_eq!(
@@ -1162,10 +1197,10 @@ mod tests {
         }
 
         for (workspace_label, shortcut) in [
-            ("编辑", "Ctrl+Alt+1"),
+            ("基础", "Ctrl+Alt+1"),
             ("调色", "Ctrl+Alt+2"),
             ("音频", "Ctrl+Alt+3"),
-            ("合成", "Ctrl+Alt+4"),
+            ("特效", "Ctrl+Alt+4"),
             ("导出", "Ctrl+Alt+5"),
         ] {
             let expected = expected_shortcut(shortcut);
@@ -1299,6 +1334,42 @@ mod tests {
         assert!(menu_item(&menu_items, "文件", "保存").enabled);
         assert!(menu_item(&menu_items, "文件", "另存为...").enabled);
         assert!(menu_item(&menu_items, "文件", "关闭项目").enabled);
+    }
+
+    #[test]
+    fn sequence_menu_exposes_switch_and_return_actions_from_current_document() {
+        let mut state = AppState::new();
+        let parent = mondrian_timeline::sequence::Sequence::new("Parent");
+        let child = mondrian_timeline::sequence::Sequence::new("Nested");
+        let parent_id = parent.id;
+        let child_id = child.id;
+        state.test_set_sequences(vec![parent, child]);
+        state.test_set_active_sequence(child_id);
+        state.test_set_navigation_stack(vec![parent_id]);
+
+        let menu_items = default_menu_items_for_app_state(&state);
+        let parent_row = submenu_item(&menu_items, "文件", "序列", "Parent");
+        let nested_row = submenu_item(&menu_items, "文件", "序列", "Nested");
+        let return_row = submenu_item(&menu_items, "文件", "序列", "返回父序列");
+        assert_eq!(
+            parent_row.action(),
+            Some(&sequence_switch_active_action(SequenceTargetPayload {
+                sequence_id: parent_id
+            }))
+        );
+        assert!(parent_row.enabled);
+        assert_eq!(nested_row.checked, Some(true));
+        assert!(return_row.enabled);
+        state
+            .dispatch_action(return_row.action().unwrap().clone())
+            .expect("return to parent");
+        assert_eq!(state.active_sequence_id(), Some(parent_id));
+        let menu_items = default_menu_items_for_app_state(&state);
+        assert_eq!(
+            submenu_item(&menu_items, "文件", "序列", "Parent").checked,
+            Some(true)
+        );
+        assert!(!submenu_item(&menu_items, "文件", "序列", "返回父序列").enabled);
     }
 
     #[test]

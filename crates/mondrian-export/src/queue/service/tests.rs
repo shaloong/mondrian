@@ -470,6 +470,30 @@ fn create_only_rejects_an_existing_output_but_explicit_overwrite_is_frozen() {
 }
 
 #[test]
+fn overwrite_authority_is_limited_to_direct_file_artifacts() {
+    assert!(ExportPreset::h264_aac_sdr_1080p().supports_replace_existing());
+    assert!(ExportPreset::as11_x9_naba_hd_720p5994().supports_replace_existing());
+    for preset in [
+        ExportPreset::png_sequence(),
+        ExportPreset::audio_stems_pcm24(),
+        ExportPreset::imf_app_prores_rdd45_1080p25(),
+        ExportPreset::smpte_dcp_2k_flat_24(),
+    ] {
+        assert!(!preset.supports_replace_existing());
+        let queue = RenderQueue::new_with_executor(GateExecutor::new([]));
+        queue.set_dispatch_enabled(false);
+        let mut config = dummy_config("directory-route");
+        config.preset = preset;
+        config.output_policy = ExportOutputPolicy::OverwriteExisting;
+        assert!(matches!(
+            queue.enqueue(RenderJob::new(config)),
+            Err(ExportAdmissionError::InvalidDelivery { .. })
+        ));
+        assert!(queue.list_jobs().is_empty());
+    }
+}
+
+#[test]
 fn admission_is_bounded_and_reserves_normalized_active_output_paths() {
     // The relative fixture routes resolve against the test process CWD, so
     // make sure the relative parent exists on every runner.
@@ -683,9 +707,15 @@ fn cancelled_attempts_release_routes_without_reusing_retry_identity_or_cancellat
         ));
         assert_eq!(queue.cancel(original), ExportCancelOutcome::Requested);
         wait_diagnostics(&queue, |diagnostics| diagnostics.cancellations == 1);
+        assert!(queue.can_retry(original));
         let retry = queue
-            .enqueue(RenderJob::new(dummy_config(&retry_path)))
-            .expect("admit retry after exact terminal release");
+            .retry(original, (!reuse_target).then(|| retry_path.clone()))
+            .expect("admit retry of exact terminal input");
+        assert!(!queue.can_retry(original));
+        assert!(matches!(
+            queue.retry(original, None),
+            Err(ExportAdmissionError::RetryUnavailable { .. })
+        ));
         backend.wait_started(2);
         assert_ne!(retry, original);
         let retry_snapshot = queue
@@ -707,6 +737,135 @@ fn cancelled_attempts_release_routes_without_reusing_retry_identity_or_cancellat
             .shutdown_until(Instant::now() + Duration::from_secs(2))
             .all_resources_released());
     }
+}
+
+#[test]
+fn failed_retry_reuses_frozen_input_and_does_not_reuse_overwrite_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().canonicalize().unwrap().join("owned.mp4");
+    let alternate = original.with_file_name("retry.mp4");
+    let queue = RenderQueue::new_with_executor(GateExecutor::new([]));
+    queue.set_dispatch_enabled(false);
+    let mut config = dummy_config(&original);
+    config.preset.name = "Frozen preset".to_owned();
+    config.timeline.sequence.name = "Frozen author".to_owned();
+    config.output_policy = ExportOutputPolicy::OverwriteExisting;
+    let id = queue.enqueue(RenderJob::new(config)).unwrap();
+    assert_eq!(queue.cancel(id), ExportCancelOutcome::Requested);
+    assert!(queue.list_jobs().iter().any(|job| job.id == id && job.can_retry));
+    std::fs::write(&original, b"existing user output").unwrap();
+    assert!(matches!(
+        queue.retry(id, None),
+        Err(ExportAdmissionError::OutputAlreadyExists { .. })
+    ));
+    assert_eq!(std::fs::read(&original).unwrap(), b"existing user output");
+    assert!(
+        queue.can_retry(id),
+        "failed admission must restore the input"
+    );
+    let retry = queue.retry(id, Some(alternate.clone())).unwrap();
+    assert!(!queue.can_retry(id));
+    let state = queue.inner.state.lock();
+    let entry = state.jobs.iter().find(|entry| entry.snapshot.id == retry).unwrap();
+    let job = entry.payload.as_ref().unwrap();
+    assert_eq!(job.config.preset.name, "Frozen preset");
+    assert_eq!(job.config.timeline.sequence.name, "Frozen author");
+    assert!(job.config.timeline.prepared_execution().is_some());
+    assert_eq!(job.config.output_path, alternate);
+    assert_eq!(job.config.output_policy, ExportOutputPolicy::CreateNew);
+    assert!(!entry.cancellation.is_canceled());
+    drop(state);
+    assert_eq!(queue.cancel(retry), ExportCancelOutcome::Requested);
+    assert!(queue.can_retry(retry));
+    assert_eq!(queue.clear_terminal_history(), 2);
+    assert!(!queue.can_retry(retry));
+}
+
+#[test]
+fn terminal_history_releases_borrowed_external_phase_authority() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let approved_file = |name: &str, bytes: &[u8]| {
+        let path = root.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        mondrian_media::ApprovedProviderFile::from_retained(
+            path.clone(),
+            Sha256::digest(bytes).into(),
+            std::fs::File::open(path).unwrap(),
+        )
+    };
+    for running in [false, true] {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let token = ExecutionCancellationToken::new();
+        let owner = mondrian_media::prepare_bmx_runtime(
+            [
+                approved_file("tool-one.exe", b"phase one"),
+                approved_file("tool-two.exe", b"phase two"),
+            ],
+            None,
+            deadline,
+            &token,
+        )
+        .unwrap()
+        .expect("non-qualified provider owner");
+        let backend = GateExecutor::new([GateOutcome::Fail(
+            "pre-publication execution failure".into(),
+        )]);
+        let queue = RenderQueue::new_with_executor(backend.clone());
+        queue.set_dispatch_enabled(running);
+        let mut config = dummy_config(root.path().join("borrowed.mp4"));
+        config.approved_bmx = Some(owner.handle());
+        let id = queue.enqueue(RenderJob::new(config)).unwrap();
+        if running {
+            backend.wait_started(1);
+            backend.release(1);
+            wait_diagnostics(&queue, |diagnostics| diagnostics.failures == 1);
+        } else {
+            assert_eq!(queue.cancel(id), ExportCancelOutcome::Requested);
+        }
+        assert!(!queue.can_retry(id));
+        assert!(queue
+            .list_jobs()
+            .iter()
+            .any(|job| job.id == id && job.status.is_terminal() && !job.can_retry));
+        let closure = owner.close_until(deadline);
+        assert!(closure.all_resources_released(), "{closure:?}");
+        assert!(matches!(
+            queue.retry(id, None),
+            Err(ExportAdmissionError::RetryUnavailable { .. })
+        ));
+    }
+}
+
+#[test]
+fn retry_inputs_share_the_existing_heavy_queue_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let queue = RenderQueue::new_with_executor(GateExecutor::new([]));
+    queue.set_dispatch_enabled(false);
+    let mut ids = Vec::new();
+    for number in 0..=EXPORT_IN_FLIGHT_CAPACITY {
+        let path = root.path().join(format!("{number}.mp4"));
+        let id = queue.enqueue(RenderJob::new(dummy_config(path))).unwrap();
+        assert_eq!(queue.cancel(id), ExportCancelOutcome::Requested);
+        ids.push(id);
+    }
+    assert_eq!(queue.list_jobs().len(), EXPORT_IN_FLIGHT_CAPACITY + 1);
+    assert!(!queue.can_retry(ids[0]));
+    assert_eq!(
+        queue.list_jobs().iter().filter(|job| job.can_retry).count(),
+        EXPORT_IN_FLIGHT_CAPACITY
+    );
+    let pending = queue
+        .enqueue(RenderJob::new(dummy_config(
+            root.path().join("pending.mp4"),
+        )))
+        .unwrap();
+    assert!(!queue.can_retry(ids[1]));
+    assert_eq!(
+        queue.list_jobs().iter().filter(|job| job.can_retry).count(),
+        EXPORT_IN_FLIGHT_CAPACITY - 1
+    );
+    assert_eq!(queue.cancel(pending), ExportCancelOutcome::Requested);
 }
 
 #[test]
@@ -793,6 +952,9 @@ fn publication_failures_retain_typed_terminal_evidence() {
             .find(|job| job.id == job_id)
             .expect("failed publication");
         assert_eq!(job.publication, expected_publication);
+        let expected_retry = expected_publication == ExportPublicationState::NotPublished;
+        assert_eq!(job.can_retry, expected_retry);
+        assert_eq!(queue.can_retry(job_id), expected_retry);
         let JobStatus::Failed(failure) = &job.status else {
             panic!("publication failure must fail the job");
         };
@@ -1022,8 +1184,10 @@ fn terminal_history_trimming_never_removes_active_work() {
                 terminal_evidence: None,
                 artifact_publication: None,
                 executed: true,
+                can_retry: false,
             },
             payload: None,
+            retry_config: None,
             cancellation: ExecutionCancellationToken::new(),
             output_key: generation.to_string(),
             execution_yielded: false,
@@ -1048,8 +1212,10 @@ fn terminal_history_trimming_never_removes_active_work() {
             terminal_evidence: None,
             artifact_publication: None,
             executed: false,
+            can_retry: false,
         },
         payload: Some(active),
+        retry_config: None,
         cancellation: ExecutionCancellationToken::new(),
         output_key: "active".to_owned(),
         execution_yielded: false,

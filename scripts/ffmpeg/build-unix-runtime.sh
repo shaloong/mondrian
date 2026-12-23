@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # One CLI/library runtime and precision-patch recipe for Darwin and Linux.
-# Dependencies are supplied by the caller; this builder never installs them.
+# System dependencies are supplied by the caller. Linux codec headers are
+# provisioned in the private build directory, without installing a GPU SDK.
 if [[ $# != 3 || ( "$3" != 1 && "$3" != 2 ) || "$1" != /* || "$2" != /* ]]; then
   echo "Usage: bash scripts/ffmpeg/build-unix-runtime.sh ABSOLUTE_WORK_DIR ABSOLUTE_PREFIX JOBS(1|2)" >&2
   exit 2
@@ -21,7 +22,8 @@ case $(uname -s) in
     default_cc=cc
     default_cxx=c++
     # The development prefix owns the shared libraries used by its CLI tools.
-    platform_args=(--enable-rpath)
+    platform_args=(--enable-rpath --enable-ffnvcodec --enable-nvdec --enable-nvenc
+                   --disable-cuda-nvcc --disable-cuda-llvm)
     ;;
   *)
     echo "A Darwin or Linux host is required" >&2
@@ -61,17 +63,43 @@ sha256() {
   fi
 }
 
+fetch_verified_archive() {
+  local url=$1 destination=$2 expected_sha256=$3 actual_sha256
+  if [[ ! -f "$destination" ]]; then
+    curl --fail --show-error --location --proto '=https' --retry 3 \
+      --connect-timeout 20 --max-time 180 "$url" -o "$destination.part"
+    mv "$destination.part" "$destination"
+  fi
+  actual_sha256=$(sha256 "$destination")
+  if [[ ${actual_sha256%% *} != "$expected_sha256" ]]; then
+    echo "Source archive checksum mismatch: $destination" >&2
+    exit 1
+  fi
+}
+
 archive="$work_dir/$archive_name"
 mkdir -p "$work_dir" "$prefix"
-if [[ ! -f "$archive" ]]; then
-  curl --fail --show-error --location --proto '=https' --retry 3 \
-    --connect-timeout 20 --max-time 180 "$archive_url" -o "$archive.part"
-  mv "$archive.part" "$archive"
-fi
-actual_sha256=$(sha256 "$archive")
-if [[ ${actual_sha256%% *} != "$archive_sha256" ]]; then
-  echo "FFmpeg source archive checksum mismatch" >&2
-  exit 1
+fetch_verified_archive "$archive_url" "$archive" "$archive_sha256"
+source_archives=("$archive_name")
+nv_headers_archive=
+nv_headers_root=
+if [[ $(uname -s) == Linux ]]; then
+  # This official nv-codec-headers release satisfies FFmpeg 8.1's supported
+  # ffnvcodec range. NVDEC/NVENC locate driver libraries at runtime, so the
+  # product runtime builds on machines without an NVIDIA GPU or CUDA toolkit.
+  nv_headers_version=12.1.14.0
+  nv_headers_name="nv-codec-headers-$nv_headers_version.tar.gz"
+  nv_headers_archive="$work_dir/$nv_headers_name"
+  nv_headers_url=https://github.com/FFmpeg/nv-codec-headers/archive/1889e62e2d35ff7aa9baca2bceb14f053785e6f1.tar.gz
+  nv_headers_sha256=e30d4791fd386de8b5c9f88dec781e546ec148b8808440dd421da5f26c2700ae
+  fetch_verified_archive "$nv_headers_url" "$nv_headers_archive" "$nv_headers_sha256"
+  source_archives+=("$nv_headers_name")
+  nv_headers_root=$(mktemp -d "$work_dir/nv-codec-headers.XXXXXX")
+  mkdir -p "$nv_headers_root/source"
+  tar -xf "$nv_headers_archive" -C "$nv_headers_root/source" --strip-components=1
+  make -C "$nv_headers_root/source" PREFIX="$nv_headers_root/install" install
+  export PKG_CONFIG_PATH="$nv_headers_root/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  [[ $("${PKG_CONFIG:-pkg-config}" --modversion ffnvcodec) == "$nv_headers_version" ]]
 fi
 
 source_dir=$(mktemp -d "$work_dir/ffmpeg-source.XXXXXX")
@@ -104,15 +132,22 @@ make install
 source_package="$prefix/share/mondrian-ffmpeg-source"
 mkdir -p "$source_package/scripts/ffmpeg"
 cp "$archive" ffbuild/config.log LICENSE.md COPYING.GPLv3 "$source_package/"
+if [[ -n "$nv_headers_archive" ]]; then
+  cp "$nv_headers_archive" "$source_package/"
+fi
 cp "$patch_file" "$rgba_patch_file" "$script_dir/build-unix-runtime.sh" \
   "$source_package/scripts/ffmpeg/"
 cp "$script_dir/../build-macos-ffmpeg.sh" "$script_dir/../build-linux-ffmpeg.sh" \
   "$source_package/scripts/"
 (cd "$source_package" && sha256 \
-  "$archive_name" "scripts/ffmpeg/$version-prores12.patch" \
+  "${source_archives[@]}" "scripts/ffmpeg/$version-prores12.patch" \
   "scripts/ffmpeg/$version-rgba64-signed-chroma.patch" \
   scripts/ffmpeg/build-unix-runtime.sh scripts/build-macos-ffmpeg.sh scripts/build-linux-ffmpeg.sh \
   config.log LICENSE.md COPYING.GPLv3 > SHA256SUMS)
 cd "$work_dir"
 [[ "$source_dir" == "$work_dir"/ffmpeg-source.* && -d "$source_dir" ]]
 rm -rf "$source_dir"
+if [[ -n "$nv_headers_root" ]]; then
+  [[ "$nv_headers_root" == "$work_dir"/nv-codec-headers.* && -d "$nv_headers_root" ]]
+  rm -rf "$nv_headers_root"
+fi

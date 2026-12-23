@@ -73,7 +73,10 @@ impl AppState {
         candidates: &[Sequence],
     ) -> mondrian_core::Result<Option<(Arc<TimelineAudioPcmRenderer>, AudioPlaybackAuthorBinding)>>
     {
-        if !self.is_playing() || !self.audio_playback.native_editor_source_available() {
+        if self.source_monitor().is_some()
+            || !self.is_playing()
+            || !self.audio_playback.native_editor_source_available()
+        {
             return Ok(None);
         }
         let Some((session_id, before)) = self.authoring_session_id().zip(self.active_sequence())

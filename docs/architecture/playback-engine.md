@@ -613,6 +613,22 @@ Each demand includes:
 - stale-frame permission;
 - cancellation token scoped to epoch/demand.
 
+An epoch carries process-local transport identity and a transport-local
+revision. Transactional Engine clones preserve their lineage; independently
+created Program and Source transports cannot authorize each other's Frame
+Deliveries or preparation, even at equal frame and revision coordinates.
+The numeric revision is diagnostic; publication compares the full epoch.
+
+The single Viewer selects the active transport slot. Program and Source retain
+independent exact cursors and marks. Source is a transient Sequence projection
+over the same project Asset Library, color resources and proxy policy. Only
+the active Engine drives the shared Preview runtime and Audio Playback
+renderer. Switching first quiesces the outgoing audio graph, then exchanges
+the active and parked Engines. Program author transactions resolve their own
+parked position while Source is active. Source scrub gestures retain an
+exact origin for cancellation, coalesce interactive seeks and always settle
+the final captured frame through the active demand authority.
+
 The Engine emits demands based on clock position plus a bounded lookahead.
 Priming owns its independent `priming_limit`. Once Running, the current Frame
 Demand deadline is the earlier of (a) the target frame's next exact media-frame

@@ -38,14 +38,31 @@ const THUMBNAIL_MAX_WIDTH: u32 = 320;
 const THUMBNAIL_MAX_HEIGHT: u32 = 180;
 
 pub(super) fn thumbnail_worker(
-    jobs: mpsc::Receiver<ThumbnailJob>,
-    results: mpsc::SyncSender<ThumbnailResult>,
+    jobs: mpsc::Receiver<super::ThumbnailWork>,
+    results: mpsc::SyncSender<super::ThumbnailWorkResult>,
     dispatch_gate: std::sync::Arc<ThumbnailDispatchGate>,
     activity: std::sync::Arc<SingleWorkerActivity<ThumbnailWorkerIdentity>>,
 ) {
     let mut decode_context = PreviewDecodeSessionContext::new();
     let mut color_session = RenderCpuColorExecutionSession::default();
-    for job in jobs {
+    for work in jobs {
+        let job = match work {
+            super::ThumbnailWork::Decode(job) => *job,
+            super::ThumbnailWork::Observe(job) => {
+                if dispatch_gate.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                dispatch_gate.observing_source.store(true, std::sync::atomic::Ordering::Release);
+                let result = super::source_observation::inspect(job);
+                dispatch_gate
+                    .observing_source
+                    .store(false, std::sync::atomic::Ordering::Release);
+                if results.send(super::ThumbnailWorkResult::Observe(result)).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
         let identity = job.worker_identity();
         let mut activity_lease = activity.begin(identity);
         let started = Instant::now();
@@ -65,7 +82,7 @@ pub(super) fn thumbnail_worker(
             elapsed: started.elapsed(),
         };
         activity_lease.finish_for_publication();
-        match results.send(result) {
+        match results.send(super::ThumbnailWorkResult::Decode(Box::new(result))) {
             Ok(()) => activity_lease.commit_publication(),
             Err(_) => break,
         }

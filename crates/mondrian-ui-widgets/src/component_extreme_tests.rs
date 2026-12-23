@@ -601,7 +601,7 @@ fn overlay_and_scroll_container_extremes_keep_paint_and_event_state_stable() {
     )
     .wrapped()
     .with_max_width(42.0);
-    let mut scroll = ScrollView::new(Some(Box::new(child)));
+    let mut scroll = ScrollView::new(Some(Box::new(child))).with_scrollbar_width(8.0);
     scroll.layout(Rect::new(0.0, 0.0, 48.0, 24.0));
     scroll.event(
         &UiEvent::MouseWheel {
@@ -763,7 +763,7 @@ fn focus_handoff_disabled_controls_and_scroll_clip_remain_stable() {
     );
     assert!(!composite.input_accepts_text_input());
 
-    let mut scroll = ScrollView::new(Some(Box::new(composite)));
+    let mut scroll = ScrollView::new(Some(Box::new(composite))).with_scrollbar_width(8.0);
     scroll.layout(Rect::new(0.0, 0.0, 112.0, 72.0));
     let paint = paint_widget(&scroll, Rect::new(0.0, 0.0, 112.0, 72.0));
     assert_eq!(

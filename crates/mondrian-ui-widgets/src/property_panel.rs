@@ -175,6 +175,7 @@ pub struct PropertyRow {
     control_bounds: Rect,
     label_position: Point,
     label_indent: f32,
+    label_width: Option<f32>,
 }
 
 impl PropertyRow {
@@ -193,6 +194,7 @@ impl PropertyRow {
             control_bounds: Rect::ZERO,
             label_position: Point::ZERO,
             label_indent: 0.0,
+            label_width: None,
         }
     }
 
@@ -200,6 +202,24 @@ impl PropertyRow {
     pub fn with_label_indent(mut self, pixels: f32) -> Self {
         self.label_indent = pixels.max(0.0);
         self
+    }
+
+    /// Override the shared form label lane for a compact or compound row.
+    /// A zero-width label uses the entire content lane.
+    pub fn with_label_width(mut self, width: f32) -> Self {
+        self.label_width = Some(width.max(0.0));
+        self
+    }
+
+    fn form_layout(&self, base: FormRowOptions) -> FormLayout {
+        let Some(width) = self.label_width else {
+            return FormLayout::new(base);
+        };
+        FormLayout::new(FormRowOptions {
+            label_width: width,
+            control_gap: if width == 0.0 { 0.0 } else { base.control_gap },
+            ..base
+        })
     }
 
     /// Address this row for targeted content replacement.
@@ -536,13 +556,18 @@ impl Widget for PropertyPanel {
         let width = constraint.constrain(Size::new(preferred_width, 0.0)).width;
         let content =
             Rect::new(0.0, 0.0, width, 0.0).inset(self.options.margin, self.options.margin);
-        let form_layout = FormLayout::new(self.options.form_row_options());
-        let control_constraint = form_layout.control_constraint(content, f32::MAX);
+        let form_options = self.options.form_row_options();
         let rows_height: f32 = self
             .sections
             .iter()
             .flat_map(|section| section.rows.iter())
-            .map(|row| row.height(self.options.row_height, control_constraint))
+            .map(|row| {
+                let form = row.form_layout(form_options);
+                row.height(
+                    self.options.row_height,
+                    form.control_constraint(content, f32::MAX),
+                )
+            })
             .sum();
         let section_headers =
             self.sections.iter().filter(|section| !section.title().is_empty()).count();
@@ -562,7 +587,7 @@ impl Widget for PropertyPanel {
         self.bounds = bounds;
         let visual = PropertyPanelVisualTokens::default();
         let content = self.content_rect();
-        let form_layout = FormLayout::new(self.options.form_row_options());
+        let form_options = self.options.form_row_options();
         let header_height = self.header_height();
 
         if self.show_header_text {
@@ -641,6 +666,7 @@ impl Widget for PropertyPanel {
 
             let section_top = y;
             for row in &mut section.rows {
+                let form_layout = row.form_layout(form_options);
                 let (row_h, measured) =
                     row.measure_control(&form_layout, content, self.options.row_height);
                 let rects = form_layout.row_rects(

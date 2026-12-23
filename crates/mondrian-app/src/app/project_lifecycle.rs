@@ -1341,6 +1341,7 @@ impl AppState {
         // orphan for the next sweep; it can never delete an installed SQLite
         // directory out from under a live Session.
         candidate.library_generation.commit();
+        self.source_monitor = None;
         self.authoring = Some(session);
         self.gallery_comparison = None;
         self.audio_monitoring.reset();
@@ -2236,6 +2237,7 @@ impl AppState {
         }
         self.retain_current_project_library_generation();
         self.clear_timeline_targeting();
+        self.source_monitor = None;
         self.authoring = Some(session);
         self.gallery_comparison = None;
         self.audio_monitoring.reset();

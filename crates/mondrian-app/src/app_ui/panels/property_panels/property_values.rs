@@ -699,7 +699,9 @@ pub(in crate::app_ui::panels) fn vector_property_widget(
     Box::new(FlexContainer::column(rows).with_gap(4.0))
 }
 
-fn parameter_float_ranges(property: &InspectorEffectPropertyModel) -> ((f64, f64), (f64, f64)) {
+pub(super) fn parameter_float_ranges(
+    property: &InspectorEffectPropertyModel,
+) -> ((f64, f64), (f64, f64)) {
     let (soft, hard) = parameter_double_ranges(property);
     let hard = (
         hard.0.max(-f64::from(f32::MAX)),
@@ -728,7 +730,9 @@ fn parameter_double_ranges(property: &InspectorEffectPropertyModel) -> ((f64, f6
     ((min.min(max), min.max(max)), (hard_min, hard_max))
 }
 
-fn parameter_integer_ranges(property: &InspectorEffectPropertyModel) -> ((i64, i64), (i64, i64)) {
+pub(super) fn parameter_integer_ranges(
+    property: &InspectorEffectPropertyModel,
+) -> ((i64, i64), (i64, i64)) {
     let hard_min = property
         .hard_min
         .filter(|value| value.is_finite())
@@ -803,7 +807,7 @@ pub(in crate::app_ui::panels) fn inspector_property_action(
     })
 }
 
-fn inspector_property_channel_action(
+pub(super) fn inspector_property_channel_action(
     target: Option<InspectorPropertyTarget>,
     index: usize,
     value: f64,
@@ -814,7 +818,7 @@ fn inspector_property_channel_action(
     })
 }
 
-fn inspector_property_write_action(
+pub(super) fn inspector_property_write_action(
     target: Option<InspectorPropertyTarget>,
     write: impl FnOnce(AnimationParameterAddress) -> ParameterValueWrite,
 ) -> Option<Action> {

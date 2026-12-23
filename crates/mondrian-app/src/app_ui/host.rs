@@ -43,7 +43,7 @@ use crate::app::preview_runtime::{
     PreviewPresentationState, PreviewVisualGpuCompletionDisposition,
 };
 use crate::app::preview_work_notification::PreviewWorkWatch;
-use crate::app::product_action::{AudioProductAction, ProductAction};
+use crate::app::product_action::{AudioProductAction, ProductAction, ProjectProductAction};
 use crate::app::ui_actions::{
     AssetsOpenFolderPayload, PreferencesAudioOutputDevicePayload,
     PreferencesDisplayManagementPayload, PreferencesLocalePayload, PreferencesShortcutPayload,
@@ -51,18 +51,19 @@ use crate::app::ui_actions::{
     PreferencesWaveformDisplayPayload, ScopesSettingsPayload, APP_SHELL_ASSET_BROWSER_OPEN_FOLDER,
     APP_SHELL_CANCEL_NEW_PROJECT_DIALOG, APP_SHELL_CLOSE_MODAL,
     APP_SHELL_CONFIRM_NEW_PROJECT_DIALOG, APP_SHELL_CONFIRM_RECOVERY_DIALOG,
-    APP_SHELL_GALLERY_CAPTURE_CURRENT, APP_SHELL_NAMESPACE, APP_SHELL_NEW_PROJECT_DIALOG,
-    APP_SHELL_NEW_PROJECT_DRAFT_CHANGED, APP_SHELL_OPEN_PROJECT_DIALOG,
-    APP_SHELL_OPEN_RECENT_PROJECT, APP_SHELL_PENDING_CLOSE_CANCEL, APP_SHELL_PENDING_CLOSE_DISCARD,
-    APP_SHELL_PENDING_CLOSE_SAVE_CONTINUE, APP_SHELL_PREFERENCES_AUDIO_OUTPUT_DEVICE_CHANGED,
+    APP_SHELL_GALLERY_CAPTURE_CURRENT, APP_SHELL_INSPECTOR_SCALE_LINK_CHANGED, APP_SHELL_NAMESPACE,
+    APP_SHELL_NEW_PROJECT_DIALOG, APP_SHELL_NEW_PROJECT_DRAFT_CHANGED,
+    APP_SHELL_OPEN_PROJECT_DIALOG, APP_SHELL_OPEN_RECENT_PROJECT, APP_SHELL_PENDING_CLOSE_CANCEL,
+    APP_SHELL_PENDING_CLOSE_DISCARD, APP_SHELL_PENDING_CLOSE_SAVE_CONTINUE,
+    APP_SHELL_PREFERENCES_AUDIO_OUTPUT_DEVICE_CHANGED,
     APP_SHELL_PREFERENCES_AUDIO_OUTPUT_LAYOUT_CHANGED,
     APP_SHELL_PREFERENCES_DISPLAY_MANAGEMENT_CHANGED, APP_SHELL_PREFERENCES_LOCALE_CHANGED,
     APP_SHELL_PREFERENCES_REFRESH_AUDIO_OUTPUT_DEVICES, APP_SHELL_PREFERENCES_SHORTCUT_DISABLED,
     APP_SHELL_PREFERENCES_SHORTCUT_REBOUND, APP_SHELL_PREFERENCES_SHORTCUT_RESET,
     APP_SHELL_PREFERENCES_THEME_CHANGED, APP_SHELL_PREFERENCES_VIEWER_BACKGROUND_CHANGED,
     APP_SHELL_PREFERENCES_WAVEFORM_DISPLAY_CHANGED, APP_SHELL_QUIT, APP_SHELL_RECOVERY_DIALOG,
-    APP_SHELL_RECOVER_PROJECT, APP_SHELL_SCOPES_SETTINGS_CHANGED, APP_SHELL_WINDOW_DRAG,
-    APP_SHELL_WINDOW_MINIMIZE, APP_SHELL_WINDOW_TOGGLE_MAXIMIZE,
+    APP_SHELL_SCOPES_SETTINGS_CHANGED, APP_SHELL_WINDOW_DRAG, APP_SHELL_WINDOW_MINIMIZE,
+    APP_SHELL_WINDOW_TOGGLE_MAXIMIZE,
 };
 use crate::app::waveform_service::AudioWaveformService;
 use crate::app::waveform_service::AudioWaveformShutdownEvidence;
@@ -80,7 +81,9 @@ use crate::app_ui::action_queue::PendingUiActions;
 use crate::app_ui::asset_thumbnails::AssetThumbnailAdapter;
 use crate::app_ui::audio_device_catalog::AudioOutputDeviceCatalogAdapter;
 use crate::app_ui::localization::Localizer;
-use crate::app_ui::panels::{ViewerPreviewSource, ViewerPreviewState};
+use crate::app_ui::panels::{
+    LayerCurveChannel, ViewerPreviewSource, ViewerPreviewState, SELECT_LAYER_CURVE_CHANNEL,
+};
 use crate::app_ui::pending_close_dialog::PendingCloseDialogAction;
 use crate::app_ui::playback_feedback::ViewerPlaybackFeedback;
 use crate::app_ui::preferences_store::{
@@ -1554,6 +1557,9 @@ impl AppUiHost {
             Some(&window_preview_snapshot),
             Some(self.waveform_service.source()),
         );
+        if self.root.needs_title_font_catalog() {
+            self.preview_service.request_title_font_catalog();
+        }
     }
 
     pub fn has_transient_interaction(&self) -> bool {
@@ -1737,8 +1743,16 @@ impl AppUiHost {
             &mut self.app_state.borrow_mut(),
             self.preview_service.as_ref(),
         );
+        if self.root.needs_title_font_catalog() {
+            self.preview_service.request_title_font_catalog();
+        }
+        let title_catalog_changed =
+            self.root.set_title_font_catalog(self.preview_service.title_font_catalog());
+        let cache_preferences_changed = self.refresh_cache_preferences(false);
         let native_question_changed = self.poll_native_visual_questions();
         let waveform_changed = self.waveform_service.poll_finished();
+        let audio_notice_changed =
+            self.root.refresh_audio_playback_notice(&self.app_state.borrow());
         let transport_model_changed = preview_outcome.transport_change;
         if transport_model_changed {
             self.refresh_transport_state_without_preview();
@@ -1746,7 +1760,8 @@ impl AppUiHost {
         if preview_outcome.visible_change {
             self.preview_dirty.set(true);
         }
-        let full_model_changed = resource_inspection_changed
+        let full_model_changed = title_catalog_changed
+            || resource_inspection_changed
             || extension_changed
             || publication.is_some()
             || clap_port_presets_changed
@@ -1766,7 +1781,10 @@ impl AppUiHost {
             || waveform_changed;
         let mut outcome =
             AppUiBackgroundTaskPollOutcome::from_changes(full_model_changed, preview_outcome);
-        outcome.repaint_required |= audio_devices_changed || native_question_changed;
+        outcome.repaint_required |= audio_devices_changed
+            || audio_notice_changed
+            || native_question_changed
+            || cache_preferences_changed;
         outcome.repaint_required |= self.openfx_overlay_selection.is_some()
             && self.preview_service.has_viewer_overlay_draw();
         outcome.repaint_required |= self.parametric_backgrounds.poll();
@@ -1982,11 +2000,11 @@ impl AppUiHost {
             // a new frame target/deadline; otherwise callback age can mint an
             // unnecessarily expired demand that a fresh observation is not
             // allowed to extend.
-            let previous_frame = state.current_frame();
+            let previous_frame = state.viewer_frame();
             let previous_demand = state.pending_playback_frame_demand_identity();
             let was_playing = state.is_playing();
             let audio_result = state.pump_audio_output();
-            let frame_after_audio = state.current_frame();
+            let frame_after_audio = state.viewer_frame();
             // The pump can reanchor the mapping at its newly captured device
             // point. Sample the tick after that operation, never before it.
             let observed_at = Instant::now().max(observed_at);
@@ -1994,7 +2012,7 @@ impl AppUiHost {
             // Audio observations can already advance the Engine before tick
             // captures its own previous frame. Observe the whole owner turn,
             // otherwise those authoritative frame changes never repaint.
-            let crossed_frame = state.current_frame() != previous_frame;
+            let crossed_frame = state.viewer_frame() != previous_frame;
             let pending_demand = state.pending_playback_frame_demand_identity();
             let replaced_demand =
                 pending_demand.is_some_and(|demand| Some(demand) != previous_demand);
@@ -2006,7 +2024,7 @@ impl AppUiHost {
                 tracing::trace!(
                     previous_frame,
                     frame_after_audio,
-                    current_frame = state.current_frame(),
+                    current_frame = state.viewer_frame(),
                     tick_frames_advanced = advance.frames_advanced,
                     "Window observed Playback frame change across audio pump and tick"
                 );
@@ -2172,7 +2190,23 @@ impl AppUiHost {
                 needs_layout = true;
                 continue;
             }
+            if self.take_cache_preferences_action(&action, platform) {
+                needs_layout = true;
+                continue;
+            }
             if self.take_preferences_update(&action, bounds) {
+                needs_layout = true;
+                continue;
+            }
+            if let Action::Custom { namespace, name, payload } = &action
+                && namespace == APP_SHELL_NAMESPACE
+                && name == SELECT_LAYER_CURVE_CHANNEL
+            {
+                match serde_json::from_value::<LayerCurveChannel>(payload.clone()) {
+                    Ok(channel) if self.root.set_layer_curve_channel(channel) => self.mark_dirty(),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "invalid Layer curve channel selection"),
+                }
                 needs_layout = true;
                 continue;
             }
@@ -2289,6 +2323,7 @@ impl AppUiHost {
             }
 
             let workspace_before = self.root.workspace_preset();
+            let cache_page_before = self.root.cache_preferences_open();
             let current_project_path =
                 self.app_state.borrow().current_project_path().map(std::path::Path::to_path_buf);
             let action = match self.root.try_handle_shell_action(
@@ -2302,6 +2337,9 @@ impl AppUiHost {
                 }
                 Ok(None) => {
                     self.persist_root_workspace_change(workspace_before);
+                    if !cache_page_before && self.root.cache_preferences_open() {
+                        self.refresh_cache_preferences(true);
+                    }
                     // Shell actions can mount a previously closed extension
                     // without rebuilding the authoring models.
                     self.root.refresh_extension_cursor(&self.app_state.borrow(), true);
@@ -2359,6 +2397,7 @@ impl AppUiHost {
                 .authoring
                 .as_ref()
                 .map(mondrian_editor_state::AuthoringSession::author_generation);
+            let source_before = self.app_state.borrow().source_monitor_id();
             let lightweight_transport_refresh =
                 action_prefers_transport_refresh_without_preview(&action);
             use super::extensions::macro_recording::{GestureEvent, Intent, RecordedEdit};
@@ -2417,7 +2456,9 @@ impl AppUiHost {
             }
             let transport_intent = self.app_state.borrow().preview_transport_intent();
             self.preview_service.synchronize_transport_intent(transport_intent);
-            if lightweight_transport_refresh {
+            if lightweight_transport_refresh
+                && source_before == self.app_state.borrow().source_monitor_id()
+            {
                 self.refresh_transport_intent_without_preview();
             } else if !parameter_gesture
                 || ends_parameter_gesture
@@ -2543,6 +2584,7 @@ impl AppUiHost {
         }
         if self.root.sync_custom_workspace_layout_from_dock()
             || self.preferences.floating_tools != self.root.floating_layouts()
+            || &self.preferences.named_workspaces != self.root.named_workspaces()
         {
             self.persist_workspace_preferences_from_root();
         }
@@ -2554,6 +2596,7 @@ impl AppUiHost {
             || self.preferences.floating_tools != self.root.floating_layouts()
             || self.preferences.custom_workspace_layout
                 != self.root.custom_workspace_layout().cloned()
+            || &self.preferences.named_workspaces != self.root.named_workspaces()
         {
             self.persist_workspace_preferences_from_root();
         }
@@ -2562,16 +2605,19 @@ impl AppUiHost {
     fn persist_workspace_preferences_from_root(&mut self) {
         let preset = self.root.workspace_preset();
         let custom_workspace_layout = self.root.custom_workspace_layout().cloned();
+        let named_workspaces = self.root.named_workspaces().clone();
         let floating_tools = self.root.floating_layouts();
         if self.preferences.workspace_preset == preset
             && self.preferences.floating_tools == floating_tools
             && self.preferences.custom_workspace_layout == custom_workspace_layout
+            && self.preferences.named_workspaces == named_workspaces
         {
             return;
         }
         self.preferences.workspace_preset = preset;
         self.preferences.floating_tools = floating_tools;
         self.preferences.custom_workspace_layout = custom_workspace_layout;
+        self.preferences.named_workspaces = named_workspaces;
         if let Err(err) = persist_app_ui_preferences_to(&self.preferences_path, &self.preferences) {
             tracing::warn!("failed to persist app UI workspace preference: {err}");
             self.app_state.borrow_mut().set_status_hint(
@@ -2659,7 +2705,14 @@ impl AppUiHost {
     }
 
     fn dispatch_settled_editor_action(&mut self, action: Action) -> mondrian_core::Result<()> {
-        let installed_plugin = match ProductAction::decode_external(&action) {
+        let product_action = ProductAction::decode_external(&action);
+        let refresh_recovery_after_failure = matches!(
+            &product_action,
+            Ok(Some(ProductAction::Project(
+                ProjectProductAction::RecoverFromAutosave(_)
+            )))
+        );
+        let installed_plugin = match product_action {
             Ok(Some(ProductAction::Audio(AudioProductAction::InstallClapLibrary(payload)))) => {
                 Some(NativeAudioPluginSelection {
                     format: NativeAudioPluginFormat::Clap,
@@ -2674,7 +2727,6 @@ impl AppUiHost {
             }
             _ => None,
         };
-        let refresh_recovery_after_failure = is_recovery_project_action(&action);
         let previous_project_path =
             self.app_state.borrow().current_project_path().map(std::path::Path::to_path_buf);
         let previous_publication = self.app_state.borrow().status_publication_id();
@@ -2758,6 +2810,97 @@ impl AppUiHost {
         ));
     }
 
+    fn cache_policy_path(&self) -> std::io::Result<std::path::PathBuf> {
+        self.preferences_path
+            .parent()
+            .and_then(crate::app::preview_cache_policy::policy_path_in)
+            .ok_or_else(|| std::io::Error::other("no absolute preferences directory available"))
+    }
+
+    fn refresh_cache_preferences(&mut self, reload_saved: bool) -> bool {
+        if !self.root.cache_preferences_open() {
+            return false;
+        }
+        let mut model = self.root.cache_preferences_model();
+        if reload_saved || model.saved.is_none() {
+            model.saved = Some(
+                self.cache_policy_path()
+                    .and_then(|path| crate::app::preview_cache_policy::read_policy(&path))
+                    .map_err(|error| error.to_string()),
+            );
+            model.error = None;
+        }
+        model.runtime = self.preview_service.preview_cache_status();
+        self.root.set_cache_preferences_model(model)
+    }
+
+    fn take_cache_preferences_action(
+        &mut self,
+        action: &Action,
+        platform: &dyn mondrian_platform::PlatformService,
+    ) -> bool {
+        use crate::app::preview_cache_policy::{
+            read_policy, update_policy, PreviewCachePolicyChange,
+        };
+        use crate::app::ui_actions::{
+            PreviewCachePreferencesAction, APP_SHELL_PREVIEW_CACHE_PREFERENCES,
+        };
+        let Action::Custom { namespace, name, payload } = action else {
+            return false;
+        };
+        if namespace != APP_SHELL_NAMESPACE || name != APP_SHELL_PREVIEW_CACHE_PREFERENCES {
+            return false;
+        }
+        if !self.root.cache_preferences_open() {
+            return true;
+        }
+        let mut model = self.root.cache_preferences_model();
+        model.error = None;
+        let intent = serde_json::from_value::<PreviewCachePreferencesAction>(payload.clone());
+        let change = match intent {
+            Ok(PreviewCachePreferencesAction::Change(change)) => Some(change),
+            Ok(PreviewCachePreferencesAction::Clear) => {
+                self.preview_service.request_preview_cache_clear();
+                None
+            }
+            Ok(PreviewCachePreferencesAction::BrowseDirectory) => {
+                let locale =
+                    self.preferences.locale_preference.resolve(sys_locale::get_locale().as_deref());
+                let localizer =
+                    crate::app_ui::localization::Localizer::new(locale).expect("bundled UI locale");
+                match platform.open_folder_dialog(&localizer.text("preferences-cache-browse")) {
+                    Ok(mondrian_platform::FileDialogOutcome::Selected(path)) => {
+                        Some(PreviewCachePolicyChange::Directory(Some(path)))
+                    }
+                    Ok(mondrian_platform::FileDialogOutcome::Cancelled) => None,
+                    Err(error) => {
+                        model.error = Some(error.to_string());
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                model.error = Some(error.to_string());
+                None
+            }
+        };
+        if let Some(change) = change {
+            match self.cache_policy_path() {
+                Ok(path) => match update_policy(&path, change) {
+                    Ok(saved) => model.saved = Some(Ok(saved)),
+                    Err(error) => {
+                        model.error = Some(error.to_string());
+                        model.saved = Some(read_policy(&path).map_err(|error| error.to_string()));
+                    }
+                },
+                Err(error) => model.error = Some(error.to_string()),
+            }
+        }
+        model.runtime = self.preview_service.preview_cache_status();
+        self.root.set_cache_preferences_model(model);
+        true
+    }
+
     fn take_preferences_update(&mut self, action: &Action, bounds: Rect) -> bool {
         let Some(result) = parse_preferences_update(action) else {
             return false;
@@ -2776,6 +2919,9 @@ impl AppUiHost {
                         self.startup.set_locale(
                             payload.preference.resolve(sys_locale::get_locale().as_deref()),
                         );
+                    }
+                    PreferencesUpdate::InspectorScaleLinked(linked) => {
+                        self.preferences.inspector_scale_linked = linked;
                     }
                     PreferencesUpdate::WaveformDisplay(payload) => {
                         self.preferences.waveform_display = payload.mode;
@@ -3288,7 +3434,20 @@ fn action_prefers_transport_refresh_without_preview(action: &Action) -> bool {
             | Action::StepBack
             | Action::GoToStart
             | Action::GoToEnd
-    )
+    ) || (matches!(action, Action::Custom { namespace, name, .. }
+        if namespace == crate::app::product_action::VIEWER_NAMESPACE && name == crate::app::product_action::VIEWER_CONTROL_SOURCE)
+        && matches!(
+            ProductAction::decode_external(action),
+            Ok(Some(ProductAction::Viewer(crate::app::product_action::ViewerProductAction::ControlSource(payload))))
+                if matches!(payload.command,
+                    crate::app::product_action::ViewerSourceCommand::Seek { .. }
+                    | crate::app::product_action::ViewerSourceCommand::Scrub { .. }
+                    | crate::app::product_action::ViewerSourceCommand::StepBack
+                    | crate::app::product_action::ViewerSourceCommand::StepForward
+                    | crate::app::product_action::ViewerSourceCommand::JumpStart
+                    | crate::app::product_action::ViewerSourceCommand::JumpEnd
+                    | crate::app::product_action::ViewerSourceCommand::TogglePlayback)
+        ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3341,16 +3500,7 @@ fn is_startup_project_action(action: &Action) -> bool {
         Action::Custom { namespace, name, .. }
             if namespace == APP_SHELL_NAMESPACE
                 && (name == APP_SHELL_OPEN_PROJECT_DIALOG
-                    || name == APP_SHELL_OPEN_RECENT_PROJECT
-                    || name == APP_SHELL_RECOVER_PROJECT)
-    )
-}
-
-fn is_recovery_project_action(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::Custom { namespace, name, .. }
-            if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_RECOVER_PROJECT
+                    || name == APP_SHELL_OPEN_RECENT_PROJECT)
     )
 }
 
@@ -3487,6 +3637,7 @@ enum PreferencesUpdate {
     Theme(PreferencesThemePayload),
     Locale(PreferencesLocalePayload),
     WaveformDisplay(PreferencesWaveformDisplayPayload),
+    InspectorScaleLinked(bool),
     ViewerBackground(PreferencesViewerBackgroundPayload),
     VideoScopes(ScopesSettingsPayload),
     AudioOutputDevice(PreferencesAudioOutputDevicePayload),
@@ -3511,6 +3662,15 @@ fn parse_preferences_update(
             if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_PREFERENCES_LOCALE_CHANGED =>
         {
             Some(serde_json::from_value(payload.clone()).map(PreferencesUpdate::Locale))
+        }
+        Action::Custom { namespace, name, payload }
+            if namespace == APP_SHELL_NAMESPACE
+                && name == APP_SHELL_INSPECTOR_SCALE_LINK_CHANGED =>
+        {
+            Some(
+                serde_json::from_value(payload.clone())
+                    .map(PreferencesUpdate::InspectorScaleLinked),
+            )
         }
         Action::Custom { namespace, name, payload }
             if namespace == APP_SHELL_NAMESPACE

@@ -326,7 +326,8 @@ fn isolated_service() -> AssetThumbnailService {
     }
 }
 
-fn service_with_result_transport() -> (AssetThumbnailService, mpsc::SyncSender<ThumbnailResult>) {
+fn service_with_result_transport() -> (AssetThumbnailService, mpsc::SyncSender<ThumbnailWorkResult>)
+{
     let (job_tx, _job_rx) = mpsc::sync_channel(1);
     let (result_tx, result_rx) = mpsc::sync_channel(4);
     (
@@ -342,7 +343,7 @@ fn service_with_result_transport() -> (AssetThumbnailService, mpsc::SyncSender<T
     )
 }
 
-fn service_with_job_transport() -> (AssetThumbnailService, mpsc::Receiver<ThumbnailJob>) {
+fn service_with_job_transport() -> (AssetThumbnailService, mpsc::Receiver<ThumbnailWork>) {
     let (job_tx, job_rx) = mpsc::sync_channel(2);
     let (_result_tx, result_rx) = mpsc::sync_channel(1);
     (
@@ -983,17 +984,160 @@ fn raster_resource_identity_includes_extent_source_revision_and_color_contract()
 }
 
 #[test]
+fn actual_source_observation_is_background_owned_and_reconciles_folder_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("video.mov");
+    std::fs::write(&path, b"real open-file identity").unwrap();
+    let asset = video_asset(path.clone());
+    let service = AssetThumbnailService::new();
+    // No color context is required: file facts also serve audio, offline
+    // assets and the media browser when thumbnail rendering is suspended.
+    assert_eq!(service.source_status(&asset), AssetFileStatus::Unobserved);
+    service.reconcile_file_sources(&[AssetSourceDemand {
+        asset: &asset,
+        proxy: AssetProxyRequest::NotRequested,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        service.poll_finished();
+        if let AssetFileStatus::Present(observed) = service.source_status(&asset) {
+            assert_eq!(observed, MediaFileFingerprint::capture(&path));
+            assert!(observed.authorizes_reuse());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    service.reconcile_file_sources(&[]);
+    std::fs::remove_file(&path).unwrap();
+    service.reconcile_file_sources(&[AssetSourceDemand {
+        asset: &asset,
+        proxy: AssetProxyRequest::NotRequested,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        service.poll_finished();
+        if service.source_status(&asset) == AssetFileStatus::Missing {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(service.diagnostics().source_observations_pending, 0);
+    assert!(service
+        .shutdown_until(Instant::now() + Duration::from_secs(5))
+        .unwrap()
+        .all_resources_released());
+}
+
+#[test]
+fn proxy_readiness_rechecks_exact_publication_and_configuration() {
+    use mondrian_media::{DecodedVideoMatrix, ProxyColorContract, ProxyConfig, ProxyGenerator};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("source.mov");
+    std::fs::write(&path, b"source revision").unwrap();
+    let asset = video_asset(path);
+    let path = asset.file_path().unwrap().to_owned();
+    let config = ProxyConfig {
+        cache_dir: temp.path().join("proxies"),
+        ..ProxyConfig::default()
+    };
+    let color = ProxyColorContract::try_new(
+        0,
+        ColorSpace::Rec709,
+        8,
+        DecodedVideoRange::Limited,
+        DecodedVideoMatrix::Bt709,
+    )
+    .unwrap();
+    let generator = ProxyGenerator::new(config.clone());
+    let proxy_path = generator.proxy_path(&path, color).unwrap();
+    let manifest_path = ProxyGenerator::manifest_path(&proxy_path);
+    let demand = |config, terminal_sequence| AssetSourceDemand {
+        asset: &asset,
+        proxy: AssetProxyRequest::Check { config: Arc::new(config), color, terminal_sequence },
+    };
+    let service = AssetThumbnailService::new();
+    let wait_for = |expected: AssetProxyStatus| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            service.poll_finished();
+            if service.proxy_status(&asset) == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?}, observed {:?}",
+                service.proxy_status(&asset)
+            );
+            std::thread::yield_now();
+        }
+    };
+    service.reconcile_file_sources(&[demand(config.clone(), 0)]);
+    wait_for(AssetProxyStatus::Missing);
+
+    // A sidecar-less artifact is never Ready. This fixture checks the same
+    // manifest admission as playback; actual transcoding is covered by the
+    // golden proxy/original/relink acceptance path.
+    std::fs::create_dir_all(proxy_path.parent().unwrap()).unwrap();
+    std::fs::write(&proxy_path, b"manifest-admission fixture").unwrap();
+    service.reconcile_file_sources(&[demand(config.clone(), 1)]);
+    wait_for(AssetProxyStatus::Stale);
+    let manifest = generator.expected_manifest(&path, color).unwrap();
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    service.reconcile_file_sources(&[demand(config.clone(), 2)]);
+    wait_for(AssetProxyStatus::Ready);
+
+    let other = ProxyConfig {
+        cache_dir: temp.path().join("other"),
+        ..config.clone()
+    };
+    service.reconcile_file_sources(&[demand(other, 2)]);
+    wait_for(AssetProxyStatus::Missing);
+    service.reconcile_file_sources(&[demand(config.clone(), 2)]);
+    wait_for(AssetProxyStatus::Ready);
+    std::fs::write(&path, b"changed source revision and size").unwrap();
+    service.reconcile_file_sources(&[demand(config, 3)]);
+    wait_for(AssetProxyStatus::Stale);
+    service.reconcile_file_sources(&[AssetSourceDemand {
+        asset: &asset,
+        proxy: AssetProxyRequest::NotRequested,
+    }]);
+    assert_eq!(service.proxy_status(&asset), AssetProxyStatus::NotRequested);
+    assert!(service
+        .shutdown_until(Instant::now() + Duration::from_secs(5))
+        .unwrap()
+        .all_resources_released());
+}
+
+#[test]
 fn missing_source_failure_is_deduplicated_and_terminal() {
     let service = AssetThumbnailService::new();
     service.set_color_context(Some(color_context()));
     let asset = missing_video_asset();
     assert!(matches!(
         service.thumbnail_for_asset(&asset),
-        ThumbnailLookupState::Failed(ThumbnailFailure {
-            reason: ThumbnailFailureReason::MissingSourceFile,
-            ..
-        })
+        ThumbnailLookupState::Loading
     ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        service.poll_finished();
+        match service.thumbnail_for_asset(&asset) {
+            ThumbnailLookupState::Failed(ThumbnailFailure {
+                reason: ThumbnailFailureReason::MissingSourceFile,
+                ..
+            }) => break,
+            ThumbnailLookupState::Loading => {
+                assert!(
+                    Instant::now() < deadline,
+                    "missing-file observation timed out"
+                );
+                std::thread::yield_now();
+            }
+            other => panic!("unexpected thumbnail state: {other:?}"),
+        }
+    }
     let _ = service.thumbnail_for_asset(&asset);
 
     let diagnostics = service.diagnostics();
@@ -1014,6 +1158,11 @@ fn disconnected_worker_fails_without_leaving_pending_state() {
     std::fs::write(&path, b"fixture").expect("write thumbnail fixture");
     let asset = video_asset(path.clone());
 
+    assert!(matches!(
+        service.thumbnail_for_asset(&asset),
+        ThumbnailLookupState::Loading
+    ));
+    assert!(service.poll_finished());
     assert!(matches!(
         service.thumbnail_for_asset(&asset),
         ThumbnailLookupState::Failed(ThumbnailFailure {
@@ -1165,20 +1314,20 @@ fn completion_poll_obeys_count_and_time_budgets() {
     mark_pending(&service, &first, 1);
     mark_pending(&service, &second, 1);
     results
-        .send(ThumbnailResult {
+        .send(ThumbnailWorkResult::Decode(Box::new(ThumbnailResult {
             key: first,
             generation: 1,
             result: Ok(frame(10)),
             elapsed: Duration::ZERO,
-        })
+        })))
         .expect("first result transport");
     results
-        .send(ThumbnailResult {
+        .send(ThumbnailWorkResult::Decode(Box::new(ThumbnailResult {
             key: second,
             generation: 1,
             result: Ok(frame(11)),
             elapsed: Duration::ZERO,
-        })
+        })))
         .expect("second result transport");
 
     assert!(service.poll_finished_with_budget(8, Duration::ZERO));
@@ -1200,7 +1349,7 @@ fn completion_poll_keeps_pumping_after_a_canceled_result_exhausts_time_budget() 
     mark_pending(&service, &canceled, 1);
     mark_pending(&service, &ready, 1);
     results
-        .send(ThumbnailResult {
+        .send(ThumbnailWorkResult::Decode(Box::new(ThumbnailResult {
             key: canceled,
             generation: 1,
             result: Err(ThumbnailFailure::new(
@@ -1208,15 +1357,15 @@ fn completion_poll_keeps_pumping_after_a_canceled_result_exhausts_time_budget() 
                 "test cancellation",
             )),
             elapsed: Duration::ZERO,
-        })
+        })))
         .expect("canceled result transport");
     results
-        .send(ThumbnailResult {
+        .send(ThumbnailWorkResult::Decode(Box::new(ThumbnailResult {
             key: ready,
             generation: 1,
             result: Ok(frame(13)),
             elapsed: Duration::ZERO,
-        })
+        })))
         .expect("ready result transport");
 
     assert!(service.poll_finished_with_budget(8, Duration::ZERO));
@@ -1232,7 +1381,7 @@ fn failed_completion_requests_refresh_and_retains_structured_failure() {
     let asset_id = request.asset_id;
     mark_pending(&service, &request, 1);
     results
-        .send(ThumbnailResult {
+        .send(ThumbnailWorkResult::Decode(Box::new(ThumbnailResult {
             key: request,
             generation: 1,
             result: Err(ThumbnailFailure::new(
@@ -1240,7 +1389,7 @@ fn failed_completion_requests_refresh_and_retains_structured_failure() {
                 "test transform failure",
             )),
             elapsed: Duration::ZERO,
-        })
+        })))
         .expect("failed result transport");
 
     assert!(service.poll_finished_with_budget(1, Duration::from_secs(1)));

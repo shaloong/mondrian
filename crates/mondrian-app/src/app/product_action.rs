@@ -49,6 +49,8 @@ pub const TIMELINE_SELECT_CLIP: &str = "select_clip";
 pub const TIMELINE_MOVE_CLIP: &str = "move_clip";
 /// External action name for trimming one or more Timeline Clips.
 pub const TIMELINE_TRIM_CLIPS: &str = "trim_clips";
+/// Commit one stable-operand timeline precision gesture.
+pub const TIMELINE_PRECISION_EDIT: &str = "precision_edit";
 /// External action name for seeking the active Timeline.
 pub const TIMELINE_SEEK: &str = "seek";
 /// External action name for setting one exact active-Sequence In/Out point.
@@ -109,6 +111,8 @@ pub const VIEWER_NAMESPACE: &str = "ui.viewer";
 
 /// External action name for changing the active Sequence preview scale.
 pub const VIEWER_SET_PREVIEW_RESOLUTION_SCALE: &str = "set_preview_resolution_scale";
+pub const VIEWER_OPEN_SOURCE: &str = "open_source";
+pub const VIEWER_CONTROL_SOURCE: &str = "control_source";
 /// External custom-action namespace for Clip authoring operations.
 pub const CLIP_NAMESPACE: &str = "ui.clip";
 
@@ -129,6 +133,8 @@ pub const CLIP_WRITE_PARAMETER_BATCH: &str = "write_parameter_batch";
 pub(crate) const MAX_ATOMIC_PARAMETER_WRITES: usize = 32;
 /// External action name for editing one numeric Clip curve by stable identity.
 pub const CLIP_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
+/// Toggle one complete intrinsic property key at current author time.
+pub const CLIP_TOGGLE_CURRENT_KEY: &str = "toggle_current_key";
 /// Clipboard command for one exact Clip-contained curve.
 pub const CLIP_CURVE_CLIPBOARD: &str = "curve_clipboard";
 
@@ -177,6 +183,7 @@ pub const EXPORT_ENQUEUE: &str = "enqueue";
 pub const EXPORT_ENQUEUE_DRAFT: &str = "enqueue_draft";
 /// External action name for requesting cancellation of one Export attempt.
 pub const EXPORT_CANCEL: &str = "cancel";
+pub const EXPORT_RETRY: &str = "retry";
 /// External action name for clearing bounded terminal Export evidence.
 pub const EXPORT_CLEAR_TERMINAL_HISTORY: &str = "clear_terminal_history";
 
@@ -296,6 +303,7 @@ pub const ASSET_RENAME: &str = "rename";
 pub const ASSET_RENAME_FOLDER: &str = "rename_folder";
 /// External action name for changing one Asset's proxy preference.
 pub const ASSET_SET_PROXY_MODE: &str = "set_proxy_mode";
+pub const ASSET_RETRY_PROXY: &str = "retry_proxy";
 /// External action name for retiring Assets and deleting Library folders atomically.
 pub const ASSET_REMOVE_ENTRIES: &str = "remove_entries";
 /// External action name for moving Assets and folders atomically.
@@ -364,6 +372,8 @@ pub enum AssetProductAction {
     RenameFolder(AssetRenameFolderPayload),
     /// Change one video Asset's proxy preference.
     SetProxyMode(AssetSetProxyModePayload),
+    /// Explicitly retry generation for an existing proxy-mode video Asset.
+    RetryProxy(AssetTargetPayload),
     /// Atomically retire visible Asset memberships and delete Library folders.
     RemoveEntries(Box<AssetLibrarySelectionPayload>),
     /// Atomically move Asset memberships and folders to one destination.
@@ -417,6 +427,8 @@ pub enum ExportProductAction {
     EnqueueDraft,
     /// Request cancellation for one retained Export attempt.
     Cancel(JobId),
+    /// Retry a reversible terminal attempt with its immutable input.
+    Retry(ExportRetryPayload),
     /// Remove all retained terminal Export evidence.
     ClearTerminalHistory,
 }
@@ -489,6 +501,8 @@ pub enum ClipProductAction {
     WriteParameterBatch(Vec<ClipWriteParameterValuesPayload>),
     /// Insert, edit, or remove one complete numeric key by stable identity.
     EditNumericCurve(Box<ClipEditNumericCurvePayload>),
+    /// Toggle one complete scalar or vector intrinsic key at the current author time.
+    ToggleCurrentKey(ClipParameterTargetPayload),
     /// Copy or paste keys using the explicit focused curve target.
     CurveClipboard(Box<ClipCurveClipboardPayload>),
 }
@@ -498,6 +512,51 @@ pub enum ClipProductAction {
 pub enum ViewerProductAction {
     /// Change the active Sequence's authored preview resolution scale.
     SetPreviewResolutionScale(ViewerSetPreviewResolutionScalePayload),
+    /// Open a transient source monitor for a file Asset.
+    OpenSource(AssetTargetPayload),
+    /// Control the exact currently displayed source session.
+    ControlSource(ViewerSourceControlPayload),
+}
+
+/// Inspection commands addressed to a particular derived source graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerSourceCommand {
+    ReturnProgram,
+    TogglePlayback,
+    Insert,
+    Overwrite,
+    Seek {
+        frame: i64,
+    },
+    Scrub {
+        gesture: mondrian_core::AuthoringGestureId,
+        phase: ViewerSourceScrubPhase,
+    },
+    StepBack,
+    StepForward,
+    JumpStart,
+    JumpEnd,
+    MarkIn,
+    MarkOut,
+    ClearMarks,
+}
+
+/// Input interaction boundaries for a transient frame seek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerSourceScrubPhase {
+    Begin { frame: i64 },
+    Update { frame: i64 },
+    Finish { frame: i64 },
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerSourceControlPayload {
+    pub source_id: SequenceId,
+    pub command: ViewerSourceCommand,
 }
 
 /// Closed Sequence audio authoring operations.
@@ -554,6 +613,8 @@ pub enum TimelineProductAction {
     MoveClip(TimelineMoveClipPayload),
     /// Trim one or more Clip edges through one App-owned edit transaction.
     TrimClips(TimelineTrimClipsPayload),
+    /// Apply one explicit Roll, Slip, or Slide gesture.
+    PrecisionEdit(TimelinePrecisionEditPayload),
     /// Seek the active Timeline through the transport Interface.
     Seek(TimelineSeekPayload),
     /// Set one exact In/Out point in the active Sequence author domain.
@@ -591,8 +652,18 @@ pub enum TimelineSelectionEdit {
         /// Selected edge; Out is interpreted as the playhead's exclusive frame.
         edge: TimelineTrimPayloadEdge,
     },
-    /// Roll the cut adjacent to the sole selected Clip to the playhead.
+    /// Roll the cut adjacent to the primary selected Clip and its linked endpoints.
     RollCutToPlayhead,
+    /// Shift selected source windows by a signed number of Sequence frame durations.
+    SlipClipsByFrames {
+        /// Signed displacement on the active Sequence's frame grid.
+        delta_frames: i64,
+    },
+    /// Slide the selected adjacent placements with their outer cut edges.
+    SlideClipsByFrames {
+        /// Signed displacement on the active Sequence's frame grid.
+        delta_frames: i64,
+    },
     /// Change whether every selected Clip participates in execution.
     SetClipsEnabled {
         /// Requested enabled state for the complete selection.
@@ -716,6 +787,9 @@ impl ProductAction {
                     TIMELINE_TRIM_CLIPS => {
                         TimelineProductAction::TrimClips(decode_payload(namespace, name, payload)?)
                     }
+                    TIMELINE_PRECISION_EDIT => TimelineProductAction::PrecisionEdit(
+                        decode_payload(namespace, name, payload)?,
+                    ),
                     TIMELINE_SEEK => {
                         TimelineProductAction::Seek(decode_payload(namespace, name, payload)?)
                     }
@@ -949,6 +1023,9 @@ impl ProductAction {
                 ASSET_SET_PROXY_MODE => Ok(Some(Self::Asset(AssetProductAction::SetProxyMode(
                     decode_payload(namespace, name, payload)?,
                 )))),
+                ASSET_RETRY_PROXY => Ok(Some(Self::Asset(AssetProductAction::RetryProxy(
+                    decode_payload(namespace, name, payload)?,
+                )))),
                 ASSET_REMOVE_ENTRIES => Ok(Some(Self::Asset(AssetProductAction::RemoveEntries(
                     Box::new(decode_payload(namespace, name, payload)?),
                 )))),
@@ -958,6 +1035,12 @@ impl ProductAction {
                 _ => Ok(None),
             },
             VIEWER_NAMESPACE => match name.as_str() {
+                VIEWER_OPEN_SOURCE => Ok(Some(Self::Viewer(ViewerProductAction::OpenSource(
+                    decode_payload(namespace, name, payload)?,
+                )))),
+                VIEWER_CONTROL_SOURCE => Ok(Some(Self::Viewer(
+                    ViewerProductAction::ControlSource(decode_payload(namespace, name, payload)?),
+                ))),
                 VIEWER_SET_PREVIEW_RESOLUTION_SCALE => Ok(Some(Self::Viewer(
                     ViewerProductAction::SetPreviewResolutionScale(decode_payload(
                         namespace, name, payload,
@@ -994,6 +1077,9 @@ impl ProductAction {
                 CLIP_CURVE_CLIPBOARD => Ok(Some(Self::Clip(ClipProductAction::CurveClipboard(
                     Box::new(decode_payload(namespace, name, payload)?),
                 )))),
+                CLIP_TOGGLE_CURRENT_KEY => Ok(Some(Self::Clip(
+                    ClipProductAction::ToggleCurrentKey(decode_payload(namespace, name, payload)?),
+                ))),
                 CLIP_EDIT_NUMERIC_CURVE => {
                     Ok(Some(Self::Clip(ClipProductAction::EditNumericCurve(
                         Box::new(decode_payload(namespace, name, payload)?),
@@ -1080,6 +1166,9 @@ impl ProductAction {
                         target.job_id,
                     ))))
                 }
+                EXPORT_RETRY => Ok(Some(Self::Export(ExportProductAction::Retry(
+                    decode_payload(namespace, name, payload)?,
+                )))),
                 EXPORT_CLEAR_TERMINAL_HISTORY => {
                     decode_payload::<()>(namespace, name, payload)?;
                     Ok(Some(Self::Export(
@@ -1353,6 +1442,11 @@ impl ProductAction {
                 ASSET_SET_PROXY_MODE,
                 serde_json::json!(payload),
             ),
+            Self::Asset(AssetProductAction::RetryProxy(payload)) => (
+                ASSET_NAMESPACE,
+                ASSET_RETRY_PROXY,
+                serde_json::json!(payload),
+            ),
             Self::Asset(AssetProductAction::RemoveEntries(payload)) => (
                 ASSET_NAMESPACE,
                 ASSET_REMOVE_ENTRIES,
@@ -1379,6 +1473,11 @@ impl ProductAction {
             Self::Timeline(TimelineProductAction::TrimClips(payload)) => (
                 TIMELINE_NAMESPACE,
                 TIMELINE_TRIM_CLIPS,
+                serde_json::json!(payload),
+            ),
+            Self::Timeline(TimelineProductAction::PrecisionEdit(payload)) => (
+                TIMELINE_NAMESPACE,
+                TIMELINE_PRECISION_EDIT,
                 serde_json::json!(payload),
             ),
             Self::Timeline(TimelineProductAction::Seek(payload)) => (
@@ -1547,6 +1646,16 @@ impl ProductAction {
                 AUDIO_EDIT_ROUTING,
                 serde_json::json!(request),
             ),
+            Self::Viewer(ViewerProductAction::OpenSource(payload)) => (
+                VIEWER_NAMESPACE,
+                VIEWER_OPEN_SOURCE,
+                serde_json::json!(payload),
+            ),
+            Self::Viewer(ViewerProductAction::ControlSource(payload)) => (
+                VIEWER_NAMESPACE,
+                VIEWER_CONTROL_SOURCE,
+                serde_json::json!(payload),
+            ),
             Self::Viewer(ViewerProductAction::SetPreviewResolutionScale(payload)) => (
                 VIEWER_NAMESPACE,
                 VIEWER_SET_PREVIEW_RESOLUTION_SCALE,
@@ -1584,6 +1693,11 @@ impl ProductAction {
             Self::Clip(ClipProductAction::CurveClipboard(payload)) => (
                 CLIP_NAMESPACE,
                 CLIP_CURVE_CLIPBOARD,
+                serde_json::json!(payload),
+            ),
+            Self::Clip(ClipProductAction::ToggleCurrentKey(payload)) => (
+                CLIP_NAMESPACE,
+                CLIP_TOGGLE_CURRENT_KEY,
                 serde_json::json!(payload),
             ),
             Self::Clip(ClipProductAction::EditNumericCurve(payload)) => (
@@ -1670,6 +1784,9 @@ impl ProductAction {
                 EXPORT_CANCEL,
                 serde_json::json!(ExportCancelWirePayload { job_id }),
             ),
+            Self::Export(ExportProductAction::Retry(payload)) => {
+                (EXPORT_NAMESPACE, EXPORT_RETRY, serde_json::json!(payload))
+            }
             Self::Export(ExportProductAction::ClearTerminalHistory) => (
                 EXPORT_NAMESPACE,
                 EXPORT_CLEAR_TERMINAL_HISTORY,
@@ -2182,6 +2299,72 @@ pub enum TimelineTrimPayloadEdge {
     Out,
 }
 
+/// Authoring identity captured by an interactive Timeline projection.
+/// A replacement project or intervening author transaction invalidates the gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineEditScope {
+    /// Owning open authoring lifetime.
+    pub session_id: mondrian_editor_state::AuthoringSessionId,
+    /// Sequence addressed by the interaction.
+    pub sequence_id: SequenceId,
+    /// Author generation at capture.
+    pub author_generation: u64,
+}
+
+impl TimelineEditScope {
+    pub(crate) fn capture(state: &super::AppState) -> Option<Self> {
+        Some(Self {
+            session_id: state.authoring_session_id()?,
+            sequence_id: state.active_sequence_id()?,
+            author_generation: state.project_author_generation(),
+        })
+    }
+
+    pub(crate) fn current(self, state: &super::AppState) -> bool {
+        !state.project_lifecycle_blocks_actions() && Self::capture(state) == Some(self)
+    }
+}
+
+/// Explicitly scoped precision edit; time coordinates retain their input grid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePrecisionEditPayload {
+    /// Authoring projection that supplied the stable operands.
+    pub scope: TimelineEditScope,
+    /// Captured edit and requested coordinate.
+    pub edit: TimelinePrecisionEdit,
+}
+
+/// Pointer-captured operands for the same canonical precision edit operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimelinePrecisionEdit {
+    /// Roll the fixed edge to an absolute position.
+    Roll {
+        /// Clip owning the captured edge.
+        clip_id: ClipId,
+        /// Captured In or Out edge, held constant for the full gesture.
+        edge: TimelineTrimPayloadEdge,
+        /// Requested cut position.
+        position: FramePosition,
+    },
+    /// Shift source windows without moving placements.
+    Slip {
+        /// Captured Clip identities.
+        clip_ids: Vec<ClipId>,
+        /// Signed displacement with the original frame grid.
+        delta: FramePosition,
+    },
+    /// Move placements together with their adjacent cut edges.
+    Slide {
+        /// Captured Clip identities.
+        clip_ids: Vec<ClipId>,
+        /// Signed displacement with the original frame grid.
+        delta: FramePosition,
+    },
+}
+
 /// Trim one or more Clip edges to one explicitly gridded position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2311,6 +2494,8 @@ enum TimelineSelectionEditWirePayload {
     UnlinkClips(EmptyProductActionPayload),
     TrimClipsToPlayhead(TimelineSelectionTrimWirePayload),
     RollCutToPlayhead(EmptyProductActionPayload),
+    SlipClipsByFrames(TimelineSelectionDeltaWirePayload),
+    SlideClipsByFrames(TimelineSelectionDeltaWirePayload),
     SetClipsEnabled(TimelineSelectionEnabledWirePayload),
 }
 
@@ -2322,6 +2507,12 @@ struct EmptyProductActionPayload {}
 #[serde(deny_unknown_fields)]
 struct TimelineSelectionTrimWirePayload {
     edge: TimelineTrimPayloadEdge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineSelectionDeltaWirePayload {
+    delta_frames: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2339,6 +2530,12 @@ impl From<TimelineSelectionEditWirePayload> for TimelineSelectionEdit {
                 Self::TrimClipsToPlayhead { edge: payload.edge }
             }
             TimelineSelectionEditWirePayload::RollCutToPlayhead(_) => Self::RollCutToPlayhead,
+            TimelineSelectionEditWirePayload::SlipClipsByFrames(payload) => {
+                Self::SlipClipsByFrames { delta_frames: payload.delta_frames }
+            }
+            TimelineSelectionEditWirePayload::SlideClipsByFrames(payload) => {
+                Self::SlideClipsByFrames { delta_frames: payload.delta_frames }
+            }
             TimelineSelectionEditWirePayload::SetClipsEnabled(payload) => {
                 Self::SetClipsEnabled { enabled: payload.enabled }
             }
@@ -2356,6 +2553,12 @@ impl From<TimelineSelectionEdit> for TimelineSelectionEditWirePayload {
             }
             TimelineSelectionEdit::RollCutToPlayhead => {
                 Self::RollCutToPlayhead(EmptyProductActionPayload {})
+            }
+            TimelineSelectionEdit::SlipClipsByFrames { delta_frames } => {
+                Self::SlipClipsByFrames(TimelineSelectionDeltaWirePayload { delta_frames })
+            }
+            TimelineSelectionEdit::SlideClipsByFrames { delta_frames } => {
+                Self::SlideClipsByFrames(TimelineSelectionDeltaWirePayload { delta_frames })
             }
             TimelineSelectionEdit::SetClipsEnabled { enabled } => {
                 Self::SetClipsEnabled(TimelineSelectionEnabledWirePayload { enabled })
@@ -2523,6 +2726,8 @@ pub enum ExportDraftEdit {
     Range(TimelineExportRange),
     /// Replace the user-entered output path without syntactic correction.
     OutputPath(String),
+    /// One-shot explicit replacement authority for the draft destination.
+    OutputPolicy(mondrian_export::preset::ExportOutputPolicy),
     /// Import one explicit canonical ANC JSON file into the immutable draft.
     ImportAncillary(PathBuf),
     /// Remove the current ANC attachment from future submissions.
@@ -2537,6 +2742,17 @@ pub enum ExportDraftEdit {
 #[serde(deny_unknown_fields)]
 struct ExportCancelWirePayload {
     job_id: JobId,
+}
+
+/// Retry an exact immutable export attempt, optionally at another new destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRetryPayload {
+    /// Retained reversible terminal attempt.
+    pub job_id: JobId,
+    /// Optional alternative create-only destination.
+    #[serde(default)]
+    pub output_path: Option<PathBuf>,
 }
 
 /// Machine-local OpenFX bundle and context explicitly selected for installation.
@@ -3111,8 +3327,21 @@ pub struct ClipCurveClipboardPayload {
     pub clip_id: ClipId,
     /// Exact property instance; no display path or parameter-name fallback.
     pub parameter: AnimationParameterAddress,
+    /// Focused graph channel, or a whole-property capture when absent.
+    #[serde(default)]
+    pub channel_index: Option<usize>,
     /// Complete selection capture or explicit target paste.
     pub operation: CurveClipboardOperation,
+}
+
+/// Stable intrinsic Clip parameter targeted by a current-time key command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipParameterTargetPayload {
+    /// Clip owning the property.
+    pub clip_id: ClipId,
+    /// Stable intrinsic parameter address.
+    pub parameter: AnimationParameterAddress,
 }
 
 /// Edit one Clip-owned numeric curve through stable author identity.
@@ -3123,6 +3352,9 @@ pub struct ClipEditNumericCurvePayload {
     pub clip_id: ClipId,
     /// Stable owner-local parameter instance and Definition identity.
     pub parameter: AnimationParameterAddress,
+    /// Declared numeric channel in the parameter definition.
+    #[serde(default)]
+    pub channel_index: usize,
     /// Incremental key edit; never a replacement curve or point index.
     pub edit: ClipCurveEditPayload,
 }
@@ -3235,9 +3467,20 @@ impl<'a> ProductActionAvailability<'a> {
             AssetProductAction::SetProxyMode(payload) => asset_record(payload.asset_id)
                 .is_some_and(|asset| {
                     matches!(asset.kind, mondrian_assets::AssetKind::Video)
+                        && (!payload.enabled
+                            || (self.state.project_settings().proxy_enabled
+                                && asset.file_path().is_some()))
                         && self.state.proxy_mode_assets().contains(&payload.asset_id)
                             != payload.enabled
                 }),
+            AssetProductAction::RetryProxy(payload) => {
+                asset_record(payload.asset_id).is_some_and(|asset| {
+                    matches!(asset.kind, mondrian_assets::AssetKind::Video)
+                        && asset.file_path().is_some()
+                        && self.state.project_settings().proxy_enabled
+                        && self.state.proxy_mode_assets().contains(&payload.asset_id)
+                })
+            }
             AssetProductAction::RemoveEntries(payload) => {
                 !payload.asset_ids.is_empty() || !payload.folder_ids.is_empty()
             }
@@ -3262,6 +3505,7 @@ impl<'a> ProductActionAvailability<'a> {
             TimelineProductAction::TrimClips(payload) => {
                 self.state.can_trim_clips_from_product_action(payload)
             }
+            TimelineProductAction::PrecisionEdit(payload) => self.state.can_precision_edit(payload),
             TimelineProductAction::Seek(payload) => {
                 self.state.can_seek_from_product_action(*payload)
             }
@@ -3368,6 +3612,7 @@ impl<'a> ProductActionAvailability<'a> {
                 self.state.visual_curve_clipboard_available(
                     super::AnimationOwner::VideoTransition(payload.transition_id),
                     &payload.parameter,
+                    None,
                     &payload.operation,
                 )
             }
@@ -3405,6 +3650,25 @@ impl<'a> ProductActionAvailability<'a> {
         };
         match action {
             ViewerProductAction::SetPreviewResolutionScale(_) => true,
+            ViewerProductAction::OpenSource(payload) => {
+                self.state.can_open_source_monitor(payload.asset_id)
+            }
+            ViewerProductAction::ControlSource(payload) => {
+                self.state.source_monitor_id() == Some(payload.source_id)
+                    && (self.state.source_transport_available()
+                        || payload.command == ViewerSourceCommand::ReturnProgram)
+                    && match payload.command {
+                        ViewerSourceCommand::Insert => self
+                            .state
+                            .source_edit_projection()
+                            .is_some_and(|projection| projection.insert_enabled),
+                        ViewerSourceCommand::Overwrite => self
+                            .state
+                            .source_edit_projection()
+                            .is_some_and(|projection| projection.overwrite_enabled),
+                        _ => true,
+                    }
+            }
         }
     }
 
@@ -3459,6 +3723,9 @@ impl<'a> ProductActionAvailability<'a> {
             ClipProductAction::WriteParameterBatch(batch) => {
                 self.state.clip_parameter_writes_would_change(batch).unwrap_or(false)
             }
+            ClipProductAction::ToggleCurrentKey(payload) => self
+                .state
+                .clip_current_key_toggle_available(payload.clip_id, &payload.parameter),
             ClipProductAction::EditNumericCurve(payload) => {
                 self.state.clip_numeric_curve_payload_would_change(payload).unwrap_or(false)
             }
@@ -3547,6 +3814,11 @@ impl<'a> ProductActionAvailability<'a> {
                 ExportDraftEdit::OutputPath(output_path) => {
                     self.state.export_draft.output_path != *output_path
                 }
+                ExportDraftEdit::OutputPolicy(policy) => {
+                    self.state.export_draft_output_policy() != *policy
+                        && (*policy == mondrian_export::preset::ExportOutputPolicy::CreateNew
+                            || self.state.can_replace_export_output())
+                }
                 ExportDraftEdit::ImportAncillary(path) => !path.as_os_str().is_empty(),
                 ExportDraftEdit::ClearAncillary => self.state.export_draft.ancillary.is_some(),
                 ExportDraftEdit::ImportRegulatoryPse(path) => !path.as_os_str().is_empty(),
@@ -3560,6 +3832,9 @@ impl<'a> ProductActionAvailability<'a> {
                     |sequence_id| self.state.sequence_by_id(sequence_id),
                 );
                 !request.output_path.as_os_str().is_empty()
+                    && (request.output_policy
+                        == mondrian_export::preset::ExportOutputPolicy::CreateNew
+                        || request.preset.supports_replace_existing())
                     && sequence.is_some_and(|sequence| {
                         mondrian_export::delivery::resolve_export_delivery(
                             &request.preset,
@@ -3571,6 +3846,10 @@ impl<'a> ProductActionAvailability<'a> {
             }
             ExportProductAction::EnqueueDraft => self.state.can_enqueue_export_draft(),
             ExportProductAction::Cancel(job_id) => self.state.render_queue.can_cancel(*job_id),
+            ExportProductAction::Retry(payload) => {
+                payload.output_path.as_ref().is_none_or(|path| !path.as_os_str().is_empty())
+                    && self.state.render_queue.can_retry(payload.job_id)
+            }
             ExportProductAction::ClearTerminalHistory => {
                 self.state.render_queue.has_terminal_history()
             }
@@ -3951,6 +4230,12 @@ mod tests {
                 TimelineSelectionEdit::RollCutToPlayhead,
             )),
             ProductAction::Timeline(TimelineProductAction::EditSelection(
+                TimelineSelectionEdit::SlipClipsByFrames { delta_frames: -1 },
+            )),
+            ProductAction::Timeline(TimelineProductAction::EditSelection(
+                TimelineSelectionEdit::SlideClipsByFrames { delta_frames: 2 },
+            )),
+            ProductAction::Timeline(TimelineProductAction::EditSelection(
                 TimelineSelectionEdit::SetClipsEnabled { enabled: false },
             )),
             ProductAction::Timeline(TimelineProductAction::CreateBasicTitle),
@@ -4272,6 +4557,9 @@ mod tests {
                 asset_id,
                 enabled: true,
             })),
+            ProductAction::Asset(AssetProductAction::RetryProxy(AssetTargetPayload {
+                asset_id,
+            })),
             ProductAction::Asset(AssetProductAction::RemoveEntries(Box::new(
                 AssetLibrarySelectionPayload {
                     asset_ids: vec![asset_id],
@@ -4474,6 +4762,7 @@ mod tests {
         ] {
             let expected = ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(
                 ClipCurveClipboardPayload {
+                    channel_index: None,
                     clip_id: ClipId::new(),
                     parameter: parameter.clone(),
                     operation,
@@ -4650,7 +4939,14 @@ mod tests {
                 },
             ))),
             ProductAction::Export(ExportProductAction::Cancel(job_id)),
+            ProductAction::Export(ExportProductAction::Retry(ExportRetryPayload {
+                job_id,
+                output_path: Some(PathBuf::from("retry.mp4")),
+            })),
             ProductAction::Export(ExportProductAction::EnqueueDraft),
+            ProductAction::Export(ExportProductAction::EditDraft(Box::new(
+                ExportDraftEdit::OutputPolicy(mondrian_export::preset::ExportOutputPolicy::OverwriteExisting),
+            ))),
             ProductAction::Export(ExportProductAction::EditDraft(Box::new(ExportDraftEdit::ImportAncillary(PathBuf::from("canonical.json"))))),
             ProductAction::Export(ExportProductAction::EditDraft(Box::new(ExportDraftEdit::ClearAncillary))),
             ProductAction::Export(ExportProductAction::EditDraft(Box::new(ExportDraftEdit::ImportRegulatoryPse(PathBuf::from("pse.json"))))),

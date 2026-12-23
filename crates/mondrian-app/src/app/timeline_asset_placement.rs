@@ -4,19 +4,20 @@
 //! coordinate. This Module resolves current Track media kind, lowers time once,
 //! prepares the current Asset binding, and owns status plus execution routing.
 
+use super::clip_source::{asset_audio_component_duration, asset_picture_duration};
 use super::media_import::MediaImportPreparedCandidate;
-use super::product_action::{
-    AssetTargetPayload, TimelineDropAssetPayload, TimelineDropFilePayload,
-};
+use super::product_action::{TimelineDropAssetPayload, TimelineDropFilePayload};
 use super::timeline_position::lower_exact_sequence_frame;
-use super::{resolve_track_conflicts, Clip};
-use super::{AppState, DraggingAsset};
+use super::AppState;
+use super::{apply_sequence_track_conflicts_for_focus_group, Clip};
 use crate::app::AppMessage;
 use mondrian_assets::{AssetKind, AssetRecord};
 use mondrian_core::types::{AssetId, AudioSourceComponentId, ClipId, ClipLinkGroupId, TrackId};
-use mondrian_core::{FramePosition, MondrianError, ResolvedPictureGeometry, TimelineTime};
+use mondrian_core::{
+    FramePosition, MondrianError, ResolvedPictureGeometry, TimelineTime, TimelineTimeRange,
+};
 use mondrian_timeline::{ClipOverlapMode, Sequence, TrackType};
-use std::time::Duration;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlacementTrackKind {
@@ -24,10 +25,191 @@ enum PlacementTrackKind {
     Audio,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 struct PreparedAssetPlacement {
     frame: i64,
     track_kind: PlacementTrackKind,
+    source: PreparedAssetClipSource,
+}
+
+/// Source selection for new Clip occurrences. The selected interval is in
+/// physical source time and does not change with the destination frame grid.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum AssetPlacementRange {
+    Whole { visual_duration: TimelineTime },
+    Selected(TimelineTimeRange),
+}
+
+/// One immutable placement candidate derived from an admitted Asset. File
+/// duration and picture facts are shared by insert, overwrite and staged drop.
+#[derive(Debug)]
+pub(super) struct PreparedAssetClipSource {
+    asset_id: AssetId,
+    name: String,
+    kind: AssetKind,
+    source_in: TimelineTime,
+    video_duration: Option<TimelineTime>,
+    audio_duration: Option<TimelineTime>,
+    picture: Option<ResolvedPictureGeometry>,
+}
+
+impl PreparedAssetClipSource {
+    pub(super) fn new(
+        asset: &AssetRecord,
+        range: AssetPlacementRange,
+        video: bool,
+        audio: bool,
+    ) -> mondrian_core::Result<Self> {
+        if !video && !audio {
+            return Err(placement_error("placement requires a target component"));
+        }
+        let source_in = match range {
+            AssetPlacementRange::Whole { .. } => TimelineTime::ZERO,
+            AssetPlacementRange::Selected(range) => {
+                if range.start.is_negative() || range.duration <= TimelineTime::ZERO {
+                    return Err(placement_error(
+                        "selected source interval must be positive and nonnegative",
+                    ));
+                }
+                range.start
+            }
+        };
+        let is_timeless = matches!(
+            asset.kind,
+            AssetKind::StillImage | AssetKind::AdjustmentLayer | AssetKind::SolidColor
+        );
+        if is_timeless && !source_in.is_zero() {
+            return Err(placement_error(
+                "still or generated content has no nonzero source in",
+            ));
+        }
+        let duration_for = |available: Option<TimelineTime>,
+                            timeless: bool|
+         -> mondrian_core::Result<TimelineTime> {
+            let duration = match range {
+                AssetPlacementRange::Whole { visual_duration } if timeless => visual_duration,
+                AssetPlacementRange::Whole { .. } => available.ok_or_else(|| {
+                    placement_error("selected source component has no admitted duration")
+                })?,
+                AssetPlacementRange::Selected(range) => {
+                    if !timeless {
+                        let available = available.ok_or_else(|| {
+                            placement_error("selected source component has no admitted duration")
+                        })?;
+                        if range.end()? > available {
+                            return Err(placement_error(format!("source interval exceeds the admitted component duration of {available}")));
+                        }
+                    }
+                    range.duration
+                }
+            };
+            if duration <= TimelineTime::ZERO {
+                return Err(placement_error("source duration must be positive"));
+            }
+            Ok(duration)
+        };
+        let video_duration = if video {
+            if asset.kind == AssetKind::Audio {
+                return Err(MondrianError::UnsupportedFormat {
+                    format: "audio-only Asset has no picture".to_owned(),
+                });
+            }
+            let available = if is_timeless {
+                None
+            } else {
+                asset_picture_duration(asset)?
+            };
+            Some(duration_for(available, is_timeless)?)
+        } else {
+            None
+        };
+        let audio_duration = if audio {
+            if is_timeless {
+                return Err(MondrianError::UnsupportedFormat {
+                    format: "still or generated content has no audio component".to_owned(),
+                });
+            }
+            if asset.media_probe().is_some_and(|probe| probe.primary_audio().is_none()) {
+                return Err(MondrianError::UnsupportedFormat {
+                    format: "Asset has no selected audio stream".to_owned(),
+                });
+            }
+            Some(duration_for(
+                asset_audio_component_duration(asset, AudioSourceComponentId::primary())?,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let picture = if video {
+            asset_picture_geometry(asset)?
+        } else {
+            None
+        };
+        Ok(Self {
+            asset_id: asset.id,
+            name: asset.name.clone(),
+            kind: asset.kind.clone(),
+            source_in,
+            video_duration,
+            audio_duration,
+            picture,
+        })
+    }
+
+    pub(super) fn linked_group(&self) -> Option<ClipLinkGroupId> {
+        (self.video_duration.is_some() && self.audio_duration.is_some()).then(ClipLinkGroupId::new)
+    }
+
+    pub(super) fn video_clip(
+        &self,
+        sequence: &Sequence,
+        position: TimelineTime,
+        group: Option<ClipLinkGroupId>,
+    ) -> mondrian_core::Result<Clip> {
+        let duration = self
+            .video_duration
+            .ok_or_else(|| placement_error("no prepared picture source"))?;
+        let mut clip = super::timeline_insert::create_asset_clip(
+            self.kind.clone(),
+            self.asset_id,
+            position,
+            duration,
+        )?;
+        clip.set_source_origin(self.source_in)?;
+        // Anchor authored time to the selected source window at initial
+        // placement. Subsequent Slip/retime keeps author time independent.
+        clip.clip_time_in = self.source_in;
+        clip.label = Some(self.name.clone());
+        clip.link_group = group;
+        if let Some(picture) = self.picture {
+            super::timeline_insert::auto_fit_picture(sequence, &mut clip, picture)?;
+        }
+        Ok(clip)
+    }
+
+    pub(super) fn audio_clip(
+        &self,
+        sequence: &mut Sequence,
+        position: TimelineTime,
+        group: Option<ClipLinkGroupId>,
+    ) -> mondrian_core::Result<Clip> {
+        let duration =
+            self.audio_duration.ok_or_else(|| placement_error("no prepared audio source"))?;
+        let mut clip = Clip::new(self.asset_id, position, duration)?;
+        clip.set_source_origin(self.source_in)?;
+        clip.clip_time_in = self.source_in;
+        clip.label = Some(self.name.clone());
+        clip.link_group = group;
+        sequence
+            .attach_default_media_audio_component(&mut clip, AudioSourceComponentId::primary())?;
+        // Reserve time before the chosen in-edge in the new local automation
+        // and processing scopes. Extending this Clip can restore source
+        // handles while all existing authored samples retain their coordinate.
+        clip.audio_components[0].local_time_in = self.source_in;
+        clip.audio_components[0].processing.scope_in = self.source_in;
+        Ok(clip)
+    }
 }
 
 impl AppState {
@@ -77,7 +259,7 @@ impl AppState {
         let sequence_id = sequence.id;
         let (frame, track_kind) =
             resolve_placement_target(sequence, payload.target_track_id, payload.position)?;
-        let still_duration = self.default_visual_placement_drag_duration()?;
+        let visual_duration = self.default_visual_placement_drag_duration()?;
         let library = self.asset_library_handle().ok_or_else(|| placement_error("素材库未连接"))?;
         let probe = candidate.into_probe_candidate()?;
         let authoring = std::cell::RefCell::new(
@@ -87,27 +269,20 @@ impl AppState {
             probe,
             None,
             |asset| {
-                validate_placement_asset(track_kind, asset)?;
-                let dragging = staged_dragging_asset(asset, still_duration)?;
-                let picture = staged_picture(asset)?;
+                let source = prepare_whole_asset(asset, track_kind, visual_duration)?;
                 let ((clip_id, start_frame), prepared) =
                     authoring.borrow_mut().prepare_sequence_edit(
                         sequence_id,
                         "导入文件并添加片段",
-                        |sequence| match track_kind {
-                            PlacementTrackKind::Video => add_staged_video_clip(
+                        |sequence| {
+                            apply_asset_placement(
                                 sequence,
-                                &dragging,
-                                picture,
+                                &source,
+                                track_kind,
                                 payload.target_track_id,
                                 frame,
-                            ),
-                            PlacementTrackKind::Audio => add_staged_audio_clip(
-                                sequence,
-                                &dragging,
-                                payload.target_track_id,
-                                frame,
-                            ),
+                                ClipOverlapMode::Overwrite,
+                            )
                         },
                     )?;
                 let prepared = prepared.ok_or_else(|| placement_error("轨道放置没有产生编辑"))?;
@@ -153,21 +328,11 @@ impl AppState {
             }
         };
 
-        let needs_prepare = self
-            .dragging_asset()
-            .is_none_or(|dragging| dragging.asset_id != payload.asset_id);
-        if needs_prepare {
-            self.prepare_asset_drag(AssetTargetPayload { asset_id: payload.asset_id })?;
-        }
-
-        let result = match prepared.track_kind {
-            PlacementTrackKind::Video => {
-                self.drop_dragging_asset_to_video_track(payload.target_track_id, prepared.frame)
-            }
-            PlacementTrackKind::Audio => {
-                self.drop_dragging_asset_to_audio_track(payload.target_track_id, prepared.frame)
-            }
-        };
+        let result = self.commit_asset_placement(
+            prepared,
+            payload.target_track_id,
+            ClipOverlapMode::Overwrite,
+        );
 
         match result {
             Ok(_) => {
@@ -199,8 +364,77 @@ impl AppState {
             .ok_or_else(|| MondrianError::AssetNotFound {
                 asset_id: payload.asset_id.to_string(),
             })?;
-        validate_placement_asset(track_kind, &asset)?;
-        Ok(PreparedAssetPlacement { frame, track_kind })
+        let source = prepare_whole_asset(
+            &asset,
+            track_kind,
+            self.default_visual_placement_drag_duration()?,
+        )?;
+        Ok(PreparedAssetPlacement { frame, track_kind, source })
+    }
+    /// Existing direct drag entry points use the same prepared source as a
+    /// newly released Asset payload. Refresh the file-backed Asset revision
+    /// rather than trusting timing from the pointer-down snapshot.
+    pub(super) fn drop_prepared_dragging_asset(
+        &mut self,
+        target_track_id: TrackId,
+        frame: i64,
+        is_video: bool,
+        overlap_mode: ClipOverlapMode,
+    ) -> mondrian_core::Result<ClipId> {
+        let dragging = self.dragging_asset.clone().ok_or(MondrianError::Cancelled)?;
+        let sequence = self.active_sequence().ok_or_else(|| placement_error("当前无序列"))?;
+        let (frame, track_kind) = resolve_placement_target(
+            sequence,
+            target_track_id,
+            FramePosition::new(frame.max(0), sequence.time_base()),
+        )?;
+        if (track_kind == PlacementTrackKind::Video) != is_video {
+            return Err(placement_error("target Track media kind changed"));
+        }
+        let asset = self
+            .asset_library_handle()
+            .ok_or_else(|| placement_error("素材库未连接"))?
+            .get_asset(dragging.asset_id)?
+            .ok_or_else(|| MondrianError::AssetNotFound {
+                asset_id: dragging.asset_id.to_string(),
+            })?;
+        let mut source = prepare_whole_asset(&asset, track_kind, dragging.duration)?;
+        source.name = dragging.name;
+        self.commit_asset_placement(
+            PreparedAssetPlacement { frame, track_kind, source },
+            target_track_id,
+            overlap_mode,
+        )
+    }
+
+    fn commit_asset_placement(
+        &mut self,
+        prepared: PreparedAssetPlacement,
+        track_id: TrackId,
+        overlap_mode: ClipOverlapMode,
+    ) -> mondrian_core::Result<ClipId> {
+        let (sequence_id, (clip_id, start_frame)) =
+            self.commit_active_sequence_edit("添加素材片段", |sequence| {
+                Ok((
+                    sequence.id,
+                    apply_asset_placement(
+                        sequence,
+                        &prepared.source,
+                        prepared.track_kind,
+                        track_id,
+                        prepared.frame,
+                        overlap_mode,
+                    )?,
+                ))
+            })?;
+        self.event_bus
+            .publish(mondrian_core::events::AppEvent::ClipAdded { sequence_id, clip_id });
+        self.reconcile_playhead_after_committed_authoring_change(
+            start_frame,
+            "drop_asset_to_track",
+        );
+        self.clear_dragging_asset();
+        Ok(clip_id)
     }
 }
 
@@ -232,73 +466,26 @@ fn resolve_placement_target(
     Ok((frame, kind))
 }
 
-fn validate_placement_asset(
+fn prepare_whole_asset(
+    asset: &AssetRecord,
     track_kind: PlacementTrackKind,
-    asset: &AssetRecord,
-) -> mondrian_core::Result<()> {
-    let compatible = match (track_kind, asset.kind.clone()) {
-        (PlacementTrackKind::Video, AssetKind::Video) => asset
-            .media_probe()
-            .is_some_and(|probe| !probe.duration.is_zero() && probe.primary_video().is_some()),
-        (PlacementTrackKind::Video, AssetKind::StillImage) => {
-            asset.media_probe().is_some_and(|probe| probe.primary_video().is_some())
-        }
-        (PlacementTrackKind::Video, AssetKind::AdjustmentLayer | AssetKind::SolidColor) => true,
-        (PlacementTrackKind::Audio, AssetKind::Audio) => asset
-            .media_probe()
-            .is_some_and(|probe| !probe.duration.is_zero() && probe.primary_audio().is_some()),
-        _ => false,
-    };
-    if compatible {
-        if track_kind == PlacementTrackKind::Video
-            && matches!(asset.kind, AssetKind::Video | AssetKind::StillImage)
-        {
-            let video = asset
-                .media_probe()
-                .and_then(|probe| probe.primary_video())
-                .ok_or_else(|| placement_error("素材没有可执行的视频流"))?;
-            mondrian_core::ResolvedPictureGeometry::resolve(
-                mondrian_core::Resolution { width: video.width, height: video.height },
-                video.picture,
-                None,
-                None,
-            )
-            .map_err(|error| placement_error(format!("素材图片解释不受支持：{error}")))?;
-        }
-        Ok(())
-    } else {
-        Err(MondrianError::UnsupportedFormat {
-            format: format!(
-                "Asset {} has no coherent {:?} placement for the target Track",
-                asset.id, track_kind
-            ),
-        })
-    }
+    visual_duration: TimelineTime,
+) -> mondrian_core::Result<PreparedAssetClipSource> {
+    let video = track_kind == PlacementTrackKind::Video;
+    let audio = !video
+        || (asset.kind == AssetKind::Video
+            && asset.media_probe().is_some_and(|probe| probe.has_audio));
+    PreparedAssetClipSource::new(
+        asset,
+        AssetPlacementRange::Whole { visual_duration },
+        video,
+        audio,
+    )
 }
 
-fn staged_dragging_asset(
+fn asset_picture_geometry(
     asset: &AssetRecord,
-    still_duration: Duration,
-) -> mondrian_core::Result<DraggingAsset> {
-    let probe = asset.media_probe().ok_or_else(|| placement_error("媒体探测证据已失效"))?;
-    let duration = if asset.kind == AssetKind::StillImage {
-        still_duration
-    } else {
-        probe.duration
-    };
-    if duration.is_zero() {
-        return Err(placement_error("媒体没有可放置的正时长"));
-    }
-    Ok(DraggingAsset {
-        asset_id: asset.id,
-        name: asset.name.clone(),
-        kind: asset.kind.clone(),
-        duration,
-        has_linked_audio: asset.kind == AssetKind::Video && probe.has_audio,
-    })
-}
-
-fn staged_picture(asset: &AssetRecord) -> mondrian_core::Result<Option<ResolvedPictureGeometry>> {
+) -> mondrian_core::Result<Option<ResolvedPictureGeometry>> {
     if !matches!(asset.kind, AssetKind::Video | AssetKind::StillImage) {
         return Ok(None);
     }
@@ -323,90 +510,81 @@ fn staged_time(frame: i64, sequence: &Sequence) -> mondrian_core::Result<Timelin
     ))?)
 }
 
-fn staged_duration_frames(sequence: &Sequence, dragging: &DraggingAsset) -> i64 {
-    ((dragging.duration.as_secs_f64() * sequence.settings.frame_rate.to_f64()).ceil() as i64).max(1)
-}
-
-fn add_staged_video_clip(
+fn apply_asset_placement(
     sequence: &mut Sequence,
-    dragging: &DraggingAsset,
-    picture: Option<ResolvedPictureGeometry>,
+    source: &PreparedAssetClipSource,
+    track_kind: PlacementTrackKind,
     track_id: TrackId,
     frame: i64,
+    overlap_mode: ClipOverlapMode,
 ) -> mondrian_core::Result<(ClipId, i64)> {
     let start_frame = frame.max(0);
-    let start_time = staged_time(start_frame, sequence)?;
-    let duration = staged_time(staged_duration_frames(sequence, dragging), sequence)?;
-    let mut clip = if dragging.kind == AssetKind::StillImage {
-        Clip::new_still_image(dragging.asset_id, start_time, duration)?
-    } else {
-        Clip::new(dragging.asset_id, start_time, duration)?
-    };
-    clip.label = Some(dragging.name.clone());
-    if let Some(picture) = picture {
-        super::timeline_insert::auto_fit_picture(sequence, &mut clip, picture)?;
-    }
-    let clip_id = clip.id;
-    let linked_audio = if dragging.kind == AssetKind::Video && dragging.has_linked_audio {
-        let mut audio_clip = Clip::new(dragging.asset_id, start_time, duration)?;
-        audio_clip.label = Some(dragging.name.clone());
-        let link_group = ClipLinkGroupId::new();
-        clip.link_group = Some(link_group);
-        audio_clip.link_group = Some(link_group);
-        Some(audio_clip)
-    } else {
-        None
-    };
-    let track = sequence
-        .video_track_mut(track_id)
-        .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
-    track.add_clip(clip)?;
-    resolve_track_conflicts(track, clip_id, ClipOverlapMode::Overwrite)?;
-    if let Some(audio_clip) = linked_audio {
-        let audio_clip_id = audio_clip.id;
-        let video_index = sequence
-            .video_tracks
-            .iter()
-            .position(|track| track.id == track_id)
-            .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
-        sequence.ensure_audio_track_index(video_index);
-        if let Some(audio_track_id) = sequence.audio_tracks.get(video_index).map(|track| track.id) {
-            sequence.add_media_audio_clip(
-                audio_track_id,
-                audio_clip,
-                AudioSourceComponentId::primary(),
-            )?;
-            let audio_track = sequence.audio_track_mut(audio_track_id).ok_or_else(|| {
-                MondrianError::TrackNotFound { track_id: audio_track_id.to_string() }
-            })?;
-            resolve_track_conflicts(audio_track, audio_clip_id, ClipOverlapMode::Overwrite)?;
+    let position = staged_time(start_frame, sequence)?;
+    let (video_target, audio_target) = match track_kind {
+        PlacementTrackKind::Video => {
+            let audio_target = if source.audio_duration.is_some() {
+                let index = sequence
+                    .video_tracks
+                    .iter()
+                    .position(|track| track.id == track_id)
+                    .ok_or_else(|| MondrianError::TrackNotFound {
+                        track_id: track_id.to_string(),
+                    })?;
+                sequence.ensure_audio_track_index(index);
+                Some(sequence.audio_tracks[index].id)
+            } else {
+                None
+            };
+            (Some(track_id), audio_target)
         }
-    }
-    sequence.compact_structural_references();
-    Ok((clip_id, start_frame))
+        PlacementTrackKind::Audio => (None, Some(track_id)),
+    };
+    let ids = apply_asset_range_on_tracks(
+        sequence,
+        source,
+        position,
+        video_target,
+        audio_target,
+        overlap_mode,
+    )?;
+    Ok((ids[0], start_frame))
 }
 
-fn add_staged_audio_clip(
+/// Install an admitted source on explicitly addressed Tracks, resolving
+/// overlap and linked placement as one Sequence candidate.
+pub(super) fn apply_asset_range_on_tracks(
     sequence: &mut Sequence,
-    dragging: &DraggingAsset,
-    track_id: TrackId,
-    frame: i64,
-) -> mondrian_core::Result<(ClipId, i64)> {
-    let start_frame = frame.max(0);
-    let mut clip = Clip::new(
-        dragging.asset_id,
-        staged_time(start_frame, sequence)?,
-        staged_time(staged_duration_frames(sequence, dragging), sequence)?,
-    )?;
-    clip.label = Some(dragging.name.clone());
-    let clip_id = clip.id;
-    sequence.add_media_audio_clip(track_id, clip, AudioSourceComponentId::primary())?;
-    let track = sequence
-        .audio_track_mut(track_id)
-        .ok_or_else(|| MondrianError::TrackNotFound { track_id: track_id.to_string() })?;
-    resolve_track_conflicts(track, clip_id, ClipOverlapMode::Overwrite)?;
+    source: &PreparedAssetClipSource,
+    position: TimelineTime,
+    video_target: Option<TrackId>,
+    audio_target: Option<TrackId>,
+    overlap_mode: ClipOverlapMode,
+) -> mondrian_core::Result<Vec<ClipId>> {
+    if video_target.is_none() && audio_target.is_none() {
+        return Err(placement_error("placement requires a target Track"));
+    }
+    let group = source.linked_group();
+    let mut ids = Vec::with_capacity(2);
+    if let Some(id) = video_target {
+        let clip = source.video_clip(sequence, position, group)?;
+        ids.push(clip.id);
+        sequence
+            .video_track_mut(id)
+            .ok_or_else(|| MondrianError::TrackNotFound { track_id: id.to_string() })?
+            .add_clip(clip)?;
+    }
+    if let Some(id) = audio_target {
+        let clip = source.audio_clip(sequence, position, group)?;
+        ids.push(clip.id);
+        sequence
+            .audio_track_mut(id)
+            .ok_or_else(|| MondrianError::TrackNotFound { track_id: id.to_string() })?
+            .add_clip(clip)?;
+    }
+    let focus_ids = ids.iter().copied().collect::<HashSet<_>>();
+    apply_sequence_track_conflicts_for_focus_group(sequence, &focus_ids, overlap_mode)?;
     sequence.compact_structural_references();
-    Ok((clip_id, start_frame))
+    Ok(ids)
 }
 
 fn placement_error(reason: impl Into<String>) -> MondrianError {
@@ -600,6 +778,8 @@ mod tests {
         // placement regression specifically exercises an admitted zero-duration
         // snapshot, independent of that FFmpeg-version-dependent estimate.
         probe.duration = std::time::Duration::ZERO;
+        probe.video_streams[0].duration = None;
+        probe.video_streams[0].exact_duration = None;
         let fingerprint = mondrian_media::MediaFileFingerprint::capture(&path);
         let candidate = mondrian_assets::AssetMediaProbeCandidate::new(path, fingerprint, probe)
             .expect("admitted picture probe");
@@ -608,9 +788,9 @@ mod tests {
         let id = library.commit_media_probe(candidate, None).expect("commit actual probe");
         let mut asset = library.get_asset(id).expect("read asset").expect("committed asset");
         assert_eq!(asset.kind, AssetKind::StillImage);
-        assert!(validate_placement_asset(PlacementTrackKind::Video, &asset).is_ok());
-        assert!(validate_placement_asset(PlacementTrackKind::Audio, &asset).is_err());
+        assert!(prepare_whole_asset(&asset, PlacementTrackKind::Video, TimelineTime::ONE).is_ok());
+        assert!(prepare_whole_asset(&asset, PlacementTrackKind::Audio, TimelineTime::ONE).is_err());
         asset.kind = AssetKind::Video;
-        assert!(validate_placement_asset(PlacementTrackKind::Video, &asset).is_err());
+        assert!(prepare_whole_asset(&asset, PlacementTrackKind::Video, TimelineTime::ONE).is_err());
     }
 }

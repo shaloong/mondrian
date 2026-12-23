@@ -660,7 +660,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let Some(intent) = intent else {
             return;
         };
-        let asset_id = intent.key.asset_id;
+        let asset_id = intent.asset_id;
         let outcome = proxy_demands.request_preview_proxy(intent);
         match outcome {
             ProxyGenerationRequestOutcome::Admitted { .. } => {

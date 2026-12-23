@@ -5,11 +5,15 @@
 
 use std::sync::OnceLock;
 
+use super::localization::{AppUiLocale, Localizer};
+use super::workspace_catalog::NamedWorkspaceCatalog;
+use super::workspace_dialog::{self, workspace_action};
 use mondrian_editor_state::state::WorkspacePreset;
+use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
-use mondrian_ui_widgets::{elide_text_to_width, RasterImage};
+use mondrian_ui_widgets::{elide_text_to_width, Dropdown, MenuItem, RasterImage};
 
 use crate::app::ui_actions::app_shell_window_drag_action;
 use crate::app_ui::menu_bar::{MenuBar, MENU_BAR_HEIGHT};
@@ -19,18 +23,34 @@ use crate::app_ui::window_controls::{WindowControl, WindowControlEdge, WindowCon
 use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 
 /// Height reserved for the app UI menu/title chrome.
-pub const TITLE_BAR_HEIGHT: f32 = 34.0;
+pub const TITLE_BAR_HEIGHT: f32 = 44.0;
 
 const BRAND_ICON_SIZE: f32 = 16.0;
 const BRAND_MENU_GAP: f32 = 18.0;
 const BRAND_WIDTH: f32 = BRAND_ICON_SIZE + BRAND_MENU_GAP;
 const MENU_WIDTH: f32 = 500.0;
+const WORKSPACE_GAP: f32 = 8.0;
+const WORKSPACE_MIN_WIDTH: f32 = 64.0;
+const WORKSPACE_MAX_WIDTH: f32 = 176.0;
+
+#[derive(Debug, PartialEq, Eq)]
+struct WorkspaceSelectorModel {
+    active: WorkspacePreset,
+    choices: Vec<(WorkspacePreset, String)>,
+    locale: AppUiLocale,
+}
+
+struct WorkspaceSelector {
+    model: WorkspaceSelectorModel,
+    dropdown: Dropdown,
+}
 
 /// Custom top chrome for product windows.
 pub struct TitleBar {
     id: WidgetId,
     title: String,
     menu_bar: MenuBar,
+    workspace: Option<WorkspaceSelector>,
     bounds: Rect,
     menu_bounds: Rect,
     title_bounds: Rect,
@@ -46,6 +66,7 @@ impl TitleBar {
             id: WidgetId::new(),
             title: title.into(),
             menu_bar,
+            workspace: None,
             bounds: Rect::ZERO,
             menu_bounds: Rect::ZERO,
             title_bounds: Rect::ZERO,
@@ -92,6 +113,69 @@ impl TitleBar {
         self.menu_bar.refresh_shell_checked_state(workspace_preset, workspace_layout);
     }
 
+    pub(super) fn refresh_workspace_selector(
+        &mut self,
+        active: WorkspacePreset,
+        has_draft: bool,
+        catalog: &NamedWorkspaceCatalog,
+        localizer: &Localizer,
+    ) {
+        let choices = WorkspacePreset::ALL
+            .into_iter()
+            .filter(|preset| *preset != WorkspacePreset::Custom || has_draft || active == *preset)
+            .chain(catalog.iter().map(|workspace| WorkspacePreset::Named(workspace.id)))
+            .map(|preset| (preset, catalog.label(preset).localized(localizer)))
+            .collect();
+        let model = WorkspaceSelectorModel { active, choices, locale: localizer.locale() };
+        if self.workspace.as_ref().is_some_and(|selector| selector.model == model) {
+            return;
+        }
+        let label = catalog.label(active).localized(localizer);
+        let mut items = Vec::new();
+        let mut named_group = false;
+        for (preset, name) in &model.choices {
+            if matches!(preset, WorkspacePreset::Named(_)) && !named_group {
+                named_group = true;
+                items.push(MenuItem::separator());
+            }
+            items.push(
+                MenuItem::new(name, Action::SwitchWorkspace(*preset)).checked(active == *preset),
+            );
+        }
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new(
+            localizer.text("workspace-new"),
+            workspace_action(workspace_dialog::NEW),
+        ));
+        if matches!(active, WorkspacePreset::Named(_)) {
+            items.push(MenuItem::new(
+                localizer.text("workspace-rename"),
+                workspace_action(workspace_dialog::RENAME),
+            ));
+            items.push(MenuItem::new(
+                localizer.text("workspace-delete"),
+                workspace_action(workspace_dialog::DELETE),
+            ));
+        }
+        if let Some(selector) = &mut self.workspace {
+            selector.dropdown.set_model(label, items);
+            selector.model = model;
+        } else {
+            self.workspace = Some(WorkspaceSelector {
+                model,
+                dropdown: Dropdown::new(label, items)
+                    .with_compact_trigger()
+                    .with_max_visible_items(12),
+            });
+        }
+        if let Some(selector) = &mut self.workspace {
+            selector.dropdown.set_accessibility_name(Some(localizer.text("menu-workspace")));
+        }
+        if self.bounds.width > 0.0 {
+            self.layout(self.bounds);
+        }
+    }
+
     /// Current titlebar bounds.
     #[cfg(test)]
     pub(crate) fn bounds(&self) -> Rect {
@@ -120,6 +204,9 @@ impl TitleBar {
     fn is_drag_region(&self, position: Point) -> bool {
         self.bounds.contains(position)
             && !self.menu_bar.trigger_hit_test(position)
+            && !self.workspace.as_ref().is_some_and(|selector| {
+                selector.dropdown.is_enabled() && selector.dropdown.trigger_contains(position)
+            })
             && self.control_at(position).is_none()
     }
 }
@@ -146,9 +233,32 @@ impl Widget for TitleBar {
             WindowControlEdge::Trailing => self.window_controls.bounds().x,
         };
 
-        let menu_x = content_left + BRAND_WIDTH;
-        let available_before_controls = (content_right - menu_x - 8.0).max(0.0);
-        let menu_width = MENU_WIDTH.min(available_before_controls);
+        let workspace_x = content_left + BRAND_WIDTH;
+        let mut menu_x = workspace_x;
+        if let Some(selector) = &mut self.workspace {
+            let preferred = selector.dropdown.measure(LayoutConstraint::LOOSE);
+            let available = (content_right - workspace_x - WORKSPACE_GAP - 96.0).max(0.0);
+            let visible = available >= WORKSPACE_MIN_WIDTH;
+            if selector.dropdown.is_enabled() != visible {
+                selector.dropdown.set_enabled(visible);
+            }
+            let workspace_width = if visible {
+                preferred.width.clamp(WORKSPACE_MIN_WIDTH, WORKSPACE_MAX_WIDTH).min(available)
+            } else {
+                0.0
+            };
+            let height = preferred.height.min(TITLE_BAR_HEIGHT);
+            selector.dropdown.layout(Rect::new(
+                workspace_x,
+                self.bounds.y + (TITLE_BAR_HEIGHT - height) * 0.5,
+                workspace_width,
+                height,
+            ));
+            if visible {
+                menu_x += workspace_width + WORKSPACE_GAP;
+            }
+        }
+        let menu_width = MENU_WIDTH.min((content_right - menu_x - 8.0).max(0.0));
         let menu_y = self.bounds.y + (TITLE_BAR_HEIGHT - MENU_BAR_HEIGHT) * 0.5;
         self.menu_bounds = Rect::new(menu_x, menu_y, menu_width, MENU_BAR_HEIGHT);
         self.menu_bar.layout(self.menu_bounds);
@@ -159,10 +269,28 @@ impl Widget for TitleBar {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        let workspace_open =
+            self.workspace.as_ref().is_some_and(|selector| selector.dropdown.is_open());
+        if workspace_open
+            && let Some(selector) = &mut self.workspace
+            && selector.dropdown.event(event, ctx) == EventResult::Handled
+        {
+            return EventResult::Handled;
+        }
         if self.menu_bar.event(event, ctx) == EventResult::Handled {
             return EventResult::Handled;
         }
-
+        if !workspace_open
+            && matches!(
+                event,
+                UiEvent::MouseDown { .. } | UiEvent::MouseUp { .. } | UiEvent::MouseMove { .. }
+            )
+            && let Some(selector) = &mut self.workspace
+            && selector.dropdown.is_enabled()
+            && selector.dropdown.event(event, ctx) == EventResult::Handled
+        {
+            return EventResult::Handled;
+        }
         match event {
             UiEvent::MouseMove { position, .. } => {
                 let next = self.control_at(*position);
@@ -235,28 +363,45 @@ impl Widget for TitleBar {
         let previous_clip = ctx.clip_rect;
         ctx.clip_rect = previous_clip.intersection(&self.title_bounds);
         ctx.push_clip(self.title_bounds);
-        let font_size = 12.0;
+        let font_size = ctx.theme.typography.small.font_size;
         let title = elide_text_to_width(&self.title, font_size, self.title_bounds.width);
         let title_width = estimate_text_width(&title, font_size).min(self.title_bounds.width);
         let title_x = self.title_bounds.x + (self.title_bounds.width - title_width) * 0.5;
         ctx.encoder.draw_text(
             &title,
             font_size,
-            Point::new(title_x, self.title_bounds.y + 10.0),
+            Point::new(
+                title_x,
+                self.title_bounds.y
+                    + (self.title_bounds.height - ctx.theme.typography.small.line_height).max(0.0)
+                        * 0.5,
+            ),
             colors.text_secondary,
         );
         ctx.pop_clip();
         ctx.clip_rect = previous_clip;
 
+        if let Some(selector) = &self.workspace
+            && selector.dropdown.is_enabled()
+        {
+            selector.dropdown.paint(ctx);
+        }
         self.window_controls.paint(ctx, self.hovered_control, self.pressed_control);
     }
 
     fn paint_overlay(&self, ctx: &mut PaintContext) {
         self.menu_bar.paint_overlay(ctx);
+        if let Some(selector) = &self.workspace {
+            selector.dropdown.paint_overlay(ctx);
+        }
     }
 
     fn overlay_hit_test(&self, point: Point) -> bool {
         self.menu_bar.overlay_hit_test(point)
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|selector| selector.dropdown.overlay_hit_test(point))
     }
 
     fn hit_test(&self, point: Point) -> bool {
@@ -264,15 +409,26 @@ impl Widget for TitleBar {
     }
 
     fn child_count(&self) -> usize {
-        1
+        1 + usize::from(self.workspace.is_some())
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
-        (index == 0).then_some(&self.menu_bar as &dyn Widget)
+        match index {
+            0 => Some(&self.menu_bar),
+            1 => self.workspace.as_ref().map(|selector| &selector.dropdown as &dyn Widget),
+            _ => None,
+        }
     }
 
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
-        (index == 0).then_some(&mut self.menu_bar as &mut dyn Widget)
+        match index {
+            0 => Some(&mut self.menu_bar),
+            1 => self
+                .workspace
+                .as_mut()
+                .map(|selector| &mut selector.dropdown as &mut dyn Widget),
+            _ => None,
+        }
     }
 }
 
@@ -384,11 +540,56 @@ mod tests {
     }
 
     #[test]
+    fn workspace_selector_owns_its_trigger_without_overlapping_chrome() {
+        for style in [
+            PlatformWindowControlStyle::current(),
+            PlatformWindowControlStyle::MacOs,
+        ] {
+            let mut bar = title_bar_with_style(style);
+            let catalog = NamedWorkspaceCatalog::default();
+            let localizer = Localizer::new(AppUiLocale::EnUs).unwrap();
+            bar.refresh_workspace_selector(WorkspacePreset::Editing, false, &catalog, &localizer);
+            let selector = &bar.workspace.as_ref().unwrap().dropdown;
+            let bounds = selector.accessibility_bounds().expect("selector bounds");
+            let point = Point::new(
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            );
+            assert_eq!(
+                selector.checked_for_action(&Action::SwitchWorkspace(WorkspacePreset::Editing)),
+                Some(true)
+            );
+            assert!(!bar.is_drag_region(point));
+            assert!(!bar.menu_bar.trigger_hit_test(point));
+            assert!(bar.control_at(point).is_none());
+            assert!(bounds.x + bounds.width <= bar.menu_bar().bounds().x);
+            let id = selector.id();
+            bar.refresh_workspace_selector(WorkspacePreset::Audio, false, &catalog, &localizer);
+            let selector = &bar.workspace.as_ref().unwrap().dropdown;
+            assert_eq!(selector.id(), id);
+            assert_eq!(
+                selector.checked_for_action(&Action::SwitchWorkspace(WorkspacePreset::Audio)),
+                Some(true)
+            );
+            bar.layout(Rect::new(0.0, 0.0, 350.0, TITLE_BAR_HEIGHT));
+            if let Some(selector) = &bar.workspace
+                && selector.dropdown.is_enabled()
+            {
+                let bounds = selector.dropdown.accessibility_bounds().unwrap();
+                assert!(bounds.x + bounds.width <= bar.menu_bar().bounds().x);
+            }
+        }
+    }
+
+    #[test]
     fn title_bar_lays_out_menu_and_window_controls_in_one_row() {
         let bar = title_bar();
 
         assert_eq!(bar.bounds(), Rect::new(0.0, 0.0, 1000.0, TITLE_BAR_HEIGHT));
-        assert_eq!(bar.menu_bar().bounds().y, 5.0);
+        assert_eq!(
+            bar.menu_bar().bounds().y,
+            (TITLE_BAR_HEIGHT - MENU_BAR_HEIGHT) * 0.5
+        );
         let icon_bounds = bar.brand_icon_rect();
         assert!(bar.menu_bar().bounds().x > icon_bounds.x + icon_bounds.width);
         assert_eq!(

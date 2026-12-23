@@ -512,6 +512,25 @@ impl Default for BasicTitleRasterizer {
 }
 
 impl BasicTitleRasterizer {
+    /// Enumerate the exact family names accepted by this rasterizer's font
+    /// database. Call on the font owner thread; the first call discovers its
+    /// normal platform font set once, shared with subsequent title shaping.
+    pub fn available_font_families(&mut self) -> Vec<String> {
+        let system = self.font_system.get_or_insert_with(FontSystem::new);
+        system
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(family, _)| family))
+            .filter(|family| {
+                !family.trim().is_empty()
+                    && family.len() <= mondrian_core::title::BASIC_TITLE_MAX_FONT_FAMILY_BYTES
+            })
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Create a lazy system-font Session with production cache budgets.
     pub fn new() -> Self {
         Self::with_cache_budget(DEFAULT_CACHE_ENTRIES, DEFAULT_CACHE_BYTES)

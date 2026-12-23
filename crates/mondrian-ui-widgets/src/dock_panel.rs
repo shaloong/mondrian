@@ -170,7 +170,6 @@ pub struct DockPanel {
     dock_hover: Option<DockPanelDockHover>,
     bounds: Rect,
     last_active: usize,
-    tab_height: f32,
 }
 
 impl DockPanel {
@@ -200,8 +199,24 @@ impl DockPanel {
             dock_hover: None,
             bounds: Rect::ZERO,
             last_active: initial_active,
-            tab_height: 32.0,
         }
+    }
+
+    /// Choose the compact shared header for a dense panel group.
+    pub fn with_compact_header(mut self, compact: bool) -> Self {
+        self.tab_bar.set_compact_header(compact);
+        self
+    }
+
+    /// Set optional trailing text for one panel tab. The shared header owns
+    /// its layout; content is supplied by the panel's product model.
+    pub fn with_header_annotation(mut self, panel: PanelKind, label: &str) -> Self {
+        self.set_header_annotation(panel, label);
+        self
+    }
+
+    pub fn set_header_annotation(&mut self, panel: PanelKind, label: &str) {
+        self.tab_bar.set_header_annotation(panel, label);
     }
 
     /// Attach an app action factory for panel-tab dock drops.
@@ -290,11 +305,12 @@ impl DockPanel {
     }
 
     fn content_bounds(&self) -> Rect {
+        let header = self.tab_bar.bounds().height;
         Rect::new(
             self.bounds.x,
-            self.bounds.y + self.tab_height,
+            self.bounds.y + header,
             self.bounds.width,
-            (self.bounds.height - self.tab_height).max(0.0),
+            (self.bounds.height - header).max(0.0),
         )
     }
 
@@ -420,14 +436,11 @@ impl Widget for DockPanel {
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
-        self.tab_bar
-            .layout(Rect::new(bounds.x, bounds.y, bounds.width, self.tab_height));
-        self.content.layout(Rect::new(
-            bounds.x,
-            bounds.y + self.tab_height,
-            bounds.width,
-            (bounds.height - self.tab_height).max(0.0),
-        ));
+        let header =
+            self.tab_bar.measure(LayoutConstraint::LOOSE).height.min(bounds.height.max(0.0));
+        self.tab_bar.layout(Rect::new(bounds.x, bounds.y, bounds.width, header));
+        let content = self.content_bounds();
+        self.content.layout(content);
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -756,6 +769,33 @@ mod tests {
                 panel_kind: Some(PanelKind::Effects),
             },
         ]
+    }
+
+    #[test]
+    fn dock_header_and_content_share_one_measured_boundary() {
+        let theme = mondrian_ui_theme::current_theme();
+        for (compact, expected) in [
+            (false, theme.spacing.dock_header_height),
+            (true, theme.spacing.dock_header_compact_height),
+        ] {
+            let mut panel = DockPanel::new(PanelKind::Inspector, tabs(), |_, _| {
+                Box::new(ProbeContent::new(
+                    Rc::new(Cell::new(false)),
+                    Rc::new(Cell::new(false)),
+                ))
+            })
+            .with_compact_header(compact);
+            for height in [120.0, 12.0] {
+                let bounds = Rect::new(10.0, 20.0, 200.0, height);
+                panel.layout(bounds);
+                let header = panel.tab_bar.bounds();
+                let content = panel.content_bounds();
+                assert_eq!(header.height, expected.min(height));
+                assert_eq!(content.y, header.y + header.height);
+                assert_eq!(header.height + content.height, bounds.height);
+                assert!(content.height >= 0.0);
+            }
+        }
     }
 
     #[test]

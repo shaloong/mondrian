@@ -146,7 +146,7 @@ _Avoid_: Pair pointer, linked-list chain, singleton group, media ownership relat
 
 ### Timeline Selection Edit
 
-A closed Product intent whose operands are the current open-Session Clip selection and, when required, the current playhead. Link, Unlink, Trim-to-playhead, Roll-to-playhead, and batch Enabled changes resolve stable Clip identities at dispatch, preserve primary-first selection order where an anchor is semantic, expand complete Link Groups where structural synchronization applies, and share read-only admission with execution before one Author Transaction.
+A closed Product intent whose operands are the current open-Session Clip selection and, when required, the current playhead. Link, Unlink, Trim-to-playhead, Roll-to-playhead, frame Slip/Slide, and batch Enabled changes resolve stable Clip identities at dispatch, preserve primary-first selection order where an anchor is semantic, expand complete Link Groups where structural synchronization applies, and share read-only admission with execution before one Author Transaction.
 _Avoid_: Widget-carried selection snapshots, UI-only lock/trim guesses, partial linked edits, repeated values committed as success, one external action name per enum branch
 
 ### Timeline Clip Gesture

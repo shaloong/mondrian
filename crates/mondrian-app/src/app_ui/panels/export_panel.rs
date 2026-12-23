@@ -814,21 +814,35 @@ pub(super) fn export_panel(model: &ExportPanelModel, localizer: &Localizer) -> P
             ExportOutputDialogPayload {
                 default_file_name: export_default_file_name(selected_preset),
                 extension: output_extension,
+                retry_job_id: None,
             },
         ))
         .enabled(can_choose_output);
     let output_input = TextInput::new(localizer.text("export-output-path"))
         .with_text(model.output_path.clone())
         .enabled(can_choose_output)
-        .on_change(|text| export_edit_draft_action(ExportDraftEdit::OutputPath(text.to_owned())));
+        .on_commit(|text| export_edit_draft_action(ExportDraftEdit::OutputPath(text.to_owned())));
     let output_row = FlexContainer::row(vec![
         FlexChild::flex(Box::new(output_input), 1.0),
         FlexChild::fixed(Box::new(output_browse)),
     ])
     .with_gap(8.0);
+    let replace_checkbox = Checkbox::new(
+        localizer.text("export-replace-existing-once"),
+        model.output_policy == mondrian_export::preset::ExportOutputPolicy::OverwriteExisting,
+    )
+    .enabled(model.can_replace_output && can_choose_output)
+    .on_change(|enabled| {
+        export_edit_draft_action(ExportDraftEdit::OutputPolicy(if enabled {
+            mondrian_export::preset::ExportOutputPolicy::OverwriteExisting
+        } else {
+            mondrian_export::preset::ExportOutputPolicy::CreateNew
+        }))
+    });
     let enqueue_action = crate::app::ui_actions::export_enqueue_draft_action();
     let enqueue_button = AppIcon::Export
         .text_button_or_label(localizer.text("export-add-to-queue"))
+        .primary()
         .enabled(model.can_enqueue())
         .on_click(enqueue_action);
     let ancillary_import = AppIcon::Folder
@@ -1048,7 +1062,7 @@ pub(super) fn export_panel(model: &ExportPanelModel, localizer: &Localizer) -> P
             queue_section.with_row(PropertyRow::new("", Box::new(clear_terminal_button)));
     }
 
-    PropertyPanel::new(localizer.text("panel-export"))
+    let panel = PropertyPanel::new(localizer.text("panel-export"))
         .with_subtitle({
             let mut args = fluent_bundle::FluentArgs::new();
             args.set("count", model.queue_count as i64);
@@ -1072,8 +1086,41 @@ pub(super) fn export_panel(model: &ExportPanelModel, localizer: &Localizer) -> P
                     .with_height(72.0),
                 ),
         )
-        .with_section(format_section)
         .with_section(
+            PropertySection::new(localizer.text("export-input"))
+                .with_row(PropertyRow::new(
+                    localizer.text("export-sequence"),
+                    Box::new(sequence_dropdown),
+                ))
+                .with_row(PropertyRow::new(
+                    localizer.text("export-summary"),
+                    Box::new(Label::new(sequence_summary).muted()),
+                ))
+                .with_row(PropertyRow::new(
+                    localizer.text("export-range"),
+                    Box::new(range_dropdown),
+                )),
+        )
+        .with_section(
+            PropertySection::new(localizer.text("export-output"))
+                .with_row(PropertyRow::new(
+                    localizer.text("export-path"),
+                    Box::new(output_row),
+                ))
+                .with_row(PropertyRow::new("", Box::new(replace_checkbox)))
+                .with_row(
+                    PropertyRow::new(
+                        localizer.text("export-status"),
+                        Box::new(Label::new(status_text).muted().wrapped()),
+                    )
+                    .with_content_height(),
+                )
+                .with_row(PropertyRow::new("", Box::new(enqueue_button))),
+        )
+        .with_section(queue_section)
+        .with_section(format_section);
+    let panel = if metadata_enabled {
+        panel.with_section(
             PropertySection::new(localizer.text("export-delivery-metadata"))
                 .with_row(PropertyRow::new(
                     localizer.text("export-title"),
@@ -1092,6 +1139,10 @@ pub(super) fn export_panel(model: &ExportPanelModel, localizer: &Localizer) -> P
                     Box::new(language_input),
                 )),
         )
+    } else {
+        panel
+    };
+    panel
         .with_section(color_section)
         .with_section(signal_section)
         .with_section(encoding_section)
@@ -1174,37 +1225,6 @@ pub(super) fn export_panel(model: &ExportPanelModel, localizer: &Localizer) -> P
                     .with_height(58.0),
                 ),
         )
-        .with_section(
-            PropertySection::new(localizer.text("export-input"))
-                .with_row(PropertyRow::new(
-                    localizer.text("export-sequence"),
-                    Box::new(sequence_dropdown),
-                ))
-                .with_row(PropertyRow::new(
-                    localizer.text("export-summary"),
-                    Box::new(Label::new(sequence_summary).muted()),
-                ))
-                .with_row(PropertyRow::new(
-                    localizer.text("export-range"),
-                    Box::new(range_dropdown),
-                )),
-        )
-        .with_section(
-            PropertySection::new(localizer.text("export-output"))
-                .with_row(PropertyRow::new(
-                    localizer.text("export-path"),
-                    Box::new(output_row),
-                ))
-                .with_row(
-                    PropertyRow::new(
-                        localizer.text("export-status"),
-                        Box::new(Label::new(status_text).muted().wrapped()),
-                    )
-                    .with_content_height(),
-                )
-                .with_row(PropertyRow::new("", Box::new(enqueue_button))),
-        )
-        .with_section(queue_section)
 }
 
 fn export_job_row(job: &ExportJobModel, localizer: &Localizer) -> PropertyRow {
@@ -1228,6 +1248,40 @@ fn export_job_row(job: &ExportJobModel, localizer: &Localizer) -> PropertyRow {
         summary_children.push(FlexChild::fixed(Box::new(
             Label::new(broadcast_qc.clone()).muted().wrapped().with_padding(0.0, 0.0),
         )));
+    }
+    summary_children.push(FlexChild::fixed(Box::new(
+        Label::new(job.output_path.display().to_string())
+            .muted()
+            .wrapped()
+            .with_padding(0.0, 0.0),
+    )));
+    if job.can_retry {
+        let retry = AppIcon::Redo
+            .text_button_or_label(localizer.text("export-retry"))
+            .on_click(crate::app::ui_actions::export_retry_action(job.id, None));
+        let retry_as = AppIcon::Folder
+            .text_button_or_label(localizer.text("export-retry-as"))
+            .on_click(app_shell_export_output_dialog_action(
+                ExportOutputDialogPayload {
+                    default_file_name: job.title.clone(),
+                    extension: job
+                        .output_path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    retry_job_id: Some(job.id),
+                },
+            ));
+        summary_children.push(FlexChild::fixed(Box::new(retry)));
+        summary_children.push(FlexChild::fixed(Box::new(retry_as)));
+    } else if job.is_completed {
+        let reveal = AppIcon::FolderOpenFilled
+            .text_button_or_label(localizer.text("export-reveal"))
+            .on_click(app_shell_reveal_in_file_manager_action(
+                AppShellRevealInFileManagerPayload { path: job.output_path.clone() },
+            ));
+        summary_children.push(FlexChild::fixed(Box::new(reveal)));
     }
     if job.can_cancel {
         let cancel = AppIcon::Trash
@@ -1317,13 +1371,33 @@ pub(super) fn export_job_color_diagnostics_label(
     } else {
         report.actions.iter().map(|action| action.code).collect::<Vec<_>>().join(" ")
     };
-    let verdict = localizer.text(match report.verdict {
-        mondrian_export::queue::ExportColorHealthVerdict::Pass => "export-diagnostic-pass",
-        mondrian_export::queue::ExportColorHealthVerdict::Warn => "export-diagnostic-warn",
-        mondrian_export::queue::ExportColorHealthVerdict::Fail => "export-diagnostic-fail",
-    });
+    // The strict health report covers both color-path checks and a zero-transfer
+    // GPU scheduling objective. Show them separately so valid CPU/encoder
+    // transfers do not appear to be failed color output.
+    let check_verdict = |scheduling: bool| {
+        let severity = report
+            .checks
+            .iter()
+            .filter(|check| {
+                (check.area == mondrian_export::ExportColorHealthArea::StageScheduling)
+                    == scheduling
+            })
+            .map(|check| check.severity)
+            .max_by_key(|severity| match severity {
+                ExportColorHealthSeverity::Pass => 0,
+                ExportColorHealthSeverity::Warn => 1,
+                ExportColorHealthSeverity::Fail => 2,
+            })
+            .unwrap_or(ExportColorHealthSeverity::Pass);
+        localizer.text(match severity {
+            ExportColorHealthSeverity::Pass => "export-diagnostic-pass",
+            ExportColorHealthSeverity::Warn => "export-diagnostic-warn",
+            ExportColorHealthSeverity::Fail => "export-diagnostic-fail",
+        })
+    };
     let mut args = fluent_bundle::FluentArgs::new();
-    args.set("verdict", verdict);
+    args.set("color_verdict", check_verdict(false));
+    args.set("scheduling_verdict", check_verdict(true));
     args.set("assets", asset_issue_segment);
     args.set("causes", root_causes);
     args.set("actions", actions);

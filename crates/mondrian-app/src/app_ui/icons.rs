@@ -11,6 +11,18 @@ use mondrian_ui_widgets::{Button, IconButton, VectorIcon, VectorIconError};
 pub enum AppIcon {
     /// Add item outline icon.
     Add,
+    /// Title alignment left.
+    AlignLeft,
+    /// Title alignment center.
+    AlignCenter,
+    /// Title alignment right.
+    AlignRight,
+    /// Title alignment top.
+    AlignTop,
+    /// Title alignment middle.
+    AlignMiddle,
+    /// Title alignment bottom.
+    AlignBottom,
     /// Anchor point icon.
     Anchor,
     /// Left bracket in/out range icon.
@@ -71,6 +83,16 @@ pub enum AppIcon {
     LeftFrameFilled,
     /// List icon.
     List,
+    /// Static keyframe marker.
+    KeyframeStatic,
+    /// Animated property with no key at the current time.
+    KeyframeEmpty,
+    /// Key at the current author time.
+    KeyframeFilled,
+    /// Linked scale axes.
+    Link,
+    /// Independently editable scale axes.
+    UnlinkAxes,
     /// Lock icon.
     Lock,
     /// Magnet/snap icon.
@@ -117,8 +139,14 @@ pub enum AppIcon {
 
 impl AppIcon {
     /// Every bundled product icon that should remain parseable by the custom UI.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 63] = [
         Self::Add,
+        Self::AlignLeft,
+        Self::AlignCenter,
+        Self::AlignRight,
+        Self::AlignTop,
+        Self::AlignMiddle,
+        Self::AlignBottom,
         Self::Anchor,
         Self::BracketsLeft,
         Self::BracketsRight,
@@ -149,6 +177,11 @@ impl AppIcon {
         Self::Info,
         Self::LeftFrameFilled,
         Self::List,
+        Self::KeyframeStatic,
+        Self::KeyframeEmpty,
+        Self::KeyframeFilled,
+        Self::Link,
+        Self::UnlinkAxes,
         Self::Lock,
         Self::Magnet,
         Self::Music,
@@ -176,6 +209,12 @@ impl AppIcon {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Add => "app.add",
+            Self::AlignLeft => "app.align-left",
+            Self::AlignCenter => "app.align-center",
+            Self::AlignRight => "app.align-right",
+            Self::AlignTop => "app.align-top",
+            Self::AlignMiddle => "app.align-middle",
+            Self::AlignBottom => "app.align-bottom",
             Self::Anchor => "app.anchor",
             Self::BracketsLeft => "app.brackets-left",
             Self::BracketsRight => "app.brackets-right",
@@ -206,6 +245,11 @@ impl AppIcon {
             Self::Info => "app.info",
             Self::LeftFrameFilled => "app.left-frame-filled",
             Self::List => "app.list",
+            Self::KeyframeStatic => "app.keyframe-static",
+            Self::KeyframeEmpty => "app.keyframe-empty",
+            Self::KeyframeFilled => "app.keyframe-filled",
+            Self::Link => "app.link",
+            Self::UnlinkAxes => "app.unlink-axes",
             Self::Lock => "app.lock",
             Self::Magnet => "app.magnet",
             Self::Music => "app.music",
@@ -234,6 +278,12 @@ impl AppIcon {
     pub const fn svg(self) -> &'static str {
         match self {
             Self::Add => include_str!("../../assets/icons/add.svg"),
+            Self::AlignLeft => include_str!("../../assets/icons/align_left.svg"),
+            Self::AlignCenter => include_str!("../../assets/icons/align_center.svg"),
+            Self::AlignRight => include_str!("../../assets/icons/align_right.svg"),
+            Self::AlignTop => include_str!("../../assets/icons/align_top.svg"),
+            Self::AlignMiddle => include_str!("../../assets/icons/align_middle.svg"),
+            Self::AlignBottom => include_str!("../../assets/icons/align_bottom.svg"),
             Self::Anchor => include_str!("../../assets/icons/anchor.svg"),
             Self::BracketsLeft => include_str!("../../assets/icons/brackets_left.svg"),
             Self::BracketsRight => include_str!("../../assets/icons/brackets_right.svg"),
@@ -264,6 +314,11 @@ impl AppIcon {
             Self::Info => include_str!("../../assets/icons/info.svg"),
             Self::LeftFrameFilled => include_str!("../../assets/icons/left_frame_fill.svg"),
             Self::List => include_str!("../../assets/icons/list.svg"),
+            Self::KeyframeStatic => include_str!("../../assets/icons/keyframe_static.svg"),
+            Self::KeyframeEmpty => include_str!("../../assets/icons/keyframe_empty.svg"),
+            Self::KeyframeFilled => include_str!("../../assets/icons/keyframe_filled.svg"),
+            Self::Link => include_str!("../../assets/icons/link.svg"),
+            Self::UnlinkAxes => include_str!("../../assets/icons/unlink_axes.svg"),
             Self::Lock => include_str!("../../assets/icons/lock.svg"),
             Self::Magnet => include_str!("../../assets/icons/magnet.svg"),
             Self::Music => include_str!("../../assets/icons/music.svg"),

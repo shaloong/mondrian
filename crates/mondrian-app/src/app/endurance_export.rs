@@ -2896,6 +2896,7 @@ mod durable_verifier_evidence_tests {
             artifact_publication: completed
                 .then_some(ExportArtifactPublicationEvidence::Durable { output_path: path }),
             executed: true,
+            can_retry: false,
         }
     }
 

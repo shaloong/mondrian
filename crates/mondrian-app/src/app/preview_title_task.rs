@@ -107,7 +107,18 @@ struct PreviewTitleCacheEntry {
     state: PreviewTitleCacheState,
 }
 
+/// Presentation-only observation of the worker's real font namespace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum TitleFontCatalogState {
+    #[default]
+    Unrequested,
+    Loading,
+    Ready(Arc<[String]>),
+    Unavailable(String),
+}
+
 enum PreviewTitleTaskResult {
+    FontCatalog(Arc<[String]>),
     Pixels {
         identity: BasicTitleRasterRequestIdentity,
         result: Result<BasicTitleRasterFrame, BasicTitleRasterError>,
@@ -118,9 +129,12 @@ enum PreviewTitleTaskResult {
     },
 }
 
-struct PreviewTitleJob {
-    request: PreviewTitleRasterRequest,
-    with_pixels: bool,
+enum PreviewTitleJob {
+    Raster {
+        request: PreviewTitleRasterRequest,
+        with_pixels: bool,
+    },
+    FontCatalog,
 }
 
 pub(crate) struct PreviewTitleTask {
@@ -132,6 +146,7 @@ pub(crate) struct PreviewTitleTask {
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     worker_start_failure: Option<String>,
+    font_catalog: TitleFontCatalogState,
     cache: HashMap<BasicTitleRasterRequestIdentity, PreviewTitleCacheEntry>,
     completed_order: VecDeque<BasicTitleRasterRequestIdentity>,
     completed_bytes: usize,
@@ -183,11 +198,41 @@ impl PreviewTitleTask {
             worker: None,
             stop,
             worker_start_failure: None,
+            font_catalog: TitleFontCatalogState::Unrequested,
             cache: HashMap::new(),
             completed_order: VecDeque::new(),
             completed_bytes: 0,
             cache_byte_budget: TITLE_RESULT_CACHE_BYTES,
         }
+    }
+
+    /// Admit one lazy catalog job on the existing raster owner. A full queue
+    /// remains retryable when its next completion wakes the host.
+    pub(crate) fn request_font_catalog(&mut self) {
+        if !matches!(self.font_catalog, TitleFontCatalogState::Unrequested) {
+            return;
+        }
+        if let Err(error) = self.ensure_worker() {
+            self.font_catalog = TitleFontCatalogState::Unavailable(error);
+            return;
+        }
+        let Some(jobs) = self.jobs.as_ref() else {
+            self.font_catalog =
+                TitleFontCatalogState::Unavailable("Basic Title worker unavailable".to_owned());
+            return;
+        };
+        match jobs.try_send(PreviewTitleJob::FontCatalog) {
+            Ok(()) => self.font_catalog = TitleFontCatalogState::Loading,
+            Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.font_catalog =
+                    TitleFontCatalogState::Unavailable("Basic Title worker unavailable".to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn font_catalog(&self) -> &TitleFontCatalogState {
+        &self.font_catalog
     }
 
     /// Apply the product-owned retained-result budget online.
@@ -274,7 +319,8 @@ impl PreviewTitleTask {
                 "Basic Title worker is unavailable".to_owned(),
             ));
         };
-        match jobs.try_send(PreviewTitleJob { request: request.into_owned(), with_pixels }) {
+        match jobs.try_send(PreviewTitleJob::Raster { request: request.into_owned(), with_pixels })
+        {
             Ok(()) => {
                 self.completed_order.retain(|cached| *cached != identity);
                 self.cache.insert(
@@ -305,6 +351,10 @@ impl PreviewTitleTask {
             };
             drained = drained.saturating_add(1);
             let (identity, result) = match result {
+                PreviewTitleTaskResult::FontCatalog(families) => {
+                    self.font_catalog = TitleFontCatalogState::Ready(families);
+                    continue;
+                }
                 PreviewTitleTaskResult::Pixels { identity, result } => {
                     (identity, result.map(PreviewTitleCacheState::Ready))
                 }
@@ -332,6 +382,11 @@ impl PreviewTitleTask {
             poll.candidate_progress = true;
         }
         if worker_disconnected {
+            if matches!(self.font_catalog, TitleFontCatalogState::Loading) {
+                self.font_catalog = TitleFontCatalogState::Unavailable(
+                    "Basic Title worker terminated before publishing the font catalog".to_owned(),
+                );
+            }
             let pending = self
                 .cache
                 .iter()
@@ -473,9 +528,24 @@ fn preview_title_worker(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let request = job.request;
+        let (request, with_pixels) = match job {
+            PreviewTitleJob::Raster { request, with_pixels } => (request, with_pixels),
+            PreviewTitleJob::FontCatalog => {
+                let catalog = rasterizer.available_font_families().into();
+                if stop.load(Ordering::Acquire)
+                    || !publish_title_result(
+                        &results,
+                        &work_notifier,
+                        PreviewTitleTaskResult::FontCatalog(catalog),
+                    )
+                {
+                    break;
+                }
+                continue;
+            }
+        };
         let identity = request.identity();
-        let result = if job.with_pixels {
+        let result = if with_pixels {
             PreviewTitleTaskResult::Pixels {
                 identity,
                 result: rasterizer.rasterize(
@@ -554,6 +624,41 @@ mod tests {
             sampled_resolution: Resolution::HD,
             working_color_space: WorkingColorSpace::LinearRec709,
         }
+    }
+
+    #[test]
+    fn font_catalog_is_retained_on_the_same_raster_worker_without_frame_authority() {
+        let mut task = PreviewTitleTask::default();
+        task.request_font_catalog();
+        assert_eq!(task.font_catalog(), &TitleFontCatalogState::Loading);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let catalog = loop {
+            let poll = task.poll_finished();
+            assert!(!poll.candidate_progress);
+            if let TitleFontCatalogState::Ready(families) = task.font_catalog() {
+                break Arc::clone(families);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "font catalog did not complete: {:?}",
+                task.font_catalog()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!catalog.is_empty());
+        assert!(catalog.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(catalog
+            .iter()
+            .any(|family| family == mondrian_core::default_basic_title_font_family()));
+        task.request_font_catalog();
+        let TitleFontCatalogState::Ready(next) = task.font_catalog() else {
+            panic!("ready catalog must be retained");
+        };
+        assert!(Arc::ptr_eq(&catalog, next));
+        assert_eq!(
+            task.shutdown_and_wait(),
+            PreviewOwnedWorkerShutdown::Terminated
+        );
     }
 
     #[test]
@@ -796,6 +901,8 @@ mod tests {
             match results.try_recv().expect("published title result") {
                 PreviewTitleTaskResult::Pixels { identity, .. }
                 | PreviewTitleTaskResult::Metadata { identity, .. } => identity,
+                PreviewTitleTaskResult::FontCatalog(_) =>
+                    panic!("expected the published raster result"),
             },
             identity
         );

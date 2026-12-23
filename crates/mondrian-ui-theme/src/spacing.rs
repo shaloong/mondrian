@@ -34,6 +34,10 @@ pub struct SpacingTokens {
     // 面板间距
     pub panel_gap: f32,
     pub panel_inner_margin: (f32, f32),
+    /// Standard dock panel header from the workbench component design.
+    pub dock_header_height: f32,
+    /// Compact header for the timeline and other dense panel groups.
+    pub dock_header_compact_height: f32,
 
     // 部件高度
     pub interact_height: f32, // 按钮/输入框标准高度
@@ -43,11 +47,14 @@ pub struct SpacingTokens {
     pub border_standard: f32,
     pub border_emphasis: f32,
 
+    /// Gutter reserved by ordinary scroll containers.
+    pub scrollbar_gutter: f32,
+
     // 时间线专属
     pub timeline_track_height: f32,
     pub timeline_ruler_height: f32,
     pub timeline_clip_radius: f32,
-    pub timeline_track_label_width: f32,
+    pub timeline_track_header_width: f32,
     pub timeline_scrollbar_size: f32,
     pub timeline_default_pixels_per_frame: f32,
     pub timeline_scrollbar_min_thumb: f32,
@@ -58,7 +65,6 @@ pub struct SpacingTokens {
     pub timeline_tool_button_size: f32,
     pub timeline_tool_button_gap: f32,
     pub timeline_toolbar_height: f32,
-    pub timeline_toolbar_group_gap: f32,
     pub timeline_content_trailing_padding: f32,
     pub timeline_min_track_height: f32,
     pub timeline_max_track_height: f32,
@@ -68,6 +74,14 @@ pub struct SpacingTokens {
     pub inspector_panel_width: f32,
     pub inspector_group_header_height: f32,
     pub property_row_height: f32,
+    /// Compact parameter entry and visual-layer geometry from the Inspector design.
+    pub inspector_field_height: f32,
+    /// Transform row including its vertical separation.
+    pub inspector_transform_row_height: f32,
+    /// Compact animation and linked-axis marker extent.
+    pub inspector_marker_size: f32,
+    /// Horizontal inset of Inspector sections.
+    pub inspector_content_margin: f32,
 
     // 查看器
     pub viewer_default_width: f32,
@@ -217,6 +231,8 @@ impl Default for SpacingTokens {
 
             panel_gap: 10.0,
             panel_inner_margin: (12.0, 12.0),
+            dock_header_height: 44.0,
+            dock_header_compact_height: 40.0,
 
             interact_height: 28.0,
             icon_size: 14.0,
@@ -224,21 +240,22 @@ impl Default for SpacingTokens {
             border_standard: 1.0,
             border_emphasis: 2.0,
 
+            scrollbar_gutter: 8.0,
+
             timeline_track_height: 42.0,
             timeline_ruler_height: 28.0,
             timeline_clip_radius: 4.0,
-            timeline_track_label_width: 96.0,
-            timeline_scrollbar_size: 8.0,
+            timeline_track_header_width: 144.0,
+            timeline_scrollbar_size: 16.0,
             timeline_default_pixels_per_frame: 4.0,
-            timeline_scrollbar_min_thumb: 28.0,
-            timeline_scrollbar_handle_size: 12.0,
-            timeline_scrollbar_handle_visual_size: 8.0,
+            timeline_scrollbar_min_thumb: 44.0,
+            timeline_scrollbar_handle_size: 16.0,
+            timeline_scrollbar_handle_visual_size: 12.0,
             timeline_scrollbar_track_visual_thickness: 6.0,
             timeline_scrollbar_body_visual_thickness: 5.0,
-            timeline_tool_button_size: 26.0,
-            timeline_tool_button_gap: 4.0,
-            timeline_toolbar_height: 34.0,
-            timeline_toolbar_group_gap: 10.0,
+            timeline_tool_button_size: 28.0,
+            timeline_tool_button_gap: 8.0,
+            timeline_toolbar_height: 40.0,
             timeline_content_trailing_padding: 160.0,
             timeline_min_track_height: 30.0,
             timeline_max_track_height: 96.0,
@@ -247,6 +264,10 @@ impl Default for SpacingTokens {
             inspector_panel_width: 344.0,
             inspector_group_header_height: 28.0,
             property_row_height: 28.0,
+            inspector_field_height: 32.0,
+            inspector_transform_row_height: 40.0,
+            inspector_marker_size: 24.0,
+            inspector_content_margin: 16.0,
 
             viewer_default_width: 480.0,
             viewer_default_height: 270.0,

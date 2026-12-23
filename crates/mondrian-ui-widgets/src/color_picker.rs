@@ -1053,6 +1053,8 @@ impl Default for ColorPickerTriggerOptions {
 /// Compact color trigger that opens a full [`ColorPicker`] in the overlay pass.
 pub struct ColorPickerTrigger {
     id: WidgetId,
+    inspection_identity: crate::control_inspection::ControlInspectionIdentity,
+    accessible_name: Option<String>,
     bounds: Rect,
     picker: ColorPicker,
     options: ColorPickerTriggerOptions,
@@ -1073,6 +1075,8 @@ impl ColorPickerTrigger {
     pub fn with_options(color: Color, options: ColorPickerTriggerOptions) -> Self {
         Self {
             id: WidgetId::new(),
+            inspection_identity: crate::control_inspection::ControlInspectionIdentity::default(),
+            accessible_name: None,
             bounds: Rect::ZERO,
             picker: ColorPicker::new(color),
             options,
@@ -1082,6 +1086,11 @@ impl ColorPickerTrigger {
             enabled: true,
             picker_pointer_captured: false,
         }
+    }
+
+    /// Stable key for model-only refresh of this closed picker.
+    pub fn control_inspection_key(&self) -> Option<&str> {
+        self.inspection_identity.key()
     }
 
     /// Current color.
@@ -1210,6 +1219,24 @@ impl ColorPickerTrigger {
 }
 
 impl Widget for ColorPickerTrigger {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn set_control_inspection_key(&mut self, key: Option<String>) -> bool {
+        self.inspection_identity.set_key(key);
+        true
+    }
+
+    fn set_accessible_name(&mut self, name: Option<String>) -> bool {
+        self.accessible_name = name.filter(|name| !name.is_empty());
+        true
+    }
+
     fn id(&self) -> WidgetId {
         self.id
     }
@@ -1365,7 +1392,7 @@ impl Widget for ColorPickerTrigger {
         let rgba = self.color().to_rgba();
         Some(
             AccessibilityNode::new(self.id, AccessibilityRole::ColorPicker)
-                .with_name("Color")
+                .with_name(self.accessible_name.as_deref().unwrap_or("Color"))
                 .with_state(AccessibilityState {
                     focusable: self.enabled,
                     focused: self.focused,

@@ -483,9 +483,11 @@ impl NewProjectDialog {
             proxy_checkbox,
             preview_cache_checkbox,
             cancel_button: Button::new(cancel_text)
+                .secondary()
                 .on_click(app_shell_cancel_new_project_dialog_action()),
             create_button: AppIcon::PlusFilled
                 .text_button_or_label(&create_text)
+                .primary()
                 .on_click(app_shell_confirm_new_project_dialog_action()),
         }
     }

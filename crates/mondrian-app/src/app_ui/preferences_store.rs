@@ -17,6 +17,7 @@ use crate::app::native_audio_plugin::{NativeAudioPluginFormat, NativeAudioPlugin
 use crate::app::openfx_catalog::OpenFxBundleSelection;
 use crate::app_ui::localization::AppUiLocalePreference;
 use crate::app_ui::shortcuts::{is_known_shortcut_id, AppUiShortcutOverride};
+use crate::app_ui::workspace_catalog::{selected_workspace_layout, NamedWorkspaceCatalog};
 use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 
 const APP_UI_PREFERENCES_FILE: &str = "app_ui_preferences.json";
@@ -39,7 +40,7 @@ pub struct AppUiPreferences {
     pub theme_preference: ThemePreference,
     /// Machine-local UI language; never persisted in a Project.
     pub locale_preference: AppUiLocalePreference,
-    /// Built-in workspace preset restored when the app UI shell opens.
+    /// Active workspace identity restored when the app UI shell opens.
     pub workspace_preset: WorkspacePreset,
     /// Most recently opened project files for the startup surface.
     pub recent_projects: Vec<PathBuf>,
@@ -51,12 +52,18 @@ pub struct AppUiPreferences {
     pub shortcut_overrides: Vec<AppUiShortcutOverride>,
     /// Persisted custom dock layout for the app UI workspace.
     pub custom_workspace_layout: Option<AppUiWorkspaceLayout>,
+    /// User-named workspace layouts, keyed independently of names.
+    #[serde(default, skip_serializing_if = "NamedWorkspaceCatalog::is_empty")]
+    pub named_workspaces: NamedWorkspaceCatalog,
     /// Floating tool groups remain visible across workspace preset switches,
     /// in back-to-front order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floating_tools: Vec<super::workspace_layout::FloatingToolLayout>,
     /// Waveform display mode for audio clips on the timeline.
     pub waveform_display: WaveformDisplay,
+    /// Whether Inspector scale field edits preserve the current axis proportion.
+    #[serde(default = "default_inspector_scale_linked")]
+    pub inspector_scale_linked: bool,
     /// Presentation-only background visible through transparent Viewer pixels.
     pub viewer_canvas_background: ViewerCanvasBackground,
     /// Machine-local professional Scopes analysis and presentation controls.
@@ -86,8 +93,10 @@ impl Default for AppUiPreferences {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: VideoScopesSettings::default(),
             audio_output_device: mondrian_media::RealtimeAudioOutputDeviceSelection::SystemDefault,
@@ -96,6 +105,10 @@ impl Default for AppUiPreferences {
             display_management: mondrian_core::DisplayManagementPolicy::default(),
         }
     }
+}
+
+fn default_inspector_scale_linked() -> bool {
+    true
 }
 
 pub(super) fn default_audio_output_layout() -> mondrian_core::AudioChannelLayout {
@@ -197,9 +210,19 @@ impl AppUiPreferences {
             self.workspace_preset = WorkspacePreset::Editing;
             self.custom_workspace_layout = None;
         }
+        self.named_workspaces = self.named_workspaces.sanitized();
+        if let WorkspacePreset::Named(id) = self.workspace_preset
+            && self.named_workspaces.get(id).is_none()
+        {
+            self.workspace_preset = WorkspacePreset::Editing;
+        }
         self.floating_tools = super::workspace_layout::FloatingToolLayout::sanitize_groups(
             self.floating_tools,
-            self.custom_workspace_layout.as_ref(),
+            selected_workspace_layout(
+                self.workspace_preset,
+                self.custom_workspace_layout.as_ref(),
+                &self.named_workspaces,
+            ),
         );
         self
     }
@@ -342,8 +365,10 @@ mod tests {
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
                 floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
@@ -378,6 +403,7 @@ mod tests {
                 binding: None,
             }],
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Black,
             video_scopes: VideoScopesSettings {
                 waveform_mode: mondrian_core::WaveformMode::RgbParade,
@@ -419,6 +445,7 @@ mod tests {
                 .expect("OS default ICC policy")
                 .with_icc_rendering_intent(mondrian_core::IccRenderingIntent::RelativeColorimetric),
             floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                 direction: SplitDirection::Horizontal,
                 ratio: 0.37,
@@ -677,6 +704,7 @@ mod tests {
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
@@ -684,6 +712,7 @@ mod tests {
                 reference_output: Default::default(),
                 display_management: Default::default(),
                 floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                     direction: SplitDirection::Vertical,
                     ratio: 12.0,
@@ -747,6 +776,7 @@ mod tests {
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
@@ -754,6 +784,7 @@ mod tests {
                 reference_output: Default::default(),
                 display_management: Default::default(),
                 floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Panel {
                     kind: mondrian_editor_state::state::PanelKind::Assets,
                     active_index: 0,
@@ -823,8 +854,10 @@ mod tests {
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
                 floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
@@ -862,8 +895,10 @@ mod tests {
                     AppUiShortcutOverride { id: "panel.inspector".to_owned(), binding: None },
                 ],
                 floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),

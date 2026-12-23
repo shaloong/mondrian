@@ -408,6 +408,9 @@ impl AppState {
         payload: AudioNativeEditorPayload,
     ) -> Result<()> {
         self.finish_parameter_gesture()?;
+        if payload.open && self.source_monitor().is_some() {
+            self.return_to_program_at(self.current_frame(), super::TimelineSeekSource::Settled)?;
+        }
         let prepared =
             self.prepare_native_audio_editor_context(payload.clone())
                 .inspect_err(|_error| {

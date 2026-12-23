@@ -17,8 +17,8 @@ pub use artifact::{
 };
 pub use identity::{TimelineRenderCacheFormat, TimelineRenderCacheIdentity};
 pub use service::{
-    TimelineRenderCacheConfig, TimelineRenderCacheDiagnostics, TimelineRenderCacheLookup,
-    TimelineRenderCacheResult, TimelineRenderCacheService, TimelineRenderCacheShutdownEvidence,
-    TimelineRenderCacheSubmission,
+    TimelineRenderCacheClearTicket, TimelineRenderCacheConfig, TimelineRenderCacheDiagnostics,
+    TimelineRenderCacheLookup, TimelineRenderCacheResult, TimelineRenderCacheService,
+    TimelineRenderCacheShutdownEvidence, TimelineRenderCacheSubmission,
 };
 pub use store::TimelineRenderCacheUsage;

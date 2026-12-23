@@ -1489,7 +1489,7 @@ fn run_authoring_scale(
         "project.proxy_mode_toggle",
         AuthoringOperationClass::ProjectSetting,
         |state| {
-            state.set_asset_proxy_mode(handles.proxy_toggle_asset_id, true);
+            state.set_asset_proxy_mode(handles.proxy_toggle_asset_id, true)?;
             if state.is_asset_proxy_mode(handles.proxy_toggle_asset_id) {
                 Ok(())
             } else {

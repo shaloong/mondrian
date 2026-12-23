@@ -241,8 +241,22 @@ Admission returns a structured `ExportAdmissionError`; it never reports success
 after delivery rejection, worker startup failure, or capacity rejection. The heavy `RenderJob`
 payload is immutable and consumed exactly once at dispatch. UI and Headless
 observers receive only bounded `ExportJobSnapshot` values, so polling cannot
-clone a Project-sized Timeline. Terminal snapshots retain no heavy payload and
-are capped at 256 entries until explicit cleanup.
+clone a Project-sized Timeline. Terminal snapshots are capped at 256 entries
+until explicit cleanup. A failed or cancelled attempt whose output was conclusively
+not published may retain its original frozen input for a new attempt. Retained inputs
+and live jobs share the 64-job ownership budget; the oldest retry inputs are
+released first while lightweight terminal history remains visible. An imported
+external publishing phase with a live provider lease must return that lease
+before publishing a terminal outcome and can only be readmitted by the owner.
+
+Retry creates a new job and attempt generation through ordinary admission, using
+the original immutable authoring capture and an absent destination. A rejected
+retry preserves the original retry input if its history remains retained. Retry
+As changes only the destination. The App's explicit overwrite confirmation is
+bound to one selected destination and authoring session and is consumed at
+submission. Only delivery families with a single replaceable file expose it;
+directory delivery and ordinary retry remain create-only. The panel reveals a
+published artifact using its actual recorded route.
 
 ## Lifecycle, progress, and cancellation
 

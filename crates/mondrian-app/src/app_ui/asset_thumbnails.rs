@@ -8,8 +8,9 @@ use mondrian_ui_core::RasterImageColorSpace;
 use mondrian_ui_widgets::RasterImage;
 
 use crate::app::thumbnail_service::{
-    AssetThumbnailService, ThumbnailDiagnostics, ThumbnailFailure, ThumbnailFailureReason,
-    ThumbnailLookupState, ThumbnailRasterColorSpace,
+    AssetFileStatus, AssetProxyStatus, AssetSourceDemand, AssetThumbnailService,
+    ThumbnailDiagnostics, ThumbnailFailure, ThumbnailFailureReason, ThumbnailLookupState,
+    ThumbnailRasterColorSpace,
 };
 use crate::app_ui::panels::{AssetThumbnailSource, AssetThumbnailState};
 
@@ -87,6 +88,18 @@ impl Default for AssetThumbnailAdapter {
 }
 
 impl AssetThumbnailSource for AssetThumbnailAdapter {
+    fn reconcile_file_sources(&self, demands: &[AssetSourceDemand<'_>]) {
+        self.service.reconcile_file_sources(demands);
+    }
+
+    fn source_status(&self, asset: &AssetRecord) -> AssetFileStatus {
+        self.service.source_status(asset)
+    }
+
+    fn proxy_status(&self, asset: &AssetRecord) -> AssetProxyStatus {
+        self.service.proxy_status(asset)
+    }
+
     fn thumbnail_for_asset(&self, asset: &AssetRecord) -> AssetThumbnailState {
         match self.service.thumbnail_for_asset(asset) {
             ThumbnailLookupState::Unavailable => AssetThumbnailState::Unavailable,

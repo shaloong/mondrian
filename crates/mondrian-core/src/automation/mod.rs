@@ -2485,6 +2485,26 @@ impl AnimatedProperty {
         &self,
         ids: &[KeyframeId],
     ) -> Result<Vec<Vec<Keyframe<AnimationChannelValue>>>> {
+        self.capture_keyframe_groups(ids)?
+            .into_iter()
+            .map(|members| {
+                if members.len() != self.channel_count() {
+                    return Err(parameter_value_error(
+                        &self.descriptor.path,
+                        "incomplete selected key",
+                    ));
+                }
+                Ok(members.into_iter().map(|member| member.keyframe).collect())
+            })
+            .collect()
+    }
+
+    /// Capture every participating channel for the selected stable identities.
+    /// Independent identities at the same time retain separate group membership.
+    pub fn capture_keyframe_groups(
+        &self,
+        ids: &[KeyframeId],
+    ) -> Result<Vec<Vec<IndexedChannelKeyframe>>> {
         let requested: HashSet<_> = ids.iter().copied().collect();
         if requested.is_empty() || requested.len() != ids.len() {
             return Err(parameter_value_error(
@@ -2493,27 +2513,28 @@ impl AnimatedProperty {
             ));
         }
         let mut groups: HashMap<_, Vec<_>> = HashMap::with_capacity(ids.len());
-        for channel in &self.channels {
-            for key in channel.keyframes() {
-                if requested.contains(&key.id) {
-                    groups.entry(key.id).or_default().push(key.clone());
+        for (channel_index, channel) in self.channels.iter().enumerate() {
+            for keyframe in channel.keyframes() {
+                if requested.contains(&keyframe.id) {
+                    groups
+                        .entry(keyframe.id)
+                        .or_default()
+                        .push(IndexedChannelKeyframe { channel_index, keyframe: keyframe.clone() });
                 }
             }
         }
         ids.iter()
             .map(|id| {
-                let keys = groups.remove(id).ok_or_else(|| {
+                let members = groups.remove(id).ok_or_else(|| {
                     parameter_value_error(&self.descriptor.path, "missing selected key")
                 })?;
-                if keys.len() != self.channel_count()
-                    || keys.iter().any(|key| key.time != keys[0].time)
-                {
+                if members.iter().any(|member| member.keyframe.time != members[0].keyframe.time) {
                     return Err(parameter_value_error(
                         &self.descriptor.path,
-                        "incomplete selected key",
+                        "inconsistent selected key time",
                     ));
                 }
-                Ok(keys)
+                Ok(members)
             })
             .collect()
     }
@@ -2789,6 +2810,64 @@ impl AnimatedProperty {
         Ok(())
     }
 
+    /// Numeric curve editing domain. A declared schema contract owns hard limits;
+    /// otherwise the parameter's representable scalar type supplies them.
+    pub fn numeric_curve_contract(&self, channel_index: usize) -> Option<ParameterNumericContract> {
+        if !self.descriptor.schema.is_animatable || self.channel(channel_index).is_none() {
+            return None;
+        }
+        let (min, max, step) = match self.value_type() {
+            PropertyValueType::Float
+            | PropertyValueType::Vec2
+            | PropertyValueType::Vec3
+            | PropertyValueType::Vec4 => (-f64::from(f32::MAX), f64::from(f32::MAX), None),
+            PropertyValueType::Double
+            | PropertyValueType::DoubleVec2
+            | PropertyValueType::DoubleVec3 => (-f64::MAX, f64::MAX, None),
+            PropertyValueType::Int => (i64::MIN as f64, i64::MAX as f64, Some(1.0)),
+            _ => return None,
+        };
+        if let Some(contracts) = &self.descriptor.schema.numeric {
+            return contracts.get(channel_index).copied();
+        }
+        ParameterNumericContract::closed(min, max, step, ParameterInvalidValuePolicy::Clamp).ok()
+    }
+
+    /// Resolve an exact channel edit without creating another animation model.
+    pub fn edit_channel_keyframes(
+        &mut self,
+        channel_index: usize,
+        edit: ChannelKeyframeEdit,
+    ) -> Result<()> {
+        self.numeric_curve_contract(channel_index).ok_or_else(|| {
+            parameter_value_error(&self.descriptor.path, "channel has no numeric curve domain")
+        })?;
+        match edit {
+            ChannelKeyframeEdit::SetKey { keyframe } => {
+                self.set_channel_keyframe_with_group(channel_index, keyframe, true)
+            }
+            ChannelKeyframeEdit::Translate { keyframe_ids, time_delta, value_offset } => self
+                .transform_selected_keyframes(
+                    &keyframe_ids,
+                    time_delta,
+                    value_offset.map(|offset| (channel_index, offset.delta, offset.steps)),
+                    KeyframeSelectionScope::Channel(channel_index),
+                ),
+            ChannelKeyframeEdit::Remove { keyframe_ids, retain_time } => self
+                .remove_selected_keyframes(
+                    &keyframe_ids,
+                    retain_time,
+                    KeyframeSelectionScope::Channel(channel_index),
+                ),
+            ChannelKeyframeEdit::Interpolation { keyframe_ids, interpolation } => self
+                .update_selected_keyframes_interpolation(
+                    &keyframe_ids,
+                    interpolation,
+                    KeyframeSelectionScope::Channel(channel_index),
+                ),
+        }
+    }
+
     /// Atomically insert or move one canonical channel key by stable identity.
     ///
     /// The channel author value retains its numeric precision, independently of
@@ -2800,7 +2879,16 @@ impl AnimatedProperty {
     pub fn set_channel_keyframe(
         &mut self,
         channel_index: usize,
+        keyframe: Keyframe<AnimationChannelValue>,
+    ) -> Result<()> {
+        self.set_channel_keyframe_with_group(channel_index, keyframe, false)
+    }
+
+    fn set_channel_keyframe_with_group(
+        &mut self,
+        channel_index: usize,
         mut keyframe: Keyframe<AnimationChannelValue>,
+        move_group: bool,
     ) -> Result<()> {
         self.admit_channels(|candidate| {
             if !candidate.descriptor.schema.is_animatable {
@@ -2816,6 +2904,33 @@ impl AnimatedProperty {
                 ));
             }
             candidate.admit_channel_keyframe(channel_index, &mut keyframe)?;
+            if move_group
+                && candidate.channels[channel_index]
+                    .keyframes
+                    .iter()
+                    .any(|existing| existing.id == keyframe.id && existing.time != keyframe.time)
+            {
+                for (index, channel) in candidate.channels.iter_mut().enumerate() {
+                    if index == channel_index {
+                        continue;
+                    }
+                    if let Some(key_index) =
+                        channel.keyframes.iter().position(|key| key.id == keyframe.id)
+                    {
+                        if channel
+                            .keyframe_at(keyframe.time)
+                            .is_some_and(|key| key.id != keyframe.id)
+                        {
+                            return Err(parameter_value_error(
+                                &candidate.descriptor.path,
+                                "key group collides with an unselected key",
+                            ));
+                        }
+                        channel.keyframes[key_index].time = keyframe.time;
+                        channel.keyframes.sort_by_key(|key| key.time);
+                    }
+                }
+            }
             let channel = &mut candidate.channels[channel_index];
             if channel.keyframe_at(keyframe.time).is_some_and(|key| key.id != keyframe.id) {
                 return Err(parameter_value_error(
@@ -2840,28 +2955,62 @@ impl AnimatedProperty {
     /// incomplete groups and invalid values leave the entire property unchanged.
     pub fn paste_complete_keyframes(
         &mut self,
-        mut groups: Vec<Vec<Keyframe<AnimationChannelValue>>>,
+        groups: Vec<Vec<Keyframe<AnimationChannelValue>>>,
+    ) -> Result<()> {
+        if groups.iter().any(|keys| keys.len() != self.channel_count()) {
+            return Err(parameter_value_error(
+                &self.descriptor.path,
+                "invalid complete key batch",
+            ));
+        }
+        self.paste_keyframe_groups(
+            groups
+                .into_iter()
+                .map(|keys| {
+                    keys.into_iter()
+                        .enumerate()
+                        .map(|(channel_index, keyframe)| IndexedChannelKeyframe {
+                            channel_index,
+                            keyframe,
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// Replace exactly the addressed channel/time slots in one atomic batch.
+    /// All new group members agree on identity and owner time. Distinct groups
+    /// may share a time only if their channel memberships do not overlap.
+    pub fn paste_keyframe_groups(
+        &mut self,
+        groups: Vec<Vec<IndexedChannelKeyframe>>,
     ) -> Result<()> {
         self.admit_channels(|candidate| {
             let invalid =
-                || parameter_value_error(&candidate.descriptor.path, "invalid complete key batch");
+                || parameter_value_error(&candidate.descriptor.path, "invalid key group batch");
             if !candidate.descriptor.schema.is_animatable || groups.is_empty() {
                 return Err(invalid());
             }
             let mut ids = HashMap::with_capacity(groups.len());
-            let mut times = HashSet::with_capacity(groups.len());
-            for keys in &mut groups {
-                let first = keys.first().ok_or_else(invalid)?;
-                let (id, time) = (first.id, first.time);
-                if keys.len() != candidate.channel_count()
-                    || ids.insert(id, time).is_some()
-                    || !times.insert(time)
-                    || keys.iter().any(|key| key.id != id || key.time != time)
-                {
+            let mut destinations = HashSet::new();
+            let mut by_channel = vec![Vec::new(); candidate.channel_count()];
+            for members in groups {
+                let first = members.first().ok_or_else(invalid)?;
+                let (id, time) = (first.keyframe.id, first.keyframe.time);
+                if ids.insert(id, time).is_some() {
                     return Err(invalid());
                 }
-                for (index, key) in keys.iter_mut().enumerate() {
-                    candidate.admit_channel_keyframe(index, key)?;
+                for IndexedChannelKeyframe { channel_index, mut keyframe } in members {
+                    if channel_index >= candidate.channel_count()
+                        || keyframe.id != id
+                        || keyframe.time != time
+                        || !destinations.insert((channel_index, time))
+                    {
+                        return Err(invalid());
+                    }
+                    candidate.admit_channel_keyframe(channel_index, &mut keyframe)?;
+                    by_channel[channel_index].push(keyframe);
                 }
             }
             for (index, channel) in candidate.channels.iter_mut().enumerate() {
@@ -2875,8 +3024,8 @@ impl AnimatedProperty {
                         "key identity already belongs to another time",
                     ));
                 }
-                channel.keyframes.retain(|key| !times.contains(&key.time));
-                channel.keyframes.extend(groups.iter().map(|keys| keys[index].clone()));
+                channel.keyframes.retain(|key| !destinations.contains(&(index, key.time)));
+                channel.keyframes.extend(std::mem::take(&mut by_channel[index]));
                 channel.keyframes.sort_by_key(|key| key.time);
             }
             candidate.animation_enabled = true;
@@ -3139,54 +3288,65 @@ impl AnimatedProperty {
         ids: &[KeyframeId],
         retain_time: TimelineTime,
     ) -> Result<()> {
+        self.remove_selected_keyframes(ids, retain_time, KeyframeSelectionScope::Complete)
+    }
+
+    /// Remove every member of selected stable identities, including partial groups.
+    pub fn remove_keyframe_groups(
+        &mut self,
+        ids: &[KeyframeId],
+        retain_time: TimelineTime,
+    ) -> Result<()> {
+        self.remove_selected_keyframes(ids, retain_time, KeyframeSelectionScope::Group)
+    }
+
+    fn remove_selected_keyframes(
+        &mut self,
+        ids: &[KeyframeId],
+        retain_time: TimelineTime,
+        selection_scope: KeyframeSelectionScope,
+    ) -> Result<()> {
         self.admit_channels(|candidate| {
-            let identities = ids.iter().copied().collect::<std::collections::HashSet<_>>();
-            if ids.is_empty() || identities.len() != ids.len() {
-                return Err(parameter_value_error(
-                    &candidate.descriptor.path,
-                    "key selection must be nonempty and unique",
-                ));
-            }
-            let times = candidate
-                .channels
-                .first()
-                .into_iter()
-                .flat_map(|channel| &channel.keyframes)
-                .filter(|key| identities.contains(&key.id))
-                .filter(|key| {
-                    candidate.channels.iter().skip(1).all(|channel| {
-                        channel
-                            .keyframes
-                            .binary_search_by_key(&key.time, |other| other.time)
-                            .ok()
-                            .is_some_and(|index| channel.keyframes[index].id == key.id)
-                    })
-                })
-                .map(|key| key.time)
-                .collect::<std::collections::HashSet<_>>();
-            if times.len() != ids.len() {
-                return Err(parameter_value_error(
-                    &candidate.descriptor.path,
-                    "key selection contains a stale or incomplete key",
-                ));
-            }
+            let identities = candidate.resolve_keyframe_selection(ids, selection_scope)?;
             let retained = candidate.evaluate(retain_time);
-            for channel in &mut candidate.channels {
-                channel.keyframes.retain(|key| !times.contains(&key.time));
+            let multi_channel = candidate.channel_count() > 1;
+            let mut fallback = if multi_channel {
+                candidate.value_to_channel_values(&candidate.static_value)?
+            } else {
+                Vec::new()
+            };
+            let sampled = if multi_channel {
+                candidate.value_to_channel_values(&retained)?
+            } else {
+                Vec::new()
+            };
+            let mut revised_fallback = false;
+            for (index, channel) in candidate.channels.iter_mut().enumerate() {
+                let had_keys = !channel.keyframes.is_empty();
+                channel.keyframes.retain(|key| !identities.contains(&key.id));
+                if had_keys && channel.keyframes.is_empty() && multi_channel {
+                    fallback[index] = sampled[index];
+                    revised_fallback = true;
+                }
             }
             if candidate.channels.iter().all(|channel| channel.keyframes.is_empty()) {
                 candidate.static_value = retained;
                 candidate.animation_enabled = false;
                 Ok(())
             } else {
+                if revised_fallback {
+                    candidate.static_value =
+                        candidate.value_from_channel_values(&fallback, &candidate.static_value);
+                }
                 candidate.normalize_channels()
             }
         })
     }
 
-    fn complete_keyframe_selection(
+    fn resolve_keyframe_selection(
         &self,
         ids: &[KeyframeId],
+        selection_scope: KeyframeSelectionScope,
     ) -> Result<std::collections::HashSet<KeyframeId>> {
         let identities = ids.iter().copied().collect::<std::collections::HashSet<_>>();
         if ids.is_empty() || identities.len() != ids.len() {
@@ -3194,6 +3354,36 @@ impl AnimatedProperty {
                 &self.descriptor.path,
                 "key selection must be nonempty and unique",
             ));
+        }
+        if let KeyframeSelectionScope::Channel(index) = selection_scope {
+            let channel = self.channel(index).ok_or_else(|| {
+                parameter_value_error(&self.descriptor.path, "author channel does not exist")
+            })?;
+            if channel.keyframes.iter().filter(|key| identities.contains(&key.id)).count()
+                != ids.len()
+            {
+                return Err(parameter_value_error(
+                    &self.descriptor.path,
+                    "channel selection contains a stale key",
+                ));
+            }
+            return Ok(identities);
+        }
+        if matches!(selection_scope, KeyframeSelectionScope::Group) {
+            let present: HashSet<_> = self
+                .channels
+                .iter()
+                .flat_map(|channel| &channel.keyframes)
+                .filter(|key| identities.contains(&key.id))
+                .map(|key| key.id)
+                .collect();
+            if present != identities {
+                return Err(parameter_value_error(
+                    &self.descriptor.path,
+                    "key selection contains a stale identity",
+                ));
+            }
+            return Ok(identities);
         }
         let complete = self
             .channels
@@ -3234,6 +3424,7 @@ impl AnimatedProperty {
             ids,
             TimelineTime::ZERO,
             Some((channel_index, delta, steps)),
+            KeyframeSelectionScope::Complete,
         )
     }
 
@@ -3241,7 +3432,7 @@ impl AnimatedProperty {
     /// All channels move together and validate the final topology before publication.
     /// Typed scalar values are never evaluated or reconstructed through a float projection.
     pub fn shift_keyframes(&mut self, ids: &[KeyframeId], delta: TimelineTime) -> Result<()> {
-        self.transform_selected_keyframes(ids, delta, None)
+        self.transform_selected_keyframes(ids, delta, None, KeyframeSelectionScope::Complete)
     }
 
     /// Translate complete keys in every channel and offset one numeric channel atomically.
@@ -3259,6 +3450,7 @@ impl AnimatedProperty {
             ids,
             time_delta,
             Some((channel_index, value_delta, steps)),
+            KeyframeSelectionScope::Complete,
         )
     }
 
@@ -3267,25 +3459,30 @@ impl AnimatedProperty {
         ids: &[KeyframeId],
         time_delta: TimelineTime,
         value_edit: Option<(usize, f64, i8)>,
+        selection_scope: KeyframeSelectionScope,
     ) -> Result<()> {
         self.validate()?;
         self.admit_channels(|candidate| {
-            let identities = candidate.complete_keyframe_selection(ids)?;
+            let identities = candidate.resolve_keyframe_selection(ids, selection_scope)?;
             let mut value_changed = false;
             if let Some((channel_index, delta, steps)) = value_edit {
-                let contract = candidate
-                    .descriptor
-                    .schema
-                    .numeric
-                    .as_ref()
-                    .and_then(|contracts| contracts.get(channel_index))
-                    .copied()
-                    .ok_or_else(|| {
-                        parameter_value_error(
-                            &candidate.descriptor.path,
-                            "numeric channel contract is absent",
-                        )
-                    })?;
+                let contract = if matches!(selection_scope, KeyframeSelectionScope::Channel(_)) {
+                    candidate.numeric_curve_contract(channel_index)
+                } else {
+                    candidate
+                        .descriptor
+                        .schema
+                        .numeric
+                        .as_ref()
+                        .and_then(|contracts| contracts.get(channel_index))
+                        .copied()
+                }
+                .ok_or_else(|| {
+                    parameter_value_error(
+                        &candidate.descriptor.path,
+                        "numeric channel contract is absent",
+                    )
+                })?;
                 let channel = candidate.channels.get_mut(channel_index).ok_or_else(|| {
                     parameter_value_error(&candidate.descriptor.path, "numeric channel is absent")
                 })?;
@@ -3428,9 +3625,22 @@ impl AnimatedProperty {
         ids: &[KeyframeId],
         interpolation: InterpolationType,
     ) -> Result<()> {
+        self.update_selected_keyframes_interpolation(
+            ids,
+            interpolation,
+            KeyframeSelectionScope::Complete,
+        )
+    }
+
+    fn update_selected_keyframes_interpolation(
+        &mut self,
+        ids: &[KeyframeId],
+        interpolation: InterpolationType,
+        selection_scope: KeyframeSelectionScope,
+    ) -> Result<()> {
         self.validate()?;
         self.admit_channels(|candidate| {
-            let identities = candidate.complete_keyframe_selection(ids)?;
+            let identities = candidate.resolve_keyframe_selection(ids, selection_scope)?;
             if !candidate.descriptor.schema.is_animatable
                 || !candidate.value_type().supports_animation()
             {
@@ -3441,7 +3651,10 @@ impl AnimatedProperty {
             }
             let normalized = candidate.value_type().normalized_interpolation(interpolation);
             candidate.ensure_interpolation_allowed(normalized.parameter_interpolation())?;
-            for channel in &mut candidate.channels {
+            for (index, channel) in candidate.channels.iter_mut().enumerate() {
+                if matches!(selection_scope, KeyframeSelectionScope::Channel(selected) if selected != index) {
+                    continue;
+                }
                 for key in &mut channel.keyframes {
                     if identities.contains(&key.id) {
                         apply_keyframe_interpolation(key, normalized);
@@ -4044,9 +4257,17 @@ impl AnimatedProperty {
                 self.ensure_path(&path)?;
                 self.set_channel_keyframe(channel_index, keyframe)
             }
+            PropertyMutation::EditChannelKeyframes { path, channel_index, edit } => {
+                self.ensure_path(&path)?;
+                self.edit_channel_keyframes(channel_index, edit)
+            }
             PropertyMutation::PasteCompleteKeyframes { path, keyframes } => {
                 self.ensure_path(&path)?;
                 self.paste_complete_keyframes(keyframes)
+            }
+            PropertyMutation::PasteKeyframeGroups { path, keyframes } => {
+                self.ensure_path(&path)?;
+                self.paste_keyframe_groups(keyframes)
             }
             PropertyMutation::EditKeyframe { path, keyframe_id, time, value } => {
                 self.ensure_path(&path)?;
@@ -4061,6 +4282,10 @@ impl AnimatedProperty {
             PropertyMutation::RemoveKeyframes { path, keyframe_ids, retain_time } => {
                 self.ensure_path(&path)?;
                 self.remove_keyframes(&keyframe_ids, retain_time)
+            }
+            PropertyMutation::RemoveKeyframeGroups { path, keyframe_ids, retain_time } => {
+                self.ensure_path(&path)?;
+                self.remove_keyframe_groups(&keyframe_ids, retain_time)
             }
             PropertyMutation::ShiftKeyframes { path, keyframe_ids, delta } => {
                 self.ensure_path(&path)?;
@@ -4712,8 +4937,14 @@ impl PropertyBag {
             PropertyMutation::SetChannelKeyframe { path, channel_index, keyframe } => {
                 self.require_property_mut(&path)?.set_channel_keyframe(channel_index, keyframe)
             }
+            PropertyMutation::EditChannelKeyframes { path, channel_index, edit } => {
+                self.require_property_mut(&path)?.edit_channel_keyframes(channel_index, edit)
+            }
             PropertyMutation::PasteCompleteKeyframes { path, keyframes } => {
                 self.require_property_mut(&path)?.paste_complete_keyframes(keyframes)
+            }
+            PropertyMutation::PasteKeyframeGroups { path, keyframes } => {
+                self.require_property_mut(&path)?.paste_keyframe_groups(keyframes)
             }
             PropertyMutation::EditKeyframe { path, keyframe_id, time, value } => {
                 self.edit_keyframe(&path, keyframe_id, time, value)
@@ -4722,6 +4953,9 @@ impl PropertyBag {
             PropertyMutation::RemoveKeyframes { path, keyframe_ids, retain_time } => {
                 self.require_property_mut(&path)?.remove_keyframes(&keyframe_ids, retain_time)
             }
+            PropertyMutation::RemoveKeyframeGroups { path, keyframe_ids, retain_time } => self
+                .require_property_mut(&path)?
+                .remove_keyframe_groups(&keyframe_ids, retain_time),
             PropertyMutation::ShiftKeyframes { path, keyframe_ids, delta } => {
                 self.require_property_mut(&path)?.shift_keyframes(&keyframe_ids, delta)
             }
@@ -4812,6 +5046,52 @@ impl PropertyBag {
     }
 }
 
+/// One canonical member of a logical key group. Its schema index is explicit:
+/// unrelated keys can occupy the same owner time in other channels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexedChannelKeyframe {
+    pub channel_index: usize,
+    pub keyframe: Keyframe<AnimationChannelValue>,
+}
+
+#[derive(Clone, Copy)]
+enum KeyframeSelectionScope {
+    Complete,
+    Channel(usize),
+    Group,
+}
+
+/// Author-unit displacement for a numeric curve selection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ChannelValueOffset {
+    pub delta: f64,
+    pub steps: i8,
+}
+
+/// An edit of one declared numeric channel. Time translation and deletion
+/// address every member of the selected logical key identities; value and
+/// interpolation changes address only this channel. Independent keys remain
+/// independent even when they have the same author time as another channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ChannelKeyframeEdit {
+    SetKey {
+        keyframe: Keyframe<AnimationChannelValue>,
+    },
+    Translate {
+        keyframe_ids: Vec<KeyframeId>,
+        time_delta: TimelineTime,
+        value_offset: Option<ChannelValueOffset>,
+    },
+    Remove {
+        keyframe_ids: Vec<KeyframeId>,
+        retain_time: TimelineTime,
+    },
+    Interpolation {
+        keyframe_ids: Vec<KeyframeId>,
+        interpolation: InterpolationType,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PropertyMutation {
     DefineProperty(PropertyDescriptor),
@@ -4832,12 +5112,23 @@ pub enum PropertyMutation {
         /// Exact author value, identity, time and interpolation metadata.
         keyframe: Keyframe<AnimationChannelValue>,
     },
+    /// Edit a selected numeric channel with stable logical key identity.
+    EditChannelKeyframes {
+        path: String,
+        channel_index: usize,
+        edit: ChannelKeyframeEdit,
+    },
     /// Paste complete raw channel groups with one final-topology normalization.
     PasteCompleteKeyframes {
         /// Current owner-resolved property path.
         path: String,
         /// Each group contains every declared channel in schema order.
         keyframes: Vec<Vec<Keyframe<AnimationChannelValue>>>,
+    },
+    /// Paste complete or partial logical groups, preserving explicit membership.
+    PasteKeyframeGroups {
+        path: String,
+        keyframes: Vec<Vec<IndexedChannelKeyframe>>,
     },
     /// Atomically change one complete key's time and value by stable identity.
     EditKeyframe {
@@ -4857,6 +5148,12 @@ pub enum PropertyMutation {
         /// Nonempty unique complete key identities.
         keyframe_ids: Vec<KeyframeId>,
         /// Exact owner time sampled before deleting the final keys.
+        retain_time: TimelineTime,
+    },
+    /// Remove complete or partial logical groups by stable identity.
+    RemoveKeyframeGroups {
+        path: String,
+        keyframe_ids: Vec<KeyframeId>,
         retain_time: TimelineTime,
     },
     /// Translate complete stable keys together without reconstructing typed values.
@@ -4974,10 +5271,13 @@ impl PropertyMutation {
             Self::SetStaticValue { path, .. }
             | Self::SetKeyframe { path, .. }
             | Self::SetChannelKeyframe { path, .. }
+            | Self::EditChannelKeyframes { path, .. }
             | Self::PasteCompleteKeyframes { path, .. }
+            | Self::PasteKeyframeGroups { path, .. }
             | Self::EditKeyframe { path, .. }
             | Self::RemoveKeyframe { path, .. }
             | Self::RemoveKeyframes { path, .. }
+            | Self::RemoveKeyframeGroups { path, .. }
             | Self::ShiftKeyframes { path, .. }
             | Self::TransformKeyframes { path, .. }
             | Self::OffsetKeyframeValues { path, .. }
@@ -5011,8 +5311,14 @@ impl PropertyMutation {
             SetChannelKeyframe { path, channel_index, keyframe } => {
                 SetChannelKeyframe { path: f(path), channel_index, keyframe }
             }
+            EditChannelKeyframes { path, channel_index, edit } => {
+                EditChannelKeyframes { path: f(path), channel_index, edit }
+            }
             PasteCompleteKeyframes { path, keyframes } => {
                 PasteCompleteKeyframes { path: f(path), keyframes }
+            }
+            PasteKeyframeGroups { path, keyframes } => {
+                PasteKeyframeGroups { path: f(path), keyframes }
             }
             EditKeyframe { path, keyframe_id, time, value } => {
                 EditKeyframe { path: f(path), keyframe_id, time, value }
@@ -5020,6 +5326,9 @@ impl PropertyMutation {
             RemoveKeyframe { path, time } => RemoveKeyframe { path: f(path), time },
             RemoveKeyframes { path, keyframe_ids, retain_time } => {
                 RemoveKeyframes { path: f(path), keyframe_ids, retain_time }
+            }
+            RemoveKeyframeGroups { path, keyframe_ids, retain_time } => {
+                RemoveKeyframeGroups { path: f(path), keyframe_ids, retain_time }
             }
             ShiftKeyframes { path, keyframe_ids, delta } => {
                 ShiftKeyframes { path: f(path), keyframe_ids, delta }

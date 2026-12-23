@@ -750,7 +750,11 @@ impl PlaybackAdvance {
 
 impl AppState {
     fn playback_time_base(&self) -> Rational {
-        self.active_sequence().map(Sequence::time_base).unwrap_or(Rational::new(1, 25))
+        self.viewer_sequence().map(Sequence::time_base).unwrap_or(Rational::new(1, 25))
+    }
+
+    fn viewer_last_content_frame(&self) -> mondrian_core::Result<i64> {
+        self.viewer_sequence().map_or(Ok(0), Sequence::last_content_frame)
     }
 
     /// Project author generation changes invalidate execution snapshots, even
@@ -765,16 +769,25 @@ impl AppState {
         &mut self,
         observed_at: Instant,
     ) -> mondrian_core::Result<()> {
-        if self.active_sequence().is_none() {
+        self.reconcile_parked_program_transport(None, observed_at)?;
+        self.revise_viewer_transport_binding_at(observed_at)
+    }
+
+    pub(super) fn revise_viewer_transport_binding_at(
+        &mut self,
+        observed_at: Instant,
+    ) -> mondrian_core::Result<()> {
+        let Some(sequence) = self.viewer_sequence().filter(|_| self.source_transport_available())
+        else {
             return Ok(());
-        }
-        let end_frame = self.last_content_frame()?;
+        };
+        let end_frame = sequence.last_content_frame()?;
         let snapshot = self.playback_engine.snapshot();
-        if self.playback_engine.sequence_id() != self.active_sequence_id()
+        if self.playback_engine.sequence_id() != Some(sequence.id)
             || snapshot.position.time_base != self.playback_time_base()
             || snapshot.position.frame > end_frame
         {
-            return self.seek_with_source(
+            return self.seek_viewer(
                 snapshot.position.frame.min(end_frame),
                 TimelineSeekSource::Settled,
             );
@@ -882,6 +895,9 @@ impl AppState {
     /// Start playback over a half-open timeline range. The transport and PCM
     /// source are prepared with the same projection onto the output grid.
     pub fn play_with_loop(&mut self, range: TimelineTimeRange) -> mondrian_core::Result<()> {
+        if self.source_monitor().is_some() {
+            self.return_to_program_at(self.current_frame(), TimelineSeekSource::Settled)?;
+        }
         let rate = AudioSampleRate::new(self.audio_sample_rate)
             .map_err(|error| transport_action_error("play", error))?;
         let sample_loop = AudioSampleLoop::from_timeline(range, rate)
@@ -897,8 +913,8 @@ impl AppState {
         self.synchronize_playback_observation_clock(observed_at);
         self.require_transport_sequence("play")?;
         let playback_now = self.playback_engine.monotonic_high_water();
-        let end_frame = self.last_content_frame()?;
-        let mut frames = self.current_frame();
+        let end_frame = self.viewer_last_content_frame()?;
+        let mut frames = self.viewer_frame();
         let prior_state = self.playback_engine.snapshot().state;
         if prior_state == TransportState::Stopped {
             frames = 0;
@@ -943,9 +959,9 @@ impl AppState {
         self.synchronize_playback_observation_clock(observed_at);
         self.require_transport_sequence(action)?;
         let playback_now = self.playback_engine.monotonic_high_water();
-        let end_frame = self.last_content_frame()?;
+        let end_frame = self.viewer_last_content_frame()?;
         let time_base = self.playback_time_base();
-        let position = FramePosition::new(self.current_frame().max(0), time_base);
+        let position = FramePosition::new(self.viewer_frame().max(0), time_base);
         let binding = self
             .playback_timeline_binding(end_frame)
             .map_err(|error| transport_action_error(action, error))?;
@@ -1002,6 +1018,52 @@ impl AppState {
         self.capture_playback_evidence();
         self.refresh_internal_execution_resource_decision();
         Ok(())
+    }
+
+    /// Detach the actual installed Audio Source before selecting a different
+    /// monitor. The parked transport retains coordinates, never PCM custody.
+    pub(super) fn prepare_viewer_transport_switch(&mut self) -> mondrian_core::Result<()> {
+        self.validate_audio_source_replacement_admission(
+            "viewer_switch",
+            "changing the monitored Sequence",
+        )?;
+        if self.is_playing() {
+            self.pause()?;
+        }
+        let anchor = self.authoritative_audio_anchor(
+            &self.playback_engine,
+            self.playback_engine.monotonic_high_water(),
+            "viewer_switch",
+        )?;
+        self.audio_source_preparation.cancel();
+        self.audio_playback
+            .clear_source(anchor)
+            .map_err(|error| transport_action_error("viewer_switch", error))?;
+        self.audio_playback_author_binding = None;
+        self.native_audio_renderer = None;
+        self.audio_monitoring.clear_meter();
+        self.invalidate_native_audio_parameter_presentation();
+        self.audio_idle_warmup.set_automatic_policy_enabled(false);
+        self.audio_idle_warmup.set_dispatch_enabled(false);
+        Ok(())
+    }
+
+    pub(super) fn publish_viewer_transport_switch(&mut self, seek_source: TimelineSeekSource) {
+        self.last_timeline_seek_source = seek_source;
+        self.reanchor_playback_observation_projection(Instant::now());
+        self.capture_playback_evidence();
+        self.refresh_internal_execution_resource_decision();
+    }
+
+    pub(super) fn fail_invalidated_source_switch(&mut self, error: &mondrian_core::MondrianError) {
+        let observed_at = Instant::now();
+        let timestamp = self.playback_engine.monotonic_high_water();
+        if let Err(pause_error) = self.playback_engine.pause(timestamp) {
+            tracing::error!(%pause_error, "failed to pause invalidated source transport");
+        }
+        self.clear_audio_after_failed_author_refresh("source_binding_invalidated", error);
+        self.reanchor_playback_observation_projection(observed_at);
+        self.capture_playback_evidence();
     }
 
     fn validate_project_audio_handoff_admission(&self) -> mondrian_core::Result<()> {
@@ -1278,6 +1340,9 @@ impl AppState {
     /// The original Media clear revokes old claims and retires owners on its own
     /// queue; it leaves Playback reusable and does not certify native OS exit.
     pub(super) fn prepare_project_audio_handoff(&mut self) -> mondrian_core::Result<()> {
+        if self.source_monitor().is_some() {
+            self.return_to_program_at(self.current_frame(), TimelineSeekSource::Settled)?;
+        }
         self.validate_project_audio_handoff_admission()?;
         let has_source = self.audio_playback.native_editor_source_available();
         if has_source {
@@ -1316,6 +1381,9 @@ impl AppState {
     }
 
     pub fn stop(&mut self) -> mondrian_core::Result<()> {
+        if self.source_monitor().is_some() {
+            self.return_to_program_at(self.current_frame(), TimelineSeekSource::Settled)?;
+        }
         let observed_at = Instant::now();
         self.synchronize_playback_observation_clock(observed_at);
         self.require_transport_sequence("stop")?;
@@ -1374,6 +1442,17 @@ impl AppState {
         frame: i64,
         source: TimelineSeekSource,
     ) -> mondrian_core::Result<()> {
+        if self.source_monitor().is_some() {
+            return self.return_to_program_at(frame, source);
+        }
+        self.seek_viewer(frame, source)
+    }
+
+    pub(super) fn seek_viewer(
+        &mut self,
+        frame: i64,
+        source: TimelineSeekSource,
+    ) -> mondrian_core::Result<()> {
         self.require_transport_sequence("seek")?;
         if frame < 0 {
             return Err(transport_action_error(
@@ -1385,7 +1464,7 @@ impl AppState {
         // Validate its identity before touching either observation or transport
         // clocks; a stale Weak must never fall back to a cold renderer.
         let retained_restart = if self.audio_playback.has_retained_native_reprepare() {
-            let sequence = self.active_sequence().expect("checked transport Sequence").id;
+            let sequence = self.viewer_sequence().expect("checked transport Sequence").id;
             let _source = self.retained_native_reprepare_source("seek", sequence)?;
             let generation = self
                 .audio_playback
@@ -1412,7 +1491,7 @@ impl AppState {
         let was_running = self.is_playing();
         let realtime_audio = self.playback_engine.snapshot().rate.supports_realtime_audio();
         let retained_source = if was_running && realtime_audio && retained_restart.is_none() {
-            self.active_sequence()
+            self.viewer_sequence()
                 .and_then(|sequence| self.retained_native_author_state_entry_source(sequence.id))
         } else {
             None
@@ -1423,7 +1502,7 @@ impl AppState {
             && retained_source.is_none()
             && (self.audio_source_preparation.is_pending()
                 || self.audio_playback_snapshot().output.is_some_and(|output| output.active));
-        let end_frame = self.last_content_frame()?;
+        let end_frame = self.viewer_last_content_frame()?;
         let time_base = self.playback_time_base();
         let binding = self
             .playback_timeline_binding(end_frame)
@@ -1442,7 +1521,7 @@ impl AppState {
             false
         };
         let request = if prepare_in_background && !retarget {
-            let sequence = self.active_sequence().expect("checked transport Sequence");
+            let sequence = self.viewer_sequence().expect("checked transport Sequence");
             self.capture_timeline_audio_preparation("seek", sequence)?
         } else {
             None
@@ -2668,7 +2747,8 @@ impl AppState {
     }
 
     fn require_transport_sequence(&self, action: &str) -> mondrian_core::Result<()> {
-        self.active_sequence()
+        self.viewer_sequence()
+            .filter(|_| self.source_transport_available())
             .map(|_| ())
             .ok_or_else(|| transport_action_error(action, "there is no active Sequence to bind"))
     }
@@ -2677,9 +2757,12 @@ impl AppState {
         &self,
         action: &str,
     ) -> mondrian_core::Result<Option<PreparedTimelineAudioSource>> {
-        let sequence = self.active_sequence().ok_or_else(|| {
-            transport_action_error(action, "there is no active Sequence to compile")
-        })?;
+        let sequence = self
+            .viewer_sequence()
+            .filter(|_| self.source_transport_available())
+            .ok_or_else(|| {
+                transport_action_error(action, "there is no active Sequence to compile")
+            })?;
         // Existence is checked before the unavailable fallback. A failed
         // retained restart is still an owner, never permission for cold rebuild.
         if self.audio_playback.has_retained_native_reprepare() {
@@ -2730,7 +2813,7 @@ impl AppState {
             authoring_session_id,
             author: author.execution_snapshot(),
             sequence: sequence.clone(),
-            sequences: self.sequences().to_vec(),
+            sequences: self.viewer_sequences().to_vec(),
             library,
             source_cache: Arc::clone(&self.audio_source_cache),
             runtime_grant,
@@ -2804,7 +2887,7 @@ impl AppState {
                 source.delivery_evidence,
             );
         } else if self
-            .active_sequence()
+            .viewer_sequence()
             .and_then(|sequence| self.retained_native_author_state_entry_source(sequence.id))
             .is_some()
         {
@@ -2844,7 +2927,7 @@ impl AppState {
         // upgrade. No stale Weak can become the last native owner on the UI.
         let session = self.authoring_session_id().ok_or_else(refused)?;
         let current = self
-            .active_sequence()
+            .viewer_sequence()
             .filter(|value| value.id == sequence)
             .ok_or_else(refused)?;
         if self.current_audio_playback_author_binding()? != self.audio_playback_author_binding {
@@ -2877,7 +2960,7 @@ impl AppState {
             sequence,
             &self.audio_playback,
         )?;
-        let current = self.active_sequence().filter(|current| current.id == sequence)?;
+        let current = self.viewer_sequence().filter(|current| current.id == sequence)?;
         let audition = self.audio_monitoring.audition_overlay(session, current);
         if !renderer.same_presentation_execution(
             &audition,
@@ -2917,6 +3000,11 @@ impl AppState {
         candidates: &[Sequence],
         refusal: mondrian_core::MondrianError,
     ) -> mondrian_core::Result<()> {
+        // Program author changes do not replace the independently derived,
+        // currently installed Source graph.
+        if self.source_monitor().is_some() {
+            return Ok(());
+        }
         let Some((session_id, before)) = self.authoring_session_id().zip(self.active_sequence())
         else {
             return Ok(());
@@ -2946,11 +3034,15 @@ impl AppState {
     pub(super) fn current_audio_playback_author_binding(
         &self,
     ) -> mondrian_core::Result<Option<AudioPlaybackAuthorBinding>> {
-        let Some((session_id, sequence)) = self.authoring_session_id().zip(self.active_sequence())
+        if !self.source_transport_available() {
+            return Ok(None);
+        }
+        let Some((session_id, sequence)) = self.authoring_session_id().zip(self.viewer_sequence())
         else {
             return Ok(None);
         };
-        let closure = self.compile_audio_author_closure(session_id, sequence, self.sequences())?;
+        let closure =
+            self.compile_audio_author_closure(session_id, sequence, self.viewer_sequences())?;
         let asset_library_revision = if closure.media_components().is_empty() {
             None
         } else {
@@ -3033,8 +3125,11 @@ impl AppState {
     pub(super) fn refresh_audio_playback_after_program_change(
         &mut self,
     ) -> mondrian_core::Result<()> {
+        if !self.source_transport_available() {
+            return Ok(());
+        }
         if self.audio_source_preparation.is_pending_seek() && self.is_playing() {
-            return self.seek_with_source(self.current_frame(), self.last_timeline_seek_source);
+            return self.seek_viewer(self.viewer_frame(), self.last_timeline_seek_source);
         }
         let transport = self.playback_engine.snapshot();
         let audio = self.audio_playback_snapshot();
@@ -3047,7 +3142,7 @@ impl AppState {
                     "audio Source replacement",
                 )
                 .is_ok()
-            && let Some(sequence) = self.active_sequence()
+            && let Some(sequence) = self.viewer_sequence()
             && let Some(request) =
                 self.capture_timeline_audio_preparation("audio_author_reconcile", sequence)?
         {
@@ -3132,12 +3227,23 @@ impl AppState {
         frame: i64,
         context: &str,
     ) {
-        if let Err(error) = self.seek(frame) {
+        let result = match self.reconcile_parked_program_transport(Some(frame), Instant::now()) {
+            Ok(true) => Ok(()),
+            Ok(false) => self.seek_viewer(frame, TimelineSeekSource::Settled),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
             tracing::error!(%error, context, "failed to move playhead after committed authoring change");
         }
     }
 
     fn request_audio_idle_warmup(&mut self) {
+        if !self.source_transport_available() {
+            self.audio_idle_warmup.set_automatic_policy_enabled(false);
+            self.audio_idle_warmup.set_dispatch_enabled(false);
+            self.audio_idle_warmup.bind_authoring(None);
+            return;
+        }
         let resource_decision = self.execution_resources.decision();
         let audio_decision = resource_decision.audio;
         let warmup_windows = audio_decision.idle_warmup_windows;
@@ -3153,7 +3259,7 @@ impl AppState {
             return;
         };
 
-        let Some(seq) = self.active_sequence() else {
+        let Some(seq) = self.viewer_sequence() else {
             return;
         };
         let Some(library) = self.asset_library_handle() else {
@@ -3182,7 +3288,7 @@ impl AppState {
             return;
         };
         let Ok(center_time) = TimelineTime::from_frame_position(FramePosition::new(
-            self.current_frame().max(0),
+            self.viewer_frame().max(0),
             seq.time_base(),
         )) else {
             return;
@@ -3215,7 +3321,7 @@ impl AppState {
         let demand = AudioIdleWarmupDemand::from_key(
             key,
             seq.clone(),
-            self.sequences().to_vec(),
+            self.viewer_sequences().to_vec(),
             library,
             Arc::clone(&self.audio_source_cache),
         );
@@ -3316,6 +3422,21 @@ impl AppState {
         self.audio_playback.snapshot(self.audio_playback_mode())
     }
 
+    /// Current realtime-audio condition when the transport requests PCM.
+    ///
+    /// Idle and unsupported shuttle rates intentionally do not render audio.
+    /// Projected health is read from the existing Audio Playback owner.
+    pub(crate) fn requested_audio_playback_state(
+        &self,
+    ) -> Option<mondrian_media::AudioPlaybackState> {
+        let mode = self.audio_playback_mode();
+        matches!(
+            mode,
+            AudioPlaybackMode::Preroll | AudioPlaybackMode::Consume
+        )
+        .then(|| self.audio_playback.snapshot(mode).state)
+    }
+
     /// Return current Audio ownership with cumulative failures from any
     /// terminally replaced execution owner carried forward.
     #[cfg(any(test, feature = "validation"))]
@@ -3397,7 +3518,7 @@ impl AppState {
     pub fn advance_playback_clock(&mut self, elapsed: Duration) -> PlaybackAdvance {
         let Some(observed_at) = self.playback_observation_instant_anchor.checked_add(elapsed)
         else {
-            let current_frame = self.current_frame().max(0);
+            let current_frame = self.viewer_frame().max(0);
             tracing::error!("rejected overflowing deterministic Playback clock advance");
             return PlaybackAdvance {
                 previous_frame: current_frame,
@@ -3416,7 +3537,7 @@ impl AppState {
     /// and reanchor that projection between ticks; no caller-owned elapsed
     /// accumulator is therefore allowed to overlap-count the same interval.
     pub(crate) fn advance_playback_clock_at(&mut self, observed_at: Instant) -> PlaybackAdvance {
-        let previous_frame = self.current_frame().max(0);
+        let previous_frame = self.viewer_frame().max(0);
         if !self.is_playing() {
             return PlaybackAdvance {
                 previous_frame,
@@ -3534,7 +3655,7 @@ impl AppState {
     }
 
     pub fn current_frame(&self) -> i64 {
-        self.playback_engine.snapshot().position.frame
+        self.program_transport_engine().snapshot().position.frame
     }
 
     pub fn current_timeline_time(&self) -> mondrian_core::Result<Option<TimelineTime>> {
@@ -3542,7 +3663,7 @@ impl AppState {
             return Ok(None);
         }
         Ok(Some(TimelineTime::from_frame_position(
-            self.playback_engine.snapshot().position,
+            self.program_transport_engine().snapshot().position,
         )?))
     }
 
@@ -4193,9 +4314,9 @@ impl AppState {
         end_frame: i64,
     ) -> Result<mondrian_playback::PlaybackTimelineBinding, mondrian_playback::PlaybackError> {
         let sequence_revision =
-            self.active_sequence().map_or(0, |sequence| sequence.revision.get());
+            self.viewer_sequence().map_or(0, |sequence| sequence.revision.get());
         mondrian_playback::PlaybackTimelineBinding::new(
-            self.active_sequence().map(|sequence| sequence.id),
+            self.viewer_sequence().map(|sequence| sequence.id),
             sequence_revision,
             self.playback_time_base(),
             end_frame,
@@ -4611,11 +4732,10 @@ pub(in crate::app) mod tests {
         )
     }
 
-    fn live_audio_fixture(seconds: u32) -> (AppState, std::path::PathBuf, TrackId) {
+    fn live_audio_fixture(seconds: u32) -> (AppState, tempfile::TempDir, TrackId) {
         use std::io::Write;
-        let root = std::env::temp_dir().join(format!("mondrian-live-audio-{}", ProjectId::new()));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("tone.wav");
+        let root = tempfile::tempdir().expect("audio fixture directory");
+        let path = root.path().join("tone.wav");
         let data_bytes = seconds * 48_000_u32 * 2 * 4;
         let mut wave = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
         wave.write_all(b"RIFF").unwrap();
@@ -4637,7 +4757,7 @@ pub(in crate::app) mod tests {
             }
         }
         drop(wave);
-        let library = AssetLibrary::open(root.join("library")).unwrap();
+        let library = AssetLibrary::open(root.path().join("library")).unwrap();
         let asset = library
             .commit_media_probe(
                 mondrian_assets::AssetMediaProbeCandidate::new(
@@ -4685,6 +4805,83 @@ pub(in crate::app) mod tests {
                 .into_external_action(),
             )
             .expect("typed fader edit");
+    }
+
+    #[test]
+    fn source_audio_uses_the_actual_shared_pcm_graph_and_keeps_program_cursor() {
+        let (mut state, root, track_id) = live_audio_fixture(2);
+        let program = state.active_sequence().unwrap();
+        let asset = program.audio_tracks.iter().find(|track| track.id == track_id).unwrap().clips
+            [0]
+        .media_asset_id()
+        .expect("real WAV Asset");
+        let program_id = program.id;
+        state.seek(3).expect("program seek");
+        let program_frame = state.current_frame();
+        let program_generation = state.project_author_generation();
+
+        state.open_source_monitor(asset).expect("open audio source");
+        let source_id = state.source_monitor_id().unwrap();
+        assert_ne!(source_id, program_id);
+        assert_eq!(state.current_frame(), program_frame);
+
+        // The same production PCM renderer used for device playback must
+        // compile the derived Source graph and decode the real WAV samples.
+        let prepared = state
+            .audio_playback_renderer("source PCM verification")
+            .unwrap()
+            .expect("source audio graph");
+        assert_eq!(prepared.sequence_id, source_id);
+        let rate = state.audio_sample_rate;
+        let layout = state.audio_playback.output_layout().expect("audio output contract");
+        let output = prepared
+            .renderer
+            .render(
+                AudioPcmRenderRequest {
+                    transport_activity: None,
+                    start_sample: 0,
+                    loop_position: None,
+                    frame_count: 1024,
+                    sample_rate: rate,
+                    channel_layout: layout,
+                    continuity: AudioPcmContinuity::Enter(AudioPcmRenderGeneration::new(1)),
+                },
+                &mondrian_core::ExecutionCancellationToken::new(),
+            )
+            .expect("real source PCM");
+        let mondrian_media::AudioPcmRenderOutcome::Rendered(pcm) = output else {
+            panic!("source WAV must produce PCM");
+        };
+        assert_eq!(pcm.frame_count(), 1024);
+        assert!(pcm.samples.iter().any(|sample| sample.abs() > 0.01));
+        drop(prepared);
+
+        state.play().expect("play source audio");
+        assert_eq!(
+            state.current_audio_playback_author_binding().unwrap().unwrap().root_sequence_id,
+            source_id
+        );
+        assert_eq!(
+            state.audio_playback_author_binding.as_ref().unwrap().root_sequence_id,
+            source_id
+        );
+        assert!(state.active_audio_delivery_evidence().is_some());
+        assert!(state.is_playing());
+        state.pause().expect("pause source audio");
+        state.seek(program_frame).expect("return program");
+        assert_eq!(state.source_monitor_id(), None);
+        assert_eq!(state.current_frame(), program_frame);
+        assert!(!state.is_playing());
+        assert_eq!(state.project_author_generation(), program_generation);
+        state.play().expect("program playback after source");
+        assert_eq!(
+            state.audio_playback_author_binding.as_ref().unwrap().root_sequence_id,
+            program_id
+        );
+        state.pause().expect("pause program");
+        assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
+        drop(state);
+        root.close().unwrap();
     }
 
     #[test]
@@ -4750,7 +4947,7 @@ pub(in crate::app) mod tests {
         drop(renderer);
         assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
         drop(state);
-        std::fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
     }
 
     #[test]
@@ -4795,7 +4992,7 @@ pub(in crate::app) mod tests {
         assert!(state.active_audio_delivery_evidence().is_some());
         assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
         drop(state);
-        std::fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
     }
 
     #[test]
@@ -4804,7 +5001,7 @@ pub(in crate::app) mod tests {
         state.play().expect("prepare initial PCM");
         let generation = state.audio_playback_snapshot().generation;
         state.test_set_asset_library(Some(
-            AssetLibrary::open(root.join("unbound-library")).unwrap(),
+            AssetLibrary::open(root.path().join("unbound-library")).unwrap(),
         ));
         set_live_audio_fader(&mut state, track_id);
         assert_eq!(
@@ -4821,7 +5018,114 @@ pub(in crate::app) mod tests {
         assert!(state.latest_audio_meter_frame().is_none());
         assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
         drop(state);
-        std::fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the actual default audio output; emits a quiet test tone"]
+    fn physical_audio_explicit_missing_device_recovers_without_fallback() {
+        use mondrian_media::{
+            AudioPlaybackState, RealtimeAudioOutputDeviceId, RealtimeAudioOutputDeviceSelection,
+            RealtimeAudioOutputLossReason,
+        };
+        type Selection = RealtimeAudioOutputDeviceSelection;
+        fn poll_until(
+            state: &mut AppState,
+            condition: impl Fn(&AppState, &AudioPlaybackSnapshot) -> bool,
+        ) -> AudioPlaybackSnapshot {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                state.advance_playback_clock_at(Instant::now());
+                state.pump_audio_output().expect("physical audio poll");
+                let audio = state.audio_playback_snapshot();
+                if condition(state, &audio) {
+                    return audio;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "physical audio condition timed out: {audio:?}, clock={:?}, device={:?}",
+                    state.playback_clock_master(),
+                    state.latest_audio_output_device_evidence()
+                );
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        let (mut state, root, _) = live_audio_fixture(30);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let active = |state: &AppState, audio: &AudioPlaybackSnapshot| {
+                state.playback_clock_master() == Some(ClockMaster::AudioDevice)
+                    && state.requested_audio_playback_state() == Some(AudioPlaybackState::Active)
+                    && audio.output.is_some_and(|output| {
+                        output.active
+                            && !output.stream_failed
+                            && output.active_callback_consumed_frames
+                                >= u64::from(output.contract.sample_rate) / 10
+                    })
+            };
+            let original_author = state.project_author_generation();
+            state.play().expect("play real audio");
+            let initial = poll_until(&mut state, active);
+            let initial_output = initial.output.unwrap();
+            let device = state.latest_audio_output_device_evidence().expect("actual device");
+            eprintln!(
+                "initial device: {} at {} Hz",
+                device.device_id.as_str(),
+                initial_output.contract.sample_rate
+            );
+            let missing =
+                RealtimeAudioOutputDeviceId::new("mondrian-test-absent:no-default-fallback")
+                    .expect("valid opaque preference identity");
+            assert_ne!(device.device_id, missing);
+            let missing_selection = Selection::Specific { device_id: missing };
+            assert!(state.set_audio_output_device_selection(missing_selection.clone()));
+            let lost = poll_until(&mut state, |state, audio| {
+                audio.output.is_none()
+                    && state.requested_audio_playback_state()
+                        == Some(AudioPlaybackState::DeviceUnavailable)
+                    && state.playback_clock_master() == Some(ClockMaster::Synthetic)
+                    && audio.output_lifecycle.last_lost_generation
+                        == Some(initial_output.stream_generation)
+            });
+            assert_eq!(
+                lost.output_lifecycle.last_loss.unwrap().reason,
+                RealtimeAudioOutputLossReason::DeviceSelectionChanged
+            );
+            let hold = Instant::now() + Duration::from_millis(180);
+            while Instant::now() < hold {
+                state.advance_playback_clock_at(Instant::now());
+                state.pump_audio_output().expect("unavailable device poll");
+                assert!(state.audio_playback_snapshot().output.is_none());
+                assert_eq!(state.audio_output_device_selection(), missing_selection);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            let prior_frame = state.current_frame();
+            let pinned = Selection::Specific { device_id: device.device_id.clone() };
+            assert!(state.set_audio_output_device_selection(pinned.clone()));
+            let recovered = poll_until(&mut state, active);
+            let recovered_output = recovered.output.unwrap();
+            let recovered_device = state.latest_audio_output_device_evidence().unwrap();
+            assert_ne!(
+                recovered_output.stream_generation,
+                initial_output.stream_generation
+            );
+            assert_eq!(recovered_device.device_id, device.device_id);
+            assert_eq!(recovered_device.selection, pinned);
+            assert!(state.current_frame() >= prior_frame);
+            assert_eq!(state.project_author_generation(), original_author);
+            eprintln!(
+                "reopened device: {} active frames={}, recovered stream={}",
+                recovered_device.device_id.as_str(),
+                recovered_output.active_callback_consumed_frames,
+                recovered_output.stream_generation
+            );
+        }));
+        let shutdown = state.shutdown_audio_playback_and_wait();
+        drop(state);
+        root.close().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(shutdown.all_workers_terminated(), "{shutdown:?}");
     }
 
     #[cfg(target_os = "macos")]
@@ -4911,7 +5215,7 @@ pub(in crate::app) mod tests {
             std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
         }
         drop(state);
-        std::fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
@@ -5056,7 +5360,7 @@ pub(in crate::app) mod tests {
             std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
         }
         drop(state);
-        std::fs::remove_dir_all(root).unwrap();
+        root.close().unwrap();
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
@@ -5198,6 +5502,7 @@ pub(in crate::app) mod tests {
             reason: "injected render-worker spawn failure".to_owned(),
         };
 
+        assert_eq!(state.requested_audio_playback_state(), None);
         state.play().expect("video transport can use Synthetic master");
         state
             .pump_audio_output()
@@ -5212,6 +5517,12 @@ pub(in crate::app) mod tests {
             Some("injected render-worker spawn failure")
         );
         assert_eq!(state.playback_clock_master(), Some(ClockMaster::Synthetic));
+        assert_eq!(
+            state.requested_audio_playback_state(),
+            Some(mondrian_media::AudioPlaybackState::ExecutionUnavailable)
+        );
+        state.pause().expect("pause transport");
+        assert_eq!(state.requested_audio_playback_state(), None);
     }
 
     #[test]

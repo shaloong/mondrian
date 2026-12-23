@@ -4,7 +4,7 @@ use super::*;
 use crate::app::product_action::{
     VideoTransitionParameterTargetPayload, VideoTransitionSetParameterValuePayload,
 };
-use mondrian_core::automation::{Keyframe, ParameterValueWrite, PropertyMutation};
+use mondrian_core::automation::ParameterValueWrite;
 use mondrian_core::AnimationParameterAddress;
 
 impl AppState {
@@ -129,22 +129,8 @@ impl AppState {
             .properties
             .property_by_address(&payload.parameter)
             .ok_or_else(|| parameter_error("stale Transition parameter address"))?;
-        let mutation = if property.keyframe_at(time).is_some() {
-            if property.keyframe_times().len() == 1 {
-                PropertyMutation::ClearAnimation { path: path.to_owned(), time }
-            } else {
-                PropertyMutation::RemoveKeyframe { path: path.to_owned(), time }
-            }
-        } else {
-            PropertyMutation::SetKeyframe {
-                path: path.to_owned(),
-                keyframe: Keyframe::from_preset(
-                    time,
-                    property.evaluate(time),
-                    property.default_interpolation()?,
-                ),
-            }
-        };
+        let mutation =
+            crate::app::animation_authoring::current_key_toggle_mutation(path, property, time)?;
         self.commit_active_sequence_edit("切换转场关键帧", |sequence| {
             let transition = sequence
                 .video_transitions

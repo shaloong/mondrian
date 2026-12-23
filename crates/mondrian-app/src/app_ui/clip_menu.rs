@@ -1,55 +1,44 @@
 //! A right click selects through the editor first. Only build commands on
 //! the resulting selection (which can include a complete link group).
 use crate::app::{
+    product_action::TimelineEditScope,
     ui_actions::{
         timeline_select_clip_action, TimelineClipSelectionModePayload, TimelineSelectClipPayload,
         APP_SHELL_NAMESPACE,
     },
     AppState,
 };
-use mondrian_core::{types::ClipId, SequenceId};
-use mondrian_editor_state::{Action, AuthoringSessionId};
+use mondrian_core::types::ClipId;
+use mondrian_editor_state::Action;
 use mondrian_ui_core::types::Point;
 use mondrian_ui_widgets::TimelineClipRef;
 use serde::{Deserialize, Serialize};
 
 const NAME: &str = "timeline-clip-menu";
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct Scope {
-    session: AuthoringSessionId,
-    sequence: SequenceId,
-    generation: u64,
-}
-
-impl Scope {
-    pub(super) fn capture(state: &AppState) -> Option<Self> {
-        Some(Self {
-            session: state.authoring_session_id()?,
-            sequence: state.active_sequence_id()?,
-            generation: state.project_author_generation(),
-        })
-    }
-
-    pub(super) fn request(self, hit: TimelineClipRef, clip: ClipId, position: Point) -> Action {
-        Action::Custom {
-            namespace: APP_SHELL_NAMESPACE.into(),
-            name: NAME.into(),
-            payload: serde_json::json!(Request {
-                scope: self,
-                clip,
-                track: hit.track_index,
-                index: hit.clip_index,
-                position: [position.x, position.y],
-            }),
-        }
+pub(super) fn request(
+    scope: TimelineEditScope,
+    hit: TimelineClipRef,
+    clip: ClipId,
+    position: Point,
+) -> Action {
+    Action::Custom {
+        namespace: APP_SHELL_NAMESPACE.into(),
+        name: NAME.into(),
+        payload: serde_json::json!(Request {
+            scope,
+            clip,
+            track: hit.track_index,
+            index: hit.clip_index,
+            position: [position.x, position.y],
+        }),
     }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
-    scope: Scope,
+    scope: TimelineEditScope,
     pub clip: ClipId,
     track: usize,
     index: usize,
@@ -77,7 +66,7 @@ impl Request {
     }
 
     pub(super) fn current(&self, state: &AppState) -> bool {
-        !state.project_lifecycle_blocks_actions() && Scope::capture(state) == Some(self.scope)
+        self.scope.current(state)
     }
 
     pub(super) fn select(&self) -> Action {

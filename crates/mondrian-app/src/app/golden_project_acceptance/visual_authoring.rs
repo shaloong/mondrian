@@ -1519,6 +1519,7 @@ pub(super) fn execute_visual_stage(
         state,
         "curve-editor-move-bezier-font-size-end",
         clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+            channel_index: 0,
             clip_id: title_clip_id,
             parameter: bezier_address,
             edit: ClipCurveEditPayload::Upsert {

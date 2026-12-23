@@ -1665,6 +1665,79 @@ fn drag(host: &mut AppUiHost, bounds: Rect, start: Point, end: Point) {
 }
 
 #[test]
+fn selected_named_workspace_reconciles_global_floating_extension_mounts() {
+    use crate::app_ui::preferences_store::load_app_ui_preferences_from;
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = dir.path().join("inventory");
+    let prefs_path = dir.path().join("prefs");
+    install(&inventory, SOURCE_WEB, FLAGS).unwrap();
+    install(
+        &inventory,
+        include_str!("../../../../../docs/extensions/examples/shot-panel.json"),
+        &["--allow-edit"],
+    )
+    .unwrap();
+    activate(snapshot(&inventory));
+    let id = super::super::dock::panel_id("studio.web-shots", "shots");
+    let panel = PanelKind::Extension(id);
+    let other_id = super::super::dock::panel_id("studio.shots", "shots");
+    let other = PanelKind::Extension(other_id);
+    let bounds = Rect::new(0., 0., 1200., 800.);
+    let run = |host: &mut AppUiHost, action| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    let (state, _) = two_clips();
+    let mut seed = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        prefs_path.clone(),
+    );
+    run(&mut seed, Action::FocusPanel(panel));
+    let layout = seed.root().workspace_layout().expect("docked extension layout");
+    assert!(layout.contains_panel(panel));
+    let mut preferences = AppUiPreferences::default();
+    let named_id = preferences.named_workspaces.create("Review", layout).unwrap();
+    drop(seed);
+
+    let (state, _) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(state, preferences, prefs_path.clone());
+    let open = float_menu_action(&host, "studio.web-shots#shots");
+    let open_other = float_menu_action(&host, "studio.shots#shots");
+    run(&mut host, open);
+    run(&mut host, open_other);
+    assert!(host.root().floating_layouts().iter().any(|group| group.tabs.contains(&id)));
+    assert!(host
+        .root()
+        .floating_layouts()
+        .iter()
+        .any(|group| group.tabs.contains(&other_id)));
+
+    run(
+        &mut host,
+        Action::SwitchWorkspace(WorkspacePreset::Named(named_id)),
+    );
+    assert!(host.root().workspace_layout().unwrap().contains_panel(panel));
+    assert!(!host.root().floating_layouts().iter().any(|group| group.tabs.contains(&id)));
+    assert!(host.root().is_panel_active(other));
+    let persisted = load_app_ui_preferences_from(&prefs_path);
+    assert_eq!(persisted.workspace_preset, WorkspacePreset::Named(named_id));
+    assert!(persisted.named_workspaces.get(named_id).unwrap().layout.contains_panel(panel));
+    assert_eq!(
+        persisted
+            .floating_tools
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![other_id]
+    );
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
 fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
     use crate::app_ui::preferences_store::load_app_ui_preferences_from;
     let _guard = theme_test_guard();

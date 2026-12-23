@@ -67,14 +67,38 @@ impl MonotonicTimestamp {
     }
 }
 
-/// Identity of one contiguous playback run.
+/// Identity of one contiguous playback run within a process-local transport.
+///
+/// Independent transports can have identical revision, quality and frame
+/// coordinates. Their terminal deliveries and preparation work must still
+/// carry different authority. Transactional clones retain the same identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PlaybackEpoch(u64);
+pub struct PlaybackEpoch {
+    transport: u64,
+    revision: u64,
+}
 
 impl PlaybackEpoch {
-    /// Return the stable numeric value used by reports and request identities.
+    fn initial() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TRANSPORT: AtomicU64 = AtomicU64::new(1);
+        let transport = NEXT_TRANSPORT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("playback transport identity space exhausted");
+        Self { transport, revision: 0 }
+    }
+
+    /// Return the transport-local revision used by diagnostic reports.
     pub const fn get(self) -> u64 {
-        self.0
+        self.revision
+    }
+
+    #[cfg(test)]
+    const fn fixture(revision: u64) -> Self {
+        Self { transport: 0, revision }
     }
 }
 
@@ -1021,7 +1045,7 @@ impl PlaybackEngine {
             policy,
             sequence_id: None,
             timeline_revision: 0,
-            epoch: PlaybackEpoch(0),
+            epoch: PlaybackEpoch::initial(),
             state: TransportState::Stopped,
             position,
             rate: PlaybackRate::FORWARD_1X,
@@ -2771,9 +2795,11 @@ impl PlaybackEngine {
         self.awaiting_audio_source = false;
         self.loop_binding = None;
         self.loop_iteration = 0;
-        self.epoch = PlaybackEpoch(
-            self.epoch.0.checked_add(1).ok_or(PlaybackError::TransportArithmeticOverflow)?,
-        );
+        self.epoch.revision = self
+            .epoch
+            .revision
+            .checked_add(1)
+            .ok_or(PlaybackError::TransportArithmeticOverflow)?;
         Ok(())
     }
 

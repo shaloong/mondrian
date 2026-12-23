@@ -1,6 +1,7 @@
 use super::timeline_position::lower_nearest_sequence_frame;
 use super::*;
 use crate::app::AppMessage;
+use mondrian_core::MondrianError;
 
 enum AuthoringAudioPolicy {
     ReconcileAudibleClosure,
@@ -17,44 +18,31 @@ fn sequence_time_from_frame(
     ))?)
 }
 
-/// Estimate the Clip's total source extent on the Sequence evaluation grid
-/// from its Asset probe evidence, when the library can prove one.
-fn estimate_asset_total_source_frames(
-    library: &AssetLibrary,
+/// Resolve the source extent in source time, never by treating a media
+/// frame count as if it were measured at the active Sequence frame rate.
+fn slip_source_extent(
+    state: &AppState,
     clip: &Clip,
-    time_base: Rational,
-) -> Option<i64> {
-    if clip.is_adjustment_layer() {
-        return None;
-    }
-
-    let asset_id = clip.media_asset_id()?;
-    let asset = match library.get_asset(asset_id) {
-        Ok(Some(asset)) => asset,
-        Ok(None) => return None,
-        Err(err) => {
-            tracing::debug!("读取素材时长失败 {}: {}", asset_id, err);
-            return None;
+    is_video: bool,
+    delta: TimelineTime,
+) -> mondrian_core::Result<Option<TimelineTime>> {
+    match state.cut_source_extent(clip, is_video)? {
+        mondrian_timeline::CutSourceExtent::Finite(extent) => Ok(Some(extent)),
+        mondrian_timeline::CutSourceExtent::ExistingWindow if delta > TimelineTime::ZERO => {
+            Err(MondrianError::WorkflowStepFailed {
+                step_id: "slip_source_extent".to_owned(),
+                reason: "source duration is unavailable for a positive slip".to_owned(),
+            })
         }
-    };
-
-    let media_probe = asset.media_probe()?;
-    let frames_from_stream = media_probe.estimated_frames().map(|v| v as i64).filter(|v| *v > 0);
-    if frames_from_stream.is_some() {
-        return frames_from_stream;
+        mondrian_timeline::CutSourceExtent::Timeless if !clip.is_adjustment_layer() => {
+            Err(MondrianError::WorkflowStepFailed {
+                step_id: "slip_source_extent".to_owned(),
+                reason: "fixed or generated content has no time-varying source window to slip"
+                    .to_owned(),
+            })
+        }
+        _ => Ok(None),
     }
-
-    let duration_secs = media_probe.duration.as_secs_f64();
-    if duration_secs <= 0.0 {
-        return None;
-    }
-
-    let frame_duration_secs = time_base.to_f64();
-    if frame_duration_secs <= f64::EPSILON {
-        return None;
-    }
-
-    Some((duration_secs / frame_duration_secs).ceil() as i64)
 }
 
 fn sequence_is_nested_reference(sequences: &[Sequence], sequence_id: SequenceId) -> bool {
@@ -634,7 +622,7 @@ impl AppState {
         self.validate_history_restore_admission("undo_timeline")?;
         self.pause()?;
         let previous_owner = self.active_sequence_id();
-        let previous_position = self.playback_engine.snapshot().position;
+        let previous_position = self.program_transport_engine().snapshot().position;
         let commit = self.authoring.as_mut().map(AuthoringSession::undo).transpose()?.flatten();
         let Some(commit) = commit else {
             return Ok(false);
@@ -656,7 +644,7 @@ impl AppState {
         self.validate_history_restore_admission("redo_timeline")?;
         self.pause()?;
         let previous_owner = self.active_sequence_id();
-        let previous_position = self.playback_engine.snapshot().position;
+        let previous_position = self.program_transport_engine().snapshot().position;
         let commit = self.authoring.as_mut().map(AuthoringSession::redo).transpose()?.flatten();
         let Some(commit) = commit else {
             return Ok(false);
@@ -698,6 +686,7 @@ impl AppState {
         self.media_asset_mutations.bind_project(None);
         #[cfg(test)]
         mondrian_media::clear_thread_local_preview_decode_session();
+        self.source_monitor = None;
         self.authoring = None;
         self.gallery_comparison = None;
         self.audio_monitoring.reset();
@@ -745,21 +734,24 @@ impl AppState {
             return Ok(span.max(1));
         }
 
-        let fps = self
+        let frame_rate = self
             .active_sequence()
-            .map(|seq| seq.settings.frame_rate.to_f64())
-            .unwrap_or(25.0);
-        Ok(((DEFAULT_VISUAL_PLACEMENT_DURATION_SECS * fps).round() as i64).max(1))
+            .map(|sequence| sequence.settings.frame_rate)
+            .unwrap_or_else(|| mondrian_timeline::sequence::SequenceSettings::default().frame_rate);
+        let duration = TimelineTime::new(DEFAULT_VISUAL_PLACEMENT_DURATION_SECS, 1)?;
+        Ok(duration
+            .to_frame_position(frame_rate, mondrian_core::FrameRounding::Nearest)?
+            .frame
+            .max(1))
     }
 
     /// Resolve the drag payload duration for a visual source without intrinsic duration.
-    pub fn default_visual_placement_drag_duration(&self) -> mondrian_core::Result<Duration> {
-        let fps = self
-            .active_sequence()
-            .map(|seq| seq.settings.frame_rate.to_f64())
-            .unwrap_or(25.0);
-        let secs = self.default_visual_placement_duration_frames()? as f64 / fps.max(1.0);
-        Ok(Duration::from_secs_f64(secs.max(1.0 / fps.max(1.0))))
+    pub fn default_visual_placement_drag_duration(&self) -> mondrian_core::Result<TimelineTime> {
+        let time_base = self.active_sequence().map(Sequence::time_base).unwrap_or_else(|| {
+            let rate = mondrian_timeline::sequence::SequenceSettings::default().frame_rate;
+            Rational::new(rate.den, rate.num)
+        });
+        sequence_time_from_frame(self.default_visual_placement_duration_frames()?, time_base)
     }
 
     pub fn create_folder_in_library(
@@ -986,9 +978,7 @@ impl AppState {
         self.begin_drag_asset(
             asset_id,
             asset_name.clone(),
-            AssetKind::AdjustmentLayer,
             self.default_visual_placement_drag_duration()?,
-            false,
         );
         let clip_id =
             self.drop_dragging_asset_to_video_track_with_mode(track_id, start_frame, overlap_mode)?;
@@ -1041,19 +1031,16 @@ impl AppState {
         let start_frame = timeline_frame
             .or(selection_start)
             .unwrap_or_else(|| self.current_frame().max(0));
-        let default_duration_secs = self.default_visual_placement_drag_duration()?.as_secs_f64();
+        let duration = self.default_visual_placement_drag_duration()?;
 
         let (_sequence_id, clip_id) =
             self.commit_active_sequence_edit("创建纯色层", |seq| {
                 let time_base = seq.time_base();
-                let fps = seq.settings.frame_rate.to_f64();
-                let duration_frames = (default_duration_secs * fps).ceil() as i64;
-                let duration_frames = duration_frames.max(1);
                 let mut clip = Clip::new_solid_color(
                     asset_id,
                     color,
                     sequence_time_from_frame(start_frame, time_base)?,
-                    sequence_time_from_frame(duration_frames, time_base)?,
+                    duration,
                 )?;
                 clip.label = Some(asset_name.clone());
                 let clip_id = clip.id;
@@ -1616,25 +1603,37 @@ impl AppState {
         clip_id: ClipId,
         target_frame: i64,
     ) -> mondrian_core::Result<bool> {
-        let sequence_id = self.active_sequence_id().ok_or_else(|| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "roll_cut_to_frame".to_string(),
-                reason: "当前无序列".to_string(),
-            }
-        })?;
-        self.commit_sequence_edit(sequence_id, "滚动修剪", |seq| {
-            let time_base = seq.time_base();
-            let target = sequence_time_from_frame(target_frame, time_base)?;
-            let minimum_duration = sequence_time_from_frame(1, time_base)?;
-            let outcome =
-                apply_roll_edit(seq, &RollEditRequest { clip_id, target, minimum_duration })
-                    .map_err(mondrian_core::MondrianError::from)?;
-            if outcome.is_none() {
-                return Ok(false);
-            }
-            seq.compact_structural_references();
-            Ok(true)
-        })
+        self.roll_cut_boundary_to_frame(clip_id, RollEditBoundary::Nearest, target_frame)
+    }
+
+    pub(crate) fn roll_cut_boundary_to_frame(
+        &mut self,
+        clip_id: ClipId,
+        boundary: RollEditBoundary,
+        target_frame: i64,
+    ) -> mondrian_core::Result<bool> {
+        let prepared = {
+            let sequence =
+                self.active_sequence().ok_or_else(|| MondrianError::WorkflowStepFailed {
+                    step_id: "roll_cut_to_frame".to_owned(),
+                    reason: "当前无序列".to_owned(),
+                })?;
+            let target = sequence_time_from_frame(target_frame, sequence.time_base())?;
+            let minimum_duration = sequence_time_from_frame(1, sequence.time_base())?;
+            prepare_roll_edit(
+                sequence,
+                &RollEditRequest { clip_id, boundary, target, minimum_duration },
+                |clip, is_video| {
+                    self.cut_source_extent(clip, is_video)
+                        .map_err(|error| CutEditError::InvalidRequest { reason: error.to_string() })
+                },
+            )?
+        };
+        let Some(prepared) = prepared else {
+            return Ok(false);
+        };
+        self.commit_prepared_cut_replacements(prepared.replacements, "滚动修剪")?;
+        Ok(true)
     }
 
     pub fn slip_clips_bulk_by_frames(
@@ -1645,61 +1644,59 @@ impl AppState {
         if clip_ids.is_empty() || delta_frames == 0 {
             return Ok(0);
         }
-
-        let library = self.asset_library_handle().ok_or_else(|| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "slip_clips_bulk_by_frames".to_string(),
-                reason: "素材库未连接".to_string(),
-            }
-        })?;
-
-        let sequence_id = self.active_sequence_id().ok_or_else(|| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "slip_clips_bulk_by_frames".to_string(),
-                reason: "当前无序列".to_string(),
-            }
-        })?;
-        self.commit_sequence_edit(sequence_id, "滑移片段", |seq| {
+        let sequence_id =
+            self.active_sequence_id().ok_or_else(|| MondrianError::WorkflowStepFailed {
+                step_id: "slip_clips_bulk_by_frames".to_owned(),
+                reason: "当前无序列".to_owned(),
+            })?;
+        let (requests, changed_ids, transition_extents) = {
+            let sequence =
+                self.active_sequence().ok_or_else(|| MondrianError::WorkflowStepFailed {
+                    step_id: "slip_clips_bulk_by_frames".to_owned(),
+                    reason: "当前无序列".to_owned(),
+                })?;
             let mut targets = clip_ids.iter().copied().collect::<HashSet<_>>();
-            expand_clip_selection_units(seq, &mut targets);
-            let time_base = seq.time_base();
-            let delta = sequence_time_from_frame(delta_frames, time_base)?;
-            let mut changed_count = 0usize;
-
-            for clip_id in targets {
-                let estimated_total_source_extent = {
-                    let Some(clip) = seq.find_clip(clip_id) else {
-                        continue;
-                    };
-                    estimate_asset_total_source_frames(library.as_ref(), clip, time_base)
-                        .map(|frames| sequence_time_from_frame(frames, time_base))
-                        .transpose()?
-                };
-                match apply_slip_edit(
-                    seq,
-                    &SlipEditRequest { clip_id, delta, estimated_total_source_extent },
-                ) {
-                    Ok(Some(_)) => {
-                        changed_count += 1;
-                    }
-                    Ok(None) => {}
-                    Err(CutEditError::UnknownClip { .. }) => continue,
-                    Err(CutEditError::AdjustmentLayerSlip) => {
-                        return Err(mondrian_core::MondrianError::WorkflowStepFailed {
-                            step_id: "slip_clip".to_owned(),
-                            reason: "调整图层不支持 slip".to_owned(),
-                        });
-                    }
-                    Err(error) => return Err(mondrian_core::MondrianError::from(error)),
+            expand_clip_selection_units(sequence, &mut targets);
+            let delta = sequence_time_from_frame(delta_frames, sequence.time_base())?;
+            let mut requests = Vec::with_capacity(targets.len());
+            for (is_video, track) in sequence
+                .video_tracks
+                .iter()
+                .map(|track| (true, track))
+                .chain(sequence.audio_tracks.iter().map(|track| (false, track)))
+            {
+                for clip in track.clips.iter().filter(|clip| targets.contains(&clip.id)) {
+                    requests.push(SlipEditRequest {
+                        clip_id: clip.id,
+                        delta,
+                        estimated_total_source_extent: slip_source_extent(
+                            self, clip, is_video, delta,
+                        )?,
+                    });
                 }
             }
-
-            if changed_count == 0 {
-                return Ok(0);
+            let changed_ids = requests.iter().map(|request| request.clip_id).collect::<Vec<_>>();
+            let transition_extents =
+                self.resolved_transition_source_extents_for_clips(sequence, &changed_ids)?;
+            (requests, changed_ids, transition_extents)
+        };
+        self.commit_sequence_edit(sequence_id, "滑移片段", |sequence| {
+            let outcomes = apply_slip_edits(sequence, &requests).map_err(|error| match error {
+                CutEditError::AdjustmentLayerSlip => MondrianError::WorkflowStepFailed {
+                    step_id: "slip_clip".to_owned(),
+                    reason: "调整图层不支持 slip".to_owned(),
+                },
+                other => MondrianError::from(other),
+            })?;
+            if !outcomes.is_empty() {
+                sequence.compact_structural_references();
+                super::video_transitions::validate_transition_handles_with_extents(
+                    sequence,
+                    &changed_ids,
+                    &transition_extents,
+                )?;
             }
-
-            seq.compact_structural_references();
-            Ok(changed_count)
+            Ok(outcomes.len())
         })
     }
 
@@ -1711,40 +1708,31 @@ impl AppState {
         if clip_ids.is_empty() || delta_frames == 0 {
             return Ok(0);
         }
-
-        let sequence_id = self.active_sequence_id().ok_or_else(|| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "slide_clips_bulk_by_frames".to_string(),
-                reason: "当前无序列".to_string(),
-            }
-        })?;
-        self.commit_sequence_edit(sequence_id, "滑动片段", |seq| {
-            let mut targets = clip_ids.iter().copied().collect::<HashSet<_>>();
-            expand_clip_selection_units(seq, &mut targets);
-            let time_base = seq.time_base();
-            let delta = sequence_time_from_frame(delta_frames, time_base)?;
-            let minimum_duration = sequence_time_from_frame(1, time_base)?;
-            let mut changed_count = 0usize;
-
-            for clip_id in targets {
-                match apply_slide_edit(seq, &SlideEditRequest { clip_id, delta, minimum_duration })
-                {
-                    Ok(Some(_)) => {
-                        changed_count += 1;
-                    }
-                    Ok(None) => {}
-                    Err(CutEditError::UnknownClip { .. }) => continue,
-                    Err(error) => return Err(mondrian_core::MondrianError::from(error)),
-                }
-            }
-
-            if changed_count == 0 {
-                return Ok(0);
-            }
-
-            seq.compact_structural_references();
-            Ok(changed_count)
-        })
+        let prepared = {
+            let sequence =
+                self.active_sequence().ok_or_else(|| MondrianError::WorkflowStepFailed {
+                    step_id: "slide_clips_bulk_by_frames".to_owned(),
+                    reason: "当前无序列".to_owned(),
+                })?;
+            let delta = sequence_time_from_frame(delta_frames, sequence.time_base())?;
+            let minimum_duration = sequence_time_from_frame(1, sequence.time_base())?;
+            prepare_slide_edit(
+                sequence,
+                clip_ids,
+                delta,
+                minimum_duration,
+                |clip, is_video| {
+                    self.cut_source_extent(clip, is_video)
+                        .map_err(|error| CutEditError::InvalidRequest { reason: error.to_string() })
+                },
+            )?
+        };
+        let Some(prepared) = prepared else {
+            return Ok(0);
+        };
+        let changed = prepared.outcomes.len();
+        self.commit_prepared_cut_replacements(prepared.replacements, "滑动片段")?;
+        Ok(changed)
     }
 
     pub fn split_clip_at_frame(
@@ -1892,16 +1880,8 @@ impl AppState {
         }))
     }
 
-    pub fn begin_drag_asset(
-        &mut self,
-        asset_id: AssetId,
-        name: String,
-        kind: AssetKind,
-        duration: Duration,
-        has_linked_audio: bool,
-    ) {
-        self.dragging_asset =
-            Some(DraggingAsset { asset_id, name, kind, duration, has_linked_audio });
+    pub fn begin_drag_asset(&mut self, asset_id: AssetId, name: String, duration: TimelineTime) {
+        self.dragging_asset = Some(DraggingAsset { asset_id, name, duration });
     }
 
     pub fn clear_dragging_asset(&mut self) {
@@ -1930,142 +1910,7 @@ impl AppState {
         timeline_frame: i64,
         overlap_mode: ClipOverlapMode,
     ) -> mondrian_core::Result<ClipId> {
-        let dragging =
-            self.dragging_asset.clone().ok_or(mondrian_core::MondrianError::Cancelled)?;
-
-        if !matches!(
-            dragging.kind,
-            AssetKind::Video
-                | AssetKind::StillImage
-                | AssetKind::AdjustmentLayer
-                | AssetKind::SolidColor
-        ) {
-            return Err(mondrian_core::MondrianError::UnsupportedFormat {
-                format: "仅支持将视频素材或调整图层拖到视频轨".to_string(),
-            });
-        }
-
-        // Resolve source display geometry for auto-fit before borrowing seq.
-        let media_picture = if matches!(dragging.kind, AssetKind::Video | AssetKind::StillImage) {
-            let video = self
-                .asset_library()
-                .and_then(|lib| lib.get_asset(dragging.asset_id).ok().flatten())
-                .and_then(|asset| {
-                    asset.media_probe().and_then(|probe| probe.primary_video()).cloned()
-                })
-                .ok_or_else(|| mondrian_core::MondrianError::UnsupportedFormat {
-                    format: "素材没有与当前修订一致的视频图片合同".to_owned(),
-                })?;
-            Some(
-                mondrian_core::ResolvedPictureGeometry::resolve(
-                    mondrian_core::Resolution { width: video.width, height: video.height },
-                    video.picture,
-                    None,
-                    None,
-                )
-                .map_err(|error| {
-                    mondrian_core::MondrianError::UnsupportedFormat {
-                        format: format!("素材图片解释不受支持：{error}"),
-                    }
-                })?,
-            )
-        } else {
-            None
-        };
-
-        let sequence_id = self.active_sequence_id().ok_or_else(|| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "timeline_drop".to_string(),
-                reason: "当前无序列".to_string(),
-            }
-        })?;
-        let (clip_id, start_frame) =
-            self.commit_sequence_edit(sequence_id, "添加视频片段", |seq| {
-                let fps = seq.settings.frame_rate.to_f64();
-                let duration_frames =
-                    ((dragging.duration.as_secs_f64() * fps).ceil() as i64).max(1);
-                let time_base = seq.time_base();
-                let start_frame = timeline_frame.max(0);
-                let start_time = sequence_time_from_frame(start_frame, time_base)?;
-                let duration = sequence_time_from_frame(duration_frames, time_base)?;
-
-                let mut clip = if dragging.kind == AssetKind::AdjustmentLayer {
-                    Clip::new_adjustment_layer(dragging.asset_id, start_time, duration)?
-                } else if dragging.kind == AssetKind::SolidColor {
-                    Clip::new_solid_color(
-                        dragging.asset_id,
-                        super::timeline_insert::DEFAULT_SOLID_COLOR_CLIP_COLOR,
-                        start_time,
-                        duration,
-                    )?
-                } else if dragging.kind == AssetKind::StillImage {
-                    Clip::new_still_image(dragging.asset_id, start_time, duration)?
-                } else {
-                    Clip::new(dragging.asset_id, start_time, duration)?
-                };
-                clip.label = Some(dragging.name.clone());
-                if let Some(picture) = media_picture {
-                    super::timeline_insert::auto_fit_picture(seq, &mut clip, picture)?;
-                }
-                let clip_id = clip.id;
-
-                let should_create_linked_audio =
-                    dragging.kind == AssetKind::Video && dragging.has_linked_audio;
-
-                let mut linked_audio_clip = if should_create_linked_audio {
-                    let mut audio_clip = Clip::new(dragging.asset_id, start_time, duration)?;
-                    audio_clip.label = Some(dragging.name.clone());
-                    let link_group = ClipLinkGroupId::new();
-                    clip.link_group = Some(link_group);
-                    audio_clip.link_group = Some(link_group);
-                    Some(audio_clip)
-                } else {
-                    None
-                };
-
-                let track = seq.video_track_mut(track_id).ok_or_else(|| {
-                    mondrian_core::MondrianError::TrackNotFound { track_id: track_id.to_string() }
-                })?;
-                track.add_clip(clip)?;
-                resolve_track_conflicts(track, clip_id, overlap_mode)?;
-
-                if let Some(audio_clip) = linked_audio_clip.take() {
-                    let audio_clip_id = audio_clip.id;
-                    let target_video_index =
-                        seq.video_tracks.iter().position(|t| t.id == track_id).ok_or_else(
-                            || mondrian_core::MondrianError::TrackNotFound {
-                                track_id: track_id.to_string(),
-                            },
-                        )?;
-                    seq.ensure_audio_track_index(target_video_index);
-                    if let Some(audio_track_id) =
-                        seq.audio_tracks.get(target_video_index).map(|track| track.id)
-                    {
-                        seq.add_media_audio_clip(
-                            audio_track_id,
-                            audio_clip,
-                            AudioSourceComponentId::primary(),
-                        )?;
-                        let audio_track = seq.audio_track_mut(audio_track_id).ok_or_else(|| {
-                            mondrian_core::MondrianError::TrackNotFound {
-                                track_id: audio_track_id.to_string(),
-                            }
-                        })?;
-                        resolve_track_conflicts(audio_track, audio_clip_id, overlap_mode)?;
-                    }
-                }
-                seq.compact_structural_references();
-
-                Ok((clip_id, start_frame))
-            })?;
-
-        self.event_bus.publish(AppEvent::ClipAdded { sequence_id, clip_id });
-        self.reconcile_playhead_after_committed_authoring_change(
-            start_frame,
-            "drop_asset_to_video_track",
-        );
-        self.clear_dragging_asset();
-        Ok(clip_id)
+        self.drop_prepared_dragging_asset(track_id, timeline_frame, true, overlap_mode)
     }
 
     pub fn drop_dragging_asset_to_audio_track(
@@ -2086,54 +1931,7 @@ impl AppState {
         timeline_frame: i64,
         overlap_mode: ClipOverlapMode,
     ) -> mondrian_core::Result<ClipId> {
-        let dragging =
-            self.dragging_asset.clone().ok_or(mondrian_core::MondrianError::Cancelled)?;
-
-        if dragging.kind != AssetKind::Audio {
-            return Err(mondrian_core::MondrianError::UnsupportedFormat {
-                format: "仅支持将音频素材拖到音频轨".to_string(),
-            });
-        }
-
-        let sequence_id = self.active_sequence_id().ok_or_else(|| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "timeline_drop_audio".to_string(),
-                reason: "当前无序列".to_string(),
-            }
-        })?;
-        let (clip_id, start_frame) =
-            self.commit_sequence_edit(sequence_id, "添加音频片段", |seq| {
-                let fps = seq.settings.frame_rate.to_f64();
-                let duration_frames =
-                    ((dragging.duration.as_secs_f64() * fps).ceil() as i64).max(1);
-                let time_base = seq.time_base();
-                let start_frame = timeline_frame.max(0);
-
-                let mut clip = Clip::new(
-                    dragging.asset_id,
-                    sequence_time_from_frame(start_frame, time_base)?,
-                    sequence_time_from_frame(duration_frames, time_base)?,
-                )?;
-                clip.label = Some(dragging.name.clone());
-                let clip_id = clip.id;
-
-                seq.add_media_audio_clip(track_id, clip, AudioSourceComponentId::primary())?;
-                let track = seq.audio_track_mut(track_id).ok_or_else(|| {
-                    mondrian_core::MondrianError::TrackNotFound { track_id: track_id.to_string() }
-                })?;
-                resolve_track_conflicts(track, clip_id, overlap_mode)?;
-                seq.compact_structural_references();
-
-                Ok((clip_id, start_frame))
-            })?;
-
-        self.event_bus.publish(AppEvent::ClipAdded { sequence_id, clip_id });
-        self.reconcile_playhead_after_committed_authoring_change(
-            start_frame,
-            "drop_asset_to_audio_track",
-        );
-        self.clear_dragging_asset();
-        Ok(clip_id)
+        self.drop_prepared_dragging_asset(track_id, timeline_frame, false, overlap_mode)
     }
 
     pub fn move_clip_group_by_delta_with_mode(

@@ -7,8 +7,7 @@ use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
-use mondrian_ui_theme::{Theme, ThemePreset};
-use std::cell::Cell;
+use mondrian_ui_theme::Theme;
 use std::rc::Rc;
 
 use crate::paint::{centered_text_origin_y, color_with_alpha};
@@ -36,12 +35,13 @@ pub struct DockTabBar {
     drag_candidate: Option<TabDragCandidate>,
     drop_hover: Option<TabDropHover>,
     on_tab_drop: Option<Rc<DockTabDropAction>>,
-    visual: Cell<DockTabBarVisualTokens>,
+    visual: DockTabBarVisualTokens,
+    compact_header: bool,
+    header_annotation: Option<(PanelKind, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DockTabBarVisualTokens {
-    bar_height: f32,
     tab_min_width: f32,
     tab_max_width: f32,
     tab_padding_x: f32,
@@ -54,8 +54,6 @@ struct DockTabBarVisualTokens {
     indicator_padding_x: f32,
     indicator_min_width: f32,
     indicator_height: f32,
-    indicator_bottom_inset: f32,
-    indicator_alpha: f32,
     drop_lane_width: f32,
     drop_lane_inset_y: f32,
     drop_lane_alpha: f32,
@@ -73,7 +71,6 @@ impl DockTabBarVisualTokens {
     fn from_theme(theme: &Theme) -> Self {
         let spacing = &theme.spacing;
         Self {
-            bar_height: (spacing.interact_height - spacing.border_emphasis).max(1.0),
             tab_min_width: (spacing.interact_height + spacing.md + spacing.border_emphasis)
                 .max(1.0),
             tab_max_width: (spacing.inspector_panel_width * 0.43).max(1.0),
@@ -87,8 +84,6 @@ impl DockTabBarVisualTokens {
             indicator_padding_x: spacing.sm + spacing.border_emphasis,
             indicator_min_width: (spacing.icon_size + spacing.border_emphasis).max(1.0),
             indicator_height: spacing.border_emphasis.max(1.0),
-            indicator_bottom_inset: spacing.border_emphasis,
-            indicator_alpha: 0.86,
             drop_lane_width: spacing.xs,
             drop_lane_inset_y: spacing.xs,
             drop_lane_alpha: 0.14,
@@ -101,12 +96,6 @@ impl DockTabBarVisualTokens {
             radius: spacing.radius_sm,
             drop_radius: spacing.radius_sm.min(spacing.xs * 0.5),
         }
-    }
-}
-
-impl Default for DockTabBarVisualTokens {
-    fn default() -> Self {
-        Self::from_theme(&ThemePreset::Dark.build())
     }
 }
 
@@ -132,8 +121,50 @@ impl DockTabBar {
             drag_candidate: None,
             drop_hover: None,
             on_tab_drop: None,
-            visual: Cell::new(DockTabBarVisualTokens::default()),
+            visual: DockTabBarVisualTokens::from_theme(&mondrian_ui_theme::current_theme()),
+            compact_header: false,
+            header_annotation: None,
         }
+    }
+
+    /// Use the compact dock header geometry for a dense panel group.
+    pub(crate) fn set_compact_header(&mut self, compact: bool) {
+        self.compact_header = compact;
+    }
+
+    pub(crate) fn set_header_annotation(&mut self, panel: PanelKind, text: &str) {
+        if self
+            .header_annotation
+            .as_ref()
+            .is_none_or(|(kind, current)| *kind != panel || current != text)
+        {
+            self.header_annotation = Some((panel, text.to_owned()));
+        }
+    }
+
+    fn visible_header_annotation(&self) -> Option<(&str, Rect)> {
+        let (kind, label) = self.header_annotation.as_ref()?;
+        if self.active_panel_kind() != Some(*kind) || label.is_empty() {
+            return None;
+        }
+        let visual = self.visual;
+        let width = measure_single_line(label, visual.tab_font_size).0 + visual.tab_padding_x * 2.0;
+        if width + visual.tab_min_width > self.bounds.width {
+            return None;
+        }
+        Some((
+            label,
+            Rect::new(
+                self.bounds.x + self.bounds.width - width,
+                self.bounds.y,
+                width,
+                self.bounds.height,
+            ),
+        ))
+    }
+
+    pub(crate) fn bounds(&self) -> Rect {
+        self.bounds
     }
 
     pub fn set_tabs(&mut self, tabs: Vec<TabInfo>) {
@@ -173,9 +204,10 @@ impl DockTabBar {
             return Vec::new();
         }
 
-        let visual = self.visual.get();
-        let font_size = self.visual.get().tab_font_size;
-        let available = self.bounds.width.max(0.0);
+        let visual = self.visual;
+        let font_size = visual.tab_font_size;
+        let annotation = self.visible_header_annotation().map_or(0.0, |(_, rect)| rect.width);
+        let available = (self.bounds.width - annotation).max(0.0);
         let desired = self
             .tabs
             .iter()
@@ -199,7 +231,7 @@ impl DockTabBar {
             .map(|(i, _)| {
                 let remaining = (self.bounds.x + available - x).max(0.0);
                 let width = (desired[i] * scale).min(remaining);
-                let rect = Rect::new(x, self.bounds.y, width, visual.bar_height);
+                let rect = Rect::new(x, self.bounds.y, width, self.bounds.height);
                 x += width;
                 rect
             })
@@ -308,20 +340,18 @@ impl Widget for DockTabBar {
     }
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
-        let visual = self.visual.get();
-        constraint.constrain(Size::new(
-            constraint.max.width.min(600.0),
-            visual.bar_height,
-        ))
+        let theme = mondrian_ui_theme::current_theme();
+        let height = if self.compact_header {
+            theme.spacing.dock_header_compact_height
+        } else {
+            theme.spacing.dock_header_height
+        };
+        constraint.constrain(Size::new(constraint.max.width.min(600.0), height))
     }
 
     fn layout(&mut self, bounds: Rect) {
-        self.bounds = Rect::new(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            self.visual.get().bar_height,
-        );
+        self.visual = DockTabBarVisualTokens::from_theme(&mondrian_ui_theme::current_theme());
+        self.bounds = bounds;
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -382,8 +412,8 @@ impl Widget for DockTabBar {
     }
 
     fn paint(&self, ctx: &mut PaintContext) {
-        self.visual.set(DockTabBarVisualTokens::from_theme(ctx.theme));
-        let visual = self.visual.get();
+        // Layout owns hit geometry. Painting must not resize tabs between input events.
+        let visual = DockTabBarVisualTokens::from_theme(ctx.theme);
         let tokens = &ctx.theme.colors;
 
         let bg = self.bounds;
@@ -437,21 +467,35 @@ impl Widget for DockTabBar {
                 } else {
                     measure_single_line(&tab.label, ctx.theme.typography.tab_label.font_size).0
                 };
-                let indicator_width = (label_width + visual.indicator_padding_x).clamp(
-                    visual.indicator_min_width,
-                    inset.width.max(visual.indicator_min_width),
-                );
-                // Active tab: 2px underline at bottom
-                let indicator = Rect::new(
-                    inset.x + (inset.width - indicator_width) * 0.5,
-                    bg.y + bg.height - 2.0,
-                    indicator_width,
-                    2.0,
-                );
-                ctx.encoder.draw_rect(indicator, tokens.foreground, 1.0);
+                let indicator_width = (label_width + visual.indicator_padding_x)
+                    .max(visual.indicator_min_width)
+                    .min(inset.width);
+                let indicator_height = visual.indicator_height.min(bg.height);
+                if indicator_width > 0.0 && indicator_height > 0.0 {
+                    let indicator = Rect::new(
+                        inset.x + (inset.width - indicator_width) * 0.5,
+                        bg.y + bg.height - indicator_height,
+                        indicator_width,
+                        indicator_height,
+                    );
+                    ctx.encoder.draw_rect(indicator, tokens.foreground, indicator_height * 0.5);
+                }
             }
         }
 
+        if let Some((label, rect)) = self.visible_header_annotation() {
+            let style = &ctx.theme.typography.tab_label;
+            let tx = centered_text_x(rect.x, rect.width, label, style.font_size);
+            let ty = centered_text_origin_y(rect, style.line_height);
+            ctx.push_clip(rect);
+            ctx.encoder.draw_text(
+                label,
+                style.font_size,
+                mondrian_ui_core::types::snap_point(Point::new(tx, ty)),
+                tokens.foreground,
+            );
+            ctx.pop_clip();
+        }
         if let Some(hover) = self.drop_hover {
             let x = self.insert_indicator_x(hover.insert_index);
             ctx.encoder.draw_rect(
@@ -513,6 +557,32 @@ impl Widget for DockTabBar {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_header_annotation_reserves_space_and_hides_in_a_narrow_panel() {
+        let mut bar = DockTabBar::new(vec![
+            TabInfo {
+                label: "Timeline".into(),
+                active: true,
+                panel_kind: Some(PanelKind::Timeline),
+            },
+            TabInfo {
+                label: "Viewer".into(),
+                active: false,
+                panel_kind: Some(PanelKind::Viewer),
+            },
+        ]);
+        bar.set_header_annotation(PanelKind::Timeline, "00:00:01:00");
+        bar.layout(Rect::new(0.0, 0.0, 300.0, 40.0));
+        let (_, annotation) = bar.visible_header_annotation().unwrap();
+        assert!(bar.tab_rects().iter().all(|rect| rect.x + rect.width <= annotation.x));
+        bar.set_active(1);
+        assert!(bar.visible_header_annotation().is_none());
+        bar.set_active(0);
+        bar.layout(Rect::new(0.0, 0.0, 60.0, 40.0));
+        assert!(bar.visible_header_annotation().is_none());
+        assert!(bar.tab_rects().iter().all(|rect| rect.x + rect.width <= 60.0));
+    }
+
     use super::*;
     use crate::test_utils::{make_event_ctx, DummyFocus, DummyShortcut, DummyTooltip};
     use mondrian_editor_state::Action;
@@ -962,16 +1032,13 @@ mod tests {
 
         bar.paint(&mut ctx);
 
-        assert_eq!(
-            bar.bounds.height,
-            DockTabBarVisualTokens::default().bar_height
-        );
+        assert_eq!(bar.bounds.height, 99.0);
         assert_eq!(
             bar.measure(LayoutConstraint::LOOSE).height,
-            visual.bar_height
+            mondrian_ui_theme::current_theme().spacing.dock_header_height
         );
         let rects = bar.tab_rects();
-        assert_eq!(rects[0].height, visual.bar_height);
+        assert_eq!(rects[0].height, bar.bounds.height);
         assert_eq!(
             encoder.rects[1],
             rects[0].inset(visual.tab_inset_x, visual.tab_inset_y)
@@ -988,8 +1055,11 @@ mod tests {
         let active_indicator = encoder
             .rects
             .iter()
-            .find(|rect| rect.height == 2.0)
-            .expect("active tab should paint 2px underline indicator");
-        assert_eq!(active_indicator.y, bar.bounds.y + bar.bounds.height - 2.0);
+            .find(|rect| rect.height == visual.indicator_height)
+            .expect("active tab should paint tokenized underline indicator");
+        assert_eq!(
+            active_indicator.y,
+            bar.bounds.y + bar.bounds.height - visual.indicator_height
+        );
     }
 }

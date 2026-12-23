@@ -8,8 +8,7 @@ fn numeric_key_points(
         return Vec::new();
     };
     source
-        .channels()
-        .first()
+        .channel(model.channel_index)
         .into_iter()
         .flat_map(|channel| channel.keyframes())
         .filter(|key| key.time >= model.visible_range.start && key.time <= end)
@@ -29,6 +28,7 @@ fn numeric_key_points(
 fn focused_curve_clipboard_action(
     owner: impl Into<crate::app::AnimationOwner>,
     parameter: &AnimationParameterAddress,
+    channel_index: Option<usize>,
     command: mondrian_ui_widgets::CurveClipboardCommand,
     ids: &[KeyframeId],
 ) -> Action {
@@ -45,11 +45,14 @@ fn focused_curve_clipboard_action(
         mondrian_ui_widgets::CurveClipboardCommand::Paste => CurveClipboardOperation::Paste {},
     };
     match owner.into() {
-        crate::app::AnimationOwner::Clip(clip_id) => {
-            ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(
-                ClipCurveClipboardPayload { clip_id, parameter: parameter.clone(), operation },
-            )))
-        }
+        crate::app::AnimationOwner::Clip(clip_id) => ProductAction::Clip(
+            ClipProductAction::CurveClipboard(Box::new(ClipCurveClipboardPayload {
+                clip_id,
+                parameter: parameter.clone(),
+                channel_index,
+                operation,
+            })),
+        ),
         crate::app::AnimationOwner::VideoTransition(transition_id) => {
             ProductAction::VideoTransition(
                 crate::app::product_action::VideoTransitionProductAction::CurveClipboard(Box::new(
@@ -100,6 +103,7 @@ pub(super) fn numeric_curve_editor(
             let candidate = crate::app::preview_numeric_curve_edit(
                 &model.curve_source,
                 model.time_bounds,
+                model.channel_index,
                 &edit,
             )
             .ok()?;
@@ -133,14 +137,20 @@ pub(super) fn numeric_curve_editor(
     })
     .collect::<Vec<_>>();
     let clipboard_target = target.as_ref().and_then(|target| match target {
-        ParameterCurveGestureTarget::Clip { clip_id, parameter }
-        | ParameterCurveGestureTarget::Effect { clip_id, parameter, .. } => Some((
+        ParameterCurveGestureTarget::Clip { clip_id, parameter, channel_index } => Some((
             crate::app::AnimationOwner::Clip(*clip_id),
             parameter.clone(),
+            Some(*channel_index),
+        )),
+        ParameterCurveGestureTarget::Effect { clip_id, parameter, .. } => Some((
+            crate::app::AnimationOwner::Clip(*clip_id),
+            parameter.clone(),
+            None,
         )),
         ParameterCurveGestureTarget::VideoTransition { transition_id, parameter } => Some((
             crate::app::AnimationOwner::VideoTransition(*transition_id),
             parameter.clone(),
+            None,
         )),
         ParameterCurveGestureTarget::Audio { .. } => None,
     });
@@ -206,7 +216,11 @@ pub(super) fn numeric_curve_editor(
                 *preview_action.borrow_mut() = Some(action);
                 Some(CurvePreview {
                     virtual_boundaries: crate::app_ui::curve_tangents::virtual_boundary_points(
-                        preview_source.channels().first()?.keyframes().iter().map(|key| key.time),
+                        preview_source
+                            .channel(preview_model.channel_index)?
+                            .keyframes()
+                            .iter()
+                            .map(|key| key.time),
                         preview_model.visible_range,
                         &display_points,
                     )?,
@@ -245,7 +259,7 @@ pub(super) fn numeric_curve_editor(
                         .checked(checked)
                 })
                 .collect();
-            if let Some((owner, parameter)) = &menu_clipboard_target {
+            if let Some((owner, parameter, channel_index)) = &menu_clipboard_target {
                 use mondrian_ui_widgets::CurveClipboardCommand;
                 items.push(MenuItem::separator());
                 items.push(
@@ -255,6 +269,7 @@ pub(super) fn numeric_curve_editor(
                             focused_curve_clipboard_action(
                                 *owner,
                                 parameter,
+                                *channel_index,
                                 CurveClipboardCommand::Cut,
                                 ids,
                             )
@@ -269,6 +284,7 @@ pub(super) fn numeric_curve_editor(
                             focused_curve_clipboard_action(
                                 *owner,
                                 parameter,
+                                *channel_index,
                                 CurveClipboardCommand::Copy,
                                 ids,
                             )
@@ -283,6 +299,7 @@ pub(super) fn numeric_curve_editor(
                             focused_curve_clipboard_action(
                                 *owner,
                                 parameter,
+                                *channel_index,
                                 CurveClipboardCommand::Paste,
                                 ids,
                             )
@@ -294,13 +311,17 @@ pub(super) fn numeric_curve_editor(
             items
         })
         .editable(can_edit);
-    if let Some((owner, parameter)) = clipboard_target {
+    if let Some((owner, parameter, channel_index)) = clipboard_target {
         editor = editor.on_clipboard(move |command, ids| {
             if !can_edit && command != mondrian_ui_widgets::CurveClipboardCommand::Copy {
                 return None;
             }
             Some(focused_curve_clipboard_action(
-                owner, &parameter, command, ids,
+                owner,
+                &parameter,
+                channel_index,
+                command,
+                ids,
             ))
         });
     }
@@ -333,7 +354,13 @@ pub(in crate::app_ui::panels) fn preview_numeric_curve_points(
     edit: CurveEdit,
 ) -> Option<Vec<CurvePoint>> {
     let edit = numeric_curve_edit_payload(model, edit)?;
-    let property = crate::app::preview_numeric_curve_edit(source, model.time_bounds, &edit).ok()?;
+    let property = crate::app::preview_numeric_curve_edit(
+        source,
+        model.time_bounds,
+        model.channel_index,
+        &edit,
+    )
+    .ok()?;
     let display = (0..=128)
         .map(|index| {
             let time = model
@@ -347,7 +374,7 @@ pub(in crate::app_ui::panels) fn preview_numeric_curve_points(
                         .ok()?,
                 )
                 .ok()?;
-            let value = property.evaluate(time).as_numeric_f64()?;
+            let value = curve_channel_value(&property, model.channel_index, time)?;
             Some(CurvePoint { x: index as f32 / 128.0, y: value })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -366,11 +393,11 @@ pub(super) fn numeric_curve_edit_payload(
         CurveEdit::NudgeValue { keyframe_id, delta, steps } => {
             let key = model
                 .curve_source
-                .channel(0)?
+                .channel(model.channel_index)?
                 .keyframes()
                 .iter()
                 .find(|key| key.id == keyframe_id)?;
-            let contract = model.curve_source.descriptor.schema.numeric.as_ref()?.first()?;
+            let contract = model.curve_source.numeric_curve_contract(model.channel_index)?;
             let scalar = match key.value {
                 AnimationChannelValue::Integer(value) => PropertyValue::Int(value),
                 AnimationChannelValue::Number(value) => PropertyValue::Double(value),
@@ -395,7 +422,7 @@ pub(super) fn numeric_curve_edit_payload(
             if let Some(side) = side {
                 let control = model
                     .curve_source
-                    .channel_keyframe_controls(0)
+                    .channel_keyframe_controls(model.channel_index)
                     .find(|control| control.keyframe_id == keyframe_id && control.side == side)?;
                 ClipCurveEditPayload::EditHandle {
                     keyframe_id,
@@ -403,8 +430,8 @@ pub(super) fn numeric_curve_edit_payload(
                     edit: crate::app_ui::curve_tangents::nudge_handle_time(control, delta)?,
                 }
             } else {
-                let key = model.curve_source.keyframe_by_id(keyframe_id)?;
-                let channel = model.curve_source.channels().first()?;
+                let channel = model.curve_source.channel(model.channel_index)?;
+                let key = channel.keyframes().iter().find(|key| key.id == keyframe_id)?;
                 let time = crate::app_ui::curve_tangents::nudge_key_time(
                     key.time,
                     delta,
@@ -415,8 +442,14 @@ pub(super) fn numeric_curve_edit_payload(
             }
         }
         CurveEdit::Handle { keyframe_id: id, side, point } => {
-            let key = model.curve_source.channel(0)?.keyframes().iter().find(|key| key.id == id)?;
-            let handle = model.curve_source.channel_keyframe_handle(0, id, side)?;
+            let key = model
+                .curve_source
+                .channel(model.channel_index)?
+                .keyframes()
+                .iter()
+                .find(|key| key.id == id)?;
+            let handle =
+                model.curve_source.channel_keyframe_handle(model.channel_index, id, side)?;
             let tangent = numeric_tangents(model, &model.curve_source)
                 .into_iter()
                 .find(|tangent| tangent.keyframe_id == id && tangent.side == side)?;
@@ -438,7 +471,7 @@ pub(super) fn numeric_curve_edit_payload(
                 CurvePointTarget::Keyframe(id) => {
                     let key = model
                         .curve_source
-                        .channel(0)?
+                        .channel(model.channel_index)?
                         .keyframes()
                         .iter()
                         .find(|key| key.id == id)?;
@@ -462,7 +495,7 @@ pub(super) fn numeric_curve_edit_payload(
                         None,
                         CurvePoint {
                             x,
-                            y: model.curve_source.evaluate(time).as_numeric_f64()?,
+                            y: curve_channel_value(&model.curve_source, model.channel_index, time)?,
                         },
                     )
                 }
@@ -471,7 +504,7 @@ pub(super) fn numeric_curve_edit_payload(
             if let Some(keyframe_id) = identity {
                 let key = model
                     .curve_source
-                    .channel(0)?
+                    .channel(model.channel_index)?
                     .keyframes()
                     .iter()
                     .find(|key| key.id == keyframe_id)?;
@@ -515,6 +548,7 @@ pub(in crate::app_ui::panels) fn inspector_curve_edit_action(
     let selection = selection?;
     Some(clip_edit_numeric_curve_action(
         ClipEditNumericCurvePayload {
+            channel_index: model.channel_index,
             clip_id: selection.clip_id,
             parameter: model.property.clone(),
             edit: numeric_curve_edit_payload(model, edit)?,

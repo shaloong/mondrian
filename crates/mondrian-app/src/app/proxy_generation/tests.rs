@@ -961,6 +961,145 @@ fn project_rotation_cancels_running_and_queued_attempts() {
 }
 
 #[test]
+fn preview_observation_admission_reuses_exact_revision_without_status_io() {
+    let backend = FakeBackend::new();
+    let mut service = ProxyGenerationService::with_backend(1, backend.clone());
+    service.set_resource_policy(false, 1, false);
+    let mut files = TestFiles(Vec::new());
+    let path = files.create(71);
+    let asset_id = AssetId::new();
+    let observed = |freshness| ProxySourceObservation {
+        fingerprint: MediaFileFingerprint::capture(&path),
+        path: path.clone(),
+        freshness: Some(freshness),
+    };
+    let source = observed(ProxyStatus::Missing);
+    assert!(matches!(
+        service.request_observed_source(
+            asset_id,
+            source.clone(),
+            config(),
+            color(),
+            ProxyGenerationOrigin::PlaybackRecovery
+        ),
+        ProxyGenerationRequestOutcome::Admitted { prior_status: ProxyStatus::Missing }
+    ));
+    for _ in 0..32 {
+        assert!(matches!(
+            service.request_observed_source(
+                asset_id,
+                source.clone(),
+                config(),
+                color(),
+                ProxyGenerationOrigin::PlaybackRecovery
+            ),
+            ProxyGenerationRequestOutcome::Deduplicated { promoted: false }
+        ));
+    }
+    assert_eq!(
+        backend.observed_cache_roots.lock().len(),
+        0,
+        "resolved Preview demand performs no additional synchronous status probe"
+    );
+    std::fs::write(&path, b"source revision changed").unwrap();
+    let replaced = observed(ProxyStatus::Stale);
+    assert_ne!(replaced.fingerprint, source.fingerprint);
+    assert!(matches!(
+        service.request_observed_source(
+            asset_id,
+            replaced,
+            config(),
+            color(),
+            ProxyGenerationOrigin::PlaybackRecovery
+        ),
+        ProxyGenerationRequestOutcome::Admitted { prior_status: ProxyStatus::Stale }
+    ));
+    assert_eq!(service.diagnostics().admissions, 2);
+    assert_eq!(service.diagnostics().deduplications, 32);
+    assert_eq!(backend.observed_cache_roots.lock().len(), 0);
+    assert!(service
+        .finish_endurance_shutdown(Instant::now() + Duration::from_secs(5))
+        .lifecycle_closed());
+}
+
+#[test]
+fn proxy_presentation_tracks_only_current_exact_attempt_and_failure() {
+    let backend = FakeBackend::new();
+    let mut service = ProxyGenerationService::with_backend(1, backend.clone());
+    service.set_resource_policy(false, 1, false);
+    let mut files = TestFiles(Vec::new());
+    let path = files.create(72);
+    let asset_id = AssetId::new();
+    let source = ProxySourceObservation {
+        fingerprint: MediaFileFingerprint::capture(&path),
+        path: path.clone(),
+        freshness: Some(ProxyStatus::Missing),
+    };
+    let config = config();
+    let observe = |service: &ProxyGenerationService, fingerprint| {
+        service.presentation(asset_id, &path, fingerprint, &config, color())
+    };
+    assert!(matches!(
+        service.request_observed_source(
+            asset_id,
+            source.clone(),
+            config.clone(),
+            color(),
+            ProxyGenerationOrigin::PlaybackRecovery
+        ),
+        ProxyGenerationRequestOutcome::Admitted { .. }
+    ));
+    assert_eq!(
+        observe(&service, source.fingerprint),
+        ProxyGenerationPresentation::Queued
+    );
+    assert_eq!(
+        observe(&service, MediaFileFingerprint::default()),
+        ProxyGenerationPresentation::Idle
+    );
+    service.set_resource_policy(true, 1, true);
+    backend.wait_started(1);
+    assert_eq!(
+        observe(&service, source.fingerprint),
+        ProxyGenerationPresentation::Running
+    );
+    backend.push_outcome(Err(ProxyGenerationFailure::new(
+        ProxyGenerationFailureReason::GenerationFailed,
+        "test transcode failure",
+    )));
+    backend.release(1);
+    wait_diagnostics(&service, |diagnostics| diagnostics.failures == 1);
+    assert_eq!(
+        observe(&service, source.fingerprint),
+        ProxyGenerationPresentation::Failed("test transcode failure".into())
+    );
+    assert!(matches!(
+        service.request(
+            asset_id,
+            path.clone(),
+            config.clone(),
+            color(),
+            ProxyGenerationOrigin::User
+        ),
+        ProxyGenerationRequestOutcome::Admitted { .. }
+    ));
+    backend.wait_started(2);
+    assert_eq!(
+        observe(&service, source.fingerprint),
+        ProxyGenerationPresentation::Running
+    );
+    backend.release(1);
+    wait_diagnostics(&service, |diagnostics| diagnostics.completions == 1);
+    assert_eq!(
+        observe(&service, source.fingerprint),
+        ProxyGenerationPresentation::Idle
+    );
+    assert!(service
+        .finish_endurance_shutdown(Instant::now() + Duration::from_secs(5))
+        .lifecycle_closed());
+}
+
+#[test]
 fn source_revision_change_is_a_distinct_attempt() {
     let backend = FakeBackend::new();
     let service = ProxyGenerationService::with_backend(1, backend.clone());
@@ -1412,4 +1551,116 @@ fn app_poll_does_not_project_unconsumed_failure_from_retired_generation() {
         state.proxy_terminal_observed_sequence,
         state.proxy_generation_diagnostics().latest_terminal_sequence
     );
+}
+
+#[test]
+#[ignore = "requires a production FFmpeg executable with proxy encoder support"]
+fn proxy_readiness_observes_real_publication_and_external_removal() {
+    use crate::app::thumbnail_service::{
+        AssetProxyRequest, AssetProxyStatus, AssetSourceDemand, AssetThumbnailService,
+    };
+    use mondrian_assets::{AssetLibrary, AssetMediaProbeCandidate};
+    use mondrian_timeline::sequence::SequenceSettings;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("source.mp4");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/small/h264-bframes.mp4");
+    std::fs::copy(fixture, &path).unwrap();
+    let path = path.canonicalize().unwrap();
+    let probe = mondrian_media::info::probe_media_info(&path).unwrap();
+    let library = AssetLibrary::open(temp.path().join("assets")).unwrap();
+    let candidate =
+        AssetMediaProbeCandidate::new(path.clone(), MediaFileFingerprint::capture(&path), probe)
+            .unwrap();
+    let asset_id = library.commit_media_probe(candidate, None).unwrap();
+    let asset = library.get_asset(asset_id).unwrap().unwrap();
+    let mut settings = SequenceSettings::default();
+    settings.color.program_output.color_space = ColorSpace::Srgb;
+    let color_context = settings
+        .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+        .unwrap();
+    let color =
+        resolve_asset_proxy_color_contract(&asset, &color_context.media_input(false)).unwrap();
+    let config = ProxyConfig {
+        cache_dir: temp.path().join("proxies"),
+        ..ProxyConfig::default()
+    };
+    let observations = AssetThumbnailService::new();
+    let demand = |terminal_sequence| AssetSourceDemand {
+        asset: &asset,
+        proxy: AssetProxyRequest::Check {
+            config: Arc::new(config.clone()),
+            color,
+            terminal_sequence,
+        },
+    };
+    let wait_for = |expected: AssetProxyStatus| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            observations.poll_finished();
+            if observations.proxy_status(&asset) == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?}, observed {:?}",
+                observations.proxy_status(&asset)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    observations.reconcile_file_sources(&[demand(0)]);
+    wait_for(AssetProxyStatus::Missing);
+    let mut generation = ProxyGenerationService::new();
+    assert!(matches!(
+        generation.request(
+            asset_id,
+            path.clone(),
+            config.clone(),
+            color,
+            ProxyGenerationOrigin::User
+        ),
+        ProxyGenerationRequestOutcome::Admitted {
+            prior_status: mondrian_media::ProxyStatus::Missing
+        }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let terminal = loop {
+        generation.poll_finished();
+        if let Some(record) = generation
+            .diagnostics()
+            .terminal_records
+            .into_iter()
+            .find(|record| record.asset_id == asset_id)
+        {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real proxy generation did not publish a terminal result"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        terminal.evidence.disposition,
+        ExecutionTerminalDisposition::Completed,
+        "{terminal:?}"
+    );
+    let publication = terminal.publication.expect("actual proxy output");
+    assert!(publication.media_path.is_file());
+    let probe = mondrian_media::info::probe_media_info(&publication.media_path).unwrap();
+    assert!(probe.primary_video().is_some());
+    observations.reconcile_file_sources(&[demand(terminal.terminal_sequence)]);
+    wait_for(AssetProxyStatus::Ready);
+    std::fs::remove_file(ProxyGenerator::manifest_path(&publication.media_path)).unwrap();
+    // No new model or generation event: the bounded periodic observer must
+    // discover that the artifact can no longer be admitted.
+    wait_for(AssetProxyStatus::Stale);
+    assert!(generation
+        .finish_endurance_shutdown(Instant::now() + Duration::from_secs(5))
+        .lifecycle_closed());
+    assert!(observations
+        .shutdown_until(Instant::now() + Duration::from_secs(5))
+        .unwrap()
+        .all_resources_released());
 }

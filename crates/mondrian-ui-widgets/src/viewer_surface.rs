@@ -97,7 +97,7 @@ impl ViewerCanvasBackground {
                 let mut light = theme.colors.checkerboard_light;
                 dark.a *= 0.28;
                 light.a *= 0.28;
-                [theme.colors.canvas, dark, light]
+                [theme.colors.viewer_content, dark, light]
             }
         }
     }
@@ -370,6 +370,7 @@ pub struct ViewerSurface {
     sample_aspect_ratio: f32,
     playing: bool,
     enabled: bool,
+    playback_available: bool,
     frame_content: Option<ViewerFrameContent>,
     comparison_reference: Option<ViewerComparisonReference>,
     canvas_overlay: Option<Box<dyn ViewerCanvasOverlay>>,
@@ -425,6 +426,7 @@ impl ViewerSurface {
             sample_aspect_ratio: 1.0,
             playing: false,
             enabled: true,
+            playback_available: true,
             frame_content: None,
             comparison_reference: None,
             canvas_overlay: None,
@@ -764,8 +766,19 @@ impl ViewerSurface {
         viewer_model::control_rect(self.bounds, control)
     }
 
+    /// Whether this surface offers a running playback transport.
+    pub fn playback_available(mut self, available: bool) -> Self {
+        self.playback_available = available;
+        self
+    }
+
+    fn control_available(&self, control: ViewerControl) -> bool {
+        self.enabled && (self.playback_available || control != ViewerControl::PlayPause)
+    }
+
     fn control_at(&self, point: Point) -> Option<ViewerControl> {
         viewer_model::control_at(self.bounds, point)
+            .filter(|control| self.control_available(*control))
     }
 
     fn preview_quality_rect(&self) -> Rect {
@@ -821,6 +834,9 @@ impl ViewerSurface {
     }
 
     fn dispatch_control(&self, control: ViewerControl, ctx: &mut EventContext) {
+        if !self.control_available(control) {
+            return;
+        }
         let action = self
             .on_control
             .as_ref()
@@ -1195,7 +1211,7 @@ impl Widget for ViewerSurface {
         ctx.push_clip(viewport);
         ctx.encoder.draw_rect(viewport, colors.viewer_stage, 0.0);
         ctx.push_clip(canvas);
-        ctx.encoder.draw_rect(canvas, colors.canvas, 0.0);
+        ctx.encoder.draw_rect(canvas, colors.viewer_content, 0.0);
         if self.enabled {
             match self.canvas_background {
                 ViewerCanvasBackground::Checkerboard => paint::paint_checkerboard(ctx, canvas),
@@ -1471,7 +1487,7 @@ impl ViewerSurface {
         let hovered = self.hovered_control == Some(control);
         let active = control == ViewerControl::PlayPause && self.playing;
         // Match timeline tool button style
-        let bg = if !self.enabled {
+        let bg = if !self.control_available(control) {
             Color::TRANSPARENT
         } else if active {
             color_with_alpha(colors.foreground, 0.085)
@@ -1480,7 +1496,7 @@ impl ViewerSurface {
         } else {
             Color::TRANSPARENT
         };
-        let icon = if !self.enabled {
+        let icon = if !self.control_available(control) {
             color_with_alpha(colors.muted_foreground, 0.44)
         } else if active || hovered {
             colors.foreground
@@ -3277,7 +3293,7 @@ mod tests {
         checker_dark.a *= 0.28;
         assert!(encoder.rect_colors.contains(&theme.colors.viewer_stage));
         assert!(encoder.rect_colors.contains(&checker_dark));
-        assert!(encoder.rect_colors.contains(&theme.colors.canvas));
+        assert!(encoder.rect_colors.contains(&theme.colors.viewer_content));
         assert!(
             encoder.clips.contains(&viewport),
             "preview image must be clipped to the viewer viewport"
@@ -3340,6 +3356,17 @@ mod tests {
                 && rect.width == 1.0
                 && rect.height == canvas.height
         }));
+    }
+
+    #[test]
+    fn transparency_background_retains_the_viewer_content_token_in_both_themes() {
+        for preset in ThemePreset::ALL {
+            let theme = preset.build();
+            let [content, _, _] = ViewerCanvasBackground::Checkerboard.paint_colors(&theme);
+            assert_eq!(content, theme.colors.viewer_content);
+            let [black, _, _] = ViewerCanvasBackground::Black.paint_colors(&theme);
+            assert_eq!(black, Color::BLACK);
+        }
     }
 
     #[test]

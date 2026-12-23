@@ -1464,7 +1464,17 @@ fn execute_timeline_export(
             Ok(context) => context,
             Err(error) => return JobExecutionResult::Failed(error),
         };
-        if let Err(outcome) = preflight_timeline_visual_range_at_resolution(
+        let resident_delivery = if job.config.broadcast_qc.is_some() {
+            Err(ExportResidentEncodeBlocker::BroadcastQcObservationRequired)
+        } else {
+            qualify_resident_video_export(
+                timeline,
+                &delivery,
+                job.config.preset.alpha_mode,
+                resource_policy,
+            )
+        };
+        let resident_visual_range = match preflight_timeline_visual_range_at_resolution(
             timeline,
             range,
             delivery.field_order,
@@ -1473,12 +1483,14 @@ fn execute_timeline_export(
                 height: delivery.resolution.height,
             },
             export_color_context,
+            resident_delivery.is_ok(),
             cancel,
             || execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel),
             &mut visual_session,
         ) {
-            return outcome;
-        }
+            Ok(supports_resident) => supports_resident,
+            Err(outcome) => return outcome,
+        };
         let media_diagnostics = match export_media_diagnostic_set(timeline) {
             Ok(diagnostics) => diagnostics,
             Err(error) => return JobExecutionResult::Failed(error),
@@ -1590,18 +1602,15 @@ fn execute_timeline_export(
             .visual_diagnostics
             .resident_encode_admission_attempts
             .saturating_add(1);
-        let resident_qualification = if job.config.broadcast_qc.is_some() {
-            Err(ExportResidentEncodeBlocker::BroadcastQcObservationRequired)
-        } else if ordered_effects {
-            Err(ExportResidentEncodeBlocker::SequentialCpuEffects)
-        } else {
-            qualify_resident_video_export(
-                timeline,
-                &delivery,
-                job.config.preset.alpha_mode,
-                resource_policy,
-            )
-        };
+        let resident_qualification = resident_delivery.and_then(|plan| {
+            if ordered_effects {
+                Err(ExportResidentEncodeBlocker::SequentialCpuEffects)
+            } else if !resident_visual_range {
+                Err(ExportResidentEncodeBlocker::VisualClosureUnsupported)
+            } else {
+                Ok(plan)
+            }
+        });
         match resident_qualification {
             Ok(plan) => {
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -1751,6 +1760,8 @@ fn execute_timeline_export(
             .arg("-i")
             .arg("pipe:0");
 
+        // Both inputs are bounded by the same timeline range. Let each finish:
+        // codec delay and audio packet rounding must not truncate video cadence.
         match &audio_input {
             TimelineAudioInput::PcmFile { path, sample_rate, channel_layout, .. } => {
                 let Some(ffmpeg_layout) = ffmpeg_audio_channel_layout(*channel_layout) else {
@@ -1772,8 +1783,7 @@ fn execute_timeline_export(
                     .arg("-map")
                     .arg("0:v:0")
                     .arg("-map")
-                    .arg("1:a:0")
-                    .arg("-shortest");
+                    .arg("1:a:0");
             }
             TimelineAudioInput::Silent { sample_rate, channel_layout, analysis } => {
                 let Some(channel_layout) = ffmpeg_audio_channel_layout(*channel_layout) else {
@@ -1792,8 +1802,7 @@ fn execute_timeline_export(
                     .arg("-map")
                     .arg("0:v:0")
                     .arg("-map")
-                    .arg("1:a:0")
-                    .arg("-shortest");
+                    .arg("1:a:0");
             }
             TimelineAudioInput::Disabled => {
                 cmd.arg("-an");
@@ -2265,7 +2274,10 @@ fn execute_resident_video_export(
         command.arg("-field_order").arg("progressive");
         match audio_input {
             TimelineAudioInput::PcmFile { .. } | TimelineAudioInput::Silent { .. } => {
-                command.arg("-map").arg("1:a:0").arg("-shortest");
+                // The resident encoder and finite audio input already cover the
+                // requested range. Shortest-stream termination can drop a video
+                // frame at fractional rates when audio packet timing rounds.
+                command.arg("-map").arg("1:a:0");
                 apply_audio_codec_args(&mut command, audio);
             }
             TimelineAudioInput::Disabled => {
@@ -3209,15 +3221,17 @@ fn preflight_timeline_visual_range_at_resolution(
     field_order: mondrian_core::timeline_data::FieldOrder,
     root_resolution: Resolution,
     root_color_context: ProgramColorContext,
+    resident_candidate: bool,
     cancel: &ExecutionCancellationToken,
     mut allow_next_frame: impl FnMut() -> bool,
     visual_session: &mut ExportVisualRenderSession,
-) -> Result<(), JobExecutionResult> {
+) -> Result<bool, JobExecutionResult> {
     let mut sequential = mondrian_effects::EffectSequentialRenderPreflight::default();
     let mut independent_cpu_peak = (range.total_frames > 1
         && field_order == mondrian_core::timeline_data::FieldOrder::Progressive)
         .then_some(0_u64);
     let mut direct_cpu_range = range.total_frames >= native_image_ranges::MIN_FRAMES;
+    let mut resident_visual_range = resident_candidate;
     for index in 0..range.total_frames {
         if !allow_next_frame() {
             return Err(JobExecutionResult::Cancelled);
@@ -3278,13 +3292,19 @@ fn preflight_timeline_visual_range_at_resolution(
                 .map(|peak| peak.max(materialization_bytes));
             direct_cpu_range = direct_cpu_range
                 && independent_cpu_peak.is_some()
-                && native_image_ranges::direct_cpu_filter(&closure)
-                && !(visual_session.resource_policy.opportunistic_gpu_acceleration
-                    && prepared_export_visual_closure_supports_gpu(
-                        &closure,
-                        &timeline.media,
-                        &mut visual_session.composite_scratch,
-                    ));
+                && native_image_ranges::direct_cpu_filter(&closure);
+            // The native encoder requires every selected root and nested sample
+            // to be GPU-native. Reuse the normal frame admission during the
+            // existing range preflight, before any video frame is submitted.
+            let gpu_supported = (resident_visual_range || direct_cpu_range)
+                && visual_session.resource_policy.opportunistic_gpu_acceleration
+                && prepared_export_visual_closure_supports_gpu(
+                    &closure,
+                    &timeline.media,
+                    &mut visual_session.composite_scratch,
+                );
+            resident_visual_range &= gpu_supported;
+            direct_cpu_range &= !gpu_supported;
             visual_session
                 .composite_scratch
                 .admit_cpu_active_working_set(
@@ -3312,7 +3332,7 @@ fn preflight_timeline_visual_range_at_resolution(
     visual_session.visual_diagnostics.independent_cpu_materialization_peak_bytes =
         independent_cpu_peak;
     visual_session.direct_cpu_range = direct_cpu_range;
-    Ok(())
+    Ok(resident_visual_range)
 }
 
 fn process_supervision_failure(

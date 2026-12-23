@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::paint::{centered_text_origin_y, color_with_alpha, paint_focus_ring, soft_border};
 use crate::panel_header::PanelHeader;
-use crate::text_metrics::measure_single_line;
+use crate::text_metrics::{measure_single_line, measure_text_box};
 use crate::vector_icon::VectorIcon;
 use crate::ContextMenu;
 use crate::MenuItem;
@@ -133,6 +133,9 @@ pub struct AssetGridState {
     pub hovered_item_id: Option<String>,
     /// Hovered item by model index as a fallback.
     pub hovered_index: Option<usize>,
+    // A plain item click may be followed by an application model refresh
+    // before the second click arrives. Restore by identity, never by index.
+    pending_item_click: Option<(String, Point, Instant)>,
 }
 
 /// Non-image state for an [`AssetGridItem`] preview region.
@@ -152,6 +155,8 @@ pub struct AssetGridItem {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    /// Additional status detail shown on hover, independent of caption truncation.
+    pub detail: Option<String>,
     pub badges: Vec<AssetGridBadge>,
     pub accent: Color,
     pub icon: Option<VectorIcon>,
@@ -209,6 +214,7 @@ impl AssetGridItem {
             id: id.into(),
             title: title.into(),
             subtitle: String::new(),
+            detail: None,
             badges: Vec::new(),
             accent,
             icon: None,
@@ -226,6 +232,12 @@ impl AssetGridItem {
     /// Set secondary card text.
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = subtitle.into();
+        self
+    }
+
+    /// Attach specific status or recovery detail to the whole card.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 
@@ -320,6 +332,8 @@ pub struct AssetGrid {
     filter_query: String,
     empty_state_title: String,
     empty_state_description: String,
+    empty_state_icon: Option<VectorIcon>,
+    on_empty_activate: Option<Action>,
     no_results_title: String,
     no_results_description: String,
     visible_indices: Vec<usize>,
@@ -340,6 +354,7 @@ pub struct AssetGrid {
     selection_context_menu: Option<Box<AssetGridSelectionMenu>>,
     context_menu: Option<ContextMenu>,
     context_menu_target: Option<usize>,
+    rename_label: String,
     rename_editor: Option<AssetGridRenameEditor>,
     on_select: Option<Box<AssetGridAction>>,
     on_activate: Option<Box<AssetGridAction>>,
@@ -350,7 +365,7 @@ pub struct AssetGrid {
 
 #[derive(Debug, Clone, Copy)]
 struct AssetGridClick {
-    index: usize,
+    index: Option<usize>,
     position: Point,
     time: Instant,
 }
@@ -379,6 +394,8 @@ impl AssetGrid {
             filter_query: String::new(),
             empty_state_title: "拖入媒体开始编辑".to_owned(),
             empty_state_description: "支持视频、音频、图片与序列".to_owned(),
+            empty_state_icon: None,
+            on_empty_activate: None,
             no_results_title: "没有匹配的素材".to_owned(),
             no_results_description: "换个关键词或清空搜索条件".to_owned(),
             visible_indices,
@@ -399,6 +416,7 @@ impl AssetGrid {
             selection_context_menu: None,
             context_menu: None,
             context_menu_target: None,
+            rename_label: "Rename".to_owned(),
             rename_editor: None,
             on_select: None,
             on_activate: None,
@@ -439,6 +457,19 @@ impl AssetGrid {
         self
     }
 
+    /// Optional illustration for an actually empty resource collection.
+    pub fn with_empty_state_icon(mut self, icon: VectorIcon) -> Self {
+        self.empty_state_icon = Some(icon);
+        self
+    }
+
+    /// Activate the empty collection on double click or a focused Enter/Space.
+    /// The caller supplies the domain action, e.g. opening an import dialog.
+    pub fn on_empty_activate(mut self, action: Action) -> Self {
+        self.on_empty_activate = Some(action);
+        self
+    }
+
     /// Add a real filter input above the card grid.
     pub fn with_filter(mut self, placeholder: impl Into<String>) -> Self {
         let mut input = TextInput::new(placeholder);
@@ -462,6 +493,12 @@ impl AssetGrid {
         self.empty_state_description = empty_description.into();
         self.no_results_title = no_results_title.into();
         self.no_results_description = no_results_description.into();
+        self
+    }
+
+    /// Set the host-localized caption for the component-owned rename command.
+    pub fn with_rename_label(mut self, label: impl Into<String>) -> Self {
+        self.rename_label = label.into();
         self
     }
 
@@ -504,6 +541,10 @@ impl AssetGrid {
                 .and_then(|index| self.items.get(index))
                 .map(|item| item.id.clone()),
             hovered_index: self.hovered,
+            pending_item_click: self.last_click.and_then(|click| {
+                let item = self.items.get(click.index?)?;
+                Some((item.id.clone(), click.position, click.time))
+            }),
         }
     }
 
@@ -561,6 +602,20 @@ impl AssetGrid {
             })
             .or(state.hovered_index)
             .filter(|index| self.visible_indices.contains(index));
+        self.last_click = state.pending_item_click.as_ref().and_then(|(id, position, time)| {
+            if time.elapsed() > DOUBLE_CLICK_MAX_AGE {
+                return None;
+            }
+            let index = self
+                .items
+                .iter()
+                .position(|item| item.id == *id && self.item_matches_filter(item))?;
+            self.is_enabled_index(index).then_some(AssetGridClick {
+                index: Some(index),
+                position: *position,
+                time: *time,
+            })
+        });
     }
 
     /// Dispatch a dynamic action when selection changes.
@@ -821,7 +876,7 @@ impl AssetGrid {
         EventResult::Handled
     }
 
-    fn click_is_activation(&self, index: usize, position: Point, now: Instant) -> bool {
+    fn click_is_activation(&self, index: Option<usize>, position: Point, now: Instant) -> bool {
         let Some(last) = self.last_click else {
             return false;
         };
@@ -845,10 +900,13 @@ impl AssetGrid {
             return EventResult::Handled;
         }
         let now = Instant::now();
-        let activate = !modifiers.primary_down()
-            && !modifiers.shift
-            && self.click_is_activation(index, position, now);
-        self.last_click = Some(AssetGridClick { index, position, time: now });
+        let plain_click = !modifiers.primary_down() && !modifiers.shift;
+        let activate = plain_click && self.click_is_activation(Some(index), position, now);
+        self.last_click = (plain_click && !activate).then_some(AssetGridClick {
+            index: Some(index),
+            position,
+            time: now,
+        });
         if modifiers.shift {
             return self.extend_selection_from_input(index, ctx);
         }
@@ -906,6 +964,7 @@ impl AssetGrid {
             return EventResult::Ignored;
         }
         self.drag_candidate = None;
+        self.last_click = None;
         ctx.begin_drag(self.drag_payload_for_index(candidate.index, candidate.payload));
         ctx.request_repaint();
         EventResult::Handled
@@ -933,6 +992,12 @@ impl AssetGrid {
 
     fn activate_selected(&self, ctx: &mut EventContext) -> EventResult {
         let Some(index) = self.selected.filter(|idx| self.is_enabled_index(*idx)) else {
+            if self.items.is_empty()
+                && let Some(action) = &self.on_empty_activate
+            {
+                (ctx.dispatch)(action.clone());
+                return EventResult::Handled;
+            }
             return EventResult::Ignored;
         };
         self.dispatch_activate(index, ctx);
@@ -1040,7 +1105,7 @@ impl AssetGrid {
             .unwrap_or_default();
         if self.can_rename_index(index) {
             let mut with_rename = Vec::with_capacity(items.len() + 2);
-            with_rename.push(MenuItem::local("Rename", RENAME_MENU_COMMAND));
+            with_rename.push(MenuItem::local(&self.rename_label, RENAME_MENU_COMMAND));
             if !items.is_empty() {
                 with_rename.push(MenuItem::separator());
                 with_rename.append(&mut items);
@@ -1122,8 +1187,11 @@ impl AssetGrid {
         (title_width, title_text_width, duration_text_width)
     }
 
-    fn item_footer_tooltip(&self, index: usize) -> Option<String> {
+    fn item_tooltip(&self, index: usize) -> Option<String> {
         let item = self.items.get(index)?;
+        if let Some(detail) = item.detail.as_ref().filter(|detail| !detail.is_empty()) {
+            return Some(format!("{}\n{detail}", item.title));
+        }
         let visible_position = self.visible_position_for_index(index)?;
         let card = self.card_rect_at_visible_position(visible_position);
         let footer = self.footer_rect_for_card(card);
@@ -1286,21 +1354,57 @@ impl AssetGrid {
         } else {
             (&self.no_results_title, &self.no_results_description)
         };
-        let top = self.viewport.y + (self.viewport.height * 0.30).max(24.0);
-        let title_size = ctx.theme.typography.small.font_size;
-        let body_size = ctx.theme.typography.metadata.font_size;
+        let spacing = &ctx.theme.spacing;
+        let title_size = ctx.theme.typography.body.font_size;
+        let body_size = ctx.theme.typography.small.font_size;
+        let visible = self.viewport.intersection(&ctx.clip_rect);
+        let max_width = (visible.width - spacing.lg * 2.0).max(0.0);
+        if max_width <= 0.0 {
+            return;
+        }
+        let (title_width, title_height) = measure_text_box(title, title_size, max_width);
+        let (body_width, body_height) = measure_text_box(description, body_size, max_width);
+        let icon = if self.items.is_empty() {
+            self.empty_state_icon.as_ref()
+        } else {
+            None
+        };
+        let icon_size = if icon.is_some() {
+            (spacing.icon_size * 2.5).min(max_width)
+        } else {
+            0.0
+        };
+        let icon_space = if icon.is_some() {
+            icon_size + spacing.md
+        } else {
+            0.0
+        };
+        let total_height = icon_space + title_height + spacing.xs + body_height;
+        let center_x = visible.x + visible.width * 0.5;
+        let mut top = visible.y + (visible.height - total_height).max(0.0) * 0.5;
+        if let Some(icon) = icon {
+            icon.paint(
+                ctx,
+                Rect::new(center_x - icon_size * 0.5, top, icon_size, icon_size),
+                colors.text_tertiary,
+            );
+            top += icon_space;
+        }
         ctx.encoder.draw_text_box(
             title,
             title_size,
-            snap_point(Point::new(self.viewport.x + 16.0, top)),
-            (self.viewport.width - 32.0).max(0.0),
+            snap_point(Point::new(center_x - title_width.min(max_width) * 0.5, top)),
+            title_width.min(max_width).max(1.0),
             colors.text_secondary,
         );
         ctx.encoder.draw_text_box(
             description,
             body_size,
-            snap_point(Point::new(self.viewport.x + 16.0, top + 20.0)),
-            (self.viewport.width - 32.0).max(0.0),
+            snap_point(Point::new(
+                center_x - body_width.min(max_width) * 0.5,
+                top + title_height + spacing.xs,
+            )),
+            body_width.min(max_width).max(1.0),
             colors.text_tertiary,
         );
     }
@@ -1534,6 +1638,7 @@ impl Widget for AssetGrid {
                 if self.bounds.contains(*position) =>
             {
                 self.focus_visible = false;
+                self.last_click = None;
                 if let Some(index) = self.index_at(*position)
                     && self.is_enabled_index(index)
                 {
@@ -1577,6 +1682,25 @@ impl Widget for AssetGrid {
                         }
                         return result;
                     }
+                    if self.items.is_empty()
+                        && self.viewport.contains(*position)
+                        && *modifiers == Modifiers::none()
+                        && let Some(action) = &self.on_empty_activate
+                    {
+                        let now = Instant::now();
+                        if self.click_is_activation(None, *position, now) {
+                            self.last_click = None;
+                            (ctx.dispatch)(action.clone());
+                        } else {
+                            self.last_click = Some(AssetGridClick {
+                                index: None,
+                                position: *position,
+                                time: now,
+                            });
+                        }
+                    } else {
+                        self.last_click = None;
+                    }
                     return EventResult::Handled;
                 }
             }
@@ -1594,7 +1718,7 @@ impl Widget for AssetGrid {
                 if hover != self.hovered {
                     self.hovered = hover;
                     if let Some(index) = hover {
-                        if let Some(text) = self.item_footer_tooltip(index) {
+                        if let Some(text) = self.item_tooltip(index) {
                             ctx.tooltip.show(text, Point::new(position.x, position.y + 18.0));
                         } else {
                             ctx.tooltip.hide();
@@ -1606,7 +1730,7 @@ impl Widget for AssetGrid {
                     return EventResult::Handled;
                 }
                 if let Some(index) = hover {
-                    if let Some(text) = self.item_footer_tooltip(index) {
+                    if let Some(text) = self.item_tooltip(index) {
                         ctx.tooltip.show(text, Point::new(position.x, position.y + 18.0));
                     } else {
                         ctx.tooltip.hide();
@@ -2074,6 +2198,18 @@ mod tests {
     }
 
     #[test]
+    fn asset_grid_status_detail_is_available_independently_of_caption_truncation() {
+        let grid = AssetGrid::new(
+            "Assets",
+            vec![item("camera", "Camera").with_detail("source unavailable")],
+        );
+        assert_eq!(
+            grid.item_tooltip(0).as_deref(),
+            Some("Camera\nsource unavailable")
+        );
+    }
+
+    #[test]
     fn asset_grid_accessibility_exposes_collection_counts_and_focus() {
         let mut grid = AssetGrid::new(
             "Assets",
@@ -2493,9 +2629,11 @@ mod tests {
                 .renamable(true)
                 .with_context_menu(vec![MenuItem::new("Delete asset", Action::DeleteSelection)])],
         )
+        .with_rename_label("重命名")
         .on_rename(|_, _, name| Action::OpenProject(PathBuf::from(name)));
         grid.layout(Rect::new(0.0, 0.0, 360.0, 220.0));
         let card = grid.card_rect_for_index(0).expect("card");
+        assert_eq!(grid.card_context_menu_items(0)[0].label, "重命名");
 
         assert_eq!(
             grid.event(
@@ -2862,6 +3000,7 @@ mod tests {
             selected_indices: vec![1],
             hovered_item_id: None,
             hovered_index: None,
+            pending_item_click: None,
         };
         let mut grid = AssetGrid::new(
             "Assets",
@@ -2875,6 +3014,36 @@ mod tests {
         assert_eq!(grid.filter_query(), "camera");
         assert_eq!(grid.selected_index(), None);
         assert!(grid.selected_indices().is_empty());
+    }
+
+    #[test]
+    fn restore_state_keeps_a_pending_item_activation_by_stable_identity() {
+        let mut grid = AssetGrid::new("Assets", vec![item("a", "A"), item("b", "B")]);
+        grid.layout(Rect::new(0.0, 0.0, 360.0, 220.0));
+        let position = grid.card_rect_for_index(0).expect("card").center();
+        let time = Instant::now();
+        grid.last_click = Some(AssetGridClick { index: Some(0), position, time });
+        grid.set_selected(Some(0));
+        let state = grid.state();
+
+        let mut rebuilt = AssetGrid::new("Assets", vec![item("a", "A"), item("b", "B")]);
+        rebuilt.restore_state(&state);
+        assert!(rebuilt.click_is_activation(Some(0), position, time + Duration::from_millis(1)));
+        assert!(!rebuilt.click_is_activation(
+            Some(0),
+            position,
+            time + DOUBLE_CLICK_MAX_AGE + Duration::from_millis(1)
+        ));
+        assert!(!rebuilt.click_is_activation(Some(1), position, time + Duration::from_millis(1)));
+
+        // A replacement at the same model index cannot inherit a pending click.
+        let mut replacement = AssetGrid::new("Assets", vec![item("c", "C")]);
+        replacement.restore_state(&state);
+        assert!(!replacement.click_is_activation(
+            Some(0),
+            position,
+            time + Duration::from_millis(1)
+        ));
     }
 
     #[test]

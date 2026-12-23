@@ -728,6 +728,11 @@ impl EventRouter {
         }
         if self.hovered.is_some_and(|id| tree.get(id).is_none()) {
             self.hovered = None;
+            // The removed widget cannot receive the pointer transition that
+            // normally retires its tooltip. Cancel both visible and pending
+            // overlays at the same boundary where hover ownership is retired.
+            self.tooltip.hide();
+            self.repaint_requested = true;
             self.diagnostics.stale_hovered_widgets =
                 self.diagnostics.stale_hovered_widgets.saturating_add(1);
         }
@@ -2962,6 +2967,37 @@ mod tests {
                 ..EventRouteDiagnostics::default()
             }
         );
+    }
+
+    #[test]
+    fn router_retires_tooltip_with_removed_hover_owner() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let widget = RecordingWidget::new(Rect::new(0.0, 0.0, 100.0, 30.0), log);
+        let root = widget.id();
+        let mut tree = TestTree::single(widget);
+        let mut router = EventRouter::with_platform_and_tooltip(
+            root,
+            Box::new(NoopPlatformService),
+            Box::new(ImmediateTooltip::default()),
+        );
+        router.route(
+            UiEvent::MouseMove {
+                position: Point::new(10.0, 10.0),
+                modifiers: Modifiers::none(),
+            },
+            &mut tree,
+            &|_| {},
+        );
+        assert_eq!(router.hovered(), Some(root));
+        assert!(router.current_tooltip().is_some());
+        router.take_repaint_request();
+
+        tree.nodes.remove(&root);
+        router.route(UiEvent::ImeCommit("ignored".into()), &mut tree, &|_| {});
+        assert_eq!(router.hovered(), None);
+        assert!(router.current_tooltip().is_none());
+        assert!(router.take_repaint_request());
+        assert_eq!(router.take_diagnostics().stale_hovered_widgets, 1);
     }
 
     #[test]

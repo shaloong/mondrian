@@ -90,6 +90,22 @@ impl PreviewSeekIndex {
         }
     }
 
+    pub(super) fn nearest_keyframe(&self, target_pts: i64) -> Option<i64> {
+        match (
+            self.keyframe_at_or_before(target_pts),
+            self.keyframe_after(target_pts),
+        ) {
+            (Some(before), Some(after)) => {
+                if target_pts.abs_diff(before) <= target_pts.abs_diff(after) {
+                    Some(before)
+                } else {
+                    Some(after)
+                }
+            }
+            (before, after) => before.or(after),
+        }
+    }
+
     pub(super) fn adjacent_keyframe_radius(&self, target_pts: i64) -> Option<i64> {
         let search = self.keyframe_pts.binary_search(&target_pts);
         let insertion = search.unwrap_or_else(|index| index);

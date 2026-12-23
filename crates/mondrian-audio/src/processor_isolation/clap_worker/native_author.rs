@@ -229,6 +229,62 @@ impl ClapWorker {
             .map(Some)
     }
 
+    pub(super) fn retained_state_entry_prefix_matches(
+        &self,
+        request: &crate::NativeAudioAuthorStateEntryRequest<'_>,
+    ) -> bool {
+        let source = self.author_source_status();
+        let crate::NativeAudioAuthorStateEntrySource::SelectedTerminal { revision } =
+            request.source
+        else {
+            return false;
+        };
+        self.author_binding_current(request.binding)
+            && source.revision() == revision.get()
+            && source.boundaries_closed()
+            && !source.parameter_flush_pending()
+            && source.pending_dsp_feedback_values() == 0
+            && self.native_author_delivery.as_ref().is_some_and(|pending| {
+                pending.binding == request.binding
+                    && pending.prefix.key.revision == revision.get()
+                    && pending.prefix.covers_current_source
+                    && source
+                        .pending_events()
+                        .checked_add(source.pending_parameter_observations())
+                        .and_then(|count| usize::try_from(count).ok())
+                        == Some(pending.prefix.records.len())
+                    && pending
+                        .configuration
+                        .as_ref()
+                        .is_some_and(|state| state.bytes() == request.configuration)
+            })
+    }
+
+    // Move the exact retained state into the prepared entry. This consumes the
+    // worker's raw callbacks, but the runtime's author acknowledgement is
+    // deferred until the new binding and owner transaction have been installed.
+    pub(super) fn prepare_terminal_state_seed(
+        &mut self,
+        request: &crate::NativeAudioAuthorStateEntryRequest<'_>,
+    ) -> Result<Vec<u8>, crate::NativeAudioAuthorStateEntryRefusal> {
+        use crate::NativeAudioAuthorStateEntryRefusal as EntryRefusal;
+        if !self.retained_state_entry_prefix_matches(request) {
+            return Err(EntryRefusal::DeliveryChanged);
+        }
+        let PendingDelivery { binding, prefix, configuration } =
+            self.native_author_delivery.take().expect("validated retained terminal prefix");
+        match self.instance.access_handler(|main| {
+            main.acknowledge_prepared_parameter_prefix(prefix, &mut self.output_events)
+        }) {
+            Ok(()) => Ok(configuration.expect("validated terminal configuration").into_bytes()),
+            Err(prefix) => {
+                self.native_author_delivery =
+                    Some(PendingDelivery { binding, prefix, configuration });
+                Err(EntryRefusal::SourcePending)
+            }
+        }
+    }
+
     pub(super) fn observe_native_author(
         &mut self,
         consumption: crate::NativeAudioObservationConsumption,
@@ -244,14 +300,15 @@ impl ClapWorker {
         let mut parameters = Vec::new();
         let mut parameter_revision = source.revision();
         let observation = (|| -> Result<NativeAudioAuthorObservation, AudioProcessorHostError> {
-            if matches!(
-                consumption,
-                crate::NativeAudioObservationConsumption::AcknowledgeReenteredAuthor(_)
-            ) {
-                return Ok(NativeAudioAuthorObservation {
-                    source,
-                    delivery: Delivery::Refused(Refusal::StaleDelivery),
-                });
+            if let crate::NativeAudioObservationConsumption::AcknowledgeReenteredAuthor(ack) =
+                consumption
+            {
+                return Ok(self.acknowledge_reentered_clap_author(ack, source));
+            }
+            if let Some(entry) = &self.prepared_author_entry
+                && entry.awaiting_ack()
+            {
+                return Ok(NativeAudioAuthorObservation { source, delivery: entry.delivery() });
             }
             let Some(binding) = consumption.author_binding() else {
                 return Ok(NativeAudioAuthorObservation {

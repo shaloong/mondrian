@@ -295,6 +295,15 @@ mod tests {
         );
         assert_eq!(high_dark.colors.foreground, mondrian_core::Color::WHITE);
         assert_eq!(high_light.colors.foreground, mondrian_core::Color::BLACK);
+        for (ordinary, high) in [
+            (&dark.colors, &high_dark.colors),
+            (&light.colors, &high_light.colors),
+        ] {
+            assert!(
+                contrast_delta(high.primary, high.primary_foreground)
+                    >= contrast_delta(ordinary.primary, ordinary.primary_foreground)
+            );
+        }
     }
 
     fn contrast_delta(background: mondrian_core::Color, foreground: mondrian_core::Color) -> f32 {

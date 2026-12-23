@@ -887,6 +887,7 @@ impl AppState {
                 // Rotate the speculative binding first so an old completed
                 // warmup cannot suppress or outlive the new physical source.
                 self.synchronize_audio_idle_warmup_binding();
+                self.invalidate_source_monitor_for_asset(request.asset_id);
                 match request.kind {
                     MediaAssetMutationKind::Relink => {
                         self.reconcile_audio_after_committed_authoring_change("media_asset_relink");

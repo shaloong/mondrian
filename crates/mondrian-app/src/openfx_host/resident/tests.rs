@@ -143,6 +143,11 @@ fn startup_connection_keeps_blocking_packet_io() {
 fn startup_connection_transfers_the_socket_before_another_checkpoint() {
     let mut listener = ResidentConnectionListener::bind_local().unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    // A completed client connect does not guarantee the server socket is
+    // already readable on every kernel. Wait for the actual listen event
+    // before testing the checkpoint contract for an available connection.
+    listener.poll.poll(&mut listener.events, Some(Duration::from_secs(5))).unwrap();
+    assert!(listener.events.iter().any(|event| event.is_readable()));
     let mut checkpoints = 0;
     let result = listener.accept_until(Instant::now() + Duration::from_secs(5), || {
         checkpoints += 1;

@@ -17,23 +17,29 @@ impl AppState {
         &self,
         sampled_at: Instant,
     ) -> PreviewExecutionSnapshot<'_> {
-        let authoring = self.authoring.as_ref().map(|session| {
-            let document = session.document();
-            PreviewAuthoringSnapshot::new(
-                session.session_id(),
-                session.author_generation().get(),
-                &document.sequences,
-                &document.color_environment,
-                session.asset_library().as_ref(),
-                PreviewProxySelectionSnapshot::new(
-                    &document.settings,
-                    &document.proxy_mode_assets,
-                    self.proxy_config(),
-                ),
-            )
-        });
-        let playback = self.playback_engine.snapshot();
-        let demand = self.playback_engine.pending_frame_demand().map(|demand| {
+        let source = self.source_monitor();
+        let engine = &self.playback_engine;
+        let authoring =
+            self.authoring
+                .as_ref()
+                .filter(|_| self.source_transport_available())
+                .map(|session| {
+                    let document = session.document();
+                    PreviewAuthoringSnapshot::new(
+                        session.session_id(),
+                        session.author_generation().get(),
+                        source.map_or(&document.sequences, |source| &source.sequences),
+                        &document.color_environment,
+                        session.asset_library().as_ref(),
+                        PreviewProxySelectionSnapshot::new(
+                            &document.settings,
+                            &document.proxy_mode_assets,
+                            self.proxy_config(),
+                        ),
+                    )
+                });
+        let playback = engine.snapshot();
+        let demand = engine.pending_frame_demand().map(|demand| {
             PreviewFrameDemandSnapshot::new(demand, self.playback_frame_deadline_at(sampled_at))
         });
         let transport = PreviewTransportSnapshot::new(
@@ -46,8 +52,8 @@ impl AppState {
             self.last_timeline_seek_source,
             demand,
         )
-        .with_frame_loop(self.playback_engine.frame_loop())
-        .with_frame_period(self.playback_engine.frame_period().ok())
+        .with_frame_loop(engine.frame_loop())
+        .with_frame_period(engine.frame_period().ok())
         .with_priming_work_deadline(self.playback_priming_work_deadline_at(sampled_at));
         PreviewExecutionSnapshot::new(authoring, transport, &self.viewer_display_management)
     }
@@ -123,12 +129,14 @@ impl PreviewProxyDemandSink for AppState {
         &self,
         intent: PreviewProxyGenerationIntent,
     ) -> ProxyGenerationRequestOutcome {
-        self.request_proxy_generation(
-            intent.key.asset_id,
-            intent.source_path,
+        let outcome = self.proxy_generation.request_observed_source(
+            intent.asset_id,
+            intent.source,
             intent.config,
             intent.color,
             ProxyGenerationOrigin::PlaybackRecovery,
-        )
+        );
+        self.refresh_proxy_resource_decision_after_request(&outcome);
+        outcome
     }
 }

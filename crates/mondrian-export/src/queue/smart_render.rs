@@ -128,7 +128,9 @@ pub(super) fn try_execute_smart_render(
         .arg("copy");
     match audio_input {
         TimelineAudioInput::PcmFile { .. } | TimelineAudioInput::Silent { .. } => {
-            command.arg("-map").arg("1:a:0").arg("-shortest");
+            // The admitted full-source video and generated audio are finite.
+            // Preserve the complete coded video when audio packet timing rounds.
+            command.arg("-map").arg("1:a:0");
             apply_audio_codec_args(&mut command, audio);
         }
         TimelineAudioInput::Disabled => {

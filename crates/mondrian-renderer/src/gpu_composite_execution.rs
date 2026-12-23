@@ -152,7 +152,7 @@ pub struct GpuCompositeExecutionDiagnostics {
     pub logical_full_frame_shader_pixels: u64,
     /// Pixels actually shaded by planned tile draws.
     pub shaded_pixels: u64,
-    /// Full-frame shader pixels eliminated by spatial planning.
+    /// Full-frame shader pixels eliminated by spatial planning or an existing accumulator.
     pub avoided_shader_pixels: u64,
     /// Pixels preserved with texture copies instead of layer shader execution.
     pub preserved_copy_pixels: u64,

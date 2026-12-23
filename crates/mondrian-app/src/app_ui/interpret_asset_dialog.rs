@@ -223,8 +223,10 @@ impl InterpretAssetDialog {
                 .with_padding(0.0, 0.0)
                 .wrapped(),
             apply_button: Button::new(localizer.text("interpret-apply"))
+                .primary()
                 .on_click(app_shell_confirm_interpret_asset_dialog_action()),
             cancel_button: Button::new(localizer.text("interpret-cancel"))
+                .secondary()
                 .on_click(app_shell_close_modal_action()),
             draft,
             localizer,
@@ -291,6 +293,7 @@ impl InterpretAssetDialog {
             &self.localizer,
         );
         self.apply_button = Button::new(self.localizer.text("interpret-apply"))
+            .primary()
             .enabled(self.can_apply())
             .on_click(app_shell_confirm_interpret_asset_dialog_action());
         self.diagnostics_label

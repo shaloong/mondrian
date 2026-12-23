@@ -1074,3 +1074,228 @@ fn canonical_paste_refuses_malformed_channel_indices_without_panicking_or_public
         .is_err());
     assert_eq!(malformed, before);
 }
+
+#[test]
+fn channel_curve_group_translation_and_removal_preserve_independent_components() {
+    use mondrian_core::automation::{ChannelKeyframeEdit, ChannelValueOffset};
+    let time = |num, den| TimelineTime::new(num, den).unwrap();
+    let mut bag = PropertyBag::default();
+    bag.define(PropertyDescriptor::new(
+        "position",
+        "Position",
+        PropertyValue::Vec2(Vec2::ZERO),
+    ));
+    let group = Keyframe::linear(time(1, 1), PropertyValue::Vec2(Vec2::new(1.0, 2.0)));
+    let shared = group.id;
+    bag.apply_mutation(PropertyMutation::SetKeyframe { path: "position".into(), keyframe: group })
+        .unwrap();
+    let x = Keyframe::linear(time(3, 1), AnimationChannelValue::Number(20.0));
+    let y = Keyframe::linear(time(3, 1), AnimationChannelValue::Number(90.0));
+    let (x_id, y_id) = (x.id, y.id);
+    let apply = |bag: &mut PropertyBag, channel_index, edit| {
+        bag.apply_mutation(
+            PropertyMutation::EditChannelKeyframes {
+                path: "nested.position".into(),
+                channel_index,
+                edit,
+            }
+            .map_path(|path| path.trim_start_matches("nested.").to_owned()),
+        )
+    };
+    apply(&mut bag, 0, ChannelKeyframeEdit::SetKey { keyframe: x }).unwrap();
+    apply(&mut bag, 1, ChannelKeyframeEdit::SetKey { keyframe: y }).unwrap();
+
+    let mut move_x = bag
+        .property("position")
+        .unwrap()
+        .channel(0)
+        .unwrap()
+        .keyframe_at(time(1, 1))
+        .unwrap()
+        .clone();
+    move_x.time = time(2, 1);
+    move_x.value = AnimationChannelValue::Number(6.0);
+    apply(
+        &mut bag,
+        0,
+        ChannelKeyframeEdit::SetKey { keyframe: move_x },
+    )
+    .unwrap();
+    assert_eq!(
+        bag.property("position").unwrap().keyframe_by_id(shared).unwrap().value,
+        PropertyValue::Vec2(Vec2::new(6.0, 2.0))
+    );
+
+    apply(
+        &mut bag,
+        0,
+        ChannelKeyframeEdit::Translate {
+            keyframe_ids: vec![shared, x_id],
+            time_delta: time(1, 2),
+            value_offset: Some(ChannelValueOffset { delta: 1.0, steps: 1 }),
+        },
+    )
+    .unwrap();
+    let property = bag.property("position").unwrap();
+    assert_eq!(property.keyframe_by_id(shared).unwrap().time, time(5, 2));
+    assert_eq!(
+        property.keyframe_by_id(shared).unwrap().value,
+        PropertyValue::Vec2(Vec2::new(7.0, 2.0))
+    );
+    assert_eq!(
+        property.channel(0).unwrap().keyframe_at(time(7, 2)).unwrap().id,
+        x_id
+    );
+    assert_eq!(
+        property.channel(1).unwrap().keyframe_at(time(3, 1)).unwrap().id,
+        y_id
+    );
+
+    let before = bag.clone();
+    assert!(
+        apply(
+            &mut bag,
+            0,
+            ChannelKeyframeEdit::Translate {
+                keyframe_ids: vec![shared],
+                time_delta: time(1, 2),
+                value_offset: None,
+            }
+        )
+        .is_err(),
+        "sibling collision must refuse the whole group"
+    );
+    assert!(
+        apply(
+            &mut bag,
+            0,
+            ChannelKeyframeEdit::Translate {
+                keyframe_ids: vec![y_id],
+                time_delta: time(1, 2),
+                value_offset: None,
+            }
+        )
+        .is_err(),
+        "identity must belong to the selected channel"
+    );
+    assert_eq!(bag, before);
+    apply(
+        &mut bag,
+        0,
+        ChannelKeyframeEdit::Interpolation {
+            keyframe_ids: vec![shared],
+            interpolation: InterpolationType::Hold,
+        },
+    )
+    .unwrap();
+    let property = bag.property("position").unwrap();
+    assert_eq!(
+        property.channel(0).unwrap().keyframe_at(time(5, 2)).unwrap().interp_out,
+        mondrian_core::KeyframeInterpolation::Hold
+    );
+    assert_eq!(
+        property.channel(1).unwrap().keyframe_at(time(5, 2)).unwrap().interp_out,
+        mondrian_core::KeyframeInterpolation::Linear
+    );
+
+    apply(
+        &mut bag,
+        0,
+        ChannelKeyframeEdit::Translate {
+            keyframe_ids: vec![x_id],
+            time_delta: time(-1, 2),
+            value_offset: None,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut bag,
+        0,
+        ChannelKeyframeEdit::Remove { keyframe_ids: vec![x_id], retain_time: time(3, 1) },
+    )
+    .unwrap();
+    let property = bag.property("position").unwrap();
+    assert!(property.channel(0).unwrap().keyframe_at(time(3, 1)).is_none());
+    assert_eq!(
+        property.channel(1).unwrap().keyframe_at(time(3, 1)).unwrap().id,
+        y_id
+    );
+    let retained = property.evaluate(time(3, 1));
+    apply(
+        &mut bag,
+        0,
+        ChannelKeyframeEdit::Remove {
+            keyframe_ids: vec![shared],
+            retain_time: time(3, 1),
+        },
+    )
+    .unwrap();
+    let property = bag.property("position").unwrap();
+    assert!(property.channel(0).unwrap().keyframes().is_empty());
+    assert_eq!(property.channel(1).unwrap().keyframes().len(), 1);
+    assert_eq!(property.evaluate(time(3, 1)), retained);
+    assert!(property.is_animated());
+    let reopened: PropertyBag = serde_json::from_slice(&serde_json::to_vec(&bag).unwrap()).unwrap();
+    assert_eq!(reopened, bag);
+}
+
+#[test]
+fn partial_key_group_paste_replaces_only_addressed_channel_time_slots() {
+    use mondrian_core::automation::IndexedChannelKeyframe;
+    let mut bag = PropertyBag::default();
+    bag.define(PropertyDescriptor::new(
+        "position",
+        "Position",
+        PropertyValue::Vec2(Vec2::ZERO),
+    ));
+    let x = Keyframe::linear(TimelineTime::ZERO, AnimationChannelValue::Number(2.0));
+    let y = Keyframe::linear(TimelineTime::ZERO, AnimationChannelValue::Number(8.0));
+    let (x_id, y_id) = (x.id, y.id);
+    let initial = vec![
+        vec![IndexedChannelKeyframe { channel_index: 0, keyframe: x }],
+        vec![IndexedChannelKeyframe { channel_index: 1, keyframe: y }],
+    ];
+    bag.apply_mutation(PropertyMutation::PasteKeyframeGroups {
+        path: "position".into(),
+        keyframes: initial.clone(),
+    })
+    .unwrap();
+    let property = bag.property("position").unwrap();
+    assert_eq!(
+        property.capture_keyframe_groups(&[x_id, y_id]).unwrap(),
+        initial
+    );
+    assert!(property.capture_complete_keyframes(&[x_id]).is_err());
+
+    let mut replacement = initial[1].clone();
+    replacement[0].keyframe.id = KeyframeId::new();
+    replacement[0].keyframe.value = AnimationChannelValue::Number(21.0);
+    let before = bag.clone();
+    let mut overlapping = replacement.clone();
+    overlapping[0].keyframe.id = KeyframeId::new();
+    assert!(bag
+        .apply_mutation(PropertyMutation::PasteKeyframeGroups {
+            path: "position".into(),
+            keyframes: vec![replacement.clone(), overlapping],
+        })
+        .is_err());
+    assert_eq!(bag, before, "invalid batch must preserve every channel");
+    bag.apply_mutation(PropertyMutation::PasteKeyframeGroups {
+        path: "position".into(),
+        keyframes: vec![replacement.clone()],
+    })
+    .unwrap();
+    let property = bag.property("position").unwrap();
+    assert_eq!(
+        property.channel(0).unwrap().keyframe_at(TimelineTime::ZERO).unwrap().id,
+        x_id
+    );
+    assert_eq!(
+        property.channel(1).unwrap().keyframe_at(TimelineTime::ZERO).unwrap().id,
+        replacement[0].keyframe.id
+    );
+    assert_eq!(
+        property.evaluate(TimelineTime::ZERO),
+        PropertyValue::Vec2(Vec2::new(2.0, 21.0))
+    );
+}

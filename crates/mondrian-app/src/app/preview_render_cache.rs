@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use mondrian_core::WorkingColorSpace;
 use mondrian_render_cache::{
-    TimelineRenderCacheConfig, TimelineRenderCacheDiagnostics, TimelineRenderCacheFrame,
-    TimelineRenderCacheIdentity, TimelineRenderCacheLookup, TimelineRenderCacheResult,
-    TimelineRenderCacheService, TimelineRenderCacheShutdownEvidence, TimelineRenderCacheSubmission,
+    TimelineRenderCacheClearTicket, TimelineRenderCacheConfig, TimelineRenderCacheDiagnostics,
+    TimelineRenderCacheFrame, TimelineRenderCacheIdentity, TimelineRenderCacheLookup,
+    TimelineRenderCacheResult, TimelineRenderCacheService, TimelineRenderCacheShutdownEvidence,
+    TimelineRenderCacheSubmission, TimelineRenderCacheUsage,
 };
 use mondrian_renderer::CpuColorFrame;
 
@@ -23,10 +24,30 @@ use super::preview_worker_lifecycle::PreviewOwnedWorkerShutdown;
 const NEGATIVE_IDENTITY_CAPACITY: usize = 256;
 pub(super) const DEFAULT_QUEUE_CAPACITY: usize = 4;
 
+/// State of explicitly requested disk maintenance, independent of frame delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum PreviewCacheClearState {
+    #[default]
+    Idle,
+    Pending,
+    Completed(TimelineRenderCacheUsage),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PreviewCacheRuntimeStatus {
+    pub(crate) active_config: Option<TimelineRenderCacheConfig>,
+    pub(crate) diagnostics: TimelineRenderCacheDiagnostics,
+    pub(crate) start_failure: Option<String>,
+    pub(crate) clear: PreviewCacheClearState,
+}
+
 pub(crate) struct PreviewTimelineRenderCache {
     service: Option<TimelineRenderCacheService>,
     required: bool,
     start_failure: Option<String>,
+    clear_ticket: Option<TimelineRenderCacheClearTicket>,
+    clear_state: PreviewCacheClearState,
     ready: Option<(TimelineRenderCacheIdentity, CpuColorFrame)>,
     negative: VecDeque<TimelineRenderCacheIdentity>,
     #[cfg(any(test, feature = "validation"))]
@@ -44,6 +65,8 @@ impl PreviewTimelineRenderCache {
             service: None,
             required,
             start_failure: None,
+            clear_ticket: None,
+            clear_state: PreviewCacheClearState::Idle,
             ready: None,
             negative: VecDeque::new(),
             #[cfg(any(test, feature = "validation"))]
@@ -145,6 +168,35 @@ impl PreviewTimelineRenderCache {
         }
     }
 
+    pub(crate) fn request_clear(&mut self) {
+        if self.clear_ticket.is_some() {
+            return;
+        }
+        let submission = self
+            .service
+            .as_ref()
+            .ok_or(TimelineRenderCacheSubmission::Disconnected)
+            .and_then(TimelineRenderCacheService::request_clear);
+        match submission {
+            Ok(ticket) => {
+                self.clear_ticket = Some(ticket);
+                self.clear_state = PreviewCacheClearState::Pending;
+            }
+            Err(error) => {
+                self.clear_state = PreviewCacheClearState::Failed(format!("{error:?}"));
+            }
+        }
+    }
+
+    pub(crate) fn status(&self) -> PreviewCacheRuntimeStatus {
+        PreviewCacheRuntimeStatus {
+            active_config: self.service.as_ref().map(|service| service.config().clone()),
+            diagnostics: self.diagnostics(),
+            start_failure: self.start_failure.clone(),
+            clear: self.clear_state.clone(),
+        }
+    }
+
     /// Pump a bounded number of terminals. Returns whether a verified hit
     /// became available and presentation should retry.
     pub(crate) fn pump(&mut self) -> bool {
@@ -178,6 +230,19 @@ impl PreviewTimelineRenderCache {
                     self.remember_negative(identity);
                 }
             }
+        }
+        if let Some(result) =
+            self.clear_ticket.as_ref().and_then(TimelineRenderCacheClearTicket::try_poll)
+        {
+            self.clear_ticket = None;
+            // Old disk identities cannot suppress new publications or lookups.
+            // The currently presented Viewer frame owns its own backing.
+            self.ready = None;
+            self.negative.clear();
+            self.clear_state = match result {
+                Ok(usage) => PreviewCacheClearState::Completed(usage),
+                Err(error) => PreviewCacheClearState::Failed(error),
+            };
         }
         ready_changed
     }
@@ -429,6 +494,37 @@ mod tests {
         wait_until(|| adapter.pump());
         let ready = adapter.ready_frame(identity).expect("verified working hit");
         assert_eq!(ready.rgba_f32().data[0], [0.25, 0.5, 1.0, 1.0]);
+        let resident = adapter.status();
+        assert_eq!(resident.diagnostics.resident_entries, 1);
+        adapter.request_clear();
+        assert_eq!(adapter.status().clear, PreviewCacheClearState::Pending);
+        adapter.request_clear(); // one outstanding maintenance ticket
+        wait_until(|| {
+            adapter.pump();
+            !matches!(adapter.status().clear, PreviewCacheClearState::Pending)
+        });
+        let status = adapter.status();
+        assert_eq!(
+            status.clear,
+            PreviewCacheClearState::Completed(TimelineRenderCacheUsage {
+                entries: resident.diagnostics.resident_entries,
+                bytes: resident.diagnostics.resident_bytes,
+            })
+        );
+        assert_eq!(status.diagnostics.resident_entries, 0);
+        assert!(adapter.ready_frame(identity).is_none());
+        // The frame already handed to presentation remains independently owned.
+        assert_eq!(ready.rgba_f32().data[0], [0.25, 0.5, 1.0, 1.0]);
+        assert_eq!(
+            adapter.request_lookup(identity, WorkingColorSpace::LinearRec709),
+            TimelineRenderCacheSubmission::Scheduled
+        );
+        wait_until(|| {
+            adapter.pump();
+            adapter.diagnostics().misses > resident.diagnostics.misses
+        });
+        assert!(adapter.ready_frame(identity).is_none());
+        assert!(adapter.shutdown_and_wait().all_resources_released());
     }
 
     #[test]

@@ -16,6 +16,31 @@ fn create_state_with_sequence() -> AppState {
     state
 }
 
+#[test]
+fn default_visual_hold_uses_the_sequence_frame_rate_and_exact_inverse_grid() {
+    let mut state = AppState::new();
+    let duration = TimelineTime::new(DEFAULT_VISUAL_PLACEMENT_DURATION_SECS, 1).unwrap();
+    let verify = |state: &AppState, rate: Rational| {
+        let position = duration.to_frame_position(rate, FrameRounding::Nearest).unwrap();
+        assert_eq!(
+            state.default_visual_placement_duration_frames().unwrap(),
+            position.frame.max(1)
+        );
+        let position = FramePosition::new(position.frame.max(1), position.time_base);
+        assert_eq!(
+            state.default_visual_placement_drag_duration().unwrap(),
+            TimelineTime::from_frame_position(position).unwrap()
+        );
+    };
+    verify(&state, SequenceSettings::default().frame_rate);
+    for rate in Rational::SEQUENCE_FRAME_RATES {
+        let mut sequence = Sequence::new("visual hold");
+        sequence.settings.frame_rate = rate;
+        state.test_set_sequence(Some(sequence));
+        verify(&state, rate);
+    }
+}
+
 fn install_drag_video_asset(state: &mut AppState) -> (PathBuf, AssetId) {
     let root = std::env::temp_dir().join(format!(
         "mondrian-timeline-drop-{}-{}",
@@ -26,6 +51,11 @@ fn install_drag_video_asset(state: &mut AppState) -> (PathBuf, AssetId) {
             .as_nanos()
     ));
     std::fs::create_dir_all(&root).expect("create drag fixture root");
+    let asset_id = install_drag_video_asset_in(state, &root);
+    (root, asset_id)
+}
+
+fn install_drag_video_asset_in(state: &mut AppState, root: &std::path::Path) -> AssetId {
     let media_path = root.join("source.mp4");
     std::fs::write(&media_path, [0_u8]).expect("write drag media fixture");
     let media_path = std::fs::canonicalize(media_path).expect("canonical drag media fixture");
@@ -71,15 +101,28 @@ fn install_drag_video_asset(state: &mut AppState) -> (PathBuf, AssetId) {
                 avg_bitrate: 8_000_000,
                 total_frames: Some(60),
             }],
-            audio_streams: Vec::new(),
+            audio_streams: vec![mondrian_media::AudioStreamInfo {
+                index: 1,
+                stream_id: Some(1),
+                language: None,
+                title: None,
+                is_default: true,
+                codec: mondrian_media::info::AudioCodec::Aac,
+                duration: Some(Duration::from_millis(1750)),
+                sample_rate: 48_000,
+                channels: 2,
+                channel_layout: mondrian_media::info::ChannelLayout::Stereo,
+                bit_depth: 16,
+                avg_bitrate: 192_000,
+            }],
             has_video: true,
-            has_audio: false,
+            has_audio: true,
         },
     )
     .expect("valid drag media candidate");
     let asset_id = library.commit_media_probe(candidate, None).expect("commit drag media");
     state.test_set_asset_library(Some(library));
-    (root, asset_id)
+    asset_id
 }
 
 fn primary_track_clip_lens(state: &AppState) -> (usize, usize) {
@@ -1331,6 +1374,41 @@ fn trim_out_updates_linked_clip() {
 }
 
 #[test]
+fn trim_extension_uses_real_source_extent_and_stops_before_the_next_clip() {
+    let mut state = create_state_with_sequence();
+    let (root, asset_id) = install_drag_video_asset(&mut state);
+    let tb = state.active_sequence().unwrap().time_base();
+    let mut clip = Clip::new(asset_id, tt(10, tb), tt(10, tb)).unwrap();
+    clip.set_source_origin(tt(5, tb)).unwrap();
+    let id = clip.id;
+    let next = Clip::new(asset_id, tt(25, tb), tt(5, tb)).unwrap();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    sequence.video_tracks[0].add_clip(next).unwrap();
+    assert_eq!(
+        state.trim_clips_bulk_to_frame(&[id], TrimEdge::In, 0).unwrap(),
+        1
+    );
+    let clip = state.active_sequence().unwrap().find_clip(id).unwrap();
+    assert_eq!(clip.position, tt(5, tb));
+    assert_eq!(clip.source_origin(), TimelineTime::ZERO);
+    assert_eq!(
+        state.trim_clips_bulk_to_frame(&[id], TrimEdge::Out, 100).unwrap(),
+        1
+    );
+    let clip = state.active_sequence().unwrap().find_clip(id).unwrap();
+    assert_eq!(clip.end_position().unwrap(), tt(25, tb));
+    assert!(state.undo_timeline().unwrap());
+    assert!(state.undo_timeline().unwrap());
+    assert_eq!(
+        state.active_sequence().unwrap().find_clip(id).unwrap().position,
+        tt(10, tb)
+    );
+    state.test_set_asset_library(None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn trim_out_can_extend_a_zero_rate_still_hold() {
     let mut state = create_state_with_sequence();
     let tb = state.active_sequence().expect("sequence should exist").time_base();
@@ -1689,9 +1767,7 @@ fn dropping_linked_clip_creates_missing_audio_track_at_target_index() {
     state.begin_drag_asset(
         asset_id,
         "AV Clip".to_string(),
-        AssetKind::Video,
-        Duration::from_secs(2),
-        true,
+        TimelineTime::new(2, 1).unwrap(),
     );
 
     let video_clip_id = state
@@ -1712,6 +1788,10 @@ fn dropping_linked_clip_creates_missing_audio_track_at_target_index() {
         .expect("linked audio clip should exist");
     assert!(video_clip.link_group.is_some());
     assert_eq!(audio_clip.media_asset_id(), Some(asset_id));
+    // A media asset's streams may have different exact ends, with no
+    // rounding to the destination Sequence's frame duration.
+    assert_eq!(video_clip.duration, TimelineTime::new(2, 1).unwrap());
+    assert_eq!(audio_clip.duration, TimelineTime::new(7, 4).unwrap());
 
     drop(state);
     std::fs::remove_dir_all(fixture_root).expect("remove drag fixture");
@@ -1732,13 +1812,7 @@ fn dropping_linked_clip_after_video_reorder_uses_current_track_index() {
         )
         .expect("move track before drop");
 
-    state.begin_drag_asset(
-        asset_id,
-        "Moved Track AV".to_string(),
-        AssetKind::Video,
-        Duration::from_secs(1),
-        true,
-    );
+    state.begin_drag_asset(asset_id, "Moved Track AV".to_string(), TimelineTime::ONE);
     let video_clip_id = state
         .drop_dragging_asset_to_video_track(moved_video_track_id, 0)
         .expect("drop linked clip");
@@ -1935,11 +2009,12 @@ fn splitting_adjustment_layer_keeps_instance_state_isolated() {
 #[test]
 fn roll_cut_to_frame_is_undoable() {
     let mut state = create_state_with_sequence();
+    let (root, asset_id) = install_drag_video_asset(&mut state);
     let tb = state.active_sequence().expect("sequence should exist").time_base();
 
-    let clip_a = Clip::new(AssetId::new(), tt(0, tb), tt(20, tb)).expect("valid clip");
+    let clip_a = Clip::new(asset_id, tt(0, tb), tt(20, tb)).expect("valid clip");
     let clip_a_id = clip_a.id;
-    let clip_b = Clip::new(AssetId::new(), tt(20, tb), tt(20, tb)).expect("valid clip");
+    let clip_b = Clip::new(asset_id, tt(20, tb), tt(20, tb)).expect("valid clip");
     let clip_b_id = clip_b.id;
 
     {
@@ -1987,6 +2062,124 @@ fn roll_cut_to_frame_is_undoable() {
     assert_eq!(clip_a_undo.duration, tt(20, tb));
     assert_eq!(clip_b_undo.position, tt(20, tb));
     assert_eq!(clip_b_undo.source_origin(), tt(0, tb));
+    state.test_set_asset_library(None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn explicit_precision_gestures_pin_targets_and_reject_stale_authoring() {
+    use crate::app::product_action::{
+        ProductAction, TimelineEditScope, TimelinePrecisionEdit, TimelinePrecisionEditPayload,
+        TimelineProductAction, TimelineTrimPayloadEdge,
+    };
+    let root = tempfile::tempdir().expect("precision fixture");
+    let mut sequence = Sequence::new("precision fixture");
+    sequence.settings.frame_rate = Rational::FPS_30;
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    let asset_id = install_drag_video_asset_in(&mut state, root.path());
+    let tb = state.active_sequence().unwrap().time_base();
+    let clips = [0, 20, 40].map(|frame| Clip::new(asset_id, tt(frame, tb), tt(20, tb)).unwrap());
+    let [left, middle, right] = clips.each_ref().map(|clip| clip.id);
+    for clip in clips {
+        state.active_sequence_mut_uncommitted().unwrap().video_tracks[0]
+            .add_clip(clip)
+            .unwrap();
+    }
+    assert_eq!(
+        state.active_sequence().unwrap().video_tracks[0].clips[2].id,
+        right
+    );
+    let scope = TimelineEditScope::capture(&state).expect("open authoring lifetime");
+    let stale = TimelinePrecisionEditPayload {
+        scope,
+        edit: TimelinePrecisionEdit::Roll {
+            clip_id: middle,
+            edge: TimelineTrimPayloadEdge::In,
+            position: FramePosition::new(45, tb),
+        },
+    };
+    let invalid_grid = TimelinePrecisionEditPayload {
+        scope,
+        edit: TimelinePrecisionEdit::Roll {
+            clip_id: middle,
+            edge: TimelineTrimPayloadEdge::In,
+            position: FramePosition::new(45, Rational::new(tb.num, tb.den * 2)),
+        },
+    };
+    assert!(!state.can_precision_edit(&invalid_grid));
+    assert!(state.can_precision_edit(&stale));
+    let intent = ProductAction::Timeline(TimelineProductAction::PrecisionEdit(stale.clone()));
+    let action = intent.clone().into_external_action();
+    assert_eq!(
+        ProductAction::decode_external(&action).unwrap(),
+        Some(intent)
+    );
+    state.dispatch_action(action).expect("roll captured left edge");
+    let track = &state.active_sequence().unwrap().video_tracks[0];
+    assert_eq!(track.clips[0].id, left);
+    assert_eq!(track.clips[0].duration, tt(39, tb));
+    assert_eq!(track.clips[1].position, tt(39, tb));
+    assert_eq!(track.clips[2].position, tt(40, tb));
+    assert!(!state.can_precision_edit(&stale));
+    let generation = state.project_author_generation();
+    assert!(state.apply_precision_edit(stale).is_err());
+    assert_eq!(state.project_author_generation(), generation);
+    assert!(state.undo_timeline().unwrap());
+    assert_eq!(
+        state.active_sequence().unwrap().video_tracks[0].clips[1].position,
+        tt(20, tb)
+    );
+    // The next gestures carry their own stable Clip identities, independent
+    // of the current editor selection. No selection-based path is invoked.
+    let slide = TimelinePrecisionEditPayload {
+        scope: TimelineEditScope::capture(&state).unwrap(),
+        edit: TimelinePrecisionEdit::Slide {
+            clip_ids: vec![middle],
+            delta: FramePosition::new(4, tb),
+        },
+    };
+    assert!(state.can_precision_edit(&slide));
+    state
+        .dispatch_action(
+            ProductAction::Timeline(TimelineProductAction::PrecisionEdit(slide))
+                .into_external_action(),
+        )
+        .unwrap();
+    let track = &state.active_sequence().unwrap().video_tracks[0];
+    assert_eq!(track.clips[0].duration, tt(24, tb));
+    assert_eq!(track.clips[1].position, tt(24, tb));
+    assert_eq!(track.clips[1].duration, tt(20, tb));
+    assert_eq!(track.clips[2].position, tt(44, tb));
+    assert_eq!(track.clips[1].source_origin(), TimelineTime::ZERO);
+    let slip = TimelinePrecisionEditPayload {
+        scope: TimelineEditScope::capture(&state).unwrap(),
+        edit: TimelinePrecisionEdit::Slip {
+            clip_ids: vec![middle],
+            delta: FramePosition::new(3, tb),
+        },
+    };
+    assert!(state.can_precision_edit(&slip));
+    state
+        .dispatch_action(
+            ProductAction::Timeline(TimelineProductAction::PrecisionEdit(slip))
+                .into_external_action(),
+        )
+        .unwrap();
+    let track = &state.active_sequence().unwrap().video_tracks[0];
+    assert_eq!(track.clips[1].position, tt(24, tb));
+    assert_eq!(track.clips[1].source_origin(), tt(3, tb));
+    assert!(state.undo_timeline().unwrap());
+    assert_eq!(
+        state.active_sequence().unwrap().video_tracks[0].clips[1].source_origin(),
+        TimelineTime::ZERO
+    );
+    assert!(state.undo_timeline().unwrap());
+    assert_eq!(
+        state.active_sequence().unwrap().video_tracks[0].clips[1].position,
+        tt(20, tb)
+    );
+    state.test_set_asset_library(None);
 }
 
 #[test]
@@ -2053,6 +2246,115 @@ fn slip_clip_negative_delta_is_clamped_and_undoable() {
 }
 
 #[test]
+fn slip_uses_media_duration_rather_than_sequence_rate_for_source_extent() {
+    let mut state = create_state_with_sequence();
+    state.test_set_sequence(Some(
+        Sequence::with_settings(
+            "mixed-rate-slip",
+            mondrian_timeline::sequence::SequenceSettings {
+                frame_rate: Rational::FPS_25,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    ));
+    let (root, asset_id) = install_drag_video_asset(&mut state);
+    let tb = state.active_sequence().unwrap().time_base();
+    let duration = tt(10, tb);
+    let clip = Clip::new(asset_id, TimelineTime::ZERO, duration).unwrap();
+    let id = clip.id;
+    state.active_sequence_mut_uncommitted().unwrap().video_tracks[0]
+        .add_clip(clip)
+        .unwrap();
+    assert_eq!(state.slip_clips_bulk_by_frames(&[id], 1000).unwrap(), 1);
+    let clip = state.active_sequence().unwrap().find_clip(id).unwrap();
+    let extent = TimelineTime::from_duration(Duration::from_secs(2)).unwrap();
+    assert_eq!(clip.source_origin(), extent.checked_sub(duration).unwrap());
+    assert_eq!(clip.source_terminal_boundary().unwrap(), extent);
+    assert!(state.undo_timeline().unwrap());
+    assert_eq!(
+        state.active_sequence().unwrap().find_clip(id).unwrap().source_origin(),
+        TimelineTime::ZERO
+    );
+    state.test_set_asset_library(None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn source_range_insert_uses_the_selected_audio_component_extent_and_preserves_trim_handles() {
+    use super::product_action::TimelineInsertAssetPayload;
+    use mondrian_timeline::{
+        InsertAutomationPolicy, InsertTimelineStatePolicy, InsertTransitionPolicy,
+    };
+    let mut state = create_state_with_sequence();
+    state.test_set_sequence(Some(
+        Sequence::with_settings(
+            "source interval insert",
+            mondrian_timeline::sequence::SequenceSettings {
+                frame_rate: Rational::new(24, 1),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    ));
+    let (root, asset_id) = install_drag_video_asset(&mut state);
+    let sequence = state.active_sequence().unwrap();
+    let tb = sequence.time_base();
+    let video_track = sequence.video_tracks[0].id;
+    let audio_track = sequence.audio_tracks[0].id;
+    let payload = TimelineInsertAssetPayload {
+        asset_id,
+        at: tt(24, tb),
+        source_in: tt(12, tb),
+        duration: tt(36, tb),
+        video_target_track_id: Some(video_track),
+        audio_target_track_id: Some(audio_track),
+        ripple_track_ids: vec![video_track, audio_track],
+        automation_policy: InsertAutomationPolicy::FollowEditorialContent,
+        transition_policy: InsertTransitionPolicy::RejectAffected,
+        timeline_state_policy: InsertTimelineStatePolicy::PreserveSequenceTime,
+    };
+    // The picture lasts two seconds, but the selected audio stream is only
+    // 7/4 seconds. The explicit interval must fit both requested components.
+    assert!(!state.can_insert_asset_from_product_action(&payload));
+    let generation = state.project_author_generation();
+    assert!(state.insert_asset_from_ui(payload.clone()).is_err());
+    assert_eq!(state.project_author_generation(), generation);
+    let outcome = state
+        .insert_asset_from_ui(TimelineInsertAssetPayload {
+            video_target_track_id: None,
+            duration: tt(18, tb),
+            ripple_track_ids: vec![audio_track],
+            ..payload
+        })
+        .unwrap();
+    assert_eq!(outcome.inserted_clip_ids.len(), 1);
+    let id = outcome.inserted_clip_ids[0];
+    let clip = state.active_sequence().unwrap().find_clip(id).unwrap();
+    assert_eq!(clip.source_origin(), tt(12, tb));
+    assert_eq!(clip.audio_components[0].local_time_in, tt(12, tb));
+    assert_eq!(clip.audio_components[0].processing.scope_in, tt(12, tb));
+
+    assert_eq!(
+        state.trim_clips_bulk_to_frame(&[id], TrimEdge::In, 12).unwrap(),
+        1
+    );
+    let clip = state.active_sequence().unwrap().find_clip(id).unwrap();
+    assert_eq!(clip.source_origin(), TimelineTime::ZERO);
+    assert_eq!(clip.audio_components[0].local_time_in, TimelineTime::ZERO);
+    assert_eq!(
+        clip.audio_components[0].processing.scope_in,
+        TimelineTime::ZERO
+    );
+    assert_eq!(clip.source_terminal_boundary().unwrap(), tt(30, tb));
+    assert!(state.undo_timeline().unwrap());
+    assert!(state.undo_timeline().unwrap());
+    assert!(state.active_sequence().unwrap().find_clip(id).is_none());
+    state.test_set_asset_library(None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn adjustment_layer_rejects_slip() {
     let mut state = create_state_with_sequence();
     let tb = state.active_sequence().expect("sequence should exist").time_base();
@@ -2087,12 +2389,13 @@ fn adjustment_layer_rejects_slip() {
 #[test]
 fn slide_clip_updates_neighbors_and_is_undoable() {
     let mut state = create_state_with_sequence();
+    let (root, asset_id) = install_drag_video_asset(&mut state);
     let tb = state.active_sequence().expect("sequence should exist").time_base();
 
-    let left = Clip::new(AssetId::new(), tt(0, tb), tt(10, tb)).expect("valid clip");
-    let center = Clip::new(AssetId::new(), tt(10, tb), tt(10, tb)).expect("valid clip");
+    let left = Clip::new(asset_id, tt(0, tb), tt(10, tb)).expect("valid clip");
+    let center = Clip::new(asset_id, tt(10, tb), tt(10, tb)).expect("valid clip");
     let center_id = center.id;
-    let right = Clip::new(AssetId::new(), tt(20, tb), tt(10, tb)).expect("valid clip");
+    let right = Clip::new(asset_id, tt(20, tb), tt(10, tb)).expect("valid clip");
 
     {
         let seq = state.active_sequence_mut_uncommitted().expect("sequence should exist");
@@ -2127,6 +2430,8 @@ fn slide_clip_updates_neighbors_and_is_undoable() {
     assert_eq!(clips_undo[1].position, tt(10, tb));
     assert_eq!(clips_undo[2].position, tt(20, tb));
     assert_eq!(clips_undo[2].source_origin(), tt(0, tb));
+    state.test_set_asset_library(None);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 // ── Cross-track clip movement ──

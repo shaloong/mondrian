@@ -52,20 +52,11 @@ pub(crate) enum PreviewMediaDecodePathResolution {
     ProxyStale,
 }
 
-/// Stable identity for deduplicating one proxy-generation side effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PreviewProxyGenerationRequestKey {
-    pub(crate) asset_id: AssetId,
-    pub(crate) source_fingerprint: MediaFileFingerprint,
-    pub(crate) resolution: PreviewMediaDecodePathResolution,
-    pub(crate) color: ProxyColorContract,
-}
-
-/// Complete proxy-generation side effect selected by media-source resolution.
+/// Exact proxy demand already resolved by the media-source owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreviewProxyGenerationIntent {
-    pub(crate) key: PreviewProxyGenerationRequestKey,
-    pub(crate) source_path: PathBuf,
+    pub(crate) asset_id: AssetId,
+    pub(crate) source: crate::app::proxy_generation::ProxySourceObservation,
     pub(crate) config: ProxyConfig,
     pub(crate) color: ProxyColorContract,
 }
@@ -585,25 +576,22 @@ fn proxy_generation_intent(
     resolution: PreviewMediaDecodePathResolution,
     source_fingerprint: MediaFileFingerprint,
 ) -> Option<PreviewProxyGenerationIntent> {
-    if !request.request_missing_proxy_generation
-        || !request.prefer_proxy
-        || !matches!(
-            resolution,
-            PreviewMediaDecodePathResolution::ProxyMissing
-                | PreviewMediaDecodePathResolution::ProxyStale
-        )
-    {
+    if !request.request_missing_proxy_generation || !request.prefer_proxy {
         return None;
     }
     let color = request.proxy_color?;
+    let freshness = match resolution {
+        PreviewMediaDecodePathResolution::ProxyMissing => mondrian_media::ProxyStatus::Missing,
+        PreviewMediaDecodePathResolution::ProxyStale => mondrian_media::ProxyStatus::Stale,
+        _ => return None,
+    };
     Some(PreviewProxyGenerationIntent {
-        key: PreviewProxyGenerationRequestKey {
-            asset_id: request.asset.id,
-            source_fingerprint,
-            resolution,
-            color,
+        asset_id: request.asset.id,
+        source: crate::app::proxy_generation::ProxySourceObservation {
+            path: source_path.to_path_buf(),
+            fingerprint: source_fingerprint,
+            freshness: Some(freshness),
         },
-        source_path: source_path.to_path_buf(),
         config: request.proxy_config.clone(),
         color,
     })

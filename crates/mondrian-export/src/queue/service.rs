@@ -37,7 +37,7 @@ use super::{
     JobExecutionResult,
 };
 
-/// Maximum number of admitted jobs that may be pending or executing.
+/// Maximum number of pending, executing, or retained retry payloads.
 pub const EXPORT_IN_FLIGHT_CAPACITY: usize = 64;
 /// Maximum number of lightweight terminal snapshots retained without user cleanup.
 pub const EXPORT_TERMINAL_HISTORY_CAPACITY: usize = 256;
@@ -606,6 +606,9 @@ pub struct ExportJobSnapshot {
     pub artifact_publication: Option<ExportArtifactPublicationEvidence>,
     /// Whether this attempt crossed the worker execution boundary.
     pub executed: bool,
+    /// A reversible terminal attempt still owns its immutable retry input.
+    #[serde(default)]
+    pub can_retry: bool,
 }
 
 /// Structured reason why a submission was not admitted.
@@ -627,6 +630,8 @@ pub enum ExportAdmissionError {
     WorkerUnavailable { detail: String },
     /// The queue can no longer issue a unique monotonic attempt generation.
     GenerationExhausted,
+    /// The specified job no longer owns a retryable immutable input.
+    RetryUnavailable { job_id: JobId },
     /// The queue has entered its permanent shutdown state.
     QueueShutdown,
 }
@@ -661,6 +666,9 @@ impl std::fmt::Display for ExportAdmissionError {
             Self::WorkerUnavailable { detail } => formatter.write_str(detail),
             Self::GenerationExhausted => {
                 formatter.write_str("export attempt generation space is exhausted")
+            }
+            Self::RetryUnavailable { job_id } => {
+                write!(formatter, "export retry is unavailable for {job_id}")
             }
             Self::QueueShutdown => formatter.write_str("export queue has shut down"),
         }
@@ -878,9 +886,20 @@ struct ExportQueueCounters {
 struct ExportJobEntry {
     snapshot: ExportJobSnapshot,
     payload: Option<RenderJob>,
+    // The original configuration after the executor and native attempt owner
+    // have settled. No live resource grant or cancellation authority is reused.
+    retry_config: Option<Box<ExportConfig>>,
     cancellation: ExecutionCancellationToken,
     output_key: String,
     execution_yielded: bool,
+}
+
+impl ExportJobEntry {
+    fn public_snapshot(&self) -> ExportJobSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.can_retry = self.retry_config.is_some();
+        snapshot
+    }
 }
 
 #[derive(Default)]
@@ -1377,6 +1396,13 @@ impl RenderQueue {
         if self.inner.shutdown.load(Ordering::Acquire) {
             return self.reject(ExportAdmissionError::QueueShutdown);
         }
+        if job.config.output_policy == ExportOutputPolicy::OverwriteExisting
+            && !job.config.preset.supports_replace_existing()
+        {
+            return self.reject(ExportAdmissionError::InvalidDelivery {
+                detail: "directory deliverables require create-only publication".to_owned(),
+            });
+        }
         if let Err(detail) = super::final_broadcast_qc::validate_admission(&job.config) {
             return self.reject(ExportAdmissionError::InvalidDelivery { detail });
         }
@@ -1583,19 +1609,84 @@ impl RenderQueue {
             terminal_evidence: None,
             artifact_publication: None,
             executed: false,
+            can_retry: false,
         };
         state.jobs.push_back(ExportJobEntry {
             snapshot,
             payload: Some(job),
+            retry_config: None,
             cancellation: ExecutionCancellationToken::new(),
             output_key,
             execution_yielded: false,
         });
+        trim_retry_payloads(&mut state);
         state.counters.admissions = state.counters.admissions.saturating_add(1);
         self.inner.mark_jobs_changed_locked(&mut state);
         drop(state);
         self.inner.wake.notify_one();
         Ok(id)
+    }
+
+    /// Admit a fresh attempt using the original frozen execution input.
+    ///
+    /// The old attempt is claimed exactly once. Admission failures restore its
+    /// retry input while the terminal entry and heavy-payload capacity survive.
+    /// Every retry has a new job, generation and cancellation token. It always
+    /// uses create-only publication, including for a newly selected destination.
+    /// Jobs borrowing a phase-bound external provider require fresh admission
+    /// from that provider's owner and do not leave a retry payload.
+    pub fn retry(
+        &self,
+        id: JobId,
+        output_path: Option<PathBuf>,
+    ) -> Result<JobId, ExportAdmissionError> {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return self.reject(ExportAdmissionError::QueueShutdown);
+        }
+        let original = {
+            let mut state = self.inner.state.lock();
+            let original = state
+                .jobs
+                .iter_mut()
+                .find(|entry| entry.snapshot.id == id)
+                .and_then(|entry| entry.retry_config.take());
+            if original.is_some() {
+                self.inner.mark_jobs_changed_locked(&mut state);
+            }
+            original
+        };
+        let Some(original) = original else {
+            return self.reject(ExportAdmissionError::RetryUnavailable { job_id: id });
+        };
+        let mut config = (*original).clone();
+        if let Some(output_path) = output_path {
+            config.output_path = output_path;
+        }
+        config.output_policy = ExportOutputPolicy::CreateNew;
+        let outcome = self.enqueue(RenderJob::new(config));
+        if outcome.is_err() {
+            let mut state = self.inner.state.lock();
+            if !state.shutdown_requested
+                && let Some(entry) = state.jobs.iter_mut().find(|entry| entry.snapshot.id == id)
+            {
+                entry.retry_config = Some(original);
+                trim_retry_payloads(&mut state);
+                self.inner.mark_jobs_changed_locked(&mut state);
+            }
+        }
+        outcome
+    }
+
+    /// Whether an exact retry input is still retained for a terminal attempt.
+    pub fn can_retry(&self, id: JobId) -> bool {
+        !self.inner.shutdown.load(Ordering::Acquire)
+            && self
+                .inner
+                .state
+                .lock()
+                .jobs
+                .iter()
+                .any(|entry| entry.snapshot.id == id && entry.retry_config.is_some())
     }
 
     fn reject<T>(&self, error: ExportAdmissionError) -> Result<T, ExportAdmissionError> {
@@ -1629,7 +1720,7 @@ impl RenderQueue {
             .lock()
             .jobs
             .iter()
-            .map(|entry| entry.snapshot.clone())
+            .map(ExportJobEntry::public_snapshot)
             .collect()
     }
 
@@ -1671,7 +1762,8 @@ impl RenderQueue {
             JobStatus::Pending => {
                 let entry = &mut state.jobs[index];
                 entry.cancellation.cancel();
-                entry.payload = None;
+                entry.retry_config =
+                    entry.payload.take().and_then(|job| retained_retry_input(job.config));
                 entry.snapshot.status = JobStatus::Cancelled;
                 entry.snapshot.publication = ExportPublicationState::NotPublished;
                 entry.snapshot.completed_at = Some(Timestamp::now());
@@ -1802,7 +1894,7 @@ impl RenderQueue {
             cancellations: state.counters.cancellations,
             rendered_frames: state.counters.rendered_frames,
             durable_artifacts: state.counters.durable_artifacts,
-            jobs: state.jobs.iter().map(|entry| entry.snapshot.clone()).collect(),
+            jobs: state.jobs.iter().map(ExportJobEntry::public_snapshot).collect(),
             ..ExportQueueDiagnostics::default()
         };
         diagnostics.running_yield_requested = !state.dispatch_enabled
@@ -2044,6 +2136,7 @@ impl RenderQueue {
         let mut pending_cancellations = 0_u64;
         if first_request {
             for entry in &mut state.jobs {
+                entry.retry_config = None;
                 match entry.snapshot.status {
                     JobStatus::Pending => {
                         entry.cancellation.cancel();
@@ -2153,7 +2246,10 @@ fn export_worker_loop(inner: Arc<RenderQueueInner>, executor: Arc<dyn ExportExec
                 ExportWorkerOutcome::Panicked
             }
         };
-        publish_terminal(&inner, job_id, generation, outcome);
+        let RenderJob { config, regulatory_pse, .. } = work.job;
+        // Do not retain the attempt's prepared external provider in history.
+        drop(regulatory_pse);
+        publish_terminal(&inner, job_id, generation, outcome, config);
     }
 }
 
@@ -2289,6 +2385,7 @@ fn publish_terminal(
     job_id: JobId,
     generation: u64,
     outcome: ExportWorkerOutcome,
+    config: ExportConfig,
 ) {
     let mut state = inner.state.lock();
     let Some(index) = state
@@ -2440,7 +2537,17 @@ fn publish_terminal(
             )
         }
     };
+    let retain_retry = !state.shutdown_requested
+        && publication == ExportPublicationState::NotPublished
+        && matches!(status, JobStatus::Cancelled | JobStatus::Failed(_));
+    let retry_config = if retain_retry {
+        retained_retry_input(config)
+    } else {
+        drop(config);
+        None
+    };
     let entry = &mut state.jobs[index];
+    entry.retry_config = retry_config;
     if matches!(status, JobStatus::Completed) {
         entry.snapshot.progress = ExportProgress::publishing(1.0);
     }
@@ -2459,6 +2566,30 @@ fn publish_terminal(
     inner.mark_jobs_changed_locked(&mut state);
     drop(state);
     inner.wake.notify_all();
+}
+
+/// A borrowed external phase authority carries its own deadline, cancellation,
+/// and live file leases. Only its caller can admit another phase with fresh
+/// authority. Release it before publishing terminal completion.
+fn retained_retry_input(config: ExportConfig) -> Option<Box<ExportConfig>> {
+    config.approved_bmx.is_none().then(|| Box::new(config))
+}
+
+/// Heavy retry inputs share the existing in-flight admission capacity. Keep
+/// lightweight terminal facts, but release the oldest retry inputs when new
+/// work needs the same ownership budget.
+fn trim_retry_payloads(state: &mut ExportQueueState) {
+    let live = state.jobs.iter().filter(|entry| !entry.snapshot.status.is_terminal()).count();
+    let available = EXPORT_IN_FLIGHT_CAPACITY.saturating_sub(live);
+    let mut retained = state.jobs.iter().filter(|entry| entry.retry_config.is_some()).count();
+    for entry in &mut state.jobs {
+        if retained <= available {
+            break;
+        }
+        if entry.retry_config.take().is_some() {
+            retained -= 1;
+        }
+    }
 }
 
 fn trim_terminal_history(state: &mut ExportQueueState) {

@@ -965,6 +965,7 @@ impl SupervisedAudioWorker {
                 let expected_digest: [u8; 32] = sha2::Sha256::digest(request.configuration).into();
                 if receipt.source_binding() != request.binding
                     || receipt.source() != request.source
+                    || receipt.format() != request.format
                     || receipt.configuration_bytes() != request.configuration.len()
                     || receipt.configuration_sha256() != expected_digest
                 {

@@ -14,7 +14,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{ensure, Context};
 use mondrian_assets::{AssetKind, AssetRecord};
@@ -165,9 +164,10 @@ pub(super) fn execute_long_work_area_delivery(
     state.begin_drag_asset(
         solid_asset_id,
         "Long Work Area Solid".to_owned(),
-        AssetKind::SolidColor,
-        Duration::from_secs_f64(duration_secs),
-        false,
+        TimelineTime::from_frame_position(FramePosition::new(
+            duration_frames,
+            settings.frame_rate,
+        ))?,
     );
     let solid_clip_id = state.drop_dragging_asset_to_video_track_with_mode(
         video_track_id,

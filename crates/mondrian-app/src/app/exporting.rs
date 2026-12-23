@@ -16,7 +16,8 @@ use mondrian_export::preset::{
     TimelineExportRange, TimelineExportSnapshot,
 };
 use mondrian_export::queue::{
-    ExportCancelOutcome, ExportJobSnapshot, ExportQueueDiagnostics, JobStatus, RenderJob,
+    ExportAdmissionError, ExportCancelOutcome, ExportJobSnapshot, ExportQueueDiagnostics,
+    JobStatus, RenderJob,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,10 +62,18 @@ pub struct TimelineExportDraft {
     pub range: TimelineExportRange,
     /// User-entered output file path.
     pub output_path: String,
+    /// One-shot authority bound to the requesting Project session and destination.
+    replacement_authorization: Option<ExportReplacementAuthorization>,
     /// Validated immutable ANC selected explicitly for this export draft.
     pub ancillary: Option<ImportedAncillaryProgram>,
     /// Explicit external PSE installation and matching regulatory QC profile.
     pub regulatory_pse: Option<ImportedRegulatoryPseConfiguration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportReplacementAuthorization {
+    session_id: AuthoringSessionId,
+    output_path: String,
 }
 
 impl Default for TimelineExportDraft {
@@ -76,9 +85,17 @@ impl Default for TimelineExportDraft {
             selected_sequence_id: None,
             range: TimelineExportRange::SequenceInOut,
             output_path: String::new(),
+            replacement_authorization: None,
             ancillary: None,
             regulatory_pse: None,
         }
+    }
+}
+
+impl TimelineExportDraft {
+    /// Replacement is available only for an explicitly entered direct-file route.
+    pub fn can_replace_output(&self) -> bool {
+        !self.output_path.trim().is_empty() && self.preset.supports_replace_existing()
     }
 }
 
@@ -146,6 +163,9 @@ impl AppState {
         let extension_changed = self.rewrite_export_draft_extension_for(&next);
         self.export_draft.selected_builtin_preset = preset;
         self.export_draft.preset = next;
+        if extension_changed || !self.export_draft.can_replace_output() {
+            self.export_draft.replacement_authorization = None;
+        }
         changed || extension_changed
     }
 
@@ -160,6 +180,9 @@ impl AppState {
         let changed = self.export_draft.preset != preset;
         let extension_changed = self.rewrite_export_draft_extension_for(&preset);
         self.export_draft.preset = preset;
+        if extension_changed || !self.export_draft.can_replace_output() {
+            self.export_draft.replacement_authorization = None;
+        }
         changed || extension_changed
     }
 
@@ -208,6 +231,48 @@ impl AppState {
             return false;
         }
         self.export_draft.output_path = output_path;
+        self.export_draft.replacement_authorization = None;
+        true
+    }
+
+    /// Whether the current author session and output draft admit replacement.
+    pub fn can_replace_export_output(&self) -> bool {
+        self.authoring_session_id().is_some() && self.export_draft.can_replace_output()
+    }
+
+    /// An old project/session or destination cannot authorize a new submission.
+    pub fn export_draft_output_policy(&self) -> ExportOutputPolicy {
+        let valid = self.export_draft.replacement_authorization.as_ref().is_some_and(|approval| {
+            Some(approval.session_id) == self.authoring_session_id()
+                && approval.output_path == self.export_draft.output_path
+                && self.export_draft.can_replace_output()
+        });
+        if valid {
+            ExportOutputPolicy::OverwriteExisting
+        } else {
+            ExportOutputPolicy::CreateNew
+        }
+    }
+
+    /// Explicit approval of replacement for one submission in the current Project.
+    pub fn set_export_draft_output_policy(&mut self, policy: ExportOutputPolicy) -> bool {
+        if self.export_draft_output_policy() == policy {
+            return false;
+        }
+        if policy == ExportOutputPolicy::CreateNew {
+            self.export_draft.replacement_authorization = None;
+            return true;
+        }
+        let Some(session_id) = self.authoring_session_id() else {
+            return false;
+        };
+        if !self.export_draft.can_replace_output() {
+            return false;
+        }
+        self.export_draft.replacement_authorization = Some(ExportReplacementAuthorization {
+            session_id,
+            output_path: self.export_draft.output_path.clone(),
+        });
         true
     }
 
@@ -230,10 +295,7 @@ impl AppState {
         let _ = self.refresh_internal_execution_resource_decision();
         let job_id = self.render_queue.enqueue(RenderJob::new(config)).map_err(|error| {
             let reason = error.to_string();
-            self.set_status_hint(
-                AppMessage::new("status-export-failed").with_text("reason", reason.clone()),
-                true,
-            );
+            self.set_status_hint(export_admission_status(&error), true);
             export_error("enqueue_timeline_export", reason)
         })?;
         let _ = self.refresh_internal_execution_resource_decision();
@@ -301,6 +363,25 @@ impl AppState {
             frozen_ancillary: request.frozen_ancillary,
             approved_bmx: None,
         })
+    }
+
+    /// Retry the original frozen export input through ordinary queue admission.
+    pub fn retry_export_job(
+        &mut self,
+        job_id: JobId,
+        output_path: Option<PathBuf>,
+    ) -> Result<JobId> {
+        let _ = self.refresh_internal_execution_resource_decision();
+        let result = self.render_queue.retry(job_id, output_path).map_err(|error| {
+            let reason = error.to_string();
+            self.set_status_hint(export_admission_status(&error), true);
+            export_error("retry_export_job", reason)
+        });
+        let _ = self.refresh_internal_execution_resource_decision();
+        if result.is_ok() {
+            self.set_status_hint(AppMessage::new("status-export-queued"), false);
+        }
+        result
     }
 
     /// Lightweight export snapshots for UI and Headless observers.
@@ -574,6 +655,46 @@ fn export_picture_source_extent(
     Some(mondrian_timeline::PictureSourceExtent::TimelineRange(range))
 }
 
+fn export_admission_status(error: &ExportAdmissionError) -> AppMessage {
+    let reason = match error {
+        ExportAdmissionError::OutputAlreadyExists { path } => {
+            AppMessage::new("export-admission-output-exists")
+                .with_text("path", path.display().to_string())
+        }
+        ExportAdmissionError::OutputPathBusy { path } => {
+            AppMessage::new("export-admission-output-busy")
+                .with_text("path", path.display().to_string())
+        }
+        ExportAdmissionError::InvalidOutputPath { path } => {
+            AppMessage::new("export-admission-output-invalid")
+                .with_text("path", path.display().to_string())
+        }
+        ExportAdmissionError::CapacityExceeded { capacity } => {
+            AppMessage::new("export-admission-capacity").with_count("capacity", *capacity)
+        }
+        ExportAdmissionError::RetryUnavailable { job_id } => {
+            AppMessage::new("export-admission-retry-unavailable")
+                .with_text("job", job_id.to_string())
+        }
+        ExportAdmissionError::QueueShutdown => AppMessage::new("export-admission-queue-shutdown"),
+        ExportAdmissionError::GenerationExhausted => {
+            AppMessage::new("export-admission-generation-exhausted")
+        }
+        ExportAdmissionError::InvalidDelivery { detail } => {
+            AppMessage::new("export-admission-invalid-delivery").with_text("detail", detail.clone())
+        }
+        ExportAdmissionError::WorkerUnavailable { detail } => {
+            AppMessage::new("export-admission-worker-unavailable")
+                .with_text("detail", detail.clone())
+        }
+        ExportAdmissionError::RegulatoryPseNotRun { reason } => {
+            AppMessage::new("export-admission-pse-not-run")
+                .with_text("detail", format!("{reason:?}"))
+        }
+    };
+    AppMessage::new("status-export-failed").with_message("reason", reason)
+}
+
 fn export_error(step_id: &'static str, reason: String) -> MondrianError {
     MondrianError::WorkflowStepFailed { step_id: step_id.to_string(), reason }
 }
@@ -611,6 +732,7 @@ mod tests {
             terminal_evidence: None,
             artifact_publication: None,
             executed: true,
+            can_retry: false,
         };
         state.observe_export_terminal_jobs(&[job.clone()]);
         state.observe_export_terminal_jobs(&[job.clone()]);
@@ -1267,6 +1389,251 @@ mod tests {
         .expect_err("recursive nesting must fail closed");
 
         assert!(error.contains("cycle"));
+    }
+
+    #[test]
+    #[ignore = "exercises production image export and decodes the actual retry artifact"]
+    fn retry_export_action_renders_frozen_sequence_to_selected_new_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("cancelled.pngseq");
+        let retry_output = dir.path().join("retried.pngseq");
+        let mut state = AppState::new();
+        state.test_set_asset_library(Some(
+            AssetLibrary::open(dir.path().join("library")).unwrap(),
+        ));
+        let mut original = Sequence::new("frozen red");
+        original.settings.resolution = Resolution { width: 16, height: 16 };
+        let asset = AssetId::new();
+        let tb = original.time_base();
+        original.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    asset,
+                    mondrian_core::Color::from_rgba8(255, 0, 0, 255),
+                    tt(0, tb),
+                    tt(2, tb),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.test_set_sequence(Some(original));
+        let config = state
+            .build_timeline_export_config(TimelineExportRequest {
+                preset: ExportPreset::png_sequence(),
+                sequence_id: None,
+                range: TimelineExportRange::EntireSequence,
+                output_path: output.clone(),
+                output_policy: ExportOutputPolicy::CreateNew,
+                broadcast_qc: None,
+                regulatory_pse: None,
+                frozen_ancillary: None,
+            })
+            .unwrap();
+        state.render_queue.set_dispatch_enabled(false);
+        let original_job = state.render_queue.enqueue(RenderJob::new(config)).unwrap();
+        assert_eq!(
+            state.cancel_export_job(original_job),
+            ExportCancelOutcome::Requested
+        );
+        assert!(state.render_queue.can_retry(original_job));
+
+        let mut changed = Sequence::new("later author draft");
+        changed.settings.resolution = Resolution { width: 16, height: 16 };
+        let tb = changed.time_base();
+        changed.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    AssetId::new(),
+                    mondrian_core::Color::from_rgba8(0, 0, 255, 255),
+                    tt(0, tb),
+                    tt(2, tb),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.test_set_sequence(Some(changed));
+        let author = state.project_author_generation();
+        state
+            .dispatch_action(crate::app::ui_actions::export_retry_action(
+                original_job,
+                Some(retry_output.clone()),
+            ))
+            .expect("public retry action");
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let terminal = loop {
+            state.poll_export_queue();
+            if let Some(job) = state
+                .export_jobs_snapshot()
+                .into_iter()
+                .find(|job| job.id != original_job && job.status.is_terminal())
+            {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < timeout,
+                "retry did not settle: {:?}",
+                state.export_jobs_snapshot()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            matches!(terminal.status, JobStatus::Completed),
+            "{terminal:?}"
+        );
+        assert_eq!(
+            terminal.publication,
+            mondrian_export::queue::ExportPublicationState::Published
+        );
+        assert!(!terminal.can_retry);
+        assert_eq!(state.project_author_generation(), author);
+        assert!(!output.exists());
+        assert!(retry_output.join("manifest.json").is_file());
+        let frames = std::fs::read_dir(&retry_output)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 2);
+        for frame in frames {
+            let bytes = std::fs::read(frame).unwrap();
+            let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (16, 16));
+            let [r, g, b, a] = decoded.get_pixel(8, 8).0;
+            assert!(
+                r > g && r > b && a == 255,
+                "expected frozen red author input, got {:?}",
+                (r, g, b, a)
+            );
+        }
+        assert!(state
+            .render_queue
+            .shutdown_and_wait(std::time::Duration::from_secs(2))
+            .all_resources_released());
+    }
+
+    #[test]
+    fn replacement_authority_tracks_destination_and_single_file_artifact() {
+        let mut state = AppState::new();
+        state.set_export_draft_preset(ExportPreset::h264_aac_sdr_1080p());
+        state.test_set_sequence(Some(Sequence::new("First project")));
+        assert!(!state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        assert!(state.set_export_draft_output_path("first.mp4"));
+        assert!(state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        let first = state.authoring_session_id();
+        state.test_set_sequence(None);
+        state.test_set_sequence(Some(Sequence::new("Second project")));
+        assert_ne!(state.authoring_session_id(), first);
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        assert!(state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        assert!(state.set_export_draft_output_path("second.mp4"));
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        assert!(state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        assert!(state.set_export_draft_preset(ExportPreset::png_sequence()));
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        assert!(!state.export_draft.can_replace_output());
+        assert!(!state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+    }
+
+    #[test]
+    #[ignore = "requires production H.264/AAC encoders and validates one-shot real file replacement"]
+    fn explicit_one_shot_export_replacement_publishes_valid_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("replace.mp4");
+        std::fs::write(&output, b"preexisting output").unwrap();
+        let mut state = AppState::new();
+        state.test_set_asset_library(Some(
+            AssetLibrary::open(dir.path().join("library")).unwrap(),
+        ));
+        let mut sequence = Sequence::new("replacement stimulus");
+        sequence.settings.resolution = Resolution { width: 32, height: 32 };
+        let tb = sequence.time_base();
+        sequence.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    AssetId::new(),
+                    mondrian_core::Color::from_rgba8(32, 128, 220, 255),
+                    tt(0, tb),
+                    tt(3, tb),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.test_set_sequence(Some(sequence));
+        let mut preset = ExportPreset::h264_aac_sdr_1080p();
+        preset.resolution = Some(mondrian_export::preset::Resolution { width: 32, height: 32 });
+        state.set_export_draft_preset(preset);
+        state.set_export_draft_range(TimelineExportRange::EntireSequence);
+        state.set_export_draft_output_path(output.to_string_lossy());
+        assert!(state.enqueue_current_export_draft().is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"preexisting output");
+        let (message, is_error) = state.status_hint().expect("destination rejection");
+        assert!(*is_error);
+        let Some(crate::app::AppMessageValue::Message(reason)) = message.args.get("reason") else {
+            panic!("expected a language-neutral destination rejection")
+        };
+        assert_eq!(reason.id, "export-admission-output-exists");
+        state
+            .dispatch_action(crate::app::ui_actions::export_edit_draft_action(
+                crate::app::product_action::ExportDraftEdit::OutputPolicy(
+                    ExportOutputPolicy::OverwriteExisting,
+                ),
+            ))
+            .unwrap();
+        let job = state.enqueue_current_export_draft().unwrap();
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let terminal = loop {
+            state.poll_export_queue();
+            if let Some(job) = state
+                .export_jobs_snapshot()
+                .into_iter()
+                .find(|snapshot| snapshot.id == job && snapshot.status.is_terminal())
+            {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < timeout,
+                "replacement did not settle: {:?}",
+                state.export_jobs_snapshot()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            matches!(terminal.status, JobStatus::Completed),
+            "{terminal:?}"
+        );
+        assert_eq!(
+            terminal.output_policy,
+            ExportOutputPolicy::OverwriteExisting
+        );
+        let artifact = std::fs::read(&output).unwrap();
+        assert_ne!(artifact, b"preexisting output");
+        let probe =
+            mondrian_media::probe_media_info(&output).expect("read actual replacement media");
+        assert!(probe.primary_video().is_some());
+        assert!(
+            state.enqueue_current_export_draft().is_err(),
+            "authority must not survive submission"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), artifact);
+        assert!(state
+            .render_queue
+            .shutdown_and_wait(std::time::Duration::from_secs(2))
+            .all_resources_released());
     }
 
     #[test]

@@ -791,8 +791,10 @@ mod tests {
             source_binding: binding,
             source: crate::NativeAudioAuthorStateEntrySource::CanonicalPeer { revision: 3 },
             object,
+            format: crate::NativeConfigurationFormat::Vst3ComponentAndController,
             configuration_sha256: [0; 32],
             configuration_bytes: 0,
+            observed_tail: crate::AudioProcessorTail::None,
             contract: AudioProcessorExecutionContract::new(
                 0,
                 AudioProcessorTail::None,

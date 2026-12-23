@@ -265,8 +265,10 @@ impl ProjectSettingsDialog {
                 .with_font_size(LABEL_FONT_SIZE)
                 .with_padding(0.0, 0.0)
                 .wrapped(),
-            cancel_button: Button::new(cancel).on_click(app_shell_close_modal_action()),
-            apply_button: Button::new(apply).on_click(app_shell_confirm_project_settings_action()),
+            cancel_button: Button::new(cancel).secondary().on_click(app_shell_close_modal_action()),
+            apply_button: Button::new(apply)
+                .primary()
+                .on_click(app_shell_confirm_project_settings_action()),
         }
     }
 
