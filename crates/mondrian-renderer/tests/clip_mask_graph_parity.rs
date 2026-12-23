@@ -96,7 +96,7 @@ fn authored_program() -> PreparedVisualProgram {
     correction
         .set_static_value_by_parameter(
             &EffectType::BasicCorrection
-                .parameter_id("exposure")
+                .parameter_id("master_exposure")
                 .expect("exposure parameter ID"),
             PropertyValue::Float(0.75),
         )

@@ -774,7 +774,7 @@ mod tests {
                 mondrian_effects::EffectNode::with_defaults(EffectType::BasicCorrection);
             exposure
                 .set_static_value_by_parameter(
-                    &EffectType::BasicCorrection.parameter_id("exposure").unwrap(),
+                    &EffectType::BasicCorrection.parameter_id("master_exposure").unwrap(),
                     mondrian_core::automation::PropertyValue::Float(1.0),
                 )
                 .unwrap();

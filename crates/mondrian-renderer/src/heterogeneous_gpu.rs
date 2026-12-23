@@ -3258,7 +3258,7 @@ mod tests {
         let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
         correction
             .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("exposure"),
+                path: EffectType::BasicCorrection.property_path("master_exposure"),
                 value: PropertyValue::Float(0.25),
             })
             .expect("set Basic Correction exposure");
@@ -3368,7 +3368,7 @@ mod tests {
         correction
             .set_static_value_by_parameter(
                 &EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("exposure parameter ID"),
                 PropertyValue::Float(0.75),
             )

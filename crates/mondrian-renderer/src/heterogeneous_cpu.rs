@@ -1035,7 +1035,7 @@ mod tests {
         correction
             .set_static_value_by_parameter(
                 &EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("built-in exposure parameter"),
                 PropertyValue::Float(0.25),
             )

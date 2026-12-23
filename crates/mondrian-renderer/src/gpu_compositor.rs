@@ -3818,6 +3818,113 @@ fn scanlines_apply(pixel: vec4<f32>, position: vec2<f32>, effect: EffectUniform)
     return vec4<f32>(result, pixel.a);
 }
 
+const EXPOSURE_F32_MAX: f32 = 3.402823466e38;
+
+fn exposure_signed_power(value: f32, gamma: f32) -> f32 {
+    if (value == 0.0) { return 0.0; }
+    let magnitude = pow(abs(value), 1.0 / gamma);
+    return select(-magnitude, magnitude, value > 0.0);
+}
+
+fn exposure_stage_apply(value: f32, exposure: f32, offset: f32, gamma: f32) -> f32 {
+    if (exposure == 0.0 && offset == 0.0 && gamma == 1.0) { return value; }
+    let raised = exp2(exposure) * value + offset;
+    if (gamma == 1.0) { return raised; }
+    return exposure_signed_power(raised, gamma);
+}
+
+fn exposure_saturate(value: f32) -> f32 {
+    return clamp(value, -EXPOSURE_F32_MAX, EXPOSURE_F32_MAX);
+}
+
+fn exposure_srgb_encode(value: f32) -> f32 {
+    let magnitude = abs(value);
+    if (magnitude == 0.0) { return 0.0; }
+    var encoded: f32;
+    if (magnitude <= 0.0031308) {
+        encoded = 12.92 * magnitude;
+    } else {
+        encoded = 1.055 * pow(magnitude, 1.0 / 2.4) - 0.055;
+    }
+    return select(-encoded, encoded, value > 0.0);
+}
+
+fn exposure_srgb_decode(encoded: f32) -> f32 {
+    let magnitude = abs(encoded);
+    if (magnitude == 0.0) { return 0.0; }
+    var linear: f32;
+    if (magnitude <= 0.04045) {
+        linear = magnitude / 12.92;
+    } else {
+        linear = pow((magnitude + 0.055) / 1.055, 2.4);
+    }
+    return select(-linear, linear, encoded > 0.0);
+}
+
+fn exposure_stage_is_neutral(stage: vec3<f32>) -> bool {
+    return stage.x == 0.0 && stage.y == 0.0 && stage.z == 1.0;
+}
+
+fn exposure_grade_is_identity(effect: EffectUniform) -> bool {
+    let master = exposure_stage_is_neutral(effect.params.xyz);
+    if (effect.header.y != 1u) {
+        return master;
+    }
+    return master
+        && exposure_stage_is_neutral(effect.color.xyz)
+        && exposure_stage_is_neutral(effect.extra0.xyz)
+        && exposure_stage_is_neutral(effect.extra1.xyz);
+}
+
+fn exposure_grade_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
+    if (!(pixel.a > 0.0)) { return pixel; }
+    // The builder normally omits a neutral grade. A directly constructed
+    // neutral operation must still mirror the CPU's identity short-circuit,
+    // including when bypass is true: identity must not run a transfer
+    // round-trip.
+    if (exposure_grade_is_identity(effect)) { return pixel; }
+    var rgb = pixel.rgb;
+    let bypass = effect.header.z != 0u;
+    let individual = effect.header.y == 1u;
+    if (bypass) {
+        rgb = vec3<f32>(
+            exposure_srgb_encode(rgb.x),
+            exposure_srgb_encode(rgb.y),
+            exposure_srgb_encode(rgb.z),
+        );
+    }
+    rgb = vec3<f32>(
+        exposure_stage_apply(rgb.x, effect.params.x, effect.params.y, effect.params.z),
+        exposure_stage_apply(rgb.y, effect.params.x, effect.params.y, effect.params.z),
+        exposure_stage_apply(rgb.z, effect.params.x, effect.params.y, effect.params.z),
+    );
+    if (individual) {
+        rgb = vec3<f32>(
+            exposure_stage_apply(rgb.x, effect.color.x, effect.color.y, effect.color.z),
+            exposure_stage_apply(rgb.y, effect.extra0.x, effect.extra0.y, effect.extra0.z),
+            exposure_stage_apply(rgb.z, effect.extra1.x, effect.extra1.y, effect.extra1.z),
+        );
+    }
+    if (bypass) {
+        let encoded = vec3<f32>(
+            exposure_saturate(rgb.x),
+            exposure_saturate(rgb.y),
+            exposure_saturate(rgb.z),
+        );
+        let linear = vec3<f32>(
+            exposure_srgb_decode(encoded.x),
+            exposure_srgb_decode(encoded.y),
+            exposure_srgb_decode(encoded.z),
+        );
+        rgb = vec3<f32>(
+            exposure_saturate(linear.x),
+            exposure_saturate(linear.y),
+            exposure_saturate(linear.z),
+        );
+    }
+    return vec4<f32>(rgb, pixel.a);
+}
+
 fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
     if (input.a <= 0.0 && !effects_author_coverage()) { return input; }
     var pixel = input;
@@ -4860,6 +4967,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             pixel = calculations_restore_alpha(selected, pixel, u32(effect.extra0.w));
         } else if (effect.header.x == 62u) {
             pixel = set_channels_apply(pixel, pixel, u32(effect.params.x), effect.extra0.xyz);
+        } else if (effect.header.x == 63u) {
+            pixel = exposure_grade_apply(pixel, effect);
         }
     }
     return pixel;
@@ -9652,6 +9761,23 @@ fn effect_uniforms_for_ops(
                 extra2: [0.0; 4],
                 extra3: [0.0; 4],
             },
+            EffectGpuPointOp::ExposureGrade { grade } => {
+                let controls = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [63, controls.channel_code, controls.bypass_flag, 0],
+                    params: [
+                        controls.master[0],
+                        controls.master[1],
+                        controls.master[2],
+                        0.0,
+                    ],
+                    color: [controls.red[0], controls.red[1], controls.red[2], 0.0],
+                    extra0: [controls.green[0], controls.green[1], controls.green[2], 0.0],
+                    extra1: [controls.blue[0], controls.blue[1], controls.blue[2], 0.0],
+                    extra2: [0.0; 4],
+                    extra3: [0.0; 4],
+                }
+            }
             EffectGpuPointOp::WhiteBalance { grade } => {
                 let matrix = grade.matrix();
                 GpuEffectUniform {
@@ -11161,7 +11287,7 @@ mod tests {
         let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
         correction
             .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("exposure"),
+                path: EffectType::BasicCorrection.property_path("master_exposure"),
                 value: PropertyValue::Float(1.0),
             })
             .expect("one-stop exposure");
@@ -32637,5 +32763,235 @@ colorspaces:
         assert_eq!(slow.opaque_normal_single_accumulator_composites, 0);
         assert_eq!(slow.avoided_accumulator_sample_pixels, 0);
         assert_eq!(slow.spatial_effect_layers, 1);
+    }
+
+    #[test]
+    fn gpu_effect_uniforms_carry_exposure_grade_controls() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan,
+            EffectGraphBuilderState, EffectRenderOp, ExposureChannels, ExposureGrade,
+            ExposureStage,
+        };
+
+        let neutral = ExposureStage::new(0.0, 0.0, 1.0).expect("neutral exposure stage");
+        let grade = ExposureGrade::new(
+            ExposureChannels::IndividualChannels,
+            ExposureStage::new(1.25, -0.125, 1.75).expect("master stage"),
+            ExposureStage::new(-0.5, 0.25, 0.8).expect("red stage"),
+            ExposureStage::new(0.75, -0.0625, 2.5).expect("green stage"),
+            neutral,
+            true,
+        )
+        .expect("valid individual bypass exposure grade");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ExposureGrade { grade });
+        let graph = compile_reference_render_graph(builder.finish()).expect("exposure graph");
+        let plan = lower_effect_graph_to_gpu_plan(&graph).expect("exposure GPU plan");
+        assert_eq!(plan.operations().len(), 1);
+
+        let uniforms = effect_uniforms(Some(&plan), None).expect("exposure uniforms");
+        assert_eq!(uniforms[0].header, [63, 1, 1, 0]);
+        assert_eq!(uniforms[0].params, [1.25, -0.125, 1.75, 0.0]);
+        assert_eq!(uniforms[0].color, [-0.5, 0.25, 0.8, 0.0]);
+        assert_eq!(uniforms[0].extra0, [0.75, -0.0625, 2.5, 0.0]);
+        assert_eq!(uniforms[0].extra1, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(uniforms[0].extra2, [0.0; 4]);
+        assert_eq!(uniforms[0].extra3, [0.0; 4]);
+        assert_eq!(uniforms[1].header[0], 0);
+
+        let mut default_builder = EffectGraphBuilderState::new();
+        default_builder.append_unary(EffectRenderOp::ExposureGrade {
+            grade: ExposureGrade::new(
+                ExposureChannels::Master,
+                neutral,
+                neutral,
+                neutral,
+                neutral,
+                true,
+            )
+            .expect("neutral exposure grade"),
+        });
+        let graph =
+            compile_reference_render_graph(default_builder.finish()).expect("neutral graph");
+        let plan = lower_effect_graph_to_gpu_plan(&graph).expect("neutral GPU plan");
+        assert_eq!(plan.operations().len(), 1);
+        let uniforms = effect_uniforms(Some(&plan), None).expect("neutral uniforms");
+        assert_eq!(uniforms[0].header, [63, 0, 1, 0]);
+        assert_eq!(uniforms[0].params, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(uniforms[0].color, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(uniforms[0].extra0, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(uniforms[0].extra1, [0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[tokio::test]
+    async fn gpu_exposure_grade_matches_the_cpu_kernel_in_direct_and_bypass_modes() {
+        use crate::color_accuracy::{
+            compare_linear_rgba, LinearAccuracyBudget, LinearRgbaAccuracyBudget,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
+            lower_effect_graph_to_gpu_plan, EffectGraphBuilderState, EffectRenderOp,
+            ExposureChannels, ExposureGrade, ExposureStage,
+        };
+
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping GPU exposure parity test: no GPU adapter available");
+            return;
+        };
+        // Exercise negative channels, small values, extended HDR values and
+        // full, partial, tiny and zero straight coverage.  The compositor
+        // canonicalizes zero-coverage pixels to transparent, just like the
+        // other fused point-grade parity fixtures.
+        let width = 64_u32;
+        let height = 8_u32;
+        let alphas = [0.0_f32, 0.05, 0.25, 0.75, 1.0];
+        let mut data = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let u = x as f32 / (width - 1) as f32;
+                let v = y as f32 / (height - 1) as f32;
+                let alpha = alphas[(x % alphas.len() as u32) as usize];
+                data.push([4.0 * u - 1.0, 2.5 * v - 0.25, 0.05 + 3.5 * u * v, alpha]);
+            }
+        }
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width,
+            height,
+            color_space: WorkingColorSpace::LinearRec709,
+            data,
+        });
+        let neutral = ExposureStage::new(0.0, 0.0, 1.0).expect("neutral stage");
+        let cases = [
+            (
+                "master direct",
+                ExposureGrade::new(
+                    ExposureChannels::Master,
+                    ExposureStage::new(0.75, -0.125, 1.5).expect("master direct stage"),
+                    ExposureStage::new(1.5, 0.5, 3.0).expect("hidden red"),
+                    neutral,
+                    neutral,
+                    false,
+                )
+                .expect("master direct grade"),
+            ),
+            (
+                "individual direct",
+                ExposureGrade::new(
+                    ExposureChannels::IndividualChannels,
+                    ExposureStage::new(-0.5, 0.05, 1.25).expect("master individual stage"),
+                    ExposureStage::new(1.25, -0.1, 1.75).expect("red stage"),
+                    ExposureStage::new(-0.75, 0.2, 0.8).expect("green stage"),
+                    ExposureStage::new(0.5, -0.05, 2.0).expect("blue stage"),
+                    false,
+                )
+                .expect("individual direct grade"),
+            ),
+            (
+                "master bypass",
+                ExposureGrade::new(
+                    ExposureChannels::Master,
+                    ExposureStage::new(1.0, 0.125, 1.5).expect("master bypass stage"),
+                    neutral,
+                    neutral,
+                    neutral,
+                    true,
+                )
+                .expect("master bypass grade"),
+            ),
+            (
+                "individual bypass",
+                ExposureGrade::new(
+                    ExposureChannels::IndividualChannels,
+                    ExposureStage::new(-0.25, 0.125, 1.4).expect("master bypass stage"),
+                    ExposureStage::new(0.75, -0.05, 1.75).expect("red bypass stage"),
+                    ExposureStage::new(-0.5, 0.1, 0.8).expect("green bypass stage"),
+                    ExposureStage::new(0.25, -0.025, 1.1).expect("blue bypass stage"),
+                    true,
+                )
+                .expect("individual bypass grade"),
+            ),
+            (
+                "neutral bypass identity",
+                ExposureGrade::new(
+                    ExposureChannels::Master,
+                    neutral,
+                    neutral,
+                    neutral,
+                    neutral,
+                    true,
+                )
+                .expect("neutral bypass grade"),
+            ),
+            (
+                "bypass extreme saturation",
+                ExposureGrade::new(
+                    ExposureChannels::Master,
+                    ExposureStage::new(100.0, 0.0, 1.0).expect("extreme bypass stage"),
+                    neutral,
+                    neutral,
+                    neutral,
+                    true,
+                )
+                .expect("extreme bypass grade"),
+            ),
+        ];
+        for (label, grade) in cases {
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(EffectRenderOp::ExposureGrade { grade });
+            let graph = compile_reference_render_graph(builder.finish()).expect("exposure graph");
+            let plan = lower_effect_graph_to_gpu_plan(&graph).expect("supported point effect");
+            assert_eq!(plan.operations().len(), 1, "{label}");
+            let expected = apply_compiled_effect_graph_rgba_f32(
+                mondrian_effects::EffectFloatFrameView::new(
+                    mondrian_effects::EffectFrameExtent::new(width, height),
+                    mondrian_effects::EffectValueFormat::new(
+                        mondrian_effects::EffectWorkingPrecision::Float32,
+                        mondrian_effects::EffectColorDomain::SceneLinearRgb,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    ),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    &frame.rgba_f32().data,
+                ),
+                &graph,
+                0,
+            )
+            .expect("CPU float reference");
+            let expected_pixels: Vec<[f32; 4]> = expected
+                .pixels()
+                .iter()
+                .map(|pixel| if pixel[3] <= 0.0 { [0.0; 4] } else { *pixel })
+                .collect();
+            let layer = GpuCompositeLayer {
+                source: GpuCompositeLayerSource::CpuFrame(&frame),
+                opacity: 1.0,
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                effect_plan: Some(&plan),
+                frame_seed: 0,
+            };
+            let (actual, diagnostics) = readback_test_composite_with_diagnostics(
+                &context,
+                &[layer],
+                width,
+                height,
+                WorkingColorSpace::LinearRec709,
+            );
+            assert_eq!(diagnostics.execution.fused_point_operations, 1, "{label}");
+            let report = compare_linear_rgba(
+                &expected_pixels,
+                &actual,
+                LinearRgbaAccuracyBudget {
+                    rgb: LinearAccuracyBudget::finite(2.0e-4, 2.0e-4, 2.0e-4),
+                    alpha: LinearAccuracyBudget::finite(1.0e-6, 1.0e-6, 1.0e-6),
+                },
+            )
+            .expect("comparable frames");
+            assert!(
+                report.within_budget,
+                "GPU exposure accuracy budget exceeded for {label}: {report:#?}"
+            );
+        }
     }
 }

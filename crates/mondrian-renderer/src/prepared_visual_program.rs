@@ -3671,7 +3671,7 @@ pub(crate) mod tests {
         clip.set_constant_source_time_map(time(100), TimeScale::new(-3, 2).unwrap())
             .unwrap();
         let mut animated = EffectNode::with_defaults(EffectType::BasicCorrection);
-        let exposure = EffectType::BasicCorrection.property_path("exposure");
+        let exposure = EffectType::BasicCorrection.property_path("master_exposure");
         animated
             .properties
             .set_keyframe(

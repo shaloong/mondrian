@@ -93,7 +93,7 @@ fn append_grade_effect(
 fn exposure_effect(stops: f32) -> EffectNode {
     let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
     let parameter = EffectType::BasicCorrection
-        .parameter_id("exposure")
+        .parameter_id("master_exposure")
         .expect("exposure parameter ID");
     effect
         .set_static_value_by_parameter(&parameter, PropertyValue::Float(stops))
