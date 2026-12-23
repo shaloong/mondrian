@@ -2811,15 +2811,16 @@ impl EffectGraphBuilderState {
         Ok(())
     }
 
-    /// Crop and Vignette authoring controls select between a legacy CPU/GPU
-    /// implementation and a CPU-Float32 controlled implementation, so their
-    /// definition contract is the union of those backends rather than the
-    /// requirements of every emitted node. The per-node admission intersects
-    /// each emitted node's requirements with the declared modes and returns
-    /// that narrowed contract for the compiled stage, so a legacy node keeps
-    /// its old ROI and GPU admission instead of inheriting the definition's
-    /// union envelope. Other contract fields still go through the strict
-    /// validator. All other definitions use the strict validator directly.
+    /// Crop, Vignette and Luma Key authoring controls select between a legacy
+    /// CPU/GPU implementation and a CPU-Float32 controlled implementation, so
+    /// their definition contract is the union of those backends rather than
+    /// the requirements of every emitted node. The per-node admission
+    /// intersects each emitted node's requirements with the declared modes and
+    /// returns that narrowed contract for the compiled stage, so a legacy node
+    /// keeps its old ROI and GPU admission instead of inheriting the
+    /// definition's union envelope. Other contract fields still go through the
+    /// strict validator. All other definitions use the strict validator
+    /// directly.
     pub(crate) fn dialect_execution_contract_since(
         &self,
         checkpoint: EffectGraphBuilderCheckpoint,
@@ -3499,6 +3500,14 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         },
         EffectRenderOp::ChromaKey { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32,
+            ..cpu_float
+        },
+        // Workbook Luma Key is CPU Float32 only. The scalar implementation
+        // materializes the frame eligibility field before rewriting the matte;
+        // legacy Luma Key remains on its GPU-admitted Qualifier lane.
+        EffectRenderOp::LumaKeyMatte { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
         EffectRenderOp::HueSaturation { .. } => EffectImplementationRequirements {

@@ -3008,6 +3008,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::CropControlled { .. } => 185,
         EffectRenderOp::VignetteControlled { .. } => 186,
         EffectRenderOp::ExposureGrade { .. } => 187,
+        EffectRenderOp::LumaKeyMatte { .. } => 188,
         EffectRenderOp::Sharpen { .. } => 3,
         EffectRenderOp::Vignette { .. } => 4,
         EffectRenderOp::ChromaticAberration { .. } => 5,
@@ -5875,6 +5876,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ColorCurves { .. }
             | crate::EffectRenderOp::HueSaturationLightness { .. }
             | crate::EffectRenderOp::ChromaKey { .. }
+            | crate::EffectRenderOp::LumaKeyMatte { .. }
             | crate::EffectRenderOp::Qualifier { .. }
             | crate::EffectRenderOp::MattePreview { .. }
             | crate::EffectRenderOp::Vignette { .. }

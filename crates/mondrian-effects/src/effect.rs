@@ -827,6 +827,10 @@ pub enum EffectRenderOp {
     ChromaKey {
         keyer: crate::PreparedChromaKey,
     },
+    /// Workbook Luma Key binary predicate and Euclidean edge thinning matte.
+    LumaKeyMatte {
+        prepared: crate::LumaKeyMattePrepared,
+    },
     /// AlphaMask to opaque black/white working-RGB observation transform.
     MattePreview {
         invert: bool,
@@ -1791,6 +1795,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::ChromaKey { keyer } => {
                 formatter.debug_struct("ChromaKey").field("keyer", keyer).finish()
             }
+            Self::LumaKeyMatte { prepared } => {
+                formatter.debug_struct("LumaKeyMatte").field("prepared", prepared).finish()
+            }
             Self::MattePreview { invert } => {
                 formatter.debug_struct("MattePreview").field("invert", invert).finish()
             }
@@ -2640,6 +2647,10 @@ impl EffectRenderOp {
                 for value in keyer.controls() {
                     value.to_bits().hash(state);
                 }
+            }
+            EffectRenderOp::LumaKeyMatte { prepared } => {
+                188u8.hash(state);
+                prepared.semantic_fingerprint().hash(state);
             }
             EffectRenderOp::MattePreview { invert } => {
                 15u8.hash(state);
@@ -3835,6 +3846,7 @@ impl EffectRenderOp {
                 4 + qualifier.denoise_radius() + qualifier.input_halo()
             }
             EffectRenderOp::ChromaKey { .. } => 2,
+            EffectRenderOp::LumaKeyMatte { prepared } => 2 + prepared.required_input_halo_pixels(),
             EffectRenderOp::MattePreview { .. } => 1,
             EffectRenderOp::Vignette { .. } => 1,
             EffectRenderOp::VignetteControlled { .. } => 1,
@@ -5854,38 +5866,76 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::LumaKey => {
+            let key_types = crate::LumaKeyType::ALL
+                .into_iter()
+                .map(|key_type| {
+                    let (label, message_id) = match key_type {
+                        crate::LumaKeyType::Brighter => {
+                            ("更亮", "builtin.luma_key.key_type.brighter")
+                        }
+                        crate::LumaKeyType::Darker => ("更暗", "builtin.luma_key.key_type.darker"),
+                        crate::LumaKeyType::Similar => {
+                            ("相近", "builtin.luma_key.key_type.similar")
+                        }
+                        crate::LumaKeyType::Dissimilar => {
+                            ("不相似", "builtin.luma_key.key_type.dissimilar")
+                        }
+                    };
+                    ParameterEnumOption::new(key_type.key(), label, message_id)
+                })
+                .collect();
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "key_type",
+                "亮度键",
+                "键控类型",
+                "darker",
+                key_types,
+            );
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "threshold",
+                "threshold_levels",
                 "亮度键",
                 "阈值",
-                PropertyValue::Float(0.5),
+                PropertyValue::Float(0.0),
                 Some(0.0),
+                Some(255.0),
                 Some(1.0),
-                Some(0.01),
             );
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "softness",
+                "tolerance_levels",
                 "亮度键",
-                "柔化",
-                PropertyValue::Float(0.1),
+                "容差",
+                PropertyValue::Float(0.0),
                 Some(0.0),
+                Some(255.0),
                 Some(1.0),
-                Some(0.01),
             );
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "invert",
+                "edge_thin",
                 "亮度键",
-                "保留暗部",
-                PropertyValue::Bool(false),
-                None,
-                None,
-                None,
+                "薄化边缘",
+                PropertyValue::Float(0.0),
+                Some(-5.0),
+                Some(5.0),
+                Some(0.1),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "edge_feather",
+                "亮度键",
+                "羽化边缘",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(100.0),
+                Some(1.0),
             );
         }
         EffectType::Invert => {
@@ -20103,6 +20153,47 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
     }
 }
 
+/// Persisted legacy Luma Key contract, kept for schema validation after fresh
+/// nodes moved to the workbook dialect.
+pub(crate) fn legacy_luma_key_properties() -> PropertyBag {
+    let effect_type = EffectType::LumaKey;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "threshold",
+        "亮度键",
+        "阈值",
+        PropertyValue::Float(0.5),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "softness",
+        "亮度键",
+        "柔化",
+        PropertyValue::Float(0.1),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "invert",
+        "亮度键",
+        "保留暗部",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -20667,6 +20758,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::SolidComposite, "source_opacity" | "opacity") => ParameterUnit::Percent,
         (EffectType::Shape, "inner_ratio") => ParameterUnit::Unitless,
         (EffectType::Shape, "rotation") => ParameterUnit::Degrees,
+        (EffectType::LumaKey, "threshold_levels" | "tolerance_levels") => ParameterUnit::Unitless,
+        (EffectType::LumaKey, "edge_thin" | "edge_feather") => ParameterUnit::Pixels,
         _ => ParameterUnit::Unitless,
     }
 }
@@ -20730,6 +20823,99 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
     // the evaluator, and `with_graph_builder` would otherwise force every
     // non-branching effect back to a linear chain.
     definition.with_execution_contract(builtin_effect_execution_contract(&effect_type))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LumaKeyDialect {
+    Legacy,
+    Workbook,
+}
+
+/// Classify a Luma Key node by its stored stable parameter identities. Any
+/// workbook property requires the complete five-property contract and cannot
+/// be mixed with the retired legacy threshold/softness/invert bag.
+pub(crate) fn luma_key_dialect(effect: &EffectNode) -> Result<LumaKeyDialect, String> {
+    if effect.effect_type != EffectType::LumaKey {
+        return Err("Luma Key dialect requested for another effect type".to_owned());
+    }
+    let workbook = [
+        "key_type",
+        "threshold_levels",
+        "tolerance_levels",
+        "edge_thin",
+        "edge_feather",
+    ]
+    .map(|name| builtin_parameter_id(&EffectType::LumaKey, name));
+    let legacy = ["threshold", "softness", "invert"]
+        .map(|name| builtin_parameter_id(&EffectType::LumaKey, name));
+    let mut workbook_present = 0usize;
+    let mut legacy_present = 0usize;
+    let mut unexpected = 0usize;
+    for (_, property) in effect.properties.iter() {
+        let id = property.descriptor.parameter_id();
+        if workbook.contains(id) {
+            workbook_present += 1;
+        } else if legacy.contains(id) {
+            legacy_present += 1;
+        } else {
+            unexpected += 1;
+        }
+    }
+    if workbook_present == 0 {
+        return Ok(LumaKeyDialect::Legacy);
+    }
+    if legacy_present != 0 {
+        return Err(
+            "Luma Key workbook properties must not be mixed with legacy threshold, softness or invert"
+                .to_owned(),
+        );
+    }
+    if workbook_present != workbook.len()
+        || unexpected != 0
+        || effect.properties.iter().count() != workbook.len()
+    {
+        return Err(
+            "Luma Key workbook properties must be exactly key_type, threshold_levels, tolerance_levels, edge_thin and edge_feather"
+                .to_owned(),
+        );
+    }
+    Ok(LumaKeyDialect::Workbook)
+}
+
+/// Evaluate and validate the five workbook properties at the exact authored
+/// graph time. Returns the prepared matte and the existing matte-feather radius.
+pub(crate) fn luma_key_workbook_parameters(
+    effect: &EffectNode,
+    time: mondrian_core::TimelineTime,
+) -> Result<(crate::LumaKeyMattePrepared, f32), String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::LumaKey, name);
+        effect
+            .evaluate_parameter(&id, time)
+            .ok_or_else(|| format!("Luma Key workbook {name} could not be evaluated"))
+    };
+    let key_type = match value("key_type")? {
+        PropertyValue::Enum(key) => {
+            crate::LumaKeyType::from_key(&key).map_err(|e| e.to_string())?
+        }
+        _ => return Err("Luma Key key_type must be an Enum property value".to_owned()),
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(f64::from(number)),
+        _ => Err(format!("Luma Key {name} must be a Float property value")),
+    };
+    let threshold = number("threshold_levels")?;
+    let tolerance = number("tolerance_levels")?;
+    let thin = number("edge_thin")?;
+    let feather = number("edge_feather")?;
+    if !feather.is_finite() || !(0.0..=100.0).contains(&feather) {
+        return Err(format!(
+            "invalid Luma Key edge_feather {feather}: expected a finite value in [0, 100]"
+        ));
+    }
+    let prepared = crate::LumaKeyMattePrepared::new(key_type, threshold, tolerance, thin)
+        .map_err(|error| error.to_string())?;
+    Ok((prepared, feather as f32))
 }
 
 fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutionContract {
@@ -22284,6 +22470,31 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let softness_id = builtin_parameter_id(effect_type, "softness");
             let invert_id = builtin_parameter_id(effect_type, "invert");
             Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                if luma_key_dialect(effect).map_err(&invalid)? == LumaKeyDialect::Workbook {
+                    let (prepared, feather) =
+                        luma_key_workbook_parameters(effect, context.time).map_err(&invalid)?;
+                    let source = graph.current_output();
+                    let _matte = graph.append_unary_in_domain(
+                        EffectRenderOp::LumaKeyMatte { prepared },
+                        EffectColorDomainContract {
+                            input: EffectColorDomain::SceneLinearRgb,
+                            output: EffectColorDomain::AlphaMask,
+                        },
+                    );
+                    let feathered = graph.append_matte_feather(feather).map_err(|_| {
+                        invalid(format!(
+                            "invalid Luma Key edge_feather {feather}: expected a finite value in [0, 100]"
+                        ))
+                    })?;
+                    let output = graph.add_mask(source, feathered, false, crate::MaskOp::Add);
+                    graph.set_current_output(output);
+                    return Ok(());
+                }
                 let threshold = effect.evaluate_f32_parameter(&threshold_id, context.time, 0.5);
                 let softness = effect.evaluate_f32_parameter(&softness_id, context.time, 0.1);
                 let qualifier = crate::PreparedQualifier::new(
@@ -34535,8 +34746,9 @@ mod tests {
     }
 
     #[test]
-    fn luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
-        let mut effect = instantiate_effect_node(EffectType::LumaKey).expect("Luma Key definition");
+    fn legacy_luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
+        let mut effect = EffectNode::with_defaults(EffectType::LumaKey);
+        effect.properties = legacy_luma_key_properties();
         let input = [[0.02, 0.02, 0.02, 0.5], [2.0, 2.0, 2.0, 0.5]];
         let compiled = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
             .expect("compile Luma Key");

@@ -1070,6 +1070,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::LumaKeyMatte { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "luma_key_matte",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::GaussianBlur { radius } => {
             let Some(radius) = valid_gaussian_radius(*radius) else {
                 return Err(EffectExecutionError::InvalidRenderParameter {
@@ -1500,6 +1506,9 @@ pub(crate) fn apply_render_op_f32(
 /// Scratch bytes owned by a CPU kernel in addition to its full raster slots.
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
+        EffectRenderOp::LumaKeyMatte { prepared } if prepared.thin_pixels() != 0.0 => {
+            (width as usize).saturating_mul(height as usize)
+        }
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
@@ -1765,6 +1774,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::DropShadow { .. }
         | EffectRenderOp::FindEdges { .. }
         | EffectRenderOp::ChromaKey { .. }
+        | EffectRenderOp::LumaKeyMatte { .. }
         | EffectRenderOp::MattePreview { .. }
         | EffectRenderOp::Vignette { .. }
         | EffectRenderOp::VignetteControlled { .. }
@@ -2192,6 +2202,40 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 }
             })?;
             let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::LumaKeyMatte { prepared } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::apply_luma_key_matte_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.frame_width as usize,
+                region.frame_height as usize,
+                prepared,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::LumaKeyMatteError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::LumaKeyMatteError::AllocationUnavailable { required_bytes } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::AllocationUnavailable { required_bytes },
+                    )
+                }
+                crate::LumaKeyMatteError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::LumaKeyMatteError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+                crate::LumaKeyMatteError::RoiOutsideFrame { .. } => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+            })?;
             Ok(true)
         }
         EffectRenderOp::AdvancedLightning { grade } => {
@@ -3612,7 +3656,8 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::Liquify { .. }
         | EffectRenderOp::DeadPixelFixer { .. }
         | EffectRenderOp::FilmDamage { .. }
-        | EffectRenderOp::Custom { .. } => Ok(false),
+        | EffectRenderOp::Custom { .. }
+        | EffectRenderOp::LumaKeyMatte { .. } => Ok(false),
     }
 }
 

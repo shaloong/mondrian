@@ -638,6 +638,83 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::LumaKey {
+        let dialect = crate::effect::luma_key_dialect(effect).map_err(|reason| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            }
+        })?;
+        if dialect == crate::effect::LumaKeyDialect::Workbook {
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            crate::effect::luma_key_workbook_parameters(effect, mondrian_core::TimelineTime::ZERO)
+                .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                })?;
+            return Ok(());
+        }
+        // Legacy Luma Key bags keep their three stored descriptors and are
+        // validated against the frozen legacy contract, never the new schema.
+        let legacy = crate::effect::legacy_luma_key_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        if actual.len() != expected_legacy.len() {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!(
+                    "legacy Luma Key carries {} parameters; expected exactly threshold, softness and invert",
+                    actual.len()
+                ),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("unexpected legacy Luma Key parameter schema `{parameter_id}`"),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Luma Key parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -990,7 +1067,7 @@ fn evaluate_instance_into_builder(
             let contract = instance.definition.execution_contract();
             let binding_contract = if matches!(
                 instance.effect.effect_type,
-                crate::EffectType::Crop | crate::EffectType::Vignette
+                crate::EffectType::Crop | crate::EffectType::Vignette | crate::EffectType::LumaKey
             ) {
                 staged.dialect_execution_contract_since(checkpoint, contract)
             } else {

@@ -4,12 +4,17 @@
 
 pub mod abstraction;
 pub mod exposure;
+pub mod luma_key;
 pub use exposure::{
     apply_exposure_grade_rgba_f32_controlled, basic_correction_dialect,
     basic_correction_uses_exposure_dialect, builtin_parameter_id as basic_correction_parameter_id,
     exposure_grade_from_node, exposure_grade_from_v2_node, BasicCorrectionDialect,
     ExposureChannels, ExposureError, ExposureGpuControls, ExposureGrade, ExposureStage,
     ExposureStageNumber, EXPOSURE_CHANNELS_PARAMETER, EXPOSURE_F32_MAX, EXPOSURE_V2_PARAMETER_IDS,
+};
+pub use luma_key::{
+    apply_luma_key_matte_rgba_f32_controlled, level as luma_key_level, luma_key_mask_roi,
+    LumaKeyError, LumaKeyMatteError, LumaKeyMattePrepared, LumaKeyType,
 };
 pub mod adjustment;
 pub mod anaglyph_stereo;
@@ -1306,3 +1311,6 @@ pub use zoom_blur::{
 
 #[cfg(test)]
 mod col05_exposure_tests;
+
+#[cfg(test)]
+mod key12_luma_key_tests;

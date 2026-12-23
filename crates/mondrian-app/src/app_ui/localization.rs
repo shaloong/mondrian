@@ -177,6 +177,69 @@ fn col05_exposure_localization_covers_labels_description_and_options() {
     }
 }
 
+#[test]
+fn key12_luma_key_localization_covers_workbook_labels_options_and_groups() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    let labels = [
+        ("key-type", "键控类型", "Key Type"),
+        ("threshold-levels", "阈值", "Threshold"),
+        ("tolerance-levels", "容差", "Tolerance"),
+        ("edge-thin", "薄化边缘", "Edge Thin"),
+        ("edge-feather", "羽化边缘", "Edge Feather"),
+    ];
+    let mut expected_ids = std::collections::BTreeSet::new();
+    for (key, zh_value, en_value) in labels {
+        let id = format!("parameter-mondrian-effect-builtin-luma-key-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    for (key, zh_value, en_value) in [
+        ("brighter", "更亮", "Brighter"),
+        ("darker", "更暗", "Darker"),
+        ("similar", "相近", "Similar"),
+        ("dissimilar", "不相似", "Dissimilar"),
+    ] {
+        let id = format!("parameter-builtin-luma-key-key-type-{key}");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    assert_eq!(expected_ids.len(), 9);
+    let address = "mondrian.effect.builtin.luma_key.key_type";
+    assert_eq!(
+        zh.parameter_group_text(address, "亮度键"),
+        "亮度键",
+        "{address}"
+    );
+    assert_eq!(
+        en.parameter_group_text(address, "亮度键"),
+        "Luma key",
+        "{address}"
+    );
+    // Legacy stored descriptors stay localized for old project nodes.
+    for id in [
+        "parameter-mondrian-effect-builtin-luma-key-threshold-label",
+        "parameter-mondrian-effect-builtin-luma-key-softness-label",
+        "parameter-mondrian-effect-builtin-luma-key-invert-label",
+    ] {
+        assert!(
+            pseudo.requested.get_message(id).is_some(),
+            "missing legacy {id}"
+        );
+    }
+}
+
 /// Machine-local choice; System resolves once when constructing a UI model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppUiLocalePreference {
