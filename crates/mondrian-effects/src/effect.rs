@@ -827,6 +827,10 @@ pub enum EffectRenderOp {
     ChromaKey {
         keyer: crate::PreparedChromaKey,
     },
+    /// Six-control workbook Chroma Key matte (legacy `ChromaKey` stays apart).
+    ChromaKeyWorkbook {
+        keyer: crate::PreparedChromaKeyWorkbook,
+    },
     /// Workbook Luma Key binary predicate and Euclidean edge thinning matte.
     LumaKeyMatte {
         prepared: crate::LumaKeyMattePrepared,
@@ -1795,6 +1799,10 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::ChromaKey { keyer } => {
                 formatter.debug_struct("ChromaKey").field("keyer", keyer).finish()
             }
+            Self::ChromaKeyWorkbook { keyer } => formatter
+                .debug_struct("ChromaKeyWorkbook")
+                .field("semantic_fingerprint", &keyer.semantic_fingerprint())
+                .finish(),
             Self::LumaKeyMatte { prepared } => {
                 formatter.debug_struct("LumaKeyMatte").field("prepared", prepared).finish()
             }
@@ -2647,6 +2655,10 @@ impl EffectRenderOp {
                 for value in keyer.controls() {
                     value.to_bits().hash(state);
                 }
+            }
+            EffectRenderOp::ChromaKeyWorkbook { keyer } => {
+                189u8.hash(state);
+                keyer.semantic_fingerprint().hash(state);
             }
             EffectRenderOp::LumaKeyMatte { prepared } => {
                 188u8.hash(state);
@@ -3846,6 +3858,7 @@ impl EffectRenderOp {
                 4 + qualifier.denoise_radius() + qualifier.input_halo()
             }
             EffectRenderOp::ChromaKey { .. } => 2,
+            EffectRenderOp::ChromaKeyWorkbook { .. } => 3,
             EffectRenderOp::LumaKeyMatte { prepared } => 2 + prepared.required_input_halo_pixels(),
             EffectRenderOp::MattePreview { .. } => 1,
             EffectRenderOp::Vignette { .. } => 1,
@@ -5856,13 +5869,50 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "invert",
+                "threshold",
                 "抠像",
-                "保留键色",
-                PropertyValue::Bool(false),
-                None,
-                None,
-                None,
+                "阈值",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(255.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "cutoff",
+                "抠像",
+                "屏蔽度",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(255.0),
+                Some(1.0),
+            );
+            let smoothing = crate::ChromaKeySmoothing::ALL
+                .into_iter()
+                .map(|level| {
+                    let (label, message_id) = match level {
+                        crate::ChromaKeySmoothing::None => {
+                            ("无", "builtin.chroma_key.smoothing.none")
+                        }
+                        crate::ChromaKeySmoothing::Low => {
+                            ("弱", "builtin.chroma_key.smoothing.low")
+                        }
+                        crate::ChromaKeySmoothing::High => {
+                            ("强", "builtin.chroma_key.smoothing.high")
+                        }
+                    };
+                    ParameterEnumOption::new(level.key(), label, message_id)
+                })
+                .collect();
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "smoothing",
+                "抠像",
+                "平滑",
+                "none",
+                smoothing,
             );
         }
         EffectType::LumaKey => {
@@ -20194,6 +20244,58 @@ pub(crate) fn legacy_luma_key_properties() -> PropertyBag {
     properties
 }
 
+/// Persisted legacy Chroma Key contract (four keys including invert), kept
+/// for schema validation after fresh nodes moved to the six-key dialect.
+pub(crate) fn legacy_chroma_key_properties() -> PropertyBag {
+    let effect_type = EffectType::ChromaKey;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "key_color",
+        "抠像",
+        "抠像颜色",
+        PropertyValue::Color(Color::from_hex(0x00FF00)),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "similarity",
+        "抠像",
+        "相似度",
+        PropertyValue::Float(0.2),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "blend",
+        "抠像",
+        "边缘混合",
+        PropertyValue::Float(0.1),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "invert",
+        "抠像",
+        "保留键色",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -20918,6 +21020,102 @@ pub(crate) fn luma_key_workbook_parameters(
     Ok((prepared, feather as f32))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChromaKeyDialect {
+    Legacy,
+    Workbook,
+}
+
+/// Classify Chroma Key by the workbook-exclusive stable identities. The shared
+/// color/similarity/blend descriptors intentionally keep their legacy names.
+pub(crate) fn chroma_key_dialect(effect: &EffectNode) -> Result<ChromaKeyDialect, String> {
+    if effect.effect_type != EffectType::ChromaKey {
+        return Err("Chroma Key dialect requested for another effect type".to_owned());
+    }
+    let exclusive = ["threshold", "cutoff", "smoothing"]
+        .map(|name| builtin_parameter_id(&EffectType::ChromaKey, name));
+    let has_exclusive = effect
+        .properties
+        .iter()
+        .any(|(_, property)| exclusive.contains(property.descriptor.parameter_id()));
+    if !has_exclusive {
+        return Ok(ChromaKeyDialect::Legacy);
+    }
+    let workbook = [
+        "key_color",
+        "similarity",
+        "blend",
+        "threshold",
+        "cutoff",
+        "smoothing",
+    ]
+    .map(|name| builtin_parameter_id(&EffectType::ChromaKey, name));
+    let has_invert = effect
+        .properties
+        .iter()
+        .any(|(_, property)| property.descriptor.parameter_id().as_str().ends_with(".invert"));
+    if has_invert {
+        return Err(
+            "Chroma Key workbook properties must not be mixed with legacy invert".to_owned(),
+        );
+    }
+    if effect.properties.iter().count() != workbook.len()
+        || effect
+            .properties
+            .iter()
+            .any(|(_, property)| !workbook.contains(property.descriptor.parameter_id()))
+    {
+        return Err(
+            "Chroma Key workbook properties must be exactly key_color, similarity, blend, threshold, cutoff and smoothing"
+                .to_owned(),
+        );
+    }
+    for id in workbook {
+        if !effect
+            .properties
+            .iter()
+            .any(|(_, property)| property.descriptor.parameter_id() == &id)
+        {
+            return Err(
+                "Chroma Key workbook properties must be exactly key_color, similarity, blend, threshold, cutoff and smoothing"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(ChromaKeyDialect::Workbook)
+}
+
+/// Evaluate and validate the six workbook controls at the exact graph time.
+pub(crate) fn chroma_key_workbook_parameters(
+    effect: &EffectNode,
+    time: mondrian_core::TimelineTime,
+) -> Result<crate::PreparedChromaKeyWorkbook, String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::ChromaKey, name);
+        effect
+            .evaluate_parameter(&id, time)
+            .ok_or_else(|| format!("Chroma Key workbook {name} could not be evaluated"))
+    };
+    let color = match value("key_color")? {
+        PropertyValue::Color(color) => color,
+        _ => return Err("Chroma Key key_color must be a Color property value".to_owned()),
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(format!("Chroma Key {name} must be a Float property value")),
+    };
+    let similarity = number("similarity")?;
+    let blend = number("blend")?;
+    let threshold = number("threshold")?;
+    let cutoff = number("cutoff")?;
+    let smoothing = match value("smoothing")? {
+        PropertyValue::Enum(key) => key,
+        _ => return Err("Chroma Key smoothing must be an Enum property value".to_owned()),
+    };
+    crate::PreparedChromaKeyWorkbook::new(color, similarity, blend, threshold, cutoff, &smoothing)
+        .map_err(|error| error.to_string())
+}
+
 fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutionContract {
     use crate::{
         EffectDeterminism, EffectExecutionModes, EffectRoiPropagation, EffectStateModel,
@@ -21007,6 +21205,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         },
         EffectType::ChromaKey => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
+            // The six-control workbook dialect may append the existing matte
+            // feather box blur, whose halo is wider than legacy PixelLocal.
+            // Per-instance dialect narrowing preserves the old contract for
+            // four-key nodes and returns the emitted requirements for workbook
+            // nodes.
+            roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
@@ -22547,6 +22751,35 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let blend_id = builtin_parameter_id(effect_type, "blend");
             let invert_id = builtin_parameter_id(effect_type, "invert");
             Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                if chroma_key_dialect(effect).map_err(&invalid)? == ChromaKeyDialect::Workbook {
+                    let keyer =
+                        chroma_key_workbook_parameters(effect, context.time).map_err(&invalid)?;
+                    let source = graph.current_output();
+                    let selection = graph.append_unary_in_domain(
+                        EffectRenderOp::ChromaKeyWorkbook { keyer },
+                        EffectColorDomainContract {
+                            input: EffectColorDomain::SceneLinearRgb,
+                            output: EffectColorDomain::AlphaMask,
+                        },
+                    );
+                    let smoothed = graph
+                        .append_matte_feather(keyer.smoothing_feather_radius())
+                        .map_err(|_| {
+                            invalid(format!(
+                                "invalid Chroma Key smoothing radius {}",
+                                keyer.smoothing_feather_radius()
+                            ))
+                        })?;
+                    let output = graph.add_mask(source, smoothed, true, crate::MaskOp::Add);
+                    let _ = selection;
+                    graph.set_current_output(output);
+                    return Ok(());
+                }
                 let Some(PropertyValue::Color(color)) =
                     effect.evaluate_parameter(&color_id, context.time)
                 else {
@@ -34799,9 +35032,9 @@ mod tests {
     }
 
     #[test]
-    fn chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
-        let mut effect =
-            instantiate_effect_node(EffectType::ChromaKey).expect("Chroma Key definition");
+    fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
+        let mut effect = EffectNode::with_defaults(EffectType::ChromaKey);
+        effect.properties = legacy_chroma_key_properties();
         let input = [
             [0.0, 0.1, 0.0, 0.5],
             [0.0, 2.0, 0.0, 0.5],

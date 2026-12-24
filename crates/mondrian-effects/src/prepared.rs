@@ -715,6 +715,88 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::ChromaKey {
+        let dialect = crate::effect::chroma_key_dialect(effect).map_err(|reason| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            }
+        })?;
+        if dialect == crate::effect::ChromaKeyDialect::Workbook {
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            crate::effect::chroma_key_workbook_parameters(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
+            )
+            .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            })?;
+            return Ok(());
+        }
+        // Legacy Chroma Key bags keep the old four keys, including invert, and
+        // are validated against the frozen legacy descriptor contract.
+        let legacy = crate::effect::legacy_chroma_key_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        if actual.len() != expected_legacy.len() {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!(
+                    "legacy Chroma Key carries {} parameters; expected exactly key_color, similarity, blend and invert",
+                    actual.len()
+                ),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "unexpected legacy Chroma Key parameter schema `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Chroma Key parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -1067,7 +1149,10 @@ fn evaluate_instance_into_builder(
             let contract = instance.definition.execution_contract();
             let binding_contract = if matches!(
                 instance.effect.effect_type,
-                crate::EffectType::Crop | crate::EffectType::Vignette | crate::EffectType::LumaKey
+                crate::EffectType::Crop
+                    | crate::EffectType::Vignette
+                    | crate::EffectType::LumaKey
+                    | crate::EffectType::ChromaKey
             ) {
                 staged.dialect_execution_contract_since(checkpoint, contract)
             } else {

@@ -1156,6 +1156,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
         EffectRenderOp::ChromaKey { .. } => "chroma_key",
+        EffectRenderOp::ChromaKeyWorkbook { .. } => "chroma_key_workbook",
         EffectRenderOp::LumaKeyMatte { .. } => "luma_key_matte",
         EffectRenderOp::Qualifier { .. } => "qualifier",
         EffectRenderOp::MattePreview { .. } => "matte_preview",

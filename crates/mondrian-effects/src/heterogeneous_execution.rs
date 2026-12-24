@@ -3028,6 +3028,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::HighlightRecovery { .. } => 18,
         EffectRenderOp::HueSaturationLightness { .. } => 20,
         EffectRenderOp::ChromaKey { .. } => 21,
+        EffectRenderOp::ChromaKeyWorkbook { .. } => 189,
         EffectRenderOp::Invert { .. } => 22,
         EffectRenderOp::BoxBlur { .. } => 23,
         EffectRenderOp::BlackAndWhite { .. } => 26,
@@ -5876,6 +5877,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ColorCurves { .. }
             | crate::EffectRenderOp::HueSaturationLightness { .. }
             | crate::EffectRenderOp::ChromaKey { .. }
+            | crate::EffectRenderOp::ChromaKeyWorkbook { .. }
             | crate::EffectRenderOp::LumaKeyMatte { .. }
             | crate::EffectRenderOp::Qualifier { .. }
             | crate::EffectRenderOp::MattePreview { .. }

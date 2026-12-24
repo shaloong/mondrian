@@ -1070,6 +1070,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::ChromaKeyWorkbook { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "chroma_key_workbook",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::LumaKeyMatte { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "luma_key_matte",
@@ -1774,6 +1780,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::DropShadow { .. }
         | EffectRenderOp::FindEdges { .. }
         | EffectRenderOp::ChromaKey { .. }
+        | EffectRenderOp::ChromaKeyWorkbook { .. }
         | EffectRenderOp::LumaKeyMatte { .. }
         | EffectRenderOp::MattePreview { .. }
         | EffectRenderOp::Vignette { .. }
@@ -3334,6 +3341,15 @@ fn apply_render_op_f32_region_impl<E>(
                 checkpoint()?;
                 for pixel in chunk {
                     *pixel = [0.0, 0.0, 0.0, keyer.matte([pixel[0], pixel[1], pixel[2]])];
+                }
+            }
+            Ok(true)
+        }
+        EffectRenderOp::ChromaKeyWorkbook { keyer } => {
+            for chunk in working.chunks_mut(256) {
+                checkpoint()?;
+                for pixel in chunk {
+                    *pixel = [0.0, 0.0, 0.0, keyer.selection(*pixel)];
                 }
             }
             Ok(true)

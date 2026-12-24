@@ -472,7 +472,9 @@ pub use channel_blur::{
     channel_blur_frame_f32, ChannelBlurDirection, ChannelBlurError, ChannelBlurGrade,
     CHANNEL_BLUR_DEFAULT_AMOUNT, CHANNEL_BLUR_DEFAULT_EDGE_BEHAVIOR, CHANNEL_BLUR_MAX_RADIUS,
 };
-pub use chroma_key::{ChromaKeyError, PreparedChromaKey};
+pub use chroma_key::{
+    ChromaKeyError, ChromaKeySmoothing, PreparedChromaKey, PreparedChromaKeyWorkbook,
+};
 pub use chromatic_aberration_removal::{
     chromatic_aberration_removal_frame_f32, ChromaticAberrationRemovalError,
     ChromaticAberrationRemovalGrade, CHROMATIC_ABERRATION_REMOVAL_MAX_AMOUNT,
@@ -1314,3 +1316,6 @@ mod col05_exposure_tests;
 
 #[cfg(test)]
 mod key12_luma_key_tests;
+
+#[cfg(test)]
+mod key11_chroma_key_tests;

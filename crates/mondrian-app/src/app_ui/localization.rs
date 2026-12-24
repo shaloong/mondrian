@@ -240,6 +240,65 @@ fn key12_luma_key_localization_covers_workbook_labels_options_and_groups() {
     }
 }
 
+#[test]
+fn key11_chroma_key_localization_covers_workbook_labels_options_and_groups() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    let labels = [
+        ("key-color", "抠像颜色", "Key color"),
+        ("similarity", "相似度", "Similarity"),
+        ("blend", "边缘混合", "Edge blend"),
+        ("threshold", "阈值", "Threshold"),
+        ("cutoff", "屏蔽度", "Cutoff"),
+        ("smoothing", "平滑", "Smoothing"),
+    ];
+    let mut expected_ids = std::collections::BTreeSet::new();
+    for (key, zh_value, en_value) in labels {
+        let id = format!("parameter-mondrian-effect-builtin-chroma-key-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    for (key, zh_value, en_value) in [
+        ("none", "无", "None"),
+        ("low", "弱", "Low"),
+        ("high", "强", "High"),
+    ] {
+        let id = format!("parameter-builtin-chroma-key-smoothing-{key}");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    assert_eq!(expected_ids.len(), 9);
+    let address = "mondrian.effect.builtin.chroma_key.key_color";
+    assert_eq!(
+        zh.parameter_group_text(address, "抠像"),
+        "色度键",
+        "{address}"
+    );
+    assert_eq!(
+        en.parameter_group_text(address, "抠像"),
+        "Chroma key",
+        "{address}"
+    );
+    assert!(
+        pseudo
+            .requested
+            .get_message("parameter-mondrian-effect-builtin-chroma-key-invert-label")
+            .is_some(),
+        "legacy stored invert must stay localized"
+    );
+}
+
 /// Machine-local choice; System resolves once when constructing a UI model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppUiLocalePreference {
