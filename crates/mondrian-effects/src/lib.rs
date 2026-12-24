@@ -3,6 +3,14 @@
 //! 高级效果系统：LUT 调色 / 滤镜 / 转场 / 蒙版
 
 pub mod abstraction;
+pub mod deflicker;
+pub use deflicker::{
+    apply_deflicker_f32_controlled, deflicker_frame_with_reference_f32, sample_statistic,
+    DeflickerControlledError, DeflickerError, DeflickerGrade, DeflickerSampling,
+    DeflickerStabilize, DEFLICKER_DEFAULT_BLACK_POINT, DEFLICKER_DEFAULT_MIDPOINT,
+    DEFLICKER_DEFAULT_SAMPLE_SIZE, DEFLICKER_DEFAULT_WHITE_POINT, DEFLICKER_MAX_COORDINATE,
+    DEFLICKER_MAX_SAMPLE_SIZE, DEFLICKER_MIN_SAMPLE_SIZE,
+};
 pub mod exposure;
 pub mod luma_key;
 pub use exposure::{
