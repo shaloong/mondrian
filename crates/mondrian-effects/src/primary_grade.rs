@@ -134,6 +134,218 @@ impl WhiteBalanceGrade {
     }
 }
 
+/// Clean-room six-part workbook White Balance prepared state (COL-21).
+///
+/// `sample_color` is a scene-linear working-RGB reference; a non-neutral
+/// sample is first adapted back to the working native white. Temperature is an
+/// absolute Kelvin target using the existing Planckian approximation (clamped
+/// to its 1667 K lower validity bound), tint maps linearly from ±150 to the
+/// existing ±0.025 UV offset, and strength linearly mixes the composed matrix
+/// with identity. Defaults 6500 K / tint 0 / white sample / strength 100 are
+/// identity; this is a disclosed Mondrian product contract, not host-exact.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WhiteBalanceWorkbookGrade {
+    matrix: [[f32; 3]; 3],
+    temperature: f32,
+    tint: f32,
+    strength: f32,
+    sample: [f32; 3],
+}
+
+impl WhiteBalanceWorkbookGrade {
+    pub fn new(
+        temperature: f32,
+        tint: f32,
+        strength: f32,
+        sample_rgb: [f32; 3],
+        working_color_space: WorkingColorSpace,
+    ) -> Result<Self, PrimaryGradeError> {
+        let invalid = |control| PrimaryGradeError::InvalidControl { control };
+        if !temperature.is_finite() || !(1000.0..=20_000.0).contains(&temperature) {
+            return Err(invalid("temperature"));
+        }
+        if !tint.is_finite() || !(-150.0..=150.0).contains(&tint) {
+            return Err(invalid("tint"));
+        }
+        if !strength.is_finite() || !(0.0..=100.0).contains(&strength) {
+            return Err(invalid("strength"));
+        }
+        let sample_sum =
+            f64::from(sample_rgb[0]) + f64::from(sample_rgb[1]) + f64::from(sample_rgb[2]);
+        if sample_rgb.iter().any(|v| !v.is_finite() || *v < 0.0) || sample_sum <= 1.0e-8 {
+            return Err(invalid("sample_color"));
+        }
+        let normalized = WhiteBalanceWorkbookGrade {
+            matrix: Self::identity().matrix,
+            temperature: canonical_zero(temperature),
+            tint: canonical_zero(tint),
+            strength: canonical_zero(strength),
+            sample: sample_rgb.map(canonical_zero),
+        };
+        if strength <= IDENTITY_EPSILON
+            || ((temperature - 6500.0).abs() <= IDENTITY_EPSILON && tint.abs() <= IDENTITY_EPSILON)
+                && sample_rgb[0] == sample_rgb[1]
+                && sample_rgb[1] == sample_rgb[2]
+        {
+            return Ok(normalized);
+        }
+        let colorimetry = working_colorimetry(working_color_space);
+        let sample_xyz = mul3_vec(
+            colorimetry.rgb_to_xyz,
+            [
+                f64::from(sample_rgb[0]),
+                f64::from(sample_rgb[1]),
+                f64::from(sample_rgb[2]),
+            ],
+        );
+        let sample_total = sample_xyz[0] + sample_xyz[1] + sample_xyz[2];
+        if !sample_total.is_finite() || sample_total <= f64::EPSILON {
+            return Err(invalid("sample_color"));
+        }
+        let sample_xy = [sample_xyz[0] / sample_total, sample_xyz[1] / sample_total];
+        let sample_matrix = if sample_rgb[0] == sample_rgb[1] && sample_rgb[1] == sample_rgb[2] {
+            Self::identity().matrix.map(|row| row.map(f64::from))
+        } else {
+            adaptation_matrix(colorimetry, sample_xy, colorimetry.white_xy)?
+        };
+        let kelvin = f64::from(temperature).clamp(1667.0, 25_000.0);
+        let target_uv =
+            xy_to_uv(planckian_xy(kelvin)).ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+        let base_mired = 1_000_000.0 / colorimetry.nominal_white_kelvin;
+        let warmer_uv = xy_to_uv(planckian_xy(1_000_000.0 / (base_mired + 1.0)))
+            .ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+        let cooler_uv = xy_to_uv(planckian_xy(1_000_000.0 / (base_mired - 1.0)))
+            .ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+        let tangent = normalize2([warmer_uv[0] - cooler_uv[0], warmer_uv[1] - cooler_uv[1]])
+            .ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+        let tint_axis = [tangent[1], -tangent[0]];
+        let tint_uv = f64::from(tint) / 150.0 * WHITE_BALANCE_TINT_UV_SPAN;
+        // White-balance UI temperature is the assumed illuminant: higher
+        // Kelvin is bluer light, whose correction warms the image. Tint is
+        // the complementary source shift, so positive tint corrects toward
+        // magenta just like the legacy normalized control.
+        let source_xy = uv_to_xy([
+            target_uv[0] - tint_axis[0] * tint_uv,
+            target_uv[1] - tint_axis[1] * tint_uv,
+        ])
+        .ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+        let temperature_matrix =
+            if (temperature - 6500.0).abs() <= IDENTITY_EPSILON && tint.abs() <= IDENTITY_EPSILON {
+                Self::identity().matrix.map(|row| row.map(f64::from))
+            } else {
+                adaptation_matrix(colorimetry, source_xy, colorimetry.white_xy)?
+            };
+        let composed = mul3(temperature_matrix, sample_matrix);
+        let amount = f64::from(strength) / 100.0;
+        let matrix = std::array::from_fn(|row| {
+            std::array::from_fn(|column| {
+                let identity = if row == column { 1.0 } else { 0.0 };
+                (identity + (composed[row][column] - identity) * amount) as f32
+            })
+        });
+        if matrix.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(PrimaryGradeError::SingularWhiteBalance);
+        }
+        Ok(WhiteBalanceWorkbookGrade { matrix, ..normalized })
+    }
+
+    pub const fn identity() -> Self {
+        Self {
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            temperature: 6500.0,
+            tint: 0.0,
+            strength: 100.0,
+            sample: [1.0, 1.0, 1.0],
+        }
+    }
+
+    pub const fn matrix(self) -> [[f32; 3]; 3] {
+        self.matrix
+    }
+
+    pub fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
+        mul3_vec_f32(self.matrix, rgb)
+    }
+
+    pub fn is_identity(self) -> bool {
+        matrix_near(self.matrix, Self::identity().matrix, IDENTITY_EPSILON)
+    }
+
+    pub const fn temperature(self) -> f32 {
+        self.temperature
+    }
+    pub const fn tint(self) -> f32 {
+        self.tint
+    }
+    pub const fn strength(self) -> f32 {
+        self.strength
+    }
+    pub const fn sample(self) -> [f32; 3] {
+        self.sample
+    }
+
+    pub fn semantic_fingerprint(self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = OFFSET;
+        for byte in b"mondrian.white-balance-workbook.v1\0" {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(PRIME);
+        }
+        for value in [
+            self.temperature,
+            self.tint,
+            self.strength,
+            self.sample[0],
+            self.sample[1],
+            self.sample[2],
+        ] {
+            for byte in value.to_bits().to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+            }
+        }
+        hash
+    }
+}
+
+fn canonical_zero(value: f32) -> f32 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn adaptation_matrix(
+    colorimetry: WorkingColorimetry,
+    source_xy: [f64; 2],
+    target_xy: [f64; 2],
+) -> Result<[[f64; 3]; 3], PrimaryGradeError> {
+    let source_xyz = xy_to_xyz(source_xy).ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+    let target_xyz = xy_to_xyz(target_xy).ok_or(PrimaryGradeError::SingularWhiteBalance)?;
+    let source_lms = mul3_vec(BRADFORD_XYZ_TO_LMS, source_xyz);
+    let target_lms = mul3_vec(BRADFORD_XYZ_TO_LMS, target_xyz);
+    if source_lms.iter().any(|value| value.abs() <= f64::EPSILON) {
+        return Err(PrimaryGradeError::SingularWhiteBalance);
+    }
+    let adaptation_lms = [
+        [target_lms[0] / source_lms[0], 0.0, 0.0],
+        [0.0, target_lms[1] / source_lms[1], 0.0],
+        [0.0, 0.0, target_lms[2] / source_lms[2]],
+    ];
+    let xyz_adaptation = mul3(
+        BRADFORD_LMS_TO_XYZ,
+        mul3(adaptation_lms, BRADFORD_XYZ_TO_LMS),
+    );
+    let rgb_adaptation = mul3(
+        colorimetry.xyz_to_rgb,
+        mul3(xyz_adaptation, colorimetry.rgb_to_xyz),
+    );
+    if rgb_adaptation.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(PrimaryGradeError::SingularWhiteBalance);
+    }
+    Ok(rgb_adaptation)
+}
+
 /// Compiled Lift/Gamma/Gain/Offset primary correction.
 ///
 /// Authored Lift remains centered at `[1, 1, 1]` to preserve Mondrian's

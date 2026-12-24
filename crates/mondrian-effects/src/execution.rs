@@ -3417,6 +3417,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ColorAdjust { .. } => "color_adjust",
         EffectRenderOp::ExposureGrade { .. } => "exposure_grade",
         EffectRenderOp::WhiteBalance { .. } => "white_balance",
+        EffectRenderOp::WhiteBalanceWorkbook { .. } => "white_balance_workbook",
         EffectRenderOp::Primaries { .. } => "primaries",
         EffectRenderOp::HdrGrading { .. } => "hdr_grading",
         EffectRenderOp::AscCdl { .. } => "asc_cdl",

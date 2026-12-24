@@ -944,7 +944,9 @@ pub use prepared::{
     EffectDependencyCheckError, EffectProgramDependencyIdentity, EffectVisualSourceWindow,
     PreparedEffectInput, PreparedEffectProgram, PreparedEffectStack, PreparedGradeGraph,
 };
-pub use primary_grade::{AscCdlGrade, PrimariesGrade, PrimaryGradeError, WhiteBalanceGrade};
+pub use primary_grade::{
+    AscCdlGrade, PrimariesGrade, PrimaryGradeError, WhiteBalanceGrade, WhiteBalanceWorkbookGrade,
+};
 pub use qualifier::{
     PreparedQualifier, QualifierAuthoring, QualifierError, QualifierMode,
     MAX_QUALIFIER_BLUR_RADIUS, MAX_QUALIFIER_DENOISE_RADIUS,
@@ -1319,3 +1321,6 @@ mod key12_luma_key_tests;
 
 #[cfg(test)]
 mod key11_chroma_key_tests;
+
+#[cfg(test)]
+mod col21_white_balance_tests;

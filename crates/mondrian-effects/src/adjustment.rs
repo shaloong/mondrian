@@ -170,6 +170,12 @@ pub(crate) fn apply_render_op(
         EffectRenderOp::WhiteBalance { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
+        EffectRenderOp::WhiteBalanceWorkbook { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "white_balance_workbook",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Primaries { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
@@ -1765,6 +1771,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::ColorAdjust { .. }
         | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
+        | EffectRenderOp::WhiteBalanceWorkbook { .. }
         | EffectRenderOp::Primaries { .. }
         | EffectRenderOp::HdrGrading { .. }
         | EffectRenderOp::AscCdl { .. }
@@ -2335,6 +2342,10 @@ fn apply_render_op_f32_region_impl<E>(
             Ok(true)
         }
         EffectRenderOp::WhiteBalance { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::WhiteBalanceWorkbook { grade } => {
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }

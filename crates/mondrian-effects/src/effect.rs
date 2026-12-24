@@ -791,6 +791,10 @@ pub enum EffectRenderOp {
     WhiteBalance {
         grade: crate::WhiteBalanceGrade,
     },
+    /// COL-21 workbook White Balance: absolute Kelvin/tint, sample and strength.
+    WhiteBalanceWorkbook {
+        grade: crate::WhiteBalanceWorkbookGrade,
+    },
     /// Lift/Gamma/Gain/Offset primary correction.
     Primaries {
         grade: crate::PrimariesGrade,
@@ -1770,6 +1774,10 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::WhiteBalance { grade } => {
                 formatter.debug_struct("WhiteBalance").field("grade", grade).finish()
             }
+            Self::WhiteBalanceWorkbook { grade } => formatter
+                .debug_struct("WhiteBalanceWorkbook")
+                .field("semantic_fingerprint", &grade.semantic_fingerprint())
+                .finish(),
             Self::Primaries { grade } => {
                 formatter.debug_struct("Primaries").field("grade", grade).finish()
             }
@@ -2593,6 +2601,10 @@ impl EffectRenderOp {
                 for value in grade.matrix().into_iter().flatten() {
                     value.to_bits().hash(state);
                 }
+            }
+            EffectRenderOp::WhiteBalanceWorkbook { grade } => {
+                190u8.hash(state);
+                grade.semantic_fingerprint().hash(state);
             }
             EffectRenderOp::Primaries { grade } => {
                 11u8.hash(state);
@@ -3847,6 +3859,7 @@ impl EffectRenderOp {
         match self {
             EffectRenderOp::ColorAdjust { .. } | EffectRenderOp::ExposureGrade { .. } => 1,
             EffectRenderOp::WhiteBalance { .. }
+            | EffectRenderOp::WhiteBalanceWorkbook { .. }
             | EffectRenderOp::Primaries { .. }
             | EffectRenderOp::AscCdl { .. }
             | EffectRenderOp::GamutCompression { .. }
@@ -5174,10 +5187,10 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "temperature",
                 "白平衡",
                 "色温",
-                PropertyValue::Float(0.0),
-                Some(-1.0),
+                PropertyValue::Float(6500.0),
+                Some(1000.0),
+                Some(20_000.0),
                 Some(1.0),
-                Some(0.01),
             );
             define_builtin_property(
                 &mut properties,
@@ -5186,9 +5199,31 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "白平衡",
                 "色调",
                 PropertyValue::Float(0.0),
-                Some(-1.0),
+                Some(-150.0),
+                Some(150.0),
                 Some(1.0),
-                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "strength",
+                "白平衡",
+                "强度",
+                PropertyValue::Float(100.0),
+                Some(0.0),
+                Some(100.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "sample_color",
+                "白平衡",
+                "吸管取样",
+                PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+                None,
+                None,
+                None,
             );
         }
         EffectType::Lut3D => {
@@ -20296,6 +20331,29 @@ pub(crate) fn legacy_chroma_key_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy White Balance schema: normalized ±1 creative temperature/tint.
+pub(crate) fn legacy_white_balance_properties() -> PropertyBag {
+    let effect_type = EffectType::WhiteBalance;
+    let mut properties = PropertyBag::default();
+    for (parameter, name, default, min, max, step) in [
+        ("temperature", "色温", 0.0, -1.0, 1.0, 0.01),
+        ("tint", "色调", 0.0, -1.0, 1.0, 0.01),
+    ] {
+        define_builtin_property(
+            &mut properties,
+            &effect_type,
+            parameter,
+            "白平衡",
+            name,
+            PropertyValue::Float(default),
+            Some(min),
+            Some(max),
+            Some(step),
+        );
+    }
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -21114,6 +21172,80 @@ pub(crate) fn chroma_key_workbook_parameters(
     };
     crate::PreparedChromaKeyWorkbook::new(color, similarity, blend, threshold, cutoff, &smoothing)
         .map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhiteBalanceDialect {
+    Legacy,
+    Workbook,
+}
+
+pub(crate) fn white_balance_dialect(effect: &EffectNode) -> Result<WhiteBalanceDialect, String> {
+    if effect.effect_type != EffectType::WhiteBalance {
+        return Err("White Balance dialect requested for another effect type".to_owned());
+    }
+    let exclusive = ["strength", "sample_color"]
+        .map(|name| builtin_parameter_id(&EffectType::WhiteBalance, name));
+    if !effect
+        .properties
+        .iter()
+        .any(|(_, property)| exclusive.contains(property.descriptor.parameter_id()))
+    {
+        return Ok(WhiteBalanceDialect::Legacy);
+    }
+    let workbook = ["temperature", "tint", "strength", "sample_color"]
+        .map(|name| builtin_parameter_id(&EffectType::WhiteBalance, name));
+    if effect.properties.iter().count() != workbook.len()
+        || effect
+            .properties
+            .iter()
+            .any(|(_, property)| !workbook.contains(property.descriptor.parameter_id()))
+        || workbook.iter().any(|id| {
+            !effect
+                .properties
+                .iter()
+                .any(|(_, property)| property.descriptor.parameter_id() == id)
+        })
+    {
+        return Err(
+            "White Balance workbook properties must be exactly temperature, tint, strength and sample_color"
+                .to_owned(),
+        );
+    }
+    Ok(WhiteBalanceDialect::Workbook)
+}
+
+pub(crate) fn white_balance_workbook_parameters(
+    effect: &EffectNode,
+    context: &EffectEvalContext,
+) -> Result<crate::WhiteBalanceWorkbookGrade, String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::WhiteBalance, name);
+        effect
+            .evaluate_parameter(&id, context.time)
+            .ok_or_else(|| format!("White Balance workbook {name} could not be evaluated"))
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(format!(
+            "White Balance {name} must be a Float property value"
+        )),
+    };
+    let temperature = number("temperature")?;
+    let tint = number("tint")?;
+    let strength = number("strength")?;
+    let sample = match value("sample_color")? {
+        PropertyValue::Color(color) => [color.r, color.g, color.b],
+        _ => return Err("White Balance sample_color must be a Color property value".to_owned()),
+    };
+    crate::WhiteBalanceWorkbookGrade::new(
+        temperature,
+        tint,
+        strength,
+        sample,
+        context.working_color_space,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutionContract {
@@ -22274,6 +22406,20 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let temperature_id = builtin_parameter_id(effect_type, "temperature");
             let tint_id = builtin_parameter_id(effect_type, "tint");
             Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                if white_balance_dialect(effect).map_err(&invalid)? == WhiteBalanceDialect::Workbook
+                {
+                    let grade =
+                        white_balance_workbook_parameters(effect, &context).map_err(&invalid)?;
+                    if !grade.is_identity() {
+                        graph.append_unary(EffectRenderOp::WhiteBalanceWorkbook { grade });
+                    }
+                    return Ok(());
+                }
                 let temperature = effect.evaluate_f32_parameter(&temperature_id, context.time, 0.0);
                 let tint = effect.evaluate_f32_parameter(&tint_id, context.time, 0.0);
                 let grade =
@@ -35459,8 +35605,8 @@ mod tests {
 
     #[test]
     fn primary_grade_effects_animate_serialize_and_rebuild_identically() {
-        let mut white_balance =
-            instantiate_effect_node(EffectType::WhiteBalance).expect("White Balance definition");
+        let mut white_balance = EffectNode::with_defaults(EffectType::WhiteBalance);
+        white_balance.properties = legacy_white_balance_properties();
         let temperature_path = EffectType::WhiteBalance.property_path("temperature");
         white_balance
             .apply_property_mutation(PropertyMutation::SetKeyframe {

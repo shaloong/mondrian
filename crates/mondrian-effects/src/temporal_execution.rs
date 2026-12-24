@@ -4146,6 +4146,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::ColorAdjust { .. } => "color_adjust",
         crate::EffectRenderOp::ExposureGrade { .. } => "exposure_grade",
         crate::EffectRenderOp::WhiteBalance { .. } => "white_balance",
+        crate::EffectRenderOp::WhiteBalanceWorkbook { .. } => "white_balance_workbook",
         crate::EffectRenderOp::Primaries { .. } => "primaries",
         crate::EffectRenderOp::HdrGrading { .. } => "hdr_grading",
         crate::EffectRenderOp::AscCdl { .. } => "asc_cdl",

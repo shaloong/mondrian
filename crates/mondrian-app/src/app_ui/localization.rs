@@ -299,6 +299,30 @@ fn key11_chroma_key_localization_covers_workbook_labels_options_and_groups() {
     );
 }
 
+#[test]
+fn col21_white_balance_localization_covers_workbook_controls() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    for (key, zh_value, en_value) in [
+        ("temperature", "色温", "Temperature"),
+        ("tint", "色调", "Tint"),
+        ("strength", "强度", "Strength"),
+        ("sample-color", "吸管取样", "Eyedropper Sample"),
+    ] {
+        let id = format!("parameter-mondrian-effect-builtin-white-balance-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+    }
+    let address = "mondrian.effect.builtin.white_balance.sample_color";
+    assert_eq!(zh.parameter_group_text(address, "白平衡"), "白平衡");
+    assert_eq!(en.parameter_group_text(address, "白平衡"), "White balance");
+}
+
 /// Machine-local choice; System resolves once when constructing a UI model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppUiLocalePreference {

@@ -3018,6 +3018,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Custom { .. } => 9,
         EffectRenderOp::Crop { .. } => 10,
         EffectRenderOp::WhiteBalance { .. } => 11,
+        EffectRenderOp::WhiteBalanceWorkbook { .. } => 190,
         EffectRenderOp::Primaries { .. } => 12,
         EffectRenderOp::HdrGrading { .. } => 19,
         EffectRenderOp::AscCdl { .. } => 13,
@@ -5869,6 +5870,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ColorAdjust { .. }
             | crate::EffectRenderOp::ExposureGrade { .. }
             | crate::EffectRenderOp::WhiteBalance { .. }
+            | crate::EffectRenderOp::WhiteBalanceWorkbook { .. }
             | crate::EffectRenderOp::Primaries { .. }
             | crate::EffectRenderOp::HdrGrading { .. }
             | crate::EffectRenderOp::AscCdl { .. }
