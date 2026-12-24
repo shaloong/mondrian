@@ -5611,6 +5611,17 @@ inspector-vignette-legacy = Legacy Vignette
 inspector-vignette-use-controlled-help = This node still uses the original intensity and feather controls.
 inspector-vignette-use-controlled = Use Controlled Vignette
 
+effect-deflicker = Deflicker
+parameter-group-deflicker = Deflicker
+parameter-mondrian-effect-builtin-deflicker-stabilize-label = Stabilize
+parameter-mondrian-effect-builtin-deflicker-black-point-label = Black Point
+parameter-mondrian-effect-builtin-deflicker-midpoint-label = Midpoint
+parameter-mondrian-effect-builtin-deflicker-white-point-label = White Point
+parameter-mondrian-effect-builtin-deflicker-sample-size-label = Sample Size
+parameter-builtin-deflicker-stabilize-brightness = Brightness
+parameter-builtin-deflicker-stabilize-levels = Levels
+parameter-builtin-deflicker-stabilize-curves = Curves
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (seconds)

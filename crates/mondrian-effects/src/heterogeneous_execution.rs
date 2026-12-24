@@ -3144,6 +3144,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::MaskPathStroke { .. } => 155,
         EffectRenderOp::ParticleSystem { .. } => 159,
         EffectRenderOp::TemporalGrain { .. } => 156,
+        EffectRenderOp::Deflicker { .. } => 191,
         EffectRenderOp::SpatialGrain { .. } => 157,
         EffectRenderOp::TemporalFrameResample { .. } => 158,
         EffectRenderOp::Shape { .. } => 154,
@@ -6054,6 +6055,7 @@ fn cpu_node_scratch_frames(
             crate::EffectRenderOp::TemporalFrameBlend { .. }
             | crate::EffectRenderOp::TemporalFrameResample { .. }
             | crate::EffectRenderOp::TemporalGrain { .. }
+            | crate::EffectRenderOp::Deflicker { .. }
             | crate::EffectRenderOp::VideoCollage { .. }
             | crate::EffectRenderOp::Custom { processor: None, .. } => {
                 Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })

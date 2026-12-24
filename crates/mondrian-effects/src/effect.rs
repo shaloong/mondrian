@@ -1286,6 +1286,15 @@ pub enum EffectRenderOp {
         /// Bound offsets and shared RGB calibration.
         grade: crate::grain_temporal::GrainTemporalGrade,
     },
+    /// First-frame colour stabilisation driven by current and reference samples.
+    ///
+    /// CPU Float32 only. A temporal executor supplies the reference frame at
+    /// the exact offset frozen in the grade; single-frame executors must
+    /// refuse this operation rather than fabricating a no-reference run.
+    Deflicker {
+        /// Frozen sampling controls, temporal anchor and luminance coefficients.
+        grade: crate::DeflickerGrade,
+    },
     /// Spatial noise-band attenuation driven by a frozen RGB calibration.
     SpatialGrain {
         /// Bound spatial kernel coefficients.
@@ -2122,6 +2131,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .finish(),
             Self::TemporalGrain { grade } => {
                 formatter.debug_tuple("TemporalGrain").field(grade).finish()
+            }
+            Self::Deflicker { grade } => {
+                formatter.debug_struct("Deflicker").field("grade", grade).finish()
             }
             Self::SpatialGrain { grade } => {
                 formatter.debug_tuple("SpatialGrain").field(grade).finish()
@@ -3393,6 +3405,10 @@ impl EffectRenderOp {
                 156u8.hash(state);
                 grade.hash_controls(state);
             }
+            EffectRenderOp::Deflicker { grade } => {
+                191u8.hash(state);
+                grade.semantic_fingerprint().hash(state);
+            }
             EffectRenderOp::SpatialGrain { grade } => {
                 157u8.hash(state);
                 grade.hash_controls(state);
@@ -4006,6 +4022,7 @@ impl EffectRenderOp {
             EffectRenderOp::TemporalFrameBlend { .. } => 2,
             EffectRenderOp::TemporalFrameResample { .. } => 2,
             EffectRenderOp::TemporalGrain { .. } => 3,
+            EffectRenderOp::Deflicker { .. } => 2,
             EffectRenderOp::SpatialGrain { .. } => 3,
             EffectRenderOp::RemoveColorMatting { .. } => 1,
             EffectRenderOp::PhotoFilter { .. } => 1,
@@ -4580,7 +4597,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 186] {
+fn builtin_effect_types() -> [EffectType; 187] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4768,6 +4785,7 @@ fn builtin_effect_types() -> [EffectType; 186] {
         EffectType::Shape,
         EffectType::SolidComposite,
         EffectType::Denoise,
+        EffectType::Deflicker,
     ]
 }
 
@@ -5034,6 +5052,61 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
     let mut properties = PropertyBag::default();
 
     match &effect_type {
+        EffectType::Deflicker => {
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "stabilize",
+                "去闪烁",
+                "稳定",
+                crate::DeflickerStabilize::Levels.key(),
+                crate::DeflickerStabilize::ALL
+                    .into_iter()
+                    .map(|stabilize| {
+                        let (label, message_id) = match stabilize {
+                            crate::DeflickerStabilize::Brightness => {
+                                ("亮度", "builtin.deflicker.stabilize.brightness")
+                            }
+                            crate::DeflickerStabilize::Levels => {
+                                ("色阶", "builtin.deflicker.stabilize.levels")
+                            }
+                            crate::DeflickerStabilize::Curves => {
+                                ("曲线", "builtin.deflicker.stabilize.curves")
+                            }
+                        };
+                        ParameterEnumOption::new(stabilize.key(), label, message_id)
+                    })
+                    .collect(),
+            );
+            for (parameter, label, value) in [
+                ("black_point", "黑场", crate::DEFLICKER_DEFAULT_BLACK_POINT),
+                ("midpoint", "中点", crate::DEFLICKER_DEFAULT_MIDPOINT),
+                ("white_point", "白场", crate::DEFLICKER_DEFAULT_WHITE_POINT),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "去闪烁",
+                    label,
+                    PropertyValue::Vec2(glam::Vec2::new(value[0], value[1])),
+                    Some(-f64::from(crate::DEFLICKER_MAX_COORDINATE)),
+                    Some(f64::from(crate::DEFLICKER_MAX_COORDINATE)),
+                    Some(1.0),
+                );
+            }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "sample_size",
+                "去闪烁",
+                "样本大小",
+                PropertyValue::Float(crate::DEFLICKER_DEFAULT_SAMPLE_SIZE),
+                Some(f64::from(crate::DEFLICKER_MIN_SAMPLE_SIZE)),
+                Some(f64::from(crate::DEFLICKER_MAX_SAMPLE_SIZE)),
+                Some(1.0),
+            );
+        }
         EffectType::Denoise => denoise::define_properties(&mut properties, &effect_type),
         EffectType::Calculations => calculations::define_properties(&mut properties, &effect_type),
         EffectType::SetChannels => set_channels::define_properties(&mut properties, &effect_type),
@@ -20681,6 +20754,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Pixels
         }
         (EffectType::Denoise, "blend_amount" | "temporal_amount") => ParameterUnit::Percent,
+        (EffectType::Deflicker, "black_point" | "midpoint" | "white_point" | "sample_size") => {
+            ParameterUnit::Pixels
+        }
         (
             EffectType::Denoise,
             "texture" | "solid_cleanup" | "motion_sensitivity" | "detail_threshold"
@@ -22194,6 +22270,16 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
+        EffectType::Deflicker => EffectExecutionContract {
+            // The finite per-instance extent comes from the Deflicker node's
+            // reference offset and owner history span. The static Definition
+            // contract keeps the same unbounded floor as Echo so a sampled
+            // evaluation can preserve identical stage contracts.
+            execution_modes: EffectExecutionModes::CPU_F32,
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
     }
 }
 
@@ -22352,6 +22438,106 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::OcioColorSpaceTransform | EffectType::ColorProfileConverter => None,
         EffectType::ParticleSystem => Some(crate::particle_system::graph_builder()),
         EffectType::Denoise => Some(Arc::new(denoise::build_graph)),
+        EffectType::Deflicker => {
+            let stabilize_id = builtin_parameter_id(effect_type, "stabilize");
+            let black_point_id = builtin_parameter_id(effect_type, "black_point");
+            let midpoint_id = builtin_parameter_id(effect_type, "midpoint");
+            let white_point_id = builtin_parameter_id(effect_type, "white_point");
+            let sample_size_id = builtin_parameter_id(effect_type, "sample_size");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let frame = context.frame_context.ok_or_else(|| {
+                    invalid("deflicker requires the sequence frame grid".to_owned())
+                })?;
+                let range = frame.available_range();
+                let in_range =
+                    range.contains(context.time).map_err(|error| invalid(error.to_string()))?;
+                if !in_range {
+                    return Err(invalid(
+                        "deflicker time must lie inside the clip's half-open available range"
+                            .to_owned(),
+                    ));
+                }
+                let reference_offset = range
+                    .start
+                    .checked_sub(context.time)
+                    .map_err(|error| invalid(error.to_string()))?;
+                let history_span = range.duration;
+                let stabilize = match effect.evaluate_parameter(&stabilize_id, context.time) {
+                    Some(PropertyValue::Enum(key)) => crate::DeflickerStabilize::from_key(&key)
+                        .map_err(|error| invalid(error.to_string()))?,
+                    Some(_) => {
+                        return Err(invalid(
+                            "deflicker stabilize must be an enumeration".to_owned(),
+                        ));
+                    }
+                    None => crate::DeflickerStabilize::default(),
+                };
+                let sampling_at =
+                    |time: TimelineTime| -> Result<crate::DeflickerSampling, EffectGraphBuildError> {
+                        let point = |id: &mondrian_core::ParameterId,
+                                     parameter: &'static str,
+                                     fallback: [f32; 2]|
+                         -> Result<[f32; 2], EffectGraphBuildError> {
+                            match effect.evaluate_parameter(id, time) {
+                                Some(PropertyValue::Vec2(point)) => Ok([point.x, point.y]),
+                                Some(_) => Err(invalid(format!(
+                                    "deflicker {parameter} must be a 2D pixel point"
+                                ))),
+                                None => Ok(fallback),
+                            }
+                        };
+                        let sample_size = match effect.evaluate_parameter(&sample_size_id, time) {
+                            Some(PropertyValue::Float(value)) => value,
+                            Some(_) => {
+                                return Err(invalid(
+                                    "deflicker sample_size must be a float".to_owned(),
+                                ));
+                            }
+                            None => crate::DEFLICKER_DEFAULT_SAMPLE_SIZE,
+                        };
+                        crate::DeflickerSampling::new(
+                            point(
+                                &black_point_id,
+                                "black_point",
+                                crate::DEFLICKER_DEFAULT_BLACK_POINT,
+                            )?,
+                            point(
+                                &midpoint_id,
+                                "midpoint",
+                                crate::DEFLICKER_DEFAULT_MIDPOINT,
+                            )?,
+                            point(
+                                &white_point_id,
+                                "white_point",
+                                crate::DEFLICKER_DEFAULT_WHITE_POINT,
+                            )?,
+                            sample_size,
+                        )
+                        .map_err(|error| invalid(error.to_string()))
+                    };
+                let current = sampling_at(context.time)?;
+                let reference = sampling_at(range.start)?;
+                let grade = crate::DeflickerGrade::new(
+                    stabilize,
+                    current,
+                    reference,
+                    reference_offset,
+                    history_span,
+                    context.working_color_space.luminance_coefficients(),
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+                // Always append, even at the first frame where the reference
+                // offset is zero: sampled evaluations must keep identical stage
+                // contracts and later frames must not change the graph shape.
+                graph.append_unary(EffectRenderOp::Deflicker { grade });
+                Ok(())
+            }))
+        }
         EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
         EffectType::SetChannels => Some(set_channels::graph_builder(effect_type)),
         EffectType::AnaglyphStereo => Some(anaglyph_stereo::graph_builder(effect_type)),
@@ -33644,6 +33830,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Shape => "形状",
         EffectType::SolidComposite => "固态层合成",
         EffectType::Denoise => "降噪",
+        EffectType::Deflicker => "去闪烁",
         EffectType::External(_) => "外部效果",
     }
 }
@@ -35103,6 +35290,7 @@ mod tests {
             EffectType::Shape,
             EffectType::SolidComposite,
             EffectType::Denoise,
+            EffectType::Deflicker,
         ]
         .into_iter()
         .map(|effect_type| effect_type.key())

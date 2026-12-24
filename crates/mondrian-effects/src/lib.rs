@@ -1332,3 +1332,6 @@ mod key11_chroma_key_tests;
 
 #[cfg(test)]
 mod col21_white_balance_tests;
+
+#[cfg(test)]
+mod res05_deflicker_tests;

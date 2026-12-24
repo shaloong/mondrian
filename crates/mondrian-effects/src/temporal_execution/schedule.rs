@@ -128,6 +128,7 @@ pub(super) fn temporal_scalar_required_bytes(
                             crate::EffectRenderOp::TemporalFrameBlend { .. }
                                 | crate::EffectRenderOp::TemporalFrameResample { .. }
                                 | crate::EffectRenderOp::TemporalGrain { .. }
+                                | crate::EffectRenderOp::Deflicker { .. }
                         ) {
                             let reads = temporal_program.temporal_reads(*address).ok_or(
                                 EffectTemporalExecutionError::InvalidGraphLiveness {
@@ -141,6 +142,15 @@ pub(super) fn temporal_scalar_required_bytes(
                                     &mut remaining_uses,
                                     &mut working,
                                 )?;
+                            }
+                            // Deflicker assembles its output from a complete
+                            // current/reference pair, so the caller's budget
+                            // model charges the output/assembly plane while the
+                            // reference is still live (current + reference +
+                            // output). The first frame has no reference and
+                            // therefore needs only current + output.
+                            if matches!(op, crate::EffectRenderOp::Deflicker { .. }) {
+                                working.ensure_transient(output_bytes)?;
                             }
                             for _ in reads.values().skip(usize::from(resample)) {
                                 working.release_frame()?;

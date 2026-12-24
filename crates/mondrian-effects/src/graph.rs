@@ -1716,6 +1716,7 @@ impl CompiledEffectGraph {
                         EffectRenderOp::TemporalFrameBlend { .. }
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
+                            | EffectRenderOp::Deflicker { .. }
                     );
                     closed_current &= !matches!(
                         op,
@@ -1723,6 +1724,7 @@ impl CompiledEffectGraph {
                             | EffectRenderOp::TemporalFrameBlend { .. }
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
+                            | EffectRenderOp::Deflicker { .. }
                     ) && raw_render_op_execution_requirements(op).temporal_input
                         == EffectTemporalInputExtent::CURRENT_FRAME;
                 }
@@ -4233,6 +4235,19 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         EffectRenderOp::TemporalGrain { grade } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             temporal_input: grade.temporal_extent(),
+            ..cpu_float
+        },
+        // Deflicker is CPU Float32 only. Its reference is an exact past instant
+        // inside the owner's history span, so the declared temporal extent is
+        // finite, closed and past-only; the full-frame statistics need the
+        // complete raster rather than a spatial ROI.
+        EffectRenderOp::Deflicker { grade } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            temporal_input: EffectTemporalInputExtent {
+                past: crate::EffectTemporalSpan::Finite(grade.history_span()),
+                future: crate::EffectTemporalSpan::None,
+            },
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
         EffectRenderOp::TemporalFrameResample { first, following, .. } => {

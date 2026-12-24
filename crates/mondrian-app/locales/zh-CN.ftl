@@ -5539,6 +5539,17 @@ inspector-vignette-legacy = 旧版暗角
 inspector-vignette-use-controlled-help = 此节点仍使用原始的强度和羽化控件。
 inspector-vignette-use-controlled = 改用受控暗角
 
+effect-deflicker = 去闪烁
+parameter-group-deflicker = 去闪烁
+parameter-mondrian-effect-builtin-deflicker-stabilize-label = 稳定
+parameter-mondrian-effect-builtin-deflicker-black-point-label = 黑场
+parameter-mondrian-effect-builtin-deflicker-midpoint-label = 中点
+parameter-mondrian-effect-builtin-deflicker-white-point-label = 白场
+parameter-mondrian-effect-builtin-deflicker-sample-size-label = 样本大小
+parameter-builtin-deflicker-stabilize-brightness = 亮度
+parameter-builtin-deflicker-stabilize-levels = 色阶
+parameter-builtin-deflicker-stabilize-curves = 曲线
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 瞬时平滑（秒）

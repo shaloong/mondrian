@@ -35,6 +35,9 @@ pub(super) enum TemporalReads {
         first: TemporalValueAddress,
         following: Option<TemporalValueAddress>,
     },
+    /// One exact reference instant, or `None` on the first frame where the
+    /// reference offset is zero and the operation is a bit-identical identity.
+    Reference(Option<TemporalValueAddress>),
 }
 
 impl TemporalReads {
@@ -43,6 +46,7 @@ impl TemporalReads {
             Self::Blend(sample) => [Some(sample), None],
             Self::Neighbors(neighbors) => neighbors,
             Self::Resample { first, following } => [Some(first), following],
+            Self::Reference(reference) => [reference, None],
         }
         .into_iter()
         .flatten()
@@ -91,7 +95,9 @@ impl PreparedTemporalValueProgram {
     ) -> Option<TemporalValueAddress> {
         match self.temporal_reads(address)? {
             TemporalReads::Blend(sample) => Some(sample),
-            TemporalReads::Neighbors(_) | TemporalReads::Resample { .. } => None,
+            TemporalReads::Neighbors(_)
+            | TemporalReads::Resample { .. }
+            | TemporalReads::Reference(_) => None,
         }
     }
 
@@ -360,6 +366,20 @@ impl TemporalProgramBuilder<'_> {
                             }
                         }
                         Some(TemporalReads::Neighbors(neighbors))
+                    }
+                    crate::EffectRenderOp::Deflicker { grade } => {
+                        let stage = self.temporal_owner_stage(context, node_id, input)?;
+                        let reference = if grade.reference_offset().is_zero() {
+                            None
+                        } else {
+                            Some(self.visit_sample(
+                                context,
+                                stage,
+                                input,
+                                grade.reference_offset(),
+                            )?)
+                        };
+                        Some(TemporalReads::Reference(reference))
                     }
                     _ => None,
                 };
@@ -638,6 +658,12 @@ fn fingerprint_program(
                 hash_address(&mut hasher, *first);
                 if let Some(following) = following {
                     hash_address(&mut hasher, *following);
+                }
+            }
+            Some(TemporalReads::Reference(reference)) => {
+                hasher.update([4, u8::from(reference.is_some())]);
+                if let Some(reference) = reference {
+                    hash_address(&mut hasher, *reference);
                 }
             }
         }

@@ -323,6 +323,56 @@ fn col21_white_balance_localization_covers_workbook_controls() {
     assert_eq!(en.parameter_group_text(address, "白平衡"), "White balance");
 }
 
+#[test]
+fn res05_deflicker_localization_covers_workbook_controls_and_options() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    assert_eq!(zh.text("effect-deflicker"), "去闪烁");
+    assert_eq!(en.text("effect-deflicker"), "Deflicker");
+    for (key, zh_value, en_value) in [
+        ("stabilize", "稳定", "Stabilize"),
+        ("black-point", "黑场", "Black Point"),
+        ("midpoint", "中点", "Midpoint"),
+        ("white-point", "白场", "White Point"),
+        ("sample-size", "样本大小", "Sample Size"),
+    ] {
+        let id = format!("parameter-mondrian-effect-builtin-deflicker-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+    }
+    for (key, zh_value, en_value) in [
+        ("brightness", "亮度", "Brightness"),
+        ("levels", "色阶", "Levels"),
+        ("curves", "曲线", "Curves"),
+    ] {
+        let id = format!("parameter-builtin-deflicker-stabilize-{key}");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+    }
+    // The stabilize menu uses the builtin option address family and resolves
+    // through the same parameter presentation path as the labels.
+    assert_eq!(
+        en.parameter_text("builtin.deflicker.stabilize.levels", "fallback"),
+        "Levels"
+    );
+    assert_eq!(
+        zh.parameter_text("builtin.deflicker.stabilize.curves", "fallback"),
+        "曲线"
+    );
+    let address = "mondrian.effect.builtin.deflicker.stabilize";
+    assert_eq!(zh.parameter_group_text(address, "去闪烁"), "去闪烁");
+    assert_eq!(en.parameter_group_text(address, "去闪烁"), "Deflicker");
+}
+
 /// Machine-local choice; System resolves once when constructing a UI model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppUiLocalePreference {
@@ -424,6 +474,7 @@ impl Localizer {
             || address.starts_with("mondrian.effect.stroke.paint_style.")
             || address.starts_with("builtin.lut_3d.")
             || address.starts_with("builtin.basic_correction.")
+            || address.starts_with("builtin.deflicker.")
             || address.starts_with("mondrian.effect.vegas.")
         {
             let message_id = format!("parameter-{}", address.replace(['.', '_'], "-"));
@@ -807,6 +858,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "立体 3D" => Some("parameter-group-anaglyph-stereo"),
         "色调均化" => Some("parameter-group-equalize"),
         "自动校正" => Some("parameter-group-auto-correct"),
+        "去闪烁" => Some("parameter-group-deflicker"),
         "油漆桶" => Some("parameter-group-paint-bucket"),
         _ => None,
     }
@@ -2067,8 +2119,9 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 186);
+        assert_eq!(universe.len(), 187);
         assert!(universe.contains("builtin.auto_correct"));
+        assert!(universe.contains("builtin.deflicker"));
         assert!(universe.contains("builtin.paint_bucket"));
         assert!(universe.contains("builtin.pixel_polly"));
         assert!(universe.contains("builtin.plasma"));

@@ -35,6 +35,17 @@ struct AuxiliaryEvaluation {
     unavailable: Arc<[mondrian_core::VisualSourceReference]>,
 }
 
+/// Canonical instant used for the prepared zero-time proof.
+///
+/// A frame-context effect may require its authored time to lie inside the
+/// clip's half-open owner range. The first valid instant is then the owner
+/// start rather than `TimelineTime::ZERO`; frame-less programs keep zero.
+fn zero_evaluation_time(frame_context: Option<EffectFrameContext>) -> TimelineTime {
+    frame_context.map_or(TimelineTime::ZERO, |context| {
+        context.available_range().start
+    })
+}
+
 #[cfg(test)]
 #[path = "prepared_input_tests.rs"]
 mod input_tests;
@@ -291,7 +302,7 @@ impl PreparedEffectStack {
             &instances,
             working_color_space,
             frame_context,
-            TimelineTime::ZERO,
+            zero_evaluation_time(frame_context),
             masks,
             &AuxiliaryEvaluation { preview: auxiliary_preview, ..Default::default() },
         )?;
@@ -330,7 +341,7 @@ impl PreparedEffectStack {
         &self,
         time: TimelineTime,
     ) -> Result<EffectRenderGraph, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.frame_context) {
             return Ok((*self.zero_graph).clone());
         }
         Ok(evaluate_instances(
@@ -352,7 +363,7 @@ impl PreparedEffectStack {
         time: TimelineTime,
         unavailable: &[mondrian_core::VisualSourceReference],
     ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO && unavailable.is_empty() {
+        if time == zero_evaluation_time(self.frame_context) && unavailable.is_empty() {
             return Ok(EvaluatedEffectGraph {
                 graph: (*self.zero_graph).clone(),
                 stage_bindings: Arc::clone(&self.zero_stage_bindings),
@@ -1009,6 +1020,19 @@ fn specialize_builtin_definition(
         },
         crate::EffectType::Denoise => EffectExecutionContract {
             temporal_input: crate::effect::denoise::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::Deflicker => EffectExecutionContract {
+            // The static Definition keeps an unbounded floor, while each
+            // authored instance declares the owner's exact past-only span that
+            // covers its first-frame reference. Without a frame grid there is
+            // no finite span and the builder already fails closed.
+            temporal_input: frame_context.map_or(EffectTemporalInputExtent::UNBOUNDED, |frame| {
+                EffectTemporalInputExtent {
+                    past: crate::EffectTemporalSpan::Finite(frame.available_range().duration),
+                    future: crate::EffectTemporalSpan::None,
+                }
+            }),
             ..contract
         },
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
@@ -2172,7 +2196,7 @@ impl PreparedEffectProgram {
             &stack,
             &masks,
             &grade_after,
-            TimelineTime::ZERO,
+            zero_evaluation_time(frame_context),
             &[],
         );
         let zero_evaluation = zero_evaluation?;
@@ -2255,7 +2279,7 @@ impl PreparedEffectProgram {
         &self,
         time: TimelineTime,
     ) -> Result<Arc<CompiledEffectGraph>, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.inner.stack.frame_context) {
             return Ok(Arc::clone(&self.inner.zero_compiled));
         }
         let mut evaluation = evaluate_effect_pipeline(
@@ -2295,7 +2319,7 @@ impl PreparedEffectProgram {
         time: TimelineTime,
         session: &mut EffectExecutionSession,
     ) -> Result<Arc<CompiledEffectGraph>, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.inner.stack.frame_context) {
             return Ok(Arc::clone(&self.inner.zero_compiled));
         }
         let mut evaluation = evaluate_effect_pipeline(
@@ -2387,7 +2411,7 @@ impl PreparedEffectProgram {
             &self.inner.stack,
             &self.inner.masks,
             &self.inner.grade_after,
-            TimelineTime::ZERO,
+            zero_evaluation_time(self.inner.stack.frame_context),
             &sources,
         )?;
         // A changed source context changes Definition entering values. Seal a

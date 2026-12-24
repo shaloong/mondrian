@@ -2895,6 +2895,20 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                 };
                                 self.temporal_grain(input, neighbors, grade, control)?
                             }
+                            crate::EffectRenderOp::Deflicker { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let Some(program::TemporalReads::Reference(reference)) =
+                                    self.temporal_program.temporal_reads(address)
+                                else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "deflicker value has no planned reference read",
+                                        },
+                                    );
+                                };
+                                self.temporal_deflicker(input, reference, grade, control)?
+                            }
                             crate::EffectRenderOp::VectorBlur { grade } => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -3736,6 +3750,62 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         Ok(current)
     }
 
+    /// Apply first-frame colour stabilisation to the complete current raster.
+    ///
+    /// The reference frame is the exact `start` instant frozen by the value
+    /// program. The first frame has no reference read (`None`) and the kernel's
+    /// zero offset makes it a bit-identical identity without a second frame.
+    /// The kernel polls cancellation before its commit sweep, so a checkpoint
+    /// error never publishes a partially adjusted output.
+    fn temporal_deflicker(
+        &mut self,
+        input: TemporalValueAddress,
+        reference: Option<TemporalValueAddress>,
+        grade: crate::DeflickerGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let mut current = self.take_value(input)?;
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "deflicker requires the complete input raster",
+            });
+        }
+        let reference = match reference {
+            Some(address) => {
+                let pixels = self.take_value(address)?;
+                if pixels.len() != current.len() {
+                    return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                        reason: "deflicker input frames do not have equal pixel counts",
+                    });
+                }
+                Some(pixels)
+            }
+            None => None,
+        };
+        let width = self.raster_region.frame_width() as usize;
+        let height = self.raster_region.frame_height() as usize;
+        match crate::apply_deflicker_f32_controlled(
+            &mut current,
+            reference.as_deref(),
+            width,
+            height,
+            &grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        ) {
+            Ok(_) => {}
+            Err(crate::DeflickerControlledError::Checkpoint(error)) => return Err(error),
+            Err(crate::DeflickerControlledError::ExtentMismatch { .. }) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "deflicker raster extent does not match the full input grid",
+                });
+            }
+        }
+        if reference.is_some() {
+            self.working.release_frame()?;
+        }
+        Ok(current)
+    }
+
     fn take_value(
         &mut self,
         address: TemporalValueAddress,
@@ -4318,6 +4388,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::TemporalFrameBlend { .. } => "temporal_frame_blend",
         crate::EffectRenderOp::TemporalFrameResample { .. } => "temporal_frame_resample",
         crate::EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
+        crate::EffectRenderOp::Deflicker { .. } => "deflicker",
         crate::EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
         crate::EffectRenderOp::Lut3D { .. } => "lut3d",
         crate::EffectRenderOp::ColorProfileConverter { .. } => "color_profile_converter",
