@@ -2416,6 +2416,9 @@ fn effects_author_coverage() -> bool {
         // The circle is another generator: it authors coverage from the signed
         // distance to the radius, so a transparent source pixel must not skip it.
         if (effect.header.x == 38u) { return true; }
+        // The v2 circle/ellipse generator authors coverage from the homothetic
+        // ellipse field just like kind 38 does for the circle.
+        if (effect.header.x == 64u) { return true; }
         // The fill is the last generator: its coverage comes from the inset
         // feather ramp, so a transparent source pixel must not skip it either.
         if (effect.header.x == 39u) { return true; }
@@ -4668,6 +4671,112 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 coverage = 0.5 + 0.5 * clamp(-signed_distance / inside_width, 0.0, 1.0);
             } else {
                 coverage = 0.5 * (1.0 - clamp(signed_distance / outside_width, 0.0, 1.0));
+            }
+            if (effect.header.w != 0u) {
+                coverage = 1.0 - coverage;
+            }
+            let alpha = coverage * clamp(effect.color.w, 0.0, 1.0);
+            pixel = blend_straight_alpha(
+                pixel,
+                vec4<f32>(effect.color.xyz, alpha),
+                1.0,
+                effect.header.y,
+                index,
+            );
+        } else if (effect.header.x == 64u) {
+            // `CircleEllipseV2Grade`: params is [centre.x, centre.y, radius,
+            // radius_y], colour is [rgb, opacity] and extra0 is [context_slider,
+            // feather_outer, feather_inner, 0]. header.y selects the blend mode,
+            // header.z the five-mode Edge menu and header.w inverts the coverage.
+            // This mirrors the CPU kernel in circle_ellipse_v2.rs: q is the
+            // normalized radial coordinate, q_out/q_in are the two homothetic
+            // levels selected by the mode, and `p * (q - q_level)` is the signed
+            // distance along the centre ray. Circle (a == b) uses the v1
+            // arithmetic so a default v2 node is bit-identical to a legacy
+            // default circle.
+            let centre = floor(max(position, vec2<f32>(0.0))) + vec2<f32>(0.5);
+            let dx = centre.x - effect.params.x;
+            let dy = centre.y - effect.params.y;
+            let rho = sqrt(dx * dx + dy * dy);
+            let a = abs(effect.params.z);
+            let b = abs(effect.params.w);
+            let c = effect.extra0.x;
+            let mode = effect.header.z;
+            let both_zero = a == 0.0 && b == 0.0;
+            let one_zero = a != b && (a == 0.0 || b == 0.0);
+            var empty = false;
+            var q_out = 1.0;
+            var q_in = 0.0;
+            if (mode == 0u) {
+                empty = one_zero;
+            } else if (mode == 1u) {
+                empty = both_zero || one_zero || c >= a;
+                if (!empty && c > 0.0) { q_in = c / a; }
+            } else if (mode == 2u) {
+                empty = both_zero || one_zero || c <= 0.0;
+                if (!empty) {
+                    q_out = 1.0 + c / (2.0 * a);
+                    q_in = max(1.0 - c / (2.0 * a), 0.0);
+                }
+            } else {
+                empty = both_zero || one_zero || c <= 0.0;
+                if (!empty) {
+                    q_out = 1.0 + c / 200.0;
+                    q_in = max(1.0 - c / 200.0, 0.0);
+                }
+            }
+            var feather_outer = effect.extra0.y;
+            var feather_inner = effect.extra0.z;
+            if (mode == 4u) {
+                feather_outer = feather_outer * a / 100.0;
+                feather_inner = feather_inner * a / 100.0;
+            }
+            let inside_width = max(feather_inner, 0.5);
+            let outside_width = max(feather_outer, 0.5);
+            var coverage = 0.0;
+            if (!empty) {
+                var signed_distance = 0.0;
+                if (a == b) {
+                    let r_out = q_out * a;
+                    let r_in = q_in * a;
+                    if (rho > 0.0) {
+                        let s_out = rho - r_out;
+                        if (q_in > 0.0) {
+                            signed_distance = max(s_out, -(rho - r_in));
+                        } else {
+                            signed_distance = s_out;
+                        }
+                    } else if (q_in > 0.0) {
+                        signed_distance = q_in * a;
+                    } else {
+                        signed_distance = -q_out * a;
+                    }
+                } else {
+                    let qx = dx / a;
+                    let qy = dy / b;
+                    let q = sqrt(qx * qx + qy * qy);
+                    if (rho > 0.0) {
+                        let p = rho / q;
+                        let s_out = p * (q - q_out);
+                        if (q_in > 0.0) {
+                            signed_distance = max(s_out, -p * (q - q_in));
+                        } else {
+                            signed_distance = s_out;
+                        }
+                    } else {
+                        let m = min(a, b);
+                        if (q_in > 0.0) {
+                            signed_distance = q_in * m;
+                        } else {
+                            signed_distance = -q_out * m;
+                        }
+                    }
+                }
+                if (signed_distance <= 0.0) {
+                    coverage = 0.5 + 0.5 * clamp(-signed_distance / inside_width, 0.0, 1.0);
+                } else {
+                    coverage = 0.5 * (1.0 - clamp(signed_distance / outside_width, 0.0, 1.0));
+                }
             }
             if (effect.header.w != 0u) {
                 coverage = 1.0 - coverage;
@@ -10249,6 +10358,23 @@ fn effect_uniforms_for_ops(
                 let (params, color, extra0, extra1) = grade.gpu_controls();
                 GpuEffectUniform {
                     header: [38, grade.blend_mode_index(), 0, u32::from(grade.invert())],
+                    params,
+                    color,
+                    extra0,
+                    extra1,
+                    extra2: [0.0; 4],
+                    extra3: [0.0; 4],
+                }
+            }
+            EffectGpuPointOp::CircleEllipseV2 { grade } => {
+                let (params, color, extra0, extra1) = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [
+                        64,
+                        grade.blend_mode_index(),
+                        grade.edge_mode_index(),
+                        u32::from(grade.invert()),
+                    ],
                     params,
                     color,
                     extra0,
@@ -18453,6 +18579,391 @@ mod tests {
             report.within_budget,
             "GPU circle coverage budget exceeded: {report:#?}"
         );
+    }
+
+    /// Renders one v2 circle-ellipse point op on the CPU reference and the fused
+    /// GPU pass, and returns both frames.
+    ///
+    /// Every transparent-base caller pins a zero-coverage input pixel: the
+    /// generator has to paint it, which only happens because
+    /// `effects_author_coverage` answers true for kind 64.
+    fn circle_ellipse_v2_parity_pixels(
+        context: &crate::GpuContext,
+        width: u32,
+        height: u32,
+        data: &[[f32; 4]],
+        grade: mondrian_effects::CircleEllipseV2Grade,
+    ) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
+            lower_effect_graph_to_gpu_plan, EffectGraphBuilderState, EffectRenderOp,
+        };
+
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width,
+            height,
+            color_space: WorkingColorSpace::LinearRec709,
+            data: data.to_vec(),
+        });
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::CircleEllipseV2 { grade });
+        let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
+        let plan = lower_effect_graph_to_gpu_plan(&graph).expect("supported v2 point effect");
+        assert_eq!(plan.operations().len(), 1);
+        let expected = apply_compiled_effect_graph_rgba_f32(
+            mondrian_effects::EffectFloatFrameView::new(
+                mondrian_effects::EffectFrameExtent::new(width, height),
+                mondrian_effects::EffectValueFormat::new(
+                    mondrian_effects::EffectWorkingPrecision::Float32,
+                    mondrian_effects::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                &frame.rgba_f32().data,
+            ),
+            &graph,
+            0,
+        )
+        .expect("CPU float reference");
+        let layer = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::CpuFrame(&frame),
+            opacity: 1.0,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_plan: Some(&plan),
+            frame_seed: 0,
+        };
+        let (actual, diagnostics) = readback_test_composite_with_diagnostics(
+            context,
+            &[layer],
+            width,
+            height,
+            WorkingColorSpace::LinearRec709,
+        );
+        assert_eq!(diagnostics.execution.fused_point_operations, 1);
+        (expected.pixels().to_vec(), actual)
+    }
+
+    #[test]
+    fn gpu_effect_uniforms_carry_circle_ellipse_v2_controls() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan, CircleEllipseEdgeMode,
+            CircleEllipseV2Grade, EffectGraphBuilderState, EffectRenderOp,
+        };
+
+        let grade = CircleEllipseV2Grade::new(
+            [30.5, 20.5],
+            25.0,
+            12.5,
+            CircleEllipseEdgeMode::ThicknessFeatherRadius,
+            15.0,
+            8.0,
+            4.0,
+            true,
+            [0.9, 0.6, 0.3],
+            60.0,
+            BlendMode::Multiply,
+        )
+        .expect("valid v2 grade");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::CircleEllipseV2 { grade });
+        let graph = compile_reference_render_graph(builder.finish()).expect("v2 graph");
+        let plan = lower_effect_graph_to_gpu_plan(&graph).expect("v2 GPU plan");
+        assert_eq!(plan.operations().len(), 1);
+        let uniforms = effect_uniforms(Some(&plan), None).expect("v2 uniforms");
+        // Kind 64 in header.x, blend mode in header.y, Edge mode in header.z
+        // and invert in header.w.
+        assert_eq!(
+            uniforms[0].header,
+            [64, grade.blend_mode_index(), grade.edge_mode_index(), 1]
+        );
+        assert_eq!(uniforms[0].header[2], 4);
+        // params = [centre.x, centre.y, radius, radius_y].
+        assert_eq!(uniforms[0].params, [30.5, 20.5, 25.0, 12.5]);
+        // colour = [rgb, opacity fraction].
+        assert_eq!(uniforms[0].color, [0.9, 0.6, 0.3, 0.6]);
+        // extra0 = [context_slider, feather_outer, feather_inner, 0].
+        assert_eq!(uniforms[0].extra0, [15.0, 8.0, 4.0, 0.0]);
+        assert_eq!(uniforms[0].extra1, [0.0; 4]);
+        assert_eq!(uniforms[0].extra2, [0.0; 4]);
+        assert_eq!(uniforms[0].extra3, [0.0; 4]);
+        assert_eq!(uniforms[1].header[0], 0);
+
+        // Default 10 px Contextual Slider is canonicalised to zero in `none`
+        // before it reaches the uniform.
+        let default = CircleEllipseV2Grade::new(
+            [128.0, 128.0],
+            75.0,
+            75.0,
+            CircleEllipseEdgeMode::None,
+            10.0,
+            0.0,
+            0.0,
+            false,
+            [1.0, 1.0, 1.0],
+            100.0,
+            BlendMode::Normal,
+        )
+        .expect("valid default v2 grade");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::CircleEllipseV2 { grade: default });
+        let graph = compile_reference_render_graph(builder.finish()).expect("default graph");
+        let plan = lower_effect_graph_to_gpu_plan(&graph).expect("default GPU plan");
+        let uniforms = effect_uniforms(Some(&plan), None).expect("default uniforms");
+        assert_eq!(uniforms[0].header, [64, 0, 0, 0]);
+        assert_eq!(uniforms[0].params, [128.0, 128.0, 75.0, 75.0]);
+        assert_eq!(uniforms[0].color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(uniforms[0].extra0, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(uniforms[0].extra1, [0.0; 4]);
+    }
+
+    #[tokio::test]
+    async fn gpu_circle_ellipse_v2_matches_the_cpu_kernel_across_modes() {
+        use crate::color_accuracy::{
+            compare_linear_rgba, LinearAccuracyBudget, LinearRgbaAccuracyBudget,
+        };
+        use mondrian_effects::{CircleEllipseEdgeMode, CircleEllipseV2Grade};
+
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping GPU circle ellipse v2 parity test: no GPU adapter available");
+            return;
+        };
+        eprintln!(
+            "GPU circle ellipse v2 parity adapter: {:?}",
+            context.adapter.get_info()
+        );
+        let budget = LinearRgbaAccuracyBudget {
+            rgb: LinearAccuracyBudget::finite(1.0e-4, 1.0e-4, 1.0e-4),
+            alpha: LinearAccuracyBudget::finite(1.0e-4, 1.0e-4, 1.0e-4),
+        };
+
+        let width = 64_u32;
+        let height = 48_u32;
+        let pixel_count = (width * height) as usize;
+        let transparent = vec![[0.0_f32; 4]; pixel_count];
+        let mut half = Vec::with_capacity(pixel_count);
+        for row in 0..height {
+            for column in 0..width {
+                let u = column as f32 / (width - 1) as f32;
+                let v = row as f32 / (height - 1) as f32;
+                half.push([0.2 + 0.3 * u, 0.3 + 0.2 * v, 0.4, 0.5]);
+            }
+        }
+        let default_width = 260_u32;
+        let default_height = 260_u32;
+        let default_transparent = vec![[0.0_f32; 4]; (default_width * default_height) as usize];
+
+        type GradeBuilder = fn(
+            [f32; 2],
+            f32,
+            f32,
+            CircleEllipseEdgeMode,
+            f32,
+            f32,
+            f32,
+            bool,
+            [f32; 3],
+            f32,
+            BlendMode,
+        ) -> CircleEllipseV2Grade;
+        let grade: GradeBuilder = |center, a, b, mode, c, fo, fi, invert, color, opacity, blend| {
+            CircleEllipseV2Grade::new(center, a, b, mode, c, fo, fi, invert, color, opacity, blend)
+                .expect("valid v2 grade")
+        };
+        type V2ParityCase<'a> = (&'a str, u32, u32, &'a [[f32; 4]], CircleEllipseV2Grade);
+        let cases: Vec<V2ParityCase<'_>> = vec![
+            (
+                "default circle",
+                default_width,
+                default_height,
+                &default_transparent,
+                grade(
+                    [128.0, 128.0],
+                    75.0,
+                    75.0,
+                    CircleEllipseEdgeMode::None,
+                    10.0,
+                    0.0,
+                    0.0,
+                    false,
+                    [1.0, 1.0, 1.0],
+                    100.0,
+                    BlendMode::Normal,
+                ),
+            ),
+            (
+                "solid ellipse on transparent base",
+                width,
+                height,
+                &transparent,
+                grade(
+                    [32.5, 24.5],
+                    20.0,
+                    12.0,
+                    CircleEllipseEdgeMode::None,
+                    0.0,
+                    0.0,
+                    0.0,
+                    false,
+                    [0.9, 0.6, 0.3],
+                    80.0,
+                    BlendMode::Normal,
+                ),
+            ),
+            (
+                "edge radius ring",
+                width,
+                height,
+                &transparent,
+                grade(
+                    [24.5, 20.5],
+                    18.0,
+                    12.0,
+                    CircleEllipseEdgeMode::EdgeRadius,
+                    6.0,
+                    0.0,
+                    0.0,
+                    false,
+                    [0.3, 0.8, 0.5],
+                    100.0,
+                    BlendMode::Normal,
+                ),
+            ),
+            (
+                "thickness ring",
+                width,
+                height,
+                &transparent,
+                grade(
+                    [32.5, 24.5],
+                    20.0,
+                    12.0,
+                    CircleEllipseEdgeMode::Thickness,
+                    6.0,
+                    0.0,
+                    0.0,
+                    false,
+                    [0.8, 0.5, 0.2],
+                    90.0,
+                    BlendMode::Normal,
+                ),
+            ),
+            (
+                "thickness radius ring",
+                width,
+                height,
+                &transparent,
+                grade(
+                    [32.5, 24.5],
+                    20.0,
+                    12.0,
+                    CircleEllipseEdgeMode::ThicknessRadius,
+                    20.0,
+                    0.0,
+                    0.0,
+                    false,
+                    [0.2, 0.6, 0.9],
+                    100.0,
+                    BlendMode::Normal,
+                ),
+            ),
+            (
+                "thickness feather radius on half-transparent multiply",
+                width,
+                height,
+                &half,
+                grade(
+                    [32.5, 24.5],
+                    20.0,
+                    12.0,
+                    CircleEllipseEdgeMode::ThicknessFeatherRadius,
+                    20.0,
+                    25.0,
+                    15.0,
+                    false,
+                    [0.9, 0.6, 0.3],
+                    65.0,
+                    BlendMode::Multiply,
+                ),
+            ),
+            (
+                "feather invert screen on half-transparent base",
+                width,
+                height,
+                &half,
+                grade(
+                    [32.5, 24.5],
+                    20.0,
+                    12.0,
+                    CircleEllipseEdgeMode::None,
+                    0.0,
+                    5.0,
+                    3.0,
+                    true,
+                    [0.2, 0.7, 0.9],
+                    70.0,
+                    BlendMode::Screen,
+                ),
+            ),
+            (
+                "inverted degenerate ellipse fills a transparent layer",
+                width,
+                height,
+                &transparent,
+                grade(
+                    [32.5, 24.5],
+                    20.0,
+                    0.0,
+                    CircleEllipseEdgeMode::None,
+                    0.0,
+                    0.0,
+                    0.0,
+                    true,
+                    [0.3, 0.5, 0.7],
+                    100.0,
+                    BlendMode::Normal,
+                ),
+            ),
+            (
+                "both-zero soft dot on transparent base",
+                width,
+                height,
+                &transparent,
+                grade(
+                    [8.5, 8.5],
+                    0.0,
+                    0.0,
+                    CircleEllipseEdgeMode::None,
+                    0.0,
+                    0.0,
+                    0.0,
+                    false,
+                    [1.0, 1.0, 1.0],
+                    100.0,
+                    BlendMode::Normal,
+                ),
+            ),
+        ];
+
+        for (label, case_width, case_height, data, grade) in cases {
+            let (expected_pixels, actual) =
+                circle_ellipse_v2_parity_pixels(&context, case_width, case_height, data, grade);
+            // Every case paints at least one pixel, so a transparent source
+            // would come back empty if kind 64 were missing from
+            // `effects_author_coverage`.
+            assert!(
+                actual.iter().any(|pixel| *pixel != [0.0; 4]),
+                "{label}: GPU frame came back empty"
+            );
+            let report = compare_linear_rgba(&expected_pixels, &actual, budget)
+                .unwrap_or_else(|error| panic!("{label}: incomparable frames: {error:?}"));
+            assert!(
+                report.within_budget,
+                "{label}: GPU circle ellipse v2 accuracy budget exceeded: {report:#?}"
+            );
+        }
     }
 
     fn fill_parity_pixels(
