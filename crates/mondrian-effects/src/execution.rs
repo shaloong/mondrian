@@ -3591,6 +3591,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::TemporalFrameResample { .. } => "temporal_frame_resample",
         EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
         EffectRenderOp::Deflicker { .. } => "deflicker",
+        EffectRenderOp::SimpleWireRemoval { .. } => "simple_wire_removal",
         EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
         EffectRenderOp::Lut3D { .. } => "lut3d",
         EffectRenderOp::ColorProfileConverter { .. } => "color_profile_converter",

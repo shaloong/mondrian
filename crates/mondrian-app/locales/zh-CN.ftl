@@ -5550,6 +5550,22 @@ parameter-builtin-deflicker-stabilize-brightness = 亮度
 parameter-builtin-deflicker-stabilize-levels = 色阶
 parameter-builtin-deflicker-stabilize-curves = 曲线
 
+effect-simple-wire-removal = 简易祛线
+parameter-group-simple-wire-removal = 简易祛线
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-x-label = 起点 A X
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-y-label = 起点 A Y
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-x-label = 终点 B X
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-y-label = 终点 B Y
+parameter-mondrian-effect-builtin-simple-wire-removal-removal-style-label = 移除样式
+parameter-mondrian-effect-builtin-simple-wire-removal-thickness-label = 厚度
+parameter-mondrian-effect-builtin-simple-wire-removal-slope-label = 斜率
+parameter-mondrian-effect-builtin-simple-wire-removal-mirror-blend-label = 镜像混合（仅置换类）
+parameter-mondrian-effect-builtin-simple-wire-removal-frame-offset-label = 帧偏移（仅帧偏移样式）
+parameter-mondrian-effect-simple-wire-removal-removal-style-fade = 渐隐
+parameter-mondrian-effect-simple-wire-removal-removal-style-frame-offset = 帧偏移
+parameter-mondrian-effect-simple-wire-removal-removal-style-displace = 置换
+parameter-mondrian-effect-simple-wire-removal-removal-style-displace-horizontal = 水平置换
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 瞬时平滑（秒）

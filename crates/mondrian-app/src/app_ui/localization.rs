@@ -373,6 +373,73 @@ fn res05_deflicker_localization_covers_workbook_controls_and_options() {
     assert_eq!(en.parameter_group_text(address, "去闪烁"), "Deflicker");
 }
 
+#[test]
+fn res07_simple_wire_removal_localization_covers_controls_and_options() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    assert_eq!(zh.text("effect-simple-wire-removal"), "简易祛线");
+    assert_eq!(en.text("effect-simple-wire-removal"), "Simple Wire Removal");
+    for (key, zh_value, en_value) in [
+        ("point-a-x", "起点 A X", "Point A X"),
+        ("point-a-y", "起点 A Y", "Point A Y"),
+        ("point-b-x", "终点 B X", "Point B X"),
+        ("point-b-y", "终点 B Y", "Point B Y"),
+        ("removal-style", "移除样式", "Removal Style"),
+        ("thickness", "厚度", "Thickness"),
+        ("slope", "斜率", "Slope"),
+        (
+            "mirror-blend",
+            "镜像混合（仅置换类）",
+            "Mirror Blend (Displace only)",
+        ),
+        (
+            "frame-offset",
+            "帧偏移（仅帧偏移样式）",
+            "Frame Offset (Frame Offset style only)",
+        ),
+    ] {
+        let id = format!("parameter-mondrian-effect-builtin-simple-wire-removal-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+    }
+    for (key, zh_value, en_value) in [
+        ("fade", "渐隐", "Fade"),
+        ("frame-offset", "帧偏移", "Frame Offset"),
+        ("displace", "置换", "Displace"),
+        ("displace-horizontal", "水平置换", "Displace Horizontal"),
+    ] {
+        let id = format!("parameter-mondrian-effect-simple-wire-removal-removal-style-{key}");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        let address = format!("mondrian.effect.simple_wire_removal.removal_style.{key}");
+        assert_eq!(
+            zh.parameter_text(&address, "fallback"),
+            zh_value,
+            "zh address {id}"
+        );
+        assert_eq!(
+            en.parameter_text(&address, "fallback"),
+            en_value,
+            "en address {id}"
+        );
+    }
+    let address = "mondrian.effect.builtin.simple_wire_removal.thickness";
+    assert_eq!(zh.parameter_group_text(address, "简易祛线"), "简易祛线");
+    assert_eq!(
+        en.parameter_group_text(address, "简易祛线"),
+        "Simple Wire Removal"
+    );
+}
+
 /// Machine-local choice; System resolves once when constructing a UI model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppUiLocalePreference {
@@ -475,6 +542,7 @@ impl Localizer {
             || address.starts_with("builtin.lut_3d.")
             || address.starts_with("builtin.basic_correction.")
             || address.starts_with("builtin.deflicker.")
+            || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
         {
             let message_id = format!("parameter-{}", address.replace(['.', '_'], "-"));
@@ -859,6 +927,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "色调均化" => Some("parameter-group-equalize"),
         "自动校正" => Some("parameter-group-auto-correct"),
         "去闪烁" => Some("parameter-group-deflicker"),
+        "简易祛线" => Some("parameter-group-simple-wire-removal"),
         "油漆桶" => Some("parameter-group-paint-bucket"),
         _ => None,
     }
@@ -2119,9 +2188,10 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 187);
+        assert_eq!(universe.len(), 188);
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.deflicker"));
+        assert!(universe.contains("builtin.simple_wire_removal"));
         assert!(universe.contains("builtin.paint_bucket"));
         assert!(universe.contains("builtin.pixel_polly"));
         assert!(universe.contains("builtin.plasma"));

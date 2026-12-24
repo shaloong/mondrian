@@ -38,6 +38,10 @@ pub(super) enum TemporalReads {
     /// One exact reference instant, or `None` on the first frame where the
     /// reference offset is zero and the operation is a bit-identical identity.
     Reference(Option<TemporalValueAddress>),
+    /// One exact Frame Offset sample address of the stage-entering value. A
+    /// zero shift still records the current-input address so the temporal
+    /// contract always owns a node and the executor consumes both uses.
+    FrameOffsetSample(TemporalValueAddress),
 }
 
 impl TemporalReads {
@@ -47,6 +51,7 @@ impl TemporalReads {
             Self::Neighbors(neighbors) => neighbors,
             Self::Resample { first, following } => [Some(first), following],
             Self::Reference(reference) => [reference, None],
+            Self::FrameOffsetSample(sample) => [Some(sample), None],
         }
         .into_iter()
         .flatten()
@@ -97,7 +102,8 @@ impl PreparedTemporalValueProgram {
             TemporalReads::Blend(sample) => Some(sample),
             TemporalReads::Neighbors(_)
             | TemporalReads::Resample { .. }
-            | TemporalReads::Reference(_) => None,
+            | TemporalReads::Reference(_)
+            | TemporalReads::FrameOffsetSample(_) => None,
         }
     }
 
@@ -380,6 +386,22 @@ impl TemporalProgramBuilder<'_> {
                             )?)
                         };
                         Some(TemporalReads::Reference(reference))
+                    }
+                    crate::EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+                        let Some(shift) = frame_shift else {
+                            return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                                reason: "simple wire removal temporal node has no frame shift",
+                            });
+                        };
+                        if !grade.style().uses_frame_offset() {
+                            return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                                reason: "simple wire removal spatial style has no temporal read",
+                            });
+                        }
+                        let stage = self.temporal_owner_stage(context, node_id, input)?;
+                        Some(TemporalReads::FrameOffsetSample(
+                            self.visit_sample(context, stage, input, shift)?,
+                        ))
                     }
                     _ => None,
                 };
@@ -665,6 +687,10 @@ fn fingerprint_program(
                 if let Some(reference) = reference {
                     hash_address(&mut hasher, *reference);
                 }
+            }
+            Some(TemporalReads::FrameOffsetSample(sample)) => {
+                hasher.update([5]);
+                hash_address(&mut hasher, *sample);
             }
         }
     }

@@ -1035,6 +1035,15 @@ fn specialize_builtin_definition(
             }),
             ..contract
         },
+        crate::EffectType::SimpleWireRemoval => EffectExecutionContract {
+            // Spatial styles, static rounded-zero Frame Offset and statically
+            // identity geometry stay on the current frame. A temporal Frame
+            // Offset declares a finite symmetric envelope of at most 121 frames
+            // (or the owner duration); without a frame grid the builder already
+            // fails closed and the contract keeps the unbounded floor.
+            temporal_input: crate::simple_wire_removal::author_time_extent(effect, frame_context),
+            ..contract
+        },
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             topology: EffectGraphTopology::GeneralDag,

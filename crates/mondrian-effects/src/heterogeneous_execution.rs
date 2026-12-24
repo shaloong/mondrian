@@ -3145,6 +3145,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::ParticleSystem { .. } => 159,
         EffectRenderOp::TemporalGrain { .. } => 156,
         EffectRenderOp::Deflicker { .. } => 191,
+        EffectRenderOp::SimpleWireRemoval { .. } => 192,
         EffectRenderOp::SpatialGrain { .. } => 157,
         EffectRenderOp::TemporalFrameResample { .. } => 158,
         EffectRenderOp::Shape { .. } => 154,
@@ -6036,6 +6037,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::VrSphereToPlane { .. }
             | crate::EffectRenderOp::VrProject2D { .. }
             | crate::EffectRenderOp::WireRemoval { .. }
+            | crate::EffectRenderOp::SimpleWireRemoval { .. }
             | crate::EffectRenderOp::RoughenEdges { .. }
             | crate::EffectRenderOp::EyedropperFill { .. }
             | crate::EffectRenderOp::Median { .. }

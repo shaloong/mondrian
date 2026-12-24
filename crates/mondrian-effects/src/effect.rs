@@ -1295,6 +1295,19 @@ pub enum EffectRenderOp {
         /// Frozen sampling controls, temporal anchor and luminance coefficients.
         grade: crate::DeflickerGrade,
     },
+    /// Clean-room Simple Wire Removal: Fade, Frame Offset, Displace or
+    /// Displace Horizontal in CPU Float32.
+    ///
+    /// `frame_shift` is `Some` exactly for the Frame Offset style. `Some(0)`
+    /// still forces a temporal node; spatial styles keep it `None` and run on
+    /// the ordinary single-frame path. No GPU lowering exists for this op.
+    SimpleWireRemoval {
+        /// Validated authored controls, including inert controls for the style.
+        grade: crate::SimpleWireRemovalGrade,
+        /// Exact offset from the output time to the sampled entering frame, or
+        /// `None` for the three single-frame spatial styles.
+        frame_shift: Option<TimelineTime>,
+    },
     /// Spatial noise-band attenuation driven by a frozen RGB calibration.
     SpatialGrain {
         /// Bound spatial kernel coefficients.
@@ -2135,6 +2148,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Deflicker { grade } => {
                 formatter.debug_struct("Deflicker").field("grade", grade).finish()
             }
+            Self::SimpleWireRemoval { grade, frame_shift } => formatter
+                .debug_struct("SimpleWireRemoval")
+                .field("grade", grade)
+                .field("frame_shift", frame_shift)
+                .finish(),
             Self::SpatialGrain { grade } => {
                 formatter.debug_tuple("SpatialGrain").field(grade).finish()
             }
@@ -3409,6 +3427,10 @@ impl EffectRenderOp {
                 191u8.hash(state);
                 grade.semantic_fingerprint().hash(state);
             }
+            EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+                192u8.hash(state);
+                grade.semantic_fingerprint(*frame_shift).hash(state);
+            }
             EffectRenderOp::SpatialGrain { grade } => {
                 157u8.hash(state);
                 grade.hash_controls(state);
@@ -4023,6 +4045,7 @@ impl EffectRenderOp {
             EffectRenderOp::TemporalFrameResample { .. } => 2,
             EffectRenderOp::TemporalGrain { .. } => 3,
             EffectRenderOp::Deflicker { .. } => 2,
+            EffectRenderOp::SimpleWireRemoval { .. } => 6,
             EffectRenderOp::SpatialGrain { .. } => 3,
             EffectRenderOp::RemoveColorMatting { .. } => 1,
             EffectRenderOp::PhotoFilter { .. } => 1,
@@ -4597,7 +4620,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 187] {
+fn builtin_effect_types() -> [EffectType; 188] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4786,6 +4809,7 @@ fn builtin_effect_types() -> [EffectType; 187] {
         EffectType::SolidComposite,
         EffectType::Denoise,
         EffectType::Deflicker,
+        EffectType::SimpleWireRemoval,
     ]
 }
 
@@ -5106,6 +5130,93 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(f64::from(crate::DEFLICKER_MAX_SAMPLE_SIZE)),
                 Some(1.0),
             );
+        }
+        EffectType::SimpleWireRemoval => {
+            for (parameter, name, default) in [
+                ("point_a_x", "起点 A X", 128.0),
+                ("point_a_y", "起点 A Y", 192.0),
+                ("point_b_x", "终点 B X", 128.0),
+                ("point_b_y", "终点 B Y", 64.0),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "简易祛线",
+                    name,
+                    PropertyValue::Float(default),
+                    Some(f64::from(-crate::SIMPLE_WIRE_REMOVAL_MAX_COORDINATE)),
+                    Some(f64::from(crate::SIMPLE_WIRE_REMOVAL_MAX_COORDINATE)),
+                    Some(1.0),
+                );
+            }
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "removal_style",
+                "简易祛线",
+                "移除样式",
+                crate::SimpleWireRemovalStyle::Displace.as_key(),
+                crate::SimpleWireRemovalStyle::ALL
+                    .into_iter()
+                    .map(|style| {
+                        ParameterEnumOption::new(
+                            style.as_key(),
+                            style.label(),
+                            format!(
+                                "mondrian.effect.simple_wire_removal.removal_style.{}",
+                                style.as_key()
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
+            for (parameter, label, default, minimum, maximum, step) in [
+                (
+                    "thickness",
+                    "厚度",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_THICKNESS,
+                    0.0,
+                    f64::from(crate::SIMPLE_WIRE_REMOVAL_MAX_THICKNESS),
+                    1.0,
+                ),
+                (
+                    "slope",
+                    "斜率",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_SLOPE,
+                    0.0,
+                    1.0,
+                    0.01,
+                ),
+                (
+                    "mirror_blend",
+                    "镜像混合（仅置换类）",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_MIRROR_BLEND,
+                    0.0,
+                    1.0,
+                    0.01,
+                ),
+                (
+                    "frame_offset",
+                    "帧偏移（仅帧偏移样式）",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_FRAME_OFFSET,
+                    f64::from(-crate::SIMPLE_WIRE_REMOVAL_MAX_FRAME_OFFSET),
+                    f64::from(crate::SIMPLE_WIRE_REMOVAL_MAX_FRAME_OFFSET),
+                    1.0,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "简易祛线",
+                    label,
+                    PropertyValue::Float(default),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
         }
         EffectType::Denoise => denoise::define_properties(&mut properties, &effect_type),
         EffectType::Calculations => calculations::define_properties(&mut properties, &effect_type),
@@ -20566,6 +20677,11 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "point_a_x" | "point_a_y" | "point_b_x" | "point_b_y" | "thickness",
         ) => ParameterUnit::Pixels,
         (EffectType::WireRemoval, "mirror_blend") => ParameterUnit::Normalized,
+        (
+            EffectType::SimpleWireRemoval,
+            "point_a_x" | "point_a_y" | "point_b_x" | "point_b_y" | "thickness",
+        ) => ParameterUnit::Pixels,
+        (EffectType::SimpleWireRemoval, "mirror_blend") => ParameterUnit::Normalized,
         (EffectType::RoughenEdges, "border" | "offset") => ParameterUnit::Pixels,
         (EffectType::EyedropperFill, "sample_x" | "sample_y" | "sample_radius") => {
             ParameterUnit::Pixels
@@ -22280,6 +22396,17 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
+        EffectType::SimpleWireRemoval => EffectExecutionContract {
+            // CPU Float32 only: no GPU pass or admission exists for v2. The
+            // static floor is unbounded because the per-instance extent depends
+            // on the authored style; prepared.rs narrows spatial instances to
+            // CURRENT_FRAME and temporal Frame Offset instances to a finite
+            // symmetric envelope.
+            execution_modes: EffectExecutionModes::CPU_F32,
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
     }
 }
 
@@ -22535,6 +22662,156 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 // offset is zero: sampled evaluations must keep identical stage
                 // contracts and later frames must not change the graph shape.
                 graph.append_unary(EffectRenderOp::Deflicker { grade });
+                Ok(())
+            }))
+        }
+        EffectType::SimpleWireRemoval => {
+            let point_a_x_id = builtin_parameter_id(effect_type, "point_a_x");
+            let point_a_y_id = builtin_parameter_id(effect_type, "point_a_y");
+            let point_b_x_id = builtin_parameter_id(effect_type, "point_b_x");
+            let point_b_y_id = builtin_parameter_id(effect_type, "point_b_y");
+            let style_id = builtin_parameter_id(effect_type, "removal_style");
+            let thickness_id = builtin_parameter_id(effect_type, "thickness");
+            let slope_id = builtin_parameter_id(effect_type, "slope");
+            let mirror_blend_id = builtin_parameter_id(effect_type, "mirror_blend");
+            let frame_offset_id = builtin_parameter_id(effect_type, "frame_offset");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let float = |id: &mondrian_core::ParameterId,
+                             name: &'static str,
+                             fallback: f32|
+                 -> Result<f32, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Float(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!(
+                            "simple wire removal {name} must be a float"
+                        ))),
+                        None => Ok(fallback),
+                    }
+                };
+                let point_a = [
+                    float(
+                        &point_a_x_id,
+                        "point_a_x",
+                        crate::SIMPLE_WIRE_REMOVAL_DEFAULT_POINT_A[0],
+                    )?,
+                    float(
+                        &point_a_y_id,
+                        "point_a_y",
+                        crate::SIMPLE_WIRE_REMOVAL_DEFAULT_POINT_A[1],
+                    )?,
+                ];
+                let point_b = [
+                    float(
+                        &point_b_x_id,
+                        "point_b_x",
+                        crate::SIMPLE_WIRE_REMOVAL_DEFAULT_POINT_B[0],
+                    )?,
+                    float(
+                        &point_b_y_id,
+                        "point_b_y",
+                        crate::SIMPLE_WIRE_REMOVAL_DEFAULT_POINT_B[1],
+                    )?,
+                ];
+                let style = match effect.evaluate_parameter(&style_id, context.time) {
+                    Some(PropertyValue::Enum(key)) => crate::SimpleWireRemovalStyle::from_key(&key)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "simple wire removal style {key} is not a declared option"
+                            ))
+                        })?,
+                    Some(_) => {
+                        return Err(invalid(
+                            "simple wire removal style must be an enumeration".to_owned(),
+                        ));
+                    }
+                    None => crate::SimpleWireRemovalStyle::default(),
+                };
+                let thickness = float(
+                    &thickness_id,
+                    "thickness",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_THICKNESS,
+                )?;
+                let slope = float(&slope_id, "slope", crate::SIMPLE_WIRE_REMOVAL_DEFAULT_SLOPE)?;
+                let mirror_blend = float(
+                    &mirror_blend_id,
+                    "mirror_blend",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_MIRROR_BLEND,
+                )?;
+                // The authored offset is validated for every style: inert
+                // controls still round-trip and fail closed, they are just
+                // canonicalised out of the op identity for other styles.
+                let raw_frame_offset = float(
+                    &frame_offset_id,
+                    "frame_offset",
+                    crate::SIMPLE_WIRE_REMOVAL_DEFAULT_FRAME_OFFSET,
+                )?;
+                if !raw_frame_offset.is_finite() {
+                    return Err(invalid(
+                        "simple wire removal frame offset must be finite".to_owned(),
+                    ));
+                }
+                let rounded = raw_frame_offset.round();
+                if rounded < -(crate::SIMPLE_WIRE_REMOVAL_MAX_FRAME_OFFSET as f32)
+                    || rounded > crate::SIMPLE_WIRE_REMOVAL_MAX_FRAME_OFFSET as f32
+                {
+                    return Err(invalid(
+                        "simple wire removal frame offset is outside the declared range".to_owned(),
+                    ));
+                }
+                let frame_offset = rounded as i32;
+                let grade = crate::SimpleWireRemovalGrade::new(
+                    point_a,
+                    point_b,
+                    style,
+                    thickness,
+                    slope,
+                    mirror_blend,
+                    frame_offset,
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+                if style.uses_frame_offset() {
+                    // Frame Offset always owns a frame grid, even for a static
+                    // zero offset that will compile to a pass-through.
+                    let frame = context.frame_context.ok_or_else(|| {
+                        invalid(
+                            "simple wire removal frame offset requires frame context".to_owned(),
+                        )
+                    })?;
+                    let extent =
+                        crate::simple_wire_removal::author_time_extent(effect, Some(frame));
+                    if extent == crate::EffectTemporalInputExtent::UNBOUNDED {
+                        return Err(invalid(
+                            "simple wire removal frame offset cannot declare a finite temporal extent"
+                                .to_owned(),
+                        ));
+                    }
+                    if extent != crate::EffectTemporalInputExtent::CURRENT_FRAME {
+                        // Emit even when the clamped target equals the current
+                        // frame (`Some(0)`) or this frame's geometry is the
+                        // identity: the declared finite temporal contract must
+                        // always own a temporal node.
+                        let frame_shift = crate::simple_wire_removal::frame_offset_shift(
+                            frame,
+                            context.time,
+                            frame_offset,
+                        )
+                        .map_err(|error| invalid(error.to_string()))?;
+                        graph.append_unary(EffectRenderOp::SimpleWireRemoval {
+                            grade,
+                            frame_shift: Some(frame_shift),
+                        });
+                    }
+                } else if !grade.is_identity() {
+                    graph.append_unary(EffectRenderOp::SimpleWireRemoval {
+                        grade,
+                        frame_shift: None,
+                    });
+                }
                 Ok(())
             }))
         }
@@ -33831,6 +34108,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::SolidComposite => "固态层合成",
         EffectType::Denoise => "降噪",
         EffectType::Deflicker => "去闪烁",
+        EffectType::SimpleWireRemoval => "简易祛线",
         EffectType::External(_) => "外部效果",
     }
 }
@@ -35291,6 +35569,7 @@ mod tests {
             EffectType::SolidComposite,
             EffectType::Denoise,
             EffectType::Deflicker,
+            EffectType::SimpleWireRemoval,
         ]
         .into_iter()
         .map(|effect_type| effect_type.key())

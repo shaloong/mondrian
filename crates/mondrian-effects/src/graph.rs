@@ -1717,6 +1717,7 @@ impl CompiledEffectGraph {
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
                             | EffectRenderOp::Deflicker { .. }
+                            | EffectRenderOp::SimpleWireRemoval { frame_shift: Some(_), .. }
                     );
                     closed_current &= !matches!(
                         op,
@@ -1725,6 +1726,7 @@ impl CompiledEffectGraph {
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
                             | EffectRenderOp::Deflicker { .. }
+                            | EffectRenderOp::SimpleWireRemoval { frame_shift: Some(_), .. }
                     ) && raw_render_op_execution_requirements(op).temporal_input
                         == EffectTemporalInputExtent::CURRENT_FRAME;
                 }
@@ -4247,6 +4249,19 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
                 past: crate::EffectTemporalSpan::Finite(grade.history_span()),
                 future: crate::EffectTemporalSpan::None,
             },
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
+        // Clean-room Simple Wire Removal is CPU Float32 only: no spatial GPU
+        // pass, point lowering or device temporal step exists. Spatial styles
+        // are current-frame; a Frame Offset node (including `Some(0)`) declares
+        // the exact finite extent of its `frame_shift`.
+        EffectRenderOp::SimpleWireRemoval { frame_shift, .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            temporal_input: frame_shift.map_or(
+                EffectTemporalInputExtent::CURRENT_FRAME,
+                temporal_input_extent_for_sample_offset,
+            ),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },

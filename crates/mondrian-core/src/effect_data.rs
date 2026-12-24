@@ -358,6 +358,8 @@ pub enum EffectType {
     ObjectRemoval,
     /// Stabilise sampled colours against the clip's first visible frame.
     Deflicker,
+    /// Clean-room Simple Wire Removal: fade, frame offset or displacement.
+    SimpleWireRemoval,
 }
 
 impl EffectType {
@@ -512,6 +514,7 @@ impl EffectType {
             Self::DustScratches => "builtin.dust_scratches".to_string(),
             Self::Denoise => "builtin.denoise".to_string(),
             Self::Deflicker => "builtin.deflicker".to_string(),
+            Self::SimpleWireRemoval => "builtin.simple_wire_removal".to_string(),
             Self::VrRotateSphere => "builtin.vr_rotate_sphere".to_string(),
             Self::VrSphereToPlane => "builtin.vr_sphere_to_plane".to_string(),
             Self::VrProject2D => "builtin.vr_project_2d".to_string(),
@@ -705,6 +708,7 @@ impl EffectType {
             "builtin.dust_scratches" => Self::DustScratches,
             "builtin.denoise" => Self::Denoise,
             "builtin.deflicker" => Self::Deflicker,
+            "builtin.simple_wire_removal" => Self::SimpleWireRemoval,
             "builtin.vr_rotate_sphere" => Self::VrRotateSphere,
             "builtin.vr_sphere_to_plane" => Self::VrSphereToPlane,
             "builtin.vr_project_2d" => Self::VrProject2D,
@@ -898,6 +902,7 @@ impl EffectType {
             Self::DustScratches => "蒙尘与划痕",
             Self::Denoise => "降噪",
             Self::Deflicker => "去闪烁",
+            Self::SimpleWireRemoval => "简易祛线",
             Self::VrRotateSphere => "VR 旋转球面",
             Self::VrSphereToPlane => "VR 球面到平面",
             Self::VrProject2D => "VR 平面到球面",
@@ -1069,6 +1074,7 @@ impl EffectType {
             Self::GridWarp => vec!["变形"],
             Self::BezierWarp => vec!["变形"],
             Self::WireRemoval => vec!["修复"],
+            Self::SimpleWireRemoval => vec!["抠像"],
             Self::Median => vec!["颜色", "模糊与锐化"],
             Self::SelectiveColor => vec!["颜色", "调色"],
             Self::RoughenEdges => vec!["风格化"],
@@ -1280,6 +1286,7 @@ impl EffectType {
             Self::DustScratches => "dust_scratches".to_string(),
             Self::Denoise => "denoise".to_string(),
             Self::Deflicker => "deflicker".to_string(),
+            Self::SimpleWireRemoval => "simple_wire_removal".to_string(),
             Self::VrRotateSphere => "vr_rotate_sphere".to_string(),
             Self::VrSphereToPlane => "vr_sphere_to_plane".to_string(),
             Self::VrProject2D => "vr_project_2d".to_string(),
@@ -1845,6 +1852,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::Magnify => Ok(()),
             Self::DustScratches | Self::Denoise => Ok(()),
             Self::Deflicker => Ok(()),
+            Self::SimpleWireRemoval => Ok(()),
             Self::VrRotateSphere => Ok(()),
             Self::VrSphereToPlane => Ok(()),
             Self::VrProject2D => Ok(()),

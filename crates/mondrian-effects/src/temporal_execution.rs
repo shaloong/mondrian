@@ -2909,6 +2909,29 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                 };
                                 self.temporal_deflicker(input, reference, grade, control)?
                             }
+                            crate::EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let Some(program::TemporalReads::FrameOffsetSample(sample)) =
+                                    self.temporal_program.temporal_reads(address)
+                                else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "simple wire removal value has no planned frame offset read",
+                                        },
+                                    );
+                                };
+                                let Some(shift) = frame_shift else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "simple wire removal temporal node has no frame shift",
+                                        },
+                                    );
+                                };
+                                self.temporal_simple_wire_removal(
+                                    input, sample, grade, shift, control,
+                                )?
+                            }
                             crate::EffectRenderOp::VectorBlur { grade } => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -3806,6 +3829,62 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         Ok(current)
     }
 
+    /// Apply Frame Offset to an owned current frame using the exact target-time
+    /// sample of the stage-entering value.
+    ///
+    /// A zero shift still consumes the planned second use but returns the
+    /// current frame bit-identically, without reading or mixing any sample
+    /// pixel. A nonzero shift runs the same-position Frame Offset kernel in
+    /// place and releases the sample frame once. The sample is the entering
+    /// value of this stage at `t + frame_shift`; the wire operation is never
+    /// applied recursively to it.
+    fn temporal_simple_wire_removal(
+        &mut self,
+        input: TemporalValueAddress,
+        sample: TemporalValueAddress,
+        grade: crate::SimpleWireRemovalGrade,
+        frame_shift: TimelineTime,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let mut current = self.take_value(input)?;
+        let sampled = self.take_value(sample)?;
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "simple wire removal requires the complete input raster",
+            });
+        }
+        if sampled.len() != current.len() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "simple wire removal input frames do not have equal pixel counts",
+            });
+        }
+        if !frame_shift.is_zero() {
+            let width = self.raster_region.frame_width() as usize;
+            let height = self.raster_region.frame_height() as usize;
+            match crate::apply_simple_wire_removal_frame_offset_f32_controlled(
+                &mut current,
+                &sampled,
+                width,
+                height,
+                &grade,
+                &mut || processor_input_checkpoint(self.request, control),
+            ) {
+                Ok(_) => {}
+                Err(crate::SimpleWireRemovalControlledError::Checkpoint(error)) => {
+                    return Err(error);
+                }
+                Err(crate::SimpleWireRemovalControlledError::ExtentMismatch { .. }) => {
+                    return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                        reason:
+                            "simple wire removal raster extent does not match the full input grid",
+                    });
+                }
+            }
+        }
+        self.working.release_frame()?;
+        Ok(current)
+    }
+
     fn take_value(
         &mut self,
         address: TemporalValueAddress,
@@ -4389,6 +4468,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::TemporalFrameResample { .. } => "temporal_frame_resample",
         crate::EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
         crate::EffectRenderOp::Deflicker { .. } => "deflicker",
+        crate::EffectRenderOp::SimpleWireRemoval { .. } => "simple_wire_removal",
         crate::EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
         crate::EffectRenderOp::Lut3D { .. } => "lut3d",
         crate::EffectRenderOp::ColorProfileConverter { .. } => "color_profile_converter",

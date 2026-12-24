@@ -956,6 +956,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             })
         }
+        EffectRenderOp::SimpleWireRemoval { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "simple_wire_removal",
+                parameter: "requires_float32",
+            })
+        }
         EffectRenderOp::RoughenEdges { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "roughen_edges",
@@ -1752,6 +1758,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::VrSphereToPlane { .. } => 1,
         EffectRenderOp::VrProject2D { .. } => 1,
         EffectRenderOp::WireRemoval { .. } => 1,
+        // Displace and Displace Horizontal stage one premultiplied source
+        // snapshot; Fade and Frame Offset need no full-frame scratch.
+        EffectRenderOp::SimpleWireRemoval { grade, .. } => grade.style().sampling_scratch_frames(),
         EffectRenderOp::RoughenEdges { .. } => 1,
         EffectRenderOp::EyedropperFill { .. } => 0,
         EffectRenderOp::SelectiveColor { .. } => 0,
@@ -3195,6 +3204,27 @@ fn apply_render_op_f32_region_impl<E>(
                 *grade,
                 checkpoint,
             )
+        }
+        EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+            // A Frame Offset node must never be silently evaluated as its
+            // current frame by the single-frame dispatcher: only the temporal
+            // executor may supply the target-frame sample. A partial region is
+            // likewise refused because band geometry is in full-frame pixel
+            // coordinates.
+            if frame_shift.is_some() || !region.is_full_frame() {
+                return Ok(false);
+            }
+            match crate::simple_wire_removal::apply_simple_wire_removal_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            ) {
+                Ok(supported) => Ok(supported),
+                Err(crate::SimpleWireRemovalControlledError::Checkpoint(error)) => Err(error),
+                Err(crate::SimpleWireRemovalControlledError::ExtentMismatch { .. }) => Ok(false),
+            }
         }
         EffectRenderOp::RoughenEdges { grade } => {
             crate::roughen_edges::apply_roughen_edges_f32_controlled(

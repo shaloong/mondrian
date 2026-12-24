@@ -236,6 +236,7 @@ pub use texturize::{
     TEXTURIZE_MAX_LIGHT_DIRECTION, TEXTURIZE_MIN_CONTRAST, TEXTURIZE_MIN_LAYER,
     TEXTURIZE_MIN_LIGHT_DIRECTION,
 };
+pub mod simple_wire_removal;
 pub mod threshold;
 pub mod tint;
 pub mod transform;
@@ -1282,6 +1283,17 @@ pub use roughen_edges::{
     ROUGHEN_EDGES_MIN_STRETCH, ROUGHEN_EDGES_MIN_STRETCH_FACTOR, ROUGHEN_EDGES_RUST_SALT,
 };
 pub use shift_channels::{ChannelSource, ShiftChannelsGrade};
+pub use simple_wire_removal::{
+    apply_simple_wire_removal_f32_controlled,
+    apply_simple_wire_removal_frame_offset_f32_controlled, simple_wire_removal_frame_f32,
+    simple_wire_removal_frame_offset_f32, SimpleWireRemovalControlledError, SimpleWireRemovalError,
+    SimpleWireRemovalGrade, SimpleWireRemovalStyle, SimpleWireRemovalTimingError,
+    SIMPLE_WIRE_REMOVAL_DEFAULT_FRAME_OFFSET, SIMPLE_WIRE_REMOVAL_DEFAULT_MIRROR_BLEND,
+    SIMPLE_WIRE_REMOVAL_DEFAULT_POINT_A, SIMPLE_WIRE_REMOVAL_DEFAULT_POINT_B,
+    SIMPLE_WIRE_REMOVAL_DEFAULT_SLOPE, SIMPLE_WIRE_REMOVAL_DEFAULT_THICKNESS,
+    SIMPLE_WIRE_REMOVAL_MAX_COORDINATE, SIMPLE_WIRE_REMOVAL_MAX_DECLARED_FRAMES,
+    SIMPLE_WIRE_REMOVAL_MAX_FRAME_OFFSET, SIMPLE_WIRE_REMOVAL_MAX_THICKNESS,
+};
 pub use strobe::{
     strobe_frame_f32, StrobeError, StrobeGpuControls, StrobeGrade, StrobeMode, StrobeOperator,
     StrobeParameters, STROBE_DEFAULT_BLEND_WITH_ORIGINAL, STROBE_DEFAULT_COLOR,
@@ -1335,3 +1347,6 @@ mod col21_white_balance_tests;
 
 #[cfg(test)]
 mod res05_deflicker_tests;
+
+#[cfg(test)]
+mod res07_v2_tests;

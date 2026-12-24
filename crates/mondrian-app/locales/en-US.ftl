@@ -5622,6 +5622,22 @@ parameter-builtin-deflicker-stabilize-brightness = Brightness
 parameter-builtin-deflicker-stabilize-levels = Levels
 parameter-builtin-deflicker-stabilize-curves = Curves
 
+effect-simple-wire-removal = Simple Wire Removal
+parameter-group-simple-wire-removal = Simple Wire Removal
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-x-label = Point A X
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-y-label = Point A Y
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-x-label = Point B X
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-y-label = Point B Y
+parameter-mondrian-effect-builtin-simple-wire-removal-removal-style-label = Removal Style
+parameter-mondrian-effect-builtin-simple-wire-removal-thickness-label = Thickness
+parameter-mondrian-effect-builtin-simple-wire-removal-slope-label = Slope
+parameter-mondrian-effect-builtin-simple-wire-removal-mirror-blend-label = Mirror Blend (Displace only)
+parameter-mondrian-effect-builtin-simple-wire-removal-frame-offset-label = Frame Offset (Frame Offset style only)
+parameter-mondrian-effect-simple-wire-removal-removal-style-fade = Fade
+parameter-mondrian-effect-simple-wire-removal-removal-style-frame-offset = Frame Offset
+parameter-mondrian-effect-simple-wire-removal-removal-style-displace = Displace
+parameter-mondrian-effect-simple-wire-removal-removal-style-displace-horizontal = Displace Horizontal
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (seconds)
