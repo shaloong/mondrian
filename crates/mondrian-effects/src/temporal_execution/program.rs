@@ -42,19 +42,29 @@ pub(super) enum TemporalReads {
     /// zero shift still records the current-input address so the temporal
     /// contract always owns a node and the executor consumes both uses.
     FrameOffsetSample(TemporalValueAddress),
+    /// Ordered Auto Correct window slots aligned with `plan.shifts()`.
+    ///
+    /// `None` is the current input edge (already counted once by the node's
+    /// ordinary input use); `Some(address)` is an exact neighbour sample of the
+    /// stage-entering value. Slots at or beyond `len` are `None` and unused.
+    Window {
+        samples: [Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+        len: u8,
+    },
 }
 
 impl TemporalReads {
     pub(super) fn values(self) -> impl Iterator<Item = TemporalValueAddress> {
-        match self {
-            Self::Blend(sample) => [Some(sample), None],
-            Self::Neighbors(neighbors) => neighbors,
-            Self::Resample { first, following } => [Some(first), following],
-            Self::Reference(reference) => [reference, None],
-            Self::FrameOffsetSample(sample) => [Some(sample), None],
-        }
-        .into_iter()
-        .flatten()
+        let slots: [Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            match self {
+                Self::Blend(sample) => [Some(sample), None, None, None, None],
+                Self::Neighbors([previous, following]) => [previous, following, None, None, None],
+                Self::Resample { first, following } => [Some(first), following, None, None, None],
+                Self::Reference(reference) => [reference, None, None, None, None],
+                Self::FrameOffsetSample(sample) => [Some(sample), None, None, None, None],
+                Self::Window { samples, .. } => samples,
+            };
+        slots.into_iter().flatten()
     }
 }
 
@@ -103,7 +113,8 @@ impl PreparedTemporalValueProgram {
             TemporalReads::Neighbors(_)
             | TemporalReads::Resample { .. }
             | TemporalReads::Reference(_)
-            | TemporalReads::FrameOffsetSample(_) => None,
+            | TemporalReads::FrameOffsetSample(_)
+            | TemporalReads::Window { .. } => None,
         }
     }
 
@@ -403,6 +414,24 @@ impl TemporalProgramBuilder<'_> {
                             self.visit_sample(context, stage, input, shift)?,
                         ))
                     }
+                    crate::EffectRenderOp::AutoCorrectTemporal { grade: _, plan } => {
+                        let stage = self.temporal_owner_stage(context, node_id, input)?;
+                        plan.validate().map_err(|_| {
+                            EffectTemporalExecutionError::InvalidTemporalOperation {
+                                reason: "auto correct temporal plan is invalid",
+                            }
+                        })?;
+                        let mut samples = [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+                        for (slot, shift) in samples.iter_mut().zip(plan.shifts()) {
+                            // The zero shift is the ordinary input edge, already
+                            // visited and counted once above. Neighbour slots are
+                            // exact past/future samples of that entering value.
+                            if !shift.is_zero() {
+                                *slot = Some(self.visit_sample(context, stage, input, *shift)?);
+                            }
+                        }
+                        Some(TemporalReads::Window { samples, len: plan.len() })
+                    }
                     _ => None,
                 };
                 if let Some(reads) = reads {
@@ -691,6 +720,15 @@ fn fingerprint_program(
             Some(TemporalReads::FrameOffsetSample(sample)) => {
                 hasher.update([5]);
                 hash_address(&mut hasher, *sample);
+            }
+            Some(TemporalReads::Window { samples, len }) => {
+                hasher.update([6, *len]);
+                for sample in *samples {
+                    hasher.update([u8::from(sample.is_some())]);
+                    if let Some(sample) = sample {
+                        hash_address(&mut hasher, sample);
+                    }
+                }
             }
         }
     }

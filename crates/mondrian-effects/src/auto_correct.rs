@@ -6,8 +6,45 @@
 //! the original. The statistics are quantized but the image arithmetic is not:
 //! the continuous Float32 samples are mapped through the selected tone curves.
 //! No full-frame scratch plane is allocated.
+//!
+//! # Bounded temporal window (clean-room v1, not host-equivalent)
+//!
+//! A nonzero authored `temporal_smoothing` (seconds) selects a bounded,
+//! symmetric, deterministic sample window on the owner frame grid; see
+//! [`plan_auto_correct_temporal`]. The authored value is a **total** span: for
+//! `W > 0`, `radius = max(1, floor(W_us * fps) / 2)`, and at most five exact
+//! targets are sampled: current, immediate `-1`/`+1` frames, and the two
+//! `±radius` extremes. This is intentionally **not** a contiguous scan of every
+//! adjacent frame: only when the resolved radius is at most two frames do the
+//! samples cover the contiguous window. A cut between samples that the endpoint
+//! histogram score does not reveal is therefore a documented v1 gap.
+//!
+//! `scene_detection == 0` disables scene reset. A nonzero value is a threshold
+//! on the average per-channel 1-Wasserstein / CDF-L1 distance between adjacent
+//! selected frames' 256-bin quantized RGB histograms; score `>= threshold`, or
+//! either frame having no eligible pixel, cuts the contributing contiguous run
+//! around the current frame. The score is a marginal-histogram heuristic, not a
+//! spatial, Lab or perceptual model. An empty current frame returns the frame
+//! bit-unchanged.
+//!
+//! Smoothing pools the contributing frames' raw integer histograms and eligible
+//! counts exactly and then runs the unchanged static tone derivation and
+//! mapping only on the current frame. It does not average pixels, curves or
+//! per-frame corrections. Clamped edge targets are deduplicated and keep equal
+//! weight; there is no wrap, black fill, extrapolation, reweighting or decay.
+//! A frame is never counted twice: the current frame contains the exact output
+//! instant `t`, so the `0` shift maps to `t` (not its grid tick). All controls
+//! are resolved at the output time; neighbour pixels are the upstream stage
+//! entering values at each exact sample time.
+//!
+//! Every rule above is a clean-room product choice (`I1`-`I9` in the design
+//! note), not a claim about any host application's algorithm.
 
 use std::hash::{Hash, Hasher};
+
+use mondrian_core::{
+    FramePosition, FrameRounding, PropertyValue, Rational, TimelineTime, TimelineTimeError,
+};
 
 /// Lowest authored temporal smoothing, in seconds.
 pub const AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING: f32 = 0.0;
@@ -58,12 +95,10 @@ pub enum AutoCorrectError {
     /// A named authored field is outside its inclusive authored range.
     #[error("auto correct {0} is outside its authored range")]
     OutOfRange(&'static str),
-    /// This build has no temporal smoothing implementation; nonzero values fail closed.
-    #[error("auto correct temporal smoothing is not supported; set 瞬时平滑（秒） to 0")]
-    TemporalSmoothingUnsupported,
-    /// This build has no scene-history implementation; nonzero values fail closed.
-    #[error("auto correct scene detection is not supported; set 场景检测 to 0")]
-    SceneDetectionUnsupported,
+    /// Nonzero temporal smoothing needs the bounded temporal window executor;
+    /// the static single-frame kernel never invents a window.
+    #[error("auto correct temporal smoothing requires the bounded temporal window executor")]
+    TemporalWindowRequired,
 }
 
 /// Authorable parameters of one `builtin.auto_correct` node.
@@ -80,8 +115,10 @@ pub struct AutoCorrectGrade {
 impl AutoCorrectGrade {
     /// Builds a grade, validating every authored field but not execution support.
     ///
-    /// `temporal_smoothing` and `scene_detection` remain valid authored state;
-    /// [`Self::execution_admission`] rejects their nonzero values at execution.
+    /// `temporal_smoothing` and `scene_detection` remain valid authored state.
+    /// A nonzero smoothing value is resolved by the bounded temporal builder;
+    /// [`Self::execution_admission`] only decides whether the static kernel may
+    /// run. Scene detection alone is inert without a window.
     pub fn new(
         temporal_smoothing_seconds: f32,
         scene_detection: f32,
@@ -176,17 +213,15 @@ impl AutoCorrectGrade {
         self.blend_with_original == AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL
     }
 
-    /// Checks that this build can execute the authored grade.
+    /// Checks that the static single-frame kernel can execute the authored grade.
     ///
-    /// Temporal smoothing and scene detection are schema-visible but not
-    /// implemented in this stateless operator. They fail closed, in that order,
-    /// before any identity shortcut or pixel mutation.
+    /// Nonzero temporal smoothing needs the bounded window executor and fails
+    /// closed before any identity shortcut or pixel mutation. Scene detection
+    /// is only a modifier of a smoothing window: without one it is accepted and
+    /// ignored, because there is no history to reset.
     pub fn execution_admission(&self) -> Result<(), AutoCorrectError> {
         if self.temporal_smoothing_seconds != AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING {
-            return Err(AutoCorrectError::TemporalSmoothingUnsupported);
-        }
-        if self.scene_detection != AUTO_CORRECT_DEFAULT_SCENE_DETECTION {
-            return Err(AutoCorrectError::SceneDetectionUnsupported);
+            return Err(AutoCorrectError::TemporalWindowRequired);
         }
         Ok(())
     }
@@ -219,6 +254,335 @@ impl Hash for AutoCorrectGrade {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.hash_signature(state);
     }
+}
+
+/// Maximum number of exact samples in one Auto Correct temporal window.
+pub const AUTO_CORRECT_TEMPORAL_MAX_SAMPLES: usize = 5;
+
+/// Why an Auto Correct temporal window could not be resolved or validated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AutoCorrectTemporalPlanError {
+    /// The smoothing value is not finite or lies outside its authored domain.
+    #[error("auto correct temporal smoothing must be finite and inside its authored range")]
+    SmoothingOutOfRange,
+    /// The output instant lies outside the owner's half-open frame range.
+    #[error("auto correct temporal window time must lie inside the frame range")]
+    TimeOutOfRange,
+    /// Exact rational grid arithmetic overflowed or received an invalid grid.
+    #[error("auto correct temporal window arithmetic failed: {0}")]
+    Time(#[from] TimelineTimeError),
+    /// The exact shifts do not form a legal bounded window plan.
+    #[error("auto correct temporal window plan is invalid: {0}")]
+    InvalidPlan(&'static str),
+}
+
+/// Resolved exact sample shifts of one bounded Auto Correct temporal window.
+///
+/// `shifts[..len]` is strictly ascending, contains exactly one zero (the
+/// current-frame slot) and has length `1..=5`. The shifts are relative to the
+/// output instant and already encode clamping to the owner frame range, so the
+/// same plan is self-contained for program projection and hashing. Only the
+/// checked planner or [`Self::new`] can construct a valid plan.
+#[derive(Clone, Copy, Debug)]
+pub struct AutoCorrectTemporalPlan {
+    shifts: [TimelineTime; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: u8,
+}
+
+impl PartialEq for AutoCorrectTemporalPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.shifts() == other.shifts()
+    }
+}
+
+impl Eq for AutoCorrectTemporalPlan {}
+
+impl AutoCorrectTemporalPlan {
+    /// Validate exact shifts into a bounded plan.
+    ///
+    /// Rejects an empty or oversized list, non-increasing or duplicate shifts,
+    /// and anything other than exactly one zero shift.
+    pub fn new(
+        shifts: [TimelineTime; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+        len: u8,
+    ) -> Result<Self, AutoCorrectTemporalPlanError> {
+        let plan = Self { shifts, len };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    /// Number of selected samples (`1..=5`).
+    #[must_use]
+    pub const fn len(self) -> u8 {
+        self.len
+    }
+
+    /// Whether the plan has no samples. A validated plan always has at least one.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Chronological sample shifts relative to the output instant.
+    #[must_use]
+    pub fn shifts(&self) -> &[TimelineTime] {
+        &self.shifts[..usize::from(self.len)]
+    }
+
+    /// Validate the length, strict ordering and exactly-one-zero rule.
+    pub fn validate(&self) -> Result<(), AutoCorrectTemporalPlanError> {
+        let len = usize::from(self.len);
+        if !(1..=AUTO_CORRECT_TEMPORAL_MAX_SAMPLES).contains(&len) {
+            return Err(AutoCorrectTemporalPlanError::InvalidPlan(
+                "length must be between one and five samples",
+            ));
+        }
+        let mut previous = None;
+        let mut zero_count = 0_usize;
+        for shift in &self.shifts[..len] {
+            if let Some(previous) = previous
+                && *shift <= previous
+            {
+                return Err(AutoCorrectTemporalPlanError::InvalidPlan(
+                    "sample shifts must be strictly increasing and distinct",
+                ));
+            }
+            if shift.is_zero() {
+                zero_count += 1;
+            }
+            previous = Some(*shift);
+        }
+        if zero_count != 1 {
+            return Err(AutoCorrectTemporalPlanError::InvalidPlan(
+                "sample shifts must contain exactly one current-frame zero",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Index of the current-frame (zero) slot in the plan.
+    #[must_use]
+    pub fn current_index(&self) -> Option<usize> {
+        self.shifts().iter().position(|shift| shift.is_zero())
+    }
+
+    /// Hash the canonical exact window identity.
+    ///
+    /// The hash covers the sample count and every resolved exact shift
+    /// numerator/denominator. It does not include the owner duration: the
+    /// shifts already encode clamping, so equal resolved windows are equal
+    /// operation identities.
+    pub fn hash_signature<H: Hasher>(&self, state: &mut H) {
+        self.len.hash(state);
+        for shift in self.shifts() {
+            shift.numerator().hash(state);
+            shift.denominator().hash(state);
+        }
+    }
+}
+
+/// Bypass validation to exercise fail-closed malformed-plan handling in tests.
+#[cfg(test)]
+pub(crate) fn auto_correct_temporal_plan_for_test(
+    shifts: [TimelineTime; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: u8,
+) -> AutoCorrectTemporalPlan {
+    AutoCorrectTemporalPlan { shifts, len }
+}
+
+/// Resolve the bounded symmetric Auto Correct window on the owner frame grid.
+///
+/// The grid is anchored at `frame.available_range().start`; `time` must lie in
+/// the half-open available range. The authored smoothing value is the total
+/// symmetric span `W`:
+///
+/// ```text
+/// now   = floor((t - start) * fps)
+/// last  = ceil(duration * fps) - 1
+/// total = floor(quantized_microseconds(W) * fps)
+/// radius = if W == 0 { 0 } else { max(1, total / 2) }
+/// ```
+///
+/// The targets are the current frame, immediate `-1`/`+1` neighbours and the
+/// `±radius` extremes (for `radius == 0` only the current frame). Targets are
+/// clamped to `0..=last`, mapped to exact grid instants anchored at the range
+/// start, and deduplicated. The frame containing `t` always contributes at `t`
+/// itself. There is no wrap, black fill, extrapolation, odd-frame rounding up
+/// or adaptive re-spacing; clamped survivors keep equal weight. The result is
+/// sorted ascending, so a first-frame window has the zero shift first and a
+/// last-frame window has it last.
+pub fn plan_auto_correct_temporal(
+    frame: crate::EffectFrameContext,
+    time: TimelineTime,
+    temporal_smoothing_seconds: f32,
+) -> Result<AutoCorrectTemporalPlan, AutoCorrectTemporalPlanError> {
+    if !temporal_smoothing_seconds.is_finite()
+        || !(AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING..=AUTO_CORRECT_MAX_TEMPORAL_SMOOTHING)
+            .contains(&temporal_smoothing_seconds)
+    {
+        return Err(AutoCorrectTemporalPlanError::SmoothingOutOfRange);
+    }
+    let range = frame.available_range();
+    if !range.contains(time)? {
+        return Err(AutoCorrectTemporalPlanError::TimeOutOfRange);
+    }
+    let fps = frame.frame_rate();
+    let local = time.checked_sub(range.start)?;
+    let now = local.to_frame_position(fps, FrameRounding::Floor)?.frame;
+    let last = range
+        .duration
+        .to_frame_position(fps, FrameRounding::Ceil)?
+        .frame
+        .checked_sub(1)
+        .ok_or(TimelineTimeError::Overflow)?;
+    if now < 0 || now > last {
+        return Err(AutoCorrectTemporalPlanError::TimeOutOfRange);
+    }
+    // Exact microseconds from the authored f32, then an exact rational frame
+    // span. The floor is intentional: the realized span never exceeds W.
+    let width_us =
+        TimelineTime::from_f64_quantized(f64::from(temporal_smoothing_seconds), 1_000_000)?;
+    let total = width_us.to_frame_position(fps, FrameRounding::Floor)?.frame;
+    let radius = if temporal_smoothing_seconds == 0.0 {
+        0
+    } else {
+        (total / 2).max(1)
+    };
+    let offsets: &[i64] = if radius == 0 {
+        &[0]
+    } else {
+        &[-radius, -1, 0, 1, radius]
+    };
+    let period = Rational::new(fps.den, fps.num);
+    let mut shifts = Vec::with_capacity(AUTO_CORRECT_TEMPORAL_MAX_SAMPLES);
+    for offset in offsets {
+        let target = now.checked_add(*offset).ok_or(TimelineTimeError::Overflow)?.clamp(0, last);
+        let sample_time = if target == now {
+            // I7: the frame containing t contributes at t, not its grid tick.
+            time
+        } else {
+            let tick = TimelineTime::from_frame_position(FramePosition::new(target, period))?;
+            range.start.checked_add(tick)?
+        };
+        shifts.push(sample_time.checked_sub(time)?);
+    }
+    shifts.sort();
+    shifts.dedup();
+    if shifts.is_empty() || shifts.len() > AUTO_CORRECT_TEMPORAL_MAX_SAMPLES {
+        return Err(AutoCorrectTemporalPlanError::InvalidPlan(
+            "resolved window must contain between one and five distinct samples",
+        ));
+    }
+    let mut slots = [TimelineTime::ZERO; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+    slots[..shifts.len()].copy_from_slice(&shifts);
+    AutoCorrectTemporalPlan::new(slots, shifts.len() as u8)
+}
+
+/// Whether one authored property is currently animation-driven.
+pub(crate) fn parameter_is_animated(
+    effect: &crate::EffectNode,
+    parameter_id: &mondrian_core::ParameterId,
+) -> bool {
+    effect.properties.iter().any(|(_, property)| {
+        property.descriptor.parameter_id() == parameter_id
+            && property.is_enabled()
+            && property.is_animated()
+    })
+}
+
+/// Read the authored static float for an unanimated property.
+///
+/// `None` means either the property is animated (the caller uses the separate
+/// animation flag) or its authored value is not a float. A non-float static
+/// control is treated as temporal-capable so the builder can reject it.
+fn static_float_control(
+    effect: &crate::EffectNode,
+    parameter_id: &mondrian_core::ParameterId,
+    fallback: f32,
+) -> Option<f32> {
+    if parameter_is_animated(effect, parameter_id) {
+        return None;
+    }
+    match effect.evaluate_parameter(parameter_id, TimelineTime::ZERO) {
+        None => Some(fallback),
+        Some(PropertyValue::Float(value)) => Some(value),
+        Some(_) => None,
+    }
+}
+
+/// Shared temporal-capability predicate for the builder and the per-instance
+/// contract specialisation.
+///
+/// A statically 100% blend is the universal identity: it declares no temporal
+/// capability and emits no node. Every other instance is temporal-capable when
+/// temporal smoothing is animated, or when its static smoothing value is
+/// nonzero/out-of-domain/non-finite. Invalid or unreadable static values count
+/// as capable so preparation keeps a finite-or-unbounded envelope and the
+/// builder remains the fail-closed authority. A non-temporary instance keeps
+/// the current-frame contract.
+pub(crate) fn is_temporal_capable(
+    smoothing_animated: bool,
+    smoothing_static: Option<f32>,
+    blend_animated: bool,
+    blend_static: Option<f32>,
+) -> bool {
+    let blend_is_immutable_identity =
+        !blend_animated && blend_static == Some(AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL);
+    if blend_is_immutable_identity {
+        return false;
+    }
+    smoothing_animated
+        || smoothing_static.is_none_or(|smoothing| {
+            !smoothing.is_finite()
+                || !(AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING..=AUTO_CORRECT_MAX_TEMPORAL_SMOOTHING)
+                    .contains(&smoothing)
+                || smoothing > 0.0
+        })
+}
+
+/// Declared primary temporal input extent for one authored Auto Correct.
+///
+/// A temporal-capable instance (animated smoothing or nonzero static smoothing,
+/// except a statically 100% blend) declares the conservative symmetric
+/// `±available_range.duration` envelope. The op's own requirement stays tight
+/// to the resolved shifts; the wider per-instance contract only keeps nested
+/// temporal sampling within a finite closed window. Without a frame grid the
+/// floor is `UNBOUNDED`, and the builder fails closed for temporal smoothing.
+pub(crate) fn author_time_extent(
+    effect: &crate::EffectNode,
+    frame_context: Option<crate::EffectFrameContext>,
+) -> crate::EffectTemporalInputExtent {
+    use crate::EffectTemporalInputExtent;
+
+    let id = |key: &str| {
+        crate::EffectType::AutoCorrect
+            .parameter_id(key)
+            .expect("builtin Auto Correct parameter")
+    };
+    let smoothing_id = id("temporal_smoothing");
+    let blend_id = id("blend_with_original");
+    let smoothing_animated = parameter_is_animated(effect, &smoothing_id);
+    let blend_animated = parameter_is_animated(effect, &blend_id);
+    let smoothing_static = static_float_control(
+        effect,
+        &smoothing_id,
+        AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING,
+    );
+    let blend_static =
+        static_float_control(effect, &blend_id, AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL);
+    if !is_temporal_capable(
+        smoothing_animated,
+        smoothing_static,
+        blend_animated,
+        blend_static,
+    ) {
+        return EffectTemporalInputExtent::CURRENT_FRAME;
+    }
+    let Some(frame) = frame_context else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
+    EffectTemporalInputExtent { past: span, future: span }
 }
 
 fn validate_field(
@@ -519,6 +883,306 @@ pub fn auto_correct_frame_f32(
         Err(AutoCorrectControlledError::Checkpoint(never)) => match never {},
     }
 }
+
+/// Per-frame integer RGB histogram and eligible-pixel count for temporal Auto Correct.
+///
+/// Each eligible pixel votes once in every channel histogram. Both the counts
+/// and the eligible count are exact integers so contributing frames can be
+/// pooled without floating-point renormalisation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameHistogram {
+    pub(crate) rgb: [[u64; 256]; 3],
+    pub(crate) eligible: u64,
+}
+
+impl Default for FrameHistogram {
+    fn default() -> Self {
+        Self { rgb: [[0; 256]; 3], eligible: 0 }
+    }
+}
+
+/// Cancellable temporal Auto Correct failure, preserving both failure kinds.
+#[derive(Debug)]
+pub(crate) enum AutoCorrectTemporalControlledError<E> {
+    /// The caller's cancellation checkpoint failed.
+    Checkpoint(E),
+    /// One supplied raster does not have the same pixel count as the current frame.
+    ExtentMismatch { expected: usize, actual: usize },
+    /// The caller supplied a malformed chronological window description.
+    InvalidWindow(&'static str),
+    /// An integer histogram count overflowed `u64`.
+    CountOverflow,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for AutoCorrectTemporalControlledError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Checkpoint(error) => {
+                write!(formatter, "auto correct temporal checkpoint failed: {error}")
+            }
+            Self::ExtentMismatch { expected, actual } => write!(
+                formatter,
+                "auto correct temporal raster extent mismatch: expected {expected} pixels, got {actual}"
+            ),
+            Self::InvalidWindow(reason) => {
+                write!(formatter, "auto correct temporal window is invalid: {reason}")
+            }
+            Self::CountOverflow => {
+                write!(formatter, "auto correct temporal histogram count overflowed")
+            }
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for AutoCorrectTemporalControlledError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Checkpoint(error) => Some(error),
+            Self::ExtentMismatch { .. } | Self::InvalidWindow(_) | Self::CountOverflow => None,
+        }
+    }
+}
+
+/// Scan one complete frame into its quantized integer histograms.
+///
+/// Cancellation is checked before the scan and before every
+/// [`CHECKPOINT_STRIDE`] chunk; the histogram is a local value and is never
+/// published on failure.
+pub(crate) fn scan_frame_histogram<E>(
+    pixels: &[[f32; 4]],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<FrameHistogram, AutoCorrectTemporalControlledError<E>> {
+    let mut histogram = FrameHistogram::default();
+    checkpoint().map_err(AutoCorrectTemporalControlledError::Checkpoint)?;
+    for chunk in pixels.chunks(CHECKPOINT_STRIDE) {
+        checkpoint().map_err(AutoCorrectTemporalControlledError::Checkpoint)?;
+        for pixel in chunk {
+            if !is_eligible(pixel) {
+                continue;
+            }
+            histogram.eligible = histogram
+                .eligible
+                .checked_add(1)
+                .ok_or(AutoCorrectTemporalControlledError::CountOverflow)?;
+            for (channel, value) in pixel.iter().take(3).enumerate() {
+                let bin = &mut histogram.rgb[channel][quantize(*value) as usize];
+                *bin =
+                    bin.checked_add(1).ok_or(AutoCorrectTemporalControlledError::CountOverflow)?;
+            }
+        }
+    }
+    Ok(histogram)
+}
+
+/// Average per-channel 1-Wasserstein / CDF-L1 distance between two frame histograms.
+///
+/// With `F_c(b) = (sum_{k=0..=b} h[c][k]) / n` for channel `c` and eligible count
+/// `n`, the score is
+///
+/// ```text
+/// S = (1 / (3 * 255)) * sum_{c=0..2} sum_{b=0..254} |F_first[c](b) - F_second[c](b)|
+/// ```
+///
+/// This is the average level-unit Wasserstein distance of the three marginal
+/// RGB distributions: identical histograms score `0`, a pure `0 -> 1` (`0 -> 255`)
+/// level shift scores `1`, and only marginal channel distributions are compared
+/// (no spatial, joint-RGB or perceptual model). The result is clamped to
+/// `[0, 1]` to absorb floating-point summation noise at the mathematical
+/// boundary. `None` means the score is undefined because either frame has no
+/// eligible pixel; the caller treats that as a scene barrier.
+pub(crate) fn scene_change_score(first: &FrameHistogram, second: &FrameHistogram) -> Option<f64> {
+    if first.eligible == 0 || second.eligible == 0 {
+        return None;
+    }
+    let mut total = 0.0_f64;
+    for channel in 0..3 {
+        let mut first_cumulative = 0_u64;
+        let mut second_cumulative = 0_u64;
+        for bin in 0..255 {
+            first_cumulative += first.rgb[channel][bin];
+            second_cumulative += second.rgb[channel][bin];
+            let first_fraction = first_cumulative as f64 / first.eligible as f64;
+            let second_fraction = second_cumulative as f64 / second.eligible as f64;
+            total += (first_fraction - second_fraction).abs();
+        }
+    }
+    Some((total / (3.0 * 255.0)).clamp(0.0, 1.0))
+}
+
+/// Whether the adjacent selected frames form a scene-cut boundary.
+///
+/// `scene_detection == 0` never cuts. A nonzero authored threshold cuts when
+/// either frame has no eligible pixel, or when the score is greater than or
+/// equal to the threshold promoted to `f64`. A higher authored threshold is
+/// therefore stricter.
+fn is_scene_cut(first: &FrameHistogram, second: &FrameHistogram, threshold: f32) -> bool {
+    match scene_change_score(first, second) {
+        None => true,
+        Some(score) => score >= f64::from(threshold),
+    }
+}
+
+/// Maximal contiguous contributing run containing `current_index`.
+fn contributing_run(
+    histograms: &[FrameHistogram; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: usize,
+    current_index: usize,
+    scene_detection: f32,
+) -> (usize, usize) {
+    if scene_detection == 0.0 {
+        return (0, len - 1);
+    }
+    let mut start = current_index;
+    while start > 0 && !is_scene_cut(&histograms[start - 1], &histograms[start], scene_detection) {
+        start -= 1;
+    }
+    let mut end = current_index;
+    while end + 1 < len && !is_scene_cut(&histograms[end], &histograms[end + 1], scene_detection) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Sum the contributing run's integer histograms and eligible counts exactly.
+fn pool_frame_histograms<E>(
+    histograms: &[FrameHistogram; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    start: usize,
+    end: usize,
+) -> Result<([[u64; 256]; 3], u64), AutoCorrectTemporalControlledError<E>> {
+    let mut pooled = [[0_u64; 256]; 3];
+    let mut eligible = 0_u64;
+    for histogram in &histograms[start..=end] {
+        eligible = eligible
+            .checked_add(histogram.eligible)
+            .ok_or(AutoCorrectTemporalControlledError::CountOverflow)?;
+        for (pooled_channel, histogram_channel) in pooled.iter_mut().zip(&histogram.rgb) {
+            for (sum, count) in pooled_channel.iter_mut().zip(histogram_channel) {
+                *sum = sum
+                    .checked_add(*count)
+                    .ok_or(AutoCorrectTemporalControlledError::CountOverflow)?;
+            }
+        }
+    }
+    Ok((pooled, eligible))
+}
+
+/// Apply bounded temporal Auto Correct to the current frame in place.
+///
+/// `window` is chronological and aligned with the resolved plan: its length is
+/// the sample count (`1..=5`), `window[current_index]` is `None` for the
+/// caller-owned current raster, and every other slot is `Some(neighbour)` with
+/// the same pixel count as `current`. Slots beyond the window length are not
+/// read (the executor passes `&window[..len]`).
+///
+/// The kernel scans current and every neighbour with the unchanged static
+/// eligibility/quantization rule, applies the scene-reset run rule, pools the
+/// contributing integer histograms, derives tones with the unchanged
+/// [`build_tones`] and maps only the current frame. `current` may be partially
+/// mutated when a checkpoint fails mid-map; callers must never publish it on
+/// error. The function returns `Ok(false)` when the grade is a static identity,
+/// when the current frame has no eligible pixel, or when no current output RGB
+/// bit changes. Neighbour rasters are only read, never modified.
+pub(crate) fn apply_auto_correct_temporal_f32_controlled<E>(
+    current: &mut [[f32; 4]],
+    window: &[Option<&[[f32; 4]]>],
+    current_index: usize,
+    grade: &AutoCorrectGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, AutoCorrectTemporalControlledError<E>> {
+    if window.is_empty() || window.len() > AUTO_CORRECT_TEMPORAL_MAX_SAMPLES {
+        return Err(AutoCorrectTemporalControlledError::InvalidWindow(
+            "temporal window must contain between one and five samples",
+        ));
+    }
+    if current_index >= window.len() {
+        return Err(AutoCorrectTemporalControlledError::InvalidWindow(
+            "current sample index is outside the temporal window",
+        ));
+    }
+    for (index, slot) in window.iter().enumerate() {
+        if index == current_index {
+            if slot.is_some() {
+                return Err(AutoCorrectTemporalControlledError::InvalidWindow(
+                    "current temporal slot must be the caller-owned current raster",
+                ));
+            }
+            continue;
+        }
+        let Some(sample) = slot else {
+            return Err(AutoCorrectTemporalControlledError::InvalidWindow(
+                "every non-current temporal slot must name a neighbour raster",
+            ));
+        };
+        if sample.len() != current.len() {
+            return Err(AutoCorrectTemporalControlledError::ExtentMismatch {
+                expected: current.len(),
+                actual: sample.len(),
+            });
+        }
+    }
+    if grade.is_identity() {
+        return Ok(false);
+    }
+
+    let len = window.len();
+    let mut histograms = [FrameHistogram::default(); AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+    for (index, slot) in window.iter().enumerate() {
+        let pixels: &[[f32; 4]] = match slot {
+            None => &current[..],
+            Some(pixels) => pixels,
+        };
+        histograms[index] = scan_frame_histogram(pixels, checkpoint)?;
+    }
+    // The current frame always contributes to its own run; an empty current
+    // frame is returned bit-unchanged, exactly like the static kernel.
+    if histograms[current_index].eligible == 0 {
+        return Ok(false);
+    }
+    let (start, end) = contributing_run(&histograms, len, current_index, grade.scene_detection());
+    let (pooled, count) = pool_frame_histograms(&histograms, start, end)?;
+    if count == 0 {
+        return Ok(false);
+    }
+
+    // The remainder is the unchanged static tone derivation and mapping; only
+    // the pooled statistics differ from the single-frame case.
+    let tones = build_tones(&pooled, count, grade);
+    let blend = grade.blend_with_original() / 100.0;
+    let mut changed = false;
+    for chunk in current.chunks_mut(CHECKPOINT_STRIDE) {
+        checkpoint().map_err(AutoCorrectTemporalControlledError::Checkpoint)?;
+        for pixel in chunk {
+            if !is_eligible(pixel) {
+                continue;
+            }
+            let original = [pixel[0], pixel[1], pixel[2]];
+            let mut corrected = [0.0_f32; 3];
+            for channel in 0..3 {
+                let tone = &tones[channel];
+                let t = base_curve_value(original[channel], tone.lower, tone.upper);
+                let y = match &tone.gamma_curve {
+                    Some(curve) => evaluate_gamma_curve(curve, t),
+                    None => t,
+                };
+                let z = if blend == 0.0 {
+                    y
+                } else if blend == 1.0 {
+                    original[channel]
+                } else {
+                    let inverse = 1.0 - blend;
+                    inverse * y + blend * original[channel]
+                };
+                corrected[channel] = z;
+            }
+            for channel in 0..3 {
+                changed |= corrected[channel].to_bits() != original[channel].to_bits();
+                pixel[channel] = corrected[channel];
+            }
+        }
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,20 +2057,30 @@ mod tests {
         let mut unchanged = frame.clone();
         let smoothing_only = grade([0.01, 0.0, 0.0, 0.0, 0.0, 100.0]);
         let error = auto_correct_frame_f32(&mut unchanged, &smoothing_only)
-            .expect_err("temporal smoothing is unsupported");
-        assert_eq!(error, AutoCorrectError::TemporalSmoothingUnsupported);
+            .expect_err("nonzero smoothing needs the bounded temporal window executor");
+        assert_eq!(error, AutoCorrectError::TemporalWindowRequired);
         assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&frame));
 
+        // Scene detection is only a modifier of a smoothing window. Without a
+        // window it is accepted as inert state and the static kernel runs.
         let scene_only = grade([0.0, 0.1, 0.0, 0.0, 0.0, 100.0]);
-        let error = auto_correct_frame_f32(&mut unchanged, &scene_only)
-            .expect_err("scene detection is unsupported");
-        assert_eq!(error, AutoCorrectError::SceneDetectionUnsupported);
+        assert!(!auto_correct_frame_f32(&mut unchanged, &scene_only)
+            .expect("scene-only identity is inert"));
         assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&frame));
+        let with_scene = grade([0.0, 0.75, 0.2, 0.15, 0.2, 35.0]);
+        let without_scene = grade([0.0, 0.0, 0.2, 0.15, 0.2, 35.0]);
+        let mut scene_pixels = frame.clone();
+        let mut plain_pixels = frame.clone();
+        assert_eq!(
+            auto_correct_frame_f32(&mut scene_pixels, &with_scene).expect("scene-only static"),
+            auto_correct_frame_f32(&mut plain_pixels, &without_scene).expect("static kernel")
+        );
+        assert_eq!(bits_of_slice(&scene_pixels), bits_of_slice(&plain_pixels));
 
         let both = grade([0.01, 0.1, 0.0, 0.0, 0.0, 100.0]);
         let error =
-            auto_correct_frame_f32(&mut unchanged, &both).expect_err("both unsupported fields");
-        assert_eq!(error, AutoCorrectError::TemporalSmoothingUnsupported);
+            auto_correct_frame_f32(&mut unchanged, &both).expect_err("nonzero smoothing fails");
+        assert_eq!(error, AutoCorrectError::TemporalWindowRequired);
         assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&frame));
 
         let active = grade([0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
@@ -1647,31 +2321,47 @@ mod tests {
         )));
 
         set_auto_correct(&mut effect, &effect_type, "temporal_smoothing", 0.25);
-        let error = crate::compile_clip_effect_graph(
-            std::slice::from_ref(&effect),
-            &[],
-            mondrian_core::TimelineTime::ZERO,
-            mondrian_core::WorkingColorSpace::LinearRec709,
-        )
-        .expect_err("temporal smoothing must be rejected even when blend is 100");
-        assert!(matches!(
-            error,
-            EffectGraphBuildError::InvalidAuthorState { ref reason, .. }
-                if reason == "auto correct temporal smoothing is not supported; set 瞬时平滑（秒） to 0"
-        ));
+        // A statically 100% blend is the universal identity: it declares no
+        // temporal capability and emits neither the static nor temporal op even
+        // with a nonzero smoothing value (and therefore needs no frame grid).
+        let identity = auto_correct_compile(&effect);
+        assert!(identity.graph().is_identity());
+        assert!(identity.graph().nodes.iter().all(|node| !matches!(
+            &node.kind,
+            crate::EffectGraphNodeKind::UnaryEffect {
+                op: crate::EffectRenderOp::AutoCorrect { .. }
+                    | crate::EffectRenderOp::AutoCorrectTemporal { .. },
+                ..
+            }
+        )));
         set_auto_correct(&mut effect, &effect_type, "temporal_smoothing", 0.0);
         set_auto_correct(&mut effect, &effect_type, "scene_detection", 0.5);
+        let identity = auto_correct_compile(&effect);
+        assert!(
+            identity.graph().is_identity(),
+            "scene-only detection is inert without a window even at blend 100"
+        );
+        set_auto_correct(&mut effect, &effect_type, "blend_with_original", 35.0);
+        set_auto_correct(&mut effect, &effect_type, "scene_detection", 0.5);
+        let static_scene_only = auto_correct_compile(&effect);
+        assert_eq!(
+            auto_correct_grade(&static_scene_only).scene_detection(),
+            0.5,
+            "scene-only stays on the static op and keeps its authored field"
+        );
+        let mut temporal = effect.clone();
+        set_auto_correct(&mut temporal, &effect_type, "temporal_smoothing", 0.25);
         let error = crate::compile_clip_effect_graph(
-            std::slice::from_ref(&effect),
+            std::slice::from_ref(&temporal),
             &[],
             mondrian_core::TimelineTime::ZERO,
             mondrian_core::WorkingColorSpace::LinearRec709,
         )
-        .expect_err("scene detection must be rejected even when blend is 100");
+        .expect_err("nonzero smoothing without a frame grid must fail closed");
         assert!(matches!(
             error,
             EffectGraphBuildError::InvalidAuthorState { ref reason, .. }
-                if reason == "auto correct scene detection is not supported; set 场景检测 to 0"
+                if reason == "auto correct temporal smoothing requires the sequence frame grid"
         ));
     }
 
@@ -1691,27 +2381,25 @@ mod tests {
             )
         };
 
-        for (name, value, unsupported) in [
-            (
-                "temporal_smoothing",
-                0.01,
-                "auto correct temporal smoothing is not supported; set 瞬时平滑（秒） to 0",
-            ),
-            (
-                "scene_detection",
-                0.01,
-                "auto correct scene detection is not supported; set 场景检测 to 0",
-            ),
-        ] {
-            let mut effect =
-                crate::instantiate_effect_node(effect_type.clone()).expect("instantiate");
-            set_auto_correct(&mut effect, &effect_type, name, value);
-            let error = compile_effect(&effect).expect_err("nonzero unsupported control must fail");
-            assert!(matches!(
-                error,
-                EffectGraphBuildError::InvalidAuthorState { ref reason, .. } if reason == unsupported
-            ));
-        }
+        // Nonzero smoothing is valid authored state, but without an owner frame
+        // grid the builder fails closed instead of inventing a frame rate.
+        let mut temporal =
+            crate::instantiate_effect_node(effect_type.clone()).expect("instantiate");
+        set_auto_correct(&mut temporal, &effect_type, "temporal_smoothing", 0.01);
+        let error = compile_effect(&temporal).expect_err("missing frame grid must fail closed");
+        assert!(matches!(
+            error,
+            EffectGraphBuildError::InvalidAuthorState { ref reason, .. }
+                if reason == "auto correct temporal smoothing requires the sequence frame grid"
+        ));
+        // Scene detection alone is accepted as inert static state.
+        let mut scene_only =
+            crate::instantiate_effect_node(effect_type.clone()).expect("instantiate");
+        set_auto_correct(&mut scene_only, &effect_type, "scene_detection", 0.01);
+        let scene_compiled = compile_effect(&scene_only).expect("scene-only static graph");
+        let scene_grade = auto_correct_grade(&scene_compiled);
+        assert_eq!(scene_grade.scene_detection(), 0.01);
+        assert_eq!(scene_grade.temporal_smoothing_seconds(), 0.0);
 
         for (name, value) in [
             ("temporal_smoothing", -0.01),
@@ -1820,7 +2508,8 @@ mod tests {
         assert_eq!(contract.state_model, EffectStateModel::Stateless);
         assert_eq!(
             contract.temporal_input,
-            EffectTemporalInputExtent::CURRENT_FRAME
+            EffectTemporalInputExtent::UNBOUNDED,
+            "the static definition floor is unbounded; each instance specialises its extent"
         );
         assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
         assert_eq!(contract.resource_lifetime, EffectResourceLifetime::Frame);
@@ -1841,7 +2530,8 @@ mod tests {
         );
         assert_eq!(
             envelope.aggregate().temporal_input,
-            EffectTemporalInputExtent::CURRENT_FRAME
+            EffectTemporalInputExtent::CURRENT_FRAME,
+            "the default zero-smoothing static instance narrows to the current frame"
         );
         assert_eq!(
             envelope.aggregate().roi_propagation,
@@ -2044,7 +2734,7 @@ mod tests {
         assert!(matches!(
             error,
             crate::adjustment::ControlledRenderOpF32Error::AutoCorrect(
-                AutoCorrectError::TemporalSmoothingUnsupported
+                AutoCorrectError::TemporalWindowRequired
             )
         ));
         assert_eq!(bits_of_slice(&invalid), bits_of_slice(&pixels));
@@ -2235,5 +2925,1086 @@ mod tests {
             .find(|node| node.name == "调色")
             .expect("颜色 / 调色 category");
         assert!(correction.effects.contains(&effect_type));
+    }
+
+    fn tt(numerator: i64, denominator: i64) -> TimelineTime {
+        TimelineTime::new(numerator, denominator).expect("exact test time")
+    }
+
+    fn frame_context(
+        fps: Rational,
+        start: TimelineTime,
+        duration: TimelineTime,
+    ) -> crate::EffectFrameContext {
+        crate::EffectFrameContext::new(
+            fps,
+            crate::EffectProjectGeometry::new(8, 2, mondrian_core::SampleAspectRatio::SQUARE)
+                .expect("test geometry"),
+            mondrian_core::TimelineTimeRange::new(start, duration).expect("test range"),
+        )
+        .expect("test frame context")
+    }
+
+    fn plan(
+        fps: Rational,
+        start: TimelineTime,
+        duration: TimelineTime,
+        time: TimelineTime,
+        smoothing: f32,
+    ) -> Result<AutoCorrectTemporalPlan, AutoCorrectTemporalPlanError> {
+        plan_auto_correct_temporal(frame_context(fps, start, duration), time, smoothing)
+    }
+
+    fn shifts_of(plan: &AutoCorrectTemporalPlan) -> Vec<TimelineTime> {
+        plan.shifts().to_vec()
+    }
+
+    fn assert_well_formed(plan: &AutoCorrectTemporalPlan) {
+        assert!((1..=AUTO_CORRECT_TEMPORAL_MAX_SAMPLES).contains(&plan.shifts().len()));
+        assert_eq!(plan.shifts().len(), usize::from(plan.len()));
+        plan.validate().expect("well-formed plan");
+        assert!(
+            plan.current_index().is_some(),
+            "a plan has exactly one current slot"
+        );
+        for pair in plan.shifts().windows(2) {
+            assert!(pair[0] < pair[1], "shifts must be strictly ascending");
+        }
+    }
+
+    #[test]
+    fn t01_temporal_planner_resolves_bounded_symmetric_window_examples() {
+        let fps24 = Rational::new(24, 1);
+        let fps25 = Rational::new(25, 1);
+        let fps30 = Rational::new(30, 1);
+        let fps60 = Rational::new(60, 1);
+        let ntsc = Rational::new(30000, 1001);
+
+        let zero = plan(fps24, TimelineTime::ZERO, tt(10, 1), tt(5, 1), 0.0).expect("zero plan");
+        assert_eq!(zero.len(), 1);
+        assert_eq!(shifts_of(&zero), [TimelineTime::ZERO]);
+        assert_eq!(zero.current_index(), Some(0));
+        assert_well_formed(&zero);
+
+        let tiny = plan(fps24, TimelineTime::ZERO, tt(10, 1), tt(5, 24), 0.01)
+            .expect("tiny nonzero smoothing still gets ±1 frame");
+        assert_eq!(
+            shifts_of(&tiny),
+            [tt(-1, 24), TimelineTime::ZERO, tt(1, 24)]
+        );
+        assert_eq!(tiny.current_index(), Some(1));
+        assert_well_formed(&tiny);
+
+        let tenth = plan(fps30, TimelineTime::ZERO, tt(1, 1), tt(1, 3), 0.1).expect("0.1 @30");
+        assert_eq!(
+            shifts_of(&tenth),
+            [tt(-1, 30), TimelineTime::ZERO, tt(1, 30)]
+        );
+        assert_well_formed(&tenth);
+
+        let half = plan(fps24, TimelineTime::ZERO, tt(20, 1), tt(10, 24), 0.5).expect("0.5 @24");
+        assert_eq!(
+            shifts_of(&half),
+            [
+                tt(-1, 4),
+                tt(-1, 24),
+                TimelineTime::ZERO,
+                tt(1, 24),
+                tt(1, 4)
+            ]
+        );
+        assert_well_formed(&half);
+
+        let ten = plan(fps60, TimelineTime::ZERO, tt(600, 1), tt(300, 1), 10.0).expect("10 @60");
+        assert_eq!(
+            shifts_of(&ten),
+            [
+                tt(-5, 1),
+                tt(-1, 60),
+                TimelineTime::ZERO,
+                tt(1, 60),
+                tt(5, 1)
+            ]
+        );
+        assert_well_formed(&ten);
+
+        let ntsc_time = tt(149 * 1001, 30000);
+        let ntsc_plan = plan(ntsc, TimelineTime::ZERO, tt(10, 1), ntsc_time, 2.0).expect("NTSC");
+        assert_eq!(
+            shifts_of(&ntsc_plan),
+            [
+                tt(-29029, 30000),
+                tt(-1001, 30000),
+                TimelineTime::ZERO,
+                tt(1001, 30000),
+                tt(29029, 30000),
+            ]
+        );
+        assert_well_formed(&ntsc_plan);
+
+        // A nonzero owner-range start anchors the same grid shifts at t.
+        let start = tt(5, 1);
+        let anchored = plan(fps24, start, tt(5, 1), tt(130, 24), 0.5).expect("start-anchored");
+        assert_eq!(shifts_of(&anchored), shifts_of(&half));
+        assert_well_formed(&anchored);
+
+        // A subframe output keeps t as the current sample; neighbours use exact
+        // grid ticks, so the shifts are not multiples of 1/fps.
+        let subframe =
+            plan(fps25, TimelineTime::ZERO, tt(1, 1), tt(52, 125), 0.1).expect("subframe");
+        assert_eq!(
+            shifts_of(&subframe),
+            [tt(-7, 125), TimelineTime::ZERO, tt(3, 125)]
+        );
+        assert_eq!(subframe.current_index(), Some(1));
+        assert_well_formed(&subframe);
+
+        // Five-frame owner at 24 fps: clamped targets are deduplicated and sorted.
+        let short = tt(5, 24);
+        let first =
+            plan(fps24, TimelineTime::ZERO, short, TimelineTime::ZERO, 0.5).expect("first frame");
+        assert_eq!(shifts_of(&first), [TimelineTime::ZERO, tt(1, 24), tt(1, 6)]);
+        assert_eq!(first.current_index(), Some(0));
+        let middle = plan(fps24, TimelineTime::ZERO, short, tt(2, 24), 0.5).expect("middle frame");
+        assert_eq!(
+            shifts_of(&middle),
+            [
+                tt(-1, 12),
+                tt(-1, 24),
+                TimelineTime::ZERO,
+                tt(1, 24),
+                tt(1, 12)
+            ]
+        );
+        assert_eq!(middle.current_index(), Some(2));
+        let last = plan(fps24, TimelineTime::ZERO, short, tt(4, 24), 0.5).expect("last frame");
+        assert_eq!(
+            shifts_of(&last),
+            [tt(-1, 6), tt(-1, 24), TimelineTime::ZERO]
+        );
+        assert_eq!(last.current_index(), Some(2));
+        for frame in 0..5 {
+            let planned = plan(fps24, TimelineTime::ZERO, short, tt(frame, 24), 10.0)
+                .expect("large W clamps to the same unique frames");
+            assert!(planned.shifts().len() <= AUTO_CORRECT_TEMPORAL_MAX_SAMPLES);
+            assert_well_formed(&planned);
+            for shift in planned.shifts() {
+                let sample_time = tt(frame, 24).checked_add(*shift).expect("sample time");
+                assert!(sample_time >= TimelineTime::ZERO && sample_time < short);
+            }
+        }
+        assert_eq!(
+            shifts_of(&plan(fps24, TimelineTime::ZERO, short, tt(2, 24), 10.0).expect("clamped")),
+            shifts_of(&middle)
+        );
+
+        // One-frame owner always collapses to the single current sample.
+        let one = plan(
+            fps24,
+            TimelineTime::ZERO,
+            tt(1, 24),
+            TimelineTime::ZERO,
+            10.0,
+        )
+        .expect("one frame");
+        assert_eq!(one.len(), 1);
+        assert_eq!(shifts_of(&one), [TimelineTime::ZERO]);
+
+        // No wrap: the first frame only looks forward, the last only backward.
+        assert!(first.shifts().iter().all(|shift| !shift.is_negative()));
+        assert!(last.shifts().iter().all(|shift| shift.is_negative() || shift.is_zero()));
+        for (time, planned) in [
+            (TimelineTime::ZERO, &first),
+            (tt(2, 24), &middle),
+            (tt(4, 24), &last),
+        ] {
+            for shift in planned.shifts() {
+                let sample_time = time.checked_add(*shift).expect("in-range sample");
+                assert!(sample_time >= TimelineTime::ZERO && sample_time < short);
+            }
+        }
+    }
+
+    #[test]
+    fn t02_temporal_planner_rejects_out_of_range_invalid_smoothing_and_overflow() {
+        let fps24 = Rational::new(24, 1);
+        let duration = tt(1, 1);
+        for time in [tt(-1, 24), tt(1, 1), tt(25, 24)] {
+            assert_eq!(
+                plan(fps24, TimelineTime::ZERO, duration, time, 0.1)
+                    .expect_err("time outside the half-open owner range"),
+                AutoCorrectTemporalPlanError::TimeOutOfRange
+            );
+        }
+        let start = tt(5, 1);
+        for time in [tt(119, 24), tt(6, 1)] {
+            assert_eq!(
+                plan(fps24, start, duration, time, 0.1).expect_err("range anchored at start"),
+                AutoCorrectTemporalPlanError::TimeOutOfRange
+            );
+        }
+        for smoothing in [-0.0001, 10.0001, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                plan(
+                    fps24,
+                    TimelineTime::ZERO,
+                    duration,
+                    TimelineTime::ZERO,
+                    smoothing
+                )
+                .expect_err("invalid smoothing must be rejected by the planner"),
+                AutoCorrectTemporalPlanError::SmoothingOutOfRange
+            );
+        }
+        // Frame-grid arithmetic that cannot fit the exact TimelineTime frame
+        // domain fails closed with a typed timing error, never a wrapped frame.
+        let huge = Rational::new(i64::MAX, 1);
+        let error = plan(huge, TimelineTime::ZERO, tt(1, 1), TimelineTime::ZERO, 10.0)
+            .expect_err("overflowing frame span");
+        assert!(
+            matches!(error, AutoCorrectTemporalPlanError::Time(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn t03_temporal_plan_validation_rejects_malformed_shapes() {
+        let zero = TimelineTime::ZERO;
+        let minus = tt(-1, 24);
+        let plus = tt(1, 24);
+        let two = tt(2, 24);
+        let valid = AutoCorrectTemporalPlan::new([minus, zero, plus, zero, zero], 3)
+            .expect("valid three-sample plan");
+        assert_eq!(valid.len(), 3);
+        assert_eq!(valid.shifts(), &[minus, zero, plus]);
+        assert_eq!(valid.current_index(), Some(1));
+        // Trailing entries beyond len are unused and do not affect validation.
+        assert!(AutoCorrectTemporalPlan::new([minus, zero, plus, two, two], 3).is_ok());
+        assert_eq!(
+            AutoCorrectTemporalPlan::new([zero, zero, zero, zero, zero], 1)
+                .expect("single current sample")
+                .shifts(),
+            &[zero]
+        );
+
+        for (shifts, len) in [
+            ([zero; 5], 0_u8),
+            ([zero; 5], 6_u8),
+            ([plus, minus, zero, zero, zero], 3_u8),
+            ([minus, minus, zero, plus, zero], 4_u8),
+            ([plus, plus, zero, zero, zero], 3_u8),
+            ([minus, plus, two, zero, zero], 3_u8),
+            ([minus, zero, zero, plus, zero], 4_u8),
+            ([minus, plus, two, zero, zero], 4_u8),
+        ] {
+            let error = AutoCorrectTemporalPlan::new(shifts, len)
+                .expect_err("malformed plan shape must be rejected");
+            assert!(
+                matches!(error, AutoCorrectTemporalPlanError::InvalidPlan(_)),
+                "len={len}, shifts={shifts:?}: {error:?}"
+            );
+        }
+    }
+
+    fn histogram(entries: &[([u8; 3], u64)]) -> FrameHistogram {
+        let mut histogram = FrameHistogram::default();
+        for (rgb, count) in entries {
+            histogram.eligible += *count;
+            for (channel, value) in rgb.iter().enumerate() {
+                histogram.rgb[channel][*value as usize] += *count;
+            }
+        }
+        histogram
+    }
+
+    #[test]
+    fn t04_scene_change_score_matches_hand_computed_marginal_wasserstein() {
+        let mid = histogram(&[([128, 128, 128], 4)]);
+        assert_eq!(scene_change_score(&mid, &mid), Some(0.0));
+
+        let black = histogram(&[([0, 0, 0], 4)]);
+        let white = histogram(&[([255, 255, 255], 7)]);
+        assert_eq!(scene_change_score(&black, &white), Some(1.0));
+        assert_eq!(scene_change_score(&white, &black), Some(1.0));
+        assert_eq!(scene_change_score(&black, &black), Some(0.0));
+
+        // Only the red marginal changes; the score is the average over all three.
+        let cold = histogram(&[([0, 128, 0], 3)]);
+        let hot = histogram(&[([255, 128, 0], 3)]);
+        let score = scene_change_score(&cold, &hot).expect("score");
+        assert!((score - 1.0 / 3.0).abs() < 1e-12, "{score}");
+
+        // Red and green each move from 0 to 255; blue stays equal.
+        let two = scene_change_score(
+            &histogram(&[([0, 0, 128], 2)]),
+            &histogram(&[([255, 255, 128], 2)]),
+        )
+        .expect("score");
+        assert!((two - 2.0 / 3.0).abs() < 1e-12, "{two}");
+
+        // Half-at-0 / half-at-255 vs constant 128 has W1 = 127.5 levels => 0.5.
+        let split = histogram(&[([0, 0, 0], 2), ([255, 255, 255], 2)]);
+        assert_eq!(scene_change_score(&split, &mid), Some(0.5));
+        assert_eq!(scene_change_score(&mid, &split), Some(0.5));
+
+        // Different eligible counts only normalise each CDF, never reweight frames.
+        let half_mid = histogram(&[([128, 128, 128], 2)]);
+        assert_eq!(scene_change_score(&half_mid, &mid), Some(0.0));
+
+        // Empty histograms have no defined score and act as a barrier.
+        let empty = FrameHistogram::default();
+        assert_eq!(scene_change_score(&empty, &mid), None);
+        assert_eq!(scene_change_score(&mid, &empty), None);
+        assert_eq!(scene_change_score(&empty, &empty), None);
+    }
+
+    #[test]
+    fn t05_scene_cut_rules_are_inclusive_thresholds_with_empty_barriers() {
+        let low = histogram(&[([0, 0, 0], 4)]);
+        let mid = histogram(&[([128, 128, 128], 4)]);
+        let high = histogram(&[([255, 255, 255], 4)]);
+        let empty = FrameHistogram::default();
+        let run = |frames: &[FrameHistogram], current: usize, threshold: f32| {
+            let mut padded = [FrameHistogram::default(); AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+            padded[..frames.len()].clone_from_slice(frames);
+            contributing_run(&padded, frames.len(), current, threshold)
+        };
+        assert_eq!(run(&[low, mid, high], 1, 0.0), (0, 2));
+        assert_eq!(run(&[low, mid, high], 1, 0.6), (0, 2));
+        assert_eq!(
+            run(&[low, mid, high], 1, 0.502),
+            (0, 2),
+            "threshold above 128/255"
+        );
+        assert_eq!(
+            run(&[low, mid, high], 1, 0.501),
+            (1, 2),
+            "threshold below 128/255"
+        );
+        assert_eq!(run(&[low, mid, high], 1, 0.5), (1, 2));
+        assert_eq!(
+            run(&[low, mid, high], 1, 0.498),
+            (1, 1),
+            "both adjacent scores reach 0.498"
+        );
+        assert_eq!(run(&[low, mid, high], 0, 0.501), (0, 0));
+        assert_eq!(run(&[low, mid, high], 2, 0.501), (1, 2));
+        assert_eq!(run(&[low, mid, high], 2, 0.49), (2, 2));
+        // scene_detection == 1 cuts only a max-score (pure 0 -> 255) boundary.
+        assert_eq!(run(&[low, mid, high], 1, 1.0), (0, 2));
+        assert_eq!(
+            run(&[low, high, low], 1, 1.0),
+            (1, 1),
+            "score == threshold cuts"
+        );
+        let just_below_one = f32::from_bits(1.0_f32.to_bits() - 1);
+        assert_eq!(run(&[low, high, low], 1, just_below_one), (1, 1));
+        // Multiple cuts keep only the current frame.
+        assert_eq!(run(&[low, high, low, high, low], 2, 0.6), (2, 2));
+        // An empty adjacent frame is a barrier regardless of threshold.
+        assert_eq!(run(&[low, empty, high], 0, 0.0001), (0, 0));
+        assert_eq!(run(&[low, empty, high], 2, 0.0001), (2, 2));
+        assert_eq!(run(&[low, empty, high, high, high], 2, 0.6), (2, 4));
+    }
+
+    /// Call the temporal kernel with chronological neighbours excluding the
+    /// current frame inserted at `current_index`.
+    fn temporal_apply(
+        current: &mut [[f32; 4]],
+        neighbours: &[&[[f32; 4]]],
+        current_index: usize,
+        grade: &AutoCorrectGrade,
+    ) -> Result<bool, AutoCorrectTemporalControlledError<()>> {
+        let mut slots: Vec<Option<&[[f32; 4]]>> = vec![None; neighbours.len() + 1];
+        let mut source = 0_usize;
+        for (index, slot) in slots.iter_mut().enumerate() {
+            if index != current_index {
+                *slot = Some(neighbours[source]);
+                source += 1;
+            }
+        }
+        let mut checkpoint = || Ok::<(), ()>(());
+        apply_auto_correct_temporal_f32_controlled(
+            current,
+            &slots,
+            current_index,
+            grade,
+            &mut checkpoint,
+        )
+    }
+
+    fn oracle_frame_histogram(pixels: &[[f32; 4]]) -> ([[u64; 256]; 3], u64) {
+        let mut rgb = [[0_u64; 256]; 3];
+        let mut eligible = 0_u64;
+        for pixel in pixels {
+            let ineligible = !pixel[3].is_finite()
+                || pixel[3] <= 0.0
+                || pixel[..3].iter().any(|value| !value.is_finite());
+            if ineligible {
+                continue;
+            }
+            eligible += 1;
+            for channel in 0..3 {
+                rgb[channel][(pixel[channel].clamp(0.0, 1.0) * 255.0).round() as usize] += 1;
+            }
+        }
+        (rgb, eligible)
+    }
+
+    fn oracle_score(
+        first: &[[u64; 256]; 3],
+        first_count: u64,
+        second: &[[u64; 256]; 3],
+        second_count: u64,
+    ) -> f64 {
+        let mut total = 0.0_f64;
+        for channel in 0..3 {
+            let mut first_cumulative = 0_u64;
+            let mut second_cumulative = 0_u64;
+            for bin in 0..255 {
+                first_cumulative += first[channel][bin];
+                second_cumulative += second[channel][bin];
+                total += (first_cumulative as f64 / first_count as f64
+                    - second_cumulative as f64 / second_count as f64)
+                    .abs();
+            }
+        }
+        (total / 765.0).clamp(0.0, 1.0)
+    }
+
+    fn oracle_tones(
+        pooled: &[[u64; 256]; 3],
+        count: u64,
+        grade: &AutoCorrectGrade,
+    ) -> ([f32; 3], [f32; 3], [f64; 3]) {
+        let mut lower = [0.0_f32; 3];
+        let mut upper = [1.0_f32; 3];
+        for channel in 0..3 {
+            let histogram = &pooled[channel];
+            let lower_bin = if grade.trim_black() == 0.0 {
+                histogram.iter().position(|sample_count| *sample_count > 0).unwrap_or(0)
+            } else {
+                let target = f64::from(grade.trim_black()) / 100.0 * count as f64;
+                let mut cumulative = 0_u64;
+                let mut selected = 255_usize;
+                for (bin, sample_count) in histogram.iter().enumerate() {
+                    cumulative += *sample_count;
+                    if cumulative as f64 >= target {
+                        selected = bin;
+                        break;
+                    }
+                }
+                selected
+            };
+            let upper_bin = if grade.trim_white() == 0.0 {
+                histogram.iter().rposition(|sample_count| *sample_count > 0).unwrap_or(255)
+            } else {
+                let target = f64::from(grade.trim_white()) / 100.0 * count as f64;
+                let mut tail = 0_u64;
+                let mut selected = 0_usize;
+                for (bin, sample_count) in histogram.iter().enumerate().rev() {
+                    tail += *sample_count;
+                    if tail as f64 >= target {
+                        selected = bin;
+                        break;
+                    }
+                }
+                selected
+            };
+            lower[channel] = lower_bin as f32 / 255.0;
+            upper[channel] = upper_bin as f32 / 255.0;
+        }
+        let mut gammas = [1.0_f64; 3];
+        if grade.neutral_midtones() > 0.0 {
+            let mut anchors = [0.0_f64; 3];
+            let mut supported = true;
+            for channel in 0..3 {
+                let mut weight_total = 0.0_f64;
+                let mut weighted_log = 0.0_f64;
+                for (bin, sample_count) in pooled[channel].iter().enumerate() {
+                    if *sample_count == 0 {
+                        continue;
+                    }
+                    let level = bin as f64 / 255.0;
+                    let t = if upper[channel] > lower[channel] {
+                        ((level - f64::from(lower[channel]))
+                            / (f64::from(upper[channel]) - f64::from(lower[channel])))
+                        .clamp(0.0, 1.0)
+                    } else {
+                        level.clamp(0.0, 1.0)
+                    };
+                    let weight = 4.0 * t * (1.0 - t);
+                    if weight > 0.0 {
+                        let count = *sample_count as f64;
+                        weight_total += count * weight;
+                        weighted_log += count * weight * t.ln();
+                    }
+                }
+                if weight_total > 0.0 && weighted_log.is_finite() {
+                    let anchor = weighted_log / weight_total;
+                    if anchor.is_finite() {
+                        anchors[channel] = anchor;
+                        continue;
+                    }
+                }
+                supported = false;
+                break;
+            }
+            if supported && !(anchors[0] == anchors[1] && anchors[1] == anchors[2]) {
+                let mean = (anchors[0] + anchors[1] + anchors[2]) / 3.0;
+                let strength = f64::from(grade.neutral_midtones());
+                for channel in 0..3 {
+                    let raw = (mean / anchors[channel]).clamp(0.25, 4.0);
+                    gammas[channel] = 1.0 + strength * (raw - 1.0);
+                }
+            }
+        }
+        (lower, upper, gammas)
+    }
+
+    fn oracle_map(
+        current: &[[f32; 4]],
+        pooled: &[[u64; 256]; 3],
+        count: u64,
+        grade: &AutoCorrectGrade,
+    ) -> (Vec<[f32; 4]>, bool) {
+        let (lower, upper, gammas) = oracle_tones(pooled, count, grade);
+        let curves: [Option<[f32; 257]>; 3] = std::array::from_fn(|channel| {
+            if gammas[channel] == 1.0 {
+                return None;
+            }
+            let mut curve = [0.0_f32; 257];
+            for (index, knot) in curve.iter_mut().enumerate().skip(1).take(255) {
+                *knot = ((index as f64) / 256.0).powf(gammas[channel]) as f32;
+            }
+            curve[256] = 1.0;
+            Some(curve)
+        });
+        let blend = grade.blend_with_original() / 100.0;
+        let mut output = current.to_vec();
+        let mut changed = false;
+        for pixel in &mut output {
+            let eligible = pixel[3].is_finite()
+                && pixel[3] > 0.0
+                && pixel[0].is_finite()
+                && pixel[1].is_finite()
+                && pixel[2].is_finite();
+            if !eligible {
+                continue;
+            }
+            let original = [pixel[0], pixel[1], pixel[2]];
+            for channel in 0..3 {
+                let clamped = original[channel].clamp(0.0, 1.0);
+                let t = if upper[channel] > lower[channel] {
+                    ((clamped - lower[channel]) / (upper[channel] - lower[channel])).clamp(0.0, 1.0)
+                } else {
+                    clamped
+                };
+                let y = match &curves[channel] {
+                    Some(curve) => {
+                        let scaled = t * 256.0;
+                        let index = (scaled.floor() as usize).min(255);
+                        let fraction = scaled - index as f32;
+                        curve[index] + (curve[index + 1] - curve[index]) * fraction
+                    }
+                    None => t,
+                };
+                let z = if blend == 0.0 {
+                    y
+                } else if blend == 1.0 {
+                    original[channel]
+                } else {
+                    let inverse = 1.0 - blend;
+                    inverse * y + blend * original[channel]
+                };
+                changed |= z.to_bits() != original[channel].to_bits();
+                pixel[channel] = z;
+            }
+        }
+        (output, changed)
+    }
+
+    fn oracle_temporal(
+        current: &[[f32; 4]],
+        frames: &[&[[f32; 4]]],
+        current_index: usize,
+        grade: &AutoCorrectGrade,
+    ) -> (Vec<[f32; 4]>, bool) {
+        let histograms: Vec<([[u64; 256]; 3], u64)> =
+            frames.iter().map(|pixels| oracle_frame_histogram(pixels)).collect();
+        if histograms[current_index].1 == 0 {
+            return (current.to_vec(), false);
+        }
+        let threshold = f64::from(grade.scene_detection());
+        let cut = |left: usize, right: usize| {
+            grade.scene_detection() != 0.0
+                && (histograms[left].1 == 0
+                    || histograms[right].1 == 0
+                    || oracle_score(
+                        &histograms[left].0,
+                        histograms[left].1,
+                        &histograms[right].0,
+                        histograms[right].1,
+                    ) >= threshold)
+        };
+        let mut start = current_index;
+        while start > 0 && !cut(start - 1, start) {
+            start -= 1;
+        }
+        let mut end = current_index;
+        while end + 1 < frames.len() && !cut(end, end + 1) {
+            end += 1;
+        }
+        let mut pooled = [[0_u64; 256]; 3];
+        let mut count = 0_u64;
+        for (rgb, eligible) in &histograms[start..=end] {
+            count += *eligible;
+            for channel in 0..3 {
+                for bin in 0..256 {
+                    pooled[channel][bin] += rgb[channel][bin];
+                }
+            }
+        }
+        oracle_map(current, &pooled, count, grade)
+    }
+
+    fn sample_pixels() -> Vec<[f32; 4]> {
+        vec![
+            [0.12, 0.64, 0.35, 1.0],
+            [0.87, 0.25, 0.5, 0.4],
+            [0.4, 0.4, 0.4, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.8, 0.1, 0.2, 0.0],
+            [0.25, 0.99, 0.73, 1.0],
+            [0.33, 0.33, 0.33, 0.05],
+            [f32::NAN, 0.2, 0.3, 1.0],
+            [0.5, f32::INFINITY, 0.3, 1.0],
+            [0.7, 0.2, 0.1, f32::NAN],
+        ]
+    }
+
+    #[test]
+    fn t06_single_frame_and_empty_neighbours_match_the_static_kernel_bit_for_bit() {
+        let current = sample_pixels();
+        let empty = vec![[0.0_f32, 0.0, 0.0, 0.0]; current.len()];
+        let ineligible = vec![[f32::NAN, 0.2, 0.3, 1.0]; current.len()];
+        let grades = [
+            grade([0.0, 0.0, 0.1, 0.1, 0.0, 0.0]),
+            grade([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            grade([0.0, 0.0, 2.0, 3.0, 0.5, 35.0]),
+            grade([0.0, 0.0, 0.5, 0.5, 1.0, 0.0]),
+            grade([0.0, 0.0, 0.0, 10.0, 0.5, 100.0]),
+            grade([0.0, 0.6, 0.2, 0.15, 0.2, 35.0]),
+            grade([0.0, 0.0, 0.3, 0.25, 0.2, 75.0]),
+        ];
+        for grade in grades {
+            let mut expected = current.clone();
+            let expected_changed =
+                auto_correct_frame_f32(&mut expected, &grade).expect("static kernel");
+            let mut actual = current.clone();
+            let changed = temporal_apply(&mut actual, &[], 0, &grade).expect("single sample");
+            assert_eq!(bits_of_slice(&actual), bits_of_slice(&expected));
+            assert_eq!(changed, expected_changed);
+
+            let empty_slice: &[[f32; 4]] = &empty;
+            let ineligible_slice: &[[f32; 4]] = &ineligible;
+            for (current_index, neighbours) in [
+                (0_usize, vec![empty_slice]),
+                (1, vec![ineligible_slice]),
+                (1, vec![empty_slice, empty_slice]),
+                (2, vec![empty_slice, ineligible_slice]),
+                (0, vec![ineligible_slice, empty_slice]),
+            ] {
+                let mut actual = current.clone();
+                let changed = temporal_apply(&mut actual, &neighbours, current_index, &grade)
+                    .expect("ineligible neighbour");
+                assert_eq!(
+                    bits_of_slice(&actual),
+                    bits_of_slice(&expected),
+                    "an empty neighbour must add no statistics and must not disturb the static result"
+                );
+                assert_eq!(changed, expected_changed);
+            }
+        }
+    }
+
+    #[test]
+    fn t07_temporal_kernel_pools_integer_histograms_and_matches_independent_oracle() {
+        // Pooling the neighbours' raw counts extends the observed 0..255 range,
+        // so the current frame is no longer stretched to its own extrema.
+        let current = vec![[0.4, 0.4, 0.4, 1.0], [0.6, 0.6, 0.6, 1.0]];
+        let neighbour = vec![[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
+        let flatten = grade([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut pooled = current.clone();
+        assert!(
+            !temporal_apply(&mut pooled, &[&neighbour], 0, &flatten).expect("pooled kernel"),
+            "pooling 0..1 gives the identity base curve"
+        );
+        assert_eq!(bits_of_slice(&pooled), bits_of_slice(&current));
+        let mut solo = current.clone();
+        assert!(auto_correct_frame_f32(&mut solo, &flatten).expect("static kernel"));
+        assert_ne!(
+            bits_of_slice(&solo),
+            bits_of_slice(&current),
+            "without the neighbour the current frame stretches to its own extrema"
+        );
+
+        let frames: Vec<Vec<[f32; 4]>> = vec![
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.08, 0.21, 0.42, 1.0],
+                [0.3, 0.31, 0.62, 0.5],
+                [0.7, 0.8, 0.9, 0.0],
+                [0.11, 0.14, 0.18, 1.0],
+            ],
+            vec![
+                [0.22, 0.35, 0.53, 1.0],
+                [0.46, 0.51, 0.58, 1.0],
+                [0.61, 0.64, 0.68, 0.75],
+                [0.84, 0.72, 0.36, 1.0],
+                [f32::NAN, 0.3, 0.2, 1.0],
+            ],
+            vec![
+                [1.0, 0.9, 0.85, 1.0],
+                [0.95, 0.55, 0.43, 1.0],
+                [0.49, 0.23, 0.27, 0.2],
+                [0.03, 0.05, 0.09, 1.0],
+                [0.28, 0.39, 0.62, 1.0],
+            ],
+        ];
+        let frame_refs: Vec<&[[f32; 4]]> = frames.iter().map(Vec::as_slice).collect();
+        let grades = [
+            grade([0.5, 0.0, 0.2, 0.15, 0.2, 35.0]),
+            grade([0.5, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            grade([0.5, 0.3, 0.3, 0.3, 0.0, 60.0]),
+            grade([0.5, 1.0, 0.0, 0.0, 0.5, 0.0]),
+            grade([0.5, 0.0, 0.05, 0.4, 0.8, 25.0]),
+        ];
+        for grade in grades {
+            let (expected, expected_changed) = oracle_temporal(&frames[1], &frame_refs, 1, &grade);
+            let mut current = frames[1].clone();
+            let changed = temporal_apply(&mut current, &[&frames[0], &frames[2]], 1, &grade)
+                .expect("temporal kernel");
+            assert_eq!(
+                bits_of_slice(&current),
+                bits_of_slice(&expected),
+                "{grade:?}"
+            );
+            assert_eq!(changed, expected_changed, "{grade:?}");
+            assert_eq!(
+                frames[0], frame_refs[0],
+                "the left neighbour is never modified"
+            );
+            assert_eq!(
+                frames[2], frame_refs[2],
+                "the right neighbour is never modified"
+            );
+        }
+
+        // With scene detection disabled the pooled integer sums are order
+        // invariant: reversing the chronological window changes nothing.
+        let grade = grade([0.5, 0.0, 0.12, 0.18, 0.35, 40.0]);
+        let mut forward = frames[1].clone();
+        temporal_apply(&mut forward, &[&frames[0], &frames[2]], 1, &grade).expect("forward window");
+        let mut reversed = frames[1].clone();
+        temporal_apply(&mut reversed, &[&frames[2], &frames[0]], 1, &grade)
+            .expect("reversed window");
+        assert_eq!(bits_of_slice(&forward), bits_of_slice(&reversed));
+        let mut repeated = frames[1].clone();
+        temporal_apply(&mut repeated, &[&frames[0], &frames[2]], 1, &grade)
+            .expect("repeated window");
+        assert_eq!(bits_of_slice(&forward), bits_of_slice(&repeated));
+    }
+
+    fn flat_frame(level: f32) -> Vec<[f32; 4]> {
+        vec![[level, level, level, 1.0]; 8]
+    }
+
+    fn paired_frame(first: f32, second: f32) -> Vec<[f32; 4]> {
+        let mut frame = vec![[first, first, first, 1.0]; 8];
+        for pixel in frame.iter_mut().skip(4) {
+            *pixel = [second, second, second, 1.0];
+        }
+        frame
+    }
+
+    #[test]
+    fn t08_temporal_kernel_scene_reset_keeps_only_the_current_run() {
+        let low = flat_frame(0.0);
+        let high = flat_frame(1.0);
+        let empty = vec![[0.0, 0.0, 0.0, 0.0]; 8];
+        let paired = paired_frame(0.2, 0.8);
+        let lower_mid = flat_frame(0.4);
+        let upper_mid = flat_frame(0.6);
+        let trim = grade([0.5, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        let check = |current: &[[f32; 4]],
+                     frames: &[&[[f32; 4]]],
+                     current_index: usize,
+                     grade: &AutoCorrectGrade| {
+            let (expected, expected_changed) =
+                oracle_temporal(current, frames, current_index, grade);
+            let mut actual = current.to_vec();
+            let neighbours: Vec<&[[f32; 4]]> = frames
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != current_index)
+                .map(|(_, frame)| *frame)
+                .collect();
+            let changed = temporal_apply(&mut actual, &neighbours, current_index, grade)
+                .expect("scene kernel");
+            assert_eq!(
+                bits_of_slice(&actual),
+                bits_of_slice(&expected),
+                "{grade:?}"
+            );
+            assert_eq!(changed, expected_changed, "{grade:?}");
+        };
+
+        // Both adjacent scores are exactly 0.5. At 0.5 both boundaries cut, so
+        // only the current frame contributes; just above 0.5 nothing cuts and
+        // all three frames pool; scene 0 also pools everything.
+        let frames: [&[[f32; 4]]; 3] = [&low, &paired, &high];
+        let cut_both = grade([0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        let just_above = grade([
+            0.5,
+            f32::from_bits(0.5_f32.to_bits() + 1),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ]);
+        let off = grade([0.5, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut current_only = paired.clone();
+        assert!(temporal_apply(&mut current_only, &[&low, &high], 1, &cut_both).expect("cut both"));
+        assert_eq!(
+            bits_of_slice(&current_only),
+            bits_of_slice(&paired_frame(0.0, 1.0))
+        );
+        check(&paired, &frames, 1, &cut_both);
+        check(&paired, &frames, 1, &just_above);
+        check(&paired, &frames, 1, &off);
+        let mut pooled = paired.clone();
+        temporal_apply(&mut pooled, &[&low, &high], 1, &just_above).expect("just above");
+        assert_eq!(bits_of_slice(&pooled), bits_of_slice(&paired));
+
+        // Asymmetric cuts: 0.4 is closer to 0 than to 1, so at threshold 0.5
+        // the left boundary survives and the right boundary cuts.
+        let frames: [&[[f32; 4]]; 3] = [&low, &lower_mid, &high];
+        check(
+            &lower_mid,
+            &frames,
+            1,
+            &grade([0.5, 0.5, 0.0, 0.0, 0.0, 0.0]),
+        );
+        // 0.6 is closer to 1: the left boundary cuts while the right survives.
+        let frames: [&[[f32; 4]]; 3] = [&low, &upper_mid, &high];
+        check(
+            &upper_mid,
+            &frames,
+            1,
+            &grade([0.5, 0.5, 0.0, 0.0, 0.0, 0.0]),
+        );
+
+        // An empty adjacent frame is a barrier; the empty current frame is
+        // returned bit-unchanged before any mapping.
+        let frames: [&[[f32; 4]]; 3] = [&empty, &paired, &high];
+        check(
+            &paired,
+            &frames,
+            1,
+            &grade([0.5, 0.0001, 0.0, 0.0, 0.0, 0.0]),
+        );
+        let mut empty_current = empty.clone();
+        assert!(!temporal_apply(
+            &mut empty_current,
+            &[&low, &high],
+            1,
+            &grade([0.5, 1.0, 0.2, 0.2, 0.5, 0.0])
+        )
+        .expect("empty current"));
+        assert_eq!(bits_of_slice(&empty_current), bits_of_slice(&empty));
+
+        // scene_detection == 1 cuts only a max-score boundary; a pure 0 -> 1
+        // boundary around the current frame leaves the current frame alone.
+        let frames: [&[[f32; 4]]; 3] = [&low, &high, &low];
+        check(&high, &frames, 1, &grade([0.5, 1.0, 0.0, 0.0, 0.0, 0.0]));
+        let mut single = high.clone();
+        temporal_apply(&mut single, &[&low, &low], 1, &trim)
+            .expect("scene-disabled pooled high frame");
+        assert_eq!(bits_of_slice(&single), bits_of_slice(&high));
+    }
+
+    #[test]
+    fn t09_temporal_kernel_cancels_at_every_checkpoint_and_rejects_bad_windows() {
+        let current = sample_pixels();
+        let neighbour = vec![[0.25_f32, 0.25, 0.25, 1.0]; current.len()];
+        let kernel_grade = grade([0.5, 0.0, 0.25, 0.2, 0.4, 30.0]);
+
+        // Identity short-circuits before scanning or mutating any frame.
+        let identity = grade([0.0, 0.0, 0.0, 0.0, 0.0, 100.0]);
+        let mut unchanged = current.clone();
+        let mut calls = 0_usize;
+        let window = [None, Some(neighbour.as_slice())];
+        let changed = apply_auto_correct_temporal_f32_controlled(
+            &mut unchanged,
+            &window,
+            0,
+            &identity,
+            &mut || {
+                calls += 1;
+                Ok::<(), usize>(())
+            },
+        )
+        .expect("identity temporal kernel");
+        assert!(!changed);
+        assert_eq!(calls, 0);
+        assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&current));
+
+        // A large frame crosses checkpoint boundaries inside every histogram
+        // scan and the mapping sweep.
+        let large_len = CHECKPOINT_STRIDE + 5;
+        let large_current = vec![[0.4, 0.5, 0.6, 1.0]; large_len];
+        let large_neighbour = vec![[0.1, 0.2, 0.3, 1.0]; large_len];
+        let large_window = [None, Some(large_neighbour.as_slice())];
+        let total_checkpoints = 8_usize; // (1 + 2) per histogram scan * 2 + 2 map chunks
+        let mut success = large_current.clone();
+        let mut calls = 0_usize;
+        apply_auto_correct_temporal_f32_controlled(
+            &mut success,
+            &large_window,
+            0,
+            &kernel_grade,
+            &mut || {
+                calls += 1;
+                Ok::<(), usize>(())
+            },
+        )
+        .expect("large temporal kernel");
+        assert_eq!(calls, total_checkpoints);
+
+        for cancel_at in 1..=total_checkpoints {
+            let mut attempt = large_current.clone();
+            let mut calls = 0_usize;
+            let error = apply_auto_correct_temporal_f32_controlled(
+                &mut attempt,
+                &large_window,
+                0,
+                &kernel_grade,
+                &mut || {
+                    calls += 1;
+                    if calls == cancel_at {
+                        Err(cancel_at)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .expect_err("every checkpoint must propagate cancellation");
+            assert!(
+                matches!(error, AutoCorrectTemporalControlledError::Checkpoint(at) if at == cancel_at)
+            );
+            assert_eq!(calls, cancel_at);
+            if cancel_at <= 7 {
+                assert_eq!(
+                    bits_of_slice(&attempt),
+                    bits_of_slice(&large_current),
+                    "cancellation before the mapping sweep must not mutate the current frame"
+                );
+            }
+        }
+
+        // Extent and malformed-window failures are typed and never touch pixels.
+        let short = vec![[0.0, 0.0, 0.0, 1.0]; current.len() - 1];
+        let mut attempt = current.clone();
+        let error = temporal_apply(&mut attempt, &[&short], 0, &kernel_grade)
+            .expect_err("neighbour extent mismatch");
+        assert!(matches!(
+            error,
+            AutoCorrectTemporalControlledError::ExtentMismatch { expected, actual }
+                if expected == current.len() && actual == current.len() - 1
+        ));
+        assert_eq!(bits_of_slice(&attempt), bits_of_slice(&current));
+
+        let mut attempt = current.clone();
+        let mut checkpoint = || Ok::<(), ()>(());
+        for window in [
+            Vec::<Option<&[[f32; 4]]>>::new(),
+            vec![None; 6],
+            vec![None, None],
+            vec![Some(current.as_slice()), Some(current.as_slice())],
+            vec![None, Some(current.as_slice()), None],
+        ] {
+            let current_index = 0;
+            let error = apply_auto_correct_temporal_f32_controlled(
+                &mut attempt,
+                &window,
+                current_index,
+                &kernel_grade,
+                &mut checkpoint,
+            )
+            .expect_err("malformed window");
+            assert!(
+                matches!(error, AutoCorrectTemporalControlledError::InvalidWindow(_)),
+                "{error:?}"
+            );
+        }
+        let mut checkpoint = || Ok::<(), ()>(());
+        let error = apply_auto_correct_temporal_f32_controlled(
+            &mut attempt,
+            &[None],
+            1,
+            &kernel_grade,
+            &mut checkpoint,
+        )
+        .expect_err("current index outside window");
+        assert!(matches!(
+            error,
+            AutoCorrectTemporalControlledError::InvalidWindow(_)
+        ));
+        assert_eq!(bits_of_slice(&attempt), bits_of_slice(&current));
+    }
+
+    #[test]
+    fn t10_temporal_capability_predicate_is_conservative_for_identity_and_invalid_values() {
+        // Static W == 0 with a non-identity blend stays on the current frame.
+        assert!(!is_temporal_capable(false, Some(0.0), false, Some(35.0)));
+        // Static W > 0 is temporal-capable for a non-identity blend.
+        assert!(is_temporal_capable(false, Some(0.5), false, Some(35.0)));
+        // Animated smoothing is temporal-capable even when its value is 0.
+        assert!(is_temporal_capable(true, Some(0.0), false, Some(35.0)));
+        // A statically 100% blend is the universal identity: never capable.
+        assert!(!is_temporal_capable(true, Some(0.5), false, Some(100.0)));
+        assert!(!is_temporal_capable(false, None, false, Some(100.0)));
+        assert!(!is_temporal_capable(
+            false,
+            Some(f32::NAN),
+            false,
+            Some(100.0)
+        ));
+        // An animated blend is not a static identity, so smoothing capability wins.
+        assert!(is_temporal_capable(true, Some(0.0), true, Some(100.0)));
+        assert!(!is_temporal_capable(false, Some(0.0), true, Some(100.0)));
+        // Non-finite and out-of-domain static smoothing counts as capable so the
+        // builder remains the fail-closed authority instead of narrowing to the
+        // current frame. A non-float static smoothing is likewise conservative.
+        assert!(is_temporal_capable(
+            false,
+            Some(f32::NAN),
+            false,
+            Some(35.0)
+        ));
+        assert!(is_temporal_capable(
+            false,
+            Some(f32::INFINITY),
+            false,
+            Some(35.0)
+        ));
+        assert!(is_temporal_capable(false, Some(-1.0), false, Some(35.0)));
+        assert!(is_temporal_capable(false, Some(11.0), false, Some(35.0)));
+        assert!(is_temporal_capable(false, None, false, Some(35.0)));
+        // A non-float blend with valid zero smoothing never gains temporal
+        // capability; the builder rejects the unreadable field regardless.
+        assert!(!is_temporal_capable(false, Some(0.0), false, None));
     }
 }

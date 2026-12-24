@@ -1717,6 +1717,7 @@ impl CompiledEffectGraph {
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
                             | EffectRenderOp::Deflicker { .. }
+                            | EffectRenderOp::AutoCorrectTemporal { .. }
                             | EffectRenderOp::SimpleWireRemoval { frame_shift: Some(_), .. }
                     );
                     closed_current &= !matches!(
@@ -1726,6 +1727,7 @@ impl CompiledEffectGraph {
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
                             | EffectRenderOp::Deflicker { .. }
+                            | EffectRenderOp::AutoCorrectTemporal { .. }
                             | EffectRenderOp::SimpleWireRemoval { frame_shift: Some(_), .. }
                     ) && raw_render_op_execution_requirements(op).temporal_input
                         == EffectTemporalInputExtent::CURRENT_FRAME;
@@ -3676,6 +3678,22 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         },
         EffectRenderOp::AutoCorrect { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
+        // Clean-room bounded temporal Auto Correct is CPU Float32 only: no GPU
+        // pass, reduction, point lowering or spatial variant exists. Its own
+        // temporal requirement is tight to the resolved shifts (CURRENT_FRAME
+        // for a one-sample plan, otherwise the largest past/future shift); the
+        // per-instance contract covers the wider conservative owner span.
+        EffectRenderOp::AutoCorrectTemporal { plan, .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            temporal_input: plan
+                .shifts()
+                .iter()
+                .fold(EffectTemporalInputExtent::CURRENT_FRAME, |extent, shift| {
+                    extent.merge(temporal_input_extent_for_sample_offset(*shift))
+                }),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },

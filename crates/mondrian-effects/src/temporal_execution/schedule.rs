@@ -130,6 +130,7 @@ pub(super) fn temporal_scalar_required_bytes(
                                 | crate::EffectRenderOp::TemporalGrain { .. }
                                 | crate::EffectRenderOp::Deflicker { .. }
                                 | crate::EffectRenderOp::SimpleWireRemoval { .. }
+                                | crate::EffectRenderOp::AutoCorrectTemporal { .. }
                         ) {
                             let reads = temporal_program.temporal_reads(*address).ok_or(
                                 EffectTemporalExecutionError::InvalidGraphLiveness {

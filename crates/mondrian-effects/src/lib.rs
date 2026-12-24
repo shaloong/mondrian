@@ -391,7 +391,8 @@ pub use arithmetic::{
     ARITHMETIC_MAX_VALUE, ARITHMETIC_MIN_VALUE, ARITHMETIC_OPERATOR_COUNT,
 };
 pub use auto_correct::{
-    auto_correct_frame_f32, AutoCorrectError, AutoCorrectGrade,
+    auto_correct_frame_f32, plan_auto_correct_temporal, AutoCorrectError, AutoCorrectGrade,
+    AutoCorrectTemporalPlan, AutoCorrectTemporalPlanError,
     AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL, AUTO_CORRECT_DEFAULT_NEUTRAL_MIDTONES,
     AUTO_CORRECT_DEFAULT_SCENE_DETECTION, AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING,
     AUTO_CORRECT_DEFAULT_TRIM_BLACK, AUTO_CORRECT_DEFAULT_TRIM_WHITE,
@@ -400,6 +401,7 @@ pub use auto_correct::{
     AUTO_CORRECT_MAX_TRIM_BLACK, AUTO_CORRECT_MAX_TRIM_WHITE, AUTO_CORRECT_MIN_BLEND_WITH_ORIGINAL,
     AUTO_CORRECT_MIN_NEUTRAL_MIDTONES, AUTO_CORRECT_MIN_SCENE_DETECTION,
     AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING, AUTO_CORRECT_MIN_TRIM_BLACK, AUTO_CORRECT_MIN_TRIM_WHITE,
+    AUTO_CORRECT_TEMPORAL_MAX_SAMPLES,
 };
 pub use ball_action::{
     ball_action_frame_f32, BallActionColoring, BallActionDisplaceProperty, BallActionError,
@@ -1350,3 +1352,6 @@ mod res05_deflicker_tests;
 
 #[cfg(test)]
 mod res07_v2_tests;
+
+#[cfg(test)]
+mod auto_correct_temporal_tests;

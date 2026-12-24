@@ -446,6 +446,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::AutoCorrectTemporal { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "auto_correct_temporal",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::PaintBucket { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "paint_bucket",
@@ -1615,6 +1621,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::PhotoFilter { .. } => 0,
         EffectRenderOp::Equalize { .. } => 0,
         EffectRenderOp::AutoCorrect { .. } => 0,
+        // The temporal window keeps only ≤5 integer histograms (~30 KiB) as
+        // scalar data; no full-frame plane or tile scratch.
+        EffectRenderOp::AutoCorrectTemporal { .. } => 0,
         EffectRenderOp::PaintBucket { .. } => 0,
         EffectRenderOp::PixelPolly { .. } => 0,
         // Ball Action owns only its heap cell-mean table; no full-frame plane.
@@ -2114,6 +2123,12 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 }
             })
         }
+        // The bounded temporal op needs exact current/past/future samples that
+        // only the temporal executor holds. The single-frame CPU dispatcher
+        // refuses it before touching any pixel, for full and partial regions.
+        EffectRenderOp::AutoCorrectTemporal { .. } => Err(ControlledRenderOpF32Error::AutoCorrect(
+            crate::AutoCorrectError::TemporalWindowRequired,
+        )),
         EffectRenderOp::PaintBucket { grade } => {
             if !region.is_full_frame() {
                 return Ok(false);
@@ -2637,6 +2652,9 @@ fn apply_render_op_f32_region_impl<E>(
         // AutoCorrect requires the complete frame and is intercepted by the
         // region wrapper before the unary implementation is reached.
         EffectRenderOp::AutoCorrect { .. } => Ok(false),
+        // AutoCorrectTemporal is intercepted and explicitly refused by the
+        // region wrapper; this unary fallback never executes it.
+        EffectRenderOp::AutoCorrectTemporal { .. } => Ok(false),
         // Paint Bucket reads the whole frame while flood-filling and is
         // intercepted by the region wrapper before the unary path is reached.
         EffectRenderOp::PaintBucket { .. } => Ok(false),

@@ -2645,6 +2645,42 @@ fn stitch_temporal_output_tile(
     Ok(())
 }
 
+/// Validate the executor's projected `TemporalReads::Window` against its plan.
+///
+/// Returns the current-frame slot index. A length mismatch, invalid plan,
+/// missing/extra neighbour or a current slot that is not `None` is a typed
+/// graph-liveness failure; the kernel is never allowed to fall back to a
+/// current-only correction.
+fn validate_auto_correct_temporal_window(
+    plan: &crate::AutoCorrectTemporalPlan,
+    samples: &[Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: u8,
+) -> Result<usize, EffectTemporalExecutionError> {
+    if len != plan.len() {
+        return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "auto correct temporal window length differs from its plan",
+        });
+    }
+    plan.validate()
+        .map_err(|_| EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "auto correct temporal plan is invalid",
+        })?;
+    let len = usize::from(len);
+    let current_index =
+        plan.current_index().ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "auto correct temporal plan has no current-frame shift",
+        })?;
+    for (index, slot) in samples.iter().enumerate() {
+        let expects_neighbour = index < len && index != current_index;
+        if slot.is_some() != expects_neighbour {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "auto correct temporal window slots do not match its plan",
+            });
+        }
+    }
+    Ok(current_index)
+}
+
 struct ScalarTemporalEvaluator<'a> {
     request: &'a EffectTemporalExecutionRequest,
     input_roi: EffectInputRoi,
@@ -2931,6 +2967,11 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                 self.temporal_simple_wire_removal(
                                     input, sample, grade, shift, control,
                                 )?
+                            }
+                            crate::EffectRenderOp::AutoCorrectTemporal { grade, plan } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                self.temporal_auto_correct(input, address, grade, plan, control)?
                             }
                             crate::EffectRenderOp::VectorBlur { grade } => {
                                 let input =
@@ -3885,6 +3926,103 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         Ok(current)
     }
 
+    /// Apply bounded temporal Auto Correct using the planned exact-time window.
+    ///
+    /// The plan and planned window reads are validated before the current
+    /// raster is taken or mutated. Neighbours are taken in chronological plan
+    /// order and released after the kernel returns; the current frame remains
+    /// the node output. Cancellation returns a typed error with the local
+    /// current value dropped, so a partially mutated local is never published.
+    fn temporal_auto_correct(
+        &mut self,
+        input: TemporalValueAddress,
+        address: TemporalValueAddress,
+        grade: crate::AutoCorrectGrade,
+        plan: crate::AutoCorrectTemporalPlan,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let Some(program::TemporalReads::Window { samples, len }) =
+            self.temporal_program.temporal_reads(address)
+        else {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "auto correct temporal value has no planned window reads",
+            });
+        };
+        let current_index = validate_auto_correct_temporal_window(&plan, &samples, len)?;
+        let len = usize::from(len);
+        let mut current = self.take_value(input)?;
+        let frame_pixels = (self.raster_region.frame_width() as usize)
+            .checked_mul(self.raster_region.frame_height() as usize)
+            .ok_or(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "auto correct temporal full-frame extent overflowed",
+            })?;
+        if !self.raster_region.is_full_frame() || current.len() != frame_pixels {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "auto correct temporal smoothing requires the complete input raster",
+            });
+        }
+        let mut neighbours: [Option<Vec<[f32; 4]>>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            std::array::from_fn(|_| None);
+        for (index, slot) in samples.iter().enumerate().take(len) {
+            if index == current_index {
+                continue;
+            }
+            let neighbour = slot.ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "auto correct temporal neighbour slot is missing",
+            })?;
+            let pixels = self.take_value(neighbour)?;
+            if pixels.len() != current.len() {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "auto correct temporal input frames do not have equal pixel counts",
+                });
+            }
+            neighbours[index] = Some(pixels);
+        }
+        let mut window: [Option<&[[f32; 4]]>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+        for (index, slot) in window.iter_mut().enumerate().take(len) {
+            if index != current_index {
+                *slot = neighbours[index].as_deref();
+            }
+        }
+        let outcome = crate::auto_correct::apply_auto_correct_temporal_f32_controlled(
+            &mut current,
+            &window[..len],
+            current_index,
+            &grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        );
+        match outcome {
+            Ok(_changed) => {}
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::Checkpoint(error)) => {
+                return Err(error);
+            }
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::ExtentMismatch {
+                ..
+            }) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason:
+                        "auto correct temporal raster extent does not match the full input grid",
+                });
+            }
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::InvalidWindow(_)) => {
+                return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                    reason: "auto correct temporal window is malformed",
+                });
+            }
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::CountOverflow) => {
+                return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                    reason: "auto correct temporal histogram count overflowed",
+                });
+            }
+        }
+        for neighbour in neighbours.into_iter().flatten() {
+            drop(neighbour);
+            self.working.release_frame()?;
+        }
+        Ok(current)
+    }
+
     fn take_value(
         &mut self,
         address: TemporalValueAddress,
@@ -4359,6 +4497,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::PhotoFilter { .. } => "photo_filter",
         crate::EffectRenderOp::Equalize { .. } => "equalize",
         crate::EffectRenderOp::AutoCorrect { .. } => "auto_correct",
+        crate::EffectRenderOp::AutoCorrectTemporal { .. } => "auto_correct_temporal",
         crate::EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         crate::EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         crate::EffectRenderOp::BallAction { .. } => "ball_action",
@@ -4500,6 +4639,7 @@ fn frame_seed_for_output(time: TimelineTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temporal_execution::program::TemporalReads;
     use crate::{
         apply_compiled_effect_graph_rgba_f32, prepare_effect_graph_topology, EffectDeterminism,
         EffectExecutionContract, EffectExecutionEnvelope, EffectExecutionModes,
@@ -6766,5 +6906,238 @@ mod tests {
             .execute_temporal_roi_f32(&graph, &second, &mut provider)
             .expect("new generation");
         assert!(provider.requests.len() > first_request_count);
+    }
+
+    fn auto_correct_temporal_contract(span: TimelineTime) -> EffectExecutionContract {
+        EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            determinism: EffectDeterminism::Deterministic,
+            state_model: EffectStateModel::Stateless,
+            temporal_input: EffectTemporalInputExtent {
+                past: EffectTemporalSpan::Finite(span),
+                future: EffectTemporalSpan::Finite(span),
+            },
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            resource_lifetime: EffectResourceLifetime::Frame,
+            topology: EffectGraphTopology::LinearChain,
+        }
+    }
+
+    #[test]
+    fn auto_correct_temporal_window_projection_uses_one_current_edge_and_ordered_neighbours() {
+        let now = TimelineTime::new(10, 25).expect("time");
+        let past = TimelineTime::new(9, 25).expect("time");
+        let future = TimelineTime::new(11, 25).expect("time");
+        let grade = crate::AutoCorrectGrade::new(0.1, 0.0, 0.1, 0.1, 0.0, 35.0).expect("grade");
+        let plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let contract = auto_correct_temporal_contract(TimelineTime::ONE);
+        let graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan }],
+            contract,
+        );
+        let program = prepare_temporal_value_program(graph, now, 0, None).expect("program");
+        assert_eq!(program.temporal_nodes(), 1);
+        let root = program.root();
+        assert!(matches!(
+            root,
+            TemporalValueAddress::Graph { context: 0, node_id: EffectGraphNodeId(1) }
+        ));
+        let TemporalReads::Window { samples, len } = program.temporal_reads(root).expect("reads")
+        else {
+            panic!("AutoCorrectTemporal must project to TemporalReads::Window");
+        };
+        assert_eq!(len, 3);
+        assert_eq!(samples[0], Some(TemporalValueAddress::Source(past)));
+        assert_eq!(
+            samples[1], None,
+            "the zero shift is the ordinary current input edge"
+        );
+        assert_eq!(samples[2], Some(TemporalValueAddress::Source(future)));
+        assert_eq!(samples[3], None);
+        assert_eq!(samples[4], None);
+        assert_eq!(program.temporal_sample(root), None);
+        let mut source_times = program.source_times().to_vec();
+        source_times.sort();
+        assert_eq!(source_times, [past, now, future]);
+        let uses = program.use_counts();
+        assert_eq!(uses.get(&TemporalValueAddress::Source(now)), Some(&1));
+        assert_eq!(uses.get(&TemporalValueAddress::Source(past)), Some(&1));
+        assert_eq!(uses.get(&TemporalValueAddress::Source(future)), Some(&1));
+        assert_eq!(
+            uses.get(&root),
+            None,
+            "the root output is a use-count sink, not an extra current read"
+        );
+        let reads = program.temporal_reads(root).expect("reads");
+        assert_eq!(
+            reads.values().collect::<Vec<_>>(),
+            [
+                TemporalValueAddress::Source(past),
+                TemporalValueAddress::Source(future)
+            ],
+            "Window::values yields only neighbour addresses"
+        );
+
+        // A repeated preparation of the same window produces the same fingerprint.
+        let second_grade =
+            crate::AutoCorrectGrade::new(0.1, 0.0, 0.1, 0.1, 0.0, 35.0).expect("grade");
+        let second_plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let second_graph =
+            bind_linear(
+                [crate::EffectRenderOp::AutoCorrectTemporal {
+                    grade: second_grade,
+                    plan: second_plan,
+                }],
+                contract,
+            );
+        let second = prepare_temporal_value_program(second_graph, now, 0, None).expect("program");
+        assert_eq!(program.fingerprint(), second.fingerprint());
+        let changed_plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::new(2, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("different valid plan");
+        let changed_graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan: changed_plan }],
+            contract,
+        );
+        let changed = prepare_temporal_value_program(changed_graph, now, 0, None).expect("program");
+        assert_ne!(
+            program.fingerprint(),
+            changed.fingerprint(),
+            "a different resolved shift set must change the v2 program fingerprint"
+        );
+
+        // A one-sample plan owns exactly one current use and no neighbour.
+        let one_plan =
+            crate::AutoCorrectTemporalPlan::new([TimelineTime::ZERO; 5], 1).expect("one");
+        let one_graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan: one_plan }],
+            contract,
+        );
+        let one_program = prepare_temporal_value_program(one_graph, now, 0, None).expect("program");
+        let one_root = one_program.root();
+        let TemporalReads::Window { samples, len } =
+            one_program.temporal_reads(one_root).expect("reads")
+        else {
+            panic!("expected Window");
+        };
+        assert_eq!(len, 1);
+        assert!(samples.iter().all(Option::is_none));
+        assert_eq!(one_program.source_times(), [now]);
+        assert_eq!(
+            one_program.use_counts().get(&TemporalValueAddress::Source(now)),
+            Some(&1),
+            "the current frame is counted once, never twice"
+        );
+        assert_eq!(one_program.temporal_nodes(), 1);
+    }
+
+    #[test]
+    fn auto_correct_temporal_malformed_plan_and_window_shapes_fail_typed() {
+        let now = TimelineTime::new(10, 25).expect("time");
+        let contract = auto_correct_temporal_contract(TimelineTime::ONE);
+        let grade = crate::AutoCorrectGrade::new(0.1, 0.0, 0.1, 0.1, 0.0, 35.0).expect("grade");
+        let malformed_plan = crate::auto_correct::auto_correct_temporal_plan_for_test(
+            [
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        );
+        let graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan: malformed_plan }],
+            contract,
+        );
+        let error = prepare_temporal_value_program(graph, now, 0, None)
+            .expect_err("a malformed plan must fail during projection");
+        assert!(
+            matches!(
+                error,
+                EffectTemporalExecutionError::InvalidTemporalOperation { reason }
+                    if reason == "auto correct temporal plan is invalid"
+            ),
+            "{error:?}"
+        );
+
+        let plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let past = TemporalValueAddress::Source(TimelineTime::new(9, 25).expect("time"));
+        let future = TemporalValueAddress::Source(TimelineTime::new(11, 25).expect("time"));
+        let valid = [Some(past), None, Some(future), None, None];
+        assert_eq!(
+            validate_auto_correct_temporal_window(&plan, &valid, 3).expect("valid window"),
+            1
+        );
+        let cases = [
+            (valid, 2_u8),
+            ([Some(past), Some(past), Some(future), None, None], 3_u8),
+            ([None, None, Some(future), None, None], 3_u8),
+            ([Some(past), None, None, None, None], 3_u8),
+            ([Some(past), None, Some(future), Some(future), None], 3_u8),
+        ];
+        for (samples, len) in cases {
+            let error = validate_auto_correct_temporal_window(&plan, &samples, len)
+                .expect_err("malformed Window/plan shape must fail typed");
+            assert!(
+                matches!(
+                    error,
+                    EffectTemporalExecutionError::InvalidGraphLiveness { .. }
+                ),
+                "{error:?}"
+            );
+        }
+        let malformed_plan = crate::auto_correct::auto_correct_temporal_plan_for_test(
+            [
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        );
+        assert!(matches!(
+            validate_auto_correct_temporal_window(&malformed_plan, &valid, 3),
+            Err(EffectTemporalExecutionError::InvalidGraphLiveness { .. })
+        ));
     }
 }

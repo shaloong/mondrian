@@ -1214,6 +1214,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::PhotoFilter { .. } => "photo_filter",
         EffectRenderOp::Equalize { .. } => "equalize",
         EffectRenderOp::AutoCorrect { .. } => "auto_correct",
+        EffectRenderOp::AutoCorrectTemporal { .. } => "auto_correct_temporal",
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         EffectRenderOp::BallAction { .. } => "ball_action",

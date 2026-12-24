@@ -3119,6 +3119,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::AnaglyphStereo { .. } => 176,
         EffectRenderOp::Equalize { .. } => 177,
         EffectRenderOp::AutoCorrect { .. } => 178,
+        EffectRenderOp::AutoCorrectTemporal { .. } => 193,
         EffectRenderOp::PaintBucket { .. } => 179,
         EffectRenderOp::PixelPolly { .. } => 180,
         EffectRenderOp::BallAction { .. } => 181,
@@ -5946,6 +5947,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::PhotoFilter { .. }
             | crate::EffectRenderOp::Equalize { .. }
             | crate::EffectRenderOp::AutoCorrect { .. }
+            | crate::EffectRenderOp::AutoCorrectTemporal { .. }
             | crate::EffectRenderOp::PaintBucket { .. }
             | crate::EffectRenderOp::PixelPolly { .. }
             | crate::EffectRenderOp::BallAction { .. }

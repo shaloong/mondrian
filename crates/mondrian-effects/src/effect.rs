@@ -1735,6 +1735,14 @@ pub enum EffectRenderOp {
         /// The six per-frame correction controls.
         grade: crate::AutoCorrectGrade,
     },
+    /// Whole-frame automatic color and tonal correction over a bounded exact
+    /// current/past/future sample window.
+    AutoCorrectTemporal {
+        /// The six correction controls resolved at the output instant.
+        grade: crate::AutoCorrectGrade,
+        /// Exact resolved sample shifts, including the current-frame zero.
+        plan: crate::AutoCorrectTemporalPlan,
+    },
     /// Whole-frame tolerance flood fill with connected masking and straight-alpha blending.
     PaintBucket {
         /// The ten per-frame fill controls.
@@ -2347,6 +2355,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::AutoCorrect { grade } => {
                 formatter.debug_struct("AutoCorrect").field("grade", grade).finish()
             }
+            Self::AutoCorrectTemporal { grade, plan } => formatter
+                .debug_struct("AutoCorrectTemporal")
+                .field("grade", grade)
+                .field("plan", plan)
+                .finish(),
             Self::PaintBucket { grade } => {
                 formatter.debug_struct("PaintBucket").field("grade", grade).finish()
             }
@@ -3827,6 +3840,11 @@ impl EffectRenderOp {
                 178u8.hash(state);
                 grade.hash_signature(state);
             }
+            EffectRenderOp::AutoCorrectTemporal { grade, plan } => {
+                193u8.hash(state);
+                grade.hash_signature(state);
+                plan.hash_signature(state);
+            }
             EffectRenderOp::PaintBucket { grade } => {
                 179u8.hash(state);
                 grade.hash_signature(state);
@@ -3928,6 +3946,7 @@ impl EffectRenderOp {
             EffectRenderOp::Threshold { .. } => 1,
             EffectRenderOp::Equalize { .. } => 2,
             EffectRenderOp::AutoCorrect { .. } => 2,
+            EffectRenderOp::AutoCorrectTemporal { plan, .. } => 1 + u32::from(plan.len()),
             EffectRenderOp::PaintBucket { .. } => 2,
             EffectRenderOp::PixelPolly { .. } => 2,
             EffectRenderOp::BallAction { .. } => 2,
@@ -22138,8 +22157,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::AutoCorrect => EffectExecutionContract {
+            // Auto Correct histograms and applies over the complete raster. The
+            // static definition floor is unbounded because a temporal-capable
+            // instance specialises its finite symmetric owner-duration span in
+            // prepared.rs, while a static instance narrows to CURRENT_FRAME.
             execution_modes: EffectExecutionModes::CPU_F32,
-            // Auto Correct histograms and applies over the complete raster.
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -33040,8 +33063,35 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                     )?,
                 )
                 .map_err(|error| invalid(error.to_string()))?;
-                grade.execution_admission().map_err(|error| invalid(error.to_string()))?;
-                if !grade.is_identity() {
+                let smoothing_animated =
+                    crate::auto_correct::parameter_is_animated(effect, &temporal_smoothing_id);
+                let blend_animated =
+                    crate::auto_correct::parameter_is_animated(effect, &blend_with_original_id);
+                let identity_forever = !blend_animated
+                    && grade.blend_with_original() == crate::AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL;
+                let temporal_capable = !identity_forever
+                    && (smoothing_animated || grade.temporal_smoothing_seconds() > 0.0);
+                if temporal_capable {
+                    // The declared temporal contract always owns a node, even
+                    // at an instant where smoothing resolves to zero, the
+                    // window collapses to the current frame, or an animated
+                    // blend currently happens to be 100.
+                    let frame = context.frame_context.ok_or_else(|| {
+                        invalid(
+                            "auto correct temporal smoothing requires the sequence frame grid"
+                                .to_owned(),
+                        )
+                    })?;
+                    let plan = crate::plan_auto_correct_temporal(
+                        frame,
+                        context.time,
+                        grade.temporal_smoothing_seconds(),
+                    )
+                    .map_err(|error| invalid(error.to_string()))?;
+                    graph.append_unary(EffectRenderOp::AutoCorrectTemporal { grade, plan });
+                } else if !grade.is_identity() {
+                    // Zero-smoothing static grades, including scene-only state
+                    // (inert without a history), stay on the existing op.
                     graph.append_unary(EffectRenderOp::AutoCorrect { grade });
                 }
                 Ok(())

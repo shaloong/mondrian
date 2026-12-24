@@ -1044,6 +1044,15 @@ fn specialize_builtin_definition(
             temporal_input: crate::simple_wire_removal::author_time_extent(effect, frame_context),
             ..contract
         },
+        crate::EffectType::AutoCorrect => EffectExecutionContract {
+            // Static zero-smoothing grades (including inert scene-only state)
+            // and a statically 100% blend keep the current frame. A
+            // temporal-capable instance declares a finite symmetric envelope of
+            // the whole owner duration; without a frame grid the builder fails
+            // closed and the contract keeps the unbounded floor.
+            temporal_input: crate::auto_correct::author_time_extent(effect, frame_context),
+            ..contract
+        },
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             topology: EffectGraphTopology::GeneralDag,

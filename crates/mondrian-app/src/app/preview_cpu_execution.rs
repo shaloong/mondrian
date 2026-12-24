@@ -826,23 +826,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_correct_unimplemented_controls_block_but_invalid_authored_fields_fail() {
-        use AutoCorrectError::{
-            NonFinite, OutOfRange, SceneDetectionUnsupported, TemporalSmoothingUnsupported,
-        };
+    fn auto_correct_temporal_window_is_blocked_but_invalid_authored_fields_fail() {
+        use AutoCorrectError::{NonFinite, OutOfRange, TemporalWindowRequired};
         use PreviewUnavailabilityDisposition::{Blocked, Failed};
 
         for (reason, disposition, detail) in [
-            (
-                TemporalSmoothingUnsupported,
-                Blocked,
-                "TemporalSmoothingUnsupported",
-            ),
-            (
-                SceneDetectionUnsupported,
-                Blocked,
-                "SceneDetectionUnsupported",
-            ),
+            (TemporalWindowRequired, Blocked, "TemporalWindowRequired"),
             (NonFinite("trim_black"), Failed, "NonFinite(\"trim_black\")"),
             (
                 OutOfRange("trim_black"),
