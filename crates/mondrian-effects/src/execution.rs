@@ -3493,6 +3493,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",
         EffectRenderOp::Grid { .. } => "grid",
         EffectRenderOp::CircleEllipse { .. } => "circle_ellipse",
+        EffectRenderOp::CircleEllipseV2 { .. } => "circle_ellipse_v2",
         EffectRenderOp::Fill { .. } => "fill",
         EffectRenderOp::ColorBalance { .. } => "color_balance",
         EffectRenderOp::Choker { .. } => "choker",

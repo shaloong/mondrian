@@ -1364,6 +1364,12 @@ pub enum EffectRenderOp {
         /// Authored centre, radius, edge, feathering, colour and blend mode.
         grade: crate::CircleEllipseGrade,
     },
+    /// Circle and ellipse v2: homothetic ellipse field with five Edge modes.
+    CircleEllipseV2 {
+        /// Authored centre, two semi-axes, Edge mode, active Contextual Slider,
+        /// feathering, colour and blend mode.
+        grade: crate::CircleEllipseV2Grade,
+    },
     /// Stroke: paints a closed band along the layer's alpha contour.
     Stroke {
         /// Authored ink, band width, profile, opacity and paint style.
@@ -2028,6 +2034,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Grid { grade } => formatter.debug_struct("Grid").field("grade", grade).finish(),
             Self::CircleEllipse { grade } => {
                 formatter.debug_struct("CircleEllipse").field("grade", grade).finish()
+            }
+            Self::CircleEllipseV2 { grade } => {
+                formatter.debug_struct("CircleEllipseV2").field("grade", grade).finish()
             }
             Self::Stroke { grade } => {
                 formatter.debug_struct("Stroke").field("grade", grade).finish()
@@ -3195,6 +3204,26 @@ impl EffectRenderOp {
                 grade.blend_mode().hash(state);
                 grade.invert().hash(state);
             }
+            EffectRenderOp::CircleEllipseV2 { grade } => {
+                // The v2 dialect starts at tag 194; the legacy circle keeps
+                // its frozen 94. The tag was 193 in the pre-COL-18 design and
+                // moved to the next free value when temporal Auto Correct
+                // claimed 193.
+                194u8.hash(state);
+                let (params, color, extra0, _) = grade.gpu_controls();
+                for cell in [params, color, extra0] {
+                    for value in cell {
+                        value.to_bits().hash(state);
+                    }
+                }
+                // `blend_mode`, `edge_mode` and `invert` live in the uniform
+                // header, not in `gpu_controls`, so the effect cache has to
+                // see them here. The constructor canonicalises the inactive
+                // context slider in `none` to zero before this point.
+                grade.blend_mode().hash(state);
+                grade.edge_mode().index().hash(state);
+                grade.invert().hash(state);
+            }
             EffectRenderOp::Stroke { grade } => {
                 95u8.hash(state);
                 let (control, color, geometry) = grade.gpu_controls();
@@ -4015,7 +4044,7 @@ impl EffectRenderOp {
                 1 + grade.effective_iterations() / 8 + grade.oversample_side().pow(2) / 4
             }
             EffectRenderOp::Grid { .. } => 1,
-            EffectRenderOp::CircleEllipse { .. } => 1,
+            EffectRenderOp::CircleEllipse { .. } | EffectRenderOp::CircleEllipseV2 { .. } => 1,
             EffectRenderOp::ParticleSystem { .. } => 8,
             EffectRenderOp::MaskPathStroke { .. } => 8,
             // Full-frame contour tracing plus up to 250 dashed slabs; a fixed
@@ -12808,6 +12837,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::CircleEllipse => {
+            // Fresh nodes author the additive v2 dialect: two semi-axes, the
+            // five-mode Edge menu and the active Contextual Slider. Legacy
+            // stored bags keep `legacy_circle_ellipse_properties`.
             define_builtin_property(
                 &mut properties,
                 &effect_type,
@@ -12815,11 +12847,11 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "圆形与椭圆",
                 "中心",
                 PropertyValue::Vec2(glam::Vec2::new(
-                    crate::CIRCLE_ELLIPSE_DEFAULT_CENTER[0],
-                    crate::CIRCLE_ELLIPSE_DEFAULT_CENTER[1],
+                    crate::CIRCLE_ELLIPSE_V2_DEFAULT_CENTER[0],
+                    crate::CIRCLE_ELLIPSE_V2_DEFAULT_CENTER[1],
                 )),
-                Some(-f64::from(crate::CIRCLE_ELLIPSE_MAX_COORDINATE)),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_COORDINATE)),
+                Some(-f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_COORDINATE)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_COORDINATE)),
                 Some(1.0),
             );
             define_builtin_property(
@@ -12828,33 +12860,50 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "radius",
                 "圆形与椭圆",
                 "半径",
-                PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_RADIUS),
-                Some(-f64::from(crate::CIRCLE_ELLIPSE_MAX_RADIUS)),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_RADIUS)),
+                PropertyValue::Float(crate::CIRCLE_ELLIPSE_V2_DEFAULT_RADIUS),
+                Some(-f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_RADIUS)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_RADIUS)),
                 Some(1.0),
             );
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "edge",
+                "radius_y",
                 "圆形与椭圆",
-                "边缘",
-                PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_EDGE),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MIN_EDGE)),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_EDGE)),
+                "半径 Y",
+                PropertyValue::Float(crate::CIRCLE_ELLIPSE_V2_DEFAULT_RADIUS_Y),
+                Some(-f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_RADIUS)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_RADIUS)),
                 Some(1.0),
             );
-            // Lazy parameter: the schema exposes it and the graph builder reads
-            // it, but it never reaches the grade, the uniform or the cache key.
+            let edge_modes = crate::CircleEllipseEdgeMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    ParameterEnumOption::new(mode.key(), mode.display_name(), mode.message_id())
+                })
+                .collect();
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "edge_mode",
+                "圆形与椭圆",
+                "边缘",
+                crate::CircleEllipseEdgeMode::None.key(),
+                edge_modes,
+            );
+            // Active parameter: the value of the selected Edge mode, in pixels
+            // or percent of the X semi-axis. The v2 grade canonicalises it to
+            // zero in `none`, so editing it in solid mode changes neither
+            // pixels nor the uniform or the effect-cache hash.
             define_builtin_property(
                 &mut properties,
                 &effect_type,
                 "context_slider",
                 "圆形与椭圆",
                 "上下文滑块",
-                PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_CONTEXT_SLIDER),
+                PropertyValue::Float(crate::CIRCLE_ELLIPSE_V2_DEFAULT_CONTEXT_SLIDER),
                 Some(0.0),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_CONTEXT_SLIDER)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_CONTEXT_SLIDER)),
                 Some(1.0),
             );
             define_builtin_property(
@@ -12865,7 +12914,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "外侧羽化",
                 PropertyValue::Float(0.0),
                 Some(0.0),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_FEATHER)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_FEATHER)),
                 Some(1.0),
             );
             define_builtin_property(
@@ -12876,7 +12925,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "内侧羽化",
                 PropertyValue::Float(0.0),
                 Some(0.0),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_FEATHER)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_MAX_FEATHER)),
                 Some(1.0),
             );
             define_builtin_property(
@@ -12907,9 +12956,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 "opacity",
                 "圆形与椭圆",
                 "不透明度",
-                PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY),
+                PropertyValue::Float(crate::CIRCLE_ELLIPSE_V2_DEFAULT_OPACITY),
                 Some(0.0),
-                Some(f64::from(crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY)),
+                Some(f64::from(crate::CIRCLE_ELLIPSE_V2_DEFAULT_OPACITY)),
                 Some(1.0),
             );
             define_builtin_enum_property(
@@ -20557,6 +20606,142 @@ pub(crate) fn legacy_white_balance_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy Circle & Ellipse schema: one radius, numeric 1..=5 edge width
+/// and a lazy Contextual Slider. Old stored bags are validated against exactly
+/// these ten descriptors and are never backfilled with v2 fields.
+pub(crate) fn legacy_circle_ellipse_properties() -> PropertyBag {
+    let effect_type = EffectType::CircleEllipse;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "center",
+        "圆形与椭圆",
+        "中心",
+        PropertyValue::Vec2(glam::Vec2::new(
+            crate::CIRCLE_ELLIPSE_DEFAULT_CENTER[0],
+            crate::CIRCLE_ELLIPSE_DEFAULT_CENTER[1],
+        )),
+        Some(-f64::from(crate::CIRCLE_ELLIPSE_MAX_COORDINATE)),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_COORDINATE)),
+        Some(1.0),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "radius",
+        "圆形与椭圆",
+        "半径",
+        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_RADIUS),
+        Some(-f64::from(crate::CIRCLE_ELLIPSE_MAX_RADIUS)),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_RADIUS)),
+        Some(1.0),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "edge",
+        "圆形与椭圆",
+        "边缘",
+        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_EDGE),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MIN_EDGE)),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_EDGE)),
+        Some(1.0),
+    );
+    // Lazy parameter: the legacy schema exposes it and the legacy builder reads
+    // it, but it never reaches the grade, the uniform or the cache key.
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "context_slider",
+        "圆形与椭圆",
+        "上下文滑块",
+        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_CONTEXT_SLIDER),
+        Some(0.0),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_CONTEXT_SLIDER)),
+        Some(1.0),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "feather_outer",
+        "圆形与椭圆",
+        "外侧羽化",
+        PropertyValue::Float(0.0),
+        Some(0.0),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_FEATHER)),
+        Some(1.0),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "feather_inner",
+        "圆形与椭圆",
+        "内侧羽化",
+        PropertyValue::Float(0.0),
+        Some(0.0),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_FEATHER)),
+        Some(1.0),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "invert",
+        "圆形与椭圆",
+        "反转",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "color",
+        "圆形与椭圆",
+        "颜色",
+        PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "opacity",
+        "圆形与椭圆",
+        "不透明度",
+        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY),
+        Some(0.0),
+        Some(f64::from(crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY)),
+        Some(1.0),
+    );
+    define_builtin_enum_property(
+        &mut properties,
+        &effect_type,
+        "blend_mode",
+        "圆形与椭圆",
+        "混合模式",
+        "normal",
+        mondrian_core::display_labels::blend_mode_options()
+            .iter()
+            .filter_map(|option| {
+                let mode = option.mode?;
+                if matches!(mode, mondrian_core::BlendMode::Dissolve) {
+                    return None;
+                }
+                let key = crate::fractal_noise::blend_mode_key(mode);
+                Some(ParameterEnumOption::new(
+                    key,
+                    option.label,
+                    format!("mondrian.effect.circle_ellipse.blend_mode.{key}"),
+                ))
+            })
+            .collect(),
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -20732,7 +20917,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Grid, "opacity") => ParameterUnit::Percent,
         (
             EffectType::CircleEllipse,
-            "center" | "radius" | "edge" | "feather_outer" | "feather_inner",
+            "center" | "radius" | "radius_y" | "edge" | "feather_outer" | "feather_inner",
         ) => ParameterUnit::Pixels,
         (EffectType::CircleEllipse, "opacity") => ParameterUnit::Percent,
         (EffectType::ColorOffset, "red_phase" | "green_phase" | "blue_phase") => {
@@ -21455,6 +21640,125 @@ pub(crate) fn white_balance_workbook_parameters(
         strength,
         sample,
         context.working_color_space,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// The structural Circle & Ellipse dialect selected from a stored bag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CircleEllipseDialect {
+    /// The old ten-key bag: numeric edge width and lazy Contextual Slider.
+    Legacy,
+    /// The fresh eleven-key bag: radius_y, five-mode edge_mode and active
+    /// Contextual Slider.
+    V2,
+}
+
+/// Classifies a Circle & Ellipse bag by its keys, never by its magnitudes.
+///
+/// A bag with `radius_y` and `edge_mode` but no legacy `edge` is v2; a bag
+/// with legacy `edge` but neither v2-only key is legacy. Any mixed or partial
+/// bag is rejected so there is no silent migration or guess.
+pub(crate) fn circle_ellipse_dialect(effect: &EffectNode) -> Result<CircleEllipseDialect, String> {
+    if effect.effect_type != EffectType::CircleEllipse {
+        return Err("Circle & Ellipse dialect requested for another effect type".to_owned());
+    }
+    let has = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::CircleEllipse, name);
+        effect
+            .properties
+            .iter()
+            .any(|(_, property)| property.descriptor.parameter_id() == &id)
+    };
+    let has_edge = has("edge");
+    let has_radius_y = has("radius_y");
+    let has_edge_mode = has("edge_mode");
+    if has_edge && (has_radius_y || has_edge_mode) {
+        return Err(
+            "Circle & Ellipse bag mixes the legacy edge parameter with v2 radius_y/edge_mode"
+                .to_owned(),
+        );
+    }
+    if has_radius_y || has_edge_mode {
+        if !(has_radius_y && has_edge_mode) {
+            return Err("Circle & Ellipse v2 requires both radius_y and edge_mode".to_owned());
+        }
+        return Ok(CircleEllipseDialect::V2);
+    }
+    if has_edge {
+        return Ok(CircleEllipseDialect::Legacy);
+    }
+    Err(
+        "Circle & Ellipse properties must carry either the legacy edge bag or the full v2 bag"
+            .to_owned(),
+    )
+}
+
+/// Evaluates and strictly validates a v2 Circle & Ellipse node at `context.time`.
+///
+/// Every one of the eleven v2 controls must be present and have its declared
+/// value type; the grade constructor then enforces finiteness, inclusive
+/// ranges, the five enum keys, non-dissolve blending and radix canonicalisation.
+pub(crate) fn circle_ellipse_v2_parameters(
+    effect: &EffectNode,
+    context: &EffectEvalContext,
+) -> Result<crate::CircleEllipseV2Grade, String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::CircleEllipse, name);
+        effect
+            .evaluate_parameter(&id, context.time)
+            .ok_or_else(|| format!("Circle & Ellipse v2 {name} could not be evaluated"))
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(format!(
+            "Circle & Ellipse v2 {name} must be a Float property value"
+        )),
+    };
+    let center = match value("center")? {
+        PropertyValue::Vec2(point) => [point.x, point.y],
+        _ => return Err("Circle & Ellipse v2 center must be a Vec2 property value".to_owned()),
+    };
+    let edge_mode = match value("edge_mode")? {
+        PropertyValue::Enum(key) => {
+            crate::CircleEllipseEdgeMode::from_key(&key).ok_or_else(|| {
+                format!("Circle & Ellipse v2 edge_mode {key} is not a declared option")
+            })?
+        }
+        _ => {
+            return Err("Circle & Ellipse v2 edge_mode must be an Enum property value".to_owned());
+        }
+    };
+    let invert = match value("invert")? {
+        PropertyValue::Bool(value) => value,
+        _ => return Err("Circle & Ellipse v2 invert must be a Bool property value".to_owned()),
+    };
+    let color = match value("color")? {
+        PropertyValue::Color(color) => [color.r, color.g, color.b],
+        _ => return Err("Circle & Ellipse v2 color must be a Color property value".to_owned()),
+    };
+    let blend_mode = match value("blend_mode")? {
+        PropertyValue::Enum(key) => {
+            crate::fractal_noise::blend_mode_from_key(&key).ok_or_else(|| {
+                format!("Circle & Ellipse v2 blend_mode {key} is not a declared option")
+            })?
+        }
+        _ => {
+            return Err("Circle & Ellipse v2 blend_mode must be an Enum property value".to_owned());
+        }
+    };
+    crate::CircleEllipseV2Grade::new(
+        center,
+        number("radius")?,
+        number("radius_y")?,
+        edge_mode,
+        number("context_slider")?,
+        number("feather_outer")?,
+        number("feather_inner")?,
+        invert,
+        color,
+        number("opacity")?,
+        blend_mode,
     )
     .map_err(|error| error.to_string())
 }
@@ -27729,6 +28033,16 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                     effect_id: effect.id,
                     reason,
                 };
+                // Additive dialect: v2-exclusive keys select the homothetic
+                // ellipse generator; a legacy bag falls through to the frozen
+                // v1 builder below.
+                if circle_ellipse_dialect(effect).map_err(&invalid)? == CircleEllipseDialect::V2 {
+                    let grade = circle_ellipse_v2_parameters(effect, &context).map_err(&invalid)?;
+                    if !grade.is_identity() {
+                        graph.append_unary(EffectRenderOp::CircleEllipseV2 { grade });
+                    }
+                    return Ok(());
+                }
                 let point = |parameter_id: &ParameterId,
                              name: &str,
                              fallback: [f32; 2]|
@@ -45909,6 +46223,34 @@ LUT_3D_SIZE 2
         })
     }
 
+    fn circle_ellipse_v2_op(graph: &EffectRenderGraph) -> Option<crate::CircleEllipseV2Grade> {
+        graph.nodes.iter().find_map(|node| match &node.kind {
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::CircleEllipseV2 { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::CircleEllipseV2 { grade },
+                ..
+            } => Some(*grade),
+            _ => None,
+        })
+    }
+
+    fn author_legacy_circle_ellipse(parameters: &[(&str, PropertyValue)]) -> EffectNode {
+        let mut effect = EffectNode::with_defaults(EffectType::CircleEllipse);
+        effect.properties = legacy_circle_ellipse_properties();
+        for (parameter, value) in parameters {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::CircleEllipse.property_path(parameter),
+                    value: value.clone(),
+                })
+                .expect("the legacy circle parameter should be assignable");
+        }
+        effect
+    }
+
     fn author_circle_ellipse(parameters: &[(&str, PropertyValue)]) -> EffectNode {
         let mut effect = instantiate_effect_node(EffectType::CircleEllipse)
             .expect("the circle effect should instantiate");
@@ -45930,7 +46272,8 @@ LUT_3D_SIZE 2
         let expected = [
             ("center", "中心", ParameterUnit::Pixels),
             ("radius", "半径", ParameterUnit::Pixels),
-            ("edge", "边缘", ParameterUnit::Pixels),
+            ("radius_y", "半径 Y", ParameterUnit::Pixels),
+            ("edge_mode", "边缘", ParameterUnit::Unitless),
             ("context_slider", "上下文滑块", ParameterUnit::Unitless),
             ("feather_outer", "外侧羽化", ParameterUnit::Pixels),
             ("feather_inner", "内侧羽化", ParameterUnit::Pixels),
@@ -45940,6 +46283,7 @@ LUT_3D_SIZE 2
             ("blend_mode", "混合模式", ParameterUnit::Unitless),
         ];
         assert_eq!(properties.iter().count(), expected.len());
+        assert_eq!(expected.len(), 11, "fresh v2 schema has eleven controls");
         for (order, (parameter, name, unit)) in expected.iter().enumerate() {
             let path = effect_type.property_path(parameter);
             let property = properties
@@ -45956,16 +46300,54 @@ LUT_3D_SIZE 2
                 Some(order as u32)
             );
         }
+        // Fresh schema carries `radius_y` and the five-mode menu, not the old
+        // numeric `edge`; old stored bags keep the frozen legacy schema.
+        assert!(properties.property(&effect_type.property_path("edge")).is_none());
+        let radius_y = properties
+            .property(&effect_type.property_path("radius_y"))
+            .expect("radius_y should be defined");
+        assert_eq!(
+            radius_y.descriptor.schema.default_value,
+            PropertyValue::Float(75.0)
+        );
+        assert!(radius_y.descriptor.schema.is_animatable);
+        let edge_mode = properties
+            .property(&effect_type.property_path("edge_mode"))
+            .expect("edge_mode should be defined");
+        assert_eq!(
+            edge_mode.descriptor.schema.default_value,
+            PropertyValue::Enum("none".to_owned())
+        );
+        assert!(!edge_mode.descriptor.schema.is_animatable);
+        assert_eq!(
+            edge_mode
+                .descriptor
+                .schema
+                .enum_options
+                .iter()
+                .map(|option| option.key.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "none",
+                "edge_radius",
+                "thickness",
+                "thickness_radius",
+                "thickness_feather_radius",
+            ]
+        );
 
         let effect = instantiate_effect_node(EffectType::CircleEllipse)
             .expect("the circle effect should instantiate");
+        assert_eq!(effect.properties.iter().count(), 11);
         let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
             .expect("the default circle should compile");
-        let grade = circle_ellipse_op(&graph).expect("the default parameters emit the generator");
+        assert!(circle_ellipse_op(&graph).is_none());
+        let grade =
+            circle_ellipse_v2_op(&graph).expect("the default parameters emit the v2 generator");
         assert_eq!(
             grade.gpu_controls(),
             (
-                [128.0, 128.0, 75.0, 1.0],
+                [128.0, 128.0, 75.0, 75.0],
                 [1.0, 1.0, 1.0, 1.0],
                 [0.0; 4],
                 [0.0; 4],
@@ -45973,7 +46355,9 @@ LUT_3D_SIZE 2
         );
         assert_eq!(grade.center(), [128.0, 128.0]);
         assert_eq!(grade.radius(), 75.0);
-        assert_eq!(grade.edge(), 1.0);
+        assert_eq!(grade.radius_y(), 75.0);
+        assert_eq!(grade.edge_mode(), crate::CircleEllipseEdgeMode::None);
+        assert_eq!(grade.context_slider(), 0.0);
         assert_eq!(grade.blend_mode(), mondrian_core::BlendMode::Normal);
         assert!(!grade.invert());
         assert!(!grade.is_identity());
@@ -45999,39 +46383,70 @@ LUT_3D_SIZE 2
             }
         }
         assert_eq!(effect_nodes, 1);
+        assert!(circle_ellipse_v2_op(&graph).is_some());
+        assert!(circle_ellipse_op(&graph).is_none());
 
         // Zero opacity is the only identity, so the builder elides the op.
         let effect = author_circle_ellipse(&[("opacity", PropertyValue::Float(0.0))]);
         let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
             .expect("zero opacity compiles");
+        assert!(circle_ellipse_v2_op(&graph).is_none());
         assert!(circle_ellipse_op(&graph).is_none());
 
-        // A zero radius is still a visible half-coverage dot: an animation
-        // pulling the radius to zero must not make the generator disappear.
+        // A single zero axis is a degenerate ellipse: an empty paint, but not
+        // an identity, so the builder still emits it (inverting it reveals the
+        // whole frame).
         let effect = author_circle_ellipse(&[("radius", PropertyValue::Float(0.0))]);
         let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("a zero radius compiles");
-        let grade = circle_ellipse_op(&graph).expect("a zero radius is not an identity");
+            .expect("a zero X semi-axis compiles");
+        let grade = circle_ellipse_v2_op(&graph).expect("a degenerate ellipse is not an identity");
         assert_eq!(grade.radius(), 0.0);
+        assert_eq!(grade.radius_y(), 75.0);
         assert!(!grade.is_identity());
+        assert_eq!(grade.coverage(128, 128), 0.0);
+
+        // Both axes zero on the circle path keep the soft dot: at a centre on
+        // a pixel centre the dot is half coverage.
+        let dot = author_circle_ellipse(&[
+            ("center", PropertyValue::Vec2(glam::Vec2::new(0.5, 0.5))),
+            ("radius", PropertyValue::Float(0.0)),
+            ("radius_y", PropertyValue::Float(0.0)),
+        ]);
+        let graph = build_effect_render_graph(&[dot], tt(0), TEST_WORKING_SPACE)
+            .expect("a both-zero circle compiles");
+        let grade = circle_ellipse_v2_op(&graph).expect("the soft dot is not an identity");
+        assert!(!grade.is_identity());
+        assert_eq!(grade.coverage(0, 0), 0.5);
+        assert_eq!(grade.coverage(1, 0), 0.0);
     }
 
     #[test]
-    fn circle_ellipse_context_slider_is_lazy() {
+    fn legacy_circle_ellipse_context_slider_stays_lazy() {
         use std::hash::Hasher as _;
 
-        let default_effect = author_circle_ellipse(&[]);
+        let default_effect = author_legacy_circle_ellipse(&[]);
         let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
-            .expect("the default circle should compile");
+            .expect("the legacy default circle should compile");
+        assert!(circle_ellipse_v2_op(&default_graph).is_none());
         let default_grade =
-            circle_ellipse_op(&default_graph).expect("the default parameters emit the generator");
+            circle_ellipse_op(&default_graph).expect("the legacy default emits the v1 generator");
+        assert_eq!(default_grade.edge(), 1.0);
+        assert_eq!(
+            default_grade.gpu_controls(),
+            (
+                [128.0, 128.0, 75.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0; 4],
+                [0.0; 4],
+            )
+        );
 
-        // The lazy slider is part of the schema, but it may change neither the
-        // uniforms nor the effect cache key.
+        // The lazy slider is part of the legacy schema, but it may change
+        // neither the uniforms nor the effect cache key.
         let slid_effect =
-            author_circle_ellipse(&[("context_slider", PropertyValue::Float(9_999.0))]);
+            author_legacy_circle_ellipse(&[("context_slider", PropertyValue::Float(9_999.0))]);
         let slid_graph = build_effect_render_graph(&[slid_effect], tt(0), TEST_WORKING_SPACE)
-            .expect("the lazy slider does not change the graph");
+            .expect("the legacy lazy slider does not change the graph");
         let slid_grade = circle_ellipse_op(&slid_graph).expect("the generator is still emitted");
         assert_eq!(slid_grade.gpu_controls(), default_grade.gpu_controls());
 
@@ -46044,30 +46459,43 @@ LUT_3D_SIZE 2
 
         // The same comparator does see a real edit, including state that only
         // lives in the uniform header (`invert`) and the blend mode.
-        let bigger_effect = author_circle_ellipse(&[("radius", PropertyValue::Float(90.0))]);
+        let bigger_effect = author_legacy_circle_ellipse(&[("radius", PropertyValue::Float(90.0))]);
         let bigger_graph = build_effect_render_graph(&[bigger_effect], tt(0), TEST_WORKING_SPACE)
-            .expect("a bigger circle compiles");
+            .expect("a bigger legacy circle compiles");
         let bigger_grade =
             circle_ellipse_op(&bigger_graph).expect("the generator is still emitted");
         assert_ne!(hash_of(bigger_grade), hash_of(default_grade));
 
-        let inverted_effect = author_circle_ellipse(&[("invert", PropertyValue::Bool(true))]);
+        let inverted_effect =
+            author_legacy_circle_ellipse(&[("invert", PropertyValue::Bool(true))]);
         let inverted_graph =
             build_effect_render_graph(&[inverted_effect], tt(0), TEST_WORKING_SPACE)
-                .expect("an inverted circle compiles");
+                .expect("an inverted legacy circle compiles");
         let inverted_grade =
             circle_ellipse_op(&inverted_graph).expect("the generator is still emitted");
         assert_eq!(inverted_grade.gpu_controls(), default_grade.gpu_controls());
         assert_ne!(hash_of(inverted_grade), hash_of(default_grade));
 
-        let blended_effect =
-            author_circle_ellipse(&[("blend_mode", PropertyValue::Enum("screen".to_owned()))]);
+        let blended_effect = author_legacy_circle_ellipse(&[(
+            "blend_mode",
+            PropertyValue::Enum("screen".to_owned()),
+        )]);
         let blended_graph = build_effect_render_graph(&[blended_effect], tt(0), TEST_WORKING_SPACE)
-            .expect("a blended circle compiles");
+            .expect("a blended legacy circle compiles");
         let blended_grade =
             circle_ellipse_op(&blended_graph).expect("the generator is still emitted");
         assert_eq!(blended_grade.gpu_controls(), default_grade.gpu_controls());
         assert_ne!(hash_of(blended_grade), hash_of(default_grade));
+
+        // Every legacy numeric edge 1..=5 stays a legacy op with that width.
+        for edge in [1.0_f32, 2.0, 3.0, 4.0, 5.0] {
+            let node = author_legacy_circle_ellipse(&[("edge", PropertyValue::Float(edge))]);
+            let graph = build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE)
+                .expect("legacy edge width compiles");
+            assert!(circle_ellipse_v2_op(&graph).is_none());
+            let grade = circle_ellipse_op(&graph).expect("legacy edge emits the v1 generator");
+            assert_eq!(grade.edge(), edge);
+        }
     }
 
     fn stroke_op(graph: &EffectRenderGraph) -> Option<crate::StrokeGrade> {

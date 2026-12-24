@@ -208,6 +208,10 @@ pub enum EffectGpuPointOp {
     CircleEllipse {
         grade: crate::CircleEllipseGrade,
     },
+    /// Circle and ellipse v2: homothetic ellipse field on fused point kind 64.
+    CircleEllipseV2 {
+        grade: crate::CircleEllipseV2Grade,
+    },
     /// Fill: paints the whole layer with one colour behind an inset feather ramp.
     Fill {
         grade: crate::FillGrade,
@@ -1085,6 +1089,9 @@ pub(crate) fn lower_point_op(
         EffectRenderOp::CircleEllipse { grade } => {
             Ok(EffectGpuPointOp::CircleEllipse { grade: *grade })
         }
+        EffectRenderOp::CircleEllipseV2 { grade } => {
+            Ok(EffectGpuPointOp::CircleEllipseV2 { grade: *grade })
+        }
         EffectRenderOp::Fill { grade } => Ok(EffectGpuPointOp::Fill { grade: *grade }),
         EffectRenderOp::ColorBalance { grade } => {
             Ok(EffectGpuPointOp::ColorBalance { grade: *grade })
@@ -1225,6 +1232,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",
         EffectRenderOp::Grid { .. } => "grid",
         EffectRenderOp::CircleEllipse { .. } => "circle_ellipse",
+        EffectRenderOp::CircleEllipseV2 { .. } => "circle_ellipse_v2",
         EffectRenderOp::Fill { .. } => "fill",
         EffectRenderOp::ColorBalance { .. } => "color_balance",
         EffectRenderOp::SpillSuppressor { .. } => "spill_suppressor",

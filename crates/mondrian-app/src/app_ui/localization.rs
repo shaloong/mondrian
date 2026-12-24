@@ -542,6 +542,7 @@ impl Localizer {
             || address.starts_with("builtin.lut_3d.")
             || address.starts_with("builtin.basic_correction.")
             || address.starts_with("builtin.deflicker.")
+            || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
         {
@@ -2932,6 +2933,232 @@ mod tests {
                 trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
                 "{locale} Auto Correct block must stay last"
             );
+        }
+    }
+
+    #[test]
+    fn gen09_circle_ellipse_localization_covers_v2_labels_and_all_edge_options_in_both_locales() {
+        use std::collections::BTreeSet;
+
+        use mondrian_effects::EffectNodeExt as _;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        // Fresh schema declares eleven controls and the five-mode Edge menu;
+        // every declared message resolves in both catalogs and in Pseudo.
+        let effect_type = mondrian_effects::EffectType::CircleEllipse;
+        let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+            .expect("Circle & Ellipse definition");
+        assert_eq!(effect.properties.iter().count(), 11);
+        let mut labels = BTreeSet::new();
+        let mut options = BTreeSet::new();
+        for (_, property) in effect.properties.iter() {
+            let descriptor = &property.descriptor;
+            let message = format!(
+                "parameter-{}",
+                descriptor.schema.message_id.replace(['.', '_'], "-")
+            );
+            assert!(labels.insert(message.clone()), "duplicate label {message}");
+            assert!(
+                zh.requested.get_message(&message).is_some()
+                    && en.requested.get_message(&message).is_some()
+                    && pseudo.requested.get_message(&message).is_some(),
+                "missing Circle & Ellipse label {message}"
+            );
+            for option in &descriptor.schema.enum_options {
+                let message = format!("parameter-{}", option.message_id.replace(['.', '_'], "-"));
+                assert!(
+                    options.insert(message.clone()),
+                    "duplicate option {message}"
+                );
+                assert!(
+                    zh.requested.get_message(&message).is_some()
+                        && en.requested.get_message(&message).is_some()
+                        && pseudo.requested.get_message(&message).is_some(),
+                    "missing Circle & Ellipse option {message}"
+                );
+            }
+        }
+        assert_eq!(labels.len(), 11);
+        assert_eq!(options.len(), 31, "26 blend-mode + 5 Edge options");
+
+        // The fresh edge_mode menu keeps the host order and stable keys.
+        let edge_mode = effect
+            .properties
+            .property(&effect_type.property_path("edge_mode"))
+            .expect("edge_mode property");
+        assert_eq!(
+            edge_mode
+                .descriptor
+                .schema
+                .enum_options
+                .iter()
+                .map(|option| (option.key.as_str(), option.message_id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("none", "mondrian.effect.circle_ellipse.edge_mode.none"),
+                (
+                    "edge_radius",
+                    "mondrian.effect.circle_ellipse.edge_mode.edge_radius",
+                ),
+                (
+                    "thickness",
+                    "mondrian.effect.circle_ellipse.edge_mode.thickness",
+                ),
+                (
+                    "thickness_radius",
+                    "mondrian.effect.circle_ellipse.edge_mode.thickness_radius",
+                ),
+                (
+                    "thickness_feather_radius",
+                    "mondrian.effect.circle_ellipse.edge_mode.thickness_feather_radius",
+                ),
+            ]
+        );
+        for (address, zh_value, en_value) in [
+            (
+                "mondrian.effect.builtin.circle_ellipse.radius_y.label",
+                "半径 Y",
+                "Radius Y",
+            ),
+            (
+                "mondrian.effect.builtin.circle_ellipse.edge_mode.label",
+                "边缘",
+                "Edge",
+            ),
+            (
+                "mondrian.effect.circle_ellipse.edge_mode.none",
+                "无",
+                "None",
+            ),
+            (
+                "mondrian.effect.circle_ellipse.edge_mode.edge_radius",
+                "边缘半径",
+                "Edge Radius",
+            ),
+            (
+                "mondrian.effect.circle_ellipse.edge_mode.thickness",
+                "厚度",
+                "Thickness",
+            ),
+            (
+                "mondrian.effect.circle_ellipse.edge_mode.thickness_radius",
+                "厚度 × 半径",
+                "Thickness * Radius",
+            ),
+            (
+                "mondrian.effect.circle_ellipse.edge_mode.thickness_feather_radius",
+                "厚度与羽化 × 半径",
+                "Thickness & Feather * Radius",
+            ),
+        ] {
+            assert_eq!(
+                zh.parameter_text(address, "missing"),
+                zh_value,
+                "zh {address}"
+            );
+            assert_eq!(
+                en.parameter_text(address, "missing"),
+                en_value,
+                "en {address}"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "Pseudo {message}"
+            );
+        }
+
+        // The old numeric-edge label and old invert caption stay in both
+        // catalogs for legacy stored descriptors; they are not schema labels of
+        // the fresh v2 bag.
+        for (message, zh_value, en_value) in [
+            (
+                "parameter-mondrian-effect-builtin-circle-ellipse-edge-label",
+                "边缘",
+                "Edge",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-circle-ellipse-invert-label",
+                "反转圆形",
+                "Invert Circle",
+            ),
+        ] {
+            assert_eq!(zh.text(message), zh_value, "zh {message}");
+            assert_eq!(en.text(message), en_value, "en {message}");
+            assert!(
+                pseudo.requested.get_message(message).is_some(),
+                "Pseudo {message}"
+            );
+        }
+        // The fresh default node exposes edge_mode and radius_y, not the legacy
+        // numeric edge parameter; the legacy descriptor remains in the frozen
+        // schema validated by the effects crate.
+        let fresh = mondrian_effects::EffectNode::with_defaults(effect_type.clone());
+        assert!(fresh.properties.property(&effect_type.property_path("edge")).is_none());
+        assert!(fresh.properties.property(&effect_type.property_path("edge_mode")).is_some());
+        assert!(fresh.properties.property(&effect_type.property_path("radius_y")).is_some());
+
+        // Effect identity, group mapping and the complete key block.
+        assert_eq!(zh.text("effect-circle-ellipse"), "圆形与椭圆");
+        assert_eq!(en.text("effect-circle-ellipse"), "Circle and Ellipse");
+        assert_eq!(
+            builtin_parameter_group_message_id("圆形与椭圆"),
+            Some("parameter-group-circle-ellipse")
+        );
+        assert_eq!(zh.text("parameter-group-circle-ellipse"), "圆形与椭圆");
+        assert_eq!(
+            en.text("parameter-group-circle-ellipse"),
+            "Circle and Ellipse"
+        );
+        assert_eq!(
+            zh.parameter_group_text(
+                "mondrian.effect.builtin.circle_ellipse.radius_y",
+                "圆形与椭圆",
+            ),
+            "圆形与椭圆"
+        );
+        assert_eq!(
+            en.parameter_group_text(
+                "mondrian.effect.builtin.circle_ellipse.radius_y",
+                "圆形与椭圆",
+            ),
+            "Circle and Ellipse"
+        );
+        let mut zh_keys = BTreeSet::new();
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            let lines: Vec<&str> = catalog
+                .lines()
+                .filter(|line| {
+                    line.starts_with("effect-circle-ellipse")
+                        || line.starts_with("parameter-group-circle-ellipse")
+                        || line.starts_with("parameter-mondrian-effect-circle-ellipse-")
+                        || line.starts_with("parameter-mondrian-effect-builtin-circle-ellipse-")
+                })
+                .collect();
+            // 2 identity/group + 12 labels (11 v2 + retained legacy edge) + 31 options.
+            assert_eq!(
+                lines.len(),
+                45,
+                "{locale} Circle & Ellipse key count (2 identity + 12 labels + 31 options)"
+            );
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                zh_keys.is_empty() || zh_keys == keys,
+                true,
+                "{locale} catalog key sets diverged"
+            );
+            if locale == "zh-CN" {
+                zh_keys = keys;
+            }
         }
     }
 }

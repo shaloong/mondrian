@@ -160,6 +160,7 @@ pub mod choker;
 pub mod chroma_key;
 pub mod chromatic_aberration_removal;
 pub mod circle_ellipse;
+pub mod circle_ellipse_v2;
 pub mod color_balance;
 pub mod color_curves;
 pub mod color_emboss;
@@ -638,6 +639,15 @@ pub use circle_ellipse::{
     CIRCLE_ELLIPSE_DEFAULT_EDGE, CIRCLE_ELLIPSE_DEFAULT_OPACITY, CIRCLE_ELLIPSE_DEFAULT_RADIUS,
     CIRCLE_ELLIPSE_MAX_CONTEXT_SLIDER, CIRCLE_ELLIPSE_MAX_COORDINATE, CIRCLE_ELLIPSE_MAX_EDGE,
     CIRCLE_ELLIPSE_MAX_FEATHER, CIRCLE_ELLIPSE_MAX_RADIUS, CIRCLE_ELLIPSE_MIN_EDGE,
+};
+pub use circle_ellipse_v2::{
+    circle_ellipse_v2_frame_f32, circle_ellipse_v2_pixel, CircleEllipseEdgeMode,
+    CircleEllipseV2Controls, CircleEllipseV2Error, CircleEllipseV2Grade,
+    CIRCLE_ELLIPSE_V2_ANTI_ALIAS_HALF_WIDTH, CIRCLE_ELLIPSE_V2_DEFAULT_CENTER,
+    CIRCLE_ELLIPSE_V2_DEFAULT_CONTEXT_SLIDER, CIRCLE_ELLIPSE_V2_DEFAULT_EDGE_MODE,
+    CIRCLE_ELLIPSE_V2_DEFAULT_OPACITY, CIRCLE_ELLIPSE_V2_DEFAULT_RADIUS,
+    CIRCLE_ELLIPSE_V2_DEFAULT_RADIUS_Y, CIRCLE_ELLIPSE_V2_MAX_CONTEXT_SLIDER,
+    CIRCLE_ELLIPSE_V2_MAX_COORDINATE, CIRCLE_ELLIPSE_V2_MAX_FEATHER, CIRCLE_ELLIPSE_V2_MAX_RADIUS,
 };
 pub use color_difference_key::{
     color_difference_key_frame_f32, ColorDifferenceKeyError, ColorDifferenceKeyGrade,
@@ -1355,3 +1365,6 @@ mod res07_v2_tests;
 
 #[cfg(test)]
 mod auto_correct_temporal_tests;
+
+#[cfg(test)]
+mod gen09_circle_ellipse_v2_tests;

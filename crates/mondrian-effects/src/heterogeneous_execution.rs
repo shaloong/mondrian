@@ -3176,6 +3176,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Checkerboard { .. } => 93,
         EffectRenderOp::Grid { .. } => 94,
         EffectRenderOp::CircleEllipse { .. } => 95,
+        EffectRenderOp::CircleEllipseV2 { .. } => 194,
         EffectRenderOp::Stroke { .. } => 96,
         EffectRenderOp::Fill { .. } => 97,
         EffectRenderOp::DustScratches { .. } => 98,
@@ -6016,6 +6017,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::SetMatte { .. }
             | crate::EffectRenderOp::Grid { .. }
             | crate::EffectRenderOp::CircleEllipse { .. }
+            | crate::EffectRenderOp::CircleEllipseV2 { .. }
             | crate::EffectRenderOp::MaskPathStroke { .. }
             | crate::EffectRenderOp::ParticleSystem { .. }
             | crate::EffectRenderOp::Stroke { .. }

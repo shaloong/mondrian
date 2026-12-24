@@ -512,6 +512,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::CircleEllipseV2 { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "circle_ellipse_v2",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Fill { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "fill",
@@ -1634,7 +1640,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
         EffectRenderOp::Grid { .. } => 0,
-        EffectRenderOp::CircleEllipse { .. } => 0,
+        // Both circle dialects are scalar pixel-local generators; no full-frame
+        // plane or tile scratch.
+        EffectRenderOp::CircleEllipse { .. } | EffectRenderOp::CircleEllipseV2 { .. } => 0,
         EffectRenderOp::Fill { .. } => 0,
         EffectRenderOp::ColorBalance { .. } => 0,
         // One matte plane plus the separable intermediate: the design budgets
@@ -3050,6 +3058,18 @@ fn apply_render_op_f32_region_impl<E>(
         }
         EffectRenderOp::CircleEllipse { grade } => {
             crate::circle_ellipse::apply_circle_ellipse_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::CircleEllipseV2 { grade } => {
+            crate::circle_ellipse_v2::apply_circle_ellipse_v2_f32_region_controlled(
                 working,
                 region.x as usize,
                 region.y as usize,

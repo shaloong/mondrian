@@ -4508,6 +4508,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",
         crate::EffectRenderOp::Grid { .. } => "grid",
         crate::EffectRenderOp::CircleEllipse { .. } => "circle_ellipse",
+        crate::EffectRenderOp::CircleEllipseV2 { .. } => "circle_ellipse_v2",
         crate::EffectRenderOp::Fill { .. } => "fill",
         crate::EffectRenderOp::ColorBalance { .. } => "color_balance",
         crate::EffectRenderOp::Choker { .. } => "choker",

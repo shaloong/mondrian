@@ -891,6 +891,122 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::CircleEllipse {
+        let dialect = crate::effect::circle_ellipse_dialect(effect).map_err(|reason| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            }
+        })?;
+        if dialect == crate::effect::CircleEllipseDialect::V2 {
+            // A v2 node must carry exactly the fresh eleven descriptors and no
+            // legacy `edge` substitute. Every present member must match the
+            // bound definition schema.
+            let missing = expected
+                .keys()
+                .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            let unexpected = actual
+                .keys()
+                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() || !unexpected.is_empty() {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "Circle & Ellipse v2 must carry exactly the eleven v2 parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                    ),
+                });
+            }
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            let context = crate::EffectEvalContext {
+                time: mondrian_core::TimelineTime::ZERO,
+                working_color_space: WorkingColorSpace::LinearRec709,
+                frame_context: None,
+            };
+            crate::effect::circle_ellipse_v2_parameters(effect, &context).map_err(|reason| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                }
+            })?;
+            return Ok(());
+        }
+        // Legacy Circle & Ellipse bags keep their ten stored descriptors and
+        // are validated against the frozen v1 contract, never the v2 schema.
+        let legacy = crate::effect::legacy_circle_ellipse_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let missing = expected_legacy
+            .keys()
+            .filter(|parameter_id| !actual.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        let unexpected = actual
+            .keys()
+            .filter(|parameter_id| !expected_legacy.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() || !unexpected.is_empty() {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!(
+                    "legacy Circle & Ellipse must carry exactly the ten legacy parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                ),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "unexpected legacy Circle & Ellipse parameter schema `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Circle & Ellipse parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
