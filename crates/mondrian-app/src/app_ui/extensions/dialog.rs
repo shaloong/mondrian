@@ -35,9 +35,11 @@ impl ToolDialog {
             .collect();
         buttons.push(
             Button::new(localizer.text("pending-close-cancel"))
+                .minimal()
                 .on_click(app_shell_close_modal_action()),
         );
-        let row = mondrian_ui_theme::current_theme().spacing.interact_height;
+        let theme = mondrian_ui_theme::current_theme();
+        let row = theme.spacing.interact_height;
         let height = 36.0 + (row + 6.0) * (buttons.len() + 2) as f32;
         Self {
             id: WidgetId::new(),
@@ -46,8 +48,12 @@ impl ToolDialog {
                 .with_content_padding(18.0),
             bounds: Rect::ZERO,
             card: Rect::ZERO,
-            title: Label::new(title).popover_foreground().with_font_size(16.0),
-            owner: Label::new(owner.to_owned()).muted(),
+            title: Label::new(title)
+                .popover_foreground()
+                .with_font_size(theme.typography.heading_h3.font_size),
+            owner: Label::new(owner.to_owned())
+                .muted()
+                .with_font_size(theme.typography.metadata.font_size),
             buttons,
         }
     }

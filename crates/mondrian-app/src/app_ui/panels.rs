@@ -603,7 +603,6 @@ fn localized_panel_titles(localizer: Option<&Localizer>) -> HashMap<PanelKind, S
                 PanelKind::Mixer => "panel-mixer",
                 PanelKind::Effects => "panel-effects",
                 PanelKind::NodeGraph => "panel-node-graph",
-                PanelKind::Export => "panel-export",
                 PanelKind::Extension(_) => unreachable!("built-in titles only"),
             };
             (kind, asset_text(localizer, message_id, kind.display_name()))
@@ -2728,6 +2727,7 @@ impl InspectorLayerModel {
 /// Inspector fixture data independent from a concrete property widget tree.
 #[derive(Debug, Clone)]
 pub struct InspectorPanelModel {
+    pub(super) expanded: std::collections::HashSet<InspectorGroup>,
     pub(super) clip_actions: Option<super::extensions::ClipActions>,
     /// Selected clip targeted by value edits, if the model is backed by app state.
     pub selected_clip: Option<SelectedClipRef>,
@@ -3687,6 +3687,7 @@ impl InspectorPanelModel {
                 time,
             ),
             tint_area_mode: ColorPickerAreaMode::Wheel,
+            expanded: Default::default(),
             layer_curve_channel,
             layer_curve: resolved_selection
                 .is_video_track
@@ -3892,6 +3893,7 @@ impl InspectorPanelModel {
             timeline_time_base: Rational::new(1, 25),
             source_timing: None,
             tint_area_mode: ColorPickerAreaMode::Wheel,
+            expanded: Default::default(),
             layer_curve_channel: LayerCurveChannel::default(),
             layer_curve: None,
             audio_components: Vec::new(),
@@ -3931,6 +3933,7 @@ impl InspectorPanelModel {
             timeline_time_base: Rational::new(1, 25),
             source_timing: None,
             tint_area_mode: ColorPickerAreaMode::Wheel,
+            expanded: Default::default(),
             layer_curve_channel: LayerCurveChannel::default(),
             layer_curve: None,
             audio_components: Vec::new(),
@@ -3945,7 +3948,7 @@ impl InspectorPanelModel {
 }
 
 /// 导出 panel data independent from a concrete widget tree.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportPanelModel {
     locale: AppUiLocale,
     pub queue_count: usize,
@@ -3975,7 +3978,7 @@ pub struct ExportPanelModel {
     pub can_clear_terminal_history: bool,
 }
 
-/// Dynamic HDR delivery state shown by the Export workspace.
+/// Dynamic HDR delivery state shown by the Export dialog.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportDynamicHdrModel {
     /// Current persistent delivery intent.
@@ -3997,7 +4000,7 @@ pub struct ExportDynamicHdrIntentActionModel {
     pub action: Action,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExportPresetOptionModel {
     pub id: BuiltinExportPreset,
     pub label: String,
@@ -4008,6 +4011,8 @@ pub struct ExportPresetOptionModel {
 pub struct ExportSequenceOptionModel {
     pub id: SequenceId,
     pub name: String,
+    /// Source raster and frame rate shown below the sequence name.
+    pub format: String,
     pub video_clips: usize,
     pub audio_clips: usize,
 }
@@ -4192,6 +4197,12 @@ impl ExportPanelModel {
             .map(|sequence| ExportSequenceOptionModel {
                 id: sequence.id,
                 name: sequence.name.clone(),
+                format: format!(
+                    "{} × {} · {}",
+                    sequence.settings.resolution.width,
+                    sequence.settings.resolution.height,
+                    frame_rate_label(sequence.settings.frame_rate),
+                ),
                 video_clips: sequence.video_tracks.iter().map(|track| track.clips.len()).sum(),
                 audio_clips: sequence.audio_tracks.iter().map(|track| track.clips.len()).sum(),
             })
@@ -4467,6 +4478,8 @@ pub fn build_dock_tree_for_preset(
     models: AppUiPanelModels,
     preset: WorkspacePreset,
 ) -> DockSplitter {
+    // Tab factories retain one immutable snapshot for this dock generation.
+    let models = Rc::new(models);
     match preset {
         WorkspacePreset::Editing | WorkspacePreset::Custom | WorkspacePreset::Named(_) => {
             editing_workspace(models)
@@ -4474,7 +4487,6 @@ pub fn build_dock_tree_for_preset(
         WorkspacePreset::Color => color_workspace(models),
         WorkspacePreset::Audio => audio_workspace(models),
         WorkspacePreset::Compositing => compositing_workspace(models),
-        WorkspacePreset::Export => export_workspace(models),
     }
 }
 
@@ -4483,6 +4495,7 @@ pub fn build_dock_tree_from_layout(
     models: AppUiPanelModels,
     layout: &AppUiWorkspaceLayout,
 ) -> Option<DockSplitter> {
+    let models = Rc::new(models);
     match layout {
         AppUiWorkspaceLayout::Split { direction, ratio, first, second } => Some(DockSplitter::new(
             *direction,
@@ -4495,7 +4508,7 @@ pub fn build_dock_tree_from_layout(
 }
 
 fn dock_widget_from_layout(
-    models: AppUiPanelModels,
+    models: Rc<AppUiPanelModels>,
     layout: &AppUiWorkspaceLayout,
 ) -> Box<dyn Widget> {
     match layout {
@@ -4524,7 +4537,7 @@ fn dock_widget_from_layout(
     }
 }
 
-fn editing_workspace(models: AppUiPanelModels) -> DockSplitter {
+fn editing_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
     let viewer_and_inspector = DockSplitter::new(
         SplitDirection::Horizontal,
         0.70,
@@ -4545,7 +4558,7 @@ fn editing_workspace(models: AppUiPanelModels) -> DockSplitter {
     )
 }
 
-fn color_workspace(models: AppUiPanelModels) -> DockSplitter {
+fn color_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
     let right = DockSplitter::new(
         SplitDirection::Vertical,
         0.56,
@@ -4566,7 +4579,7 @@ fn color_workspace(models: AppUiPanelModels) -> DockSplitter {
     )
 }
 
-fn audio_workspace(models: AppUiPanelModels) -> DockSplitter {
+fn audio_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
     let upper = DockSplitter::new(
         SplitDirection::Horizontal,
         0.34,
@@ -4575,7 +4588,7 @@ fn audio_workspace(models: AppUiPanelModels) -> DockSplitter {
     );
     let lower = DockSplitter::new(
         SplitDirection::Horizontal,
-        0.74,
+        0.62,
         slot(PanelKind::Timeline, models.clone()),
         slot(PanelKind::Mixer, models.clone()),
     );
@@ -4587,7 +4600,7 @@ fn audio_workspace(models: AppUiPanelModels) -> DockSplitter {
     )
 }
 
-fn compositing_workspace(models: AppUiPanelModels) -> DockSplitter {
+fn compositing_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
     let right = DockSplitter::new(
         SplitDirection::Vertical,
         0.58,
@@ -4608,34 +4621,25 @@ fn compositing_workspace(models: AppUiPanelModels) -> DockSplitter {
     )
 }
 
-fn export_workspace(models: AppUiPanelModels) -> DockSplitter {
-    DockSplitter::new(
-        SplitDirection::Horizontal,
-        0.42,
-        slot(PanelKind::Export, models.clone()),
-        slot(PanelKind::Viewer, models),
-    )
-}
-
 /// Build a dock tree using built-in demo panel fixtures.
 #[cfg(test)]
 pub fn build_demo_dock_tree() -> DockSplitter {
     build_dock_tree(AppUiPanelModels::demo())
 }
 
-fn slot(kind: PanelKind, models: AppUiPanelModels) -> Box<dyn Widget> {
+fn slot(kind: PanelKind, models: Rc<AppUiPanelModels>) -> Box<dyn Widget> {
     slot_with_hidden_tabs(kind, models, &[])
 }
 
 fn slot_with_hidden_tabs(
     kind: PanelKind,
-    models: AppUiPanelModels,
+    models: Rc<AppUiPanelModels>,
     hidden_tabs: &[PanelKind],
 ) -> Box<dyn Widget> {
     slot_with_tabs(visible_tabs_for_slot(kind, hidden_tabs), models)
 }
 
-fn slot_with_tabs(mut tab_kinds: Vec<PanelKind>, models: AppUiPanelModels) -> Box<dyn Widget> {
+fn slot_with_tabs(mut tab_kinds: Vec<PanelKind>, models: Rc<AppUiPanelModels>) -> Box<dyn Widget> {
     if tab_kinds.is_empty() {
         tab_kinds.push(PanelKind::Viewer);
     }
@@ -4684,19 +4688,11 @@ fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn
         PanelKind::Assets => Box::new(ScrollView::new(Some(Box::new(asset_grid(&models.assets))))),
         PanelKind::Effects => Box::new(effect_panel_list(&models.effects)),
         PanelKind::Viewer => viewer_panel_content(&models.viewer, models.locale),
-        PanelKind::Scopes => Box::new(scopes_panel(&models.scopes)),
+        PanelKind::Scopes => Box::new(scopes_panel(&models.scopes, models.locale)),
         PanelKind::Timeline => {
             let localizer =
                 Localizer::new(models.locale).expect("bundled UI catalogs must be valid");
             Box::new(timeline_panel(&models.timeline, &localizer))
-        }
-        PanelKind::Export => {
-            let localizer =
-                Localizer::new(models.locale).expect("bundled UI catalogs must be valid");
-            Box::new(ScrollView::new(Some(Box::new(export_panel(
-                &models.export,
-                &localizer,
-            )))))
         }
         PanelKind::Inspector => {
             let localizer =
@@ -4719,8 +4715,10 @@ fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn
     }
 }
 
-fn scopes_panel(model: &ScopesPanelModel) -> VideoScopesSurface {
+fn scopes_panel(model: &ScopesPanelModel, locale: AppUiLocale) -> VideoScopesSurface {
+    let localizer = Localizer::new(locale).expect("bundled UI catalogs must be valid");
     let surface = VideoScopesSurface::new()
+        .with_waiting_label(localizer.text("scopes-waiting"))
         .with_settings(model.settings, model.signal_color_space)
         .on_settings_changed(app_shell_scopes_settings_changed_action);
     match model.textures.clone() {
@@ -5020,17 +5018,14 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
 }
 
 fn with_viewer_transport_icons(mut surface: ViewerSurface) -> ViewerSurface {
-    if let (Ok(play), Ok(pause)) = (
-        AppIcon::PlayFilled.vector_icon(),
-        AppIcon::PauseFilled.vector_icon(),
-    ) {
+    if let (Ok(play), Ok(pause)) = (AppIcon::Play.vector_icon(), AppIcon::Pause.vector_icon()) {
         surface = surface.with_play_pause_icons(play, pause);
     }
     for (control, icon) in [
-        (ViewerControl::JumpStart, AppIcon::HomeFrameFilled),
-        (ViewerControl::StepBack, AppIcon::LeftFrameFilled),
-        (ViewerControl::StepForward, AppIcon::RightFrameFilled),
-        (ViewerControl::JumpEnd, AppIcon::EndFrameFilled),
+        (ViewerControl::JumpStart, AppIcon::JumpStart),
+        (ViewerControl::StepBack, AppIcon::StepBack),
+        (ViewerControl::StepForward, AppIcon::StepForward),
+        (ViewerControl::JumpEnd, AppIcon::JumpEnd),
     ] {
         if let Ok(vector_icon) = icon.vector_icon() {
             surface = surface.with_control_icon(control, vector_icon);
@@ -5041,7 +5036,7 @@ fn with_viewer_transport_icons(mut surface: ViewerSurface) -> ViewerSurface {
 
 fn with_timeline_toolbar_icons(mut timeline: TimelineView) -> TimelineView {
     for (slot, icon) in [
-        (TimelineToolbarIconSlot::SelectTool, AppIcon::CursorFilled),
+        (TimelineToolbarIconSlot::SelectTool, AppIcon::Pointer),
         (TimelineToolbarIconSlot::BladeTool, AppIcon::Cut),
         (TimelineToolbarIconSlot::Snapping, AppIcon::Magnet),
         (TimelineToolbarIconSlot::Undo, AppIcon::Undo),
@@ -5236,7 +5231,12 @@ fn asset_grid_item_from_asset(
                     AssetGridBadgeTone::Accent,
                 ),
             };
-            item = item.with_badge_tone(asset_text(localizer, id, fallback), tone);
+            let label = asset_text(localizer, id, fallback);
+            item = if tone == AssetGridBadgeTone::Success {
+                item.with_detail(label)
+            } else {
+                item.with_badge_tone(label, tone)
+            };
         }
         _ => {}
     }
@@ -6109,11 +6109,19 @@ fn selected_clip_tracks_are_editable(state: &AppState) -> bool {
 }
 
 fn effect_panel_list(model: &PanelListModel) -> PanelList {
-    let mut list = PanelList::new(model.title.clone(), model.items.clone())
+    let mut items = model.items.clone();
+    if let Ok(icon) = AppIcon::Effect.vector_icon() {
+        for item in &mut items {
+            if item.tree_id.is_none() && !item.disabled && item.icon.is_none() {
+                item.icon = Some(icon.clone());
+            }
+        }
+    }
+    let mut list = PanelList::new(model.title.clone(), items)
         .with_subtitle(model.subtitle.clone())
         .with_embedded_panel_chrome()
         .with_empty_state_copy(&model.empty_state_copy[0], &model.empty_state_copy[1])
-        .with_row_height(30.0);
+        .with_row_height(current_theme().spacing.inspector_transform_row_height);
     if let Some(placeholder) = &model.filter_placeholder {
         list = list.with_filter(placeholder.clone());
     }
@@ -6550,10 +6558,15 @@ pub(super) mod parametric_editor;
 pub(super) use timeline_panel::default_clip_label;
 mod export_panel;
 use export_panel::*;
+mod details;
+pub(super) use details::{DetailDialog, DetailPage, OPEN_DETAILS};
 mod timeline_panel;
 use timeline_panel::*;
 
 mod property_panels;
+pub(super) use property_panels::{InspectorGroup, TOGGLE_INSPECTOR_GROUP};
+mod layer_curves;
+pub(super) use layer_curves::{LayerCurves, OPEN_LAYER_CURVES};
 mod timeline_markers;
 use property_panels::*;
 pub(super) use property_panels::{inspector_panel, replace_inspector_button_row};

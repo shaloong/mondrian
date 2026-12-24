@@ -239,26 +239,33 @@ impl TextInput {
     }
 
     fn with_affix_metrics(&self, mut metrics: TextInputMetrics) -> TextInputMetrics {
-        let reserved = |label: &str| {
+        if self.prefix.is_empty() && self.suffix.is_empty() {
+            return metrics;
+        }
+        let width = |label: &str| {
             if label.is_empty() {
                 0.0
             } else {
-                measure_text_width(label, metrics.font_size) + metrics.padding_x * 0.5
+                measure_text_width(label, metrics.font_size).ceil()
             }
         };
-        let leading = reserved(&self.prefix);
-        let trailing = reserved(&self.suffix);
-        // Keep an editable value lane even when a parent compresses the field.
-        let available =
-            (self.bounds.width - 2.0 * metrics.padding_x - 2.0 * metrics.font_size).max(0.0);
-        let total = leading + trailing;
-        let factor = if total > 0.0 {
-            (available / total).min(1.0)
-        } else {
-            0.0
+        let leading = width(&self.prefix);
+        let trailing = width(&self.suffix);
+        // Compress whitespace before dropping a decoration. A partial unit
+        // or axis label is ambiguous, particularly at fractional DPI.
+        let value = 2.0 * metrics.font_size;
+        let space = (self.bounds.width - leading - trailing - value).max(0.0);
+        metrics.padding_x = (space / 3.0).clamp(metrics.padding_x * 0.5, metrics.padding_x);
+        let available = self.bounds.width - 2.0 * metrics.padding_x - value;
+        let reserve = |width: f32, budget: f32| {
+            if width > 0.0 && width + metrics.padding_x * 0.5 <= budget {
+                width + metrics.padding_x * 0.5
+            } else {
+                0.0
+            }
         };
-        metrics.leading_reserved = leading * factor;
-        metrics.trailing_reserved = trailing * factor;
+        metrics.leading_reserved = reserve(leading, available);
+        metrics.trailing_reserved = reserve(trailing, available - metrics.leading_reserved);
         metrics
     }
 

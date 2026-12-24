@@ -502,10 +502,15 @@ impl ScriptEditor {
         let label = |s| FlexChild::fixed(Box::new(Label::new(s).wrapped()));
         let button = |key, intent| {
             FlexChild::fixed(Box::new(
-                Button::new(text(key)).on_click(action(token, intent)),
+                if matches!(intent, Intent::Review) {
+                    Button::new(text(key)).primary()
+                } else {
+                    Button::new(text(key)).secondary()
+                }
+                .on_click(action(token, intent)),
             ))
         };
-        let header = vec![label(text("extension-script-editor"))];
+        let header = vec![super::review::heading(text("extension-script-editor"))];
         let mut items = Vec::new();
         let mut footer = Vec::new();
         match &self.phase {

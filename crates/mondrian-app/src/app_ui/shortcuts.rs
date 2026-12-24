@@ -641,6 +641,12 @@ mod tests {
             ),
             Some(Action::SwitchWorkspace(WorkspacePreset::Compositing))
         );
+        assert_eq!(
+            router
+                .shortcut_manager()
+                .resolve(KeyCode::X, ctrl_alt(), ShortcutContext::default()),
+            Some(crate::app_ui::panels::DetailPage::Overview.action())
+        );
         for (key, panel) in [
             (KeyCode::V, PanelKind::Viewer),
             (KeyCode::T, PanelKind::Timeline),
@@ -648,7 +654,6 @@ mod tests {
             (KeyCode::A, PanelKind::Assets),
             (KeyCode::E, PanelKind::Effects),
             (KeyCode::G, PanelKind::NodeGraph),
-            (KeyCode::X, PanelKind::Export),
         ] {
             assert_eq!(
                 router.shortcut_manager().resolve(key, ctrl_alt(), ShortcutContext::default()),

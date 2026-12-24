@@ -165,9 +165,10 @@ impl ClapPortPresetDialog {
                 &request.plugin_label,
             ))
             .popover_foreground()
-            .with_font_size(16.0),
+            .with_font_size(18.0),
             status: Label::new(localizer.text("clap-port-preset-loading")).muted().wrapped(),
             cancel: Button::new(localizer.text("pending-close-cancel"))
+                .secondary()
                 .on_click(app_shell_close_modal_action()),
             target: request,
             session,
@@ -307,6 +308,12 @@ impl Widget for ClapPortPresetDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        let content = self.surface.content_rect(self.card);
+        self.surface.paint_action_divider(
+            self.card,
+            content.y + content.height - ctx.theme.spacing.interact_height,
+            ctx,
+        );
         self.title.paint(ctx);
         if let Some(dropdown) = &self.dropdown {
             dropdown.paint(ctx);

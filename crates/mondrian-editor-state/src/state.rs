@@ -19,7 +19,6 @@ pub enum PanelKind {
     NodeGraph,
     /// Stable contribution identity, independent of installation and tab order.
     Extension(uuid::Uuid),
-    Export,
 }
 
 impl PanelKind {
@@ -33,7 +32,6 @@ impl PanelKind {
             Self::Mixer => "音频混音器",
             Self::Effects => "效果",
             Self::NodeGraph => "节点图",
-            Self::Export => "导出",
             Self::Extension(_) => "扩展",
         }
     }
@@ -48,13 +46,12 @@ impl PanelKind {
             Self::Mixer => "mixer",
             Self::Effects => "effects",
             Self::NodeGraph => "node_graph",
-            Self::Export => "export",
             Self::Extension(_) => "extension",
         }
     }
 
     /// Built-in panels. Dynamic contributions are enumerated by the workbench.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Viewer,
         Self::Scopes,
         Self::Timeline,
@@ -63,7 +60,6 @@ impl PanelKind {
         Self::Mixer,
         Self::Effects,
         Self::NodeGraph,
-        Self::Export,
     ];
 }
 
@@ -75,7 +71,6 @@ pub enum WorkspacePreset {
     Color,
     Audio,
     Compositing,
-    Export,
     /// Automatically captured, unnamed rearrangement of the current workbench.
     Custom,
     /// User-named layout, resolved by the app shell.
@@ -83,12 +78,11 @@ pub enum WorkspacePreset {
 }
 
 impl WorkspacePreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Editing,
         Self::Color,
         Self::Audio,
         Self::Compositing,
-        Self::Export,
         Self::Custom,
     ];
 

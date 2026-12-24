@@ -76,11 +76,12 @@ fn activate(widget: &mut dyn Widget, label: &str) -> Vec<mondrian_editor_state::
     let dispatch = |action| actions.borrow_mut().push(action);
     let mut router = EventRouter::new(widget.id());
     router.focus_manager_mut().set_focused_widget(Some(id), None);
-    router.route(
+    for event in [
         UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
-        &mut WidgetTreeView::new(widget),
-        &dispatch,
-    );
+        UiEvent::KeyUp { key: KeyCode::Enter, modifiers: Modifiers::none() },
+    ] {
+        router.route(event, &mut WidgetTreeView::new(widget), &dispatch);
+    }
     actions.into_inner()
 }
 
@@ -642,7 +643,10 @@ fn transition_inspector_key_and_reset_widgets_route_original_owner_and_history()
         &snapshot,
         &Localizer::new(AppUiLocale::EnUs).expect("English locale"),
     );
-    let actions = activate(&mut panel, "◇");
+    let actions = activate(
+        &mut panel,
+        &Localizer::new(AppUiLocale::EnUs).unwrap().text("inspector-keyframe-animated"),
+    );
     assert_eq!(actions.len(), 1);
     let Some(ProductAction::VideoTransition(VideoTransitionProductAction::ToggleCurrentKey(
         payload,
@@ -661,7 +665,11 @@ fn transition_inspector_key_and_reset_widgets_route_original_owner_and_history()
         &snapshot,
         &Localizer::new(AppUiLocale::EnUs).expect("English locale"),
     );
-    assert!(button(&panel, "◆").is_some());
+    assert!(button(
+        &panel,
+        &Localizer::new(AppUiLocale::EnUs).unwrap().text("inspector-keyframe-current")
+    )
+    .is_some());
     let actions = activate(
         &mut panel,
         &Localizer::new(AppUiLocale::EnUs)
@@ -695,7 +703,11 @@ fn transition_inspector_key_and_reset_widgets_route_original_owner_and_history()
         &Localizer::new(AppUiLocale::EnUs).expect("English locale"),
     );
     assert!(
-        activate(&mut panel, "◇").is_empty(),
+        activate(
+            &mut panel,
+            &Localizer::new(AppUiLocale::EnUs).unwrap().text("inspector-keyframe-animated")
+        )
+        .is_empty(),
         "locked Track retains visible disabled controls"
     );
 }

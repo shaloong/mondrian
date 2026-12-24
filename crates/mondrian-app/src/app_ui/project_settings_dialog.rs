@@ -173,13 +173,13 @@ const CARD_HEIGHT: f32 = 350.0;
 const CONTENT_PADDING: f32 = 20.0;
 const TITLE_FONT_SIZE: f32 = 18.0;
 const LABEL_FONT_SIZE: f32 = 12.0;
-const TITLE_Y: f32 = 20.0;
-const DESCRIPTION_Y: f32 = 48.0;
-const MODE_LABEL_Y: f32 = 96.0;
-const MODE_DROPDOWN_Y: f32 = 116.0;
-const DROPDOWN_HEIGHT: f32 = 30.0;
-const DETAIL_Y: f32 = 164.0;
-const ERROR_Y: f32 = 245.0;
+const TITLE_Y: f32 = 0.0;
+const DESCRIPTION_Y: f32 = 30.0;
+const MODE_LABEL_Y: f32 = 80.0;
+const MODE_DROPDOWN_Y: f32 = 102.0;
+const DROPDOWN_HEIGHT: f32 = 32.0;
+const DETAIL_Y: f32 = 148.0;
+const ERROR_Y: f32 = 230.0;
 const BUTTON_WIDTH: f32 = 88.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 8.0;
@@ -407,6 +407,11 @@ impl Widget for ProjectSettingsDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
         self.title_label.paint(ctx);
         self.description_label.paint(ctx);
         self.mode_label.paint(ctx);

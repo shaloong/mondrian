@@ -7,6 +7,7 @@ const RENDER_MODE_GLYPH: u32 = 1u;
 const RENDER_MODE_LINE: u32 = 2u;
 const RENDER_MODE_IMAGE: u32 = 3u;
 const RENDER_MODE_SOFT_SHADOW: u32 = 4u;
+const RENDER_MODE_CHECKER_TILES: u32 = 5u;
 
 struct UiUniforms {
     screen_size: vec2<f32>,
@@ -99,6 +100,12 @@ fn main(in: VertexOutput) -> @location(0) vec4<f32> {
     if in.render_mode == RENDER_MODE_IMAGE {
         let sampled = textureSample(glyph_texture, glyph_sampler, in.tex_coord);
         return ui_output(sampled * in.color);
+    }
+
+    if in.render_mode == RENDER_MODE_CHECKER_TILES {
+        let cell = vec2<u32>(floor(in.tex_coord));
+        if ((cell.x + cell.y) & 1u) != 0u { discard; }
+        return ui_output(in.color);
     }
 
     if in.render_mode == RENDER_MODE_LINE {

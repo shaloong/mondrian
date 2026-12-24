@@ -155,7 +155,18 @@ macro_rules! floating_input_value {
                 let ratio = ratio as Self;
                 let value = min * (1.0 - ratio) + max * ratio;
                 if let Some(step) = step.filter(|step| step.is_positive()) {
-                    let snapped = min + ((value - min) / step).round() * step;
+                    let ticks = ((value - min) / step).round();
+                    // Add whole ticks before dividing on grids such as tenths of
+                    // a dB. Adding an inexact product to a negative minimum can
+                    // otherwise leave a long decimal tail in the linked input.
+                    let units = step.recip();
+                    let origin = min * units;
+                    let snapped =
+                        if units.fract() == 0.0 && origin.fract() == 0.0 && units.recip() == step {
+                            (origin + ticks) / units
+                        } else {
+                            min + ticks * step
+                        };
                     if snapped.is_finite() {
                         return snapped.clamp(min, max);
                     }
@@ -411,6 +422,18 @@ mod tests {
             i64::MAX - 5
         );
         assert_eq!(i64::from_ratio(0.5, -1, 0, None), -1);
+    }
+
+    #[test]
+    fn stepped_bipolar_slider_does_not_display_binary_roundoff() {
+        for tenths in -600..=120 {
+            let value = f64::from(tenths) / 10.0;
+            let ratio = value.ratio(-60.0, 12.0);
+            let snapped = f64::from_ratio(ratio, -60.0, 12.0, Some(0.1));
+            assert_eq!(snapped, value);
+            assert_eq!(snapped.format(1), format!("{value:.1}"));
+        }
+        assert_eq!(f64::from_ratio(0.5, 0.05, 1.05, Some(0.1)), 0.55);
     }
 
     #[test]

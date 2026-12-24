@@ -145,9 +145,11 @@ impl EffectImageInputsDialog {
             source: Dropdown::new("", Vec::new()).with_max_visible_items(8),
             status: Label::new("").muted(),
             cancel: Button::new(localizer.text("sequence-cancel"))
-                .minimal()
+                .secondary()
                 .on_click(app_shell_close_modal_action()),
-            apply: Button::new(localizer.text("sequence-apply")).on_click(shell_action(APPLY, ())),
+            apply: Button::new(localizer.text("sequence-apply"))
+                .primary()
+                .on_click(shell_action(APPLY, ())),
             localizer,
         };
         dialog.refresh();
@@ -385,6 +387,12 @@ impl Widget for EffectImageInputsDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        let content = self.surface.content_rect(self.card);
+        self.surface.paint_action_divider(
+            self.card,
+            content.y + content.height - ctx.theme.spacing.interact_height,
+            ctx,
+        );
         for child in [
             &self.title as &dyn Widget,
             &self.port_label,

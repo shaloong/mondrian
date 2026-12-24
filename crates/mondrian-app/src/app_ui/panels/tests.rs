@@ -230,6 +230,12 @@ fn parameter_reset_inspector_routes_localized_keyboard_and_disables_default_or_l
                         &mut tree,
                         &dispatch,
                     );
+                    assert!(actions.borrow().is_empty(), "reset fires on release");
+                    router.route(
+                        UiEvent::KeyUp { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                        &mut tree,
+                        &dispatch,
+                    );
                     let actions = actions.borrow();
                     assert_eq!(actions.len(), usize::from(changed && can_edit));
                     if let Some(action) = actions.first() {
@@ -1339,7 +1345,7 @@ fn inspector_title_layout_routes_named_alignment_and_exact_typed_number_transact
     fn find(widget: &dyn Widget, label: &str) -> Option<WidgetId> {
         if widget.accessibility().is_some_and(|node| node.name.as_deref() == Some(label))
             && widget.as_any().is_some_and(|any| {
-                any.is::<NumberInput<f64>>()
+                any.is::<NumberInput<f32>>()
                     || any.is::<NumberInput<i64>>()
                     || any.is::<SegmentedButtonGroup>()
             })
@@ -1370,6 +1376,7 @@ fn inspector_title_layout_routes_named_alignment_and_exact_typed_number_transact
     let mut panel = inspector_panel(&model, &localizer);
     panel.layout(Rect::new(0.0, 0.0, 374.0, 1000.0));
     let size_id = find(&panel, "Font size").expect("compact font size");
+    let line_height_id = find(&panel, "Line height").expect("title line height");
     let weight_id = find(&panel, "Font weight").expect("compact exact font weight");
     let horizontal_id = find(&panel, "Horizontal alignment").expect("horizontal icon group");
     let vertical_id = find(&panel, "Vertical alignment").expect("vertical icon group");
@@ -1394,8 +1401,16 @@ fn inspector_title_layout_routes_named_alignment_and_exact_typed_number_transact
             .unwrap()
             .as_any()
             .unwrap()
-            .downcast_ref::<NumberInput<f64>>()
+            .downcast_ref::<NumberInput<f32>>()
             .unwrap();
+        let line_height = tree
+            .get(line_height_id)
+            .unwrap()
+            .as_any()
+            .unwrap()
+            .downcast_ref::<NumberInput<f32>>()
+            .unwrap();
+        assert_eq!(line_height.text(), "1.20");
         let weight = tree
             .get(weight_id)
             .unwrap()
@@ -1797,16 +1812,6 @@ fn built_in_workspace_presets_route_primary_regions_to_expected_panels() {
             Point::new(180.0, 520.0),
             PanelKind::Effects,
         ),
-        (
-            WorkspacePreset::Export,
-            Point::new(180.0, 90.0),
-            PanelKind::Export,
-        ),
-        (
-            WorkspacePreset::Export,
-            Point::new(700.0, 90.0),
-            PanelKind::Viewer,
-        ),
     ];
 
     for (preset, point, expected) in cases {
@@ -2089,6 +2094,167 @@ fn viewer_control_action_maps_every_transport_control() {
     for (control, action) in cases {
         assert_eq!(viewer_control_action(control), action);
     }
+}
+
+// Read the visible rows at each position. Offscreen rows emit no draw commands.
+fn export_dialog_text(dialog: &mut DetailDialog) -> String {
+    let mut text = owned_panel_status_painted_text(dialog);
+    let body = dialog.child_count() - 2;
+    loop {
+        let scroll = dialog
+            .child_mut(body)
+            .and_then(|widget| widget.as_any_mut())
+            .and_then(|widget| widget.downcast_mut::<mondrian_ui_widgets::ScrollView>())
+            .expect("export form scroll view");
+        if scroll.is_at_bottom() {
+            scroll.set_scroll_offset(Default::default());
+            break;
+        }
+        let mut offset = scroll.scroll_offset();
+        let previous = offset.y;
+        offset.y += 160.0;
+        scroll.set_scroll_offset(offset);
+        assert!(scroll.scroll_offset().y > previous);
+        text.extend(owned_panel_status_painted_text(dialog));
+    }
+    text.join(" ")
+}
+
+#[test]
+fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_demand() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(Sequence::new("Deliverable")));
+    state.set_export_draft_output_path("review.mp4");
+    for locale in [AppUiLocale::EnUs, AppUiLocale::ZhCn] {
+        let localizer = Localizer::new(locale).expect("catalog");
+        let mut model = ExportPanelModel::from_app_state_with_localizer(&state, &localizer);
+        let mut panel =
+            DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
+        let overview = export_dialog_text(&mut panel);
+        assert!(overview.contains("Deliverable"));
+        assert!(overview.contains(&localizer.text("export-open-details")));
+        assert!(overview.contains(&localizer.text("export-replace-existing-once")));
+        let mut no_path = model.clone();
+        no_path.output_path.clear();
+        no_path.can_replace_output = false;
+        let mut empty =
+            DetailDialog::new(DetailPage::Overview, &no_path, &localizer).expect("overview");
+        assert!(!export_dialog_text(&mut empty)
+            .contains(&localizer.text("export-replace-existing-once")));
+        for hidden in [
+            "export-video-codec",
+            "export-bit-depth",
+            "export-import-anc",
+            "export-no-jobs",
+            "export-clear-finished",
+        ] {
+            assert!(
+                !overview.contains(&localizer.text(hidden)),
+                "{hidden}: {overview}"
+            );
+        }
+        for (width, height) in [(320.0, 240.0), (673.0, 575.0)] {
+            panel.layout(Rect::new(0.0, 0.0, width, height));
+            let primary = panel.child(2).expect("queue button");
+            let rect = primary.accessibility_bounds().expect("button bounds");
+            assert!(rect.x >= 0.0 && rect.x + rect.width <= width);
+            assert!(
+                rect.y > height * 0.6 && rect.y + rect.height <= height,
+                "{rect:?}"
+            );
+            assert!(!primary.accessibility().expect("button").state.disabled);
+        }
+        for (page, visible, hidden) in [
+            (
+                DetailPage::Format,
+                "export-video-codec",
+                "export-import-anc",
+            ),
+            (DetailPage::Color, "export-bit-depth", "export-video-codec"),
+            (DetailPage::Delivery, "export-import-anc", "export-remove"),
+        ] {
+            let mut dialog = DetailDialog::new(page, &model, &localizer).expect("settings");
+            let text = export_dialog_text(&mut dialog);
+            assert!(text.contains(&localizer.text(visible)), "{visible}: {text}");
+            assert!(!text.contains(&localizer.text(hidden)), "{hidden}: {text}");
+        }
+        model.delivery_error = Some("Invalid delivery".into());
+        let mut panel =
+            DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
+        let text = export_dialog_text(&mut panel);
+        assert!(text.contains("Invalid delivery"), "{text}");
+        let primary = panel.child(2).expect("queue button");
+        assert!(primary.accessibility().expect("button").state.disabled);
+    }
+}
+
+#[test]
+fn export_queue_keeps_diagnostics_in_the_job_dialog() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let localizer = chinese_localizer();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(Sequence::new("Sequence")));
+    let mut model = ExportPanelModel::from_app_state_with_localizer(&state, &localizer);
+    let id = JobId::new();
+    model.queue_count = 1;
+    model.jobs.push(ExportJobModel {
+        id,
+        title: "review.mp4".into(),
+        output_path: "deliverables/review.mp4".into(),
+        status: "Rendering".into(),
+        color_diagnostics: Some("Color diagnostics".into()),
+        broadcast_qc: Some("Broadcast QC".into()),
+        progress_percent: 56,
+        can_cancel: true,
+        can_retry: false,
+        is_completed: false,
+    });
+    let mut overview =
+        DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
+    let mut dialog = DetailDialog::new(DetailPage::Job(id), &model, &localizer).expect("job");
+    let summary = export_dialog_text(&mut overview);
+    let form_id = |view: &DetailDialog| view.child(1).expect("scroll").child(0).expect("form").id();
+    let original = form_id(&overview);
+    let mut progressed = model.clone();
+    progressed.jobs[0].progress_percent = 73;
+    assert!(overview.refresh(&model, &progressed, &localizer));
+    assert_eq!(form_id(&overview), original);
+    assert!(export_dialog_text(&mut overview).contains("73%"));
+    let details = export_dialog_text(&mut dialog);
+    for value in [
+        "Color diagnostics",
+        "Broadcast QC",
+        "deliverables/review.mp4",
+    ] {
+        assert!(!summary.contains(value), "{summary}");
+        assert!(details.contains(value), "{details}");
+    }
+    let mut cleared = model.clone();
+    cleared.jobs.clear();
+    cleared.queue_count = 0;
+    assert!(!dialog.refresh(&model, &cleared, &localizer));
+}
+
+#[test]
+fn mixer_discloses_only_the_requested_channels_routes() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(Sequence::new("Mix")));
+    let localizer = chinese_localizer();
+    let mut model = AudioMixerPanelModel::from_app_state(&state, &localizer);
+    let bounds = Rect::new(0.0, 0.0, 720.0, 1600.0);
+    let overview =
+        panel_text_in_bounds(&mut audio_mixer_panel(&model, &localizer), bounds).join(" ");
+    assert!(overview.contains(&localizer.text("mixer-routing-details")));
+    assert!(!overview.contains(&localizer.text("mixer-pass-signal")));
+    model.expanded = Some(model.channels[0].owner);
+    let expanded =
+        panel_text_in_bounds(&mut audio_mixer_panel(&model, &localizer), bounds).join(" ");
+    assert_eq!(
+        expanded.matches(&localizer.text("mixer-pass-signal")).count(),
+        model.channels[0].outbound_routes.len()
+    );
 }
 
 #[test]
@@ -3525,7 +3691,7 @@ fn assets_panel_offline_file_card_context_menu_includes_relink() {
 }
 
 #[test]
-fn assets_panel_proxy_ready_badge_requires_completed_observation() {
+fn assets_panel_proxy_badges_only_show_pending_or_actionable_states() {
     use crate::app::thumbnail_service::{AssetFileStatus, AssetProxyStatus};
     struct Source(AssetProxyStatus);
     impl AssetThumbnailSource for Source {
@@ -3548,11 +3714,6 @@ fn assets_panel_proxy_ready_badge_requires_completed_observation() {
             AssetProxyStatus::Checking,
             "代理模式",
             AssetGridBadgeTone::Accent,
-        ),
-        (
-            AssetProxyStatus::Ready,
-            "代理就绪",
-            AssetGridBadgeTone::Success,
         ),
         (
             AssetProxyStatus::Missing,
@@ -3707,7 +3868,8 @@ fn assets_panel_generation_phase_and_failure_are_distinct_from_artifact_readines
         None,
         None,
     );
-    assert_eq!(badge_labels(&item), ["视频", "代理就绪"]);
+    assert_eq!(badge_labels(&item), ["视频"]);
+    assert_eq!(item.detail.as_deref(), Some("代理就绪"));
     assert!(!retry_possible(&item));
 }
 
@@ -7711,19 +7873,26 @@ fn inspector_effect_vec3_property_widget_dispatches_component_change() {
     assert!(channel_values[0].1 > 0.3, "third slider should change z");
 }
 
+fn slider_bounds(widget: &dyn Widget, bounds: &mut Vec<Rect>) {
+    if widget
+        .accessibility()
+        .is_some_and(|node| node.role == mondrian_ui_core::AccessibilityRole::Slider)
+    {
+        bounds.push(widget.accessibility_bounds().expect("laid-out slider bounds"));
+    }
+    for index in 0..widget.child_count() {
+        slider_bounds(widget.child(index).expect("declared child"), bounds);
+    }
+}
+
 #[test]
 fn inspector_numeric_slider_keeps_decimal_endpoint_in_author_precision() {
     let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
-    for (value, component, y, animatable) in [
-        (PropertyValue::Vec3(glam::Vec3::splat(0.125)), 2, 75.0, true),
-        (PropertyValue::Float(0.125), 0, 12.0, true),
-        (
-            PropertyValue::Vec3(glam::Vec3::splat(0.125)),
-            2,
-            75.0,
-            false,
-        ),
-        (PropertyValue::Float(0.125), 0, 12.0, false),
+    for (value, component, animatable) in [
+        (PropertyValue::Vec3(glam::Vec3::splat(0.125)), 2, true),
+        (PropertyValue::Float(0.125), 0, true),
+        (PropertyValue::Vec3(glam::Vec3::splat(0.125)), 2, false),
+        (PropertyValue::Float(0.125), 0, false),
     ] {
         let effect_id = EffectId::new();
         let selection = SelectedClipRef {
@@ -7756,6 +7925,10 @@ fn inspector_numeric_slider_keeps_decimal_endpoint_in_author_precision() {
             effect_id,
         );
         widget.layout(Rect::new(0.0, 0.0, 220.0, 94.0));
+        let mut bounds = Vec::new();
+        slider_bounds(widget.as_ref(), &mut bounds);
+        let center = bounds[component].center();
+        let y = center.y;
         let actions = RefCell::new(Vec::new());
         let dispatch = |action| actions.borrow_mut().push(action);
         let mut router = mondrian_ui_events::EventRouter::new(widget.id());
@@ -7763,7 +7936,7 @@ fn inspector_numeric_slider_keeps_decimal_endpoint_in_author_precision() {
         assert_eq!(
             router.route(
                 UiEvent::MouseDown {
-                    position: Point::new(80.0, y),
+                    position: center,
                     button: MouseButton::Left,
                     modifiers: Modifiers::none(),
                 },
@@ -7893,17 +8066,6 @@ fn inspector_vector_slider_uses_its_own_channel_contract() {
         widget.measure(LayoutConstraint { min: Size::ZERO, max: Size::new(220.0, f32::MAX) });
     widget.layout(Rect::new(0.0, 0.0, 220.0, size.height));
 
-    fn slider_bounds(widget: &dyn mondrian_ui_core::widget::Widget, bounds: &mut Vec<Rect>) {
-        if widget
-            .accessibility()
-            .is_some_and(|node| node.role == mondrian_ui_core::AccessibilityRole::Slider)
-        {
-            bounds.push(widget.accessibility_bounds().expect("laid-out slider bounds"));
-        }
-        for index in 0..widget.child_count() {
-            slider_bounds(widget.child(index).expect("declared child"), bounds);
-        }
-    }
     let mut bounds = Vec::new();
     slider_bounds(widget.as_ref(), &mut bounds);
     assert_eq!(bounds.len(), 3, "one slider for each Vec3 channel");
@@ -12510,6 +12672,7 @@ fn inspector_panel_locked_target_controls_do_not_dispatch() {
         timeline_time_base: Rational::new(1, 25),
         source_timing: None,
         tint_area_mode: ColorPickerAreaMode::Wheel,
+        expanded: Default::default(),
         layer_curve_channel: LayerCurveChannel::default(),
         layer_curve: None,
         audio_components: Vec::new(),
@@ -12897,6 +13060,7 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
         timeline_time_base: Rational::new(1, 25),
         source_timing: None,
         tint_area_mode: ColorPickerAreaMode::Wheel,
+        expanded: Default::default(),
         layer_curve_channel: LayerCurveChannel::default(),
         layer_curve: None,
         audio_components: Vec::new(),
@@ -12934,21 +13098,34 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
         &dispatch,
     );
 
-    let selected_at = (0..1_440).find_map(|step| {
-        let position = Point::new(24.0, step as f32 * 0.5);
-        (panel.event(
+    let mut encoder = OwnedPanelStatusPaintEncoder::default();
+    let theme = current_theme();
+    panel.paint(&mut PaintContext {
+        pixels_per_point: 1.0,
+        encoder: &mut encoder,
+        theme: &theme,
+        clip_rect: Rect::new(0.0, 0.0, 340.0, 720.0),
+    });
+    let index = encoder
+        .texts
+        .iter()
+        .position(|text| text == "Gaussian Blur")
+        .expect("effect header");
+    let title = encoder.positions[index];
+    let position = Point::new(
+        title.x + theme.spacing.xs,
+        title.y + theme.typography.body.line_height * 0.5,
+    );
+    assert_eq!(
+        panel.event(
             &UiEvent::MouseDown {
                 position,
                 button: MouseButton::Left,
                 modifiers: Modifiers::none(),
             },
             &mut ctx,
-        ) == EventResult::Handled)
-            .then_some(position)
-    });
-
-    assert!(
-        selected_at.is_some(),
+        ),
+        EventResult::Handled,
         "laid-out effect section must expose a selectable label gutter"
     );
     assert!(requests.repaint);
@@ -15209,6 +15386,7 @@ fn group_interpolation_menu_commits_once_and_roundtrips_both_history_states() {
 #[derive(Default)]
 struct OwnedPanelStatusPaintEncoder {
     texts: Vec<String>,
+    positions: Vec<Point>,
 }
 
 impl mondrian_ui_core::DrawCommandEncoder for OwnedPanelStatusPaintEncoder {
@@ -15216,15 +15394,19 @@ impl mondrian_ui_core::DrawCommandEncoder for OwnedPanelStatusPaintEncoder {
     fn pop_clip(&mut self) {}
     fn draw_rect(&mut self, _bounds: Rect, _color: Color, _corner_radius: f32) {}
     fn draw_line(&mut self, _start: Point, _end: Point, _width: f32, _color: Color) {}
-    fn draw_text(&mut self, text: &str, _size: f32, _position: Point, _color: Color) {
+    fn draw_text(&mut self, text: &str, _size: f32, position: Point, _color: Color) {
         self.texts.push(text.to_owned());
+        self.positions.push(position);
     }
     fn push_translate(&mut self, _offset: glam::Vec2) {}
     fn pop_transform(&mut self) {}
 }
 
 pub(super) fn owned_panel_status_painted_text(widget: &mut dyn Widget) -> Vec<String> {
-    let bounds = Rect::new(0.0, 0.0, 720.0, 420.0);
+    panel_text_in_bounds(widget, Rect::new(0.0, 0.0, 720.0, 420.0))
+}
+
+fn panel_text_in_bounds(widget: &mut dyn Widget, bounds: Rect) -> Vec<String> {
     widget.layout(bounds);
     let theme = mondrian_ui_theme::ThemePreset::Dark.build();
     let mut encoder = OwnedPanelStatusPaintEncoder::default();
@@ -16056,6 +16238,7 @@ fn typed_audio_scalar_mixer_missing_or_mismatched_lease_disables_real_numeric_ad
             .outbound_routes
             .iter()
             .all(|route| crate::app_ui::audio_mixer::route_gain_target(route).is_none()));
+        missing.expanded = Some(channel.owner);
         let mut panel = audio_mixer_panel(&missing, &localizer);
         panel.layout(Rect::new(0.0, 0.0, 640.0, 2000.0));
         let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
@@ -16079,6 +16262,8 @@ fn typed_audio_scalar_mixer_missing_or_mismatched_lease_disables_real_numeric_ad
             }
         }
     }
+    let mut model = model;
+    model.expanded = Some(model.channels[0].owner);
     let panel = audio_mixer_panel(&model, &localizer);
     let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
     for name in &names {

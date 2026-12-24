@@ -104,17 +104,24 @@ impl Preview {
         let ticket = Uuid::new_v4();
         call.set_dialog(ticket);
         let label = |s| FlexChild::fixed(Box::new(Label::new(s)));
-        let header = vec![label(l.text("extension-preview")), label(call.title(l))];
+        let header = vec![
+            super::review::heading(l.text("extension-preview")),
+            label(call.title(l)),
+        ];
         let footer = FlexChild::fixed(Box::new(
             FlexContainer::row(vec![
                 FlexChild::fixed(Box::new(
                     Button::new(l.text("pending-close-cancel"))
+                        .secondary()
                         .on_click(app_shell_close_modal_action()),
                 )),
                 FlexChild::fixed(Box::new(
-                    Button::new(l.text("extension-preview-apply")).on_click(confirm_action(ticket)),
+                    Button::new(l.text("extension-preview-apply"))
+                        .primary()
+                        .on_click(confirm_action(ticket)),
                 )),
             ])
+            .with_justify_content(mondrian_ui_layout::JustifyContent::End)
             .with_gap(8.0),
         ));
         let mut view = ReviewSurface::new();

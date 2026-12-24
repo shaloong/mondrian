@@ -1379,6 +1379,34 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_checkerboard_is_one_quad_at_each_display_scale() {
+        use mondrian_ui_core::widget::DrawCommandEncoder as _;
+        let Some(mut harness) = OffscreenHarness::new(128, 128) else {
+            return;
+        };
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let mut encoder = DrawEncoder::new();
+            let area = mondrian_ui_core::types::Rect::new(4.0, 4.0, 53.0, 53.0);
+            encoder.draw_rect(area, Color::BLACK, 0.0);
+            encoder.draw_checker_tiles(area, Color::WHITE, 16.0);
+            let commands = encoder.finish_scaled(scale);
+            assert_eq!(commands.len(), 2);
+            let pixels = harness.render(commands);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let at = |cell| scaled_u32(6.0 + cell as f32 * 16.0, scale);
+                    let p = pixel(&pixels, 128, at(x), at(y));
+                    assert_eq!(
+                        p[0],
+                        if (x + y) % 2 == 0 { 255 } else { 0 },
+                        "{scale} at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn offscreen_renderer_keeps_subpixel_45_degree_hairlines_connected_at_dpi_scales() {
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             let physical_size = scaled_u32(96.0, scale);

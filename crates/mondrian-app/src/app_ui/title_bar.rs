@@ -31,7 +31,6 @@ const BRAND_WIDTH: f32 = BRAND_ICON_SIZE + BRAND_MENU_GAP;
 const MENU_WIDTH: f32 = 500.0;
 const WORKSPACE_GAP: f32 = 8.0;
 const WORKSPACE_MIN_WIDTH: f32 = 64.0;
-const WORKSPACE_MAX_WIDTH: f32 = 176.0;
 
 #[derive(Debug, PartialEq, Eq)]
 struct WorkspaceSelectorModel {
@@ -237,13 +236,16 @@ impl Widget for TitleBar {
         let mut menu_x = workspace_x;
         if let Some(selector) = &mut self.workspace {
             let preferred = selector.dropdown.measure(LayoutConstraint::LOOSE);
-            let available = (content_right - workspace_x - WORKSPACE_GAP - 96.0).max(0.0);
+            // Prioritize the menu triggers over the decorative window title.
+            let room = (content_right - workspace_x - WORKSPACE_GAP - 8.0).max(0.0);
+            let menus = self.menu_bar.preferred_width();
+            let available = (room - menus).max(WORKSPACE_MIN_WIDTH.min((room - 96.0).max(0.0)));
             let visible = available >= WORKSPACE_MIN_WIDTH;
             if selector.dropdown.is_enabled() != visible {
                 selector.dropdown.set_enabled(visible);
             }
             let workspace_width = if visible {
-                preferred.width.clamp(WORKSPACE_MIN_WIDTH, WORKSPACE_MAX_WIDTH).min(available)
+                (preferred.width.ceil() + 8.0).max(WORKSPACE_MIN_WIDTH).min(available)
             } else {
                 0.0
             };
@@ -537,6 +539,50 @@ mod tests {
             TitleBar::new_with_window_control_style("Demo Project", MenuBar::default(), style);
         bar.layout(Rect::new(0.0, 0.0, 1000.0, TITLE_BAR_HEIGHT));
         bar
+    }
+
+    #[test]
+    fn workspace_selector_sizes_localized_names_before_eliding_the_title() {
+        let mut catalog = NamedWorkspaceCatalog::default();
+        let leaf = |kind| {
+            Box::new(AppUiWorkspaceLayout::Panel {
+                kind,
+                active_index: 0,
+                hidden_tabs: vec![],
+                tabs: vec![],
+            })
+        };
+        let name = "纪录片剪辑 · 客户预览 4K / Sound Design";
+        let id = catalog
+            .create(
+                name,
+                AppUiWorkspaceLayout::Split {
+                    direction: SplitDirection::Horizontal,
+                    ratio: 0.5,
+                    first: leaf(mondrian_editor_state::state::PanelKind::Viewer),
+                    second: leaf(mondrian_editor_state::state::PanelKind::Timeline),
+                },
+            )
+            .expect("workspace");
+        for locale in [AppUiLocale::EnUs, AppUiLocale::ZhCn] {
+            let mut bar = title_bar_with_style(PlatformWindowControlStyle::current());
+            let localizer = Localizer::new(locale).expect("catalog");
+            bar.refresh_workspace_selector(WorkspacePreset::Named(id), false, &catalog, &localizer);
+            for width in [1440.0, 640.0, 960.0] {
+                bar.layout(Rect::new(0.0, 0.0, width, TITLE_BAR_HEIGHT));
+                let dropdown = &bar.workspace.as_ref().expect("selector").dropdown;
+                let trigger = dropdown.accessibility_bounds().expect("trigger");
+                assert_eq!(dropdown.label(), name);
+                assert!(trigger.x + trigger.width <= bar.menu_bar.bounds().x);
+                if width >= 960.0 {
+                    assert!(trigger.width >= dropdown.measure(LayoutConstraint::LOOSE).width);
+                    assert!(trigger.width > 176.0);
+                }
+                if matches!(bar.window_controls.edge(), WindowControlEdge::Trailing) {
+                    assert!(bar.menu_bar.content_right() <= bar.window_controls.bounds().x);
+                }
+            }
+        }
     }
 
     #[test]

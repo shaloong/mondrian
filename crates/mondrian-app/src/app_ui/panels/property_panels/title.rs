@@ -3,6 +3,7 @@
 use super::*;
 use crate::app::preview_title_task::TitleFontCatalogState;
 use mondrian_core::BasicTitle;
+use mondrian_ui_core::LayoutConstraint;
 use mondrian_ui_layout::AlignItems;
 use mondrian_ui_widgets::{
     ColorPickerTrigger, IconButton, SegmentedButtonGroup, SegmentedButtonItem,
@@ -55,6 +56,7 @@ pub(super) fn title_section(
                     "",
                     Box::new(
                         FlexContainer::row(children)
+                            .stack_below(current_theme().spacing.inspector_field_height * 8.5)
                             .with_gap(current_theme().spacing.sm)
                             .with_align_items(AlignItems::Start),
                     ),
@@ -93,25 +95,17 @@ fn compact_field(
         parameter: property.address.clone(),
     });
     let enabled = can_edit && target.is_some() && property.is_enabled();
-    let reset = inspector_property_write_action(target.clone(), |parameter| {
-        ParameterValueWrite::ResetToDefault { parameter }
-    });
-    let reset_button = AppIcon::Undo
-        .icon_button()
-        .expect("bundled reset icon")
-        .with_size(current_theme().spacing.inspector_marker_size)
-        .with_tooltip(format!(
-            "{} · {}",
-            property.label,
-            localizer.text("parameter-reset-to-default")
-        ))
-        .enabled(enabled && property.can_reset && reset.is_some())
-        .on_click(reset);
+    let marker_size = current_theme().spacing.inspector_marker_size;
     let label = Label::new(&property.label)
         .muted()
         .with_font_size(current_theme().typography.small.font_size)
         .with_padding(0.0, 0.0);
-    let mut title_children = vec![FlexChild::flex(Box::new(label), 1.0)];
+    // Keep paired fields aligned when only one of them has a reset or key.
+    let inset = (marker_size - label.measure(LayoutConstraint::LOOSE).height).max(0.0) * 0.5;
+    let mut title_children = vec![FlexChild::flex(
+        Box::new(label.with_padding(0.0, inset)),
+        1.0,
+    )];
     if let (Some(state), Some(selection), Some(target)) =
         (property.keyframe_state, selection, target.as_ref())
     {
@@ -129,7 +123,23 @@ fn compact_field(
         )));
         title_children.push(FlexChild::fixed(Box::new(marker)));
     }
-    title_children.push(FlexChild::fixed(Box::new(reset_button)));
+    if property.can_reset {
+        let reset = inspector_property_write_action(target.clone(), |parameter| {
+            ParameterValueWrite::ResetToDefault { parameter }
+        });
+        let reset_button = AppIcon::Undo
+            .icon_button()
+            .expect("bundled reset icon")
+            .with_size(marker_size)
+            .with_tooltip(format!(
+                "{} · {}",
+                property.label,
+                localizer.text("parameter-reset-to-default")
+            ))
+            .enabled(enabled && reset.is_some())
+            .on_click(reset);
+        title_children.push(FlexChild::fixed(Box::new(reset_button)));
+    }
     let title = FlexContainer::row(title_children)
         .with_gap(current_theme().spacing.xs)
         .with_align_items(AlignItems::Center);
@@ -260,13 +270,13 @@ pub(crate) fn update_inspector_title_widgets(
         .collect::<Vec<_>>();
     visit_inspector_widgets(root, &mut |widget| {
         if let Some(input) =
-            widget.as_any_mut().and_then(|any| any.downcast_mut::<NumberInput<f64>>())
+            widget.as_any_mut().and_then(|any| any.downcast_mut::<NumberInput<f32>>())
             && let Some((_, _, property, _)) = values
                 .iter()
                 .find(|(key, _, _, _)| input.control_inspection_key() == Some(key.as_str()))
             && let PropertyValue::Float(value) = property.value
         {
-            input.set_unfocused_value(f64::from(value));
+            input.set_unfocused_value(value);
         }
         if let Some(picker) =
             widget.as_any_mut().and_then(|any| any.downcast_mut::<ColorPickerTrigger>())
@@ -314,14 +324,14 @@ fn field_widget(
                 BasicTitle::LINE_HEIGHT_PATH => "×",
                 _ => "",
             };
-            let mut field = NumberInput::new(f64::from(*value), min, max)
-                .with_step(property.step.unwrap_or(1.0))
+            let mut field = NumberInput::new(*value, min as f32, max as f32)
+                .with_step(property.step.unwrap_or(1.0) as f32)
                 .with_decimals(numeric_decimals(property.step, *value))
                 .with_height(current_theme().spacing.inspector_field_height)
                 .with_affixes("", suffix)
                 .enabled(enabled)
                 .on_edit(parameter_value_edit_adapter(Rc::new(move |value| {
-                    inspector_property_channel_action(target.clone(), 0, value)
+                    inspector_property_channel_action(target.clone(), 0, f64::from(value))
                 })));
             field.set_accessible_name(Some(property.label.clone()));
             field.set_control_inspection_key(inspection_key);

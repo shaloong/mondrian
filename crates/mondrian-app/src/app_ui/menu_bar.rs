@@ -188,11 +188,7 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
                     Action::TogglePanel(PanelKind::NodeGraph),
                 )
                 .with_message_id("panel-node-graph"),
-                MenuItem::new(
-                    PanelKind::Export.display_name(),
-                    Action::TogglePanel(PanelKind::Export),
-                )
-                .with_message_id("panel-export"),
+                command_menu_item("panel.export").with_message_id("panel-export"),
                 MenuItem::separator(),
                 MenuItem::submenu(
                     "工作区",
@@ -201,7 +197,6 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
                         command_menu_item("workspace.color"),
                         command_menu_item("workspace.audio"),
                         command_menu_item("workspace.compositing"),
-                        command_menu_item("workspace.export"),
                     ],
                 )
                 .with_message_id("menu-workspace"),
@@ -517,7 +512,6 @@ impl MenuBar {
             WorkspacePreset::Color,
             WorkspacePreset::Audio,
             WorkspacePreset::Compositing,
-            WorkspacePreset::Export,
         ] {
             self.set_checked_for_action(
                 &Action::SwitchWorkspace(preset),
@@ -529,6 +523,15 @@ impl MenuBar {
     /// Current laid-out menu bar bounds.
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    /// Width of all localized triggers, including the gaps between them.
+    pub(crate) fn preferred_width(&self) -> f32 {
+        self.menus
+            .iter()
+            .map(|menu| menu.measure(LayoutConstraint::LOOSE).width.ceil())
+            .sum::<f32>()
+            + self.menus.len().saturating_sub(1) as f32 * MENU_BAR_TRIGGER_GAP
     }
 
     /// Right edge of the last laid-out menu trigger.
@@ -929,6 +932,9 @@ mod tests {
             .find_map(|(label, items)| (*label == "窗口").then_some(items))
             .expect("window menu");
 
+        assert!(window_items.iter().any(
+            |item| item.action() == Some(&crate::app_ui::panels::DetailPage::Overview.action())
+        ));
         for panel in PanelKind::ALL {
             assert!(
                 window_items
@@ -953,7 +959,6 @@ mod tests {
             WorkspacePreset::Color,
             WorkspacePreset::Audio,
             WorkspacePreset::Compositing,
-            WorkspacePreset::Export,
         ] {
             assert!(
                 any_deep(window_items, &Action::SwitchWorkspace(preset)),
@@ -1036,10 +1041,7 @@ mod tests {
             submenu_item(&menu_items, "窗口", "工作区", "基础").checked,
             Some(false)
         );
-        assert_eq!(
-            submenu_item(&menu_items, "窗口", "工作区", "导出").checked,
-            Some(false)
-        );
+        assert_eq!(menu_item(&menu_items, "窗口", "导出设置...").checked, None);
     }
 
     #[test]
@@ -1145,7 +1147,6 @@ mod tests {
             PanelKind::Inspector,
             PanelKind::Effects,
             PanelKind::NodeGraph,
-            PanelKind::Export,
         ] {
             let count =
                 window_items.iter().filter(|item| item.label == panel.display_name()).count();
@@ -1186,7 +1187,7 @@ mod tests {
             ("素材", "Ctrl+Alt+A"),
             ("效果", "Ctrl+Alt+E"),
             ("节点图", "Ctrl+Alt+G"),
-            ("导出", "Ctrl+Alt+X"),
+            ("导出设置...", "Ctrl+Alt+X"),
         ] {
             let expected = expected_shortcut(shortcut);
             assert_eq!(
@@ -1201,7 +1202,6 @@ mod tests {
             ("调色", "Ctrl+Alt+2"),
             ("音频", "Ctrl+Alt+3"),
             ("特效", "Ctrl+Alt+4"),
-            ("导出", "Ctrl+Alt+5"),
         ] {
             let expected = expected_shortcut(shortcut);
             assert_eq!(

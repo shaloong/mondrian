@@ -82,7 +82,7 @@ pub use panel_list::{
 pub use panel_slot::PanelSlot;
 pub use property_panel::{PropertyPanel, PropertyPanelOptions, PropertyRow, PropertySection};
 pub use raster_image::RasterImage;
-pub use scroll::{ScrollView, ScrollViewState};
+pub use scroll::{ScrollAxes, ScrollView, ScrollViewState};
 pub use segmented_button_group::{SegmentedButtonGroup, SegmentedButtonItem};
 pub use slider::Slider;
 pub use text_input::{

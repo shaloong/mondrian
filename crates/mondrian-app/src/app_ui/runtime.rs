@@ -715,13 +715,26 @@ impl KeyboardRoutePlan {
     pub(super) fn from_event(event: &KeyEvent, modifiers: &mut Modifiers) -> Self {
         let pressed = event.state == ElementState::Pressed;
         update_modifiers_from_key(&event.logical_key, pressed, modifiers);
-        keyboard_route_plan(
-            &event.logical_key,
-            event.text.as_deref(),
-            pressed,
-            *modifiers,
-        )
+        let key = &event.logical_key;
+        #[cfg(windows)]
+        let fallback = {
+            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+            needs_shortcut_key_fallback(key, *modifiers).then(|| event.key_without_modifiers())
+        };
+        #[cfg(windows)]
+        let key = fallback.as_ref().unwrap_or(key);
+        keyboard_route_plan(key, event.text.as_deref(), pressed, *modifiers)
     }
+}
+
+// Ctrl+Alt can select an undefined AltGr mapping on Windows. Recover the
+// layout's base key for shortcuts without stealing printable AltGr input.
+#[cfg(windows)]
+fn needs_shortcut_key_fallback(key: &Key, modifiers: Modifiers) -> bool {
+    modifiers.ctrl
+        && modifiers.alt
+        && (matches!(key, Key::Unidentified(_))
+            || matches!(key, Key::Character(text) if text.chars().all(char::is_control)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -982,6 +995,24 @@ mod tests {
             shift: true,
             ..Modifiers::none()
         }));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ctrl_alt_recovers_unmapped_keys_but_preserves_alt_graph_text() {
+        let chord = Modifiers { ctrl: true, alt: true, ..Modifiers::none() };
+        let unknown = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        assert!(needs_shortcut_key_fallback(&unknown, chord));
+        assert!(needs_shortcut_key_fallback(
+            &Key::Character("\u{18}".into()),
+            chord
+        ));
+        assert!(!needs_shortcut_key_fallback(
+            &Key::Character("@".into()),
+            chord
+        ));
+        assert!(!needs_shortcut_key_fallback(&Key::Dead(None), chord));
+        assert!(!needs_shortcut_key_fallback(&unknown, Modifiers::none()));
     }
 
     #[test]

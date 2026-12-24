@@ -41,6 +41,81 @@ fn visit_inspector_widgets(widget: &mut dyn Widget, visit: &mut impl FnMut(&mut 
     }
 }
 
+pub(in crate::app_ui) const TOGGLE_INSPECTOR_GROUP: &str = "inspector.toggle_group";
+
+/// Optional controls for the current clip. Expansion is local to the inspector.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::app_ui) enum InspectorGroup {
+    QuickActions,
+    Timing,
+    Grade,
+    AudioRouting(AudioComponentEditId),
+    Fades(AudioComponentEditId),
+    Automation(AudioComponentEditId),
+}
+
+impl InspectorGroup {
+    fn is_open(self, model: &InspectorPanelModel) -> bool {
+        let initial = match self {
+            Self::Automation(id) => model.audio_components.iter().any(|part| {
+                part.edit_id == id
+                    && [&part.volume_automation, &part.pan_automation]
+                        .into_iter()
+                        .any(|curve| curve.as_ref().is_some_and(|curve| curve.is_automated()))
+            }),
+            _ => false,
+        };
+        initial != model.expanded.contains(&self)
+    }
+
+    fn header(self, model: &InspectorPanelModel, localizer: &Localizer) -> PropertyRow {
+        let key = match self {
+            Self::QuickActions => "inspector-quick-actions",
+            Self::Timing => "inspector-timing",
+            Self::Grade => "inspector-grade-graph",
+            Self::AudioRouting(_) => "inspector-audio-routing",
+            Self::Fades(_) => "inspector-audio-fades",
+            Self::Automation(_) => "inspector-audio-automation",
+        };
+        let expanded = self.is_open(model);
+        let icon = if expanded {
+            AppIcon::CaretDown
+        } else {
+            AppIcon::CaretRight
+        };
+        let mut button =
+            Button::new(localizer.text(key)).minimal().text_left().on_click(Action::Custom {
+                namespace: crate::app::ui_actions::APP_SHELL_NAMESPACE.into(),
+                name: TOGGLE_INSPECTOR_GROUP.into(),
+                payload: serde_json::json!(self),
+            });
+        if let Ok(icon) = icon.vector_icon() {
+            button = button.with_leading_icon(icon);
+        }
+        button.set_control_inspection_key(Some(format!("inspector.group.{self:?}")));
+        PropertyRow::new("", Box::new(button)).with_label_width(0.0)
+    }
+}
+
+fn inspector_form(localizer: &Localizer) -> PropertyPanel {
+    let spacing = &current_theme().spacing;
+    PropertyPanel::with_options(
+        localizer.text("inspector-title"),
+        PropertyPanelOptions {
+            margin: spacing.inspector_content_margin,
+            row_height: spacing.inspector_field_height,
+            control_gap: spacing.sm,
+            section_gap: spacing.md,
+            ..PropertyPanelOptions::default()
+        },
+    )
+    .with_min_control_width(spacing.inspector_field_height * 5.5)
+    .with_row_gap(
+        (spacing.inspector_transform_row_height - spacing.inspector_field_height).max(0.0),
+    )
+    .with_embedded_panel_chrome()
+}
+
 pub(in crate::app_ui) fn inspector_panel(
     model: &InspectorPanelModel,
     localizer: &Localizer,
@@ -94,9 +169,7 @@ pub(in crate::app_ui) fn inspector_panel(
                 );
             }
         }
-        let mut panel = PropertyPanel::new(localizer.text("inspector-title"))
-            .with_embedded_panel_chrome()
-            .with_section(section);
+        let mut panel = inspector_form(localizer).with_section(section);
         if let Some(reason) = &model.edit_disabled_reason {
             panel = panel.with_subtitle(reason.clone());
         }
@@ -135,54 +208,7 @@ pub(in crate::app_ui) fn inspector_panel(
         }
         return panel;
     }
-    let curve = if let Some(curve_model) = model.layer_curve.clone() {
-        numeric_curve_editor(
-            localizer,
-            selected_clip.map(|selection| ParameterCurveGestureTarget::Clip {
-                channel_index: curve_model.channel_index,
-                clip_id: selection.clip_id,
-                parameter: curve_model.property.clone(),
-            }),
-            curve_model,
-            can_edit,
-            None,
-            move |curve, edit| inspector_curve_edit_action(selected_clip, curve, edit),
-            move |curve, keyframe_ids, interpolation| {
-                selected_clip.map(|selection| {
-                    clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
-                        channel_index: curve.channel_index,
-                        clip_id: selection.clip_id,
-                        parameter: curve.property.clone(),
-                        edit: ClipCurveEditPayload::SetInterpolations {
-                            keyframe_ids: keyframe_ids.to_vec(),
-                            interpolation,
-                        },
-                    })
-                })
-            },
-        )
-    } else {
-        CurveEditor::with_points(vec![
-            CurvePoint::new(
-                0.0,
-                model.layer.as_ref().map_or(1.0, |layer| layer.opacity_percent / 100.0),
-            ),
-            CurvePoint::new(
-                1.0,
-                model.layer.as_ref().map_or(1.0, |layer| layer.opacity_percent / 100.0),
-            ),
-        ])
-        .disabled()
-    };
-    let mut panel = PropertyPanel::with_options(
-        localizer.text("inspector-title"),
-        PropertyPanelOptions {
-            margin: current_theme().spacing.inspector_content_margin,
-            ..PropertyPanelOptions::default()
-        },
-    )
-    .with_subtitle(subtitle)
-    .with_embedded_panel_chrome();
+    let mut panel = inspector_form(localizer).with_subtitle(subtitle);
     if model.layer.is_some() {
         panel = panel.with_section(layer::layer_section(model, localizer, can_edit));
     } else {
@@ -214,10 +240,14 @@ pub(in crate::app_ui) fn inspector_panel(
                 )
             };
             let mut section = PropertySection::new(section_title)
-                .with_row(PropertyRow::new(
-                    localizer.text("inspector-enabled"),
-                    Box::new(
-                        Checkbox::new(localizer.text("inspector-audio-in-mix"), component.enabled)
+                .with_row(
+                    PropertyRow::new(
+                        "",
+                        Box::new(
+                            Checkbox::new(
+                                localizer.text("inspector-audio-in-mix"),
+                                component.enabled,
+                            )
                             .enabled(can_edit)
                             .on_change(move |value| {
                                 audio_component_mutation_action(
@@ -226,8 +256,10 @@ pub(in crate::app_ui) fn inspector_panel(
                                     AudioComponentMutation::SetEnabled { value },
                                 )
                             }),
-                    ),
-                ))
+                        ),
+                    )
+                    .with_label_width(0.0),
+                )
                 .with_row(PropertyRow::new(
                     localizer.text("inspector-audio-volume"),
                     numeric_slider_input_control_with_hard_range(
@@ -262,174 +294,188 @@ pub(in crate::app_ui) fn inspector_panel(
                         },
                     ),
                 ));
-            if let Some(automation) = &component.volume_automation {
-                section = section.with_row(
-                    PropertyRow::new(
-                        localizer.text("inspector-audio-volume-curve"),
-                        audio_automation_curve_control(automation, localizer),
-                    )
-                    .with_height(118.0),
-                );
+            let automation_group = InspectorGroup::Automation(edit_id);
+            if component.volume_automation.is_some() || component.pan_automation.is_some() {
+                section.push_row(automation_group.header(model, localizer));
             }
-            if let Some(automation) = &component.pan_automation {
-                section = section.with_row(
-                    PropertyRow::new(
-                        localizer.text("inspector-audio-pan-curve"),
-                        audio_automation_curve_control(automation, localizer),
-                    )
-                    .with_height(118.0),
-                );
+            if automation_group.is_open(model) {
+                if let Some(automation) = &component.volume_automation {
+                    section = section.with_row(
+                        PropertyRow::new(
+                            localizer.text("inspector-audio-volume-curve"),
+                            audio_automation_curve_control(automation, localizer),
+                        )
+                        .with_height(118.0),
+                    );
+                }
+                if let Some(automation) = &component.pan_automation {
+                    section = section.with_row(
+                        PropertyRow::new(
+                            localizer.text("inspector-audio-pan-curve"),
+                            audio_automation_curve_control(automation, localizer),
+                        )
+                        .with_height(118.0),
+                    );
+                }
             }
-            let source_items = component
-                .source_options
-                .iter()
-                .map(|option| {
-                    let mut item = MenuItem::new(
-                        option.label.clone(),
-                        inspector_audio_source_action(
-                            selected_clip,
-                            edit_id,
-                            option.source.clone(),
-                        ),
-                    )
-                    .checked(option.selected);
-                    if !option.selectable {
-                        item = item.disabled();
-                    }
-                    item
-                })
-                .collect::<Vec<_>>();
-            let source_enabled = can_edit && !source_items.is_empty();
-            section = section.with_row(PropertyRow::new(
-                localizer.text("inspector-audio-logical-source"),
-                Box::new(
-                    Dropdown::new(component.source_label.clone(), source_items)
-                        .with_max_visible_items(8)
-                        .enabled(source_enabled),
-                ),
-            ));
-
-            if let Some(binding) = &component.binding {
-                let mut binding_items = vec![
-                    MenuItem::new(
-                        localizer.text("inspector-audio-reprobe-file"),
-                        inspector_audio_refresh_action(binding.asset_id),
-                    ),
-                    MenuItem::separator(),
-                ];
-                binding_items.extend(binding.options.iter().map(|option| {
-                    MenuItem::new(
-                        option.label.clone(),
-                        inspector_audio_rebind_action(
-                            binding.asset_id,
-                            binding.component_id,
-                            option.stream_index,
-                        ),
-                    )
-                    .checked(option.selected)
-                }));
-                let binding_enabled = can_edit;
+            let routing = InspectorGroup::AudioRouting(edit_id);
+            section.push_row(routing.header(model, localizer));
+            if routing.is_open(model) {
+                let source_items = component
+                    .source_options
+                    .iter()
+                    .map(|option| {
+                        let mut item = MenuItem::new(
+                            option.label.clone(),
+                            inspector_audio_source_action(
+                                selected_clip,
+                                edit_id,
+                                option.source.clone(),
+                            ),
+                        )
+                        .checked(option.selected);
+                        if !option.selectable {
+                            item = item.disabled();
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>();
+                let source_enabled = can_edit && !source_items.is_empty();
                 section = section.with_row(PropertyRow::new(
-                    localizer.text("inspector-audio-stream-binding"),
+                    localizer.text("inspector-audio-logical-source"),
                     Box::new(
-                        Dropdown::new(binding.label.clone(), binding_items)
+                        Dropdown::new(component.source_label.clone(), source_items)
                             .with_max_visible_items(8)
-                            .enabled(binding_enabled),
+                            .enabled(source_enabled),
                     ),
                 ));
+
+                if let Some(binding) = &component.binding {
+                    let mut binding_items = vec![
+                        MenuItem::new(
+                            localizer.text("inspector-audio-reprobe-file"),
+                            inspector_audio_refresh_action(binding.asset_id),
+                        ),
+                        MenuItem::separator(),
+                    ];
+                    binding_items.extend(binding.options.iter().map(|option| {
+                        MenuItem::new(
+                            option.label.clone(),
+                            inspector_audio_rebind_action(
+                                binding.asset_id,
+                                binding.component_id,
+                                option.stream_index,
+                            ),
+                        )
+                        .checked(option.selected)
+                    }));
+                    let binding_enabled = can_edit;
+                    section = section.with_row(PropertyRow::new(
+                        localizer.text("inspector-audio-stream-binding"),
+                        Box::new(
+                            Dropdown::new(binding.label.clone(), binding_items)
+                                .with_max_visible_items(8)
+                                .enabled(binding_enabled),
+                        ),
+                    ));
+                }
+                section = with_audio_channel_mapping_rows(
+                    section,
+                    selected_clip,
+                    edit_id,
+                    &component.channel_mapping,
+                    can_edit,
+                    localizer,
+                );
             }
-            section = with_audio_channel_mapping_rows(
-                section,
-                selected_clip,
-                edit_id,
-                &component.channel_mapping,
-                can_edit,
-                localizer,
-            );
-            let original_fade_in = component.fade_in;
-            let original_fade_out = component.fade_out;
-            let max_fade_seconds = component.clip_duration.to_f64().max(0.0);
-            let fade_in_curve =
-                component.fade_in.map(|fade| fade.curve).unwrap_or(AudioFadeCurve::EqualPower);
-            let fade_out_curve =
-                component.fade_out.map(|fade| fade.curve).unwrap_or(AudioFadeCurve::EqualPower);
-            let fade_in_seconds =
-                component.fade_in.map(|fade| fade.duration.to_f64()).unwrap_or(0.0);
-            let fade_out_seconds =
-                component.fade_out.map(|fade| fade.duration.to_f64()).unwrap_or(0.0);
-            section = section
-                .with_row(PropertyRow::new(
-                    localizer.text("inspector-audio-fade-in"),
-                    numeric_slider_input_control(
-                        fade_in_seconds,
-                        0.0,
-                        max_fade_seconds,
-                        Some(0.01),
-                        3,
-                        can_edit,
-                        move |value| {
-                            inspector_audio_fade_duration_action(
-                                selected_clip,
-                                edit_id,
-                                true,
-                                value,
-                                original_fade_in,
+            let fades = InspectorGroup::Fades(edit_id);
+            section.push_row(fades.header(model, localizer));
+            if fades.is_open(model) {
+                let original_fade_in = component.fade_in;
+                let original_fade_out = component.fade_out;
+                let max_fade_seconds = component.clip_duration.to_f64().max(0.0);
+                let fade_in_curve =
+                    component.fade_in.map(|fade| fade.curve).unwrap_or(AudioFadeCurve::EqualPower);
+                let fade_out_curve =
+                    component.fade_out.map(|fade| fade.curve).unwrap_or(AudioFadeCurve::EqualPower);
+                let fade_in_seconds =
+                    component.fade_in.map(|fade| fade.duration.to_f64()).unwrap_or(0.0);
+                let fade_out_seconds =
+                    component.fade_out.map(|fade| fade.duration.to_f64()).unwrap_or(0.0);
+                section = section
+                    .with_row(PropertyRow::new(
+                        localizer.text("inspector-audio-fade-in"),
+                        numeric_slider_input_control(
+                            fade_in_seconds,
+                            0.0,
+                            max_fade_seconds,
+                            Some(0.01),
+                            3,
+                            can_edit,
+                            move |value| {
+                                inspector_audio_fade_duration_action(
+                                    selected_clip,
+                                    edit_id,
+                                    true,
+                                    value,
+                                    original_fade_in,
+                                )
+                            },
+                        ),
+                    ))
+                    .with_row(PropertyRow::new(
+                        localizer.text("inspector-audio-fade-in-curve"),
+                        Box::new(
+                            Dropdown::new(
+                                audio_fade_curve_label(fade_in_curve, localizer),
+                                audio_fade_curve_items(
+                                    selected_clip,
+                                    edit_id,
+                                    true,
+                                    component.fade_in,
+                                    localizer,
+                                ),
                             )
-                        },
-                    ),
-                ))
-                .with_row(PropertyRow::new(
-                    localizer.text("inspector-audio-fade-in-curve"),
-                    Box::new(
-                        Dropdown::new(
-                            audio_fade_curve_label(fade_in_curve, localizer),
-                            audio_fade_curve_items(
-                                selected_clip,
-                                edit_id,
-                                true,
-                                component.fade_in,
-                                localizer,
-                            ),
-                        )
-                        .enabled(can_edit && component.fade_in.is_some()),
-                    ),
-                ))
-                .with_row(PropertyRow::new(
-                    localizer.text("inspector-audio-fade-out"),
-                    numeric_slider_input_control(
-                        fade_out_seconds,
-                        0.0,
-                        max_fade_seconds,
-                        Some(0.01),
-                        3,
-                        can_edit,
-                        move |value| {
-                            inspector_audio_fade_duration_action(
-                                selected_clip,
-                                edit_id,
-                                false,
-                                value,
-                                original_fade_out,
+                            .enabled(can_edit && component.fade_in.is_some()),
+                        ),
+                    ))
+                    .with_row(PropertyRow::new(
+                        localizer.text("inspector-audio-fade-out"),
+                        numeric_slider_input_control(
+                            fade_out_seconds,
+                            0.0,
+                            max_fade_seconds,
+                            Some(0.01),
+                            3,
+                            can_edit,
+                            move |value| {
+                                inspector_audio_fade_duration_action(
+                                    selected_clip,
+                                    edit_id,
+                                    false,
+                                    value,
+                                    original_fade_out,
+                                )
+                            },
+                        ),
+                    ))
+                    .with_row(PropertyRow::new(
+                        localizer.text("inspector-audio-fade-out-curve"),
+                        Box::new(
+                            Dropdown::new(
+                                audio_fade_curve_label(fade_out_curve, localizer),
+                                audio_fade_curve_items(
+                                    selected_clip,
+                                    edit_id,
+                                    false,
+                                    component.fade_out,
+                                    localizer,
+                                ),
                             )
-                        },
-                    ),
-                ))
-                .with_row(PropertyRow::new(
-                    localizer.text("inspector-audio-fade-out-curve"),
-                    Box::new(
-                        Dropdown::new(
-                            audio_fade_curve_label(fade_out_curve, localizer),
-                            audio_fade_curve_items(
-                                selected_clip,
-                                edit_id,
-                                false,
-                                component.fade_out,
-                                localizer,
-                            ),
-                        )
-                        .enabled(can_edit && component.fade_out.is_some()),
-                    ),
-                ));
+                            .enabled(can_edit && component.fade_out.is_some()),
+                        ),
+                    ));
+            }
             panel = panel.with_section(section);
         }
     }
@@ -442,170 +488,171 @@ pub(in crate::app_ui) fn inspector_panel(
     );
 
     if let Some(actions) = &model.clip_actions {
-        let mut section = PropertySection::new(format!(
-            "{} · {}",
-            localizer.text("extension-clip-actions"),
-            actions.owner
-        ));
-        for (title, action, enabled) in &actions.buttons {
-            section.push_row(PropertyRow::new(
-                "",
-                Box::new(
-                    Button::new(title.clone())
-                        .on_click(action.clone())
-                        .enabled(*enabled && can_edit),
-                ),
-            ));
+        let group = InspectorGroup::QuickActions;
+        let mut section = PropertySection::new("").with_row(group.header(model, localizer));
+        if group.is_open(model) {
+            for (index, (title, action, enabled)) in actions.buttons.iter().enumerate() {
+                let button = Button::new(title.clone())
+                    .with_control_inspection_key(Some(format!(
+                        "inspector.actions.{}.{index}",
+                        actions.owner
+                    )))
+                    .secondary()
+                    .on_click(action.clone())
+                    .enabled(*enabled && can_edit);
+                section.push_row(PropertyRow::new("", Box::new(button)).with_label_width(0.0));
+            }
         }
         panel = panel.with_section(section);
     }
 
-    let timeline_time_base = model.timeline_time_base;
-    let mut timing_section = PropertySection::new(localizer.text("inspector-timing"))
-        .with_row(PropertyRow::new(
-            "In",
-            numeric_slider_input_control(
-                model.in_frame,
-                0.0,
-                model.max_frame,
-                Some(1.0),
-                0,
-                can_edit,
-                move |value| {
-                    inspector_timing_action(
-                        selected_clip,
-                        TimelineTrimPayloadEdge::In,
-                        value,
-                        timeline_time_base,
-                    )
-                },
-            ),
-        ))
-        .with_row(PropertyRow::new(
-            "Out",
-            numeric_slider_input_control(
-                model.out_frame,
-                0.0,
-                model.max_frame,
-                Some(1.0),
-                0,
-                can_edit,
-                move |value| {
-                    inspector_timing_action(
-                        selected_clip,
-                        TimelineTrimPayloadEdge::Out,
-                        value,
-                        timeline_time_base,
-                    )
-                },
-            ),
-        ));
-    if let Some(source_timing) = model.source_timing {
-        match source_timing.mode {
-            InspectorSourceTimingMode::Rate { rate_percent } => {
-                let rate_enabled = can_edit && source_timing.can_set_rate;
-                timing_section = timing_section.with_row(PropertyRow::new(
-                    localizer.text("inspector-speed"),
-                    numeric_slider_input_control_with_hard_range(
-                        rate_percent,
-                        -400.0,
-                        400.0,
-                        -10_000.0,
-                        10_000.0,
-                        Some(0.01),
-                        2,
-                        rate_enabled,
-                        move |value| inspector_rate_action(selected_clip, value),
-                    ),
-                ));
-            }
-            InspectorSourceTimingMode::Hold => {
-                timing_section = timing_section.with_row(PropertyRow::new(
-                    localizer.text("inspector-source-time"),
-                    Box::new(Label::new(localizer.text("inspector-hold")).muted()),
-                ));
-                let rate_enabled = can_edit && source_timing.can_set_rate;
-                timing_section = timing_section.with_row(PropertyRow::new(
-                    localizer.text("inspector-resume-speed"),
-                    numeric_slider_input_control_with_hard_range(
-                        100.0,
-                        1.0,
-                        400.0,
-                        0.01,
-                        10_000.0,
-                        Some(0.01),
-                        2,
-                        rate_enabled,
-                        move |value| inspector_rate_action(selected_clip, value),
-                    ),
-                ));
-            }
-        }
-        if source_timing.supports_picture_hold {
-            let freeze_target = source_timing.freeze_at_playhead;
-            let label = match (source_timing.mode, freeze_target) {
-                (_, None) => "inspector-place-playhead-in-clip",
-                (InspectorSourceTimingMode::Hold, Some(_)) => "inspector-update-hold-frame",
-                _ => "inspector-create-hold-frame",
-            };
-            timing_section = timing_section.with_row(PropertyRow::new(
-                localizer.text("inspector-freeze-frame"),
-                Box::new(
-                    Button::new(localizer.text(label))
-                        .enabled(can_edit && freeze_target.is_some())
-                        .on_click(inspector_hold_action(selected_clip, freeze_target)),
+    let timing = InspectorGroup::Timing;
+    let mut timing_section = PropertySection::new("").with_row(timing.header(model, localizer));
+    if timing.is_open(model) {
+        let timeline_time_base = model.timeline_time_base;
+        timing_section = timing_section
+            .with_row(PropertyRow::new(
+                localizer.text("inspector-in-point"),
+                numeric_slider_input_control(
+                    model.in_frame,
+                    0.0,
+                    model.max_frame,
+                    Some(1.0),
+                    0,
+                    can_edit,
+                    move |value| {
+                        inspector_timing_action(
+                            selected_clip,
+                            TimelineTrimPayloadEdge::In,
+                            value,
+                            timeline_time_base,
+                        )
+                    },
+                ),
+            ))
+            .with_row(PropertyRow::new(
+                localizer.text("inspector-out-point"),
+                numeric_slider_input_control(
+                    model.out_frame,
+                    0.0,
+                    model.max_frame,
+                    Some(1.0),
+                    0,
+                    can_edit,
+                    move |value| {
+                        inspector_timing_action(
+                            selected_clip,
+                            TimelineTrimPayloadEdge::Out,
+                            value,
+                            timeline_time_base,
+                        )
+                    },
                 ),
             ));
+        if let Some(source_timing) = model.source_timing {
+            match source_timing.mode {
+                InspectorSourceTimingMode::Rate { rate_percent } => {
+                    let rate_enabled = can_edit && source_timing.can_set_rate;
+                    timing_section = timing_section.with_row(PropertyRow::new(
+                        localizer.text("inspector-speed"),
+                        numeric_slider_input_control_with_hard_range(
+                            rate_percent,
+                            -400.0,
+                            400.0,
+                            -10_000.0,
+                            10_000.0,
+                            Some(0.01),
+                            2,
+                            rate_enabled,
+                            move |value| inspector_rate_action(selected_clip, value),
+                        ),
+                    ));
+                }
+                InspectorSourceTimingMode::Hold => {
+                    timing_section = timing_section.with_row(PropertyRow::new(
+                        localizer.text("inspector-source-time"),
+                        Box::new(Label::new(localizer.text("inspector-hold")).muted()),
+                    ));
+                    let rate_enabled = can_edit && source_timing.can_set_rate;
+                    timing_section = timing_section.with_row(PropertyRow::new(
+                        localizer.text("inspector-resume-speed"),
+                        numeric_slider_input_control_with_hard_range(
+                            100.0,
+                            1.0,
+                            400.0,
+                            0.01,
+                            10_000.0,
+                            Some(0.01),
+                            2,
+                            rate_enabled,
+                            move |value| inspector_rate_action(selected_clip, value),
+                        ),
+                    ));
+                }
+            }
+            if source_timing.supports_picture_hold {
+                let freeze_target = source_timing.freeze_at_playhead;
+                let label = match (source_timing.mode, freeze_target) {
+                    (_, None) => "inspector-place-playhead-in-clip",
+                    (InspectorSourceTimingMode::Hold, Some(_)) => "inspector-update-hold-frame",
+                    _ => "inspector-create-hold-frame",
+                };
+                timing_section = timing_section.with_row(PropertyRow::new(
+                    localizer.text("inspector-freeze-frame"),
+                    Box::new(
+                        Button::new(localizer.text(label))
+                            .enabled(can_edit && freeze_target.is_some())
+                            .on_click(inspector_hold_action(selected_clip, freeze_target)),
+                    ),
+                ));
+            }
         }
     }
     panel = panel.with_section(timing_section);
 
     if selected_clip.is_some_and(|selection| selection.is_video_track) {
-        panel = panel.with_section(
-            PropertySection::new(localizer.text("mask-section")).with_row(PropertyRow::new(
-                localizer.text("mask-add"),
-                Box::new(
-                    FlexContainer::row(vec![
-                        FlexChild::flex(
-                            Box::new(
-                                Button::new(localizer.text("mask-shape-rectangle"))
-                                    .enabled(can_edit)
-                                    .on_click(inspector_add_mask_action(
-                                        selected_clip,
-                                        MaskShape::default(),
-                                    )),
-                            ),
-                            1.0,
-                        ),
-                        FlexChild::flex(
-                            Box::new(
-                                Button::new(localizer.text("mask-shape-ellipse"))
-                                    .enabled(can_edit)
-                                    .on_click(inspector_add_mask_action(
-                                        selected_clip,
-                                        MaskShape::Ellipse {
-                                            center: glam::Vec2::splat(0.5),
-                                            radii: glam::Vec2::splat(0.35),
-                                        },
-                                    )),
-                            ),
-                            1.0,
-                        ),
-                        FlexChild::flex(
-                            Box::new(
-                                Button::new(localizer.text("mask-shape-bezier"))
-                                    .enabled(can_edit)
-                                    .on_click(inspector_add_mask_action(
-                                        selected_clip,
-                                        default_bezier_power_window(),
-                                    )),
-                            ),
-                            1.0,
-                        ),
-                    ])
-                    .with_gap(6.0),
-                ),
-            )),
+        let shapes = [
+            (
+                "mask-shape-rectangle",
+                AppIcon::Rectangle,
+                MaskShape::default(),
+            ),
+            (
+                "mask-shape-ellipse",
+                AppIcon::Circle,
+                MaskShape::Ellipse {
+                    center: glam::Vec2::splat(0.5),
+                    radii: glam::Vec2::splat(0.35),
+                },
+            ),
+            (
+                "mask-shape-bezier",
+                AppIcon::Pen,
+                default_bezier_power_window(),
+            ),
+        ]
+        .into_iter()
+        .map(|(key, icon, shape)| {
+            let item = MenuItem::new(
+                localizer.text(key),
+                inspector_add_mask_action(selected_clip, shape),
+            );
+            match icon.vector_icon() {
+                Ok(icon) => item.with_icon(icon),
+                Err(_) => item,
+            }
+        })
+        .collect();
+        panel.push_section(
+            PropertySection::new(localizer.text("mask-section")).with_row(
+                PropertyRow::new(
+                    "",
+                    Box::new(
+                        Dropdown::new(localizer.text("mask-add-shape"), shapes).enabled(can_edit),
+                    ),
+                )
+                .with_label_width(0.0),
+            ),
         );
     }
 
@@ -852,7 +899,9 @@ pub(in crate::app_ui) fn inspector_panel(
 
     let grade = &model.grade;
     let mut grade_section =
-        PropertySection::new(localizer.text("inspector-grade-graph")).with_row(PropertyRow::new(
+        PropertySection::new("").with_row(InspectorGroup::Grade.header(model, localizer));
+    if InspectorGroup::Grade.is_open(model) {
+        grade_section = grade_section.with_row(PropertyRow::new(
             localizer.text("inspector-grade-clip"),
             Box::new(
                 Button::new(
@@ -865,69 +914,80 @@ pub(in crate::app_ui) fn inspector_panel(
                 .on_click(grade.create_clip_grade_action.clone()),
             ),
         ));
-    if let Some(group) = &grade.group {
-        grade_section = grade_section.with_row(PropertyRow::new(
-            localizer.text("inspector-grade-group"),
-            Box::new(Label::new(group.clone()).muted()),
-        ));
+        if let Some(group) = &grade.group {
+            grade_section = grade_section.with_row(PropertyRow::new(
+                localizer.text("inspector-grade-group"),
+                Box::new(Label::new(group.clone()).muted()),
+            ));
+        }
+        if grade.group_pre_grade.is_some() || grade.group_post_grade.is_some() {
+            let identity = localizer.text("inspector-grade-identity");
+            grade_section = grade_section.with_row(PropertyRow::new(
+                localizer.text("inspector-grade-pre-post"),
+                Box::new(
+                    Label::new(format!(
+                        "{} → {}",
+                        grade.group_pre_grade.as_deref().unwrap_or(&identity),
+                        grade.group_post_grade.as_deref().unwrap_or(&identity)
+                    ))
+                    .muted(),
+                ),
+            ));
+        }
+        if let Some(timeline_grade) = &grade.timeline_grade {
+            grade_section = grade_section.with_row(PropertyRow::new(
+                localizer.text("inspector-grade-timeline"),
+                Box::new(Label::new(timeline_grade.clone()).muted()),
+            ));
+        }
+        if let Some(version) = &grade.active_version {
+            grade_section = grade_section.with_row(PropertyRow::new(
+                localizer.text("inspector-grade-version-nodes"),
+                Box::new(
+                    Label::new(localizer.format(
+                        "inspector-grade-summary",
+                        Some(&{
+                            let mut args = fluent_bundle::FluentArgs::new();
+                            args.set("version", version.as_str());
+                            args.set("versions", grade.version_count as i64);
+                            args.set("nodes", grade.node_count as i64);
+                            args
+                        }),
+                    ))
+                    .muted(),
+                ),
+            ));
+        }
+        if grade.clip_definition_id.is_some() {
+            let items = grade
+                .add_node_actions
+                .iter()
+                .map(|item| MenuItem::new(item.label.clone(), item.action.clone()))
+                .collect();
+            let enabled = !grade.add_node_actions.is_empty();
+            grade_section = grade_section.with_row(PropertyRow::new(
+                localizer.text("inspector-grade-add-node"),
+                Box::new(
+                    Dropdown::new(
+                        localizer.text("inspector-grade-add-node-placeholder"),
+                        items,
+                    )
+                    .enabled(enabled),
+                ),
+            ));
+        }
     }
-    if grade.group_pre_grade.is_some() || grade.group_post_grade.is_some() {
-        let identity = localizer.text("inspector-grade-identity");
-        grade_section = grade_section.with_row(PropertyRow::new(
-            localizer.text("inspector-grade-pre-post"),
-            Box::new(
-                Label::new(format!(
-                    "{} → {}",
-                    grade.group_pre_grade.as_deref().unwrap_or(&identity),
-                    grade.group_post_grade.as_deref().unwrap_or(&identity)
-                ))
-                .muted(),
-            ),
-        ));
+    if grade.create_clip_grade_action.is_some()
+        || grade.clip_grade.is_some()
+        || grade.group.is_some()
+        || grade.timeline_grade.is_some()
+        || grade.active_version.is_some()
+        || grade.clip_definition_id.is_some()
+        || grade.group_pre_grade.is_some()
+        || grade.group_post_grade.is_some()
+    {
+        panel.push_section(grade_section);
     }
-    if let Some(timeline_grade) = &grade.timeline_grade {
-        grade_section = grade_section.with_row(PropertyRow::new(
-            localizer.text("inspector-grade-timeline"),
-            Box::new(Label::new(timeline_grade.clone()).muted()),
-        ));
-    }
-    if let Some(version) = &grade.active_version {
-        grade_section = grade_section.with_row(PropertyRow::new(
-            localizer.text("inspector-grade-version-nodes"),
-            Box::new(
-                Label::new(localizer.format(
-                    "inspector-grade-summary",
-                    Some(&{
-                        let mut args = fluent_bundle::FluentArgs::new();
-                        args.set("version", version.as_str());
-                        args.set("versions", grade.version_count as i64);
-                        args.set("nodes", grade.node_count as i64);
-                        args
-                    }),
-                ))
-                .muted(),
-            ),
-        ));
-    }
-    if grade.clip_definition_id.is_some() {
-        let items = grade
-            .add_node_actions
-            .iter()
-            .map(|item| MenuItem::new(item.label.clone(), item.action.clone()))
-            .collect();
-        let enabled = !grade.add_node_actions.is_empty();
-        grade_section = grade_section.with_row(PropertyRow::new(
-            localizer.text("inspector-grade-add-node"),
-            Box::new(
-                Dropdown::new(
-                    localizer.text("inspector-grade-add-node-placeholder"),
-                    items,
-                )
-                .enabled(enabled),
-            ),
-        ));
-    }
-    panel = panel.with_section(grade_section);
 
     if !model.effects.is_empty() {
         for (index, effect) in model.effects.iter().enumerate() {
@@ -1091,28 +1151,71 @@ pub(in crate::app_ui) fn inspector_panel(
         }
     }
 
-    if model.layer.is_some() {
-        let selected = model.layer_curve_channel;
-        let items = LayerCurveChannel::ALL
-            .into_iter()
-            .map(|channel| {
-                MenuItem::new(localizer.text(channel.label_id()), channel.action())
-                    .checked(channel == selected)
-            })
-            .collect();
-        panel.with_section(
-            PropertySection::new(localizer.text("inspector-animation"))
-                .with_row(PropertyRow::new(
-                    localizer.text("inspector-curve"),
-                    Box::new(Dropdown::new(localizer.text(selected.label_id()), items)),
-                ))
-                .with_row(
-                    PropertyRow::new("", Box::new(curve)).with_label_width(0.0).with_height(118.0),
-                ),
-        )
-    } else {
-        panel
+    if let Some(curve) = &model.layer_curve
+        && curve.keys.iter().any(|key| key.keyframe_id.is_some())
+    {
+        let mut section = PropertySection::new(localizer.text("inspector-animation"));
+        section.push_row(PropertyRow::new(
+            localizer.text("inspector-curve"),
+            Box::new(layer_channel_selector(model, localizer)),
+        ));
+        section.push_row(
+            PropertyRow::new("", Box::new(layer_editor(model, localizer, curve.clone())))
+                .with_label_width(0.0)
+                .with_height(current_theme().spacing.inspector_transform_row_height * 4.0),
+        );
+        panel.push_section(section);
     }
+    panel
+}
+
+pub(super) fn layer_channel_selector(
+    model: &InspectorPanelModel,
+    localizer: &Localizer,
+) -> Dropdown {
+    let selected = model.layer_curve_channel;
+    let items = LayerCurveChannel::ALL
+        .into_iter()
+        .map(|channel| {
+            MenuItem::new(localizer.text(channel.label_id()), channel.action())
+                .checked(channel == selected)
+        })
+        .collect();
+    Dropdown::new(localizer.text(selected.label_id()), items)
+}
+
+pub(super) fn layer_editor(
+    model: &InspectorPanelModel,
+    localizer: &Localizer,
+    curve_model: InspectorCurveModel,
+) -> CurveEditor {
+    let selected_clip = model.selected_clip;
+    let can_edit = selected_clip.is_some() && model.is_editable;
+    numeric_curve_editor(
+        localizer,
+        selected_clip.map(|selection| ParameterCurveGestureTarget::Clip {
+            channel_index: curve_model.channel_index,
+            clip_id: selection.clip_id,
+            parameter: curve_model.property.clone(),
+        }),
+        curve_model,
+        can_edit,
+        None,
+        move |curve, edit| inspector_curve_edit_action(selected_clip, curve, edit),
+        move |curve, keyframe_ids, interpolation| {
+            selected_clip.map(|selection| {
+                clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+                    channel_index: curve.channel_index,
+                    clip_id: selection.clip_id,
+                    parameter: curve.property.clone(),
+                    edit: ClipCurveEditPayload::SetInterpolations {
+                        keyframe_ids: keyframe_ids.to_vec(),
+                        interpolation,
+                    },
+                })
+            })
+        },
+    )
 }
 
 fn inspector_group_indent(depth: usize) -> f32 {
@@ -1447,6 +1550,26 @@ pub(super) fn numeric_slider_input_control_with_hard_range<
 where
     R: Into<Option<Action>>,
 {
+    Box::new(numeric_slider_pair(
+        value, soft_min, soft_max, hard_min, hard_max, step, decimals, enabled, action,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn numeric_slider_pair<T: mondrian_ui_widgets::NumberInputValue, R>(
+    value: T,
+    soft_min: T,
+    soft_max: T,
+    hard_min: T,
+    hard_max: T,
+    step: Option<T>,
+    decimals: usize,
+    enabled: bool,
+    action: impl Fn(T) -> R + 'static,
+) -> NumericSliderInputControl<T>
+where
+    R: Into<Option<Action>>,
+{
     let action: Rc<dyn Fn(T) -> Option<Action>> = Rc::new(move |value| action(value).into());
     let presented_value = Rc::new(std::cell::Cell::new(value));
     let mut slider = Slider::new(value.ratio(soft_min, soft_max), 0.0, 1.0)
@@ -1503,7 +1626,7 @@ where
         input_action(value)
     });
 
-    Box::new(NumericSliderInputControl {
+    NumericSliderInputControl {
         id: mondrian_ui_core::WidgetId::new(),
         slider,
         input,
@@ -1511,11 +1634,12 @@ where
         soft_min,
         soft_max,
         layout: mondrian_ui_layout::FlexLayout {
-            gap: 8.0,
+            gap: current_theme().spacing.sm,
+            align_items: mondrian_ui_layout::AlignItems::Center,
             ..mondrian_ui_layout::FlexLayout::row()
         },
         bounds: mondrian_ui_core::Rect::ZERO,
-    })
+    }
 }
 
 /// Translate the shared widget ValueEdit phases into the existing App author gesture.

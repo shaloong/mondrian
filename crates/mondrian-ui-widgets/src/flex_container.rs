@@ -32,7 +32,10 @@ pub struct FlexContainer {
     id: WidgetId,
     layout: FlexLayout,
     children: Vec<FlexChild>,
+    local_rects: Vec<Rect>,
     bounds: Rect,
+    muted_surface: bool,
+    stack_below: Option<f32>,
 }
 
 impl FlexContainer {
@@ -42,7 +45,10 @@ impl FlexContainer {
             id: WidgetId::new(),
             layout,
             children,
+            local_rects: Vec::new(),
             bounds: Rect::ZERO,
+            muted_surface: false,
+            stack_below: None,
         }
     }
 
@@ -54,6 +60,23 @@ impl FlexContainer {
     /// Create a horizontal flex container.
     pub fn row(children: Vec<FlexChild>) -> Self {
         Self::new(FlexLayout::row(), children)
+    }
+
+    /// Switch a compact row to natural-height, full-width fields in narrow panels.
+    pub fn stack_below(mut self, width: f32) -> Self {
+        self.stack_below = Some(width);
+        self
+    }
+
+    fn flow(&self, width: f32) -> (FlexLayout, Vec<f32>) {
+        if self.stack_below.is_some_and(|limit| width < limit) {
+            let mut column = self.layout.clone();
+            column.direction = FlexLayout::column().direction;
+            column.align_items = AlignItems::Stretch;
+            (column, vec![0.0; self.children.len()])
+        } else {
+            (self.layout.clone(), self.flex_grows())
+        }
     }
 
     /// Set the item gap.
@@ -71,6 +94,12 @@ impl FlexContainer {
     /// Set cross-axis alignment.
     pub fn with_align_items(mut self, align_items: AlignItems) -> Self {
         self.layout.align_items = align_items;
+        self
+    }
+
+    /// Paint a rounded, muted surface behind the group without changing its layout.
+    pub fn with_muted_surface(mut self) -> Self {
+        self.muted_surface = true;
         self
     }
 
@@ -95,17 +124,41 @@ impl Widget for FlexContainer {
     }
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
-        self.layout
-            .measure_with_flex(constraint, &self.child_refs(), &self.flex_grows())
+        let (layout, grows) = self.flow(constraint.max.width);
+        layout.measure_with_flex(constraint, &self.child_refs(), &grows)
     }
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
         let refs = self.child_refs();
-        let grows = self.flex_grows();
-        let rects = self.layout.compute_with_flex(bounds, &refs, &grows);
-        for (child, rect) in self.children.iter_mut().zip(rects) {
-            child.widget.layout(rect);
+        let (layout, grows) = self.flow(bounds.width);
+        let local = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+        self.local_rects = layout.compute_with_flex(local, &refs, &grows);
+        for (child, rect) in self.children.iter_mut().zip(&self.local_rects) {
+            child.widget.layout(Rect::new(
+                bounds.x + rect.x,
+                bounds.y + rect.y,
+                rect.width,
+                rect.height,
+            ));
+        }
+    }
+
+    fn layout_after_scroll(&mut self, bounds: Rect) {
+        if self.bounds.width != bounds.width
+            || self.bounds.height != bounds.height
+            || self.local_rects.len() != self.children.len()
+        {
+            return self.layout(bounds);
+        }
+        self.bounds = bounds;
+        for (child, rect) in self.children.iter_mut().zip(&self.local_rects) {
+            child.widget.layout_after_scroll(Rect::new(
+                bounds.x + rect.x,
+                bounds.y + rect.y,
+                rect.width,
+                rect.height,
+            ));
         }
     }
 
@@ -119,6 +172,13 @@ impl Widget for FlexContainer {
     }
 
     fn paint(&self, ctx: &mut PaintContext) {
+        if self.muted_surface {
+            ctx.encoder.draw_rect(
+                self.bounds,
+                ctx.theme.colors.muted,
+                ctx.theme.spacing.radius_md,
+            );
+        }
         for child in &self.children {
             child.widget.paint(ctx);
         }

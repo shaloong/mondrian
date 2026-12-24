@@ -290,7 +290,7 @@ mod tests {
         );
         assert_eq!(
             PanelHeader::new("Test").with_embedded().with_filter(true).height(),
-            48.0
+            62.0
         );
     }
 
@@ -307,7 +307,7 @@ mod tests {
                 bounds,
                 PanelHeader::new("Test").with_embedded().with_filter(true).height()
             ),
-            Rect::new(18.0, 68.0, 104.0, 24.0)
+            Rect::new(18.0, 82.0, 104.0, 10.0)
         );
         assert_eq!(
             viewport_rect(Rect::new(0.0, 0.0, 12.0, 12.0), 20.0),

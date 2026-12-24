@@ -29,7 +29,10 @@ language switch rebuilds their labels together with cards and breadcrumbs.
 Viewer chrome is projected from the same locale snapshot, including status,
 frame count, Fit zoom, empty state, and color rejection diagnostics. The window
 retains its `Localizer` for playback-frame updates so realtime status refreshes
-do not parse catalogs on every frame. Timecode and diagnostic codes retain
+do not parse catalogs on every frame. Built-in formatters on the same thread
+share immutable message indexes by locale. Installed language packs resolve
+against the current extension snapshot whenever a new formatter is created.
+Timecode and diagnostic codes retain
 their stable representations. Free-form Preview failure details currently remain
 raw diagnostic evidence and need typed message codes before full English UI
 coverage can be claimed.
@@ -156,7 +159,7 @@ details remain diagnostic evidence attached to a localized status prefix.
 The Node Graph projection receives the same locale snapshot for source/output
 nodes, built-in effect names, and its empty-state and selected-Clip summaries;
 node and Effect IDs remain independent of translated labels.
-The Export workspace now projects its main controls, queue state, readiness,
+The Export dialog projects its main controls, queue state, readiness,
 Dynamic HDR intent, ANC/PSE guidance, and frame/packet summaries from the
 captured locale. The Export draft, Sequence delivery intent, and queued jobs
 retain typed values and diagnostic evidence; changing locale only rebuilds
@@ -164,7 +167,7 @@ display text. Codec/profile names and exact regulatory identifiers stay as
 technical identities. Dropdown option labels and preset summaries use the same
 snapshot; summaries derive image-sequence format and color target from the
 selected preset, and distinguish audio stems from image sequences. Raw provider
-diagnostics still need localized presentation before the Export workspace can
+diagnostics still need localized presentation before the Export dialog can
 be considered fully localized.
 Inspector audio Component mapping follows the same boundary: the model's
 diagnostics and the widget's policy controls share the panel locale, while

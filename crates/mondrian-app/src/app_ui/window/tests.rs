@@ -598,6 +598,22 @@ fn role_change_relayouts_same_sized_surface_with_distinct_diagnostics() {
 }
 
 #[test]
+fn workspace_placement_respects_scaled_work_area_and_restore_size() {
+    let placement = WorkspaceWindowPlacement::default();
+    for (width, height) in [(1366.0, 728.0), (1280.0, 680.0), (960.0, 500.0)] {
+        let (normal, maximize) = placement.fitted(logical_size(width, height));
+        assert!(maximize);
+        assert!(normal.width <= f64::from(width) && normal.height <= f64::from(height));
+        assert!(normal.width >= f64::from(WORKSPACE_MIN_WIDTH.min(width)));
+        assert!(normal.height >= f64::from(WORKSPACE_MIN_HEIGHT.min(height)));
+    }
+    assert_eq!(
+        placement.fitted(logical_size(1920.0, 1040.0)),
+        (placement.normal_size, false)
+    );
+}
+
+#[test]
 fn workspace_placement_retains_normal_size_through_maximize_and_minimize() {
     let mut placement = WorkspaceWindowPlacement::default();
     let normal = winit::dpi::LogicalSize::new(1300.0, 800.0);

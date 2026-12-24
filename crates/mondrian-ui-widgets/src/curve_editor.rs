@@ -1226,7 +1226,7 @@ impl CurveEditor {
         self
     }
 
-    /// Attach localized accessible naming and keyboard instructions.
+    /// Attach an accessible name and keyboard instructions shown on explicit F1 only.
     pub fn with_keyboard_help(mut self, name: impl Into<String>, help: impl Into<String>) -> Self {
         self.accessible_name = Some(name.into());
         self.keyboard_help = Some(help.into());
@@ -2851,10 +2851,26 @@ impl Widget for CurveEditor {
             }
         }
 
-        if matches!(event, UiEvent::KeyDown { .. }) {
+        if matches!(
+            event,
+            UiEvent::KeyDown { .. } | UiEvent::MouseDown { .. } | UiEvent::MouseWheel { .. }
+        ) {
             ctx.tooltip.hide();
         }
         match event {
+            UiEvent::KeyDown { key: KeyCode::F1, modifiers }
+                if self.focused
+                    && *modifiers == Modifiers::none()
+                    && self.keyboard_help.is_some() =>
+            {
+                if let Some(help) = &self.keyboard_help {
+                    ctx.tooltip.show(
+                        help.clone(),
+                        Point::new(self.bounds.x, self.bounds.y + self.bounds.height),
+                    );
+                }
+                EventResult::Handled
+            }
             UiEvent::MouseWheel { position, delta, modifiers }
                 if self.plot_rect().contains(*position)
                     && (modifiers.ctrl ^ modifiers.meta)
@@ -3081,14 +3097,6 @@ impl Widget for CurveEditor {
                     self.move_point_from_input(drag.index, point, ctx);
                     return EventResult::Handled;
                 }
-                if let Some(help) = &self.keyboard_help {
-                    if self.bounds.contains(*position) {
-                        ctx.tooltip
-                            .show(help.clone(), Point::new(position.x, position.y + PADDING));
-                    } else {
-                        ctx.tooltip.hide();
-                    }
-                }
                 EventResult::Ignored
             }
             UiEvent::MouseUp { button: MouseButton::Left, .. }
@@ -3103,14 +3111,6 @@ impl Widget for CurveEditor {
             UiEvent::FocusGained { source } => {
                 self.focused = true;
                 self.focus_visible = source.is_focus_visible();
-                if self.focus_visible
-                    && let Some(help) = &self.keyboard_help
-                {
-                    ctx.tooltip.show(
-                        help.clone(),
-                        Point::new(self.bounds.x, self.bounds.y + self.bounds.height),
-                    );
-                }
                 EventResult::Handled
             }
             UiEvent::FocusLost => {
@@ -4765,6 +4765,48 @@ mod tests {
             assert_eq!(editor.points(), original_points);
             assert_eq!(actions.borrow().as_slice(), &[Action::Copy]);
         }
+    }
+
+    #[test]
+    fn curve_instructions_require_an_explicit_help_request() {
+        use mondrian_ui_core::tooltip::{TooltipManager, TooltipState};
+        #[derive(Default)]
+        struct Help(Option<String>);
+        impl TooltipManager for Help {
+            fn show(&mut self, text: String, _: Point) {
+                self.0 = Some(text);
+            }
+            fn hide(&mut self) {
+                self.0 = None;
+            }
+            fn current(&self) -> Option<&TooltipState> {
+                None
+            }
+            fn update(&mut self, _: u64) {}
+        }
+        let mut curve = CurveEditor::new().with_keyboard_help("Curve", "Keys");
+        curve.layout(Rect::new(0.0, 0.0, 300.0, 160.0));
+        let mut focus = CurveFocus(Some(curve.id()));
+        let mut shortcuts = DummyShortcut;
+        let mut help = Help::default();
+        for event in [
+            UiEvent::focus_gained_keyboard(),
+            UiEvent::MouseMove {
+                position: Point::new(50.0, 50.0),
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            curve.event(
+                &event,
+                &mut make_event_ctx(&mut focus, &mut shortcuts, &mut help, &|_| {}),
+            );
+            assert!(help.0.is_none());
+        }
+        curve.event(
+            &UiEvent::KeyDown { key: KeyCode::F1, modifiers: Modifiers::none() },
+            &mut make_event_ctx(&mut focus, &mut shortcuts, &mut help, &|_| {}),
+        );
+        assert_eq!(help.0.as_deref(), Some("Keys"));
     }
 
     #[test]

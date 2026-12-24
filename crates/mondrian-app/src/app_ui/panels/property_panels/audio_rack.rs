@@ -552,14 +552,29 @@ pub(super) fn audio_gain_scalar_control(
     target: Option<crate::app::parameter_gesture::AudioScalarGestureTarget>,
     label: &str,
 ) -> Box<dyn Widget> {
+    audio_gain_pair(value_db, target, label, false)
+}
+
+pub(super) fn audio_gain_pair(
+    value_db: f64,
+    target: Option<crate::app::parameter_gesture::AudioScalarGestureTarget>,
+    label: &str,
+    vertical: bool,
+) -> Box<dyn Widget> {
     let key = target
         .as_ref()
         .and_then(|target| serde_json::to_string(&("audio-scalar-control", target)).ok());
     let enabled = target.is_some();
-    let mut control = numeric_slider_input_control_with_hard_range(
+    const MIN_DB: f64 = -60.0;
+    const MAX_DB: f64 = 12.0;
+    // NumericSliderInputControl presents its soft range as a unit interval.
+    const fn position(db: f64) -> f32 {
+        ((db - MIN_DB) / (MAX_DB - MIN_DB)) as f32
+    }
+    let mut pair = numeric_slider_pair(
         value_db,
-        -60.0,
-        12.0,
+        MIN_DB,
+        MAX_DB,
         AUDIO_GAIN_DB_MIN,
         AUDIO_GAIN_DB_MAX,
         Some(0.1),
@@ -567,6 +582,22 @@ pub(super) fn audio_gain_scalar_control(
         enabled,
         move |value| target.as_ref()?.set_action(value),
     );
+    if vertical {
+        const MARKS: &[(f32, &str)] = &[
+            (position(0.0), "0"),
+            (position(-12.0), "−12"),
+            (position(-24.0), "−24"),
+            (position(-36.0), "−36"),
+            (position(-48.0), "−48"),
+        ];
+        pair.slider = pair.slider.vertical().with_scale_marks(MARKS);
+        pair.layout = mondrian_ui_layout::FlexLayout {
+            gap: current_theme().spacing.xs,
+            align_items: AlignItems::Stretch,
+            ..mondrian_ui_layout::FlexLayout::column()
+        };
+    }
+    let mut control: Box<dyn Widget> = Box::new(pair);
     assign_numeric_control_inspection_key(control.as_mut(), key);
     name_numeric_control(control.as_mut(), label);
     control

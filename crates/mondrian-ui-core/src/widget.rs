@@ -629,6 +629,36 @@ pub trait DrawCommandEncoder {
     fn pop_clip(&mut self);
     fn draw_rect(&mut self, bounds: Rect, color: mondrian_core::Color, corner_radius: f32);
 
+    /// Fill alternating squares starting at the top-left. Unpainted cells
+    /// preserve the underlying surface. Encoders may draw this as one quad.
+    fn draw_checker_tiles(&mut self, bounds: Rect, color: mondrian_core::Color, tile: f32) {
+        if !tile.is_finite()
+            || tile <= 0.0
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+        {
+            return;
+        }
+        let columns = (bounds.width / tile).ceil() as usize;
+        let rows = (bounds.height / tile).ceil() as usize;
+        for row in 0..rows {
+            for column in (row % 2..columns).step_by(2) {
+                let x = column as f32 * tile;
+                let y = row as f32 * tile;
+                self.draw_rect(
+                    Rect::new(
+                        bounds.x + x,
+                        bounds.y + y,
+                        (bounds.width - x).min(tile),
+                        (bounds.height - y).min(tile),
+                    ),
+                    color,
+                    0.0,
+                );
+            }
+        }
+    }
+
     /// Draw a filled rectangle with per-corner radii.
     ///
     /// The default implementation falls back to [`Self::draw_rect`] with the
@@ -773,6 +803,13 @@ pub trait Widget {
 
     /// 给定最终 bounds，计算自身及子 Widget 的布局。
     fn layout(&mut self, bounds: Rect);
+
+    /// Move existing content after a scroll offset change. Parents must use
+    /// normal layout for size, content or style changes. Containers may reuse
+    /// measured sizes but must update all absolute paint and input bounds.
+    fn layout_after_scroll(&mut self, bounds: Rect) {
+        self.layout(bounds);
+    }
 
     /// 处理输入事件。
     /// 返回 `Handled` 则停止冒泡，`Ignored` 则继续向父级传递。

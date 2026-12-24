@@ -44,6 +44,8 @@ use super::localization::Localizer;
 /// Complete immutable Mixer panel projection.
 #[derive(Debug, Clone)]
 pub(crate) struct AudioMixerPanelModel {
+    /// Shell-only disclosure state, scoped to a sequence and channel owner.
+    pub(crate) expanded: Option<AudioChannelStripOwner>,
     pub(crate) channels: Vec<AudioMixerChannelModel>,
     pub(crate) next_bus_name: Option<String>,
     pub(crate) new_bus_destination: Option<AudioRouteDestination>,
@@ -133,6 +135,7 @@ impl AudioMixerPanelModel {
     pub(crate) fn from_app_state(state: &AppState, localizer: &Localizer) -> Self {
         let Some(sequence) = state.active_sequence() else {
             return Self {
+                expanded: None,
                 channels: Vec::new(),
                 next_bus_name: None,
                 new_bus_destination: None,
@@ -228,6 +231,7 @@ impl AudioMixerPanelModel {
             );
         }
         Self {
+            expanded: None,
             channels,
             next_bus_name: Some(next_bus_name(sequence)),
             new_bus_destination: sequence

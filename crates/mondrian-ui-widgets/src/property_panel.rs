@@ -62,7 +62,7 @@ impl PropertyPanelVisualTokens {
             title_font_size: (typography.small.font_size + typography.body.font_size) * 0.5,
             subtitle_font_size: typography.metadata.font_size,
             row_label_font_size: typography.small.font_size,
-            section_title_font_size: typography.metadata.font_size,
+            section_title_font_size: typography.body.font_size,
             empty_title_font_size: (typography.small.font_size + typography.body.font_size) * 0.5,
             empty_description_font_size: typography.small.font_size,
             header_title_y_offset: spacing.panel_inner_margin.1,
@@ -98,9 +98,9 @@ impl PropertyPanelVisualTokens {
             empty_description_gap: (spacing.property_row_height - spacing.border_emphasis).max(0.0),
             empty_description_min_height: typography.small.line_height.max(1.0),
             empty_icon_alpha: 0.80,
-            section_header_height: typography.body.line_height.max(1.0),
-            section_header_title_y_offset: spacing.panel_inner_margin.1,
-            section_header_title_height: typography.small.line_height.max(1.0),
+            section_header_height: (typography.body.line_height + spacing.sm).max(1.0),
+            section_header_title_y_offset: spacing.sm * 0.5,
+            section_header_title_height: typography.body.line_height.max(1.0),
             section_bounds_inset_x: spacing.sm,
             section_divider_height: spacing.border_standard.max(0.0),
             section_divider_alpha: 0.82,
@@ -211,15 +211,35 @@ impl PropertyRow {
         self
     }
 
-    fn form_layout(&self, base: FormRowOptions) -> FormLayout {
-        let Some(width) = self.label_width else {
-            return FormLayout::new(base);
-        };
-        FormLayout::new(FormRowOptions {
-            label_width: width,
-            control_gap: if width == 0.0 { 0.0 } else { base.control_gap },
+    fn form_layout(
+        &self,
+        base: FormRowOptions,
+        bounds: Rect,
+        min_control: f32,
+    ) -> (FormLayout, f32) {
+        let width = self.label_width.unwrap_or(base.label_width);
+        let stack = min_control > 0.0
+            && width > 0.0
+            && !self.label().is_empty()
+            && bounds.width < width + base.control_gap + min_control;
+        let label_width = if stack { 0.0 } else { width };
+        let form = FormLayout::new(FormRowOptions {
+            label_width,
+            control_gap: if label_width == 0.0 {
+                0.0
+            } else {
+                base.control_gap
+            },
             ..base
-        })
+        });
+        (
+            form,
+            if stack {
+                base.label_height + base.control_gap * 0.5
+            } else {
+                0.0
+            },
+        )
     }
 
     /// Address this row for targeted content replacement.
@@ -296,7 +316,6 @@ impl PropertySection {
         let visual = PropertyPanelVisualTokens::default();
         Self {
             title: Label::new(title.into())
-                .muted()
                 .with_font_size(visual.section_title_font_size)
                 .with_padding(0.0, 0.0),
             rows: Vec::new(),
@@ -384,6 +403,8 @@ pub struct PropertyPanel {
     show_header_text: bool,
     empty_state: Option<PropertyPanelEmptyState>,
     sections: Vec<PropertySection>,
+    row_gap: f32,
+    min_control_width: f32,
     options: PropertyPanelOptions,
     bounds: Rect,
 }
@@ -407,8 +428,22 @@ impl PropertyPanel {
             empty_state: None,
             sections: Vec::new(),
             options,
+            row_gap: 0.0,
+            min_control_width: 0.0,
             bounds: Rect::ZERO,
         }
+    }
+
+    /// Reserve space between sibling rows, outside the controls' hit areas.
+    pub fn with_row_gap(mut self, gap: f32) -> Self {
+        self.row_gap = gap.max(0.0);
+        self
+    }
+
+    /// Place labels above their controls when a side label would leave too little room.
+    pub fn with_min_control_width(mut self, width: f32) -> Self {
+        self.min_control_width = width.max(0.0);
+        self
     }
 
     /// Set the optional subtitle.
@@ -457,6 +492,11 @@ impl PropertyPanel {
     /// Append a section.
     pub fn push_section(&mut self, section: PropertySection) {
         self.sections.push(section);
+    }
+
+    /// Detach the final section without rebuilding controls in earlier sections.
+    pub fn pop_section(&mut self) -> Option<PropertySection> {
+        self.sections.pop()
     }
 
     /// Number of sections.
@@ -523,67 +563,8 @@ impl PropertyPanel {
     }
 }
 
-impl Widget for PropertyPanel {
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
-    }
-    fn id(&self) -> WidgetId {
-        self.id
-    }
-
-    fn measure(&self, constraint: LayoutConstraint) -> Size {
-        let visual = PropertyPanelVisualTokens::default();
-        if self.empty_state.is_some() {
-            let preferred = Size::new(
-                visual.preferred_width,
-                self.options.margin * 2.0 + self.header_height() + visual.empty_state_height,
-            );
-            return constraint.constrain(preferred);
-        }
-        let fits_content = self
-            .sections
-            .iter()
-            .flat_map(|section| &section.rows)
-            .any(|row| matches!(row.height, PropertyRowHeight::Content));
-        let preferred_width = if fits_content
-            && constraint.max.width.is_finite()
-            && constraint.max.width < f32::MAX
-        {
-            constraint.max.width
-        } else {
-            visual.preferred_width
-        };
-        let width = constraint.constrain(Size::new(preferred_width, 0.0)).width;
-        let content =
-            Rect::new(0.0, 0.0, width, 0.0).inset(self.options.margin, self.options.margin);
-        let form_options = self.options.form_row_options();
-        let rows_height: f32 = self
-            .sections
-            .iter()
-            .flat_map(|section| section.rows.iter())
-            .map(|row| {
-                let form = row.form_layout(form_options);
-                row.height(
-                    self.options.row_height,
-                    form.control_constraint(content, f32::MAX),
-                )
-            })
-            .sum();
-        let section_headers =
-            self.sections.iter().filter(|section| !section.title().is_empty()).count();
-        let section_gaps = self.sections.len().saturating_sub(1);
-        let preferred = Size::new(
-            width,
-            self.options.margin * 2.0
-                + self.header_height()
-                + rows_height
-                + section_headers as f32 * visual.section_header_height
-                + section_gaps as f32 * self.options.section_gap,
-        );
-        constraint.constrain(preferred)
-    }
-
-    fn layout(&mut self, bounds: Rect) {
+impl PropertyPanel {
+    fn place_rows(&mut self, bounds: Rect, scroll: bool) {
         self.bounds = bounds;
         let visual = PropertyPanelVisualTokens::default();
         let content = self.content_rect();
@@ -665,18 +646,31 @@ impl Widget for PropertyPanel {
             }
 
             let section_top = y;
-            for row in &mut section.rows {
-                let form_layout = row.form_layout(form_options);
-                let (row_h, measured) =
-                    row.measure_control(&form_layout, content, self.options.row_height);
-                let rects = form_layout.row_rects(
+            for (index, row) in section.rows.iter_mut().enumerate() {
+                if index > 0 {
+                    y += self.row_gap;
+                }
+                let (form_layout, top) =
+                    row.form_layout(form_options, content, self.min_control_width);
+                let reuse = scroll && row.bounds.height > top;
+                let (row_h, control_height) = if reuse {
+                    (row.bounds.height - top, row.control_bounds.height)
+                } else {
+                    let (height, measured) =
+                        row.measure_control(&form_layout, content, self.options.row_height);
+                    (height, measured.height)
+                };
+                let mut rects = form_layout.row_rects(
                     content,
-                    y,
+                    y + top,
                     row_h,
                     self.options.row_height,
-                    measured.height,
+                    control_height,
                 );
-                row.bounds = rects.row;
+                if top > 0.0 {
+                    rects.label = Rect::new(content.x, y, content.width, form_options.label_height);
+                }
+                row.bounds = Rect::new(content.x, y, content.width, row_h + top);
                 row.control_bounds = rects.control;
                 let indent = row.label_indent.min(rects.label.width);
                 let label_bounds = Rect::new(
@@ -687,8 +681,12 @@ impl Widget for PropertyPanel {
                 );
                 row.label_position = label_bounds.min();
                 row.label.layout(label_bounds);
-                row.control.layout(rects.control);
-                y += row_h;
+                if reuse {
+                    row.control.layout_after_scroll(rects.control);
+                } else {
+                    row.control.layout(rects.control);
+                }
+                y += row_h + top;
             }
             section.bounds = Rect::new(
                 content.x - visual.section_bounds_inset_x,
@@ -698,6 +696,80 @@ impl Widget for PropertyPanel {
             );
             y += self.options.section_gap;
         }
+    }
+}
+
+impl Widget for PropertyPanel {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+    fn id(&self) -> WidgetId {
+        self.id
+    }
+
+    fn measure(&self, constraint: LayoutConstraint) -> Size {
+        let visual = PropertyPanelVisualTokens::default();
+        if self.empty_state.is_some() {
+            let preferred = Size::new(
+                visual.preferred_width,
+                self.options.margin * 2.0 + self.header_height() + visual.empty_state_height,
+            );
+            return constraint.constrain(preferred);
+        }
+        let fits_content = self.min_control_width > 0.0
+            || self
+                .sections
+                .iter()
+                .flat_map(|section| &section.rows)
+                .any(|row| matches!(row.height, PropertyRowHeight::Content));
+        let preferred_width = if fits_content
+            && constraint.max.width.is_finite()
+            && constraint.max.width < f32::MAX
+        {
+            constraint.max.width
+        } else {
+            visual.preferred_width
+        };
+        let width = constraint.constrain(Size::new(preferred_width, 0.0)).width;
+        let content =
+            Rect::new(0.0, 0.0, width, 0.0).inset(self.options.margin, self.options.margin);
+        let form_options = self.options.form_row_options();
+        let rows_height: f32 = self
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .map(|row| {
+                let (form, top) = row.form_layout(form_options, content, self.min_control_width);
+                top + row.height(
+                    self.options.row_height,
+                    form.control_constraint(content, f32::MAX),
+                )
+            })
+            .sum();
+        let section_headers =
+            self.sections.iter().filter(|section| !section.title().is_empty()).count();
+        let row_gaps: usize =
+            self.sections.iter().map(|section| section.rows.len().saturating_sub(1)).sum();
+        let section_gaps = self.sections.len().saturating_sub(1);
+        let preferred = Size::new(
+            width,
+            self.options.margin * 2.0
+                + self.header_height()
+                + rows_height
+                + row_gaps as f32 * self.row_gap
+                + section_headers as f32 * visual.section_header_height
+                + section_gaps as f32 * self.options.section_gap,
+        );
+        constraint.constrain(preferred)
+    }
+
+    fn layout(&mut self, bounds: Rect) {
+        self.place_rows(bounds, false);
+    }
+
+    fn layout_after_scroll(&mut self, bounds: Rect) {
+        let reuse = self.bounds.width == bounds.width && self.bounds.height == bounds.height;
+        self.place_rows(bounds, reuse);
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -740,8 +812,8 @@ impl Widget for PropertyPanel {
             return;
         }
 
-        for section in &self.sections {
-            if section.header_bounds.height > 0.0 {
+        for (index, section) in self.sections.iter().enumerate() {
+            if section.header_bounds.height > 0.0 && (index != 0 || self.show_header_text) {
                 let y = section.header_bounds.y;
                 ctx.encoder.draw_rect(
                     Rect::new(
@@ -770,6 +842,11 @@ impl Widget for PropertyPanel {
                 section.title.paint(ctx);
             }
             for row in &section.rows {
+                // Rows have a hard clip. Their popups still paint separately
+                // in paint_overlay, even when the anchor has scrolled away.
+                if !row.bounds.intersects(&ctx.clip_rect) {
+                    continue;
+                }
                 ctx.push_clip(row.bounds);
                 row.label.paint(ctx);
                 ctx.push_clip(row.control_bounds);
@@ -1057,7 +1134,10 @@ mod tests {
         assert_eq!(visual.title_font_size, 14.0);
         assert_eq!(visual.subtitle_font_size, 10.0);
         assert_eq!(visual.row_label_font_size, 13.0);
-        assert_eq!(visual.section_title_font_size, 10.0);
+        assert_eq!(
+            visual.section_title_font_size,
+            theme.typography.body.font_size
+        );
         assert_eq!(visual.header_title_y_offset, 16.0);
         assert_eq!(visual.header_title_height, 20.0);
         assert_eq!(visual.header_subtitle_y_offset, 32.0);
@@ -1071,7 +1151,11 @@ mod tests {
         assert_eq!(visual.empty_icon_size, 34.0);
         assert_eq!(visual.empty_icon_text_gap, 52.0);
         assert_eq!(visual.empty_description_gap, 29.0);
-        assert_eq!(visual.section_header_height, 21.0);
+        assert_eq!(visual.section_header_height, 26.0);
+        assert!(
+            visual.section_header_title_y_offset + visual.section_header_title_height
+                <= visual.section_header_height
+        );
         assert_eq!(visual.section_divider_height, 2.0);
         assert_eq!(visual.section_selected_radius, 7.0);
     }
@@ -1094,8 +1178,97 @@ mod tests {
         assert_eq!(visual.empty_max_width, 1.0);
         assert_eq!(visual.empty_icon_size, 1.0);
         assert_eq!(visual.header_without_subtitle_height, 1.0);
-        assert_eq!(visual.section_header_height, 1.0);
+        assert_eq!(visual.section_header_height, theme.spacing.sm);
         assert_eq!(visual.empty_description_gap, 0.0);
+    }
+
+    #[test]
+    fn scroll_moves_nested_hit_targets_without_measuring_again_until_resize() {
+        use crate::{FlexChild, FlexContainer};
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let field = ConstraintRecordingWidget::new(Rc::clone(&seen));
+        let fields = FlexContainer::row(vec![FlexChild::flex(Box::new(field), 1.0)]);
+        let mut panel = PropertyPanel::new("Inspector")
+            .with_embedded_panel_chrome()
+            .with_min_control_width(176.0)
+            .with_section(
+                PropertySection::new("")
+                    .with_row(PropertyRow::new("Scale", Box::new(fields)).with_content_height()),
+            );
+        let mut bounds = Rect::new(0.0, 100.0, 374.0, 300.0);
+        panel.layout(bounds);
+        let center = panel.sections[0].rows[0].control_bounds.center();
+        let field = |panel: &PropertyPanel, point| {
+            panel.child(0).unwrap().child(0).unwrap().hit_test(point)
+        };
+        assert!(field(&panel, center));
+        seen.borrow_mut().clear();
+        bounds.y -= 80.0;
+        panel.layout_after_scroll(bounds);
+        assert!(seen.borrow().is_empty());
+        assert!(!field(&panel, center));
+        assert!(field(&panel, Point::new(center.x, center.y - 80.0)));
+        bounds.width = 210.0;
+        panel.layout_after_scroll(bounds);
+        assert!(!seen.borrow().is_empty());
+        assert!(field(
+            &panel,
+            panel.sections[0].rows[0].control_bounds.center()
+        ));
+    }
+
+    #[test]
+    fn scrolled_property_panel_paints_only_visible_rows() {
+        let mut panel = PropertyPanel::new("Inspector")
+            .with_embedded_panel_chrome()
+            .with_row_gap(8.0)
+            .with_section(
+                PropertySection::new("")
+                    .with_row(PropertyRow::new("Opacity", Box::new(Label::new("100"))))
+                    .with_row(PropertyRow::new("Scale", Box::new(Label::new("50")))),
+            );
+        panel.layout(Rect::new(0.0, 0.0, 374.0, 200.0));
+        let theme = ThemePreset::Dark.build();
+        for (index, visible, hidden) in [(0, "Opacity", "Scale"), (1, "Scale", "Opacity")] {
+            let mut encoder = RecordingEncoder::default();
+            let clip = panel.sections[0].rows[index].bounds;
+            mondrian_ui_core::TreeWalker::paint_clipped(&panel, &mut encoder, &theme, clip, 1.0);
+            assert!(encoder.texts.iter().any(|t| t == visible));
+            assert!(!encoder.texts.iter().any(|t| t == hidden));
+        }
+    }
+
+    #[test]
+    fn narrow_inspector_stacks_labels_without_losing_row_gaps_or_scroll_extent() {
+        let mut panel = PropertyPanel::new("Inspector")
+            .with_embedded_panel_chrome()
+            .with_row_gap(8.0)
+            .with_min_control_width(176.0)
+            .with_section(
+                PropertySection::new("Layer")
+                    .with_row(PropertyRow::new("Opacity", Box::new(Label::new("100"))))
+                    .with_row(
+                        PropertyRow::new("", Box::new(Label::new("Value")))
+                            .with_label_width(0.0)
+                            .with_content_height(),
+                    ),
+            );
+        for width in [374.0, 218.0, 374.0] {
+            let size = panel
+                .measure(LayoutConstraint { min: Size::ZERO, max: Size::new(width, f32::MAX) });
+            panel.layout(Rect::new(0.0, 0.0, width, size.height));
+            let first = &panel.sections[0].rows[0];
+            let last = &panel.sections[0].rows[1];
+            assert_eq!(
+                first.control_bounds.x == last.control_bounds.x,
+                width < 300.0
+            );
+            assert_eq!(last.bounds.y - first.bounds.y - first.bounds.height, 8.0);
+            assert!(
+                (last.bounds.y + last.bounds.height + panel.options.margin - size.height).abs()
+                    < 0.01
+            );
+        }
     }
 
     #[test]

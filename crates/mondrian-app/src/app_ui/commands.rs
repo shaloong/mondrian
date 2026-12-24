@@ -88,7 +88,6 @@ pub(super) fn extension_policy(id: &str) -> Option<ExtensionPolicy> {
         | "workspace.color"
         | "workspace.audio"
         | "workspace.compositing"
-        | "workspace.export"
         | "panel.assets"
         | "panel.viewer"
         | "panel.timeline"
@@ -584,14 +583,6 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             action_workspace_compositing,
         ),
         command(
-            "workspace.export",
-            "导出工作区",
-            "导出",
-            AppUiCommandCategory::Workspace,
-            Some(ShortcutBinding::new(KeyCode::Digit5, ctrl_alt())),
-            action_workspace_export,
-        ),
-        command(
             "panel.assets",
             "资源面板",
             "资源",
@@ -645,7 +636,7 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             "导出设置...",
             AppUiCommandCategory::Window,
             Some(ShortcutBinding::new(KeyCode::X, ctrl_alt())),
-            action_focus_export,
+            action_open_export,
         ),
         command(
             "app.about",
@@ -822,9 +813,6 @@ fn action_workspace_audio() -> Action {
 fn action_workspace_compositing() -> Action {
     Action::SwitchWorkspace(WorkspacePreset::Compositing)
 }
-fn action_workspace_export() -> Action {
-    Action::SwitchWorkspace(WorkspacePreset::Export)
-}
 fn action_focus_assets() -> Action {
     Action::FocusPanel(PanelKind::Assets)
 }
@@ -843,8 +831,8 @@ fn action_focus_effects() -> Action {
 fn action_focus_node_graph() -> Action {
     Action::FocusPanel(PanelKind::NodeGraph)
 }
-fn action_focus_export() -> Action {
-    Action::FocusPanel(PanelKind::Export)
+fn action_open_export() -> Action {
+    crate::app_ui::panels::DetailPage::Overview.action()
 }
 fn action_about() -> Action {
     app_shell_about_action()

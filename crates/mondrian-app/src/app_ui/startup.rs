@@ -50,9 +50,6 @@ const CONTENT_PAD_X: f32 = 28.0;
 const CONTENT_PAD_Y: f32 = 46.0;
 const CLOSE_SIZE: f32 = 28.0;
 const CLOSE_MARGIN: f32 = 10.0;
-const ACTION_BUTTON_HEIGHT: f32 = 32.0;
-const ACTION_BUTTON_WIDTH: f32 = 118.0;
-const ACTION_BUTTON_GAP: f32 = 10.0;
 const RECENT_ROW_HEIGHT: f32 = 52.0;
 const RECENT_ROW_GAP: f32 = 10.0;
 const SECTION_LABEL_TO_ROW_GAP: f32 = 30.0;
@@ -404,21 +401,37 @@ impl AppUiStartupScreen {
         (ctx.dispatch)(action);
     }
 
+    fn compact_header(&self) -> bool {
+        self.recent_projects.len() > 3 || !self.recovery_projects.is_empty()
+    }
+
+    fn section_top(&self) -> f32 {
+        let spacing = &mondrian_ui_theme::current_theme().spacing;
+        let dense = self.compact_header();
+        self.new_project_rect.y
+            + self.new_project_rect.height
+            + if dense {
+                spacing.lg
+            } else {
+                spacing.xxl + spacing.md
+            }
+    }
+
     fn button_color(&self, hit: StartupHit, primary: bool, ctx: &PaintContext) -> Color {
         let colors = &ctx.theme.colors;
-        if self.pressed == Some(hit) {
-            return colors.muted;
-        }
         if primary {
-            if self.hover == Some(hit) {
-                colors.foreground
+            let emphasis = if self.pressed == Some(hit) {
+                0.24
+            } else if self.hover == Some(hit) {
+                0.12
             } else {
-                startup_alpha(colors.foreground, 0.88)
-            }
-        } else if self.hover == Some(hit) {
+                0.0
+            };
+            colors.primary.lerp(colors.primary_foreground, emphasis)
+        } else if self.pressed == Some(hit) || self.hover == Some(hit) {
             colors.muted
         } else {
-            colors.card
+            colors.popover
         }
     }
 }
@@ -465,21 +478,30 @@ impl Widget for AppUiStartupScreen {
 
         let content_x = self.right_rect.x + CONTENT_PAD_X;
         let content_width = (self.right_rect.width - CONTENT_PAD_X * 2.0).max(0.0);
-        let action_y = self.right_rect.y + CONTENT_PAD_Y - 3.0;
-        let available_button_width = ((content_width - ACTION_BUTTON_GAP) * 0.5).max(0.0);
-        let button_width = ACTION_BUTTON_WIDTH.min(available_button_width);
-        let button_group_width = button_width * 2.0 + ACTION_BUTTON_GAP;
-        let button_x = content_x + (content_width - button_group_width).max(0.0);
-        self.new_project_rect = Rect::new(content_x, action_y, button_width, ACTION_BUTTON_HEIGHT);
-        self.new_project_rect.x = button_x;
-        self.open_project_rect = Rect::new(
-            button_x + button_width + ACTION_BUTTON_GAP,
+        let spacing = &mondrian_ui_theme::current_theme().spacing;
+        let gap = spacing.md;
+        let button_width = ((content_width - gap) * 0.5).max(0.0);
+        // Preserve all five recent targets when the list is full.
+        let dense = self.compact_header();
+        let action_y = self.right_rect.y
+            + if dense {
+                spacing.dock_header_height
+            } else {
+                CONTENT_PAD_Y + spacing.dock_header_height + spacing.md
+            };
+        self.new_project_rect = Rect::new(
+            content_x,
             action_y,
             button_width,
-            ACTION_BUTTON_HEIGHT,
+            spacing.inspector_transform_row_height,
         );
-
-        let mut section_y = self.right_rect.y + CONTENT_PAD_Y + 72.0;
+        self.open_project_rect = Rect::new(
+            content_x + button_width + gap,
+            action_y,
+            button_width,
+            spacing.inspector_transform_row_height,
+        );
+        let mut section_y = self.section_top();
         self.recovery_rects.clear();
         let recovery_count = self.recovery_projects.len().min(MAX_VISIBLE_RECOVERY_PROJECTS);
         if recovery_count > 0 {
@@ -580,7 +602,11 @@ impl Widget for AppUiStartupScreen {
         ctx.pop_clip();
 
         let content_x = self.right_rect.x + CONTENT_PAD_X;
-        let content_y = self.right_rect.y + CONTENT_PAD_Y;
+        let content_y = if self.compact_header() {
+            self.right_rect.y + spacing.md
+        } else {
+            self.right_rect.y + CONTENT_PAD_Y
+        };
         let content_width = self.right_rect.width - CONTENT_PAD_X * 2.0;
         ctx.encoder.draw_text(
             &self.text("startup-heading"),
@@ -594,7 +620,7 @@ impl Widget for AppUiStartupScreen {
             self.new_project_rect,
             &self.text("startup-new-project"),
             true,
-            Some(AppIcon::PlusFilled),
+            Some(AppIcon::Add),
             StartupHit::NewProject,
         );
         self.paint_button(
@@ -602,11 +628,17 @@ impl Widget for AppUiStartupScreen {
             self.open_project_rect,
             &self.text("startup-open-project"),
             false,
-            Some(AppIcon::FolderOpenFilled),
+            Some(AppIcon::Browse),
             StartupHit::OpenProject,
         );
 
-        let mut section_y = self.right_rect.y + CONTENT_PAD_Y + 72.0;
+        let mut section_y = self.section_top();
+        let line_y = (self.new_project_rect.y + self.new_project_rect.height + section_y) * 0.5;
+        ctx.encoder.draw_rect(
+            Rect::new(content_x, line_y, content_width, spacing.border_standard),
+            colors.border,
+            spacing.radius_none,
+        );
         if !self.recovery_projects.is_empty() {
             ctx.encoder.draw_text(
                 &self.text("startup-recoverable-projects"),
@@ -688,37 +720,48 @@ impl Widget for AppUiStartupScreen {
                 if let Some(project) = self.recent_projects.get(index) {
                     let title_font = typography.body.font_size;
                     let detail_font = typography.small.font_size;
-                    let text_x = rect.x + 14.0;
-                    let text_right = rect.x + rect.width - 14.0;
-                    let title = startup_ellipsize(&project.title, title_font, text_right - text_x);
+                    let text_x = rect.x + spacing.lg;
+                    let icon_size = spacing.icon_size;
+                    let icon_x = rect.x + rect.width - spacing.lg - icon_size;
+                    let detail = recent_project_detail_at(
+                        project,
+                        &self.localizer,
+                        unix_now_ms().unwrap_or(project.modified_at_unix_ms.unwrap_or(0)),
+                    );
+                    let detail = startup_ellipsize(&detail, detail_font, rect.width * 0.46);
+                    let detail_x = icon_x - spacing.sm - startup_text_width(&detail, detail_font);
+                    let title = startup_ellipsize(
+                        &project.title,
+                        title_font,
+                        (detail_x - text_x - spacing.md).max(0.0),
+                    );
                     ctx.encoder.draw_text(
                         &title,
-                        typography.body.font_size,
-                        Point::new(text_x, rect.y + 12.0),
-                        colors.card_foreground,
-                    );
-                    let icon_size = 12.0;
-                    let icon_rect = Rect::new(text_x, rect.y + 31.0, icon_size, icon_size);
-                    paint_startup_icon(
-                        ctx,
-                        AppIcon::Clock,
-                        icon_rect,
-                        startup_alpha(colors.muted_foreground, 0.92),
-                    );
-                    let detail_x = icon_rect.x + icon_rect.width + 6.0;
-                    let detail = startup_ellipsize(
-                        &recent_project_detail_at(
-                            project,
-                            &self.localizer,
-                            unix_now_ms().unwrap_or(project.modified_at_unix_ms.unwrap_or(0)),
+                        title_font,
+                        Point::new(
+                            text_x,
+                            rect.y + (rect.height - typography.body.line_height) * 0.5,
                         ),
-                        detail_font,
-                        text_right - detail_x,
+                        colors.card_foreground,
                     );
                     ctx.encoder.draw_text(
                         &detail,
                         detail_font,
-                        Point::new(detail_x, rect.y + 29.0),
+                        Point::new(
+                            detail_x,
+                            rect.y + (rect.height - typography.small.line_height) * 0.5,
+                        ),
+                        colors.muted_foreground,
+                    );
+                    paint_startup_icon(
+                        ctx,
+                        AppIcon::CaretRight,
+                        Rect::new(
+                            icon_x,
+                            rect.y + (rect.height - icon_size) * 0.5,
+                            icon_size,
+                            icon_size,
+                        ),
                         colors.muted_foreground,
                     );
                 }
@@ -841,14 +884,27 @@ impl AppUiStartupScreen {
         let spacing = &ctx.theme.spacing;
         let fill = self.button_color(hit, primary, ctx);
         let text = if primary {
-            colors.background
+            colors.primary_foreground
         } else {
-            colors.card_foreground
+            colors.popover_foreground
         };
-        ctx.encoder.draw_rect(rect, fill, spacing.radius_md);
+        if primary {
+            ctx.encoder.draw_rect(rect, fill, spacing.radius_md);
+        } else {
+            ctx.encoder.draw_rect(rect, colors.border_strong, spacing.radius_md);
+            ctx.encoder.draw_rect(
+                rect.inset(spacing.border_standard, spacing.border_standard),
+                fill,
+                spacing.radius_md,
+            );
+        }
         let font_size = ctx.theme.typography.button.font_size;
-        let icon_size = if icon.is_some() { 13.0 } else { 0.0 };
-        let icon_gap = if icon.is_some() { 6.0 } else { 0.0 };
+        let icon_size = if icon.is_some() {
+            spacing.icon_size
+        } else {
+            0.0
+        };
+        let icon_gap = if icon.is_some() { spacing.sm } else { 0.0 };
         let text_width = startup_text_width(label, font_size);
         let content_width = icon_size + icon_gap + text_width;
         let content_x = rect.x + (rect.width - content_width).max(0.0) * 0.5;
@@ -914,7 +970,10 @@ fn paint_startup_banner(ctx: &mut PaintContext, rect: Rect) {
 fn startup_text_width(text: &str, font_size: f32) -> f32 {
     text.chars()
         .map(|ch| {
-            if ch.is_ascii_whitespace() {
+            if matches!(ch, '\u{2066}'..='\u{2069}') {
+                // Fluent wraps interpolated text in zero-width directional isolates.
+                0.0
+            } else if ch.is_ascii_whitespace() {
                 font_size * 0.32
             } else if ch.is_ascii() {
                 font_size * 0.56
@@ -926,7 +985,10 @@ fn startup_text_width(text: &str, font_size: f32) -> f32 {
 }
 
 fn startup_ellipsize(text: &str, font_size: f32, max_width: f32) -> String {
-    if max_width <= 0.0 || startup_text_width(text, font_size) <= max_width {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if startup_text_width(text, font_size) <= max_width {
         return text.to_owned();
     }
     let ellipsis = "...";
@@ -978,11 +1040,6 @@ fn decode_startup_png(key: &str, bytes: &[u8]) -> Option<RasterImage> {
         mondrian_ui_core::RasterImageColorSpace::Srgb,
         image.into_raw(),
     )
-}
-
-fn startup_alpha(mut color: Color, alpha: f32) -> Color {
-    color.a *= alpha.clamp(0.0, 1.0);
-    color
 }
 
 fn startup_shell_action_error(name: &str, err: serde_json::Error) -> MondrianError {

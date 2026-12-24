@@ -461,7 +461,7 @@ impl Widget for DockTabBar {
                 ctx.pop_clip();
             }
 
-            if is_active {
+            if is_active && self.tabs.len() > 1 {
                 let label_width = if tab.label.is_empty() {
                     visual.indicator_empty_width
                 } else {
@@ -1006,6 +1006,24 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(encoder.clips, expected);
         assert_eq!(encoder.clip_pops, 2);
+    }
+
+    #[test]
+    fn standalone_dock_title_has_no_selection_indicator() {
+        let mut tabs = make_tabs(0);
+        tabs.truncate(1);
+        let mut bar = DockTabBar::new(tabs);
+        let theme = ThemePreset::Dark.build();
+        let mut encoder = PaintRecorder::default();
+        let bounds = Rect::new(0.0, 0.0, 320.0, theme.spacing.dock_header_height);
+        bar.layout(bounds);
+        bar.paint(&mut PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: bounds,
+        });
+        assert!(!encoder.rects.iter().any(|rect| rect.height == theme.spacing.border_emphasis));
     }
 
     #[test]

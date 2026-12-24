@@ -14,12 +14,12 @@ use crate::app_ui::localization::{AppUiLocale, Localizer};
 const CARD_MIN_WIDTH: f32 = 360.0;
 const CARD_WIDTH: f32 = 500.0;
 const CARD_MIN_HEIGHT: f32 = 190.0;
-const CARD_HEIGHT: f32 = 230.0;
+const CARD_HEIGHT: f32 = 204.0;
 const CONTENT_PADDING: f32 = 22.0;
 const TITLE_FONT_SIZE: f32 = 18.0;
 const BODY_FONT_SIZE: f32 = 13.0;
-const TITLE_Y: f32 = 22.0;
-const BODY_Y: f32 = 62.0;
+const TITLE_Y: f32 = 0.0;
+const BODY_Y: f32 = 42.0;
 const BUTTON_WIDTH: f32 = 118.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 10.0;
@@ -86,10 +86,13 @@ impl PendingCloseDialog {
                 .with_padding(0.0, 0.0)
                 .wrapped(),
             save_button: Button::new(localizer.text(action.save_message_id()))
+                .primary()
                 .on_click(app_shell_pending_close_save_continue_action()),
             discard_button: Button::new(localizer.text("pending-close-discard"))
+                .minimal()
                 .on_click(app_shell_pending_close_discard_action()),
             cancel_button: Button::new(localizer.text("pending-close-cancel"))
+                .secondary()
                 .on_click(app_shell_pending_close_cancel_action()),
         }
     }
@@ -126,17 +129,18 @@ impl Widget for PendingCloseDialog {
             BODY_FONT_SIZE * 4.0,
         ));
 
-        let total_button_width = BUTTON_WIDTH * 3.0 + BUTTON_GAP * 2.0;
+        let width = BUTTON_WIDTH.min(((content.width - BUTTON_GAP * 2.0) / 3.0).max(0.0));
         let button_y = self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT;
-        let mut button_x = self.card.x + self.card.width - CONTENT_PADDING - total_button_width;
+        let right = content.x + content.width;
+        self.discard_button.layout(Rect::new(content.x, button_y, width, BUTTON_HEIGHT));
+        self.cancel_button.layout(Rect::new(
+            right - width * 2.0 - BUTTON_GAP,
+            button_y,
+            width,
+            BUTTON_HEIGHT,
+        ));
         self.save_button
-            .layout(Rect::new(button_x, button_y, BUTTON_WIDTH, BUTTON_HEIGHT));
-        button_x += BUTTON_WIDTH + BUTTON_GAP;
-        self.discard_button
-            .layout(Rect::new(button_x, button_y, BUTTON_WIDTH, BUTTON_HEIGHT));
-        button_x += BUTTON_WIDTH + BUTTON_GAP;
-        self.cancel_button
-            .layout(Rect::new(button_x, button_y, BUTTON_WIDTH, BUTTON_HEIGHT));
+            .layout(Rect::new(right - width, button_y, width, BUTTON_HEIGHT));
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -171,6 +175,11 @@ impl Widget for PendingCloseDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
         self.title_label.paint(ctx);
         self.body_label.paint(ctx);
         self.save_button.paint(ctx);

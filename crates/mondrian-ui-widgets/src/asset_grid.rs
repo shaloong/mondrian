@@ -1305,7 +1305,13 @@ impl AssetGrid {
         }
     }
 
-    fn paint_badges(&self, ctx: &mut PaintContext, item: &AssetGridItem, preview: Rect) {
+    fn paint_badges(
+        &self,
+        ctx: &mut PaintContext,
+        item: &AssetGridItem,
+        preview: Rect,
+        show_metadata: bool,
+    ) {
         if item.badges.is_empty() {
             return;
         }
@@ -1316,6 +1322,9 @@ impl AssetGrid {
         let max_badge_width =
             (preview.width - visual.badge_edge_inset * 2.0).max(visual.badge_min_width);
         for badge in item.badges.iter().rev() {
+            if !show_metadata && badge.tone == AssetGridBadgeTone::Neutral {
+                continue;
+            }
             let text_width = measure_single_line(&badge.label, font_size).0;
             let desired_width = (text_width + visual.badge_padding_x * 2.0)
                 .clamp(visual.badge_min_width, max_badge_width);
@@ -1419,27 +1428,32 @@ impl AssetGrid {
         let selected = self.selected_indices.contains(&index);
         let hovered = self.hovered == Some(index) && !item.disabled;
         let base_fill = if selected {
-            color_with_alpha(colors.primary, 0.12)
+            colors.surface
         } else if hovered {
             color_with_alpha(colors.foreground, 0.04)
         } else {
             Color::TRANSPARENT
         };
-        if primary_selected && (self.focus_visible || self.focused) {
+        if primary_selected && self.focus_visible {
             paint_focus_ring(ctx, rect, metrics.card_radius);
         }
         let card_border = if selected {
-            color_with_alpha(colors.primary, 0.45)
+            colors.ring
         } else if hovered {
             color_with_alpha(colors.foreground, 0.10)
         } else {
             Color::TRANSPARENT
         };
         ctx.encoder.draw_rect(rect, card_border, metrics.card_radius);
+        let stroke = if selected {
+            spacing.border_emphasis
+        } else {
+            spacing.border_standard
+        };
         ctx.encoder.draw_rect(
-            rect.inset(1.0, 1.0),
+            rect.inset(stroke, stroke),
             base_fill,
-            (metrics.card_radius - 1.0).max(0.0),
+            (metrics.card_radius - stroke).max(0.0),
         );
 
         let preview = self.preview_rect_for_card(rect);
@@ -1496,7 +1510,13 @@ impl AssetGrid {
                 }
             }
         }
-        self.paint_badges(ctx, item, preview);
+        // Keep warnings visible even when a thumbnail speaks for the media type.
+        self.paint_badges(
+            ctx,
+            item,
+            preview,
+            hovered || selected || item.thumbnail.is_none(),
+        );
 
         let footer = self.footer_rect_for_card(rect);
         ctx.push_clip(footer);
@@ -2831,10 +2851,8 @@ mod tests {
         assert!(!encoder.texts.iter().any(|text| text == "Assets"));
         assert!(!encoder.texts.iter().any(|text| text == "Project library"));
         assert_eq!(encoder.lines, 0);
-        assert!(
-            grid.viewport.y < 56.0,
-            "embedded grid should not reserve the full title/subtitle header"
-        );
+        assert_eq!(grid.header.title_block_height(), 0.0);
+        assert_eq!(grid.viewport.y, grid.header.height());
     }
 
     #[test]

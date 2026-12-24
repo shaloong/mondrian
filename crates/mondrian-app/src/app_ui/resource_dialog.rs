@@ -635,8 +635,10 @@ impl ResourceDialog {
             )),
             error: Label::new("").wrapped().muted(),
             apply: Button::new(localizer.text("resource-apply"))
+                .primary()
                 .on_click(Some(ResourceEditorAction::Confirm { id }.action())),
             cancel: Button::new(localizer.text("resource-cancel"))
+                .secondary()
                 .on_click(Some(ResourceEditorAction::Cancel { id }.action())),
             localizer,
         };
@@ -769,7 +771,12 @@ impl ResourceDialog {
     }
     pub(crate) fn set_error(&mut self, key: &str) {
         self.error_key = Some(key.to_owned());
-        self.error.set_text(self.localizer.text(key));
+        let label = Label::new(self.localizer.text(key)).wrapped().with_padding(0.0, 0.0);
+        self.error = if key == "resource-path-checking" {
+            label.muted()
+        } else {
+            label.with_semantic_color(mondrian_ui_widgets::label::LabelColor::Destructive)
+        };
     }
 
     pub(crate) fn set_locale(&mut self, locale: AppUiLocale, label: String) {
@@ -809,7 +816,10 @@ impl Widget for ResourceDialog {
         self.card = self.surface.card_rect(bounds);
         let area = self.surface.content_rect(self.card);
         let theme = mondrian_ui_theme::current_theme();
-        let height = theme.spacing.interact_height;
+        let height = theme
+            .spacing
+            .interact_height
+            .min(((area.height - 6.0 * theme.spacing.md) / 7.0).max(0.0));
         let gap = theme.spacing.md;
         let step = height + gap;
         self.title.layout(Rect::new(area.x, area.y, area.width, height));
@@ -830,8 +840,8 @@ impl Widget for ResourceDialog {
             area.width,
             2.0 * height,
         ));
-        let bottom = (area.y + area.height - height).max(area.y + 6.0 * step);
-        let button_width = (2.0 * theme.spacing.xl).min(half);
+        let bottom = area.y + area.height - height;
+        let button_width = (3.0 * theme.spacing.inspector_field_height).min(half);
         self.apply.layout(Rect::new(
             area.x + area.width - button_width,
             bottom,
@@ -871,7 +881,9 @@ impl Widget for ResourceDialog {
                 return EventResult::Handled;
             }
             UiEvent::KeyDown { key: KeyCode::Enter, .. } => {
-                (ctx.dispatch)(ResourceEditorAction::Confirm { id: self.draft.id }.action());
+                if self.pending_inspection.is_none() {
+                    (ctx.dispatch)(ResourceEditorAction::Confirm { id: self.draft.id }.action());
+                }
                 return EventResult::Handled;
             }
             _ => {}
@@ -896,6 +908,9 @@ impl Widget for ResourceDialog {
     }
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        if let Some(rect) = self.apply.accessibility_bounds() {
+            self.surface.paint_action_divider(self.card, rect.y, ctx);
+        }
         for index in 0..self.child_count() {
             if let Some(child) = self.child(index) {
                 child.paint(ctx);
