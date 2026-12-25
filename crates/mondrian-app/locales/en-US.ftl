@@ -5645,6 +5645,14 @@ parameter-mondrian-effect-simple-wire-removal-removal-style-frame-offset = Frame
 parameter-mondrian-effect-simple-wire-removal-removal-style-displace = Displace
 parameter-mondrian-effect-simple-wire-removal-removal-style-displace-horizontal = Displace Horizontal
 
+parameter-group-prism-blur = Prism Blur
+parameter-mondrian-effect-builtin-chromatic-aberration-position-label = X/Y Position
+parameter-mondrian-effect-builtin-chromatic-aberration-blur-strength-label = Blur Strength
+parameter-mondrian-effect-builtin-chromatic-aberration-aberration-distance-label = Aberration Distance
+parameter-mondrian-effect-builtin-chromatic-aberration-aberration-strength-label = Aberration Strength
+parameter-mondrian-effect-builtin-chromatic-aberration-vignette-size-label = Vignette Size
+parameter-mondrian-effect-builtin-chromatic-aberration-vignette-sharpness-label = Vignette Sharpness
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (seconds)

@@ -4176,6 +4176,15 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
+        // Prism Blur v2 keeps the legacy Chromatic Aberration definition
+        // contract's full-frame ROI and adds no U8 reference path: CPU Float32
+        // only, deterministic, stateless and current-frame. No GPU admission,
+        // point kind, spatial pass or tighter halo is claimed or wired.
+        EffectRenderOp::PrismBlur { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         EffectRenderOp::Grain { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             determinism: EffectDeterminism::FrameSeeded,

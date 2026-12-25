@@ -291,6 +291,7 @@ pub mod mask_raster;
 pub mod matte_refine;
 pub mod prepared;
 pub mod primary_grade;
+pub mod prism_blur;
 mod processor_feedback;
 mod processor_question;
 pub use processor_feedback::*;
@@ -968,6 +969,17 @@ pub use prepared::{
 pub use primary_grade::{
     AscCdlGrade, PrimariesGrade, PrimaryGradeError, WhiteBalanceGrade, WhiteBalanceWorkbookGrade,
 };
+pub use prism_blur::{
+    chromatic_aberration_uses_prism_dialect, prism_blur_dialect, prism_blur_frame_f32,
+    prism_blur_grade_from_node, PrismBlurDialect, PrismBlurError, PrismBlurGrade,
+    CHROMATIC_ABERRATION_LEGACY_AMOUNT_PARAMETER, PRISM_BLUR_DEFAULT_ABERRATION_DISTANCE,
+    PRISM_BLUR_DEFAULT_ABERRATION_STRENGTH, PRISM_BLUR_DEFAULT_BLUR_STRENGTH,
+    PRISM_BLUR_DEFAULT_POSITION, PRISM_BLUR_DEFAULT_VIGNETTE_SHARPNESS,
+    PRISM_BLUR_DEFAULT_VIGNETTE_SIZE, PRISM_BLUR_GAUSSIAN_SIGMA_PIXELS,
+    PRISM_BLUR_MAX_ABERRATION_DISTANCE, PRISM_BLUR_MAX_ABERRATION_STRENGTH,
+    PRISM_BLUR_MAX_BLUR_STRENGTH, PRISM_BLUR_MAX_GAUSSIAN_RADIUS, PRISM_BLUR_MAX_POSITION,
+    PRISM_BLUR_MAX_VIGNETTE_SHARPNESS, PRISM_BLUR_MAX_VIGNETTE_SIZE, PRISM_BLUR_V2_PARAMETER_IDS,
+};
 pub use qualifier::{
     PreparedQualifier, QualifierAuthoring, QualifierError, QualifierMode,
     MAX_QUALIFIER_BLUR_RADIUS, MAX_QUALIFIER_DENOISE_RADIUS,
@@ -1368,3 +1380,6 @@ mod auto_correct_temporal_tests;
 
 #[cfg(test)]
 mod gen09_circle_ellipse_v2_tests;
+
+#[cfg(test)]
+mod sty17_prism_blur_tests;

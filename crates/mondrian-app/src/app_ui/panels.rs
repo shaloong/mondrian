@@ -3333,6 +3333,15 @@ impl InspectorPanelModel {
                             });
                         let vignette_controlled = effect.effect_type == EffectType::Vignette
                             && mondrian_effects::vignette::vignette_is_controlled(effect);
+                        // STY-17 additive v2 on the legacy Chromatic Aberration
+                        // builtin: the fresh bag hides the inert legacy `amount`
+                        // row behind the six Prism Blur rows, the legacy bag
+                        // keeps only `amount`, and a malformed bag carrying any
+                        // v2 key stays v2 (never shown as editable legacy).
+                        let prism_controlled = effect.effect_type == EffectType::ChromaticAberration
+                            && mondrian_effects::prism_blur::chromatic_aberration_uses_prism_dialect(
+                                effect,
+                            );
                         let mut properties = effect.properties.iter().collect::<Vec<_>>();
                         properties.sort_by(|(left_path, left), (right_path, right)| {
                             left.descriptor
@@ -3372,6 +3381,24 @@ impl InspectorPanelModel {
                                     let name =
                                         parameter.as_str().rsplit('.').next().unwrap_or_default();
                                     if matches!(name, "exposure" | "contrast" | "saturation") {
+                                        return false;
+                                    }
+                                }
+                                if effect.effect_type == EffectType::ChromaticAberration {
+                                    let parameter = property.descriptor.parameter_id();
+                                    let name =
+                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
+                                    let belongs = match name {
+                                        "amount" => !prism_controlled,
+                                        "position"
+                                        | "blur_strength"
+                                        | "aberration_distance"
+                                        | "aberration_strength"
+                                        | "vignette_size"
+                                        | "vignette_sharpness" => prism_controlled,
+                                        _ => true,
+                                    };
+                                    if !belongs {
                                         return false;
                                     }
                                 }

@@ -868,6 +868,17 @@ pub enum EffectRenderOp {
     ChromaticAberration {
         amount: f32,
     },
+    /// Prism Blur v2 additive dialect for `builtin.chromatic_aberration`
+    /// (STY-17): a validated clean-room grade, CPU Float32 full-frame only.
+    ///
+    /// The legacy `ChromaticAberration { amount }` op above keeps its hash tag
+    /// 4, shape tag 5, old kernel and old pixels. This op takes hash/shape tag
+    /// 195. Its seven effective numeric controls are exactly the validated
+    /// grade; the legacy `amount` is inert and never part of the payload.
+    PrismBlur {
+        /// Validated canonical grade: `position` plus five optical scalars.
+        grade: crate::PrismBlurGrade,
+    },
     Grain {
         amount: f32,
     },
@@ -1876,6 +1887,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::ChromaticAberration { amount } => {
                 formatter.debug_struct("ChromaticAberration").field("amount", amount).finish()
             }
+            Self::PrismBlur { grade } => {
+                formatter.debug_struct("PrismBlur").field("grade", grade).finish()
+            }
             Self::Grain { amount } => {
                 formatter.debug_struct("Grain").field("amount", amount).finish()
             }
@@ -2760,6 +2774,14 @@ impl EffectRenderOp {
             EffectRenderOp::ChromaticAberration { amount } => {
                 4u8.hash(state);
                 amount.to_bits().hash(state);
+            }
+            EffectRenderOp::PrismBlur { grade } => {
+                // Additive v2 tag 195, the first free pair after GEN-09's 194.
+                // All seven canonical effective controls are hashed in fixed
+                // order; the inert legacy `amount` and frame dimensions are
+                // deliberately absent (the Gaussian sigma is fixed in pixels).
+                195u8.hash(state);
+                (*grade).hash_controls(state);
             }
             EffectRenderOp::Grain { amount } => {
                 5u8.hash(state);
@@ -4089,6 +4111,9 @@ impl EffectRenderOp {
             }
             EffectRenderOp::Sharpen { .. } => 4,
             EffectRenderOp::ChromaticAberration { .. } => 4,
+            // Planner weight only: premultiply/dispersion, both Gaussian axes
+            // and the final unpremultiply/vignette write. No throughput claim.
+            EffectRenderOp::PrismBlur { .. } => 5,
             EffectRenderOp::TemporalFrameBlend { .. } => 2,
             EffectRenderOp::TemporalFrameResample { .. } => 2,
             EffectRenderOp::TemporalGrain { .. } => 3,
@@ -6063,6 +6088,10 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::ChromaticAberration => {
+            // Legacy amount stays first and its descriptor is unchanged: old
+            // amount-only bags keep the frozen legacy render path and schema.
+            // In a fresh bag it is stored but inert and hidden by the v2
+            // inspector filter.
             define_builtin_property(
                 &mut properties,
                 &effect_type,
@@ -6074,6 +6103,74 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(1.0),
                 Some(0.01),
             );
+            // Fresh additive v2: seven effective controls + one alias/aggregate
+            // workbook row. `position` is the single canonical centre; its two
+            // components are the X/Y sliders and the workbook's `位置` row is
+            // the same value. There are deliberately no separate
+            // `x_position`/`y_position` properties and no third centre.
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "position",
+                "棱镜模糊",
+                "位置",
+                PropertyValue::Vec2(glam::Vec2::new(
+                    crate::PRISM_BLUR_DEFAULT_POSITION[0],
+                    crate::PRISM_BLUR_DEFAULT_POSITION[1],
+                )),
+                Some(0.0),
+                Some(f64::from(crate::PRISM_BLUR_MAX_POSITION)),
+                Some(0.001),
+            );
+            for (parameter, label, default, maximum, step) in [
+                (
+                    "blur_strength",
+                    "模糊强度",
+                    crate::PRISM_BLUR_DEFAULT_BLUR_STRENGTH,
+                    crate::PRISM_BLUR_MAX_BLUR_STRENGTH,
+                    0.01,
+                ),
+                (
+                    "aberration_distance",
+                    "像差距离",
+                    crate::PRISM_BLUR_DEFAULT_ABERRATION_DISTANCE,
+                    crate::PRISM_BLUR_MAX_ABERRATION_DISTANCE,
+                    0.001,
+                ),
+                (
+                    "aberration_strength",
+                    "像差强度",
+                    crate::PRISM_BLUR_DEFAULT_ABERRATION_STRENGTH,
+                    crate::PRISM_BLUR_MAX_ABERRATION_STRENGTH,
+                    0.01,
+                ),
+                (
+                    "vignette_size",
+                    "暗角大小",
+                    crate::PRISM_BLUR_DEFAULT_VIGNETTE_SIZE,
+                    crate::PRISM_BLUR_MAX_VIGNETTE_SIZE,
+                    0.01,
+                ),
+                (
+                    "vignette_sharpness",
+                    "暗角锐度",
+                    crate::PRISM_BLUR_DEFAULT_VIGNETTE_SHARPNESS,
+                    crate::PRISM_BLUR_MAX_VIGNETTE_SHARPNESS,
+                    0.05,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "棱镜模糊",
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
         }
         EffectType::Grain => {
             define_builtin_property(
@@ -20742,6 +20839,28 @@ pub(crate) fn legacy_circle_ellipse_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy Chromatic Aberration schema: the preserved amount-only
+/// dialect keeps exactly its original descriptor (group `色差`, label
+/// `色差强度`, Float `0..=1`, default `0`, step `.01`, unitless). Old stored
+/// bags validate against this contract and are never backfilled with the six
+/// v2-exclusive IDs; a fresh bag exposes the additive v2 schema instead.
+pub(crate) fn legacy_chromatic_aberration_properties() -> PropertyBag {
+    let effect_type = EffectType::ChromaticAberration;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "amount",
+        "色差",
+        "色差强度",
+        PropertyValue::Float(0.0),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -21093,6 +21212,12 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Pixels
         }
         (EffectType::ChromaticAberrationRemoval, "centre") => ParameterUnit::Normalized,
+        // Prism Blur v2: the canonical centre and the radial dispersion
+        // distance are normalized to the frame; the three optical strengths
+        // and the vignette size/sharpness stay unitless.
+        (EffectType::ChromaticAberration, "position" | "aberration_distance") => {
+            ParameterUnit::Normalized
+        }
         (EffectType::Basic3D, "swivel" | "tilt") => ParameterUnit::Degrees,
         (EffectType::Basic3D, "distance") => ParameterUnit::Pixels,
         (EffectType::Basic3D, "specular") => ParameterUnit::Normalized,
@@ -23947,11 +24072,30 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::ChromaticAberration => {
             let amount_id = builtin_parameter_id(effect_type, "amount");
             Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                if amount.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::ChromaticAberration { amount });
+                match crate::prism_blur::prism_blur_grade_from_node(effect, context.time) {
+                    Ok(Some(grade)) => {
+                        // Fresh additive v2: a validated grade emits the new op
+                        // unless it is exactly neutral. Never fall back to the
+                        // legacy amount path; the old amount is inert here.
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::PrismBlur { grade });
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        // Frozen legacy amount-only dialect: unchanged path.
+                        let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
+                        if amount.abs() > 1.0e-4 {
+                            graph.append_unary(EffectRenderOp::ChromaticAberration { amount });
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    }),
                 }
-                Ok(())
             }))
         }
         EffectType::Grain => {

@@ -1157,6 +1157,12 @@ pub(crate) fn apply_render_op(
                 );
             }
         }
+        EffectRenderOp::PrismBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "prism_blur",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Grain { amount } => {
             if *amount > 1.0e-4 {
                 apply_grain(
@@ -1588,6 +1594,15 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::FilmDamage { grade } = op {
         return 1 + usize::from(grade.has_blur());
     }
+    if let EffectRenderOp::PrismBlur { grade } = op {
+        // Two full-frame planes when the separable Gaussian is active
+        // (horizontal B plus P/T in A); one when only dispersion or vignette
+        // runs; none for the exact identity grade, which is never emitted.
+        if grade.is_identity() {
+            return 0;
+        }
+        return if grade.is_blur_active() { 2 } else { 1 };
+    }
     render_op_f32_scratch_frame_upper_bound(op)
 }
 
@@ -1599,6 +1614,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::Qualifier { .. } => 1,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
+        // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
+        // The planner charges both planes for every active blur frame.
+        EffectRenderOp::PrismBlur { .. } => 2,
         EffectRenderOp::BoxBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
         EffectRenderOp::Flip { .. } => 0,
@@ -3526,6 +3544,21 @@ fn apply_render_op_f32_region_impl<E>(
                     checkpoint,
                 )?;
             }
+            Ok(true)
+        }
+        EffectRenderOp::PrismBlur { grade } => {
+            // The design's FullFrame requirement makes non-full calls
+            // unreachable in a planned graph; fail closed like the legacy op.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::prism_blur::apply_prism_blur_f32_controlled(
+                working.as_mut_slice(),
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )?;
             Ok(true)
         }
         EffectRenderOp::Grain { amount } => {

@@ -479,6 +479,9 @@ pub(crate) fn validate_effect_schema_in_project(
             crate::crop::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
         } else if effect.effect_type == crate::EffectType::Vignette {
             crate::vignette::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::ChromaticAberration {
+            crate::prism_blur::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -1001,6 +1004,121 @@ pub(crate) fn validate_effect_schema_in_project(
                     effect_id: effect.id,
                     reason: format!(
                         "legacy Circle & Ellipse parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
+    if effect.effect_type == crate::EffectType::ChromaticAberration {
+        // STY-17 additive v2 on the legacy builtin: a bag with any of the six
+        // v2-exclusive keys must carry exactly the complete fresh bag; a bag
+        // with none of them must carry exactly the frozen legacy amount
+        // descriptor. Partial, mixed and non-canonical bags fail closed; old
+        // bags are never backfilled and old `amount` is inert in v2.
+        let dialect = crate::prism_blur::prism_blur_dialect(effect).map_err(|error| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            }
+        })?;
+        if dialect == crate::PrismBlurDialect::PrismBlur {
+            let missing = expected
+                .keys()
+                .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            let unexpected = actual
+                .keys()
+                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() || !unexpected.is_empty() {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "Prism Blur v2 must carry exactly the seven fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                    ),
+                });
+            }
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            crate::prism_blur::prism_blur_grade_from_node(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            return Ok(());
+        }
+        // Frozen legacy bags keep exactly the old amount descriptor and are
+        // validated against the frozen contract, never the fresh v2 schema.
+        let legacy = crate::effect::legacy_chromatic_aberration_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let missing = expected_legacy
+            .keys()
+            .filter(|parameter_id| !actual.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        let unexpected = actual
+            .keys()
+            .filter(|parameter_id| !expected_legacy.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() || !unexpected.is_empty() {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!(
+                    "legacy Chromatic Aberration must carry exactly the one legacy amount parameter; missing: {missing:?}; unexpected: {unexpected:?}"
+                ),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "unexpected legacy Chromatic Aberration parameter schema `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Chromatic Aberration parameter schema `{parameter_id}` differs from the frozen contract"
                     ),
                 });
             }

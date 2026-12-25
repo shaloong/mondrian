@@ -4428,7 +4428,7 @@ fn mix_temporal_frames_controlled<E>(
     Ok(output)
 }
 
-fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
+pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
     match op {
         crate::EffectRenderOp::ColorAdjust { .. } => "color_adjust",
         crate::EffectRenderOp::ExposureGrade { .. } => "exposure_grade",
@@ -4452,6 +4452,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Vignette { .. } => "vignette",
         crate::EffectRenderOp::VignetteControlled { .. } => "vignette_controlled",
         crate::EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
+        crate::EffectRenderOp::PrismBlur { .. } => "prism_blur",
         crate::EffectRenderOp::Grain { .. } => "grain",
         crate::EffectRenderOp::Invert { .. } => "invert",
         crate::EffectRenderOp::BoxBlur { .. } => "box_blur",

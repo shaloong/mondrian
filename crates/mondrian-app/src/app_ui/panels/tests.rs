@@ -6466,6 +6466,171 @@ fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_row
 }
 
 #[test]
+fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_only() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("prism-blur-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::ChromaticAberration,
+            },
+        ))
+        .expect("add Chromatic Aberration");
+
+    // Fresh additive v2: six rows under the new group; the legacy amount is
+    // stored but hidden as inert. The Vec2 position row is the one canonical
+    // centre (no separate X/Y rows).
+    let models = AppUiPanelModels::from_app_state(&state);
+    let fresh = &models.inspector.effects[0];
+    assert_eq!(fresh.label, "色差");
+    assert_eq!(
+        fresh
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "位置",
+            "模糊强度",
+            "像差距离",
+            "像差强度",
+            "暗角大小",
+            "暗角锐度"
+        ]
+    );
+    assert!(fresh
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("棱镜模糊")));
+    assert!(
+        fresh.properties.iter().all(|property| property.label != "色差强度"),
+        "fresh v2 must hide the inert legacy amount row"
+    );
+    assert_eq!(
+        fresh.properties[0].value,
+        PropertyValue::Vec2(glam::Vec2::splat(0.5))
+    );
+    assert!(fresh.properties[0].is_animatable);
+
+    // Reopen the stored node and strip the six v2 keys plus set the amount:
+    // the bag is now the frozen legacy dialect and the inspector shows only
+    // the old amount row under 色差, never the Prism Blur rows.
+    let effect_id = fresh.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Chromatic Aberration");
+    for parameter in [
+        "position",
+        "blur_strength",
+        "aberration_distance",
+        "aberration_strength",
+        "vignette_size",
+        "vignette_sharpness",
+    ] {
+        // Clip placement namespaces the authoring path, so resolve the stored
+        // path through the stable parameter identity (not the unplaced path).
+        let expected = EffectType::ChromaticAberration
+            .parameter_id(parameter)
+            .expect("v2 parameter id");
+        let stored_path = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .expect("stored v2 path");
+        assert!(
+            effect.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    effect
+        .set_static_value_by_parameter(
+            &EffectType::ChromaticAberration
+                .parameter_id("amount")
+                .expect("amount parameter id"),
+            PropertyValue::Float(0.5),
+        )
+        .expect("legacy amount");
+    let legacy_models = AppUiPanelModels::from_app_state(&state);
+    let legacy = &legacy_models.inspector.effects[0];
+    assert_eq!(
+        legacy
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        ["色差强度"]
+    );
+    assert_eq!(legacy.properties[0].group_label.as_deref(), Some("色差"));
+    assert_eq!(legacy.properties[0].value, PropertyValue::Float(0.5));
+
+    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
+    // inspector: removing one key must not reveal the editable legacy row.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::ChromaticAberration,
+            },
+        ))
+        .expect("add second Chromatic Aberration");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 2);
+    let second_id = models.inspector.effects[1].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Chromatic Aberration");
+    let expected = EffectType::ChromaticAberration
+        .parameter_id("blur_strength")
+        .expect("blur_strength parameter id");
+    let blur_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored blur_strength path");
+    assert!(second.properties.remove_property(&blur_path).is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[1];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        ["位置", "像差距离", "像差强度", "暗角大小", "暗角锐度"]
+    );
+    assert!(
+        !labels.contains(&"色差强度"),
+        "malformed v2 must not reveal the legacy amount row"
+    );
+}
+
+#[test]
 fn node_graph_model_falls_back_to_source_after_selected_effect_removal() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("edit");

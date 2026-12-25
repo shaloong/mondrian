@@ -3012,6 +3012,9 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Sharpen { .. } => 3,
         EffectRenderOp::Vignette { .. } => 4,
         EffectRenderOp::ChromaticAberration { .. } => 5,
+        // STY-17 Prism Blur v2 takes the next free shape tag after GEN-09's
+        // 194. It adds no fused point kind and no spatial pass.
+        EffectRenderOp::PrismBlur { .. } => 195,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5861,7 +5864,7 @@ fn cpu_materialization_use_counts(
     Ok(use_counts)
 }
 
-fn cpu_node_scratch_frames(
+pub(crate) fn cpu_node_scratch_frames(
     node: &crate::EffectGraphNode,
 ) -> Result<usize, PreparedHeterogeneousEffectWorkError> {
     match &node.kind {
@@ -5871,6 +5874,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::GaussianBlurControlled { .. }
             | crate::EffectRenderOp::Sharpen { .. }
             | crate::EffectRenderOp::ChromaticAberration { .. }
+            | crate::EffectRenderOp::PrismBlur { .. }
             | crate::EffectRenderOp::ColorAdjust { .. }
             | crate::EffectRenderOp::ExposureGrade { .. }
             | crate::EffectRenderOp::WhiteBalance { .. }

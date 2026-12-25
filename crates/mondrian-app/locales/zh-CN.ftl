@@ -5573,6 +5573,14 @@ parameter-mondrian-effect-simple-wire-removal-removal-style-frame-offset = 帧�
 parameter-mondrian-effect-simple-wire-removal-removal-style-displace = 置换
 parameter-mondrian-effect-simple-wire-removal-removal-style-displace-horizontal = 水平置换
 
+parameter-group-prism-blur = 棱镜模糊
+parameter-mondrian-effect-builtin-chromatic-aberration-position-label = 位置
+parameter-mondrian-effect-builtin-chromatic-aberration-blur-strength-label = 模糊强度
+parameter-mondrian-effect-builtin-chromatic-aberration-aberration-distance-label = 像差距离
+parameter-mondrian-effect-builtin-chromatic-aberration-aberration-strength-label = 像差强度
+parameter-mondrian-effect-builtin-chromatic-aberration-vignette-size-label = 暗角大小
+parameter-mondrian-effect-builtin-chromatic-aberration-vignette-sharpness-label = 暗角锐度
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 瞬时平滑（秒）

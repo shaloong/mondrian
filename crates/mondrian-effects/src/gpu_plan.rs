@@ -1174,6 +1174,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Vignette { .. } => "vignette",
         EffectRenderOp::VignetteControlled { .. } => "vignette_controlled",
         EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
+        // Prism Blur v2 is CPU-only: no GPU point lowering (there is no
+        // `EffectGpuPointOp::PrismBlur` variant and no spatial pass). Lowering
+        // reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::PrismBlur { .. } => "prism_blur",
         EffectRenderOp::Grain { .. } => "grain",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",

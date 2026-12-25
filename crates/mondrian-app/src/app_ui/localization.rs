@@ -806,6 +806,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "自然饱和度" => Some("parameter-group-vibrance"),
         "色域压缩" => Some("parameter-group-gamut-compression"),
         "色差" => Some("parameter-group-chromatic-aberration"),
+        "棱镜模糊" => Some("parameter-group-prism-blur"),
         "输入相位" => Some("parameter-group-colorama-input-phase"),
         "输出循环" => Some("parameter-group-colorama-output-cycle"),
         "修改" => Some("parameter-group-colorama-modify"),
@@ -3151,6 +3152,209 @@ mod tests {
                     line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
                 })
                 .collect::<BTreeSet<_>>();
+            assert_eq!(
+                zh_keys.is_empty() || zh_keys == keys,
+                true,
+                "{locale} catalog key sets diverged"
+            );
+            if locale == "zh-CN" {
+                zh_keys = keys;
+            }
+        }
+    }
+
+    #[test]
+    fn sty17_prism_blur_localization_covers_labels_group_alias_and_legacy_copy() {
+        use std::collections::BTreeSet;
+
+        use mondrian_effects::EffectNodeExt as _;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        // Fresh additive v2 schema: the legacy amount plus six new rows. The
+        // one Vec2 `position` row is the canonical centre for both X/Y sliders
+        // and the aggregate 位置 workbook row; no separate X/Y properties exist.
+        let effect_type = mondrian_effects::EffectType::ChromaticAberration;
+        let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+            .expect("Chromatic Aberration definition");
+        assert_eq!(
+            effect.properties.iter().count(),
+            7,
+            "fresh Chromatic Aberration carries the legacy amount plus six v2 controls"
+        );
+        let mut labels = BTreeSet::new();
+        for (_, property) in effect.properties.iter() {
+            let descriptor = &property.descriptor;
+            let message = format!(
+                "parameter-{}",
+                descriptor.schema.message_id.replace(['.', '_'], "-")
+            );
+            assert!(labels.insert(message.clone()), "duplicate label {message}");
+            assert!(
+                zh.requested.get_message(&message).is_some()
+                    && en.requested.get_message(&message).is_some()
+                    && pseudo.requested.get_message(&message).is_some(),
+                "missing Chromatic Aberration label {message}"
+            );
+        }
+        assert_eq!(labels.len(), 7);
+        for name in [
+            "x_position",
+            "y_position",
+            "xy_position",
+            "center_x_pos",
+            "center_y_pos",
+        ] {
+            assert!(
+                effect.properties.property(&effect_type.property_path(name)).is_none(),
+                "no duplicate or legacy-style centre property `{name}` may exist"
+            );
+        }
+        assert_eq!(
+            mondrian_effects::EffectNode::with_defaults(EffectType::ChromaticAberration)
+                .properties
+                .iter()
+                .count(),
+            7
+        );
+
+        // Each fresh label resolves through the existing builtin allowlist and
+        // in both catalogs; the legacy amount row keeps its old copy.
+        for (address, zh_value, en_value) in [
+            (
+                "mondrian.effect.builtin.chromatic_aberration.position.label",
+                "位置",
+                "X/Y Position",
+            ),
+            (
+                "mondrian.effect.builtin.chromatic_aberration.blur_strength.label",
+                "模糊强度",
+                "Blur Strength",
+            ),
+            (
+                "mondrian.effect.builtin.chromatic_aberration.aberration_distance.label",
+                "像差距离",
+                "Aberration Distance",
+            ),
+            (
+                "mondrian.effect.builtin.chromatic_aberration.aberration_strength.label",
+                "像差强度",
+                "Aberration Strength",
+            ),
+            (
+                "mondrian.effect.builtin.chromatic_aberration.vignette_size.label",
+                "暗角大小",
+                "Vignette Size",
+            ),
+            (
+                "mondrian.effect.builtin.chromatic_aberration.vignette_sharpness.label",
+                "暗角锐度",
+                "Vignette Sharpness",
+            ),
+            (
+                "mondrian.effect.builtin.chromatic_aberration.amount.label",
+                "色差强度",
+                "Chromatic aberration amount",
+            ),
+        ] {
+            assert_eq!(
+                zh.parameter_text(address, "missing"),
+                zh_value,
+                "zh {address}"
+            );
+            assert_eq!(
+                en.parameter_text(address, "missing"),
+                en_value,
+                "en {address}"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "Pseudo {message}"
+            );
+        }
+        // Descriptor display names are the legacy Chinese fallbacks and are not
+        // accidentally replaced by English or by the aggregate alias label.
+        assert_eq!(
+            effect
+                .properties
+                .property(&effect_type.property_path("position"))
+                .expect("position row")
+                .descriptor
+                .display_name,
+            "位置"
+        );
+
+        // The new group heading maps and localizes; the old 色差 group stays
+        // registered for the legacy amount-only inspector rows.
+        assert_eq!(
+            builtin_parameter_group_message_id("棱镜模糊"),
+            Some("parameter-group-prism-blur")
+        );
+        assert_eq!(
+            builtin_parameter_group_message_id("色差"),
+            Some("parameter-group-chromatic-aberration")
+        );
+        assert_eq!(zh.text("parameter-group-prism-blur"), "棱镜模糊");
+        assert_eq!(en.text("parameter-group-prism-blur"), "Prism Blur");
+        assert_eq!(zh.text("parameter-group-chromatic-aberration"), "色差");
+        assert_eq!(
+            en.text("parameter-group-chromatic-aberration"),
+            "Chromatic aberration"
+        );
+        assert_eq!(
+            zh.parameter_group_text(
+                "mondrian.effect.builtin.chromatic_aberration.position",
+                "棱镜模糊",
+            ),
+            "棱镜模糊"
+        );
+        assert_eq!(
+            en.parameter_group_text(
+                "mondrian.effect.builtin.chromatic_aberration.position",
+                "棱镜模糊",
+            ),
+            "Prism Blur"
+        );
+
+        // Both catalogs carry the seven new Prism Blur keys (+6 labels +1
+        // group) and still carry the legacy amount/group keys in the final
+        // Auto Correct block layout.
+        let new_keys = [
+            "parameter-group-prism-blur",
+            "parameter-mondrian-effect-builtin-chromatic-aberration-position-label",
+            "parameter-mondrian-effect-builtin-chromatic-aberration-blur-strength-label",
+            "parameter-mondrian-effect-builtin-chromatic-aberration-aberration-distance-label",
+            "parameter-mondrian-effect-builtin-chromatic-aberration-aberration-strength-label",
+            "parameter-mondrian-effect-builtin-chromatic-aberration-vignette-size-label",
+            "parameter-mondrian-effect-builtin-chromatic-aberration-vignette-sharpness-label",
+        ];
+        let mut zh_keys = BTreeSet::new();
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            for key in new_keys {
+                assert!(keys.contains(key), "{locale} is missing {key}");
+            }
+            for legacy in [
+                "parameter-group-chromatic-aberration",
+                "parameter-mondrian-effect-builtin-chromatic-aberration-amount-label",
+                "effect-chromatic-aberration",
+            ] {
+                assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
+            }
+            let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
+            assert!(
+                trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
+                "{locale} Auto Correct block must stay last"
+            );
             assert_eq!(
                 zh_keys.is_empty() || zh_keys == keys,
                 true,
