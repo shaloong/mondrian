@@ -4197,6 +4197,15 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             determinism: EffectDeterminism::FrameSeeded,
             ..cpu_float
         },
+        // FLM-01 Stage A Film Grain v2 is CPU Float32 only, PixelLocal and
+        // deterministic from the explicit frame coordinate: stateless,
+        // current-frame, no halo, no temporal input and no GPU admission.
+        // Legacy Grain above keeps its raw/CPU/GPU admission and point kind 4.
+        EffectRenderOp::FilmGrain { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            determinism: EffectDeterminism::FrameSeeded,
+            ..cpu_float
+        },
         EffectRenderOp::Scanlines { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             ..cpu_float

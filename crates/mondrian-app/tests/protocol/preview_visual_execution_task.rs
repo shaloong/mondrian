@@ -81,6 +81,9 @@ fn graph() -> std::sync::Arc<mondrian_effects::CompiledEffectGraph> {
         })
         .expect("set Basic Correction exposure");
     let mut grain = EffectNode::with_defaults(EffectType::Grain);
+    // This tracer deliberately exercises the frozen legacy amount-only Grain
+    // dialect (GPU point tail); fresh Grain nodes are v2 CPU-only.
+    grain.properties = mondrian_effects::legacy_grain_properties();
     grain
         .apply_property_mutation(PropertyMutation::SetStaticValue {
             path: EffectType::Grain.property_path("amount"),

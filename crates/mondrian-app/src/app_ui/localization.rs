@@ -543,6 +543,7 @@ impl Localizer {
             || address.starts_with("builtin.basic_correction.")
             || address.starts_with("builtin.deflicker.")
             || address.starts_with("builtin.gamut_compression.")
+            || address.starts_with("builtin.grain.")
             || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
@@ -3735,6 +3736,210 @@ mod tests {
                 "parameter-group-gamut-compression",
                 "parameter-mondrian-effect-builtin-gamut-compression-amount-label",
                 "effect-gamut-compression",
+            ] {
+                assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
+            }
+        }
+    }
+
+    #[test]
+    fn flm01_film_grain_localization_covers_stage_a_labels_options_and_legacy_copy() {
+        use std::collections::BTreeSet;
+
+        use mondrian_core::automation::PropertyValue;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        let effect_type = mondrian_effects::EffectType::Grain;
+        let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+            .expect("Grain definition");
+        assert_eq!(
+            effect.properties.iter().count(),
+            24,
+            "fresh Grain carries the legacy amount/size rows plus the 22 Stage-A controls"
+        );
+
+        // The legacy amount/size copy and the existing 颗粒/Grain group heading
+        // stay registered for frozen legacy bags (no new group was added).
+        for (address, zh_label, en_label) in [
+            (
+                "mondrian.effect.builtin.grain.amount.label",
+                "颗粒强度",
+                "Grain amount",
+            ),
+            (
+                "mondrian.effect.builtin.grain.size.label",
+                "颗粒尺寸",
+                "Grain size",
+            ),
+        ] {
+            assert_eq!(
+                zh.parameter_text(address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(address, "missing"),
+                en_label,
+                "{address} en"
+            );
+        }
+        assert_eq!(
+            builtin_parameter_group_message_id("颗粒"),
+            Some("parameter-group-grain")
+        );
+        assert_eq!(zh.text("parameter-group-grain"), "颗粒");
+        assert_eq!(en.text("parameter-group-grain"), "Grain");
+
+        let labels = [
+            ("intensity", "强度", "Intensity"),
+            ("grain_size", "大小", "Size"),
+            ("softness", "柔和度", "Softness"),
+            ("aspect_ratio", "长宽比", "Aspect Ratio"),
+            ("red_strength", "红色强度", "Red Intensity"),
+            ("green_strength", "绿色强度", "Green Intensity"),
+            ("blue_strength", "蓝色强度", "Blue Intensity"),
+            ("red_size", "红色大小", "Red Size"),
+            ("green_size", "绿色大小", "Green Size"),
+            ("blue_size", "蓝色大小", "Blue Size"),
+            ("monochrome", "单色", "Monochromatic"),
+            ("saturation", "饱和度", "Saturation"),
+            ("tint_amount", "色调量", "Tint Amount"),
+            ("tint_color", "色调颜色", "Tint Color"),
+            ("blend_mode", "混合模式", "Blending Mode"),
+            ("shadows", "阴影", "Shadows"),
+            ("midtones", "中间调", "Midtones"),
+            ("highlights", "高光", "Highlights"),
+            ("midpoint", "中点", "Midpoint"),
+            ("animation_speed", "动画速度", "Animation Speed"),
+            ("animation_smoothly", "动画流畅", "Animation Smoothly"),
+            ("random_seed", "随机植入", "Random Seed"),
+        ];
+        assert_eq!(labels.len(), 22);
+        let mut label_keys = BTreeSet::new();
+        for (parameter, zh_label, en_label) in labels {
+            assert!(
+                mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS.contains(&parameter),
+                "{parameter} is a declared Stage-A id"
+            );
+            let address = format!("mondrian.effect.builtin.grain.{parameter}.label");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            label_keys.insert(message);
+            let row = effect
+                .properties
+                .property(&effect_type.property_path(parameter))
+                .expect("fresh Stage-A row");
+            assert_eq!(
+                row.descriptor.ui_metadata.group_name.as_deref(),
+                Some("颗粒"),
+                "{parameter} reuses the existing 颗粒 group"
+            );
+            assert_eq!(
+                row.descriptor.schema.message_id, address,
+                "{parameter} schema message id"
+            );
+            assert_eq!(
+                row.descriptor.display_name, zh_label,
+                "{parameter} display name"
+            );
+        }
+        assert_eq!(label_keys.len(), 22, "22 new label ids");
+
+        // Five blend-mode options resolve through the new `builtin.grain.`
+        // allowlist; the existing legacy label addresses keep their copy.
+        let blend_options = [
+            ("film", "胶片", "Film"),
+            ("multiply", "正片叠底", "Multiply"),
+            ("add", "相加", "Add"),
+            ("screen", "滤色", "Screen"),
+            ("overlay", "叠加", "Overlay"),
+        ];
+        let mut option_keys = BTreeSet::new();
+        for (key, zh_label, en_label) in blend_options {
+            let address = format!("builtin.grain.blend_mode.{key}");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            option_keys.insert(message);
+        }
+        assert_eq!(option_keys.len(), 5, "five blend option ids");
+
+        let blend_row = effect
+            .properties
+            .property(&effect_type.property_path("blend_mode"))
+            .expect("fresh blend_mode row");
+        let blend_schema = &blend_row.descriptor.schema;
+        assert_eq!(
+            blend_schema.default_value,
+            PropertyValue::Enum("film".to_owned())
+        );
+        assert!(!blend_schema.is_animatable, "blend_mode is a menu");
+        assert_eq!(
+            blend_schema
+                .enum_options
+                .iter()
+                .map(|option| option.key.as_str())
+                .collect::<Vec<_>>(),
+            ["film", "multiply", "add", "screen", "overlay"],
+            "documented AE mode order"
+        );
+        for option in &blend_schema.enum_options {
+            assert_eq!(
+                option.message_id,
+                format!("builtin.grain.blend_mode.{}", option.key),
+                "blend option message id"
+            );
+        }
+
+        // Both catalogs carry the 27 new FLM-01 keys (22 labels + 5 options;
+        // the group already existed) and keep all legacy Grain copy.
+        let mut new_keys = label_keys;
+        new_keys.extend(option_keys);
+        assert_eq!(new_keys.len(), 27, "22 labels + 5 blend options");
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            for key in &new_keys {
+                assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
+            }
+            for legacy in [
+                "parameter-group-grain",
+                "parameter-mondrian-effect-builtin-grain-amount-label",
+                "parameter-mondrian-effect-builtin-grain-size-label",
+                "effect-grain",
             ] {
                 assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
             }

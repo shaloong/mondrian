@@ -61,6 +61,7 @@ pub use ocio_color_space_transform::{
     OcioColorSpaceTransformError, PreparedOcioColorSpaceTransform,
 };
 pub mod film_damage;
+pub mod film_grain;
 pub mod glass;
 pub mod light_rays;
 pub mod lighting_effects;
@@ -722,14 +723,15 @@ pub use detail_preserving_upscale::{
 pub use effect::{
     build_effect_render_graph, compile_clip_effect_graph, effect_category_tree, effect_definition,
     effect_display_name, effect_library_types, effect_registry_revision, instantiate_effect_node,
-    instantiate_effect_node_with_project_geometry, register_effect_definition,
-    CustomEffectProcessorBinding, EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode,
-    EffectColorDomain, EffectColorDomainContract, EffectDefinition, EffectDefinitionError,
-    EffectEvalContext, EffectFrameContext, EffectFrameContextError, EffectGraphBuildError,
-    EffectGraphBuilder, EffectGraphPreparer, EffectInstantiationError, EffectNode, EffectNodeExt,
-    EffectPreparationContext, EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp,
-    EffectRenderParamsBuilder, EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery,
-    EffectType, PreparedEffectEvaluator, PreparedLut3D,
+    instantiate_effect_node_with_project_geometry, legacy_grain_properties,
+    register_effect_definition, CustomEffectProcessorBinding, EffectCacheKeyBuilder,
+    EffectCachePolicy, EffectCategoryNode, EffectColorDomain, EffectColorDomainContract,
+    EffectDefinition, EffectDefinitionError, EffectEvalContext, EffectFrameContext,
+    EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder, EffectGraphPreparer,
+    EffectInstantiationError, EffectNode, EffectNodeExt, EffectPreparationContext,
+    EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp, EffectRenderParamsBuilder,
+    EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery, EffectType,
+    PreparedEffectEvaluator, PreparedLut3D,
 };
 pub use execution::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_pass,
@@ -780,6 +782,23 @@ pub use fill::{
     fill_frame_f32, FillControls, FillError, FillGrade, FILL_DEFAULT_ALL_MASKS, FILL_DEFAULT_COLOR,
     FILL_DEFAULT_FEATHER, FILL_DEFAULT_FILL_MASK, FILL_DEFAULT_OPACITY, FILL_MAX_ALL_MASKS,
     FILL_MAX_FEATHER, FILL_MAX_OPACITY,
+};
+pub use film_grain::{
+    film_grain_dialect, film_grain_frame_f32, film_grain_grade_from_node,
+    grain_uses_film_grain_dialect, FilmGrainBlendMode, FilmGrainDialect, FilmGrainError,
+    FilmGrainGrade, FilmGrainParameters, FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY,
+    FILM_GRAIN_DEFAULT_ANIMATION_SPEED, FILM_GRAIN_DEFAULT_ASPECT_RATIO,
+    FILM_GRAIN_DEFAULT_CHANNEL_SIZE, FILM_GRAIN_DEFAULT_CHANNEL_STRENGTH,
+    FILM_GRAIN_DEFAULT_GRAIN_SIZE, FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MIDPOINT,
+    FILM_GRAIN_DEFAULT_RANDOM_SEED, FILM_GRAIN_DEFAULT_SATURATION, FILM_GRAIN_DEFAULT_SOFTNESS,
+    FILM_GRAIN_DEFAULT_TINT_AMOUNT, FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT,
+    FILM_GRAIN_DEPTH, FILM_GRAIN_FALLBACK_FRAME_RATE, FILM_GRAIN_LEGACY_PARAMETER_IDS,
+    FILM_GRAIN_MAX_ANIMATION_SMOOTHLY, FILM_GRAIN_MAX_ANIMATION_SPEED, FILM_GRAIN_MAX_ASPECT_RATIO,
+    FILM_GRAIN_MAX_CHANNEL_SIZE, FILM_GRAIN_MAX_CHANNEL_STRENGTH, FILM_GRAIN_MAX_GRAIN_SIZE,
+    FILM_GRAIN_MAX_INTENSITY, FILM_GRAIN_MAX_MIDPOINT, FILM_GRAIN_MAX_RANDOM_SEED,
+    FILM_GRAIN_MAX_SATURATION, FILM_GRAIN_MAX_SOFTNESS, FILM_GRAIN_MAX_TINT_AMOUNT,
+    FILM_GRAIN_MAX_TINT_COLOR, FILM_GRAIN_MAX_TONE_WEIGHT, FILM_GRAIN_V2_PARAMETER_IDS,
+    GRAIN_LEGACY_AMOUNT_PARAMETER, GRAIN_LEGACY_SIZE_PARAMETER,
 };
 pub use gamut_limiter::{
     gamut_compression_uses_limiter_dialect, gamut_limiter_dialect, gamut_limiter_frame_f32,
@@ -1393,3 +1412,6 @@ mod sty17_prism_blur_tests;
 
 #[cfg(test)]
 mod cmt08_gamut_limiter_tests;
+
+#[cfg(test)]
+mod flm01_film_grain_tests;

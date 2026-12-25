@@ -1183,6 +1183,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::PrismBlur { .. } => "prism_blur",
         EffectRenderOp::Grain { .. } => "grain",
+        // FLM-01 Stage A Film Grain v2 is CPU-only: there is no
+        // `EffectGpuPointOp::FilmGrain` variant and no spatial pass. Lowering
+        // reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::FilmGrain { .. } => "film_grain",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",
         EffectRenderOp::HueSaturation { .. } => "hue_saturation",

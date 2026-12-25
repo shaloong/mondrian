@@ -1180,6 +1180,12 @@ pub(crate) fn apply_render_op(
                 );
             }
         }
+        EffectRenderOp::FilmGrain { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "film_grain",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Invert { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "invert",
@@ -1821,6 +1827,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::ChromaticAberration { .. } | EffectRenderOp::Custom { .. } => 1,
         // Gamut Limiter v2 is a pure point kernel with no frame-owned scratch.
         EffectRenderOp::GamutLimiter { .. } => 0,
+        // FLM-01 Film Grain Stage A is a scalar hash-lattice point kernel: no
+        // frame-owned scratch, temporal input or history.
+        EffectRenderOp::FilmGrain { .. } => 0,
         EffectRenderOp::ColorAdjust { .. }
         | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
@@ -3578,6 +3587,15 @@ fn apply_render_op_f32_region_impl<E>(
             if amount > 1.0e-4 {
                 apply_grain_f32_region_controlled(working, region, amount, frame_seed, checkpoint)?;
             }
+            Ok(true)
+        }
+        EffectRenderOp::FilmGrain { grade } => {
+            crate::film_grain::apply_film_grain_f32_region_controlled(
+                working.as_mut_slice(),
+                region,
+                *grade,
+                checkpoint,
+            )?;
             Ok(true)
         }
         EffectRenderOp::Highlight { grade } => {

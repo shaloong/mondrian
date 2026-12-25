@@ -13094,6 +13094,9 @@ mod tests {
         }
         let mut grain =
             mondrian_effects::EffectNode::with_defaults(mondrian_effects::EffectType::Grain);
+        // This heterogeneous Export fixture deliberately pins the frozen legacy
+        // amount-only Grain dialect (GPU point tail); fresh Grain is v2 CPU-only.
+        grain.properties = mondrian_effects::legacy_grain_properties();
         grain
             .apply_property_mutation(PropertyMutation::SetStaticValue {
                 path: mondrian_effects::EffectType::Grain.property_path("amount"),

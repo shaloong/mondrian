@@ -3018,6 +3018,9 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // CMT-08 Gamut Limiter v2 takes the next free shape tag after STY-17's
         // 195. It adds no fused point kind and no spatial pass.
         EffectRenderOp::GamutLimiter { .. } => 196,
+        // FLM-01 Stage-A Film Grain v2 takes the next free shape tag after
+        // CMT-08's 196. It adds no fused point kind and no spatial pass.
+        EffectRenderOp::FilmGrain { .. } => 197,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5897,6 +5900,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::MattePreview { .. }
             | crate::EffectRenderOp::Vignette { .. }
             | crate::EffectRenderOp::Grain { .. }
+            | crate::EffectRenderOp::FilmGrain { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }
             | crate::EffectRenderOp::HueSaturation { .. }
@@ -6190,6 +6194,10 @@ mod tests {
             )
             .expect("enable Basic Correction tracer operation");
         let mut grain = EffectNode::with_defaults(EffectType::Grain);
+        // These heterogeneous tracer tests intentionally exercise the frozen
+        // legacy amount-only Grain dialect (GPU point tail); a fresh default
+        // Grain node is now the additive v2 CPU-only op.
+        grain.properties = crate::effect::legacy_grain_properties();
         grain
             .set_static_value_by_parameter(
                 &EffectType::Grain
@@ -6724,6 +6732,8 @@ mod tests {
             )
             .expect("enable Sharpen tracer operation");
         let mut grain = EffectNode::with_defaults(EffectType::Grain);
+        // Frozen legacy amount-only Grain for the GPU/scratch tracer budget.
+        grain.properties = crate::effect::legacy_grain_properties();
         grain
             .set_static_value_by_parameter(
                 &EffectType::Grain

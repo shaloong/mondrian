@@ -6778,6 +6778,207 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
 }
 
 #[test]
+fn inspector_shows_film_grain_stage_a_rows_hides_inert_legacy_and_keeps_legacy_rows() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("film-grain-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
+        ))
+        .expect("add Grain");
+
+    let stage_a_labels = [
+        "强度",
+        "大小",
+        "柔和度",
+        "长宽比",
+        "红色强度",
+        "绿色强度",
+        "蓝色强度",
+        "红色大小",
+        "绿色大小",
+        "蓝色大小",
+        "单色",
+        "饱和度",
+        "色调量",
+        "色调颜色",
+        "混合模式",
+        "阴影",
+        "中间调",
+        "高光",
+        "中点",
+        "动画速度",
+        "动画流畅",
+        "随机植入",
+    ];
+
+    // Fresh additive v2: 22 Stage-A rows under the existing 颗粒 group; the
+    // legacy amount/size rows are stored but hidden as inert.
+    let models = AppUiPanelModels::from_app_state(&state);
+    let fresh = &models.inspector.effects[0];
+    assert_eq!(fresh.label, "颗粒");
+    assert_eq!(
+        fresh
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        stage_a_labels
+    );
+    assert!(fresh
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert!(
+        !fresh
+            .properties
+            .iter()
+            .any(|property| matches!(property.label.as_str(), "颗粒强度" | "颗粒尺寸")),
+        "fresh v2 must hide the inert legacy amount and size rows"
+    );
+    assert_eq!(fresh.properties[0].value, PropertyValue::Float(1.0));
+    assert_eq!(
+        fresh.properties[2].value,
+        PropertyValue::Float(1.0),
+        "softness default"
+    );
+    assert_eq!(
+        fresh.properties[10].value,
+        PropertyValue::Bool(false),
+        "monochrome default"
+    );
+    assert_eq!(
+        fresh.properties[14].value,
+        PropertyValue::Enum("film".to_owned()),
+        "film is the documented Mondrian default"
+    );
+    let blend = &fresh.properties[14];
+    assert_eq!(blend.enum_labels.len(), 5);
+    assert_eq!(blend.enum_labels["film"], "胶片");
+    assert_eq!(blend.enum_labels["multiply"], "正片叠底");
+    assert_eq!(blend.enum_labels["add"], "相加");
+    assert_eq!(blend.enum_labels["screen"], "滤色");
+    assert_eq!(blend.enum_labels["overlay"], "叠加");
+    assert_eq!(
+        fresh.properties[13].group_label.as_deref(),
+        Some("颗粒"),
+        "tint colour stays under the same group"
+    );
+
+    // Reopen the stored node and strip the 22 v2 keys: the bag is now the
+    // frozen legacy dialect (placed clip paths are namespaced, so resolve
+    // through the stable parameter identity) and the inspector shows only the
+    // old amount/size rows under 颗粒, never any Stage-A row.
+    let effect_id = fresh.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Grain effect");
+    for parameter in mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS {
+        let expected = EffectType::Grain.parameter_id(parameter).expect("Stage-A parameter id");
+        let stored_path = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .unwrap_or_else(|| panic!("stored v2 path for {parameter}"));
+        assert!(
+            stored_path.ends_with(&format!(".{parameter}")),
+            "placed clip path {stored_path} is namespaced and ends in the parameter"
+        );
+        assert!(
+            effect.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    effect
+        .set_static_value_by_parameter(
+            &EffectType::Grain.parameter_id("amount").expect("amount parameter id"),
+            PropertyValue::Float(0.5),
+        )
+        .expect("legacy amount");
+    effect
+        .set_static_value_by_parameter(
+            &EffectType::Grain.parameter_id("size").expect("size parameter id"),
+            PropertyValue::Float(2.0),
+        )
+        .expect("legacy size");
+    let legacy_models = AppUiPanelModels::from_app_state(&state);
+    let legacy = &legacy_models.inspector.effects[0];
+    assert_eq!(
+        legacy
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        ["颗粒强度", "颗粒尺寸"]
+    );
+    assert!(legacy
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert_eq!(legacy.properties[0].value, PropertyValue::Float(0.5));
+    assert_eq!(legacy.properties[1].value, PropertyValue::Float(2.0));
+
+    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
+    // inspector: removing one Stage-A key must not reveal the legacy rows.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
+        ))
+        .expect("add second Grain");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 2);
+    let second_id = models.inspector.effects[1].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Grain");
+    let expected = EffectType::Grain.parameter_id("softness").expect("softness parameter id");
+    let softness_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored softness path");
+    assert!(second.properties.remove_property(&softness_path).is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[1];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    let mut expected_malformed = stage_a_labels.to_vec();
+    expected_malformed.retain(|label| *label != "柔和度");
+    assert_eq!(labels, expected_malformed);
+    assert!(
+        !labels.contains(&"颗粒强度") && !labels.contains(&"颗粒尺寸"),
+        "malformed v2 must not reveal the legacy amount/size rows"
+    );
+}
+
+#[test]
 fn node_graph_model_falls_back_to_source_after_selected_effect_removal() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("edit");

@@ -3379,6 +3379,14 @@ impl InspectorPanelModel {
                             && mondrian_effects::gamut_limiter::gamut_compression_uses_limiter_dialect(
                                 effect,
                             );
+                        // FLM-01 additive v2 on the legacy Grain builtin: the
+                        // fresh 24-property bag hides the inert legacy
+                        // `amount`/`size` rows behind the 22 Stage-A controls;
+                        // the legacy bag keeps only `amount`/`size`, and a
+                        // malformed bag carrying any v2 key stays v2 (never
+                        // shown as editable legacy rows).
+                        let film_grain_controlled = effect.effect_type == EffectType::Grain
+                            && mondrian_effects::grain_uses_film_grain_dialect(effect);
                         let mut properties = effect.properties.iter().collect::<Vec<_>>();
                         properties.sort_by(|(left_path, left), (right_path, right)| {
                             left.descriptor
@@ -3449,6 +3457,22 @@ impl InspectorPanelModel {
                                             gamut_limiter_controlled
                                         }
                                         _ => true,
+                                    };
+                                    if !belongs {
+                                        return false;
+                                    }
+                                }
+                                if effect.effect_type == EffectType::Grain {
+                                    let parameter = property.descriptor.parameter_id();
+                                    let name =
+                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
+                                    let belongs = match name {
+                                        "amount" | "size" => !film_grain_controlled,
+                                        _ => {
+                                            !mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS
+                                                .contains(&name)
+                                                || film_grain_controlled
+                                        }
                                     };
                                     if !belongs {
                                         return false;

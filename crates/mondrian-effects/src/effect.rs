@@ -893,6 +893,17 @@ pub enum EffectRenderOp {
     Grain {
         amount: f32,
     },
+    /// FLM-01 Film Grain Stage A additive dialect for `builtin.grain`: a
+    /// validated clean-room lattice grain grade, CPU Float32 only.
+    ///
+    /// The legacy `Grain { amount }` op above keeps its hash tag 5, shape tag
+    /// 6, point kind 4, raw/CPU/GPU paths and pixels. This op takes hash/shape
+    /// tag 197. Its 22 effective controls plus the compiled frame state are
+    /// exactly the validated grade; the legacy `amount`/`size` are inert.
+    FilmGrain {
+        /// Validated Stage-A parameters compiled for one frame coordinate.
+        grade: crate::FilmGrainGrade,
+    },
     /// Channel-scope invert evaluated on scene-linear RGB(A).
     ///
     /// `blend_with_original` is the retained fraction of the input pixel in
@@ -1907,6 +1918,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Grain { amount } => {
                 formatter.debug_struct("Grain").field("amount", amount).finish()
             }
+            Self::FilmGrain { grade } => {
+                formatter.debug_struct("FilmGrain").field("grade", grade).finish()
+            }
             Self::Invert { channels, blend_with_original } => formatter
                 .debug_struct("Invert")
                 .field("channels", channels)
@@ -2809,6 +2823,14 @@ impl EffectRenderOp {
             EffectRenderOp::Grain { amount } => {
                 5u8.hash(state);
                 amount.to_bits().hash(state);
+            }
+            EffectRenderOp::FilmGrain { grade } => {
+                // FLM-01 Stage A additive v2 tag 197, the first free pair after
+                // CMT-08's 196. All 22 effective controls and the compiled
+                // per-frame sample indices/weight are hashed; the inert legacy
+                // amount and size are deliberately absent.
+                197u8.hash(state);
+                grade.hash_controls(state);
             }
             EffectRenderOp::Invert { channels, blend_with_original } => {
                 21u8.hash(state);
@@ -3974,7 +3996,9 @@ impl EffectRenderOp {
 
     pub fn cache_policy(&self) -> EffectCachePolicy {
         match self {
-            EffectRenderOp::Grain { .. } => EffectCachePolicy::FrameDependent,
+            EffectRenderOp::Grain { .. } | EffectRenderOp::FilmGrain { .. } => {
+                EffectCachePolicy::FrameDependent
+            }
             EffectRenderOp::Custom { processor: Some(binding), .. }
                 if binding.requires_input_service() =>
             {
@@ -4008,6 +4032,7 @@ impl EffectRenderOp {
             EffectRenderOp::Vignette { .. } => 1,
             EffectRenderOp::VignetteControlled { .. } => 1,
             EffectRenderOp::Grain { .. } => 2,
+            EffectRenderOp::FilmGrain { .. } => 2,
             EffectRenderOp::Crop { .. } => 1,
             EffectRenderOp::CropControlled { .. } => 2,
             EffectRenderOp::Invert { .. } => 1,
@@ -6248,28 +6273,240 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             }
         }
         EffectType::Grain => {
+            // FLM-01 additive v2: the frozen legacy `amount`/`size` rows stay
+            // first and inert; the 22 Stage-A controls follow in workbook order
+            // under the existing 颗粒 group. A fresh bag carries all 24
+            // descriptors; legacy bags are never backfilled.
+            properties = legacy_grain_properties();
+            const GROUP: &str = "颗粒";
+            let defaults = crate::FilmGrainParameters::default();
+            for (parameter, label, default, maximum, step) in [
+                (
+                    "intensity",
+                    "强度",
+                    defaults.intensity,
+                    crate::FILM_GRAIN_MAX_INTENSITY,
+                    1.0,
+                ),
+                (
+                    "grain_size",
+                    "大小",
+                    defaults.grain_size,
+                    crate::FILM_GRAIN_MAX_GRAIN_SIZE,
+                    0.05,
+                ),
+                (
+                    "softness",
+                    "柔和度",
+                    defaults.softness,
+                    crate::FILM_GRAIN_MAX_SOFTNESS,
+                    0.05,
+                ),
+                (
+                    "aspect_ratio",
+                    "长宽比",
+                    defaults.aspect_ratio,
+                    crate::FILM_GRAIN_MAX_ASPECT_RATIO,
+                    0.05,
+                ),
+                (
+                    "red_strength",
+                    "红色强度",
+                    defaults.red_strength,
+                    crate::FILM_GRAIN_MAX_CHANNEL_STRENGTH,
+                    0.01,
+                ),
+                (
+                    "green_strength",
+                    "绿色强度",
+                    defaults.green_strength,
+                    crate::FILM_GRAIN_MAX_CHANNEL_STRENGTH,
+                    0.01,
+                ),
+                (
+                    "blue_strength",
+                    "蓝色强度",
+                    defaults.blue_strength,
+                    crate::FILM_GRAIN_MAX_CHANNEL_STRENGTH,
+                    0.01,
+                ),
+                (
+                    "red_size",
+                    "红色大小",
+                    defaults.red_size,
+                    crate::FILM_GRAIN_MAX_CHANNEL_SIZE,
+                    0.01,
+                ),
+                (
+                    "green_size",
+                    "绿色大小",
+                    defaults.green_size,
+                    crate::FILM_GRAIN_MAX_CHANNEL_SIZE,
+                    0.01,
+                ),
+                (
+                    "blue_size",
+                    "蓝色大小",
+                    defaults.blue_size,
+                    crate::FILM_GRAIN_MAX_CHANNEL_SIZE,
+                    0.01,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
+            // AE documents Monochromatic as a checkbox: a Bool with no numeric
+            // contract. It is validated by value type and is animatable like
+            // the other builtin Bool properties.
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "amount",
-                "颗粒",
-                "颗粒强度",
-                PropertyValue::Float(0.0),
+                "monochrome",
+                GROUP,
+                "单色",
+                PropertyValue::Bool(false),
+                None,
+                None,
+                None,
+            );
+            for (parameter, label, default, maximum, step) in [
+                (
+                    "saturation",
+                    "饱和度",
+                    defaults.saturation,
+                    crate::FILM_GRAIN_MAX_SATURATION,
+                    0.01,
+                ),
+                (
+                    "tint_amount",
+                    "色调量",
+                    defaults.tint_amount,
+                    crate::FILM_GRAIN_MAX_TINT_AMOUNT,
+                    1.0,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
+            // The stored value is a Color (RGBA); the formula uses RGB only.
+            // The descriptor's hard 0..1 range covers each channel, so the
+            // builder validates the stored alpha against the same range too.
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "tint_color",
+                GROUP,
+                "色调颜色",
+                PropertyValue::Color(Color {
+                    r: crate::FILM_GRAIN_DEFAULT_TINT_COLOR[0],
+                    g: crate::FILM_GRAIN_DEFAULT_TINT_COLOR[1],
+                    b: crate::FILM_GRAIN_DEFAULT_TINT_COLOR[2],
+                    a: 1.0,
+                }),
                 Some(0.0),
-                Some(1.0),
+                Some(f64::from(crate::FILM_GRAIN_MAX_TINT_COLOR)),
                 Some(0.01),
             );
-            define_builtin_property(
+            define_builtin_enum_property(
                 &mut properties,
                 &effect_type,
-                "size",
-                "颗粒",
-                "颗粒尺寸",
-                PropertyValue::Float(1.0),
-                Some(0.1),
-                Some(4.0),
-                Some(0.01),
+                "blend_mode",
+                GROUP,
+                "混合模式",
+                crate::FilmGrainBlendMode::DEFAULT.as_key(),
+                crate::FilmGrainBlendMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        let key = mode.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            mode.caption(),
+                            format!("builtin.grain.blend_mode.{key}"),
+                        )
+                    })
+                    .collect(),
             );
+            for (parameter, label, default, maximum, step) in [
+                (
+                    "shadows",
+                    "阴影",
+                    defaults.shadows,
+                    crate::FILM_GRAIN_MAX_TONE_WEIGHT,
+                    0.01,
+                ),
+                (
+                    "midtones",
+                    "中间调",
+                    defaults.midtones,
+                    crate::FILM_GRAIN_MAX_TONE_WEIGHT,
+                    0.01,
+                ),
+                (
+                    "highlights",
+                    "高光",
+                    defaults.highlights,
+                    crate::FILM_GRAIN_MAX_TONE_WEIGHT,
+                    0.01,
+                ),
+                (
+                    "midpoint",
+                    "中点",
+                    defaults.midpoint,
+                    crate::FILM_GRAIN_MAX_MIDPOINT,
+                    0.01,
+                ),
+                (
+                    "animation_speed",
+                    "动画速度",
+                    defaults.animation_speed,
+                    crate::FILM_GRAIN_MAX_ANIMATION_SPEED,
+                    0.01,
+                ),
+                (
+                    "animation_smoothly",
+                    "动画流畅",
+                    defaults.animation_smoothly,
+                    crate::FILM_GRAIN_MAX_ANIMATION_SMOOTHLY,
+                    0.01,
+                ),
+                (
+                    "random_seed",
+                    "随机植入",
+                    defaults.random_seed,
+                    crate::FILM_GRAIN_MAX_RANDOM_SEED,
+                    1.0,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
         }
         EffectType::ChromaKey => {
             define_builtin_property(
@@ -20958,6 +21195,41 @@ pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy Grain schema: the preserved dialect keeps exactly the two
+/// original descriptors (`amount`: Float `0..=1`, default `0`, label `颗粒强度`;
+/// `size`: Float `0.1..=4`, default `1`, label `颗粒尺寸`) under group `颗粒`.
+/// A legacy bag may store either or both of them (any saved subset) and is
+/// never backfilled with the 22 v2-exclusive IDs. This helper is public so
+/// tests and callers in sibling crates can explicitly construct a legacy node
+/// instead of mutating the fresh 24-property v2 bag.
+pub fn legacy_grain_properties() -> PropertyBag {
+    let effect_type = EffectType::Grain;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "amount",
+        "颗粒",
+        "颗粒强度",
+        PropertyValue::Float(0.0),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "size",
+        "颗粒",
+        "颗粒尺寸",
+        PropertyValue::Float(1.0),
+        Some(0.1),
+        Some(4.0),
+        Some(0.01),
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -24221,11 +24493,36 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::Grain => {
             let amount_id = builtin_parameter_id(effect_type, "amount");
             Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                if amount.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::Grain { amount });
+                match crate::film_grain::film_grain_grade_from_node(
+                    effect,
+                    context.time,
+                    context.frame_context,
+                ) {
+                    Ok(Some(grade)) => {
+                        // Fresh additive v2: emit the CPU-only lattice grain op
+                        // unless the exact validated grade is the identity.
+                        // Never fall back to the legacy amount path; the old
+                        // amount/size are inert here.
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::FilmGrain { grade });
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        // Frozen legacy amount/size subset: unchanged old path.
+                        // Only `amount` is ever read; `size` stays inert.
+                        let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
+                        if amount.abs() > 1.0e-4 {
+                            graph.append_unary(EffectRenderOp::Grain { amount });
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    }),
                 }
-                Ok(())
             }))
         }
         EffectType::Invert => {

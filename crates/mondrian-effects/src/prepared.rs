@@ -485,6 +485,9 @@ pub(crate) fn validate_effect_schema_in_project(
         } else if effect.effect_type == crate::EffectType::GamutCompression {
             crate::gamut_limiter::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::Grain {
+            crate::film_grain::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -1244,6 +1247,106 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::Grain {
+        // FLM-01 additive v2 on the legacy builtin: any of the 22 v2-exclusive
+        // keys selects the fresh dialect, which must carry exactly the full
+        // 24-descriptor bag (legacy amount/size plus the 22 Stage-A keys). The
+        // legacy dialect is any saved subset of amount/size validated against
+        // the frozen two-descriptor contract. Partial, mixed, duplicate and
+        // extra bags fail closed; old bags are never backfilled and the legacy
+        // amount/size are inert in v2.
+        let dialect = crate::film_grain::film_grain_dialect(effect).map_err(|error| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            }
+        })?;
+        if dialect == crate::FilmGrainDialect::FilmGrain {
+            let missing = expected
+                .keys()
+                .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            let unexpected = actual
+                .keys()
+                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() || !unexpected.is_empty() {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "Film Grain v2 must carry exactly the 24 fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                    ),
+                });
+            }
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            crate::film_grain::film_grain_grade_from_node(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
+                None,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            return Ok(());
+        }
+        // Frozen legacy bags may store either or both of the original two
+        // descriptors ("any saved subset"). Every stored schema must match the
+        // frozen contract; no other key may appear.
+        let legacy = crate::effect::legacy_grain_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Grain may carry only the frozen amount/size parameters; unexpected `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Grain parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -1633,6 +1736,7 @@ fn evaluate_instance_into_builder(
                     | crate::EffectType::ChromaKey
                     | crate::EffectType::WhiteBalance
                     | crate::EffectType::GamutCompression
+                    | crate::EffectType::Grain
             ) {
                 staged.dialect_execution_contract_since(checkpoint, contract)
             } else {
