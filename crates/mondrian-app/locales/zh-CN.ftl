@@ -5596,6 +5596,34 @@ parameter-mondrian-effect-builtin-chromatic-aberration-aberration-strength-label
 parameter-mondrian-effect-builtin-chromatic-aberration-vignette-size-label = 暗角大小
 parameter-mondrian-effect-builtin-chromatic-aberration-vignette-sharpness-label = 暗角锐度
 
+parameter-group-gamut-limiter = 色域限制器
+parameter-mondrian-effect-builtin-gamut-compression-current-gamut-label = 当前色域
+parameter-mondrian-effect-builtin-gamut-compression-current-gamma-label = 当前伽马
+parameter-mondrian-effect-builtin-gamut-compression-limiting-gamut-label = 限制色域到
+parameter-builtin-gamut-compression-current-gamut-timeline = 使用时间线
+parameter-builtin-gamut-compression-current-gamut-rec709 = Rec.709
+parameter-builtin-gamut-compression-current-gamut-srgb = sRGB
+parameter-builtin-gamut-compression-current-gamut-p3d65 = P3 D65
+parameter-builtin-gamut-compression-current-gamut-p3dci = P3 DCI
+parameter-builtin-gamut-compression-current-gamut-rec2020 = Rec.2020
+parameter-builtin-gamut-compression-current-gamut-aces-ap1 = ACES AP1
+parameter-builtin-gamut-compression-current-gamut-aces-ap0 = ACES AP0
+parameter-builtin-gamut-compression-current-gamma-timeline = 使用时间线
+parameter-builtin-gamut-compression-current-gamma-linear = 线性
+parameter-builtin-gamut-compression-current-gamma-srgb = sRGB
+parameter-builtin-gamut-compression-current-gamma-rec709 = Rec.709
+parameter-builtin-gamut-compression-current-gamma-gamma-2-2 = Gamma 2.2
+parameter-builtin-gamut-compression-current-gamma-gamma-2-4 = Gamma 2.4
+parameter-builtin-gamut-compression-current-gamma-gamma-2-6 = Gamma 2.6
+parameter-builtin-gamut-compression-limiting-gamut-timeline = 使用时间线
+parameter-builtin-gamut-compression-limiting-gamut-rec709 = Rec.709
+parameter-builtin-gamut-compression-limiting-gamut-srgb = sRGB
+parameter-builtin-gamut-compression-limiting-gamut-p3d65 = P3 D65
+parameter-builtin-gamut-compression-limiting-gamut-p3dci = P3 DCI
+parameter-builtin-gamut-compression-limiting-gamut-rec2020 = Rec.2020
+parameter-builtin-gamut-compression-limiting-gamut-aces-ap1 = ACES AP1
+parameter-builtin-gamut-compression-limiting-gamut-aces-ap0 = ACES AP0
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 瞬时平滑（秒）

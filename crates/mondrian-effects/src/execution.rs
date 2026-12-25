@@ -3423,6 +3423,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::HdrGrading { .. } => "hdr_grading",
         EffectRenderOp::AscCdl { .. } => "asc_cdl",
         EffectRenderOp::GamutCompression { .. } => "gamut_compression",
+        EffectRenderOp::GamutLimiter { .. } => "gamut_limiter",
         EffectRenderOp::HighlightRecovery { .. } => "highlight_recovery",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",

@@ -3015,6 +3015,9 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // STY-17 Prism Blur v2 takes the next free shape tag after GEN-09's
         // 194. It adds no fused point kind and no spatial pass.
         EffectRenderOp::PrismBlur { .. } => 195,
+        // CMT-08 Gamut Limiter v2 takes the next free shape tag after STY-17's
+        // 195. It adds no fused point kind and no spatial pass.
+        EffectRenderOp::GamutLimiter { .. } => 196,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5883,6 +5886,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::HdrGrading { .. }
             | crate::EffectRenderOp::AscCdl { .. }
             | crate::EffectRenderOp::GamutCompression { .. }
+            | crate::EffectRenderOp::GamutLimiter { .. }
             | crate::EffectRenderOp::HighlightRecovery { .. }
             | crate::EffectRenderOp::ColorCurves { .. }
             | crate::EffectRenderOp::HueSaturationLightness { .. }

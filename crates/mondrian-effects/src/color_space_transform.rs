@@ -284,7 +284,7 @@ const REFERENCE_NITS: f32 = 100.0;
 const DIFFUSE_WHITE_NITS: f32 = 203.0;
 const IDENTITY_TOLERANCE: f32 = 1.0e-6;
 
-type Matrix3 = [[f32; 3]; 3];
+pub(crate) type Matrix3 = [[f32; 3]; 3];
 
 /// Authored parameters of the colour space transform effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -665,7 +665,7 @@ impl std::hash::Hash for ColorSpaceTransformGrade {
 use std::hash::Hash;
 
 /// The primaries matrix from the space's RGB to XYZ, relative to its own white.
-fn space_rgb_to_xyz(space: ColorSpaceTransformSpace) -> Matrix3 {
+pub(crate) fn space_rgb_to_xyz(space: ColorSpaceTransformSpace) -> Matrix3 {
     match space {
         ColorSpaceTransformSpace::Rec709 | ColorSpaceTransformSpace::Srgb => [
             [0.412_390_8, 0.357_584_3, 0.180_480_8],
@@ -704,12 +704,12 @@ fn space_rgb_to_xyz(space: ColorSpaceTransformSpace) -> Matrix3 {
 }
 
 /// The primaries matrix from XYZ to the space's RGB, relative to its own white.
-fn space_xyz_to_rgb(space: ColorSpaceTransformSpace) -> Matrix3 {
+pub(crate) fn space_xyz_to_rgb(space: ColorSpaceTransformSpace) -> Matrix3 {
     matrix3_inverse(space_rgb_to_xyz(space))
 }
 
 /// The row-major product of two matrices.
-fn matrix3_mul(left: Matrix3, right: Matrix3) -> Matrix3 {
+pub(crate) fn matrix3_mul(left: Matrix3, right: Matrix3) -> Matrix3 {
     let mut product = [[0.0; 3]; 3];
     for (row, product_row) in product.iter_mut().enumerate() {
         for (column, value) in product_row.iter_mut().enumerate() {
@@ -722,7 +722,7 @@ fn matrix3_mul(left: Matrix3, right: Matrix3) -> Matrix3 {
 }
 
 /// The inverse of a matrix, or the identity when it is singular.
-fn matrix3_inverse(matrix: Matrix3) -> Matrix3 {
+pub(crate) fn matrix3_inverse(matrix: Matrix3) -> Matrix3 {
     let a = matrix[0][0];
     let b = matrix[0][1];
     let c = matrix[0][2];
@@ -771,7 +771,7 @@ const CAT02_INVERSE: Matrix3 = [
 ];
 
 /// The Von Kries adaptation between two white points, in XYZ.
-fn cat02_matrix(source: (f32, f32), target: (f32, f32)) -> Matrix3 {
+pub(crate) fn cat02_matrix(source: (f32, f32), target: (f32, f32)) -> Matrix3 {
     let source = cone_white(source);
     let target = cone_white(target);
     let mut ratio = Matrix3::default();
@@ -797,7 +797,7 @@ fn cone_white(white: (f32, f32)) -> [f32; 3] {
 }
 
 /// Decodes a transfer function to linear light.
-fn decode_transfer(value: f32, gamma: ColorSpaceTransformGamma) -> f32 {
+pub(crate) fn decode_transfer(value: f32, gamma: ColorSpaceTransformGamma) -> f32 {
     match gamma {
         ColorSpaceTransformGamma::Linear => value,
         ColorSpaceTransformGamma::Srgb => {
@@ -821,7 +821,7 @@ fn decode_transfer(value: f32, gamma: ColorSpaceTransformGamma) -> f32 {
 }
 
 /// Encodes linear light into a transfer function.
-fn encode_transfer(value: f32, gamma: ColorSpaceTransformGamma) -> f32 {
+pub(crate) fn encode_transfer(value: f32, gamma: ColorSpaceTransformGamma) -> f32 {
     match gamma {
         ColorSpaceTransformGamma::Linear => value,
         ColorSpaceTransformGamma::Srgb => {

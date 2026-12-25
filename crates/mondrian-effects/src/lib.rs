@@ -263,6 +263,7 @@ pub mod extension_sdk;
 pub mod extract;
 pub mod eyedropper_fill;
 pub mod fill;
+pub mod gamut_limiter;
 pub mod gamut_mapping;
 pub mod glow;
 pub mod gpu_pipeline;
@@ -779,6 +780,12 @@ pub use fill::{
     fill_frame_f32, FillControls, FillError, FillGrade, FILL_DEFAULT_ALL_MASKS, FILL_DEFAULT_COLOR,
     FILL_DEFAULT_FEATHER, FILL_DEFAULT_FILL_MASK, FILL_DEFAULT_OPACITY, FILL_MAX_ALL_MASKS,
     FILL_MAX_FEATHER, FILL_MAX_OPACITY,
+};
+pub use gamut_limiter::{
+    gamut_compression_uses_limiter_dialect, gamut_limiter_dialect, gamut_limiter_frame_f32,
+    gamut_limiter_grade_from_node, GamutLimiterDialect, GamutLimiterError, GamutLimiterGamma,
+    GamutLimiterGamut, GamutLimiterGrade, GamutLimiterParameters,
+    GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER, GAMUT_LIMITER_V2_PARAMETER_IDS,
 };
 pub use gamut_mapping::{GamutCompressionGrade, GamutMappingError, HighlightRecoveryGrade};
 pub use glow::{
@@ -1383,3 +1390,6 @@ mod gen09_circle_ellipse_v2_tests;
 
 #[cfg(test)]
 mod sty17_prism_blur_tests;
+
+#[cfg(test)]
+mod cmt08_gamut_limiter_tests;

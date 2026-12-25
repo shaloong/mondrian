@@ -811,6 +811,17 @@ pub enum EffectRenderOp {
     GamutCompression {
         grade: crate::GamutCompressionGrade,
     },
+    /// CMT-08 Gamut Limiter v2 additive dialect for `builtin.gamut_compression`:
+    /// a validated clean-room grade, CPU Float32 only.
+    ///
+    /// The legacy `GamutCompression { grade }` op above keeps its hash tag 16,
+    /// shape tag 17, old kernel and old pixels. This op takes hash/shape tag
+    /// 196. Its three effective menu selections are exactly the validated
+    /// grade; the legacy `amount` is inert and never part of the payload.
+    GamutLimiter {
+        /// Validated resolved menus: current gamut/gamma and limiting gamut.
+        grade: crate::GamutLimiterGrade,
+    },
     /// Scene-linear clipped-channel chroma reconstruction.
     HighlightRecovery {
         grade: crate::HighlightRecoveryGrade,
@@ -1838,6 +1849,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::GamutCompression { grade } => {
                 formatter.debug_struct("GamutCompression").field("grade", grade).finish()
             }
+            Self::GamutLimiter { grade } => {
+                formatter.debug_struct("GamutLimiter").field("grade", grade).finish()
+            }
             Self::HighlightRecovery { grade } => {
                 formatter.debug_struct("HighlightRecovery").field("grade", grade).finish()
             }
@@ -2704,6 +2718,15 @@ impl EffectRenderOp {
                 16u8.hash(state);
                 grade.amount().to_bits().hash(state);
                 grade.working_color_space().hash(state);
+            }
+            EffectRenderOp::GamutLimiter { grade } => {
+                // CMT-08 additive v2 tag 196, the next free pair after STY-17's
+                // 195. Only the three effective menu selections and the working
+                // space are hashed; the inert legacy `amount` is deliberately
+                // absent, and the resolved matrices are a deterministic function
+                // of those choices.
+                196u8.hash(state);
+                grade.hash_state(state);
             }
             EffectRenderOp::HighlightRecovery { grade } => {
                 17u8.hash(state);
@@ -3971,6 +3994,7 @@ impl EffectRenderOp {
             | EffectRenderOp::AscCdl { .. }
             | EffectRenderOp::GamutCompression { .. }
             | EffectRenderOp::HighlightRecovery { .. } => 1,
+            EffectRenderOp::GamutLimiter { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -5749,16 +5773,67 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             }
         }
         EffectType::GamutCompression => {
-            define_builtin_property(
+            // CMT-08 additive v2: the legacy amount row stays first and inert;
+            // three non-animatable menu rows follow in workbook order. The old
+            // amount-only bag is never backfilled and keeps the frozen schema
+            // built by `legacy_gamut_compression_properties`.
+            properties = legacy_gamut_compression_properties();
+            define_builtin_enum_property(
                 &mut properties,
                 &effect_type,
-                "amount",
-                "色域压缩",
-                "强度",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
+                "current_gamut",
+                "色域限制器",
+                "当前色域",
+                crate::GamutLimiterGamut::DEFAULT.as_key(),
+                crate::GamutLimiterGamut::ALL
+                    .into_iter()
+                    .map(|gamut| {
+                        let key = gamut.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            gamut.caption(),
+                            format!("builtin.gamut_compression.current_gamut.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "current_gamma",
+                "色域限制器",
+                "当前伽马",
+                crate::GamutLimiterGamma::DEFAULT.as_key(),
+                crate::GamutLimiterGamma::ALL
+                    .into_iter()
+                    .map(|gamma| {
+                        let key = gamma.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            gamma.caption(),
+                            format!("builtin.gamut_compression.current_gamma.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "limiting_gamut",
+                "色域限制器",
+                "限制色域到",
+                crate::GamutLimiterGamut::DEFAULT.as_key(),
+                crate::GamutLimiterGamut::ALL
+                    .into_iter()
+                    .map(|gamut| {
+                        let key = gamut.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            gamut.caption(),
+                            format!("builtin.gamut_compression.limiting_gamut.{key}"),
+                        )
+                    })
+                    .collect(),
             );
         }
         EffectType::HighlightRecovery => {
@@ -20861,6 +20936,28 @@ pub(crate) fn legacy_chromatic_aberration_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy Gamut Compression schema: the preserved amount-only dialect
+/// keeps exactly its original descriptor (group `色域压缩`, label `强度`, Float
+/// `0..=1`, default `1`, step `.01`, unitless). Old stored bags validate
+/// against this contract and are never backfilled with the three v2-exclusive
+/// IDs; a fresh bag exposes the additive v2 schema instead.
+pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
+    let effect_type = EffectType::GamutCompression;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "amount",
+        "色域压缩",
+        "强度",
+        PropertyValue::Float(1.0),
+        Some(0.0),
+        Some(1.0),
+        Some(0.01),
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -23542,17 +23639,40 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::GamutCompression => {
             let amount_id = builtin_parameter_id(effect_type, "amount");
             Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 1.0);
-                let grade = crate::GamutCompressionGrade::new(amount, context.working_color_space)
-                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                match crate::gamut_limiter::gamut_limiter_grade_from_node(
+                    effect,
+                    context.time,
+                    context.working_color_space,
+                ) {
+                    Ok(Some(grade)) => {
+                        // Fresh additive v2: a complete, validated bag always
+                        // emits the new op. No default menu selection is
+                        // treated as identity and the inert legacy amount is
+                        // never consulted.
+                        graph.append_unary(EffectRenderOp::GamutLimiter { grade });
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        // Frozen legacy amount-only dialect: unchanged path.
+                        let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 1.0);
+                        let grade =
+                            crate::GamutCompressionGrade::new(amount, context.working_color_space)
+                                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                                    effect_key: effect.effect_type.key(),
+                                    effect_id: effect.id,
+                                    reason: error.to_string(),
+                                })?;
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::GamutCompression { grade });
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
                         reason: error.to_string(),
-                    })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::GamutCompression { grade });
+                    }),
                 }
-                Ok(())
             }))
         }
         EffectType::HighlightRecovery => {
@@ -36676,6 +36796,10 @@ mod tests {
     fn gamut_and_highlight_effects_animate_serialize_and_execute_float32() {
         let mut gamut =
             instantiate_effect_node(EffectType::GamutCompression).expect("gamut definition");
+        // CMT-08 makes the fresh Gamut Compression definition the additive v2
+        // limiter, where `amount` is inert. This test retains the frozen legacy
+        // amount-only dialect by binding its original one-property bag.
+        gamut.properties = crate::effect::legacy_gamut_compression_properties();
         let amount_path = EffectType::GamutCompression.property_path("amount");
         gamut
             .apply_property_mutation(PropertyMutation::SetKeyframe {

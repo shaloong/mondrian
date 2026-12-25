@@ -6268,15 +6268,42 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
     assert_eq!(models.inspector.effects.len(), 2);
     let gamut = &models.inspector.effects[0];
     assert_eq!(gamut.label, "色域压缩");
+    // CMT-08 fresh additive v2: the inert legacy amount row is hidden and the
+    // three non-animatable menus replace it under the new 色域限制器 group.
     assert_eq!(
         gamut
             .properties
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        ["强度"]
+        ["当前色域", "当前伽马", "限制色域到"]
     );
-    assert!(gamut.properties[0].is_animatable);
+    assert!(gamut
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("色域限制器")));
+    assert!(gamut.properties.iter().all(|property| !property.is_animatable));
+    assert!(gamut
+        .properties
+        .iter()
+        .all(|property| property.value == PropertyValue::Enum("timeline".to_owned())));
+    assert_eq!(
+        gamut
+            .properties
+            .iter()
+            .map(|property| property.enum_labels.len())
+            .collect::<Vec<_>>(),
+        [8, 7, 8]
+    );
+    assert_eq!(gamut.properties[0].enum_labels["timeline"], "使用时间线");
+    assert_eq!(gamut.properties[0].enum_labels["aces_ap0"], "ACES AP0");
+    assert_eq!(gamut.properties[1].enum_labels["timeline"], "使用时间线");
+    assert_eq!(gamut.properties[1].enum_labels["gamma_2_2"], "Gamma 2.2");
+    assert_eq!(gamut.properties[2].enum_labels["p3d65"], "P3 D65");
+    assert!(
+        gamut.properties.iter().all(|property| property.label != "强度"),
+        "fresh v2 must hide the inert legacy amount row"
+    );
 
     let highlight = &models.inspector.effects[1];
     assert_eq!(highlight.label, "高光恢复");
@@ -6291,6 +6318,101 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
     assert!(highlight.properties.iter().all(|property| {
         property.is_animatable && matches!(property.value, PropertyValue::Float(_))
     }));
+
+    // Reopen the stored node as the frozen legacy amount-only dialect: the
+    // Inspector shows only the old animated amount row under 色域压缩.
+    let effect_id = gamut.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Gamut Compression");
+    for parameter in ["current_gamut", "current_gamma", "limiting_gamut"] {
+        let expected =
+            EffectType::GamutCompression.parameter_id(parameter).expect("v2 parameter id");
+        let stored_path = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .expect("stored v2 path");
+        assert!(
+            effect.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    effect
+        .set_static_value_by_parameter(
+            &EffectType::GamutCompression
+                .parameter_id("amount")
+                .expect("amount parameter id"),
+            PropertyValue::Float(0.5),
+        )
+        .expect("legacy amount");
+    let legacy_models = AppUiPanelModels::from_app_state(&state);
+    let legacy = &legacy_models.inspector.effects[0];
+    assert_eq!(
+        legacy
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        ["强度"]
+    );
+    assert_eq!(
+        legacy.properties[0].group_label.as_deref(),
+        Some("色域压缩")
+    );
+    assert_eq!(legacy.properties[0].value, PropertyValue::Float(0.5));
+    assert!(legacy.properties[0].is_animatable);
+
+    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
+    // Inspector: removing one menu must not reveal the editable legacy row.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::GamutCompression },
+        ))
+        .expect("add second Gamut Compression");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 3);
+    let second_id = models.inspector.effects[2].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Gamut Compression");
+    let expected = EffectType::GamutCompression
+        .parameter_id("current_gamma")
+        .expect("current_gamma parameter id");
+    let gamma_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored current_gamma path");
+    assert!(second.properties.remove_property(&gamma_path).is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[2];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["当前色域", "限制色域到"]);
+    assert!(
+        !labels.contains(&"强度"),
+        "malformed v2 must not reveal the legacy amount row"
+    );
 }
 
 #[test]

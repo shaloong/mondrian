@@ -188,6 +188,12 @@ pub(crate) fn apply_render_op(
         EffectRenderOp::GamutCompression { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
+        EffectRenderOp::GamutLimiter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "gamut_limiter",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::HighlightRecovery { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
@@ -1813,6 +1819,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Emboss { .. } => 1,
         EffectRenderOp::Sharpen { .. } => 2,
         EffectRenderOp::ChromaticAberration { .. } | EffectRenderOp::Custom { .. } => 1,
+        // Gamut Limiter v2 is a pure point kernel with no frame-owned scratch.
+        EffectRenderOp::GamutLimiter { .. } => 0,
         EffectRenderOp::ColorAdjust { .. }
         | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
@@ -2414,6 +2422,10 @@ fn apply_render_op_f32_region_impl<E>(
             Ok(true)
         }
         EffectRenderOp::GamutCompression { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::GamutLimiter { grade } => {
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }

@@ -482,6 +482,9 @@ pub(crate) fn validate_effect_schema_in_project(
         } else if effect.effect_type == crate::EffectType::ChromaticAberration {
             crate::prism_blur::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::GamutCompression {
+            crate::gamut_limiter::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -1125,6 +1128,122 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::GamutCompression {
+        // CMT-08 additive v2 on the legacy builtin: a bag with any of the three
+        // v2-exclusive keys must carry exactly the complete fresh bag; a bag
+        // with none of them must carry exactly the frozen legacy amount
+        // descriptor. Partial, mixed and non-canonical bags fail closed; old
+        // bags are never backfilled and old `amount` is inert in v2.
+        let dialect = crate::gamut_limiter::gamut_limiter_dialect(effect).map_err(|error| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            }
+        })?;
+        if dialect == crate::GamutLimiterDialect::Limiter {
+            let missing = expected
+                .keys()
+                .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            let unexpected = actual
+                .keys()
+                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() || !unexpected.is_empty() {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "Gamut Limiter v2 must carry exactly the four fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                    ),
+                });
+            }
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            crate::gamut_limiter::gamut_limiter_grade_from_node(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
+                mondrian_core::WorkingColorSpace::LinearRec709,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            return Ok(());
+        }
+        // Frozen legacy bags keep exactly the old amount descriptor and are
+        // validated against the frozen contract, never the fresh v2 schema.
+        let legacy = crate::effect::legacy_gamut_compression_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let missing = expected_legacy
+            .keys()
+            .filter(|parameter_id| !actual.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        let unexpected = actual
+            .keys()
+            .filter(|parameter_id| !expected_legacy.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() || !unexpected.is_empty() {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!(
+                    "legacy Gamut Compression must carry exactly the one legacy amount parameter; missing: {missing:?}; unexpected: {unexpected:?}"
+                ),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "unexpected legacy Gamut Compression parameter schema `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Gamut Compression parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -1513,6 +1632,7 @@ fn evaluate_instance_into_builder(
                     | crate::EffectType::LumaKey
                     | crate::EffectType::ChromaKey
                     | crate::EffectType::WhiteBalance
+                    | crate::EffectType::GamutCompression
             ) {
                 staged.dialect_execution_contract_since(checkpoint, contract)
             } else {

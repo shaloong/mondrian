@@ -3369,6 +3369,16 @@ impl InspectorPanelModel {
                             && mondrian_effects::prism_blur::chromatic_aberration_uses_prism_dialect(
                                 effect,
                             );
+                        // CMT-08 additive v2 on the legacy Gamut Compression
+                        // builtin: the fresh bag hides the inert legacy `amount`
+                        // row behind the three menu rows, the legacy bag keeps
+                        // only `amount`, and a malformed bag carrying any v2
+                        // key stays v2 (never shown as editable legacy).
+                        let gamut_limiter_controlled = effect.effect_type
+                            == EffectType::GamutCompression
+                            && mondrian_effects::gamut_limiter::gamut_compression_uses_limiter_dialect(
+                                effect,
+                            );
                         let mut properties = effect.properties.iter().collect::<Vec<_>>();
                         properties.sort_by(|(left_path, left), (right_path, right)| {
                             left.descriptor
@@ -3423,6 +3433,21 @@ impl InspectorPanelModel {
                                         | "aberration_strength"
                                         | "vignette_size"
                                         | "vignette_sharpness" => prism_controlled,
+                                        _ => true,
+                                    };
+                                    if !belongs {
+                                        return false;
+                                    }
+                                }
+                                if effect.effect_type == EffectType::GamutCompression {
+                                    let parameter = property.descriptor.parameter_id();
+                                    let name =
+                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
+                                    let belongs = match name {
+                                        "amount" => !gamut_limiter_controlled,
+                                        "current_gamut" | "current_gamma" | "limiting_gamut" => {
+                                            gamut_limiter_controlled
+                                        }
                                         _ => true,
                                     };
                                     if !belongs {

@@ -542,6 +542,7 @@ impl Localizer {
             || address.starts_with("builtin.lut_3d.")
             || address.starts_with("builtin.basic_correction.")
             || address.starts_with("builtin.deflicker.")
+            || address.starts_with("builtin.gamut_compression.")
             || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
@@ -805,6 +806,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "翻转" => Some("parameter-group-flip"),
         "自然饱和度" => Some("parameter-group-vibrance"),
         "色域压缩" => Some("parameter-group-gamut-compression"),
+        "色域限制器" => Some("parameter-group-gamut-limiter"),
         "色差" => Some("parameter-group-chromatic-aberration"),
         "棱镜模糊" => Some("parameter-group-prism-blur"),
         "输入相位" => Some("parameter-group-colorama-input-phase"),
@@ -3501,6 +3503,241 @@ mod tests {
                 catalog.contains("inspector-channel-matrix-cell-name = "),
                 "{locale} catalog lost the parameterized cell name"
             );
+        }
+    }
+
+    #[test]
+    fn cmt08_gamut_limiter_localization_covers_labels_options_group_and_legacy_copy() {
+        use std::collections::BTreeSet;
+
+        use mondrian_core::automation::PropertyValue;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        let effect_type = mondrian_effects::EffectType::GamutCompression;
+        let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+            .expect("Gamut Compression definition");
+        assert_eq!(
+            effect.properties.iter().count(),
+            4,
+            "fresh Gamut Compression carries the legacy amount plus the three CMT-08 menus"
+        );
+
+        // Three non-animatable menu rows with 8/7/8 options, all defaulting to
+        // the bounded `timeline` key. The old amount stays stored and inert.
+        assert_eq!(
+            effect
+                .properties
+                .property(&effect_type.property_path("amount"))
+                .expect("legacy amount row")
+                .descriptor
+                .parameter_id()
+                .as_str(),
+            "mondrian.effect.builtin.gamut_compression.amount"
+        );
+        for (parameter, option_count, default_key) in [
+            ("current_gamut", 8usize, "timeline"),
+            ("current_gamma", 7, "timeline"),
+            ("limiting_gamut", 8, "timeline"),
+        ] {
+            let row = effect
+                .properties
+                .property(&effect_type.property_path(parameter))
+                .expect("fresh menu row");
+            let schema = &row.descriptor.schema;
+            assert_eq!(
+                schema.parameter_id.as_str(),
+                format!("mondrian.effect.builtin.gamut_compression.{parameter}")
+            );
+            assert_eq!(
+                schema.default_value,
+                PropertyValue::Enum(default_key.to_owned())
+            );
+            assert!(
+                !schema.is_animatable,
+                "{parameter} must be a non-animatable menu"
+            );
+            assert_eq!(
+                schema.enum_options.len(),
+                option_count,
+                "{parameter} option count"
+            );
+            for option in &schema.enum_options {
+                let message = format!("parameter-{}", option.message_id.replace(['.', '_'], "-"));
+                assert!(
+                    zh.requested.get_message(&message).is_some()
+                        && en.requested.get_message(&message).is_some()
+                        && pseudo.requested.get_message(&message).is_some(),
+                    "missing Gamut Limiter option copy {message}"
+                );
+            }
+        }
+
+        // Fresh labels use the existing builtin address allowlist and both
+        // catalogs resolve each of the three new label keys.
+        for (parameter, zh_label, en_label) in [
+            ("current_gamut", "当前色域", "Current Gamut"),
+            ("current_gamma", "当前伽马", "Current Gamma"),
+            ("limiting_gamut", "限制色域到", "Limit Gamut to"),
+        ] {
+            let address = format!("mondrian.effect.builtin.gamut_compression.{parameter}.label");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{parameter} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{parameter} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "Pseudo {message}"
+            );
+        }
+
+        // Every one of the 23 option keys resolves through the builtin
+        // `builtin.gamut_compression.` allowlist, not through its raw key.
+        let gamut_options = [
+            ("timeline", "使用时间线", "Use timeline"),
+            ("rec709", "Rec.709", "Rec.709"),
+            ("srgb", "sRGB", "sRGB"),
+            ("p3d65", "P3 D65", "P3 D65"),
+            ("p3dci", "P3 DCI", "P3 DCI"),
+            ("rec2020", "Rec.2020", "Rec.2020"),
+            ("aces_ap1", "ACES AP1", "ACES AP1"),
+            ("aces_ap0", "ACES AP0", "ACES AP0"),
+        ];
+        let gamma_options = [
+            ("timeline", "使用时间线", "Use timeline"),
+            ("linear", "线性", "Linear"),
+            ("srgb", "sRGB", "sRGB"),
+            ("rec709", "Rec.709", "Rec.709"),
+            ("gamma_2_2", "Gamma 2.2", "Gamma 2.2"),
+            ("gamma_2_4", "Gamma 2.4", "Gamma 2.4"),
+            ("gamma_2_6", "Gamma 2.6", "Gamma 2.6"),
+        ];
+        let mut option_keys = BTreeSet::new();
+        for parameter in ["current_gamut", "limiting_gamut"] {
+            for (key, zh_label, en_label) in gamut_options {
+                let address = format!("builtin.gamut_compression.{parameter}.{key}");
+                assert_eq!(
+                    zh.parameter_text(&address, "missing"),
+                    zh_label,
+                    "{address} zh"
+                );
+                assert_eq!(
+                    en.parameter_text(&address, "missing"),
+                    en_label,
+                    "{address} en"
+                );
+                option_keys.insert(format!("parameter-{}", address.replace(['.', '_'], "-")));
+            }
+        }
+        for (key, zh_label, en_label) in gamma_options {
+            let address = format!("builtin.gamut_compression.current_gamma.{key}");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            option_keys.insert(format!("parameter-{}", address.replace(['.', '_'], "-")));
+        }
+        assert_eq!(option_keys.len(), 23, "8 + 7 + 8 option copy addresses");
+
+        // The new group heading maps and localizes; the legacy 色域压缩 group
+        // and the old 强度 label stay registered for amount-only nodes.
+        assert_eq!(
+            builtin_parameter_group_message_id("色域限制器"),
+            Some("parameter-group-gamut-limiter")
+        );
+        assert_eq!(
+            builtin_parameter_group_message_id("色域压缩"),
+            Some("parameter-group-gamut-compression")
+        );
+        assert_eq!(zh.text("parameter-group-gamut-limiter"), "色域限制器");
+        assert_eq!(en.text("parameter-group-gamut-limiter"), "Gamut Limiter");
+        assert_eq!(
+            zh.parameter_group_text(
+                "mondrian.effect.builtin.gamut_compression.current_gamut",
+                "色域限制器",
+            ),
+            "色域限制器"
+        );
+        assert_eq!(
+            en.parameter_group_text(
+                "mondrian.effect.builtin.gamut_compression.current_gamut",
+                "色域限制器",
+            ),
+            "Gamut Limiter"
+        );
+        assert_eq!(
+            zh.parameter_text(
+                "mondrian.effect.builtin.gamut_compression.amount.label",
+                "missing"
+            ),
+            "强度"
+        );
+        assert_eq!(
+            en.parameter_text(
+                "mondrian.effect.builtin.gamut_compression.amount.label",
+                "missing"
+            ),
+            "Amount"
+        );
+        assert_eq!(
+            zh.parameter_group_text(
+                "mondrian.effect.builtin.gamut_compression.amount",
+                "色域压缩"
+            ),
+            "色域压缩"
+        );
+        assert_eq!(
+            en.parameter_group_text(
+                "mondrian.effect.builtin.gamut_compression.amount",
+                "色域压缩"
+            ),
+            "Gamut compression"
+        );
+
+        // Both catalogs carry the 27 new CMT-08 keys and retain the legacy copy.
+        let mut new_keys = BTreeSet::new();
+        new_keys.insert("parameter-group-gamut-limiter".to_owned());
+        for parameter in ["current_gamut", "current_gamma", "limiting_gamut"] {
+            new_keys.insert(format!(
+                "parameter-mondrian-effect-builtin-gamut-compression-{}-label",
+                parameter.replace('_', "-")
+            ));
+        }
+        new_keys.extend(option_keys.iter().cloned());
+        assert_eq!(new_keys.len(), 27, "3 labels + 23 options + 1 group");
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            for key in &new_keys {
+                assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
+            }
+            for legacy in [
+                "parameter-group-gamut-compression",
+                "parameter-mondrian-effect-builtin-gamut-compression-amount-label",
+                "effect-gamut-compression",
+            ] {
+                assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
+            }
         }
     }
 }

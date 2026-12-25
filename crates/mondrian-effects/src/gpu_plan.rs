@@ -1160,6 +1160,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::HdrGrading { .. } => "hdr_grading",
         EffectRenderOp::AscCdl { .. } => "asc_cdl",
         EffectRenderOp::GamutCompression { .. } => "gamut_compression",
+        // CMT-08 Gamut Limiter v2 is CPU-only: there is no
+        // `EffectGpuPointOp::GamutLimiter` variant and no spatial pass. Lowering
+        // reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::GamutLimiter { .. } => "gamut_limiter",
         EffectRenderOp::HighlightRecovery { .. } => "highlight_recovery",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",

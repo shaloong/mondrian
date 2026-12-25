@@ -5668,6 +5668,34 @@ parameter-mondrian-effect-builtin-chromatic-aberration-aberration-strength-label
 parameter-mondrian-effect-builtin-chromatic-aberration-vignette-size-label = Vignette Size
 parameter-mondrian-effect-builtin-chromatic-aberration-vignette-sharpness-label = Vignette Sharpness
 
+parameter-group-gamut-limiter = Gamut Limiter
+parameter-mondrian-effect-builtin-gamut-compression-current-gamut-label = Current Gamut
+parameter-mondrian-effect-builtin-gamut-compression-current-gamma-label = Current Gamma
+parameter-mondrian-effect-builtin-gamut-compression-limiting-gamut-label = Limit Gamut to
+parameter-builtin-gamut-compression-current-gamut-timeline = Use timeline
+parameter-builtin-gamut-compression-current-gamut-rec709 = Rec.709
+parameter-builtin-gamut-compression-current-gamut-srgb = sRGB
+parameter-builtin-gamut-compression-current-gamut-p3d65 = P3 D65
+parameter-builtin-gamut-compression-current-gamut-p3dci = P3 DCI
+parameter-builtin-gamut-compression-current-gamut-rec2020 = Rec.2020
+parameter-builtin-gamut-compression-current-gamut-aces-ap1 = ACES AP1
+parameter-builtin-gamut-compression-current-gamut-aces-ap0 = ACES AP0
+parameter-builtin-gamut-compression-current-gamma-timeline = Use timeline
+parameter-builtin-gamut-compression-current-gamma-linear = Linear
+parameter-builtin-gamut-compression-current-gamma-srgb = sRGB
+parameter-builtin-gamut-compression-current-gamma-rec709 = Rec.709
+parameter-builtin-gamut-compression-current-gamma-gamma-2-2 = Gamma 2.2
+parameter-builtin-gamut-compression-current-gamma-gamma-2-4 = Gamma 2.4
+parameter-builtin-gamut-compression-current-gamma-gamma-2-6 = Gamma 2.6
+parameter-builtin-gamut-compression-limiting-gamut-timeline = Use timeline
+parameter-builtin-gamut-compression-limiting-gamut-rec709 = Rec.709
+parameter-builtin-gamut-compression-limiting-gamut-srgb = sRGB
+parameter-builtin-gamut-compression-limiting-gamut-p3d65 = P3 D65
+parameter-builtin-gamut-compression-limiting-gamut-p3dci = P3 DCI
+parameter-builtin-gamut-compression-limiting-gamut-rec2020 = Rec.2020
+parameter-builtin-gamut-compression-limiting-gamut-aces-ap1 = ACES AP1
+parameter-builtin-gamut-compression-limiting-gamut-aces-ap0 = ACES AP0
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (seconds)
