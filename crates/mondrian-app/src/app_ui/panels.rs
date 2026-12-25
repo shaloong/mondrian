@@ -20,7 +20,7 @@ use mondrian_core::automation::{
     QualifierSampleSet, MAX_QUALIFIER_SAMPLES,
 };
 use mondrian_core::display_labels::{color_space_label, frame_rate_label};
-use mondrian_core::effect_data::EffectType;
+use mondrian_core::effect_data::{EffectNode, EffectType};
 use mondrian_core::mask_data::{
     MaskParticipation, MaskTrackingDirection, MaskTrackingModel, MaskTrackingSettings,
 };
@@ -2748,6 +2748,8 @@ pub struct InspectorEffectModel {
     pub legacy_vignette: bool,
     /// Per-property editor values, one per row in the PropertyBag.
     pub properties: Vec<InspectorEffectPropertyModel>,
+    /// CMT-13 dedicated 3×4 Color Matrix projection for a complete Channel Mixer.
+    pub(crate) channel_matrix: Option<crate::app_ui::channel_matrix::InspectorChannelMatrixModel>,
 }
 
 /// Compact Inspector projection of the selected Clip's grading hierarchy.
@@ -2938,6 +2940,53 @@ fn inspector_effect_property_model(
             current_keyframe_id: property.keyframe_at(author_time).map(|key| key.id),
         });
     model
+}
+
+/// Project the dedicated CMT-13 3×4 Color Matrix from a Channel Mixer snapshot.
+///
+/// This is fail-closed: all twelve weights must resolve uniquely by
+/// definition-stable parameter identity to finite Float cells with finite hard
+/// ranges. A missing, ambiguous, or mistyped weight hides the table while the
+/// existing scalar Inspector rows remain untouched.
+fn project_channel_matrix(
+    effect: &EffectNode,
+    properties: &[InspectorEffectPropertyModel],
+) -> Option<crate::app_ui::channel_matrix::InspectorChannelMatrixModel> {
+    use crate::app_ui::channel_matrix::{InspectorChannelMatrixCell, InspectorChannelMatrixModel};
+
+    if effect.effect_type != EffectType::ChannelMixer {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(12);
+    let mut can_reset_identity = false;
+    for key in crate::app::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS {
+        let parameter_id = effect.effect_type.parameter_id(key).ok()?;
+        let stable_address = effect.properties.unique_address_for_parameter_id(&parameter_id)?;
+        let mut matches = properties.iter().filter(|property| property.address == stable_address);
+        let property = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let PropertyValue::Float(value) = &property.value else {
+            return None;
+        };
+        let hard_min = property.hard_min.filter(|value| value.is_finite())?;
+        let hard_max = property.hard_max.filter(|value| value.is_finite())?;
+        if hard_min > hard_max {
+            return None;
+        }
+        can_reset_identity |= property.can_reset;
+        cells.push(InspectorChannelMatrixCell {
+            address: property.address.clone(),
+            value: *value,
+            hard_min,
+            hard_max,
+            step: property.step.filter(|step| step.is_finite() && *step > 0.0),
+            decimals: property_panels::numeric_decimals(property.step, *value),
+        });
+    }
+    let cells: [InspectorChannelMatrixCell; 12] = cells.try_into().ok()?;
+    Some(InspectorChannelMatrixModel { cells, can_reset_identity })
 }
 
 fn inspector_grade_hierarchy_model(
@@ -3293,30 +3342,8 @@ impl InspectorPanelModel {
             effects: clip
                 .effects
                 .iter()
-                .map(|effect| InspectorEffectModel {
-                    native_author_view: matches!(effect.effect_type, EffectType::External(_))
-                        .then(|| {
-                            state.native_visual_author_view(sequence.id, clip.id, effect.id).ok()
-                        })
-                        .flatten(),
-                    native_gui_controller: None,
-                    effect_id: effect.id,
-                    stabilization_status: (effect.effect_type == EffectType::Stabilizer).then(
-                        || {
-                            state.clip_stabilization_status(
-                                clip.id,
-                                effect.id,
-                            mondrian_effects::stabilization::StabilizationRecord::has_saved_analysis(effect),
-                            )
-                        },
-                    ),
-                    can_analyze_stabilization: clip.media_asset_id().is_some()
-                        && state.can_analyze_clip_stabilization(),
-                    label: localized_effect_name(&effect.effect_type, Some(localizer)),
-                    enabled: effect.is_enabled,
-                    legacy_vignette: effect.effect_type == EffectType::Vignette
-                        && !mondrian_effects::vignette::vignette_is_controlled(effect),
-                    properties: {
+                .map(|effect| {
+                    let properties: Vec<InspectorEffectPropertyModel> = {
                         let collage_grid =
                             (effect.effect_type == EffectType::VideoCollage).then(|| {
                                 ["columns", "rows"].map(|key| {
@@ -3430,7 +3457,36 @@ impl InspectorPanelModel {
                                 model
                             })
                             .collect()
-                    },
+                    };
+                    let channel_matrix = (effect.effect_type == EffectType::ChannelMixer)
+                        .then(|| project_channel_matrix(effect, &properties))
+                        .flatten();
+                    InspectorEffectModel {
+                        native_author_view: matches!(effect.effect_type, EffectType::External(_))
+                            .then(|| {
+                                state.native_visual_author_view(sequence.id, clip.id, effect.id).ok()
+                            })
+                            .flatten(),
+                        native_gui_controller: None,
+                        effect_id: effect.id,
+                        stabilization_status: (effect.effect_type == EffectType::Stabilizer).then(
+                            || {
+                                state.clip_stabilization_status(
+                                    clip.id,
+                                    effect.id,
+                                mondrian_effects::stabilization::StabilizationRecord::has_saved_analysis(effect),
+                                )
+                            },
+                        ),
+                        can_analyze_stabilization: clip.media_asset_id().is_some()
+                            && state.can_analyze_clip_stabilization(),
+                        label: localized_effect_name(&effect.effect_type, Some(localizer)),
+                        enabled: effect.is_enabled,
+                        legacy_vignette: effect.effect_type == EffectType::Vignette
+                            && !mondrian_effects::vignette::vignette_is_controlled(effect),
+                        properties,
+                        channel_matrix,
+                    }
                 })
                 .collect(),
             grade: inspector_grade_hierarchy_model(state, sequence, clip),

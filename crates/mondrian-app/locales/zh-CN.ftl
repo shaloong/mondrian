@@ -2619,6 +2619,21 @@ parameter-mondrian-effect-builtin-channel-mixer-red-constant-label = 红 - 常�
 parameter-mondrian-effect-builtin-channel-mixer-red-green-label = 红 - 绿
 parameter-mondrian-effect-builtin-channel-mixer-red-red-label = 红 - 红
 
+## Color Matrix table (app-only CMT-13 view over the twelve Channel Mixer weights)
+inspector-channel-matrix-title = 矩阵表（%）
+inspector-channel-matrix-help = 以百分比编辑正向 3×3 矩阵和偏移。勾选「反向矩阵」时按逆仿射执行，本表仍显示正向系数。
+inspector-channel-matrix-column-red = 红
+inspector-channel-matrix-column-green = 绿
+inspector-channel-matrix-column-blue = 蓝
+inspector-channel-matrix-column-offset = 偏移
+inspector-channel-matrix-row-red = 红输出
+inspector-channel-matrix-row-green = 绿输出
+inspector-channel-matrix-row-blue = 蓝输出
+inspector-channel-matrix-cell-name = { $row }：{ $column }
+inspector-channel-matrix-actions = 矩阵操作
+inspector-channel-matrix-reset-identity = 重置为恒等矩阵
+inspector-channel-matrix-reset-help = 将十二个权重恢复为默认恒等值并清除其动画；不改变单色与反向。
+
 ## Unsharp Mask 钝化蒙版
 effect-unsharp-mask = 钝化蒙版
 parameter-group-unsharp-mask = 钝化蒙版

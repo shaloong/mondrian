@@ -169,6 +169,7 @@ enum PropertyRowHeight {
 pub struct PropertyRow {
     label: Label,
     control: Box<dyn Widget>,
+    full_width: bool,
     tooltip: Option<String>,
     tooltip_visible: bool,
     height: PropertyRowHeight,
@@ -187,6 +188,7 @@ impl PropertyRow {
                 .with_font_size(visual.row_label_font_size)
                 .with_padding(0.0, 0.0),
             control,
+            full_width: false,
             tooltip: None,
             tooltip_visible: false,
             height: PropertyRowHeight::Default,
@@ -194,6 +196,16 @@ impl PropertyRow {
             control_bounds: Rect::ZERO,
             label_position: Point::ZERO,
         }
+    }
+
+    /// Create an unlabeled row whose control uses the full panel content width.
+    ///
+    /// Full-width rows skip the label lane while preserving standard row
+    /// spacing, clipping, tooltip, and content-height behavior.
+    pub fn full_width(control: Box<dyn Widget>) -> Self {
+        let mut row = Self::new("", control);
+        row.full_width = true;
+        row
     }
 
     /// Set an explicit row height for taller controls.
@@ -249,7 +261,15 @@ impl PropertyRow {
             PropertyRowHeight::Fixed(height) => height,
             PropertyRowHeight::Content => f32::MAX,
         };
-        let measured = self.control.measure(form.control_constraint(bounds, limit));
+        let constraint = if self.full_width {
+            LayoutConstraint {
+                min: Size::ZERO,
+                max: Size::new(bounds.width, limit),
+            }
+        } else {
+            form.control_constraint(bounds, limit)
+        };
+        let measured = self.control.measure(constraint);
         let height = match self.height {
             PropertyRowHeight::Content => measured.height.max(fallback),
             _ => limit,
@@ -547,7 +567,17 @@ impl Widget for PropertyPanel {
             .sections
             .iter()
             .flat_map(|section| section.rows.iter())
-            .map(|row| row.height(self.options.row_height, control_constraint))
+            .map(|row| {
+                let constraint = if row.full_width {
+                    LayoutConstraint {
+                        min: Size::ZERO,
+                        max: Size::new(content.width, f32::MAX),
+                    }
+                } else {
+                    control_constraint
+                };
+                row.height(self.options.row_height, constraint)
+            })
             .sum();
         let section_headers =
             self.sections.iter().filter(|section| !section.title().is_empty()).count();
@@ -648,18 +678,25 @@ impl Widget for PropertyPanel {
             for row in &mut section.rows {
                 let (row_h, measured) =
                     row.measure_control(&form_layout, content, self.options.row_height);
-                let rects = form_layout.row_rects(
-                    content,
-                    y,
-                    row_h,
-                    self.options.row_height,
-                    measured.height,
-                );
-                row.bounds = rects.row;
-                row.control_bounds = rects.control;
-                row.label_position = rects.label.min();
-                row.label.layout(rects.label);
-                row.control.layout(rects.control);
+                if row.full_width {
+                    row.bounds = Rect::new(content.x, y, content.width, row_h);
+                    row.control_bounds = row.bounds;
+                    row.label_position = Point::ZERO;
+                    row.control.layout(row.control_bounds);
+                } else {
+                    let rects = form_layout.row_rects(
+                        content,
+                        y,
+                        row_h,
+                        self.options.row_height,
+                        measured.height,
+                    );
+                    row.bounds = rects.row;
+                    row.control_bounds = rects.control;
+                    row.label_position = rects.label.min();
+                    row.label.layout(rects.label);
+                    row.control.layout(rects.control);
+                }
                 y += row_h;
             }
             section.bounds = Rect::new(
@@ -753,7 +790,9 @@ impl Widget for PropertyPanel {
             }
             for row in &section.rows {
                 ctx.push_clip(row.bounds);
-                row.label.paint(ctx);
+                if !row.full_width {
+                    row.label.paint(ctx);
+                }
                 ctx.push_clip(row.control_bounds);
                 row.control.paint(ctx);
                 ctx.pop_clip();
@@ -870,6 +909,48 @@ mod tests {
         fn measure(&self, constraint: LayoutConstraint) -> Size {
             self.seen.borrow_mut().push(constraint);
             constraint.constrain(Size::new(80.0, 24.0))
+        }
+
+        fn layout(&mut self, bounds: Rect) {
+            self.bounds = bounds;
+        }
+
+        fn event(&mut self, _event: &UiEvent, _ctx: &mut EventContext) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn paint(&self, _ctx: &mut PaintContext) {}
+
+        fn hit_test(&self, point: Point) -> bool {
+            self.bounds.contains(point)
+        }
+    }
+
+    struct WidthAwareProbeWidget {
+        id: WidgetId,
+        seen: Rc<RefCell<Vec<LayoutConstraint>>>,
+        bounds: Rect,
+    }
+
+    impl WidthAwareProbeWidget {
+        fn new(seen: Rc<RefCell<Vec<LayoutConstraint>>>) -> Self {
+            Self { id: WidgetId::new(), seen, bounds: Rect::ZERO }
+        }
+    }
+
+    impl Widget for WidthAwareProbeWidget {
+        fn id(&self) -> WidgetId {
+            self.id
+        }
+
+        fn measure(&self, constraint: LayoutConstraint) -> Size {
+            self.seen.borrow_mut().push(constraint);
+            let height = if constraint.max.width >= 220.0 {
+                48.0
+            } else {
+                24.0
+            };
+            constraint.constrain(Size::new(48.0, height))
         }
 
         fn layout(&mut self, bounds: Rect) {
@@ -1253,6 +1334,100 @@ mod tests {
             &[LayoutConstraint { min: Size::ZERO, max: Size::new(182.0, 30.0) }]
         );
         assert_eq!(panel.sections[0].rows[0].control_bounds.width, 182.0);
+    }
+
+    #[test]
+    fn full_width_row_spans_content_and_skips_label_lane() {
+        let handled = Rc::new(Cell::new(false));
+        let mut panel = PropertyPanel::new("Inspector").with_section(
+            PropertySection::new("Matrix")
+                .with_row(PropertyRow::full_width(Box::new(ProbeWidget::new(
+                    Rc::clone(&handled),
+                ))))
+                .with_row(PropertyRow::new(
+                    "Next",
+                    Box::new(ProbeWidget::new(Rc::clone(&handled))),
+                )),
+        );
+        panel.layout(Rect::new(10.0, 20.0, 300.0, 200.0));
+        let content = panel.content_rect();
+        let rows = &panel.sections[0].rows;
+        let full = &rows[0];
+        let next = &rows[1];
+
+        assert_eq!(full.control_bounds.x, content.x);
+        assert_eq!(full.control_bounds.width, content.width);
+        assert_eq!(full.bounds, full.control_bounds);
+        assert_eq!(full.label(), "");
+        assert_eq!(full.label_position, Point::ZERO);
+        assert!(
+            next.bounds.y >= full.bounds.y + full.bounds.height,
+            "following labeled row must start below the full-width row"
+        );
+        assert_eq!(
+            next.control_bounds.x,
+            content.x + panel.options.label_width + panel.options.control_gap
+        );
+        assert_eq!(panel.child_count(), 2);
+
+        let mut encoder = RecordingEncoder::default();
+        let theme = ThemePreset::Dark.build();
+        let mut ctx = PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: Rect::new(0.0, 0.0, 320.0, 220.0),
+        };
+        panel.paint(&mut ctx);
+        assert_eq!(
+            encoder.clips.iter().filter(|clip| **clip == full.bounds).count(),
+            2
+        );
+        assert!(!encoder.texts.iter().any(String::is_empty));
+        assert!(encoder.texts.contains(&"Next".to_string()));
+        assert_eq!(encoder.clip_pops, encoder.clips.len());
+    }
+
+    #[test]
+    fn full_width_content_row_measures_full_width_and_keeps_following_row_below() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut panel = PropertyPanel::new("Inspector").with_section(
+            PropertySection::new("Matrix")
+                .with_row(
+                    PropertyRow::full_width(Box::new(WidthAwareProbeWidget::new(Rc::clone(&seen))))
+                        .with_content_height(),
+                )
+                .with_row(PropertyRow::new(
+                    "Next",
+                    Box::new(ProbeWidget::new(Rc::new(Cell::new(false)))),
+                )),
+        );
+        let measured =
+            panel.measure(LayoutConstraint { min: Size::ZERO, max: Size::new(300.0, f32::MAX) });
+        panel.layout(Rect::new(0.0, 0.0, 300.0, measured.height));
+        let content_width = 300.0 - panel.options.margin * 2.0;
+        let expected = LayoutConstraint {
+            min: Size::ZERO,
+            max: Size::new(content_width, f32::MAX),
+        };
+        let recorded = seen.borrow();
+        assert!(!recorded.is_empty());
+        assert!(
+            recorded.iter().all(|constraint| *constraint == expected),
+            "full-width content measurement must use the content width, not the label lane: {recorded:?}"
+        );
+        let rows = &panel.sections[0].rows;
+        assert_eq!(
+            rows[0].bounds.height, 48.0,
+            "content height must follow the full-width measurement"
+        );
+        assert_eq!(rows[0].control_bounds, rows[0].bounds);
+        assert!(rows[1].bounds.y >= rows[0].bounds.y + rows[0].bounds.height);
+        assert!(
+            rows[1].bounds.y + rows[1].bounds.height + panel.options.margin
+                <= measured.height + 0.01,
+            "following row must remain inside the measured panel"
+        );
     }
 
     #[test]

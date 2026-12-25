@@ -2691,6 +2691,21 @@ parameter-mondrian-effect-builtin-channel-mixer-red-constant-label = Red - Const
 parameter-mondrian-effect-builtin-channel-mixer-red-green-label = Red - Green
 parameter-mondrian-effect-builtin-channel-mixer-red-red-label = Red - Red
 
+## Color Matrix table (app-only CMT-13 view over the twelve Channel Mixer weights)
+inspector-channel-matrix-title = Matrix (%)
+inspector-channel-matrix-help = Edit the forward 3×3 matrix and offset in percent. Invert Matrix applies the inverse; this table still shows the forward coefficients.
+inspector-channel-matrix-column-red = Red
+inspector-channel-matrix-column-green = Green
+inspector-channel-matrix-column-blue = Blue
+inspector-channel-matrix-column-offset = Offset
+inspector-channel-matrix-row-red = Red output
+inspector-channel-matrix-row-green = Green output
+inspector-channel-matrix-row-blue = Blue output
+inspector-channel-matrix-cell-name = { $row }: { $column }
+inspector-channel-matrix-actions = Matrix actions
+inspector-channel-matrix-reset-identity = Reset to Identity
+inspector-channel-matrix-reset-help = Restore the twelve weights to the identity defaults and clear their animation; Monochrome and Invert Matrix are unchanged.
+
 ## Unsharp Mask 钝化蒙版
 effect-unsharp-mask = Unsharp Mask
 parameter-group-unsharp-mask = Unsharp Mask

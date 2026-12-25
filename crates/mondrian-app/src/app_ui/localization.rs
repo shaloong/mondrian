@@ -3365,4 +3365,142 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cmt13_color_matrix_localization_covers_table_copy_and_cell_semantics() {
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+        let static_keys = [
+            ("inspector-channel-matrix-title", "矩阵表（%）", "Matrix (%)"),
+            (
+                "inspector-channel-matrix-help",
+                "以百分比编辑正向 3×3 矩阵和偏移。勾选「反向矩阵」时按逆仿射执行，本表仍显示正向系数。",
+                "Edit the forward 3×3 matrix and offset in percent. Invert Matrix applies the inverse; this table still shows the forward coefficients.",
+            ),
+            ("inspector-channel-matrix-column-red", "红", "Red"),
+            ("inspector-channel-matrix-column-green", "绿", "Green"),
+            ("inspector-channel-matrix-column-blue", "蓝", "Blue"),
+            ("inspector-channel-matrix-column-offset", "偏移", "Offset"),
+            ("inspector-channel-matrix-row-red", "红输出", "Red output"),
+            ("inspector-channel-matrix-row-green", "绿输出", "Green output"),
+            ("inspector-channel-matrix-row-blue", "蓝输出", "Blue output"),
+            ("inspector-channel-matrix-actions", "矩阵操作", "Matrix actions"),
+            (
+                "inspector-channel-matrix-reset-identity",
+                "重置为恒等矩阵",
+                "Reset to Identity",
+            ),
+            (
+                "inspector-channel-matrix-reset-help",
+                "将十二个权重恢复为默认恒等值并清除其动画；不改变单色与反向。",
+                "Restore the twelve weights to the identity defaults and clear their animation; Monochrome and Invert Matrix are unchanged.",
+            ),
+        ];
+        for (key, zh_value, en_value) in static_keys {
+            assert_eq!(zh.text(key), zh_value, "zh-CN {key}");
+            assert_eq!(en.text(key), en_value, "en-US {key}");
+            assert!(
+                pseudo.requested.get_message(key).is_some(),
+                "Pseudo is missing {key}"
+            );
+            assert!(
+                !zh.text(key).contains("{ $") && !en.text(key).contains("{ $"),
+                "{key} must resolve every Fluent variable"
+            );
+        }
+        for (key, row, column, expected) in [
+            (
+                "inspector-channel-matrix-cell-name",
+                "红输出",
+                "红",
+                "红输出：红",
+            ),
+            (
+                "inspector-channel-matrix-cell-name",
+                "绿输出",
+                "绿",
+                "绿输出：绿",
+            ),
+            (
+                "inspector-channel-matrix-cell-name",
+                "蓝输出",
+                "蓝",
+                "蓝输出：蓝",
+            ),
+            (
+                "inspector-channel-matrix-cell-name",
+                "红输出",
+                "偏移",
+                "红输出：偏移",
+            ),
+            (
+                "inspector-channel-matrix-cell-name",
+                "Red output",
+                "Red",
+                "Red output: Red",
+            ),
+            (
+                "inspector-channel-matrix-cell-name",
+                "Green output",
+                "Offset",
+                "Green output: Offset",
+            ),
+            (
+                "inspector-channel-matrix-cell-name",
+                "Blue output",
+                "Blue",
+                "Blue output: Blue",
+            ),
+        ] {
+            let localizer = if expected.starts_with("Red")
+                || expected.starts_with("Green")
+                || expected.starts_with("Blue")
+            {
+                &en
+            } else {
+                &zh
+            };
+            let mut args = FluentArgs::new();
+            args.set("row", row);
+            args.set("column", column);
+            let rendered = localizer.format(key, Some(&args));
+            // Fluent isolates interpolated arguments for bidi rendering; the
+            // visible accessible name is the localized row/column pair.
+            let visible = rendered.replace(['\u{2068}', '\u{2069}'], "");
+            assert_eq!(visible, expected);
+            assert!(
+                !rendered.contains("{ $"),
+                "{key} left an unresolved variable"
+            );
+            assert!(
+                localizer.requested.get_message(key).is_some(),
+                "missing {key}"
+            );
+            let mut pseudo_args = FluentArgs::new();
+            pseudo_args.set("row", row);
+            pseudo_args.set("column", column);
+            assert!(
+                !pseudo.format(key, Some(&pseudo_args)).contains("{ $"),
+                "Pseudo {key} left an unresolved variable"
+            );
+        }
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(
+                !catalog.contains('\r'),
+                "{locale} FTL keeps LF-only endings"
+            );
+            assert!(!catalog.starts_with('\u{feff}'), "{locale} FTL has no BOM");
+            for (key, _, _) in static_keys {
+                assert!(
+                    catalog.lines().any(|line| line.starts_with(&format!("{key} = "))),
+                    "{locale} catalog lost {key}"
+                );
+            }
+            assert!(
+                catalog.contains("inspector-channel-matrix-cell-name = "),
+                "{locale} catalog lost the parameterized cell name"
+            );
+        }
+    }
 }

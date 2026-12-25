@@ -401,6 +401,10 @@ impl<T: NumberInputValue> Widget for NumberInput<T> {
         })
     }
 
+    fn accessibility_bounds(&self) -> Option<Rect> {
+        self.input.accessibility_bounds()
+    }
+
     fn accepts_text_input(&self) -> bool {
         self.input.accepts_text_input()
     }

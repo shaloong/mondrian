@@ -1317,7 +1317,15 @@ fn inspector_parameter_locale_preserves_title_author_keys_and_history() {
             "Tracking",
             "Line height",
             "Horizontal alignment",
-            "Vertical alignment"
+            "Vertical alignment",
+            "Outline width (px)",
+            "Outline color",
+            "Shadow distance (px)",
+            "Shadow softness (px)",
+            "Shadow color",
+            "Background color",
+            "Background opacity (%)",
+            "Title opacity (%)"
         ]
     );
     let chinese = InspectorPanelModel::from_app_state(&state, &chinese_localizer());
@@ -4864,7 +4872,7 @@ fn app_state_models_map_sequence_selection_and_basic_inspector_values() {
 }
 
 #[test]
-fn crop_definition_projects_four_percent_parameters_into_inspector() {
+fn crop_definition_projects_current_parameters_into_inspector() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("Crop inspector");
     let tb = sequence.time_base();
@@ -4899,14 +4907,25 @@ fn crop_definition_projects_four_percent_parameters_into_inspector() {
             "mondrian.effect.builtin.crop.top",
             "mondrian.effect.builtin.crop.right",
             "mondrian.effect.builtin.crop.bottom",
+            "mondrian.effect.builtin.crop.zoom",
+            "mondrian.effect.builtin.crop.feather",
         ]
     );
-    assert!(crop.properties.iter().all(|property| {
+    // The four legacy insets keep their percent bounds; the later Zoom/Feather
+    // controls carry bool / output-pixel contracts and stay visible.
+    assert!(crop.properties[..4].iter().all(|property| {
         property.hard_min == Some(0.0)
             && property.hard_max == Some(100.0)
             && property.step == Some(0.1)
             && property.is_animatable
     }));
+    assert_eq!(crop.properties[4].value, PropertyValue::Bool(false));
+    assert!(crop.properties[4].is_animatable);
+    assert_eq!(crop.properties[5].value, PropertyValue::Float(0.0));
+    assert_eq!(crop.properties[5].hard_min, Some(0.0));
+    assert_eq!(crop.properties[5].hard_max, Some(100.0));
+    assert_eq!(crop.properties[5].step, Some(0.1));
+    assert!(crop.properties[5].is_animatable);
 }
 
 #[test]
@@ -6161,11 +6180,17 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        ["色温", "色调"]
+        ["色温", "色调", "强度", "吸管取样"]
     );
-    assert!(white_balance.properties.iter().all(|property| {
+    // COL-21 added the Strength Float and eyedropper Color after the original
+    // Kelvin/Tint workbook rows; the typed rows remain visible in schema order.
+    assert!(white_balance.properties[..3].iter().all(|property| {
         property.is_animatable && matches!(property.value, PropertyValue::Float(_))
     }));
+    assert!(matches!(
+        white_balance.properties[3].value,
+        PropertyValue::Color(_)
+    ));
 
     let primaries = &models.inspector.effects[1];
     assert_eq!(primaries.label, "主色轮");
@@ -7919,6 +7944,7 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         enabled: false,
         legacy_vignette: false,
         properties: vec![property.clone()],
+        channel_matrix: None,
     };
     assert!(
         !disabled_effect.enabled,
@@ -12293,6 +12319,7 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
             enabled: true,
             legacy_vignette: false,
             properties: Vec::new(),
+            channel_matrix: None,
         }],
         grade: InspectorGradeHierarchyModel::default(),
         masks: Vec::new(),
@@ -15479,4 +15506,1063 @@ fn typed_audio_scalar_mixer_missing_or_mismatched_lease_disables_real_numeric_ad
         !state.can_undo_action(),
         "projection admission itself cannot mutate author history"
     );
+}
+
+mod channel_matrix_editor_tests {
+    use super::*;
+    use crate::app::product_action::{
+        ProductAction, VisualEffectProductAction, VisualEffectSetParameterValuePayload,
+    };
+    use crate::app::ui_actions::visual_effect_reset_channel_mixer_matrix_action;
+    use mondrian_core::automation::{
+        Keyframe, ParameterValueWrite, PropertyDescriptor, PropertyHost, PropertyMutation,
+    };
+    use mondrian_core::effect_data::EffectNode;
+    use mondrian_ui_core::tree::WidgetTreeView;
+    use mondrian_ui_events::EventRouter;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    type MatrixModel = crate::app_ui::channel_matrix::InspectorChannelMatrixModel;
+
+    fn effect_fixture(effect: EffectNode) -> (AppState, SelectedClipRef, EffectId) {
+        let mut sequence = Sequence::new("Color Matrix editor");
+        sequence.add_video_track();
+        let track_id = sequence.video_tracks[0].id;
+        let mut clip = Clip::new(
+            AssetId::new(),
+            TimelineTime::ZERO,
+            TimelineTime::new(5, 1).expect("duration"),
+        )
+        .expect("valid clip");
+        let clip_id = clip.id;
+        let effect_id = effect.id;
+        clip.add_effect_node(effect);
+        sequence.video_tracks[0].add_clip(clip).expect("add clip");
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.select_clip_by_id(clip_id).expect("select clip");
+        (
+            state,
+            SelectedClipRef { track_id, is_video_track: true, clip_id },
+            effect_id,
+        )
+    }
+
+    fn channel_mixer_fixture() -> (AppState, SelectedClipRef, EffectId) {
+        effect_fixture(mondrian_effects::EffectNodeExt::with_defaults(
+            EffectType::ChannelMixer,
+        ))
+    }
+
+    fn effect_mut<'a>(
+        state: &'a mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+    ) -> &'a mut EffectNode {
+        state
+            .active_sequence_mut_uncommitted()
+            .expect("sequence")
+            .find_clip_mut(clip_id)
+            .expect("clip")
+            .effects
+            .iter_mut()
+            .find(|effect| effect.id == effect_id)
+            .expect("effect")
+    }
+
+    fn parameter_address(
+        effect: &EffectNode,
+        key: &str,
+    ) -> mondrian_core::automation::AnimationParameterAddress {
+        let parameter_id = effect.effect_type.parameter_id(key).expect("parameter id");
+        effect
+            .properties
+            .unique_address_for_parameter_id(&parameter_id)
+            .expect("parameter address")
+    }
+
+    fn edit_channel_weight(
+        state: &mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        key: &str,
+        value: f32,
+    ) {
+        let effect = effect_mut(state, clip_id, effect_id);
+        let parameter = parameter_address(effect, key);
+        let mutation = effect
+            .properties
+            .prepare_parameter_write(
+                &ParameterValueWrite::Value { parameter, value: PropertyValue::Float(value) },
+                TimelineTime::ZERO,
+            )
+            .expect("prepare weight write")
+            .expect("weight write would change");
+        effect.apply_property_mutation(mutation).expect("apply weight write");
+    }
+
+    fn edit_channel_bool(
+        state: &mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        key: &str,
+        value: bool,
+    ) {
+        let effect = effect_mut(state, clip_id, effect_id);
+        let parameter = parameter_address(effect, key);
+        let mutation = effect
+            .properties
+            .prepare_parameter_write(
+                &ParameterValueWrite::Value { parameter, value: PropertyValue::Bool(value) },
+                TimelineTime::ZERO,
+            )
+            .expect("prepare switch write")
+            .expect("switch write would change");
+        effect.apply_property_mutation(mutation).expect("apply switch write");
+    }
+
+    fn key_channel_weight(
+        state: &mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        key: &str,
+        time: TimelineTime,
+        value: f32,
+    ) {
+        let effect = effect_mut(state, clip_id, effect_id);
+        let parameter = parameter_address(effect, key);
+        let (path, _) = effect.properties.property_by_address(&parameter).expect("weight property");
+        let path = path.to_owned();
+        effect
+            .apply_property_mutation(PropertyMutation::SetKeyframe {
+                path,
+                keyframe: Keyframe::from_preset(
+                    time,
+                    PropertyValue::Float(value),
+                    mondrian_core::InterpolationType::Linear,
+                ),
+            })
+            .expect("key weight");
+    }
+
+    fn projected_matrix(
+        state: &AppState,
+        localizer: &Localizer,
+        effect_id: EffectId,
+    ) -> MatrixModel {
+        let model = InspectorPanelModel::from_app_state(state, localizer);
+        model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == effect_id)
+            .expect("Channel Mixer effect")
+            .channel_matrix
+            .clone()
+            .expect("Channel Mixer matrix")
+    }
+
+    fn cell_name(localizer: &Localizer, row: &str, column: &str) -> String {
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("row", row);
+        args.set("column", column);
+        localizer.format("inspector-channel-matrix-cell-name", Some(&args))
+    }
+
+    fn matrix_cell_nodes<'a>(
+        nodes: &'a [mondrian_ui_core::AccessibilityNode],
+        localizer: &Localizer,
+    ) -> (
+        mondrian_ui_core::AccessibilityNode,
+        Vec<&'a mondrian_ui_core::AccessibilityNode>,
+    ) {
+        let title = localizer.text("inspector-channel-matrix-title");
+        let group = nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Group
+                    && node.name.as_deref() == Some(title.as_str())
+            })
+            .cloned()
+            .expect("matrix accessibility group");
+        let cells = nodes
+            .iter()
+            .filter(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::TextInput
+                    && node.parent_id == Some(group.widget_id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 12, "one accessible input per matrix cell");
+        (group, cells)
+    }
+
+    fn widget_bounds_by_id(
+        widget: &dyn Widget,
+        bounds: &mut HashMap<mondrian_ui_core::types::WidgetId, Rect>,
+    ) {
+        if let Some(node) = widget.accessibility()
+            && let Some(widget_bounds) = widget.accessibility_bounds()
+        {
+            bounds.insert(node.widget_id, widget_bounds);
+        }
+        for index in 0..widget.child_count() {
+            if let Some(child) = widget.child(index) {
+                widget_bounds_by_id(child, bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn channel_matrix_inspector_projects_rows_in_weight_order() {
+        let localizer = chinese_localizer();
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let effect = model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == effect_id)
+            .expect("effect model");
+        assert_eq!(
+            effect.properties.len(),
+            14,
+            "all twelve scalar weights plus both switches remain Inspector rows"
+        );
+        let matrix = effect.channel_matrix.as_ref().expect("complete matrix projection");
+        let keys = crate::app::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS;
+        let identity = [
+            100.0_f32, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0,
+        ];
+        assert_eq!(matrix.cells.len(), 12);
+        for (index, cell) in matrix.cells.iter().enumerate() {
+            assert_eq!(
+                cell.address.parameter_id,
+                EffectType::ChannelMixer.parameter_id(keys[index]).expect("weight id"),
+                "cell {index} addresses {} in def order",
+                keys[index]
+            );
+            assert_eq!(cell.value, identity[index], "cell {index} value");
+            assert_eq!(cell.hard_min, -200.0);
+            assert_eq!(cell.hard_max, 200.0);
+            assert_eq!(cell.step, Some(1.0));
+            assert_eq!(cell.decimals, 0);
+            let scalar = effect
+                .properties
+                .iter()
+                .find(|property| property.address == cell.address)
+                .expect("cell and scalar row share stable address");
+            assert_eq!(scalar.value, PropertyValue::Float(cell.value));
+            assert_eq!(scalar.hard_min, Some(cell.hard_min));
+            assert_eq!(scalar.hard_max, Some(cell.hard_max));
+        }
+        assert!(!matrix.can_reset_identity);
+        // A real placed effect stores `effect.<UUID>.effect.builtin...` paths.
+        let placed = state
+            .active_sequence()
+            .expect("sequence")
+            .find_clip(selection.clip_id)
+            .expect("clip")
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("placed effect");
+        assert!(
+            placed
+                .properties
+                .property(&placed.effect_type.property_path("red_red"))
+                .is_none(),
+            "placed Effect bags are namespaced and must resolve through parameter ids"
+        );
+        assert!(placed.properties.iter().any(|(path, _)| {
+            path.starts_with(&format!("effect.{effect_id}."))
+                && path.ends_with(".channel_mixer.red_red")
+        }));
+
+        edit_channel_weight(&mut state, selection.clip_id, effect_id, "green_blue", 25.0);
+        edit_channel_bool(&mut state, selection.clip_id, effect_id, "inverse", true);
+        edit_channel_bool(&mut state, selection.clip_id, effect_id, "monochrome", true);
+        let matrix = projected_matrix(&state, &localizer, effect_id);
+        assert_eq!(matrix.cells[6].value, 25.0);
+        assert!(matrix.can_reset_identity);
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        assert_eq!(model.effects[0].properties.len(), 14);
+        assert_eq!(
+            model.effects[0]
+                .properties
+                .iter()
+                .find(|property| property.address == matrix.cells[6].address)
+                .expect("scalar green_blue")
+                .value,
+            PropertyValue::Float(25.0)
+        );
+
+        // Only the inverse switch differs: resetting the twelve weights would
+        // be a no-op even though the inverse Bool row differs from its default.
+        let (mut inverse_state, inverse_selection, inverse_effect) = channel_mixer_fixture();
+        edit_channel_bool(
+            &mut inverse_state,
+            inverse_selection.clip_id,
+            inverse_effect,
+            "inverse",
+            true,
+        );
+        assert!(!projected_matrix(&inverse_state, &localizer, inverse_effect).can_reset_identity);
+
+        // An animated weight that evaluates to a value keeps the table current
+        // and marks identity reset as available.
+        let (mut keyed_state, keyed_selection, keyed_effect) = channel_mixer_fixture();
+        key_channel_weight(
+            &mut keyed_state,
+            keyed_selection.clip_id,
+            keyed_effect,
+            "green_blue",
+            TimelineTime::ZERO,
+            17.0,
+        );
+        let keyed = projected_matrix(&keyed_state, &localizer, keyed_effect);
+        assert_eq!(keyed.cells[6].value, 17.0);
+        assert!(keyed.can_reset_identity);
+
+        // Non-ChannelMixer effects never project a matrix.
+        let (blur_state, _, blur_effect) = effect_fixture(
+            mondrian_effects::EffectNodeExt::with_defaults(EffectType::GaussianBlur),
+        );
+        let blur_model = InspectorPanelModel::from_app_state(&blur_state, &localizer);
+        assert!(blur_model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == blur_effect)
+            .expect("blur effect")
+            .channel_matrix
+            .is_none());
+    }
+
+    #[test]
+    fn channel_matrix_projection_is_fail_closed_and_covers_legacy_bags() {
+        let localizer = chinese_localizer();
+
+        // A missing weight hides only the table; every scalar row remains.
+        let (mut missing_state, missing_selection, missing_effect) = channel_mixer_fixture();
+        {
+            let effect = effect_mut(
+                &mut missing_state,
+                missing_selection.clip_id,
+                missing_effect,
+            );
+            let parameter = parameter_address(effect, "green_blue");
+            let (path, _) = effect.properties.property_by_address(&parameter).expect("green_blue");
+            let path = path.to_owned();
+            assert!(effect.properties.remove_property(&path).is_some());
+        }
+        let missing_model = InspectorPanelModel::from_app_state(&missing_state, &localizer);
+        assert!(missing_model.effects[0].channel_matrix.is_none());
+        assert_eq!(missing_model.effects[0].properties.len(), 13);
+
+        // A mistyped weight (Int instead of Float) fails closed without hiding
+        // the remaining scalar rows.
+        let (mut mistyped_state, mistyped_selection, mistyped_effect) = channel_mixer_fixture();
+        {
+            let effect = effect_mut(
+                &mut mistyped_state,
+                mistyped_selection.clip_id,
+                mistyped_effect,
+            );
+            let parameter_id = effect.effect_type.parameter_id("green_blue").expect("weight id");
+            let (path, _) = effect
+                .properties
+                .property_by_address(&parameter_address(effect, "green_blue"))
+                .expect("green_blue");
+            let path = path.to_owned();
+            let mut descriptor = PropertyDescriptor::new(path, "green_blue", PropertyValue::Int(0))
+                .with_parameter_id(parameter_id)
+                .with_animatable(false);
+            descriptor.ui_metadata.group_name = Some("通道混合器".to_owned());
+            descriptor.ui_metadata.display_order = Some(6);
+            effect
+                .properties
+                .upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(descriptor));
+        }
+        let mistyped_model = InspectorPanelModel::from_app_state(&mistyped_state, &localizer);
+        assert!(mistyped_model.effects[0].channel_matrix.is_none());
+        assert_eq!(mistyped_model.effects[0].properties.len(), 14);
+
+        // Legacy serialized Channel Mixer bags predate the `inverse` descriptor.
+        // Loading them re-adds inverse=false in core; the app table still
+        // projects over the unchanged twelve weights and shows the scalar rows.
+        let mut legacy: EffectNode =
+            mondrian_effects::EffectNodeExt::with_defaults(EffectType::ChannelMixer);
+        let inverse_path = legacy.effect_type.property_path("inverse");
+        assert!(legacy.properties.remove_property(&inverse_path).is_some());
+        let legacy_json = serde_json::to_value(&legacy).expect("legacy JSON");
+        let restored: EffectNode = serde_json::from_value(legacy_json).expect("legacy load");
+        let (legacy_state, _, legacy_effect) = effect_fixture(restored);
+        let legacy_model = InspectorPanelModel::from_app_state(&legacy_state, &localizer);
+        let legacy_projected = legacy_model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == legacy_effect)
+            .expect("legacy effect");
+        assert_eq!(legacy_projected.properties.len(), 14);
+        let legacy_matrix = legacy_projected
+            .channel_matrix
+            .as_ref()
+            .expect("legacy Channel Mixer still projects a matrix");
+        assert_eq!(legacy_matrix.cells[0].value, 100.0);
+        assert_eq!(legacy_matrix.cells[5].value, 100.0);
+        assert_eq!(legacy_matrix.cells[10].value, 100.0);
+        // The projected legacy bag is namespaced on placement and never writes
+        // a second matrix representation into the effect.
+        let serialized = serde_json::to_value(
+            legacy_state
+                .active_sequence()
+                .expect("sequence")
+                .find_clip(legacy_model.selected_clip.expect("selected clip").clip_id)
+                .expect("clip")
+                .effects
+                .iter()
+                .find(|effect| effect.id == legacy_effect)
+                .expect("placed legacy effect"),
+        )
+        .expect("serialize placed legacy effect");
+        assert!(serialized["properties"].get("matrix").is_none());
+        assert!(serialized.get("matrix").is_none());
+    }
+
+    #[test]
+    fn channel_matrix_renders_localized_grid_with_scalar_rows_and_accessible_cells() {
+        for (locale, width) in [
+            (AppUiLocale::ZhCn, 340.0_f32),
+            (AppUiLocale::EnUs, 340.0),
+            (AppUiLocale::ZhCn, 280.0),
+            (AppUiLocale::EnUs, 280.0),
+        ] {
+            let localizer = Localizer::new(locale).expect("catalog");
+            let (mut state, selection, effect_id) = channel_mixer_fixture();
+            edit_channel_weight(&mut state, selection.clip_id, effect_id, "green_blue", 25.0);
+            let model = InspectorPanelModel::from_app_state(&state, &localizer);
+            let mut panel = inspector_panel(&model, &localizer);
+            panel.layout(Rect::new(0.0, 0.0, width, 1000.0));
+            let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+            let (group, cells) = matrix_cell_nodes(&nodes, &localizer);
+            assert!(!group.state.disabled);
+            assert!(
+                !group.state.focusable,
+                "the group is structural, not in Tab order"
+            );
+            assert!(group.focus_order.is_none());
+
+            let row_labels = [
+                localizer.text("inspector-channel-matrix-row-red"),
+                localizer.text("inspector-channel-matrix-row-green"),
+                localizer.text("inspector-channel-matrix-row-blue"),
+            ];
+            let column_labels = [
+                localizer.text("inspector-channel-matrix-column-red"),
+                localizer.text("inspector-channel-matrix-column-green"),
+                localizer.text("inspector-channel-matrix-column-blue"),
+                localizer.text("inspector-channel-matrix-column-offset"),
+            ];
+            let expected_names = (0..12)
+                .map(|index| {
+                    cell_name(
+                        &localizer,
+                        &row_labels[index / 4],
+                        &column_labels[index % 4],
+                    )
+                })
+                .collect::<Vec<_>>();
+            let names = cells
+                .iter()
+                .map(|cell| cell.name.clone().expect("cell accessible name"))
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected_names);
+            assert_eq!(
+                names.iter().collect::<HashSet<_>>().len(),
+                12,
+                "matrix cell names must be unique"
+            );
+            for (index, cell) in cells.iter().enumerate() {
+                let expected_value = match index {
+                    0 | 5 | 10 => "100",
+                    6 => "25",
+                    _ => "0",
+                };
+                assert_eq!(
+                    cell.value,
+                    Some(mondrian_ui_core::AccessibilityValue::Text(
+                        expected_value.to_owned()
+                    )),
+                    "cell {index} value at {locale:?}"
+                );
+                assert!(cell.state.focusable && !cell.state.disabled);
+                let order = cell.focus_order.expect("focusable cell order");
+                if index > 0 {
+                    assert_eq!(
+                        Some(order),
+                        cells[index - 1].focus_order.map(|previous| previous + 1),
+                        "cells are consecutively ordered row-major"
+                    );
+                }
+            }
+
+            let reset_label = localizer.text("inspector-channel-matrix-reset-identity");
+            let reset = nodes
+                .iter()
+                .find(|node| {
+                    node.role == mondrian_ui_core::AccessibilityRole::Button
+                        && node.name.as_deref() == Some(reset_label.as_str())
+                })
+                .expect("reset button");
+            assert!(!reset.state.disabled, "a non-default weight enables reset");
+            assert!(
+                reset.focus_order.expect("enabled reset order")
+                    > cells[11].focus_order.expect("last cell order"),
+                "reset follows the twelve cells in Tab order"
+            );
+
+            let mut bounds = HashMap::new();
+            widget_bounds_by_id(&panel, &mut bounds);
+            let group_bounds = bounds[&group.widget_id];
+            let cell_bounds = cells.iter().map(|cell| bounds[&cell.widget_id]).collect::<Vec<_>>();
+            for row in 0..3 {
+                for column in 0..4 {
+                    let cell = cell_bounds[row * 4 + column];
+                    let minimum_cell_width = if width >= 340.0 { 44.0 } else { 40.0 };
+                    assert!(
+                        cell.width >= minimum_cell_width,
+                        "3-digit cells fit at width {width} ({locale:?}): {cell:?}"
+                    );
+                    assert!(cell.x >= group_bounds.x);
+                    assert!(
+                        cell.x + cell.width <= group_bounds.x + group_bounds.width + 0.01,
+                        "cells never leave the editor width at {width}"
+                    );
+                    assert!(cell.y >= group_bounds.y);
+                    assert!(cell.y + cell.height <= group_bounds.y + group_bounds.height + 0.01);
+                    assert!((cell.y - cell_bounds[row * 4].y).abs() < 0.01);
+                    if column > 0 {
+                        let previous = cell_bounds[row * 4 + column - 1];
+                        assert!((cell.x - (previous.x + previous.width) - 4.0).abs() < 0.01);
+                    }
+                    if row > 0 {
+                        let above = cell_bounds[(row - 1) * 4 + column];
+                        assert!((cell.x - above.x).abs() < 0.01);
+                        assert!((cell.width - above.width).abs() < 0.01);
+                        assert!((cell.y - (above.y + above.height) - 4.0).abs() < 0.01);
+                    }
+                }
+            }
+            assert!(
+                cell_bounds[0].x - group_bounds.x >= 34.0,
+                "row-header lane precedes the first column"
+            );
+
+            // The table is a pure additive view: removing only the matrix
+            // projection leaves every other accessible control untouched.
+            let mut baseline_model = model.clone();
+            baseline_model.effects[0].channel_matrix = None;
+            let mut baseline_panel = inspector_panel(&baseline_model, &localizer);
+            baseline_panel.layout(Rect::new(0.0, 0.0, width, 1000.0));
+            let baseline_nodes =
+                mondrian_ui_core::widget::collect_accessibility_nodes(&baseline_panel);
+            for role in [
+                mondrian_ui_core::AccessibilityRole::Label,
+                mondrian_ui_core::AccessibilityRole::Button,
+                mondrian_ui_core::AccessibilityRole::Checkbox,
+                mondrian_ui_core::AccessibilityRole::Slider,
+                mondrian_ui_core::AccessibilityRole::TextInput,
+                mondrian_ui_core::AccessibilityRole::MultilineTextInput,
+                mondrian_ui_core::AccessibilityRole::Menu,
+                mondrian_ui_core::AccessibilityRole::MenuItem,
+                mondrian_ui_core::AccessibilityRole::ScrollView,
+                mondrian_ui_core::AccessibilityRole::Splitter,
+                mondrian_ui_core::AccessibilityRole::Timeline,
+                mondrian_ui_core::AccessibilityRole::Grid,
+                mondrian_ui_core::AccessibilityRole::Canvas,
+                mondrian_ui_core::AccessibilityRole::ColorPicker,
+                mondrian_ui_core::AccessibilityRole::Group,
+            ] {
+                let before = baseline_nodes.iter().filter(|node| node.role == role).count();
+                let after = nodes.iter().filter(|node| node.role == role).count();
+                let expected = match role {
+                    mondrian_ui_core::AccessibilityRole::TextInput => before + 12,
+                    mondrian_ui_core::AccessibilityRole::Button => before + 1,
+                    mondrian_ui_core::AccessibilityRole::Group => before + 1,
+                    _ => before,
+                };
+                assert_eq!(
+                    after, expected,
+                    "role {role:?} changed unexpectedly at {width}"
+                );
+            }
+            let baseline_sliders = baseline_nodes
+                .iter()
+                .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::Slider)
+                .count();
+            assert!(
+                baseline_sliders >= 12,
+                "the twelve scalar weight sliders stay rendered"
+            );
+            let baseline_checkboxes = baseline_nodes
+                .iter()
+                .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::Checkbox)
+                .filter_map(|node| node.name.as_deref())
+                .collect::<HashSet<_>>();
+            for switch in ["monochrome", "inverse"] {
+                let label = localizer.parameter_text(
+                    &format!("mondrian.effect.builtin.channel_mixer.{switch}.label"),
+                    switch,
+                );
+                assert!(
+                    baseline_checkboxes.contains(label.as_str()),
+                    "existing {switch} switch stays visible and accessible"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channel_matrix_cells_use_existing_channel_write_and_keyboard_navigation() {
+        let localizer = chinese_localizer();
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        edit_channel_weight(&mut state, selection.clip_id, effect_id, "red_blue", 25.0);
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let matrix = model.effects[0].channel_matrix.clone().expect("matrix");
+        let green_blue_address = matrix.cells[6].address.clone();
+        let mut panel = inspector_panel(&model, &localizer);
+        panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+        let (_, cells) = matrix_cell_nodes(&nodes, &localizer);
+        let cell_ids = cells.iter().map(|cell| cell.widget_id).collect::<Vec<_>>();
+        let reset_label = localizer.text("inspector-channel-matrix-reset-identity");
+        let reset_id = nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.name.as_deref() == Some(reset_label.as_str())
+            })
+            .expect("enabled reset button")
+            .widget_id;
+        let focusables = nodes
+            .iter()
+            .filter(|node| node.state.focusable)
+            .map(|node| node.widget_id)
+            .collect::<Vec<_>>();
+        let first_cell = focusables
+            .iter()
+            .position(|id| *id == cell_ids[0])
+            .expect("first matrix cell is in the focus order");
+        assert!(
+            first_cell > 0,
+            "effect controls precede the matrix in Tab order"
+        );
+        let previous_focus = focusables[first_cell - 1];
+
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action: Action| actions.borrow_mut().push(action);
+        let mut router = EventRouter::new(panel.id());
+        router.focus_manager_mut().set_focused_widget(Some(previous_focus), None);
+        let mut tree = WidgetTreeView::new(&mut panel);
+        for index in 0..12 {
+            router.route(
+                UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+            assert_eq!(
+                router.focused(),
+                Some(cell_ids[index]),
+                "Tab traverses matrix cell {index} in row-major order"
+            );
+        }
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            router.focused(),
+            Some(reset_id),
+            "Tab continues to the reset row"
+        );
+
+        // Shift+Tab walks back from reset through cells 11..6 to green_blue.
+        for _ in 0..6 {
+            router.route(
+                UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::shift() },
+                &mut tree,
+                &dispatch,
+            );
+        }
+        assert_eq!(
+            router.focused(),
+            Some(cell_ids[6]),
+            "green_blue cell is focused"
+        );
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Up, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "Up dispatches exactly one cell write"
+        );
+        let up_action = actions.borrow_mut().remove(0);
+        let expected_up =
+            ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(Box::new(
+                VisualEffectSetParameterValuePayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Channels {
+                        parameter: green_blue_address.clone(),
+                        channel_values: vec![(0, 1.0)],
+                    },
+                },
+            )));
+        assert_eq!(
+            ProductAction::decode_external(&up_action).expect("codec"),
+            Some(expected_up)
+        );
+        state.dispatch_action(up_action).expect("apply Up write");
+
+        // Enter commits a typed draft through the same single-channel write.
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::ctrl() },
+            &mut tree,
+            &dispatch,
+        );
+        router.route(UiEvent::TextInput("25".to_owned()), &mut tree, &dispatch);
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "Enter dispatches exactly one cell write"
+        );
+        let enter_action = actions.borrow_mut().remove(0);
+        let expected_enter =
+            ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(Box::new(
+                VisualEffectSetParameterValuePayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Channels {
+                        parameter: green_blue_address.clone(),
+                        channel_values: vec![(0, 25.0)],
+                    },
+                },
+            )));
+        assert_eq!(
+            ProductAction::decode_external(&enter_action).expect("codec"),
+            Some(expected_enter)
+        );
+        state.dispatch_action(enter_action).expect("apply Enter write");
+
+        // NumberInput's hard range clamps out-of-range drafts before dispatch;
+        // Up at the +200 boundary is a no-op with no action.
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::ctrl() },
+            &mut tree,
+            &dispatch,
+        );
+        router.route(UiEvent::TextInput("999".to_owned()), &mut tree, &dispatch);
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "clamped Enter dispatches one write"
+        );
+        let clamped_action = actions.borrow_mut().remove(0);
+        let expected_clamped =
+            ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(Box::new(
+                VisualEffectSetParameterValuePayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Channels {
+                        parameter: green_blue_address.clone(),
+                        channel_values: vec![(0, 200.0)],
+                    },
+                },
+            )));
+        assert_eq!(
+            ProductAction::decode_external(&clamped_action).expect("codec"),
+            Some(expected_clamped)
+        );
+        state.dispatch_action(clamped_action).expect("apply clamped write");
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Up, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert!(
+            actions.borrow().is_empty(),
+            "Up at +200 never dispatches a value beyond the authored range"
+        );
+
+        let effect = state
+            .active_sequence()
+            .expect("sequence")
+            .find_clip(selection.clip_id)
+            .expect("clip")
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("effect");
+        let weight_value = |key: &str| {
+            let parameter_id = effect.effect_type.parameter_id(key).expect("id");
+            let address = effect
+                .properties
+                .unique_address_for_parameter_id(&parameter_id)
+                .expect("address");
+            effect
+                .properties
+                .property_by_address(&address)
+                .expect("property")
+                .1
+                .evaluate(TimelineTime::ZERO)
+        };
+        assert_eq!(weight_value("green_blue"), PropertyValue::Float(200.0));
+        assert_eq!(
+            weight_value("red_blue"),
+            PropertyValue::Float(25.0),
+            "editing green_blue never rewrites another weight"
+        );
+        assert_eq!(
+            weight_value("inverse"),
+            PropertyValue::Bool(false),
+            "cell edits never toggle inverse"
+        );
+        assert_eq!(
+            weight_value("monochrome"),
+            PropertyValue::Bool(false),
+            "cell edits never toggle monochrome"
+        );
+    }
+
+    #[test]
+    fn channel_matrix_cell_edit_preserves_existing_weight_animation() {
+        let localizer = chinese_localizer();
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        let second_key_time = TimelineTime::new(1, 10).expect("time");
+        key_channel_weight(
+            &mut state,
+            selection.clip_id,
+            effect_id,
+            "green_blue",
+            TimelineTime::ZERO,
+            17.0,
+        );
+        key_channel_weight(
+            &mut state,
+            selection.clip_id,
+            effect_id,
+            "green_blue",
+            second_key_time,
+            31.0,
+        );
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let matrix = model.effects[0].channel_matrix.clone().expect("matrix");
+        assert_eq!(
+            matrix.cells[6].value, 17.0,
+            "the table samples the animated value at the current author time"
+        );
+        assert!(
+            matrix.can_reset_identity,
+            "an animated weight can be reset to identity"
+        );
+        let address = matrix.cells[6].address.clone();
+        let mut panel = inspector_panel(&model, &localizer);
+        panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+        let (_, cells) = matrix_cell_nodes(&nodes, &localizer);
+        let cell_ids = cells.iter().map(|cell| cell.widget_id).collect::<Vec<_>>();
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action: Action| actions.borrow_mut().push(action);
+        let mut router = EventRouter::new(panel.id());
+        router.focus_manager_mut().set_focused_widget(Some(cell_ids[5]), None);
+        let mut tree = WidgetTreeView::new(&mut panel);
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(router.focused(), Some(cell_ids[6]));
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Up, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(actions.borrow().len(), 1);
+        let action = actions.borrow_mut().remove(0);
+        let expected = ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(
+            Box::new(VisualEffectSetParameterValuePayload {
+                clip_id: selection.clip_id,
+                effect_id,
+                write: ParameterValueWrite::Channels {
+                    parameter: address.clone(),
+                    channel_values: vec![(0, 18.0)],
+                },
+            }),
+        ));
+        assert_eq!(
+            ProductAction::decode_external(&action).expect("codec"),
+            Some(expected)
+        );
+        state.dispatch_action(action).expect("apply animated cell write");
+        let effect = state
+            .active_sequence()
+            .expect("sequence")
+            .find_clip(selection.clip_id)
+            .expect("clip")
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("effect");
+        let property = effect.properties.property_by_address(&address).expect("animated weight").1;
+        assert!(
+            property.is_animated(),
+            "a table edit keeps the weight animated"
+        );
+        assert_eq!(
+            property.evaluate(TimelineTime::ZERO),
+            PropertyValue::Float(18.0)
+        );
+        assert_eq!(
+            property.evaluate(second_key_time),
+            PropertyValue::Float(31.0)
+        );
+        assert_eq!(
+            property.keyframe_at(TimelineTime::ZERO).expect("edited key").value,
+            PropertyValue::Float(18.0)
+        );
+        assert_eq!(
+            property.keyframe_at(second_key_time).expect("preserved later key").value,
+            PropertyValue::Float(31.0)
+        );
+    }
+
+    #[test]
+    fn channel_matrix_identity_row_action_uses_typed_payload() {
+        let localizer = chinese_localizer();
+        let reset_label = localizer.text("inspector-channel-matrix-reset-identity");
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        edit_channel_weight(&mut state, selection.clip_id, effect_id, "green_blue", 25.0);
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let mut panel = inspector_panel(&model, &localizer);
+        panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+        let reset = nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.name.as_deref() == Some(reset_label.as_str())
+            })
+            .expect("reset button")
+            .widget_id;
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action: Action| actions.borrow_mut().push(action);
+        let expected =
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id: selection.clip_id, effect_id },
+            ));
+
+        for key in [KeyCode::Enter, KeyCode::Space] {
+            let mut router = EventRouter::new(panel.id());
+            router.focus_manager_mut().set_focused_widget(Some(reset), None);
+            let mut tree = WidgetTreeView::new(&mut panel);
+            router.route(
+                UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+            router.route(
+                UiEvent::KeyUp { key, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+            assert_eq!(actions.borrow().len(), 1, "{key:?} activates reset once");
+            let action = actions.borrow_mut().remove(0);
+            assert_eq!(
+                ProductAction::decode_external(&action).expect("codec"),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                action,
+                visual_effect_reset_channel_mixer_matrix_action(VisualEffectTargetPayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                })
+            );
+        }
+
+        // Default weights: reset is disabled and cannot dispatch.
+        let (default_state, _, default_effect) = channel_mixer_fixture();
+        let default_model = InspectorPanelModel::from_app_state(&default_state, &localizer);
+        let mut default_panel = inspector_panel(&default_model, &localizer);
+        default_panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let default_nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&default_panel);
+        let default_reset = default_nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.name.as_deref() == Some(reset_label.as_str())
+            })
+            .expect("disabled reset button");
+        assert!(default_reset.state.disabled);
+        assert!(!default_reset.state.focusable);
+        assert!(default_reset.focus_order.is_none());
+        let default_actions = RefCell::new(Vec::<Action>::new());
+        let default_dispatch = |action: Action| default_actions.borrow_mut().push(action);
+        let mut default_router = EventRouter::new(default_panel.id());
+        default_router
+            .focus_manager_mut()
+            .set_focused_widget(Some(default_reset.widget_id), None);
+        {
+            let mut tree = WidgetTreeView::new(&mut default_panel);
+            default_router.route(
+                UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                &mut tree,
+                &default_dispatch,
+            );
+        }
+        assert!(default_actions.borrow().is_empty());
+        let _ = default_effect;
+
+        // Locked track and absent selection expose no editable matrix action.
+        let (mut locked_state, locked_selection, locked_effect) = channel_mixer_fixture();
+        locked_state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0]
+            .is_locked = true;
+        let locked_model = InspectorPanelModel::from_app_state(&locked_state, &localizer);
+        let mut unselected_model = locked_model.clone();
+        unselected_model.selected_clip = None;
+        for (name, model) in [("locked", locked_model), ("unselected", unselected_model)] {
+            let mut locked_panel = inspector_panel(&model, &localizer);
+            locked_panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+            let locked_nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&locked_panel);
+            let (group, cells) = matrix_cell_nodes(&locked_nodes, &localizer);
+            assert!(group.state.disabled, "{name}: group disabled");
+            assert!(
+                cells.iter().all(|cell| cell.state.disabled && !cell.state.focusable),
+                "{name}: every cell disabled"
+            );
+            let reset = locked_nodes
+                .iter()
+                .find(|node| {
+                    node.role == mondrian_ui_core::AccessibilityRole::Button
+                        && node.name.as_deref() == Some(reset_label.as_str())
+                })
+                .expect("disabled reset button");
+            assert!(reset.state.disabled, "{name}: reset disabled");
+            assert!(!reset.state.focusable, "{name}: reset not focusable");
+            let _ = locked_effect;
+            let _ = locked_selection;
+        }
+    }
 }

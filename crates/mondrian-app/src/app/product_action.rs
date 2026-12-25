@@ -195,6 +195,8 @@ pub const VISUAL_EFFECT_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
 pub const VISUAL_EFFECT_TOGGLE_CURRENT_KEY: &str = "toggle_current_key";
 /// External action name for atomically upgrading a legacy Vignette instance.
 pub const VISUAL_EFFECT_USE_CONTROLLED_VIGNETTE: &str = "use_controlled_vignette";
+/// External action name for resetting the twelve Channel Mixer weights to identity.
+pub const VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX: &str = "reset_channel_mixer_matrix";
 
 /// External custom-action namespace for Sequence grading hierarchy.
 pub const GRADE_NAMESPACE: &str = "ui.grade";
@@ -438,6 +440,8 @@ pub enum VisualEffectProductAction {
     ToggleCurrentKey(VisualEffectParameterTargetPayload),
     /// Upgrade one legacy Vignette by materializing all five controlled keys together.
     UseControlledVignette(VisualEffectTargetPayload),
+    /// Reset the twelve Channel Mixer weights to identity as one author transaction.
+    ResetChannelMixerMatrix(VisualEffectTargetPayload),
 }
 
 /// Closed Sequence grading hierarchy operations.
@@ -1104,6 +1108,11 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
+                VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::ResetChannelMixerMatrix(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
                 _ => Ok(None),
             },
             GRADE_NAMESPACE => match name.as_str() {
@@ -1691,6 +1700,11 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::UseControlledVignette(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_USE_CONTROLLED_VIGNETTE,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX,
                 serde_json::json!(payload),
             ),
             Self::Grade(GradeProductAction::CreateDefinition(payload)) => (
@@ -3545,6 +3559,18 @@ impl<'a> ProductActionAvailability<'a> {
                     },
                 )
             }
+            VisualEffectProductAction::ResetChannelMixerMatrix(payload) => {
+                visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
+                    |target| {
+                        target.track_unlocked
+                            && target.effect.effect_type
+                                == mondrian_effects::EffectType::ChannelMixer
+                            && super::channel_mixer_matrix::channel_mixer_matrix_reset_would_change(
+                                target.effect,
+                            )
+                    },
+                )
+            }
         }
     }
 
@@ -4544,6 +4570,9 @@ mod tests {
             ProductAction::VisualEffect(VisualEffectProductAction::UseControlledVignette(
                 VisualEffectTargetPayload { clip_id, effect_id },
             )),
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
         ];
 
         for expected in actions {
@@ -4552,6 +4581,17 @@ mod tests {
                 .expect("recognized visual Effect product action");
             assert_eq!(decoded, expected);
         }
+        assert_eq!(
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            ))
+            .into_external_action(),
+            mondrian_editor_state::Action::Custom {
+                namespace: "ui.visual_effect".to_owned(),
+                name: "reset_channel_mixer_matrix".to_owned(),
+                payload: serde_json::json!({ "clip_id": clip_id, "effect_id": effect_id }),
+            }
+        );
     }
 
     #[test]
@@ -5192,7 +5232,14 @@ mod tests {
         let first = mondrian_effects::instantiate_effect_node(EffectType::GaussianBlur)
             .expect("registered Effect");
         let first_id = first.id;
-        let (_, first_property) = first.properties.iter().next().expect("Effect property");
+        // The fixture's original first property was Radius before the schema
+        // expanded with Direction/Repeat Edge Pixels; keep addressing the
+        // Float radius explicitly so the changed-value write stays typed.
+        let (_, first_property) = first
+            .properties
+            .iter()
+            .find(|(path, _)| path.ends_with(".radius"))
+            .expect("Gaussian Blur radius property");
         let parameter = AnimationParameterAddress {
             animation_track_id: first_property.track_id,
             parameter_id: first_property.descriptor.parameter_id().clone(),

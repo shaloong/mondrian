@@ -1495,6 +1495,7 @@ pub(super) fn inspector_panel(model: &InspectorPanelModel, localizer: &Localizer
                     ),
                 ));
             let mut previous_group = None;
+            let mut channel_matrix_inserted = false;
             if let Some(status) = &effect.stabilization_status {
                 use crate::app::clip_stabilization::ClipStabilizationStatus;
                 use crate::app::product_action::{ProductAction, VisualEffectProductAction};
@@ -1594,6 +1595,47 @@ pub(super) fn inspector_panel(model: &InspectorPanelModel, localizer: &Localizer
                         ));
                     }
                     previous_group = property.group_name.as_deref();
+                    if !channel_matrix_inserted && let Some(matrix) = effect.channel_matrix.as_ref()
+                    {
+                        channel_matrix_inserted = true;
+                        section = section.with_row(
+                            PropertyRow::full_width(Box::new(
+                                crate::app_ui::channel_matrix::ChannelMatrixEditor::new(
+                                    localizer,
+                                    matrix,
+                                    can_edit,
+                                    selected_clip,
+                                    effect_id,
+                                ),
+                            ))
+                            .with_content_height()
+                            .with_tooltip(localizer.text("inspector-channel-matrix-help")),
+                        );
+                        let reset_action = selected_clip
+                            .map(|selection| VisualEffectTargetPayload {
+                                clip_id: selection.clip_id,
+                                effect_id,
+                            })
+                            .map(
+                                crate::app::ui_actions::visual_effect_reset_channel_mixer_matrix_action,
+                            );
+                        let mut reset =
+                            Button::new(localizer.text("inspector-channel-matrix-reset-identity"))
+                                .enabled(
+                                    can_edit && matrix.can_reset_identity && reset_action.is_some(),
+                                )
+                                .on_click(reset_action);
+                        reset.set_control_inspection_key(Some(format!(
+                            "inspector-channel-matrix:{effect_id}:identity"
+                        )));
+                        section = section.with_row(
+                            PropertyRow::new(
+                                localizer.text("inspector-channel-matrix-actions"),
+                                Box::new(reset),
+                            )
+                            .with_tooltip(localizer.text("inspector-channel-matrix-reset-help")),
+                        );
+                    }
                 }
                 section = section.with_row(effect_property_row(
                     localizer,

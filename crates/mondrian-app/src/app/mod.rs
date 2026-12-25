@@ -113,6 +113,7 @@ mod audio_authoring;
 mod audio_curve_clipboard;
 mod audio_idle_warmup;
 mod audio_monitoring;
+pub(crate) mod channel_mixer_matrix;
 mod clip_authoring;
 #[cfg(test)]
 mod contextual_effect_authoring_tests;
