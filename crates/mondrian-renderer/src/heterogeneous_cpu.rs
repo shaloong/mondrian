@@ -1041,6 +1041,9 @@ mod tests {
             )
             .expect("enable Basic Correction GPU operation");
         let mut grain = EffectNode::with_defaults(EffectType::Grain);
+        // This heterogeneous tracer deliberately exercises the frozen legacy
+        // amount-only Grain dialect (GPU point tail); fresh Grain is v2 CPU-only.
+        grain.properties = mondrian_effects::legacy_grain_properties();
         grain
             .set_static_value_by_parameter(
                 &EffectType::Grain
