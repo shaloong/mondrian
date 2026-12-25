@@ -1,13 +1,14 @@
-//! FLM-01 Film Grain Stage A additive v2 dialect: schema, frozen legacy,
+//! FLM-01 Film Grain Stage A+B additive v2 dialect: schema, frozen legacy,
 //! structural dialect selection, validation, hashing, CPU graph execution,
-//! placement, routing and golden vectors.
+//! placement, RGB channel balance, routing and golden vectors.
 //!
 //! This is the disclosed Mondrian clean-room contract: deterministic
 //! hash-lattice grain sampled at frame-absolute pixel centres, five disclosed
 //! blend equations, a triangular tone basis, channel strength/size fields,
-//! saturation/tint and a compiled animation fade. It is not an Adobe/Resolve
-//! pixel-parity claim and it intentionally covers only Stage A (22 of the 46
-//! workbook rows, still P1 partial).
+//! saturation/tint, a compiled animation fade and the Stage-B per-channel RGB
+//! tonal-balance block. It is not an Adobe/Resolve pixel-parity claim and it
+//! intentionally covers only Stage A+B (31 of the 46 workbook rows, still P1
+//! partial; Stage C matte/mask remains out of scope).
 
 use std::hash::Hasher;
 
@@ -25,16 +26,17 @@ use crate::{
     FilmGrainError, FilmGrainGrade, FilmGrainParameters, LutPreparationCache,
     PreparedEffectProgram, FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY,
     FILM_GRAIN_DEFAULT_ANIMATION_SPEED, FILM_GRAIN_DEFAULT_ASPECT_RATIO,
-    FILM_GRAIN_DEFAULT_CHANNEL_SIZE, FILM_GRAIN_DEFAULT_CHANNEL_STRENGTH,
-    FILM_GRAIN_DEFAULT_GRAIN_SIZE, FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MIDPOINT,
-    FILM_GRAIN_DEFAULT_RANDOM_SEED, FILM_GRAIN_DEFAULT_SATURATION, FILM_GRAIN_DEFAULT_SOFTNESS,
-    FILM_GRAIN_DEFAULT_TINT_AMOUNT, FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT,
-    FILM_GRAIN_LEGACY_PARAMETER_IDS, FILM_GRAIN_MAX_ANIMATION_SMOOTHLY,
-    FILM_GRAIN_MAX_ANIMATION_SPEED, FILM_GRAIN_MAX_ASPECT_RATIO, FILM_GRAIN_MAX_CHANNEL_SIZE,
-    FILM_GRAIN_MAX_CHANNEL_STRENGTH, FILM_GRAIN_MAX_GRAIN_SIZE, FILM_GRAIN_MAX_INTENSITY,
-    FILM_GRAIN_MAX_MIDPOINT, FILM_GRAIN_MAX_RANDOM_SEED, FILM_GRAIN_MAX_SATURATION,
-    FILM_GRAIN_MAX_SOFTNESS, FILM_GRAIN_MAX_TINT_AMOUNT, FILM_GRAIN_MAX_TINT_COLOR,
-    FILM_GRAIN_MAX_TONE_WEIGHT, FILM_GRAIN_V2_PARAMETER_IDS,
+    FILM_GRAIN_DEFAULT_CHANNEL_BALANCE, FILM_GRAIN_DEFAULT_CHANNEL_SIZE,
+    FILM_GRAIN_DEFAULT_CHANNEL_STRENGTH, FILM_GRAIN_DEFAULT_GRAIN_SIZE,
+    FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MIDPOINT, FILM_GRAIN_DEFAULT_RANDOM_SEED,
+    FILM_GRAIN_DEFAULT_SATURATION, FILM_GRAIN_DEFAULT_SOFTNESS, FILM_GRAIN_DEFAULT_TINT_AMOUNT,
+    FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT, FILM_GRAIN_LEGACY_PARAMETER_IDS,
+    FILM_GRAIN_MAX_ANIMATION_SMOOTHLY, FILM_GRAIN_MAX_ANIMATION_SPEED, FILM_GRAIN_MAX_ASPECT_RATIO,
+    FILM_GRAIN_MAX_CHANNEL_BALANCE, FILM_GRAIN_MAX_CHANNEL_SIZE, FILM_GRAIN_MAX_CHANNEL_STRENGTH,
+    FILM_GRAIN_MAX_GRAIN_SIZE, FILM_GRAIN_MAX_INTENSITY, FILM_GRAIN_MAX_MIDPOINT,
+    FILM_GRAIN_MAX_RANDOM_SEED, FILM_GRAIN_MAX_SATURATION, FILM_GRAIN_MAX_SOFTNESS,
+    FILM_GRAIN_MAX_TINT_AMOUNT, FILM_GRAIN_MAX_TINT_COLOR, FILM_GRAIN_MAX_TONE_WEIGHT,
+    FILM_GRAIN_V2_PARAMETER_IDS,
 };
 use mondrian_core::{
     Color, ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType,
@@ -375,7 +377,7 @@ fn default_parameters() -> FilmGrainParameters {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
+fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
     let ordered = default_grouped_schema();
     let mut expected_order = vec![
@@ -406,6 +408,15 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
         ("midtones", "中间调"),
         ("highlights", "高光"),
         ("midpoint", "中点"),
+        ("red_shadows", "红色阴影"),
+        ("red_midtones", "红色中间调"),
+        ("red_highlights", "红色高光"),
+        ("green_shadows", "绿色阴影"),
+        ("green_midtones", "绿色中间调"),
+        ("green_highlights", "绿色高光"),
+        ("blue_shadows", "蓝色阴影"),
+        ("blue_midtones", "蓝色中间调"),
+        ("blue_highlights", "蓝色高光"),
         ("animation_speed", "动画速度"),
         ("animation_smoothly", "动画流畅"),
         ("random_seed", "随机植入"),
@@ -415,21 +426,21 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
     }
     assert_eq!(
         ordered, expected_order,
-        "legacy rows first, then 22 Stage-A rows"
+        "legacy rows first, then 31 Stage-A/B rows"
     );
-    assert_eq!(ordered.len(), 24);
-    assert_eq!(fresh.properties.iter().count(), 24);
+    assert_eq!(ordered.len(), 33);
+    assert_eq!(fresh.properties.iter().count(), 33);
     assert_eq!(
         instantiate_effect_node(EffectType::Grain)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        24
+        33
     );
 
-    // No placeholder keys for the deferred Stage B/C surfaces, presets or
-    // preview-region UI controls.
+    // No placeholder keys for the deferred Stage C surfaces, presets or
+    // preview-region UI controls. (Stage B RGB balance keys are implemented.)
     for absent in [
         "preset",
         "center",
@@ -437,9 +448,6 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
         "height",
         "center_x",
         "center_y",
-        "red_shadows",
-        "green_midtones",
-        "blue_highlights",
         "combine",
         "blur_matte",
         "match_color_using",
@@ -453,7 +461,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
     ] {
         assert!(
             fresh.properties.property(&path(absent)).is_none(),
-            "Stage A must not add placeholder key {absent}"
+            "Stage A/B must not add placeholder key {absent}"
         );
     }
     // The new Size key is distinct from the legacy `size` ID.
@@ -594,6 +602,60 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
             FILM_GRAIN_MAX_MIDPOINT,
         ),
         (
+            "red_shadows",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "red_midtones",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "red_highlights",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "green_shadows",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "green_midtones",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "green_highlights",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "blue_shadows",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "blue_midtones",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
+            "blue_highlights",
+            FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        ),
+        (
             "animation_speed",
             FILM_GRAIN_DEFAULT_ANIMATION_SPEED,
             0.0,
@@ -612,7 +674,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_22_stage_a_rows_in_order() {
             FILM_GRAIN_MAX_RANDOM_SEED,
         ),
     ];
-    assert_eq!(scalar_rows.len(), 19);
+    assert_eq!(scalar_rows.len(), 28);
     for (parameter, default, minimum, maximum) in scalar_rows {
         let schema = row(parameter);
         assert_eq!(schema.value_type, PropertyValueType::Float, "{parameter}");
@@ -995,11 +1057,11 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     assert_ne!(actual, pixels, "the fresh default is non-identity");
 
-    // The fresh bag serializes all 24 rows; reopening reproduces op, signature
+    // The fresh bag serializes all 33 rows; reopening reproduces op, signature
     // and pixels. The legacy amount/size are carried but inert in v2.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 24);
+    assert_eq!(bag.len(), 33);
     for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_V2_PARAMETER_IDS)
     {
         assert!(
@@ -1009,7 +1071,7 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh v2 node");
-    assert_eq!(reopened.properties.iter().count(), 24);
+    assert_eq!(reopened.properties.iter().count(), 33);
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(run_frame(&reopened, &pixels, width, height, tt(0)), actual);
@@ -1617,11 +1679,11 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
 }
 
 // ---------------------------------------------------------------------------
-// Hash sensitivity: all 22 controls + compiled time, inert legacy rows
+// Hash sensitivity: all 31 controls + compiled time, inert legacy rows
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hash_includes_all_22_controls_and_compiled_time_and_ignores_inert_legacy_rows() {
+fn hash_includes_all_31_controls_and_compiled_time_and_ignores_inert_legacy_rows() {
     let default = fresh_node(&[]);
     let default_grade = node_grade(&default);
     let default_signature = signature(&default);
@@ -1629,8 +1691,8 @@ fn hash_includes_all_22_controls_and_compiled_time_and_ignores_inert_legacy_rows
     let default_bytes = op_hash_bytes(&default_op);
     assert_eq!(
         default_bytes.len(),
-        111,
-        "tag byte + 110 control/state bytes"
+        147,
+        "tag byte + 146 control/state bytes"
     );
 
     // Hash byte layout: tag 197 followed by the canonical controls in schema
@@ -1663,6 +1725,15 @@ fn hash_includes_all_22_controls_and_compiled_time_and_ignores_inert_legacy_rows
         p.midtones,
         p.highlights,
         p.midpoint,
+        p.red_shadows,
+        p.red_midtones,
+        p.red_highlights,
+        p.green_shadows,
+        p.green_midtones,
+        p.green_highlights,
+        p.blue_shadows,
+        p.blue_midtones,
+        p.blue_highlights,
         p.animation_speed,
         p.animation_smoothly,
     ] {
@@ -1677,9 +1748,9 @@ fn hash_includes_all_22_controls_and_compiled_time_and_ignores_inert_legacy_rows
         "tag 197 + canonical controls + time state"
     );
 
-    // Every one of the 22 Stage-A controls changes the grade, op hash and
+    // Every one of the 31 Stage-A/B controls changes the grade, op hash and
     // compiled clip signature.
-    let changes: [(&str, PropertyValue); 22] = [
+    let changes: [(&str, PropertyValue); 31] = [
         ("intensity", float(2.0)),
         ("grain_size", float(2.5)),
         ("softness", float(5.0)),
@@ -1699,11 +1770,20 @@ fn hash_includes_all_22_controls_and_compiled_time_and_ignores_inert_legacy_rows
         ("midtones", float(0.5)),
         ("highlights", float(0.5)),
         ("midpoint", float(0.25)),
+        ("red_shadows", float(1.5)),
+        ("red_midtones", float(1.5)),
+        ("red_highlights", float(1.5)),
+        ("green_shadows", float(1.5)),
+        ("green_midtones", float(1.5)),
+        ("green_highlights", float(1.5)),
+        ("blue_shadows", float(1.5)),
+        ("blue_midtones", float(1.5)),
+        ("blue_highlights", float(1.5)),
         ("animation_speed", float(0.5)),
         ("animation_smoothly", float(0.5)),
         ("random_seed", float(1.0)),
     ];
-    assert_eq!(changes.len(), 22);
+    assert_eq!(changes.len(), 31);
     for (parameter, value) in changes {
         let changed = fresh_node(&[(parameter, value)]);
         let changed_grade = node_grade(&changed);
@@ -2209,6 +2289,7 @@ fn fixed_small_frame_golden_vectors_pin_the_clean_room_kernel() {
         animation_speed: 0.5,
         animation_smoothly: 1.0,
         random_seed: 7.0,
+        ..Default::default()
     };
     let custom_bits: [[u32; 4]; 6] = [
         [3218190308, 3198050840, 1061745697, 1065353216],

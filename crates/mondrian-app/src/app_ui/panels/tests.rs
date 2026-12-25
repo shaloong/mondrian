@@ -6815,12 +6815,21 @@ fn inspector_shows_film_grain_stage_a_rows_hides_inert_legacy_and_keeps_legacy_r
         "中间调",
         "高光",
         "中点",
+        "红色阴影",
+        "红色中间调",
+        "红色高光",
+        "绿色阴影",
+        "绿色中间调",
+        "绿色高光",
+        "蓝色阴影",
+        "蓝色中间调",
+        "蓝色高光",
         "动画速度",
         "动画流畅",
         "随机植入",
     ];
 
-    // Fresh additive v2: 22 Stage-A rows under the existing 颗粒 group; the
+    // Fresh additive v2: 31 Stage-A/B rows under the existing 颗粒 group; the
     // legacy amount/size rows are stored but hidden as inert.
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
@@ -6873,7 +6882,7 @@ fn inspector_shows_film_grain_stage_a_rows_hides_inert_legacy_and_keeps_legacy_r
         "tint colour stays under the same group"
     );
 
-    // Reopen the stored node and strip the 22 v2 keys: the bag is now the
+    // Reopen the stored node and strip the 31 v2 keys: the bag is now the
     // frozen legacy dialect (placed clip paths are namespaced, so resolve
     // through the stable parameter identity) and the inspector shows only the
     // old amount/size rows under 颗粒, never any Stage-A row.

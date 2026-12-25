@@ -3743,7 +3743,7 @@ mod tests {
     }
 
     #[test]
-    fn flm01_film_grain_localization_covers_stage_a_labels_options_and_legacy_copy() {
+    fn flm01_film_grain_localization_covers_stage_ab_labels_options_and_legacy_copy() {
         use std::collections::BTreeSet;
 
         use mondrian_core::automation::PropertyValue;
@@ -3757,8 +3757,8 @@ mod tests {
             .expect("Grain definition");
         assert_eq!(
             effect.properties.iter().count(),
-            24,
-            "fresh Grain carries the legacy amount/size rows plus the 22 Stage-A controls"
+            33,
+            "fresh Grain carries the legacy amount/size rows plus the 31 Stage-A/B controls"
         );
 
         // The legacy amount/size copy and the existing 颗粒/Grain group heading
@@ -3813,16 +3813,25 @@ mod tests {
             ("midtones", "中间调", "Midtones"),
             ("highlights", "高光", "Highlights"),
             ("midpoint", "中点", "Midpoint"),
+            ("red_shadows", "红色阴影", "Red Shadows"),
+            ("red_midtones", "红色中间调", "Red Midtones"),
+            ("red_highlights", "红色高光", "Red Highlights"),
+            ("green_shadows", "绿色阴影", "Green Shadows"),
+            ("green_midtones", "绿色中间调", "Green Midtones"),
+            ("green_highlights", "绿色高光", "Green Highlights"),
+            ("blue_shadows", "蓝色阴影", "Blue Shadows"),
+            ("blue_midtones", "蓝色中间调", "Blue Midtones"),
+            ("blue_highlights", "蓝色高光", "Blue Highlights"),
             ("animation_speed", "动画速度", "Animation Speed"),
             ("animation_smoothly", "动画流畅", "Animation Smoothly"),
             ("random_seed", "随机植入", "Random Seed"),
         ];
-        assert_eq!(labels.len(), 22);
+        assert_eq!(labels.len(), 31);
         let mut label_keys = BTreeSet::new();
         for (parameter, zh_label, en_label) in labels {
             assert!(
                 mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS.contains(&parameter),
-                "{parameter} is a declared Stage-A id"
+                "{parameter} is a declared Stage-A/B id"
             );
             let address = format!("mondrian.effect.builtin.grain.{parameter}.label");
             assert_eq!(
@@ -3844,7 +3853,7 @@ mod tests {
             let row = effect
                 .properties
                 .property(&effect_type.property_path(parameter))
-                .expect("fresh Stage-A row");
+                .expect("fresh Stage-A/B row");
             assert_eq!(
                 row.descriptor.ui_metadata.group_name.as_deref(),
                 Some("颗粒"),
@@ -3859,7 +3868,7 @@ mod tests {
                 "{parameter} display name"
             );
         }
-        assert_eq!(label_keys.len(), 22, "22 new label ids");
+        assert_eq!(label_keys.len(), 31, "31 new label ids");
 
         // Five blend-mode options resolve through the new `builtin.grain.`
         // allowlist; the existing legacy label addresses keep their copy.
@@ -3919,11 +3928,11 @@ mod tests {
             );
         }
 
-        // Both catalogs carry the 27 new FLM-01 keys (22 labels + 5 options;
+        // Both catalogs carry the 36 new FLM-01 keys (31 labels + 5 options;
         // the group already existed) and keep all legacy Grain copy.
         let mut new_keys = label_keys;
         new_keys.extend(option_keys);
-        assert_eq!(new_keys.len(), 27, "22 labels + 5 blend options");
+        assert_eq!(new_keys.len(), 36, "31 labels + 5 blend options");
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
             assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
             let keys = catalog

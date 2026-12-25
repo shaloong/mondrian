@@ -1,15 +1,17 @@
-//! FLM-01 Film Grain Stage A additive v2 dialect on `builtin.grain`.
+//! FLM-01 Film Grain Stage A+B additive v2 dialect on `builtin.grain`.
 //!
 //! Fresh `builtin.grain` nodes carry the frozen legacy `amount` and `size`
-//! rows plus the 22 Stage-A controls of the workbook's Add Grain layout:
+//! rows plus the 31 Stage-A/B controls of the workbook's Add Grain layout:
 //! intensity, grain size, softness, aspect ratio, per-channel strengths and
 //! sizes, monochrome, saturation, tint amount/colour, the five blending modes,
-//! the triangle tone weights (shadows/midtones/highlights/midpoint) and the
-//! deterministic animation controls (speed/smoothness/seed).
+//! the triangle tone weights (shadows/midtones/highlights/midpoint), the nine
+//! per-channel RGB tonal-balance weights (`*_shadows`, `*_midtones`,
+//! `*_highlights`) and the deterministic animation controls
+//! (speed/smoothness/seed).
 //!
-//! Additive-v2 landing rule: storing any of the 22 v2 keys selects the fresh
-//! dialect, and that bag must be the complete 24-property bag (legacy
-//! `amount` and `size` plus the 22 v2 keys). The preserved legacy dialect is
+//! Additive-v2 landing rule: storing any of the 31 v2 keys selects the fresh
+//! dialect, and that bag must be the complete 33-property bag (legacy
+//! `amount` and `size` plus the 31 v2 keys). The preserved legacy dialect is
 //! any saved subset of the frozen `amount`/`size` pair with no v2 key. Partial,
 //! mixed, extra, wrong-type, non-finite, out-of-range and unknown-option bags
 //! fail closed as `InvalidAuthorState`; nothing is defaulted, clamped or
@@ -34,11 +36,19 @@
 //! are never clamped. A pixel is left byte-for-byte unchanged when any of its
 //! RGB/A values is non-finite or when its alpha is not positive.
 //!
-//! Deferred and deliberately absent: RGB channel-balance rows (Stage B),
-//! matte/mask and `数量` restore controls (Stage C), the numeric preset menu
-//! (no grounded stock assets), and preview-region Center/Width/Height (editor
-//! UI only). FLM-01 remains P1 partial: Stage A covers 22 of the 46 workbook
-//! rows.
+//! Stage B extends the Stage-A tone weight with the RGB tonal-balance block:
+//! for each coloured channel `c`, the balance basis sum
+//! `balance_shadows*B_S + balance_midtones*B_M + balance_highlights*B_H`
+//! multiplies the shared tone weight `W` into `W_c = W * balance_sum_c`. With
+//! all nine balance weights at their default `1`, the balance sum is the
+//! partition of unity `B_S + B_M + B_H = 1`, so the default reproduces Stage-A
+//! pixels bit-for-bit. `monochrome` ignores the RGB channel-balance block
+//! exactly as it ignores RGB strengths, RGB sizes and saturation.
+//!
+//! Deferred and deliberately absent: matte/mask and `数量` restore controls
+//! (Stage C), the numeric preset menu (no grounded stock assets), and
+//! preview-region Center/Width/Height (editor UI only). FLM-01 remains P1
+//! partial: Stage A+B covers 31 of the 46 workbook rows.
 
 use std::hash::{Hash, Hasher};
 
@@ -59,8 +69,8 @@ pub const GRAIN_LEGACY_SIZE_PARAMETER: &str = "size";
 pub const FILM_GRAIN_LEGACY_PARAMETER_IDS: [&str; 2] =
     [GRAIN_LEGACY_AMOUNT_PARAMETER, GRAIN_LEGACY_SIZE_PARAMETER];
 
-/// The 22 Stage-A v2-exclusive stored property IDs, in schema and hash order.
-pub const FILM_GRAIN_V2_PARAMETER_IDS: [&str; 22] = [
+/// The 31 Stage-A/B v2-exclusive stored property IDs, in schema and hash order.
+pub const FILM_GRAIN_V2_PARAMETER_IDS: [&str; 31] = [
     "intensity",
     "grain_size",
     "softness",
@@ -80,6 +90,15 @@ pub const FILM_GRAIN_V2_PARAMETER_IDS: [&str; 22] = [
     "midtones",
     "highlights",
     "midpoint",
+    "red_shadows",
+    "red_midtones",
+    "red_highlights",
+    "green_shadows",
+    "green_midtones",
+    "green_highlights",
+    "blue_shadows",
+    "blue_midtones",
+    "blue_highlights",
     "animation_speed",
     "animation_smoothly",
     "random_seed",
@@ -110,6 +129,8 @@ pub const FILM_GRAIN_DEFAULT_TINT_AMOUNT: f32 = 100.0;
 pub const FILM_GRAIN_DEFAULT_TINT_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
 /// Default tone weights for shadows, midtones and highlights, each in `[0, 5]`.
 pub const FILM_GRAIN_DEFAULT_TONE_WEIGHT: f32 = 1.0;
+/// Default per-channel tonal-balance weight in `[0, 5]` (Stage B).
+pub const FILM_GRAIN_DEFAULT_CHANNEL_BALANCE: f32 = 1.0;
 /// Default `midpoint` in `[0, 1]`.
 pub const FILM_GRAIN_DEFAULT_MIDPOINT: f32 = 0.5;
 /// Default `animation_speed` in `[0, 1]`.
@@ -139,6 +160,8 @@ pub const FILM_GRAIN_MAX_TINT_AMOUNT: f32 = 100.0;
 pub const FILM_GRAIN_MAX_TINT_COLOR: f32 = 1.0;
 /// Upper bound of each tone weight (shadows/midtones/highlights).
 pub const FILM_GRAIN_MAX_TONE_WEIGHT: f32 = 5.0;
+/// Upper bound of each per-channel tonal-balance weight (Stage B).
+pub const FILM_GRAIN_MAX_CHANNEL_BALANCE: f32 = 5.0;
 /// Upper bound of `midpoint`.
 pub const FILM_GRAIN_MAX_MIDPOINT: f32 = 1.0;
 /// Upper bound of `animation_speed`.
@@ -219,7 +242,7 @@ impl FilmGrainBlendMode {
     }
 }
 
-/// The 22 authored Stage-A controls exactly as declared by the workbook.
+/// The 31 authored Stage-A/B controls exactly as declared by the workbook.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilmGrainParameters {
     /// Grain amplitude in `[0, 100]`.
@@ -260,6 +283,24 @@ pub struct FilmGrainParameters {
     pub highlights: f32,
     /// Tone weight split point in `[0, 1]`.
     pub midpoint: f32,
+    /// Red source-shadow tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub red_shadows: f32,
+    /// Red source-midtones tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub red_midtones: f32,
+    /// Red source-highlights tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub red_highlights: f32,
+    /// Green source-shadow tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub green_shadows: f32,
+    /// Green source-midtones tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub green_midtones: f32,
+    /// Green source-highlights tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub green_highlights: f32,
+    /// Blue source-shadow tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub blue_shadows: f32,
+    /// Blue source-midtones tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub blue_midtones: f32,
+    /// Blue source-highlights tonal-balance weight in `[0, 5]` (Stage B, ignored when `monochrome`).
+    pub blue_highlights: f32,
     /// Animation rate in `[0, 1]`; `0` freezes the pattern.
     pub animation_speed: f32,
     /// Inter-sample fade weight in `[0, 1]`; `0` holds the current lattice.
@@ -290,6 +331,15 @@ impl Default for FilmGrainParameters {
             midtones: FILM_GRAIN_DEFAULT_TONE_WEIGHT,
             highlights: FILM_GRAIN_DEFAULT_TONE_WEIGHT,
             midpoint: FILM_GRAIN_DEFAULT_MIDPOINT,
+            red_shadows: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            red_midtones: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            red_highlights: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            green_shadows: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            green_midtones: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            green_highlights: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            blue_shadows: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            blue_midtones: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+            blue_highlights: FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
             animation_speed: FILM_GRAIN_DEFAULT_ANIMATION_SPEED,
             animation_smoothly: FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY,
             random_seed: FILM_GRAIN_DEFAULT_RANDOM_SEED,
@@ -302,7 +352,7 @@ impl Default for FilmGrainParameters {
 pub enum FilmGrainDialect {
     /// The frozen `amount`/`size` subset: old `Grain { amount }` op.
     Legacy,
-    /// The complete fresh 24-property bag: the additive `FilmGrain` op.
+    /// The complete fresh 33-property bag: the additive `FilmGrain` op.
     FilmGrain,
 }
 
@@ -384,9 +434,9 @@ fn validate_parameter(
     Ok(canonical_zero(value))
 }
 
-/// A validated, canonical Film Grain Stage-A grade compiled for one frame.
+/// A validated, canonical Film Grain Stage-A/B grade compiled for one frame.
 ///
-/// Besides the canonical 22 parameters (with the rounded seed), it stores only
+/// Besides the canonical 31 parameters (with the rounded seed), it stores only
 /// the compiled per-frame sample indices `k`/`k+1` and the interpolation weight
 /// `w`; no raw time, RNG state or temporal history is retained.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -399,9 +449,9 @@ pub struct FilmGrainGrade {
 }
 
 impl FilmGrainGrade {
-    /// Validates and compiles one Film Grain Stage-A grade for `frame_coordinate`.
+    /// Validates and compiles one Film Grain Stage-A/B grade for `frame_coordinate`.
     ///
-    /// Validation is fixed-order over the 22 parameters: finiteness first, then
+    /// Validation is fixed-order over the 31 parameters: finiteness first, then
     /// the inclusive hard range. `random_seed` is validated in `[0, 10000]` and
     /// then rounded to the nearest integer (half away from zero); the canonical
     /// grade stores the rounded seed and the integer is what enters the hash.
@@ -534,6 +584,60 @@ impl FilmGrainGrade {
             0.0,
             FILM_GRAIN_MAX_MIDPOINT,
         )?;
+        let red_shadows = validate_parameter(
+            "red_shadows",
+            parameters.red_shadows,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let red_midtones = validate_parameter(
+            "red_midtones",
+            parameters.red_midtones,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let red_highlights = validate_parameter(
+            "red_highlights",
+            parameters.red_highlights,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let green_shadows = validate_parameter(
+            "green_shadows",
+            parameters.green_shadows,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let green_midtones = validate_parameter(
+            "green_midtones",
+            parameters.green_midtones,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let green_highlights = validate_parameter(
+            "green_highlights",
+            parameters.green_highlights,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let blue_shadows = validate_parameter(
+            "blue_shadows",
+            parameters.blue_shadows,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let blue_midtones = validate_parameter(
+            "blue_midtones",
+            parameters.blue_midtones,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
+        let blue_highlights = validate_parameter(
+            "blue_highlights",
+            parameters.blue_highlights,
+            0.0,
+            FILM_GRAIN_MAX_CHANNEL_BALANCE,
+        )?;
         let animation_speed = validate_parameter(
             "animation_speed",
             parameters.animation_speed,
@@ -597,6 +701,15 @@ impl FilmGrainGrade {
                 midtones,
                 highlights,
                 midpoint,
+                red_shadows,
+                red_midtones,
+                red_highlights,
+                green_shadows,
+                green_midtones,
+                green_highlights,
+                blue_shadows,
+                blue_midtones,
+                blue_highlights,
                 animation_speed,
                 animation_smoothly,
                 random_seed: seed as f32,
@@ -640,23 +753,54 @@ impl FilmGrainGrade {
 
     /// Whether the configuration leaves every pixel untouched.
     ///
-    /// Exact, no tolerance: `intensity == 0`; all three coloured strengths zero
-    /// with `monochrome` off; or all three tone weights zero. A zero animation
-    /// speed, zero tint amount and an invisible tint still render because they
-    /// only shape an otherwise active perturbation.
+    /// Exact, no tolerance: `intensity == 0`; all three tone weights zero; or,
+    /// with `monochrome` off, every coloured channel is inert because its RGB
+    /// strength is zero or all three of its channel-balance weights are zero.
+    /// With the default unit balance weights this reduces to the Stage-A rule
+    /// (`intensity == 0`, all three strengths zero, or all three global tone
+    /// weights zero). A zero animation speed, zero tint amount and an invisible
+    /// tint still render because they only shape an otherwise active
+    /// perturbation; `monochrome` ignores channel balance and RGB strengths.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         let p = &self.parameters;
-        p.intensity <= 0.0
-            || (!p.monochrome
-                && p.red_strength == 0.0
-                && p.green_strength == 0.0
-                && p.blue_strength == 0.0)
-            || (p.shadows == 0.0 && p.midtones == 0.0 && p.highlights == 0.0)
+        if p.intensity <= 0.0 || (p.shadows == 0.0 && p.midtones == 0.0 && p.highlights == 0.0) {
+            return true;
+        }
+        if p.monochrome {
+            return false;
+        }
+        let channel_balance_is_zero = |shadows: f32, midtones: f32, highlights: f32| {
+            shadows == 0.0 && midtones == 0.0 && highlights == 0.0
+        };
+        [
+            (
+                p.red_strength,
+                p.red_shadows,
+                p.red_midtones,
+                p.red_highlights,
+            ),
+            (
+                p.green_strength,
+                p.green_shadows,
+                p.green_midtones,
+                p.green_highlights,
+            ),
+            (
+                p.blue_strength,
+                p.blue_shadows,
+                p.blue_midtones,
+                p.blue_highlights,
+            ),
+        ]
+        .into_iter()
+        .all(|(strength, shadows, midtones, highlights)| {
+            strength == 0.0 || channel_balance_is_zero(shadows, midtones, highlights)
+        })
     }
 
-    /// Hashes all 22 canonical effective parameters and the compiled time state
-    /// in a fixed order: the 21 canonical floats, `monochrome` byte, three tint
+    /// Hashes all 31 canonical effective parameters and the compiled time state
+    /// in a fixed order: the 30 canonical floats, `monochrome` byte, three tint
     /// floats, blend-mode byte, the quantized seed, `k`, `k+1` and `w`.
     ///
     /// The legacy `amount`/`size` are deliberately absent: editing them on a v2
@@ -686,6 +830,15 @@ impl FilmGrainGrade {
         p.midtones.to_bits().hash(state);
         p.highlights.to_bits().hash(state);
         p.midpoint.to_bits().hash(state);
+        p.red_shadows.to_bits().hash(state);
+        p.red_midtones.to_bits().hash(state);
+        p.red_highlights.to_bits().hash(state);
+        p.green_shadows.to_bits().hash(state);
+        p.green_midtones.to_bits().hash(state);
+        p.green_highlights.to_bits().hash(state);
+        p.blue_shadows.to_bits().hash(state);
+        p.blue_midtones.to_bits().hash(state);
+        p.blue_highlights.to_bits().hash(state);
         p.animation_speed.to_bits().hash(state);
         p.animation_smoothly.to_bits().hash(state);
         self.seed.hash(state);
@@ -721,7 +874,7 @@ fn has_grain_parameter(effect: &EffectNode, parameter: &str) -> bool {
 }
 
 /// Structural presentation predicate: true when a Grain bag stores at least
-/// one of the 22 v2-exclusive keys, even when the rest of the bag is malformed.
+/// one of the 31 v2-exclusive keys, even when the rest of the bag is malformed.
 /// Legacy bags store none of them. Definition-stable identity keeps the answer
 /// unchanged after clip placement namespaces the authoring paths.
 #[must_use]
@@ -738,7 +891,7 @@ pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
 ///
 /// The legacy dialect is any saved subset of `amount`/`size` with no v2 key
 /// and no other key. Any v2 key selects the fresh dialect, which must carry
-/// exactly the 24 canonical descriptors (both legacy rows plus all 22 v2 keys).
+/// exactly the 33 canonical descriptors (both legacy rows plus all 31 v2 keys).
 /// Partial, mixed, duplicate and extra-key bags fail closed; nothing is
 /// defaulted, inferred or silently migrated here.
 ///
@@ -874,6 +1027,15 @@ pub fn film_grain_grade_from_node(
         midtones: number("midtones")?,
         highlights: number("highlights")?,
         midpoint: number("midpoint")?,
+        red_shadows: number("red_shadows")?,
+        red_midtones: number("red_midtones")?,
+        red_highlights: number("red_highlights")?,
+        green_shadows: number("green_shadows")?,
+        green_midtones: number("green_midtones")?,
+        green_highlights: number("green_highlights")?,
+        blue_shadows: number("blue_shadows")?,
+        blue_midtones: number("blue_midtones")?,
+        blue_highlights: number("blue_highlights")?,
         animation_speed: number("animation_speed")?,
         animation_smoothly: number("animation_smoothly")?,
         random_seed: number("random_seed")?,
@@ -1046,9 +1208,9 @@ fn channel_fields(grade: &FilmGrainGrade, lattice: &FilmGrainLattice, x: f32, y:
     }
 }
 
-/// Triangular tone basis on the clamped source luma: a partition of unity.
-fn tone_weight(parameters: &FilmGrainParameters, luma: f32) -> f32 {
-    let midpoint = parameters.midpoint;
+/// Triangular tone basis `[B_S, B_M, B_H]` on the clamped source luma: a
+/// partition of unity whose default unit weights give `W = 1`.
+fn tone_bases(midpoint: f32, luma: f32) -> [f32; 3] {
     let shadows_basis = if midpoint > 0.0 {
         (1.0 - luma / midpoint).clamp(0.0, 1.0)
     } else {
@@ -1062,12 +1224,64 @@ fn tone_weight(parameters: &FilmGrainParameters, luma: f32) -> f32 {
         0.0
     };
     let midtones_basis = (1.0 - shadows_basis - highlights_basis).max(0.0);
+    [shadows_basis, midtones_basis, highlights_basis]
+}
+
+/// Shared tone weight `W = shadows*B_S + midtones*B_M + highlights*B_H`.
+fn tone_weight(parameters: &FilmGrainParameters, luma: f32) -> f32 {
+    let [shadows_basis, midtones_basis, highlights_basis] = tone_bases(parameters.midpoint, luma);
     parameters.shadows * shadows_basis
         + parameters.midtones * midtones_basis
         + parameters.highlights * highlights_basis
 }
 
-/// Applies one Stage-A pixel exactly as the disclosed formulas specify.
+/// Per-channel tone weights `W_c` for one clamped source luma (Stage B).
+///
+/// For each coloured channel, the RGB tonal-balance basis sum
+/// `s_c*B_S + m_c*B_M + h_c*B_H` multiplies the shared tone weight `W`, so
+/// `W_c = W * balance_sum_c`. Because the basis is a partition of unity, the
+/// default unit balance weights have `balance_sum = 1` and leave every Stage-A
+/// pixel bit-identical; in that case the shared weight is substituted directly
+/// (no `1 * sum` round trip). `monochrome` ignores the RGB balance block and
+/// returns `[W; 3]`, exactly as it ignores RGB strengths, RGB sizes and
+/// saturation.
+fn channel_tone_weights(parameters: &FilmGrainParameters, luma: f32) -> [f32; 3] {
+    let weight = tone_weight(parameters, luma);
+    if parameters.monochrome {
+        return [weight; 3];
+    }
+    let bases = tone_bases(parameters.midpoint, luma);
+    let balances = [
+        [
+            parameters.red_shadows,
+            parameters.red_midtones,
+            parameters.red_highlights,
+        ],
+        [
+            parameters.green_shadows,
+            parameters.green_midtones,
+            parameters.green_highlights,
+        ],
+        [
+            parameters.blue_shadows,
+            parameters.blue_midtones,
+            parameters.blue_highlights,
+        ],
+    ];
+    let mut weights = [weight; 3];
+    for (channel, [shadows, midtones, highlights]) in balances.into_iter().enumerate() {
+        // The default unit weights sum to the partition of unity exactly; keep
+        // Stage-A arithmetic bit-identical by returning the shared W directly.
+        if shadows == 1.0 && midtones == 1.0 && highlights == 1.0 {
+            continue;
+        }
+        let balance_sum = shadows * bases[0] + midtones * bases[1] + highlights * bases[2];
+        weights[channel] = weight * balance_sum;
+    }
+    weights
+}
+
+/// Applies one Stage-A/B pixel exactly as the disclosed formulas specify.
 ///
 /// Pixels with any non-finite RGB/A component or non-positive alpha are
 /// returned bit-untouched. Otherwise the straight RGB values are perturbed
@@ -1099,7 +1313,7 @@ fn apply_grain_pixel(
     };
     // Tone weighting uses only the clamped source luma; output is never clamped.
     let source_luma = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).clamp(0.0, 1.0);
-    let weight = tone_weight(parameters, source_luma);
+    let weights = channel_tone_weights(parameters, source_luma);
     let tint_mean =
         (parameters.tint_color[0] + parameters.tint_color[1] + parameters.tint_color[2]) / 3.0;
     let tint_amount = parameters.tint_amount / 100.0;
@@ -1131,7 +1345,7 @@ fn apply_grain_pixel(
         } else {
             strengths[channel]
         };
-        let delta = FILM_GRAIN_DEPTH * parameters.intensity * gain * weight * g;
+        let delta = FILM_GRAIN_DEPTH * parameters.intensity * gain * weights[channel] * g;
         let source = pixel[channel];
         // Blend weights use the clamped source component only.
         let s = source.clamp(0.0, 1.0);
@@ -1308,6 +1522,15 @@ mod tests {
         assert_eq!(parameters.midtones, 1.0);
         assert_eq!(parameters.highlights, 1.0);
         assert_eq!(parameters.midpoint, 0.5);
+        assert_eq!(parameters.red_shadows, 1.0);
+        assert_eq!(parameters.red_midtones, 1.0);
+        assert_eq!(parameters.red_highlights, 1.0);
+        assert_eq!(parameters.green_shadows, 1.0);
+        assert_eq!(parameters.green_midtones, 1.0);
+        assert_eq!(parameters.green_highlights, 1.0);
+        assert_eq!(parameters.blue_shadows, 1.0);
+        assert_eq!(parameters.blue_midtones, 1.0);
+        assert_eq!(parameters.blue_highlights, 1.0);
         assert_eq!(parameters.animation_speed, 1.0);
         assert_eq!(parameters.animation_smoothly, 0.0);
         assert_eq!(parameters.random_seed, 0.0);
@@ -1331,6 +1554,15 @@ mod tests {
         check_numeric_range("midtones", 0.0, 5.0, |p, v| p.midtones = v);
         check_numeric_range("highlights", 0.0, 5.0, |p, v| p.highlights = v);
         check_numeric_range("midpoint", 0.0, 1.0, |p, v| p.midpoint = v);
+        check_numeric_range("red_shadows", 0.0, 5.0, |p, v| p.red_shadows = v);
+        check_numeric_range("red_midtones", 0.0, 5.0, |p, v| p.red_midtones = v);
+        check_numeric_range("red_highlights", 0.0, 5.0, |p, v| p.red_highlights = v);
+        check_numeric_range("green_shadows", 0.0, 5.0, |p, v| p.green_shadows = v);
+        check_numeric_range("green_midtones", 0.0, 5.0, |p, v| p.green_midtones = v);
+        check_numeric_range("green_highlights", 0.0, 5.0, |p, v| p.green_highlights = v);
+        check_numeric_range("blue_shadows", 0.0, 5.0, |p, v| p.blue_shadows = v);
+        check_numeric_range("blue_midtones", 0.0, 5.0, |p, v| p.blue_midtones = v);
+        check_numeric_range("blue_highlights", 0.0, 5.0, |p, v| p.blue_highlights = v);
         check_numeric_range("animation_speed", 0.0, 1.0, |p, v| p.animation_speed = v);
         check_numeric_range("animation_smoothly", 0.0, 1.0, |p, v| {
             p.animation_smoothly = v;
@@ -1527,6 +1759,52 @@ mod tests {
             0.0
         )
         .is_identity());
+        // Stage B: with all nine RGB balance weights zero every coloured
+        // channel's tone weight is zero, so a non-monochrome grade is identity;
+        // one nonzero balance, one active channel, or monochrome breaks that.
+        let zero_balances = FilmGrainParameters {
+            red_shadows: 0.0,
+            red_midtones: 0.0,
+            red_highlights: 0.0,
+            green_shadows: 0.0,
+            green_midtones: 0.0,
+            green_highlights: 0.0,
+            blue_shadows: 0.0,
+            blue_midtones: 0.0,
+            blue_highlights: 0.0,
+            ..Default::default()
+        };
+        assert!(compiled(zero_balances, 0.0).is_identity());
+        assert!(!compiled(
+            FilmGrainParameters { blue_highlights: 0.01, ..zero_balances },
+            0.0
+        )
+        .is_identity());
+        // Monochrome ignores RGB balances, so zero balances stay active there.
+        assert!(!compiled(
+            FilmGrainParameters { monochrome: true, ..zero_balances },
+            0.0
+        )
+        .is_identity());
+        // A zero-strength channel is inert even when its balance block is
+        // nonzero; if every coloured channel is inert the grade is identity.
+        let all_channels_inert = FilmGrainParameters {
+            red_strength: 0.0,
+            green_shadows: 0.0,
+            green_midtones: 0.0,
+            green_highlights: 0.0,
+            blue_shadows: 0.0,
+            blue_midtones: 0.0,
+            blue_highlights: 0.0,
+            ..Default::default()
+        };
+        assert!(compiled(all_channels_inert, 0.0).is_identity());
+        // Red has a nonzero strength and unit balances, so it stays active.
+        assert!(!compiled(
+            FilmGrainParameters { red_strength: 1.0, ..all_channels_inert },
+            0.0
+        )
+        .is_identity());
         // Merely freezing the animation or removing tint/chroma is not identity.
         for parameters in [
             FilmGrainParameters { animation_speed: 0.0, ..Default::default() },
@@ -1586,6 +1864,108 @@ mod tests {
     }
 
     #[test]
+    fn stage_b_channel_tone_weights_multiply_the_rgb_balance_basis_sums_into_w() {
+        let unit_balances = FilmGrainParameters {
+            shadows: 2.0,
+            midtones: 3.0,
+            highlights: 4.0,
+            ..Default::default()
+        };
+        // With all nine balance weights at their default 1, each channel's
+        // basis sum is the partition of unity 1, so W_c == W bit-for-bit.
+        for luma in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let shared = tone_weight(&unit_balances, luma);
+            for channel_weight in channel_tone_weights(&unit_balances, luma) {
+                assert_eq!(
+                    channel_weight.to_bits(),
+                    shared.to_bits(),
+                    "unit balances leave W_c == W at luma {luma}"
+                );
+            }
+        }
+        // Under monochrome the RGB balance block is ignored: arbitrary balance
+        // weights still yield W_c == W exactly.
+        let mono_ignores_balance = FilmGrainParameters {
+            monochrome: true,
+            red_shadows: 5.0,
+            red_midtones: 0.0,
+            red_highlights: 2.0,
+            green_shadows: 0.0,
+            green_midtones: 5.0,
+            green_highlights: 0.0,
+            blue_shadows: 0.0,
+            blue_midtones: 0.0,
+            blue_highlights: 5.0,
+            ..Default::default()
+        };
+        for luma in [0.0_f32, 0.1, 0.5, 0.9, 1.0] {
+            let shared = tone_weight(&mono_ignores_balance, luma);
+            for channel_weight in channel_tone_weights(&mono_ignores_balance, luma) {
+                assert_eq!(
+                    channel_weight.to_bits(),
+                    shared.to_bits(),
+                    "monochrome ignores RGB balances at luma {luma}"
+                );
+            }
+        }
+
+        // Per-channel product W_c = W * (s_c*B_S + m_c*B_M + h_c*B_H).
+        // p=.5, global weights (2,3,4), channel balances:
+        // red (2,1,0), green (1,2,3), blue (0,1,4).
+        let parameters = FilmGrainParameters {
+            shadows: 2.0,
+            midtones: 3.0,
+            highlights: 4.0,
+            red_shadows: 2.0,
+            red_midtones: 1.0,
+            red_highlights: 0.0,
+            green_shadows: 1.0,
+            green_midtones: 2.0,
+            green_highlights: 3.0,
+            blue_shadows: 0.0,
+            blue_midtones: 1.0,
+            blue_highlights: 4.0,
+            ..Default::default()
+        };
+        // luma .1: bases [.8,.2,0], W=2.2.
+        // luma .5: bases [0,1,0], W=3.
+        // luma .9: bases [0,.2,.8], W=3.8.
+        for (luma, expected) in [
+            (0.1_f32, [3.96_f32, 2.64, 0.44]),
+            (0.5, [3.0, 6.0, 3.0]),
+            (0.9, [0.76, 10.64, 12.92]),
+        ] {
+            let weights = channel_tone_weights(&parameters, luma);
+            for channel in 0..3 {
+                close(
+                    weights[channel],
+                    expected[channel],
+                    2.0e-5,
+                    "channel balance product",
+                );
+            }
+        }
+        // A channel with all three balance weights zero is cut to W_c = 0
+        // across the whole tone triangle.
+        let zero_red = FilmGrainParameters {
+            red_shadows: 0.0,
+            red_midtones: 0.0,
+            red_highlights: 0.0,
+            ..parameters
+        };
+        for luma in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let weights = channel_tone_weights(&zero_red, luma);
+            assert_eq!(weights[0], 0.0, "zero red balance at luma {luma}");
+            close(
+                weights[1],
+                channel_tone_weights(&parameters, luma)[1],
+                0.0,
+                "green unaffected by zero red balance",
+            );
+        }
+    }
+
+    #[test]
     fn phase_curve_goes_from_linear_to_smootherstep() {
         for t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
             close(lattice_phase(t, 0.0), t, 1.0e-7, "linear phase");
@@ -1632,6 +2012,15 @@ mod tests {
             midtones: 2.0,
             highlights: 3.0,
             midpoint: 0.45,
+            red_shadows: 1.0,
+            red_midtones: 1.0,
+            red_highlights: 1.0,
+            green_shadows: 1.0,
+            green_midtones: 1.0,
+            green_highlights: 1.0,
+            blue_shadows: 1.0,
+            blue_midtones: 1.0,
+            blue_highlights: 1.0,
             animation_speed: 0.5,
             animation_smoothly: 0.8,
             random_seed: 7.0,
@@ -1913,7 +2302,8 @@ mod tests {
             "monochrome grain must be active"
         );
 
-        // RGB strengths, RGB sizes and saturation are ignored under monochrome.
+        // RGB strengths, RGB sizes, saturation and the Stage-B RGB balance
+        // block are ignored under monochrome.
         let ignored = render(FilmGrainParameters {
             monochrome: true,
             red_strength: 0.0,
@@ -1923,12 +2313,21 @@ mod tests {
             green_size: 5.0,
             blue_size: 2.5,
             saturation: 0.0,
+            red_shadows: 5.0,
+            red_midtones: 0.0,
+            red_highlights: 3.0,
+            green_shadows: 0.0,
+            green_midtones: 5.0,
+            green_highlights: 0.0,
+            blue_shadows: 0.0,
+            blue_midtones: 1.0,
+            blue_highlights: 5.0,
             ..Default::default()
         });
         assert_eq!(
             ignored.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
             mono_default.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
-            "monochrome ignores strengths, sizes and saturation exactly"
+            "monochrome ignores strengths, sizes, saturation and channel balance exactly"
         );
 
         // Even with every RGB strength at zero, monochrome still has gain 1.
@@ -2177,6 +2576,129 @@ mod tests {
             split_low, 0.0,
             "midpoint .25 sends y=.25 to the zero-weighted midtones"
         );
+    }
+
+    #[test]
+    fn rgb_tone_balance_controls_are_channel_specific_and_tone_weighted() {
+        fn balance_mut(
+            parameters: &mut FilmGrainParameters,
+            channel: usize,
+            tone: usize,
+        ) -> &mut f32 {
+            match (channel, tone) {
+                (0, 0) => &mut parameters.red_shadows,
+                (0, 1) => &mut parameters.red_midtones,
+                (0, 2) => &mut parameters.red_highlights,
+                (1, 0) => &mut parameters.green_shadows,
+                (1, 1) => &mut parameters.green_midtones,
+                (1, 2) => &mut parameters.green_highlights,
+                (2, 0) => &mut parameters.blue_shadows,
+                (2, 1) => &mut parameters.blue_midtones,
+                (2, 2) => &mut parameters.blue_highlights,
+                _ => unreachable!("channel/tone index"),
+            }
+        }
+        let width = 12usize;
+        let height = 8usize;
+        let render = |luma: f32, parameters: FilmGrainParameters| -> Vec<[f32; 4]> {
+            let mut frame = grey_frame(width, height, luma, 1.0);
+            film_grain_frame_f32(
+                &mut frame,
+                width,
+                height,
+                &compiled(
+                    FilmGrainParameters {
+                        blend_mode: FilmGrainBlendMode::Add,
+                        intensity: 100.0,
+                        animation_speed: 0.0,
+                        ..parameters
+                    },
+                    0.0,
+                ),
+            )
+            .expect("RGB balance probe");
+            frame
+        };
+        let bits = |frame: &[[f32; 4]]| {
+            frame.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>()
+        };
+        let channel_names = ["red", "green", "blue"];
+        let tone_names = ["shadows", "midtones", "highlights"];
+        // Pick a probe luma where the targeted basis is 0.8 at midpoint .5:
+        // y=.1 -> B_S=.8, y=.4 -> B_M=.8, y=.9 -> B_H=.8. Raising that one
+        // balance weight from 1 to 2 therefore multiplies its channel's delta
+        // by 1 + 0.8 = 1.8 while leaving the other two channels bit-identical.
+        let probe_lumas = [0.1_f32, 0.4, 0.9];
+        for channel in 0..3 {
+            for tone in 0..3 {
+                let luma = probe_lumas[tone];
+                let source = grey_frame(width, height, luma, 1.0);
+                let baseline = render(luma, FilmGrainParameters::default());
+                let mut raised = FilmGrainParameters::default();
+                *balance_mut(&mut raised, channel, tone) = 2.0;
+                let changed = render(luma, raised);
+                let mut own_changed = 0usize;
+                for (before, after) in baseline.iter().zip(&changed) {
+                    for other in 0..3 {
+                        if other == channel {
+                            if before[other].to_bits() != after[other].to_bits() {
+                                own_changed += 1;
+                            }
+                        } else {
+                            assert_eq!(
+                                before[other].to_bits(),
+                                after[other].to_bits(),
+                                "{}_{} must not change channel {}",
+                                channel_names[channel],
+                                tone_names[tone],
+                                other
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        before[3].to_bits(),
+                        after[3].to_bits(),
+                        "{}_{} alpha",
+                        channel_names[channel],
+                        tone_names[tone]
+                    );
+                }
+                assert!(
+                    own_changed > 0,
+                    "{}_{} must change its own channel",
+                    channel_names[channel],
+                    tone_names[tone]
+                );
+                let mut scaled_pixels = 0usize;
+                for ((input, before), after) in source.iter().zip(&baseline).zip(&changed) {
+                    let baseline_delta = before[channel] - input[channel];
+                    if baseline_delta.abs() > 1.0e-4 {
+                        let ratio = (after[channel] - input[channel]) / baseline_delta;
+                        close(ratio, 1.8, 2.0e-4, "basis sum times the shared tone weight");
+                        scaled_pixels += 1;
+                    }
+                }
+                assert!(scaled_pixels > 0, "probe has a nonzero own-channel delta");
+            }
+        }
+        // Tone specificity: at a shadow probe the highlight balances have a
+        // zero basis and therefore no effect at all; at a highlight probe the
+        // shadow balances likewise do nothing.
+        for (luma, inert_tone) in [(0.1_f32, 2usize), (0.9, 0usize)] {
+            let baseline = bits(&render(luma, FilmGrainParameters::default()));
+            for (channel, channel_name) in channel_names.iter().enumerate() {
+                let mut inert = FilmGrainParameters::default();
+                *balance_mut(&mut inert, channel, inert_tone) = 5.0;
+                assert_eq!(
+                    bits(&render(luma, inert)),
+                    baseline,
+                    "{}_{} has zero basis at luma {}",
+                    channel_name,
+                    tone_names[inert_tone],
+                    luma
+                );
+            }
+        }
     }
 
     #[test]

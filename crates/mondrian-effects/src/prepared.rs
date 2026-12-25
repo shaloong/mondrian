@@ -1248,9 +1248,9 @@ pub(crate) fn validate_effect_schema_in_project(
         return Ok(());
     }
     if effect.effect_type == crate::EffectType::Grain {
-        // FLM-01 additive v2 on the legacy builtin: any of the 22 v2-exclusive
+        // FLM-01 additive v2 on the legacy builtin: any of the 31 v2-exclusive
         // keys selects the fresh dialect, which must carry exactly the full
-        // 24-descriptor bag (legacy amount/size plus the 22 Stage-A keys). The
+        // 33-descriptor bag (legacy amount/size plus the 31 Stage-A/B keys). The
         // legacy dialect is any saved subset of amount/size validated against
         // the frozen two-descriptor contract. Partial, mixed, duplicate and
         // extra bags fail closed; old bags are never backfilled and the legacy
@@ -1278,7 +1278,7 @@ pub(crate) fn validate_effect_schema_in_project(
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
                     reason: format!(
-                        "Film Grain v2 must carry exactly the 24 fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                        "Film Grain v2 must carry exactly the 33 fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
                     ),
                 });
             }

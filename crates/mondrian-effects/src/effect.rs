@@ -6274,9 +6274,11 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         }
         EffectType::Grain => {
             // FLM-01 additive v2: the frozen legacy `amount`/`size` rows stay
-            // first and inert; the 22 Stage-A controls follow in workbook order
-            // under the existing 颗粒 group. A fresh bag carries all 24
-            // descriptors; legacy bags are never backfilled.
+            // first and inert; the 31 Stage-A/B controls follow in workbook
+            // order under the existing 颗粒 group, including the nine RGB
+            // tonal-balance weights between midpoint and the animation rows.
+            // A fresh bag carries all 33 descriptors; legacy bags are never
+            // backfilled.
             properties = legacy_grain_properties();
             const GROUP: &str = "颗粒";
             let defaults = crate::FilmGrainParameters::default();
@@ -6473,6 +6475,99 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     crate::FILM_GRAIN_MAX_MIDPOINT,
                     0.01,
                 ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
+            // Stage B: nine per-channel RGB tonal-balance weights, in workbook
+            // order (`red`, `green`, `blue` × shadows/midtones/highlights).
+            for (parameter, label, default, maximum, step) in [
+                (
+                    "red_shadows",
+                    "红色阴影",
+                    defaults.red_shadows,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "red_midtones",
+                    "红色中间调",
+                    defaults.red_midtones,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "red_highlights",
+                    "红色高光",
+                    defaults.red_highlights,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "green_shadows",
+                    "绿色阴影",
+                    defaults.green_shadows,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "green_midtones",
+                    "绿色中间调",
+                    defaults.green_midtones,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "green_highlights",
+                    "绿色高光",
+                    defaults.green_highlights,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "blue_shadows",
+                    "蓝色阴影",
+                    defaults.blue_shadows,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "blue_midtones",
+                    "蓝色中间调",
+                    defaults.blue_midtones,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+                (
+                    "blue_highlights",
+                    "蓝色高光",
+                    defaults.blue_highlights,
+                    crate::FILM_GRAIN_MAX_CHANNEL_BALANCE,
+                    0.01,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
+            for (parameter, label, default, maximum, step) in [
                 (
                     "animation_speed",
                     "动画速度",
@@ -21199,9 +21294,9 @@ pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
 /// original descriptors (`amount`: Float `0..=1`, default `0`, label `颗粒强度`;
 /// `size`: Float `0.1..=4`, default `1`, label `颗粒尺寸`) under group `颗粒`.
 /// A legacy bag may store either or both of them (any saved subset) and is
-/// never backfilled with the 22 v2-exclusive IDs. This helper is public so
+/// never backfilled with the 31 v2-exclusive IDs. This helper is public so
 /// tests and callers in sibling crates can explicitly construct a legacy node
-/// instead of mutating the fresh 24-property v2 bag.
+/// instead of mutating the fresh 33-property v2 bag.
 pub fn legacy_grain_properties() -> PropertyBag {
     let effect_type = EffectType::Grain;
     let mut properties = PropertyBag::default();

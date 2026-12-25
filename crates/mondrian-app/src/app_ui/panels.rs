@@ -3380,8 +3380,8 @@ impl InspectorPanelModel {
                                 effect,
                             );
                         // FLM-01 additive v2 on the legacy Grain builtin: the
-                        // fresh 24-property bag hides the inert legacy
-                        // `amount`/`size` rows behind the 22 Stage-A controls;
+                        // fresh 33-property bag hides the inert legacy
+                        // `amount`/`size` rows behind the 31 Stage-A/B controls;
                         // the legacy bag keeps only `amount`/`size`, and a
                         // malformed bag carrying any v2 key stays v2 (never
                         // shown as editable legacy rows).
