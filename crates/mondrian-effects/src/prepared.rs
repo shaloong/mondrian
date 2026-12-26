@@ -491,6 +491,9 @@ pub(crate) fn validate_effect_schema_in_project(
         } else if effect.effect_type == crate::EffectType::HighlightRecovery {
             crate::shadow_highlight::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::ColorCompressor {
+            crate::color_compressor::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -1456,11 +1459,25 @@ pub(crate) fn validate_effect_schema_in_project(
         return Ok(());
     }
     if expected.len() != actual.len() {
+        // Name what is missing or unexpected so a partial or extended bag is
+        // actionable and reports the failing parameter, not just a count.
+        let mut missing = expected
+            .keys()
+            .filter(|parameter_id| !actual.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        let mut unexpected = actual
+            .keys()
+            .filter(|parameter_id| !expected.contains_key(*parameter_id))
+            .map(|parameter_id| parameter_id.as_str())
+            .collect::<Vec<_>>();
+        missing.sort_unstable();
+        unexpected.sort_unstable();
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
             effect_id: effect.id,
             reason: format!(
-                "definition declares {} parameters but the instance carries {}",
+                "definition declares {} parameters but the instance carries {}; missing: {missing:?}; unexpected: {unexpected:?}",
                 expected.len(),
                 actual.len()
             ),

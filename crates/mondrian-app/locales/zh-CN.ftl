@@ -5674,6 +5674,15 @@ parameter-builtin-grain-blend-mode-add = 相加
 parameter-builtin-grain-blend-mode-screen = 滤色
 parameter-builtin-grain-blend-mode-overlay = 叠加
 
+effect-color-compressor = 色彩压缩
+parameter-group-color-compressor = 色彩压缩
+parameter-mondrian-effect-builtin-color-compressor-target-red-label = 目标色彩 Red
+parameter-mondrian-effect-builtin-color-compressor-target-green-label = 目标色彩 Green
+parameter-mondrian-effect-builtin-color-compressor-target-blue-label = 目标色彩 Blue
+parameter-mondrian-effect-builtin-color-compressor-hue-compression-label = 压缩色相
+parameter-mondrian-effect-builtin-color-compressor-saturation-compression-label = 压缩饱和度
+parameter-mondrian-effect-builtin-color-compressor-luminance-compression-label = 压缩亮度
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 瞬时平滑（秒）

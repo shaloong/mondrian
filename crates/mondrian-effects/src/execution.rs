@@ -3442,6 +3442,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Grain { .. } => "grain",
         EffectRenderOp::FilmGrain { .. } => "film_grain",
         EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
+        EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",
         EffectRenderOp::HueSaturation { .. } => "hue_saturation",

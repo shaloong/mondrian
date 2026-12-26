@@ -5746,6 +5746,15 @@ parameter-builtin-grain-blend-mode-add = Add
 parameter-builtin-grain-blend-mode-screen = Screen
 parameter-builtin-grain-blend-mode-overlay = Overlay
 
+effect-color-compressor = Color Compressor
+parameter-group-color-compressor = Color Compressor
+parameter-mondrian-effect-builtin-color-compressor-target-red-label = Target Color Red
+parameter-mondrian-effect-builtin-color-compressor-target-green-label = Target Color Green
+parameter-mondrian-effect-builtin-color-compressor-target-blue-label = Target Color Blue
+parameter-mondrian-effect-builtin-color-compressor-hue-compression-label = Compress Hue
+parameter-mondrian-effect-builtin-color-compressor-saturation-compression-label = Compress Saturation
+parameter-mondrian-effect-builtin-color-compressor-luminance-compression-label = Compress Luminance
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (seconds)

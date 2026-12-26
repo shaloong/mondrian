@@ -6626,6 +6626,112 @@ fn inspector_shows_shadow_highlight_stage_a_rows_hides_inert_legacy_and_keeps_le
 }
 
 #[test]
+fn inspector_exposes_color_compressor_six_rows_and_add_node_action() {
+    use mondrian_timeline::GradeScope;
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("color-compressor-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::ColorCompressor },
+        ))
+        .expect("add Color Compressor");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 1);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.label, "色彩压缩");
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "目标色彩 Red",
+            "目标色彩 Green",
+            "目标色彩 Blue",
+            "压缩色相",
+            "压缩饱和度",
+            "压缩亮度",
+        ],
+        "fresh Color Compressor shows exactly the six workbook rows in order"
+    );
+    assert!(effect
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("色彩压缩")));
+    assert!(effect.properties.iter().all(|property| property.is_animatable));
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.value.clone())
+            .collect::<Vec<_>>(),
+        [
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+        ],
+        "workbook defaults: white target, compressions off"
+    );
+    assert!(
+        effect.properties.iter().all(|property| property.enum_labels.is_empty()),
+        "no preset-colour or other enum menu is invented"
+    );
+    assert!(
+        !effect.properties.iter().any(|property| matches!(
+            property.label.as_str(),
+            "强度" | "压缩量" | "目标色域" | "映射方法" | "当前色域" | "限制色域到"
+        )),
+        "no legacy amount or stale gamut-squeeze rows are exposed"
+    );
+
+    // The add-node allowlist reaches the new effect from the grade hierarchy;
+    // its label is the localized 色彩压缩 and there is exactly one entry.
+    state
+        .dispatch_action(
+            ProductAction::Grade(GradeProductAction::CreateDefinition(
+                GradeCreateDefinitionPayload {
+                    name: "Color Compressor Grade".to_owned(),
+                    assign_to: Some(GradeScope::Clip(clip_id)),
+                },
+            ))
+            .into_external_action(),
+        )
+        .expect("create clip grade");
+    let models = AppUiPanelModels::from_app_state(&state);
+    let add_labels = models
+        .inspector
+        .grade
+        .add_node_actions
+        .iter()
+        .map(|action| action.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        add_labels.contains(&"色彩压缩"),
+        "add-node allowlist must expose 色彩压缩: {add_labels:?}"
+    );
+    assert_eq!(
+        add_labels.iter().filter(|label| **label == "色彩压缩").count(),
+        1,
+        "one add-node action for the new effect"
+    );
+}
+
+#[test]
 fn inspector_exposes_grouped_typed_hdr_grading_and_supports_undo() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("hdr-grading-inspector");

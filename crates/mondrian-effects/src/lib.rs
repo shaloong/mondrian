@@ -60,6 +60,7 @@ mod ocio_color_space_transform;
 pub use ocio_color_space_transform::{
     OcioColorSpaceTransformError, PreparedOcioColorSpaceTransform,
 };
+pub mod color_compressor;
 pub mod film_damage;
 pub mod film_grain;
 pub mod glass;
@@ -652,6 +653,12 @@ pub use circle_ellipse_v2::{
     CIRCLE_ELLIPSE_V2_DEFAULT_OPACITY, CIRCLE_ELLIPSE_V2_DEFAULT_RADIUS,
     CIRCLE_ELLIPSE_V2_DEFAULT_RADIUS_Y, CIRCLE_ELLIPSE_V2_MAX_CONTEXT_SLIDER,
     CIRCLE_ELLIPSE_V2_MAX_COORDINATE, CIRCLE_ELLIPSE_V2_MAX_FEATHER, CIRCLE_ELLIPSE_V2_MAX_RADIUS,
+};
+pub use color_compressor::{
+    color_compressor_frame_f32, color_compressor_grade_from_node, ColorCompressorError,
+    ColorCompressorGrade, ColorCompressorParameters, COLOR_COMPRESSOR_DEFAULT_COMPRESSION,
+    COLOR_COMPRESSOR_DEFAULT_TARGET_COMPONENT, COLOR_COMPRESSOR_ESTIMATED_COST,
+    COLOR_COMPRESSOR_MAX_VALUE, COLOR_COMPRESSOR_MIN_VALUE, COLOR_COMPRESSOR_PARAMETER_IDS,
 };
 pub use color_difference_key::{
     color_difference_key_frame_f32, ColorDifferenceKeyError, ColorDifferenceKeyGrade,
@@ -1443,3 +1450,6 @@ mod flm01_film_grain_tests;
 
 #[cfg(test)]
 mod col14_shadow_highlight_tests;
+
+#[cfg(test)]
+mod col23_color_compressor_tests;

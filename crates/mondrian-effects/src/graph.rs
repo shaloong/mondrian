@@ -4216,6 +4216,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
+        // COL-23 Color Compressor is a CPU Float32 only, deterministic,
+        // stateless, current-frame scalar point grade: PixelLocal with no halo,
+        // no temporal read, no spatial pass and no GPU admission.
+        EffectRenderOp::ColorCompressor { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            ..cpu_float
+        },
         EffectRenderOp::Scanlines { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             ..cpu_float

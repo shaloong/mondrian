@@ -203,6 +203,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::ColorCompressor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_compressor",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ColorCurves { curves } => {
             apply_point_grade_rgba8(working, |rgb| curves.apply(rgb));
         }
@@ -1839,6 +1845,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // FLM-01 Film Grain Stage A is a scalar hash-lattice point kernel: no
         // frame-owned scratch, temporal input or history.
         EffectRenderOp::FilmGrain { .. } => 0,
+        // COL-23 Color Compressor is a scalar HSL point grade: no frame-owned
+        // scratch, temporal input or history.
+        EffectRenderOp::ColorCompressor { .. } => 0,
         EffectRenderOp::ColorAdjust { .. }
         | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
@@ -3604,6 +3613,14 @@ fn apply_render_op_f32_region_impl<E>(
                 *grade,
                 checkpoint,
             )?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorCompressor { grade } => {
+            // COL-23 is a PixelLocal scalar point grade: every positive-
+            // coverage pixel goes through the shared 4096-pixel checkpointed
+            // helper (alpha gate, no scratch, no temporal read). The grade is
+            // always non-identity here because the builder emits it only then.
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }
         EffectRenderOp::Grain { amount } => {

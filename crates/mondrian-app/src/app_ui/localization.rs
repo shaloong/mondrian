@@ -935,6 +935,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "去闪烁" => Some("parameter-group-deflicker"),
         "简易祛线" => Some("parameter-group-simple-wire-removal"),
         "油漆桶" => Some("parameter-group-paint-bucket"),
+        "色彩压缩" => Some("parameter-group-color-compressor"),
         _ => None,
     }
 }
@@ -2194,7 +2195,8 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 188);
+        assert_eq!(universe.len(), 189);
+        assert!(universe.contains("builtin.color_compressor"));
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.deflicker"));
         assert!(universe.contains("builtin.simple_wire_removal"));
@@ -4147,4 +4149,168 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
             assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
         }
     }
+}
+
+#[test]
+fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both_locales() {
+    use std::collections::BTreeSet;
+
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+    let effect_type = mondrian_effects::EffectType::ColorCompressor;
+    let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+        .expect("Color Compressor definition");
+    assert_eq!(
+        effect.properties.iter().count(),
+        6,
+        "fresh Color Compressor carries exactly the six workbook controls"
+    );
+    assert_eq!(effect_type.key(), "builtin.color_compressor");
+    assert_eq!(effect_type.display_name(), "色彩压缩");
+
+    // The new effect title localizes directly in both catalogs and in Pseudo.
+    assert_eq!(zh.text("effect-color-compressor"), "色彩压缩");
+    assert_eq!(en.text("effect-color-compressor"), "Color Compressor");
+    assert!(
+        pseudo.requested.get_message("effect-color-compressor").is_some(),
+        "missing Pseudo effect title"
+    );
+
+    // The new 色彩压缩 group maps to its FTL id and localizes in both locales.
+    assert_eq!(
+        builtin_parameter_group_message_id("色彩压缩"),
+        Some("parameter-group-color-compressor")
+    );
+    assert_eq!(zh.text("parameter-group-color-compressor"), "色彩压缩");
+    assert_eq!(
+        en.text("parameter-group-color-compressor"),
+        "Color Compressor"
+    );
+    assert!(
+        pseudo.requested.get_message("parameter-group-color-compressor").is_some(),
+        "missing Pseudo group heading"
+    );
+
+    // Six workbook-order labels, each with the definition's message id, copy
+    // and group literal; no option ids are added.
+    let labels = [
+        ("target_red", "目标色彩 Red", "Target Color Red"),
+        ("target_green", "目标色彩 Green", "Target Color Green"),
+        ("target_blue", "目标色彩 Blue", "Target Color Blue"),
+        ("hue_compression", "压缩色相", "Compress Hue"),
+        (
+            "saturation_compression",
+            "压缩饱和度",
+            "Compress Saturation",
+        ),
+        ("luminance_compression", "压缩亮度", "Compress Luminance"),
+    ];
+    assert_eq!(labels.len(), 6);
+    assert_eq!(
+        labels.map(|(parameter, _, _)| parameter),
+        mondrian_effects::COLOR_COMPRESSOR_PARAMETER_IDS
+    );
+    let mut label_keys = BTreeSet::new();
+    for (parameter, zh_label, en_label) in labels {
+        let address = format!("mondrian.effect.builtin.color_compressor.{parameter}.label");
+        assert_eq!(
+            zh.parameter_text(&address, "missing"),
+            zh_label,
+            "{address} zh"
+        );
+        assert_eq!(
+            en.parameter_text(&address, "missing"),
+            en_label,
+            "{address} en"
+        );
+        let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+        assert!(
+            pseudo.requested.get_message(&message).is_some(),
+            "missing Pseudo {message}"
+        );
+        label_keys.insert(message);
+        let row = effect
+            .properties
+            .property(&effect_type.property_path(parameter))
+            .expect("fresh Color Compressor row");
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some("色彩压缩"),
+            "{parameter} uses the new 色彩压缩 group"
+        );
+        assert_eq!(
+            row.descriptor.schema.message_id, address,
+            "{parameter} schema message id"
+        );
+        assert_eq!(
+            row.descriptor.display_name, zh_label,
+            "{parameter} display name"
+        );
+        assert!(row.descriptor.schema.is_animatable);
+        assert!(row.descriptor.schema.enum_options.is_empty());
+    }
+    assert_eq!(label_keys.len(), 6, "six new label ids");
+
+    // Parameter group text resolves the new group address for both locales.
+    assert_eq!(
+        zh.parameter_group_text(
+            "mondrian.effect.builtin.color_compressor.target_red",
+            "色彩压缩",
+        ),
+        "色彩压缩"
+    );
+    assert_eq!(
+        en.parameter_group_text(
+            "mondrian.effect.builtin.color_compressor.target_red",
+            "色彩压缩",
+        ),
+        "Color Compressor"
+    );
+
+    // Both catalogs carry the eight new keys (title + group + six labels) and
+    // keep every CMT-08 Gamut Limiter key untouched. Both are LF-only and
+    // BOM-free with identical key sets.
+    let mut new_keys = label_keys;
+    new_keys.insert("effect-color-compressor".to_owned());
+    new_keys.insert("parameter-group-color-compressor".to_owned());
+    assert_eq!(new_keys.len(), 8, "title + group + six labels");
+    let mut catalog_key_sets = Vec::new();
+    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+        assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+        assert!(
+            !catalog.starts_with('\u{feff}'),
+            "{locale} catalog must be BOM-free"
+        );
+        assert!(
+            catalog.ends_with('\n'),
+            "{locale} catalog needs its final LF"
+        );
+        assert!(
+            !catalog.ends_with("\n\n"),
+            "{locale} catalog has a blank tail"
+        );
+        let keys = catalog
+            .lines()
+            .filter_map(|line| {
+                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+            })
+            .collect::<BTreeSet<_>>();
+        for key in &new_keys {
+            assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
+        }
+        for legacy in [
+            "effect-gamut-compression",
+            "parameter-group-gamut-limiter",
+            "parameter-mondrian-effect-builtin-gamut-compression-amount-label",
+        ] {
+            assert!(keys.contains(legacy), "{locale} lost CMT-08 key {legacy}");
+        }
+        catalog_key_sets.push(keys);
+    }
+    assert_eq!(
+        catalog_key_sets[0], catalog_key_sets[1],
+        "catalog key sets must match"
+    );
 }

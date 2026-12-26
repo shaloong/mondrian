@@ -3025,6 +3025,7 @@ fn inspector_grade_hierarchy_model(
                         | EffectType::Curves
                         | EffectType::GamutCompression
                         | EffectType::HighlightRecovery
+                        | EffectType::ColorCompressor
                         | EffectType::HueSaturationLightness
                 )
             })

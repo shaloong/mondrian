@@ -1742,7 +1742,7 @@ fn universe_counts_and_effect_key_round_trip_are_unchanged() {
         .into_iter()
         .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
         .count();
-    assert_eq!(builtin_count, 188, "builtin effect count stays 188");
+    assert_eq!(builtin_count, 189, "COL-23 adds the 189th builtin effect");
     assert_eq!(
         EffectType::ChromaticAberration.key(),
         "builtin.chromatic_aberration"

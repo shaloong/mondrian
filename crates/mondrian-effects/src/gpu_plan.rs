@@ -1169,6 +1169,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // `EffectGpuPointOp::ShadowHighlight` variant and no spatial pass.
         // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
+        // COL-23 Color Compressor is CPU-only: there is no
+        // `EffectGpuPointOp::ColorCompressor` variant and no spatial pass.
+        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
         EffectRenderOp::ChromaKey { .. } => "chroma_key",

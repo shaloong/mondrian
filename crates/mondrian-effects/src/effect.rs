@@ -838,6 +838,17 @@ pub enum EffectRenderOp {
         /// Validated Stage-A parameters compiled for one working colour space.
         grade: crate::ShadowHighlightGrade,
     },
+    /// COL-23 Color Compressor: a validated clean-room CPU Float32 grade that
+    /// converges HSL coordinates toward one target colour.
+    ///
+    /// This is a new effect (`builtin.color_compressor`), with no legacy op,
+    /// no GPU lowering and no CMT-08 dialect involvement. It takes hash/shape
+    /// tag 199 (next free 200/200), cost 2, zero scratch and PixelLocal CPU
+    /// Float32-only requirements.
+    ColorCompressor {
+        /// Validated six-control grade with its precomputed target HSL.
+        grade: crate::ColorCompressorGrade,
+    },
     /// Compiled RGB/YRGB and secondary color curves.
     ColorCurves {
         curves: Arc<crate::PreparedColorCurves>,
@@ -1881,6 +1892,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::ShadowHighlight { grade } => {
                 formatter.debug_struct("ShadowHighlight").field("grade", grade).finish()
             }
+            Self::ColorCompressor { grade } => {
+                formatter.debug_struct("ColorCompressor").field("grade", grade).finish()
+            }
             Self::ColorCurves { curves } => {
                 formatter.debug_struct("ColorCurves").field("curves", curves).finish()
             }
@@ -2771,6 +2785,14 @@ impl EffectRenderOp {
                 // FLM-01's 197. `hash_state` covers the tag, all twelve
                 // effective controls and the working-space luminance
                 // coefficients; the inert legacy three are deliberately absent.
+                grade.hash_state(state);
+            }
+            EffectRenderOp::ColorCompressor { grade } => {
+                // COL-23 takes hash tag 199, the next free pair after COL-14's
+                // 198. The tag byte is followed by exactly the six canonical
+                // control bit patterns in schema order; there is no working
+                // space, target-derived flag or legacy payload.
+                199u8.hash(state);
                 grade.hash_state(state);
             }
             EffectRenderOp::ColorCurves { curves } => {
@@ -4042,6 +4064,7 @@ impl EffectRenderOp {
             | EffectRenderOp::HighlightRecovery { .. } => 1,
             EffectRenderOp::GamutLimiter { grade } => grade.estimated_cost(),
             EffectRenderOp::ShadowHighlight { .. } => crate::SHADOW_HIGHLIGHT_ESTIMATED_COST,
+            EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -4765,7 +4788,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 188] {
+fn builtin_effect_types() -> [EffectType; 189] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4955,6 +4978,7 @@ fn builtin_effect_types() -> [EffectType; 188] {
         EffectType::Denoise,
         EffectType::Deflicker,
         EffectType::SimpleWireRemoval,
+        EffectType::ColorCompressor,
     ]
 }
 
@@ -6005,6 +6029,43 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     Some(f64::from(minimum)),
                     Some(f64::from(maximum)),
                     Some(step),
+                );
+            }
+        }
+        EffectType::ColorCompressor => {
+            // COL-23: a new effect with one current schema and no legacy or
+            // inert rows. Six Float workbook controls in workbook order under
+            // the new 色彩压缩 group; all unitless, animatable, hard range
+            // 0..=1, UI step 0.001, with a white target and all compressions
+            // off (exact identity) by default. No enum options.
+            const GROUP: &str = "色彩压缩";
+            let defaults = crate::ColorCompressorParameters::default();
+            for (parameter, label, default) in [
+                ("target_red", "目标色彩 Red", defaults.target_red),
+                ("target_green", "目标色彩 Green", defaults.target_green),
+                ("target_blue", "目标色彩 Blue", defaults.target_blue),
+                ("hue_compression", "压缩色相", defaults.hue_compression),
+                (
+                    "saturation_compression",
+                    "压缩饱和度",
+                    defaults.saturation_compression,
+                ),
+                (
+                    "luminance_compression",
+                    "压缩亮度",
+                    defaults.luminance_compression,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(f64::from(crate::COLOR_COMPRESSOR_MIN_VALUE)),
+                    Some(f64::from(crate::COLOR_COMPRESSOR_MAX_VALUE)),
+                    Some(0.001),
                 );
             }
         }
@@ -23492,6 +23553,14 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
+        EffectType::ColorCompressor => EffectExecutionContract {
+            // COL-23 is CPU Float32 only by definition: no GPU pass, admission
+            // or U8/temporal path exists. Deterministic, stateless,
+            // CURRENT_FRAME, PixelLocal, frame lifetime and LinearChain all come
+            // from cpu_linear; no per-instance narrowing is needed.
+            execution_modes: EffectExecutionModes::CPU_F32,
+            ..cpu_linear
+        },
     }
 }
 
@@ -24265,6 +24334,22 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 }
             }))
         }
+        EffectType::ColorCompressor => Some(Arc::new(move |effect, context, graph| {
+            let grade =
+                crate::color_compressor::color_compressor_grade_from_node(effect, context.time)
+                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    })?;
+            // COL-23: the exact identity (all strengths zero, or an achromatic
+            // target with only hue compression) emits no op. Any active grade
+            // is one scalar CPU point op; there is no fallback or legacy path.
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::ColorCompressor { grade });
+            }
+            Ok(())
+        })),
         EffectType::Qualifier => {
             let mode_id = builtin_parameter_id(effect_type, "mode");
             let samples_id = builtin_parameter_id(effect_type, "samples");
@@ -35327,6 +35412,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Denoise => "降噪",
         EffectType::Deflicker => "去闪烁",
         EffectType::SimpleWireRemoval => "简易祛线",
+        EffectType::ColorCompressor => "色彩压缩",
         EffectType::External(_) => "外部效果",
     }
 }
@@ -36788,6 +36874,7 @@ mod tests {
             EffectType::Denoise,
             EffectType::Deflicker,
             EffectType::SimpleWireRemoval,
+            EffectType::ColorCompressor,
         ]
         .into_iter()
         .map(|effect_type| effect_type.key())

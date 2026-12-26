@@ -4457,6 +4457,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Grain { .. } => "grain",
         crate::EffectRenderOp::FilmGrain { .. } => "film_grain",
         crate::EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
+        crate::EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         crate::EffectRenderOp::Invert { .. } => "invert",
         crate::EffectRenderOp::BoxBlur { .. } => "box_blur",
         crate::EffectRenderOp::HueSaturation { .. } => "hue_saturation",
