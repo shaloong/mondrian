@@ -466,6 +466,61 @@ impl PreparedEffectStack {
     }
 }
 
+/// Evaluate a frozen legacy 19-key Qualifier at zero time and run the original
+/// `PreparedQualifier::new` validation. Bag identity and descriptor checks
+/// happen in the caller; this mirrors the legacy graph builder's defaults.
+fn legacy_qualifier_parameters_valid(effect: &EffectNode) -> Result<(), String> {
+    let parameter = |name: &str| {
+        crate::EffectType::Qualifier
+            .parameter_id(name)
+            .unwrap_or_else(|_| panic!("builtin Qualifier parameter `{name}`"))
+    };
+    let value = |name: &str| effect.evaluate_parameter(&parameter(name), TimelineTime::ZERO);
+    let float = |name: &str, default: f32| match value(name) {
+        Some(PropertyValue::Float(number)) => number,
+        _ => default,
+    };
+    let mode = match value("mode") {
+        Some(PropertyValue::Enum(key)) if key == "three_dimensional" => {
+            crate::QualifierMode::ThreeDimensional
+        }
+        _ => crate::QualifierMode::Hsl,
+    };
+    let samples = effect
+        .evaluate_qualifier_samples_parameter(&parameter("samples"), TimelineTime::ZERO)
+        .unwrap_or_else(mondrian_core::automation::QualifierSampleSet::green_screen);
+    let denoise_radius = match value("denoise_radius") {
+        Some(PropertyValue::Int(radius)) => {
+            radius.clamp(0, i64::from(crate::MAX_QUALIFIER_DENOISE_RADIUS)) as u32
+        }
+        _ => 0,
+    };
+    crate::PreparedQualifier::new(
+        crate::QualifierAuthoring {
+            mode,
+            hue_center_degrees: float("hue_center", 120.0),
+            hue_width_degrees: float("hue_width", 80.0),
+            hue_softness_degrees: float("hue_softness", 20.0),
+            saturation_low: float("saturation_low", 0.2),
+            saturation_high: float("saturation_high", 1.0),
+            saturation_softness: float("saturation_softness", 0.1),
+            luminance_low: float("luminance_low", 0.0),
+            luminance_high: float("luminance_high", 1.0),
+            luminance_softness: float("luminance_softness", 0.1),
+            samples: (mode == crate::QualifierMode::ThreeDimensional).then_some(&samples),
+            three_d_tolerance: float("three_d_tolerance", 0.12),
+            three_d_softness: float("three_d_softness", 0.08),
+            denoise_radius,
+            blur_radius: float("blur_radius", 0.0),
+            clean_black: float("clean_black", 0.0),
+            clean_white: float("clean_white", 0.0),
+        },
+        WorkingColorSpace::LinearRec709,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn validate_effect_schema_in_project(
     effect: &EffectNode,
     definition: &EffectDefinition,
@@ -665,6 +720,100 @@ pub(crate) fn validate_effect_schema_in_project(
                 },
             )?;
         }
+        return Ok(());
+    }
+    if effect.effect_type == crate::EffectType::Qualifier {
+        let dialect =
+            crate::qualifier_keyer::qualifier_keyer_dialect(effect).map_err(|reason| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                }
+            })?;
+        if dialect == crate::qualifier_keyer::QualifierKeyerDialect::HslKeyer {
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            // Validation is working-space independent apart from coefficients;
+            // LinearRec709 is the canonical zero-time validation space.
+            crate::qualifier_keyer::qualifier_keyer_parameters(
+                effect,
+                TimelineTime::ZERO,
+                WorkingColorSpace::LinearRec709,
+            )
+            .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            })?;
+            return Ok(());
+        }
+        // Legacy 19-key bags keep the frozen descriptors and are validated
+        // against the old `PreparedQualifier` contract; they never fall back
+        // into the fresh 39-key path.
+        let legacy = crate::effect::legacy_qualifier_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        if actual.len() != expected_legacy.len() {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!(
+                    "legacy Qualifier carries {} parameters; expected exactly the frozen 19 legacy parameters",
+                    actual.len()
+                ),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "unexpected legacy Qualifier parameter schema `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Qualifier parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        legacy_qualifier_parameters_valid(effect).map_err(|reason| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            }
+        })?;
         return Ok(());
     }
     if effect.effect_type == crate::EffectType::LumaKey {
@@ -1939,6 +2088,7 @@ fn evaluate_instance_into_builder(
                 instance.effect.effect_type,
                 crate::EffectType::Crop
                     | crate::EffectType::Vignette
+                    | crate::EffectType::Qualifier
                     | crate::EffectType::LumaKey
                     | crate::EffectType::ChromaKey
                     | crate::EffectType::WhiteBalance

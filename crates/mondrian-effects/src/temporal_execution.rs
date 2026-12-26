@@ -4602,6 +4602,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::ChromaKeyWorkbook { .. } => "chroma_key_workbook",
         crate::EffectRenderOp::LumaKeyMatte { .. } => "luma_key_matte",
         crate::EffectRenderOp::Qualifier { .. } => "qualifier",
+        crate::EffectRenderOp::QualifierKeyer { .. } => "qualifier_keyer",
         crate::EffectRenderOp::MattePreview { .. } => "matte_preview",
         crate::EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",
         crate::EffectRenderOp::GaussianBlurControlled { .. } => "gaussian_blur_controlled",

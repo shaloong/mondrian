@@ -3435,6 +3435,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChromaKeyWorkbook { .. } => "chroma_key_workbook",
         EffectRenderOp::LumaKeyMatte { .. } => "luma_key_matte",
         EffectRenderOp::Qualifier { .. } => "qualifier",
+        EffectRenderOp::QualifierKeyer { .. } => "qualifier_keyer",
         EffectRenderOp::MattePreview { .. } => "matte_preview",
         EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",
         EffectRenderOp::GaussianBlurControlled { .. } => "gaussian_blur_controlled",

@@ -1184,6 +1184,11 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChromaKeyWorkbook { .. } => "chroma_key_workbook",
         EffectRenderOp::LumaKeyMatte { .. } => "luma_key_matte",
         EffectRenderOp::Qualifier { .. } => "qualifier",
+        // KEY-14 Stage-A HSL Keyer is CPU-only: there is no
+        // `EffectGpuPointOp::QualifierKeyer` variant and no spatial pass.
+        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        // Legacy `Qualifier` keeps its GPU lane.
+        EffectRenderOp::QualifierKeyer { .. } => "qualifier_keyer",
         EffectRenderOp::MattePreview { .. } => "matte_preview",
         EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",
         EffectRenderOp::GaussianBlurControlled { .. } => "gaussian_blur_controlled",

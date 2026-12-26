@@ -230,6 +230,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::QualifierKeyer { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "qualifier_keyer",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::HueSaturationLightness { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "hue_saturation_lightness",
@@ -1582,6 +1588,10 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::LumaKeyMatte { prepared } if prepared.thin_pixels() != 0.0 => {
             (width as usize).saturating_mul(height as usize)
         }
+        // KEY-14 charges its complete scalar-plane budget as one RGBA-f32
+        // scratch frame in `render_op_f32_scratch_frame_upper_bound`; no
+        // explicit tile bytes are added on top.
+        EffectRenderOp::QualifierKeyer { .. } => 0,
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
@@ -1648,6 +1658,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::GaussianBlur { .. }
         | EffectRenderOp::GaussianBlurControlled { .. }
         | EffectRenderOp::Qualifier { .. } => 1,
+        // KEY-14 reserves at most two scalar f32 planes (8 bytes/pixel) and
+        // conservatively charges one RGBA-f32 scratch frame (16 bytes/pixel).
+        EffectRenderOp::QualifierKeyer { .. } => 1,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
         // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
@@ -2367,6 +2380,37 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 }
                 crate::LumaKeyMatteError::RoiOutsideFrame { .. } => {
                     ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::QualifierKeyer { keyer } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::apply_qualifier_keyer_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.frame_width as usize,
+                region.frame_height as usize,
+                keyer,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::QualifierKeyerExecutionError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::QualifierKeyerExecutionError::AllocationUnavailable { required_bytes } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::AllocationUnavailable { required_bytes },
+                    )
+                }
+                crate::QualifierKeyerExecutionError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::QualifierKeyerExecutionError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
                 }
             })?;
             Ok(true)
@@ -3902,7 +3946,8 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::DeadPixelFixer { .. }
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::Custom { .. }
-        | EffectRenderOp::LumaKeyMatte { .. } => Ok(false),
+        | EffectRenderOp::LumaKeyMatte { .. }
+        | EffectRenderOp::QualifierKeyer { .. } => Ok(false),
     }
 }
 

@@ -3034,6 +3034,10 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // CMT-07 Gamut Mapping takes the next free shape tag after COL-14
         // Stage B's 200. It adds no fused point kind and no spatial pass.
         EffectRenderOp::GamutMapping { .. } => 201,
+        // KEY-14 Stage-A HSL Keyer takes the next free shape tag after CMT-07's
+        // 201. It adds no fused point kind and no spatial pass; legacy
+        // Qualifier keeps its shape tag 15 and GPU lowering.
+        EffectRenderOp::QualifierKeyer { .. } => 202,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5911,6 +5915,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ChromaKeyWorkbook { .. }
             | crate::EffectRenderOp::LumaKeyMatte { .. }
             | crate::EffectRenderOp::Qualifier { .. }
+            | crate::EffectRenderOp::QualifierKeyer { .. }
             | crate::EffectRenderOp::MattePreview { .. }
             | crate::EffectRenderOp::Vignette { .. }
             | crate::EffectRenderOp::Grain { .. }

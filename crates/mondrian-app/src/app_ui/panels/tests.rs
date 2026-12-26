@@ -17580,3 +17580,273 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
         "one add-node action for the new effect"
     );
 }
+
+#[test]
+fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("key14-hsl-keyer-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Qualifier },
+        ))
+        .expect("add Qualifier");
+
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        assert_eq!(models.inspector.effects.len(), 1);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.label, "限定器");
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "选择模式",
+                "采样颜色",
+                "色相中心",
+                "色相宽度",
+                "色相柔化",
+                "饱和度低",
+                "饱和度高",
+                "饱和度柔化",
+                "亮度低",
+                "亮度高",
+                "亮度柔化",
+                "3D 容差",
+                "3D 柔化",
+                "模糊半径",
+                "净化黑场",
+                "净化白场",
+                "降噪",
+                "反向",
+                "Matte 预览",
+                "使用色相",
+                "使用饱和度",
+                "使用亮度",
+                "黑场裁切",
+                "白场裁切",
+                "内/外比例",
+                "形态学操作",
+                "变形形状",
+                "形态学算法半径",
+                "变形迭代",
+                "阴影",
+                "中间调",
+                "高光",
+                "蒙版形状",
+                "边缘柔化",
+                "反向",
+                "中心",
+                "边框宽度",
+                "边框高度",
+                "旋转",
+            ],
+            "fresh 39-key HSL Keyer shows every legacy and Stage-A row in schema order"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("颜色选择器"),
+                Some("颜色选择器 · 3D"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器 · 遮罩"),
+                Some("颜色选择器 · 遮罩"),
+                Some("颜色选择器 · 遮罩"),
+                Some("HSL 键控"),
+                Some("HSL 键控"),
+                Some("HSL 键控"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+            ]
+        );
+        // Fresh workbook defaults and the three reused shared labels.
+        assert_eq!(effect.properties[13].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[15].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[16].value, PropertyValue::Int(0));
+        assert_eq!(effect.properties[17].value, PropertyValue::Bool(true));
+        assert_eq!(effect.properties[18].value, PropertyValue::Bool(false));
+        assert_eq!(effect.properties[13].hard_max, Some(2000.0));
+        assert_eq!(effect.properties[13].hard_min, Some(0.0));
+        assert_eq!(effect.properties[13].step, Some(0.1));
+        assert_eq!(effect.properties[17].label, "反向");
+        assert_eq!(effect.properties[18].label, "Matte 预览");
+        assert_eq!(effect.properties[19].value, PropertyValue::Bool(true));
+        assert_eq!(effect.properties[21].value, PropertyValue::Bool(true));
+        assert_eq!(effect.properties[22].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[23].value, PropertyValue::Float(100.0));
+        assert_eq!(effect.properties[24].value, PropertyValue::Float(0.0));
+        assert_eq!(
+            effect.properties[25].value,
+            PropertyValue::Enum("closing".to_owned())
+        );
+        assert_eq!(
+            effect.properties[26].value,
+            PropertyValue::Enum("circle".to_owned())
+        );
+        assert_eq!(effect.properties[27].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[28].value, PropertyValue::Int(1));
+        assert_eq!(effect.properties[29].value, PropertyValue::Float(1.0));
+        assert_eq!(effect.properties[31].value, PropertyValue::Float(1.0));
+        assert_eq!(
+            effect.properties[32].value,
+            PropertyValue::Enum("none".to_owned())
+        );
+        assert_eq!(effect.properties[33].value, PropertyValue::Float(0.35));
+        assert_eq!(effect.properties[34].value, PropertyValue::Bool(false));
+        assert_eq!(
+            effect.properties[35].value,
+            PropertyValue::Vec2(glam::Vec2::new(0.5, 0.5))
+        );
+        assert_eq!(effect.properties[36].value, PropertyValue::Float(0.75));
+        assert_eq!(effect.properties[37].value, PropertyValue::Float(0.75));
+        assert_eq!(effect.properties[38].value, PropertyValue::Float(0.0));
+        for index in [0, 1, 25, 26, 32] {
+            assert!(
+                !effect.properties[index].is_animatable,
+                "menu/sample row {index} is not animatable"
+            );
+        }
+        for index in [17, 19, 22, 28, 35] {
+            assert!(
+                effect.properties[index].is_animatable,
+                "boolean/int/vec2 row {index} is animatable at exact time"
+            );
+        }
+        assert_eq!(effect.properties[13].enum_labels.len(), 0);
+        let morph_operation = &effect.properties[25];
+        assert_eq!(morph_operation.enum_labels.len(), 4);
+        assert_eq!(morph_operation.enum_labels["shrink"], "收缩");
+        assert_eq!(morph_operation.enum_labels["grow"], "扩展");
+        assert_eq!(morph_operation.enum_labels["opening"], "开放");
+        assert_eq!(morph_operation.enum_labels["closing"], "闭合");
+        let morph_shape = &effect.properties[26];
+        assert_eq!(morph_shape.enum_labels.len(), 3);
+        assert_eq!(morph_shape.enum_labels["circle"], "圆形");
+        assert_eq!(morph_shape.enum_labels["square"], "方形");
+        assert_eq!(morph_shape.enum_labels["diamond"], "菱形");
+        let garbage_shape = &effect.properties[32];
+        assert_eq!(garbage_shape.enum_labels.len(), 3);
+        assert_eq!(garbage_shape.enum_labels["none"], "无");
+        assert_eq!(garbage_shape.enum_labels["rectangle"], "矩形");
+        assert_eq!(garbage_shape.enum_labels["ellipse"], "椭圆");
+    }
+
+    // Replacing the bag with the frozen legacy 19-key schema shows the old rows
+    // and old groups (shared rows keep the updated workbook wording).
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        sequence.video_tracks[0].clips[0].effects[0].properties =
+            mondrian_effects::legacy_qualifier_properties();
+    }
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.properties.len(), 19);
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "选择模式",
+            "采样颜色",
+            "色相中心",
+            "色相宽度",
+            "色相柔化",
+            "饱和度低",
+            "饱和度高",
+            "饱和度柔化",
+            "亮度低",
+            "亮度高",
+            "亮度柔化",
+            "3D 容差",
+            "3D 柔化",
+            "模糊半径",
+            "净化黑场",
+            "净化白场",
+            "降噪",
+            "反向",
+            "Matte 预览",
+        ]
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.group_label.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("颜色选择器"),
+            Some("颜色选择器 · 3D"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器"),
+            Some("颜色选择器 · 遮罩"),
+            Some("颜色选择器 · 遮罩"),
+            Some("颜色选择器 · 遮罩"),
+        ]
+    );
+    assert_eq!(effect.properties[17].value, PropertyValue::Bool(false));
+    assert_eq!(effect.properties[13].hard_max, Some(12.0));
+    assert!(
+        effect
+            .properties
+            .iter()
+            .all(|property| property.label != "形态学操作" && property.label != "边框宽度"),
+        "legacy rows must not leak the fresh Stage-A controls"
+    );
+}

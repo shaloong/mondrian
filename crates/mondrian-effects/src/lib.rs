@@ -346,6 +346,7 @@ pub mod polar_coordinates;
 pub mod posterize;
 pub mod posterize_time;
 pub mod qualifier;
+pub mod qualifier_keyer;
 pub mod ramp;
 pub mod remove_color_matting;
 pub mod scanlines;
@@ -733,11 +734,11 @@ pub use effect::{
     build_effect_render_graph, compile_clip_effect_graph, effect_category_tree, effect_definition,
     effect_display_name, effect_library_types, effect_registry_revision, instantiate_effect_node,
     instantiate_effect_node_with_project_geometry, legacy_grain_properties,
-    legacy_highlight_recovery_properties, register_effect_definition, CustomEffectProcessorBinding,
-    EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode, EffectColorDomain,
-    EffectColorDomainContract, EffectDefinition, EffectDefinitionError, EffectEvalContext,
-    EffectFrameContext, EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder,
-    EffectGraphPreparer, EffectInstantiationError, EffectNode, EffectNodeExt,
+    legacy_highlight_recovery_properties, legacy_qualifier_properties, register_effect_definition,
+    CustomEffectProcessorBinding, EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode,
+    EffectColorDomain, EffectColorDomainContract, EffectDefinition, EffectDefinitionError,
+    EffectEvalContext, EffectFrameContext, EffectFrameContextError, EffectGraphBuildError,
+    EffectGraphBuilder, EffectGraphPreparer, EffectInstantiationError, EffectNode, EffectNodeExt,
     EffectPreparationContext, EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp,
     EffectRenderParamsBuilder, EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery,
     EffectType, PreparedEffectEvaluator, PreparedLut3D,
@@ -1039,6 +1040,13 @@ pub use prism_blur::{
 pub use qualifier::{
     PreparedQualifier, QualifierAuthoring, QualifierError, QualifierMode,
     MAX_QUALIFIER_BLUR_RADIUS, MAX_QUALIFIER_DENOISE_RADIUS,
+};
+pub use qualifier_keyer::{
+    apply_qualifier_keyer_rgba_f32_controlled, qualifier_keyer_dialect, qualifier_keyer_parameters,
+    PreparedQualifierKeyer, QualifierGarbageMatteShape, QualifierKeyerDialect, QualifierKeyerError,
+    QualifierKeyerExecutionError, QualifierKeyerOptions, QualifierMorphOperation,
+    QualifierMorphShape, MAX_QUALIFIER_KEYER_BLUR_RADIUS, MAX_QUALIFIER_KEYER_MORPH_ITERATIONS,
+    MAX_QUALIFIER_KEYER_MORPH_RADIUS, QUALIFIER_KEYER_ESTIMATED_COST,
 };
 pub use radial_blur::{
     radial_blur_frame_f32, radial_blur_jitter, RadialBlurError, RadialBlurGrade, RadialBlurMode,
@@ -1445,6 +1453,9 @@ mod col05_exposure_tests;
 
 #[cfg(test)]
 mod key12_luma_key_tests;
+
+#[cfg(test)]
+mod key14_hsl_keyer_tests;
 
 #[cfg(test)]
 mod key11_chroma_key_tests;

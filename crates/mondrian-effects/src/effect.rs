@@ -887,6 +887,17 @@ pub enum EffectRenderOp {
     Qualifier {
         qualifier: Arc<crate::PreparedQualifier>,
     },
+    /// KEY-14 Stage-A HSL Keyer additive v2 dialect for `builtin.qualifier`:
+    /// a validated clean-room CPU Float32 keyer, full-frame only.
+    ///
+    /// The legacy `Qualifier { qualifier }` op above keeps hash tag 14, shape
+    /// tag 15, its old kernel, old pixels and the old GPU lane. This op takes
+    /// hash/shape tag 202 (next free 203/203), cost 8 and one RGBA-f32 scratch
+    /// frame. Its 39 fresh controls and working-space luminance coefficients
+    /// are exactly the validated keyer.
+    QualifierKeyer {
+        keyer: Arc<crate::PreparedQualifierKeyer>,
+    },
     /// Scene-linear RGB chromaticity selection into an AlphaMask.
     ChromaKey {
         keyer: crate::PreparedChromaKey,
@@ -1939,6 +1950,10 @@ impl std::fmt::Debug for EffectRenderOp {
                 .debug_struct("Qualifier")
                 .field("semantic_fingerprint", qualifier.semantic_fingerprint())
                 .finish(),
+            Self::QualifierKeyer { keyer } => formatter
+                .debug_struct("QualifierKeyer")
+                .field("semantic_fingerprint", keyer.semantic_fingerprint())
+                .finish(),
             Self::ChromaKey { keyer } => {
                 formatter.debug_struct("ChromaKey").field("keyer", keyer).finish()
             }
@@ -2860,6 +2875,15 @@ impl EffectRenderOp {
             EffectRenderOp::Qualifier { qualifier } => {
                 14u8.hash(state);
                 qualifier.semantic_fingerprint().hash(state);
+            }
+            EffectRenderOp::QualifierKeyer { keyer } => {
+                // KEY-14 Stage A takes hash tag 202, the next free pair after
+                // CMT-07 Gamut Mapping's 201. The tag byte is followed by the
+                // SHA-256 fingerprint over all 39 fresh controls, samples and
+                // working-space luminance coefficients. Legacy Qualifier keeps
+                // tag 14 and its untouched fingerprint.
+                202u8.hash(state);
+                keyer.semantic_fingerprint().hash(state);
             }
             EffectRenderOp::ChromaKey { keyer } => {
                 20u8.hash(state);
@@ -4129,6 +4153,9 @@ impl EffectRenderOp {
             EffectRenderOp::HueSaturationLightness { .. } => 2,
             EffectRenderOp::Qualifier { qualifier } => {
                 4 + qualifier.denoise_radius() + qualifier.input_halo()
+            }
+            EffectRenderOp::QualifierKeyer { .. } => {
+                crate::qualifier_keyer::QUALIFIER_KEYER_ESTIMATED_COST
             }
             EffectRenderOp::ChromaKey { .. } => 2,
             EffectRenderOp::ChromaKeyWorkbook { .. } => 3,
@@ -6342,6 +6369,11 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::Qualifier => {
+            // KEY-14 Stage A: fresh nodes are the additive HSL Keyer v2 bag.
+            // All 19 legacy keys are retained verbatim by identity for KEY-02
+            // Color Range authoring and matte-preview; the 20 new keys follow
+            // in workbook order. Old 19-key bags are frozen by
+            // `legacy_qualifier_properties` and never reach this schema.
             define_builtin_enum_property(
                 &mut properties,
                 &effect_type,
@@ -6385,14 +6417,14 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 ("three_d_softness", "3D 柔化", 0.08, 0.0, 2.0, 0.01),
                 (
                     "blur_radius",
-                    "Matte 羽化",
+                    "模糊半径",
                     0.0,
                     0.0,
-                    crate::MAX_QUALIFIER_BLUR_RADIUS as f64,
+                    f64::from(crate::qualifier_keyer::MAX_QUALIFIER_KEYER_BLUR_RADIUS),
                     0.1,
                 ),
-                ("clean_black", "Clean Black", 0.0, 0.0, 0.49, 0.01),
-                ("clean_white", "Clean White", 0.0, 0.0, 0.49, 0.01),
+                ("clean_black", "净化黑场", 0.0, 0.0, 0.49, 0.01),
+                ("clean_white", "净化白场", 0.0, 0.0, 0.49, 0.01),
             ] {
                 define_builtin_property(
                     &mut properties,
@@ -6411,26 +6443,247 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 &effect_type,
                 "denoise_radius",
                 "Qualifier · Matte",
-                "Denoise 半径",
+                "降噪",
                 PropertyValue::Int(0),
                 Some(0.0),
                 Some(crate::MAX_QUALIFIER_DENOISE_RADIUS as f64),
                 Some(1.0),
             );
-            for (parameter, label) in [("invert", "反转 Matte"), ("matte_preview", "Matte 预览")]
-            {
+            for (parameter, label, default) in [
+                ("invert", "反向", true),
+                ("matte_preview", "Matte 预览", false),
+            ] {
                 define_builtin_property(
                     &mut properties,
                     &effect_type,
                     parameter,
                     "Qualifier · Matte",
                     label,
-                    PropertyValue::Bool(false),
+                    PropertyValue::Bool(default),
                     None,
                     None,
                     None,
                 );
             }
+
+            // --- KEY-14 Stage-A workbook properties (workbook order) ---
+            for (parameter, label) in [
+                ("use_hue", "使用色相"),
+                ("use_saturation", "使用饱和度"),
+                ("use_luminance", "使用亮度"),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "HSL Keyer",
+                    label,
+                    PropertyValue::Bool(true),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            for (parameter, label, default, minimum, maximum, step) in [
+                ("black_clip", "黑场裁切", 0.0, 0.0, 100.0, 1.0),
+                ("white_clip", "白场裁切", 100.0, 0.0, 100.0, 1.0),
+                ("in_out_ratio", "内/外比例", 0.0, -100.0, 100.0, 1.0),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "HSL Keyer · Finesse",
+                    label,
+                    PropertyValue::Float(default),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "morph_operation",
+                "HSL Keyer · Finesse",
+                "形态学操作",
+                "closing",
+                vec![
+                    ParameterEnumOption::new(
+                        "shrink",
+                        "收缩",
+                        "builtin.qualifier.morph_operation.shrink",
+                    ),
+                    ParameterEnumOption::new(
+                        "grow",
+                        "扩展",
+                        "builtin.qualifier.morph_operation.grow",
+                    ),
+                    ParameterEnumOption::new(
+                        "opening",
+                        "开放",
+                        "builtin.qualifier.morph_operation.opening",
+                    ),
+                    ParameterEnumOption::new(
+                        "closing",
+                        "闭合",
+                        "builtin.qualifier.morph_operation.closing",
+                    ),
+                ],
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "morph_shape",
+                "HSL Keyer · Finesse",
+                "变形形状",
+                "circle",
+                vec![
+                    ParameterEnumOption::new(
+                        "circle",
+                        "圆形",
+                        "builtin.qualifier.morph_shape.circle",
+                    ),
+                    ParameterEnumOption::new(
+                        "square",
+                        "方形",
+                        "builtin.qualifier.morph_shape.square",
+                    ),
+                    ParameterEnumOption::new(
+                        "diamond",
+                        "菱形",
+                        "builtin.qualifier.morph_shape.diamond",
+                    ),
+                ],
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "morph_radius",
+                "HSL Keyer · Finesse",
+                "形态学算法半径",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(f64::from(
+                    crate::qualifier_keyer::MAX_QUALIFIER_KEYER_MORPH_RADIUS,
+                )),
+                Some(0.1),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "morph_iterations",
+                "HSL Keyer · Finesse",
+                "变形迭代",
+                PropertyValue::Int(1),
+                Some(1.0),
+                Some(f64::from(
+                    crate::qualifier_keyer::MAX_QUALIFIER_KEYER_MORPH_ITERATIONS,
+                )),
+                Some(1.0),
+            );
+            for (parameter, label, default) in [
+                ("shadow", "阴影", 1.0),
+                ("midtone", "中间调", 1.0),
+                ("highlight", "高光", 1.0),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "HSL Keyer · Finesse",
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(2.0),
+                    Some(0.01),
+                );
+            }
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "garbage_matte_shape",
+                "HSL Keyer · Garbage Matte",
+                "蒙版形状",
+                "none",
+                vec![
+                    ParameterEnumOption::new(
+                        "none",
+                        "无",
+                        "builtin.qualifier.garbage_matte_shape.none",
+                    ),
+                    ParameterEnumOption::new(
+                        "rectangle",
+                        "矩形",
+                        "builtin.qualifier.garbage_matte_shape.rectangle",
+                    ),
+                    ParameterEnumOption::new(
+                        "ellipse",
+                        "椭圆",
+                        "builtin.qualifier.garbage_matte_shape.ellipse",
+                    ),
+                ],
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "garbage_matte_softness",
+                "HSL Keyer · Garbage Matte",
+                "边缘柔化",
+                PropertyValue::Float(0.35),
+                Some(0.0),
+                Some(1.0),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "garbage_matte_invert",
+                "HSL Keyer · Garbage Matte",
+                "反向",
+                PropertyValue::Bool(false),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "garbage_matte_center",
+                "HSL Keyer · Garbage Matte",
+                "中心",
+                PropertyValue::Vec2(glam::Vec2::new(0.5, 0.5)),
+                Some(0.0),
+                Some(1.0),
+                None,
+            );
+            for (parameter, label, default) in [
+                ("garbage_matte_width", "边框宽度", 0.75),
+                ("garbage_matte_height", "边框高度", 0.75),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    "HSL Keyer · Garbage Matte",
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(2.0),
+                    Some(0.01),
+                );
+            }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "garbage_matte_rotation",
+                "HSL Keyer · Garbage Matte",
+                "旋转",
+                PropertyValue::Float(0.0),
+                Some(-180.0),
+                Some(180.0),
+                Some(1.0),
+            );
         }
         EffectType::HueSaturationLightness => {
             define_builtin_property(
@@ -21928,8 +22181,111 @@ pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
 /// `size`: Float `0.1..=4`, default `1`, label `颗粒尺寸`) under group `颗粒`.
 /// A legacy bag may store either or both of them (any saved subset) and is
 /// never backfilled with any of the 42 v2-exclusive IDs. This helper is public so
-/// tests and callers in sibling crates can explicitly construct a legacy node
-/// instead of mutating the fresh 44-property v2 bag.
+/// Frozen legacy Qualifier schema (19 keys), copied verbatim from the pre-KEY-14
+/// definition. Old stored nodes keep these descriptors, the legacy
+/// `PreparedQualifier` op, hash tag 14, shape tag 15 and the legacy GPU lane.
+/// Fresh nodes carry the 39-key HSL Keyer v2 bag in `default_properties_for`.
+pub fn legacy_qualifier_properties() -> PropertyBag {
+    let effect_type = EffectType::Qualifier;
+    let mut properties = PropertyBag::default();
+    define_builtin_enum_property(
+        &mut properties,
+        &effect_type,
+        "mode",
+        "Qualifier",
+        "选择模式",
+        "hsl",
+        vec![
+            ParameterEnumOption::new("hsl", "HSL", "mondrian.effect.qualifier.mode.hsl"),
+            ParameterEnumOption::new(
+                "three_dimensional",
+                "3D",
+                "mondrian.effect.qualifier.mode.three_dimensional",
+            ),
+        ],
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "samples",
+        "Qualifier · 3D",
+        "采样颜色",
+        PropertyValue::QualifierSamples(
+            mondrian_core::automation::QualifierSampleSet::green_screen(),
+        ),
+        None,
+        None,
+        None,
+    );
+    for (parameter, label, default, minimum, maximum, step) in [
+        ("hue_center", "色相中心", 120.0, 0.0, 360.0, 1.0),
+        ("hue_width", "色相宽度", 80.0, 0.0, 360.0, 1.0),
+        ("hue_softness", "色相柔化", 20.0, 0.0, 180.0, 1.0),
+        ("saturation_low", "饱和度低", 0.2, 0.0, 1.0, 0.01),
+        ("saturation_high", "饱和度高", 1.0, 0.0, 1.0, 0.01),
+        ("saturation_softness", "饱和度柔化", 0.1, 0.0, 1.0, 0.01),
+        ("luminance_low", "亮度低", 0.0, 0.0, 1.0, 0.01),
+        ("luminance_high", "亮度高", 1.0, 0.0, 1.0, 0.01),
+        ("luminance_softness", "亮度柔化", 0.1, 0.0, 1.0, 0.01),
+        ("three_d_tolerance", "3D 容差", 0.12, 0.0, 2.0, 0.01),
+        ("three_d_softness", "3D 柔化", 0.08, 0.0, 2.0, 0.01),
+        (
+            "blur_radius",
+            "Matte 羽化",
+            0.0,
+            0.0,
+            crate::MAX_QUALIFIER_BLUR_RADIUS as f64,
+            0.1,
+        ),
+        ("clean_black", "Clean Black", 0.0, 0.0, 0.49, 0.01),
+        ("clean_white", "Clean White", 0.0, 0.0, 0.49, 0.01),
+    ] {
+        define_builtin_property(
+            &mut properties,
+            &effect_type,
+            parameter,
+            "Qualifier",
+            label,
+            PropertyValue::Float(default as f32),
+            Some(minimum),
+            Some(maximum),
+            Some(step),
+        );
+    }
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "denoise_radius",
+        "Qualifier · Matte",
+        "Denoise 半径",
+        PropertyValue::Int(0),
+        Some(0.0),
+        Some(crate::MAX_QUALIFIER_DENOISE_RADIUS as f64),
+        Some(1.0),
+    );
+    for (parameter, label) in [("invert", "反转 Matte"), ("matte_preview", "Matte 预览")] {
+        define_builtin_property(
+            &mut properties,
+            &effect_type,
+            parameter,
+            "Qualifier · Matte",
+            label,
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
+    }
+    properties
+}
+
+/// Fresh KEY-14 Stage-A 39-property schema, used for dialect classification.
+pub(crate) fn fresh_qualifier_properties() -> PropertyBag {
+    default_properties_for(EffectType::Qualifier)
+}
+
+/// Legacy Grain schema: tests and callers in sibling crates can explicitly
+/// construct a legacy node instead of mutating the fresh v2 bag.
 pub fn legacy_grain_properties() -> PropertyBag {
     let effect_type = EffectType::Grain;
     let mut properties = PropertyBag::default();
@@ -22093,7 +22449,23 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Qualifier, "hue_center" | "hue_width" | "hue_softness") => {
             ParameterUnit::Degrees
         }
-        (EffectType::Qualifier, "blur_radius" | "denoise_radius") => ParameterUnit::Pixels,
+        (EffectType::Qualifier, "blur_radius" | "denoise_radius" | "morph_radius") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Qualifier, "garbage_matte_rotation") => ParameterUnit::Degrees,
+        (
+            EffectType::Qualifier,
+            "in_out_ratio"
+            | "black_clip"
+            | "white_clip"
+            | "shadow"
+            | "midtone"
+            | "highlight"
+            | "garbage_matte_center"
+            | "garbage_matte_width"
+            | "garbage_matte_height"
+            | "garbage_matte_softness",
+        ) => ParameterUnit::Unitless,
         (EffectType::Crop, "left" | "top" | "right" | "bottom") => ParameterUnit::Percent,
         (EffectType::Crop, "feather") => ParameterUnit::Pixels,
         (EffectType::GaussianBlur, "radius") => ParameterUnit::Pixels,
@@ -23056,24 +23428,19 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::Curves
         | EffectType::GamutCompression
         | EffectType::HighlightRecovery
-        | EffectType::Qualifier
         | EffectType::Vignette => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            roi_propagation: if matches!(effect_type, EffectType::Qualifier) {
-                EffectRoiPropagation::Expand {
-                    horizontal_pixels: crate::MAX_QUALIFIER_DENOISE_RADIUS
-                        + (crate::MAX_QUALIFIER_BLUR_RADIUS * 3.0) as u32,
-                    vertical_pixels: crate::MAX_QUALIFIER_DENOISE_RADIUS
-                        + (crate::MAX_QUALIFIER_BLUR_RADIUS * 3.0) as u32,
-                }
-            } else {
-                cpu_linear.roi_propagation
-            },
-            topology: if matches!(effect_type, EffectType::Qualifier) {
-                EffectGraphTopology::GeneralDag
-            } else {
-                cpu_linear.topology
-            },
+            ..cpu_linear
+        },
+        // Qualifier is an additive dialect family: legacy 19-key nodes keep a
+        // CPU+GPU Expand{input_halo} contract, while fresh 39-key HSL Keyer
+        // nodes emit `QualifierKeyer` (CPU_F32 only, FullFrame). The definition
+        // envelope is the union, and per-node dialect narrowing in the compiled
+        // stage binding preserves the old legacy contract and GPU admission.
+        EffectType::Qualifier => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
         // Crop's authored envelope allows both backends and the full frame:
@@ -24886,6 +25253,45 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let invert_id = builtin_parameter_id(effect_type, "invert");
             let matte_preview_id = builtin_parameter_id(effect_type, "matte_preview");
             Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                if crate::qualifier_keyer::qualifier_keyer_dialect(effect).map_err(&invalid)?
+                    == crate::qualifier_keyer::QualifierKeyerDialect::HslKeyer
+                {
+                    let prepared = crate::qualifier_keyer::qualifier_keyer_parameters(
+                        effect,
+                        context.time,
+                        context.working_color_space,
+                    )
+                    .map_err(&invalid)?;
+                    let matte_preview = prepared.matte_preview();
+                    let source = graph.current_output();
+                    let matte = graph.append_unary_in_domain(
+                        EffectRenderOp::QualifierKeyer { keyer: Arc::new(prepared) },
+                        EffectColorDomainContract {
+                            input: EffectColorDomain::SceneLinearRgb,
+                            output: EffectColorDomain::AlphaMask,
+                        },
+                    );
+                    // The fresh invert is folded into the matte before finesse,
+                    // so neither the preview nor the Mask may apply it again.
+                    let output = if matte_preview {
+                        graph.append_unary_in_domain(
+                            EffectRenderOp::MattePreview { invert: false },
+                            EffectColorDomainContract {
+                                input: EffectColorDomain::AlphaMask,
+                                output: EffectColorDomain::SceneLinearRgb,
+                            },
+                        )
+                    } else {
+                        graph.add_mask(source, matte, false, crate::MaskOp::Add)
+                    };
+                    graph.set_current_output(output);
+                    return Ok(());
+                }
                 let samples = effect
                     .evaluate_qualifier_samples_parameter(&samples_id, context.time)
                     .unwrap_or_else(mondrian_core::automation::QualifierSampleSet::green_screen);
@@ -37795,13 +38201,20 @@ mod tests {
             .iter()
             .find_map(|node| match &node.kind {
                 EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::Qualifier { qualifier },
+                    op: EffectRenderOp::QualifierKeyer { keyer },
                     domain_contract,
                     ..
-                } => Some((*qualifier.semantic_fingerprint(), *domain_contract, node.id)),
+                } => Some((*keyer.semantic_fingerprint(), *domain_contract, node.id)),
                 _ => None,
             })
-            .expect("Qualifier domain node");
+            .expect("fresh QualifierKeyer domain node");
+        assert!(
+            normal.nodes.iter().all(|node| !matches!(
+                &node.kind,
+                EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Qualifier { .. }, .. }
+            )),
+            "fresh 39-key bags must never fall back to the legacy Qualifier op"
+        );
         assert_ne!(qualifier.0, [0; 32]);
         assert_eq!(
             qualifier.1,
@@ -37838,7 +38251,7 @@ mod tests {
             preview.output.and_then(|output| preview.nodes.get(output.0 as usize)),
             Some(crate::graph::EffectGraphNode {
                 kind: EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::MattePreview { .. },
+                    op: EffectRenderOp::MattePreview { invert: false },
                     domain_contract: EffectColorDomainContract {
                         input: EffectColorDomain::AlphaMask,
                         output: EffectColorDomain::SceneLinearRgb,
@@ -37877,7 +38290,10 @@ mod tests {
             0,
         )
         .expect("CPU Mask output");
-        assert!(normal_output[0][3] > normal_output[1][3]);
+        // Fresh default invert=true removes the selected green range and keeps
+        // the other colours: the old default kept green, the fresh one keys it.
+        assert_eq!(normal_output[0][3], 0.0, "fresh default keys green out");
+        assert_eq!(normal_output[1][3], 1.0, "fresh default retains red");
         assert!(normal_output.iter().flatten().all(|channel| channel.is_finite()));
         let preview_output = crate::apply_compiled_effect_graph_rgba_f32(
             crate::EffectFloatFrameView::new(

@@ -241,6 +241,173 @@ fn key12_luma_key_localization_covers_workbook_labels_options_and_groups() {
 }
 
 #[test]
+fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy_copy() {
+    use std::collections::BTreeSet;
+
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+    let effect = mondrian_effects::instantiate_effect_node(mondrian_effects::EffectType::Qualifier)
+        .expect("Qualifier definition");
+    assert_eq!(
+        effect.properties.iter().count(),
+        39,
+        "fresh Qualifier carries the 19 legacy rows plus 20 KEY-14 Stage-A rows"
+    );
+
+    // The five reused legacy ids keep their FTL ids but now carry workbook
+    // wording in both catalogs (no id or count change).
+    for (key, zh_value, en_value) in [
+        ("blur-radius", "模糊半径", "Blur Radius"),
+        ("clean-black", "净化黑场", "Clean Black"),
+        ("clean-white", "净化白场", "Clean White"),
+        ("denoise-radius", "降噪", "Denoise"),
+        ("invert", "反向", "Invert"),
+    ] {
+        let id = format!("parameter-mondrian-effect-builtin-qualifier-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+    }
+
+    let mut expected_ids = BTreeSet::new();
+    for (key, zh_value, en_value) in [
+        ("use-hue", "使用色相", "Use Hue"),
+        ("use-saturation", "使用饱和度", "Use Saturation"),
+        ("use-luminance", "使用亮度", "Use Luminance"),
+        ("black-clip", "黑场裁切", "Black Clip"),
+        ("white-clip", "白场裁切", "White Clip"),
+        ("in-out-ratio", "内/外比例", "In/Out Ratio"),
+        ("morph-operation", "形态学操作", "Morph Operation"),
+        ("morph-shape", "变形形状", "Morph Shape"),
+        ("morph-radius", "形态学算法半径", "Morph Radius"),
+        ("morph-iterations", "变形迭代", "Morph Iterations"),
+        ("shadow", "阴影", "Shadow"),
+        ("midtone", "中间调", "Midtone"),
+        ("highlight", "高光", "Highlight"),
+        ("garbage-matte-shape", "蒙版形状", "Matte Shape"),
+        ("garbage-matte-softness", "边缘柔化", "Edge Softness"),
+        ("garbage-matte-invert", "反向", "Invert"),
+        ("garbage-matte-center", "中心", "Center"),
+        ("garbage-matte-width", "边框宽度", "Bounding Width"),
+        ("garbage-matte-height", "边框高度", "Bounding Height"),
+        ("garbage-matte-rotation", "旋转", "Rotation"),
+    ] {
+        let id = format!("parameter-mondrian-effect-builtin-qualifier-{key}-label");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    assert_eq!(expected_ids.len(), 20, "twenty new labels");
+
+    for (key, zh_value, en_value) in [
+        ("morph-operation-shrink", "收缩", "Shrink"),
+        ("morph-operation-grow", "扩展", "Grow"),
+        ("morph-operation-opening", "开放", "Opening"),
+        ("morph-operation-closing", "闭合", "Closing"),
+        ("morph-shape-circle", "圆形", "Circle"),
+        ("morph-shape-square", "方形", "Square"),
+        ("morph-shape-diamond", "菱形", "Diamond"),
+        ("garbage-matte-shape-none", "无", "None"),
+        ("garbage-matte-shape-rectangle", "矩形", "Rectangle"),
+        ("garbage-matte-shape-ellipse", "椭圆", "Ellipse"),
+    ] {
+        let id = format!("parameter-builtin-qualifier-{key}");
+        assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
+        assert_eq!(en.text(&id), en_value, "en-US {id}");
+        assert!(
+            pseudo.requested.get_message(&id).is_some(),
+            "missing Pseudo {id}"
+        );
+        assert!(expected_ids.insert(id));
+    }
+    // The new enum option address family resolves through parameter_text; the
+    // legacy mode option ids stay unchanged and still resolve.
+    assert_eq!(
+        en.parameter_text("builtin.qualifier.morph_operation.closing", "fallback"),
+        "Closing"
+    );
+    assert_eq!(
+        zh.parameter_text("builtin.qualifier.garbage_matte_shape.ellipse", "fallback"),
+        "椭圆"
+    );
+    assert_eq!(
+        zh.parameter_text(
+            "mondrian.effect.qualifier.mode.three_dimensional",
+            "fallback"
+        ),
+        "三维颜色"
+    );
+
+    // Three new group literals map to FTL ids and localize in both catalogs.
+    for (literal, message_id, zh_value, en_value) in [
+        (
+            "HSL Keyer",
+            "parameter-group-hsl-keyer",
+            "HSL 键控",
+            "HSL Keyer",
+        ),
+        (
+            "HSL Keyer · Finesse",
+            "parameter-group-hsl-keyer-finesse",
+            "HSL 键控 · 蒙版优化",
+            "HSL Keyer · Finesse",
+        ),
+        (
+            "HSL Keyer · Garbage Matte",
+            "parameter-group-hsl-keyer-garbage-matte",
+            "HSL 键控 · 垃圾蒙版",
+            "HSL Keyer · Garbage Matte",
+        ),
+    ] {
+        assert_eq!(
+            builtin_parameter_group_message_id(literal),
+            Some(message_id)
+        );
+        assert_eq!(zh.text(message_id), zh_value, "zh-CN {message_id}");
+        assert_eq!(en.text(message_id), en_value, "en-US {message_id}");
+        assert!(pseudo.requested.get_message(message_id).is_some());
+        assert!(expected_ids.insert(message_id.to_owned()));
+        let address = "mondrian.effect.builtin.qualifier.use_hue";
+        assert_eq!(zh.parameter_group_text(address, literal), zh_value);
+        assert_eq!(en.parameter_group_text(address, literal), en_value);
+    }
+    assert_eq!(expected_ids.len(), 33, "20 labels + 10 options + 3 groups");
+
+    // Every legacy-only label and group stays registered for old 19-key bags;
+    // shared rows show the updated workbook wording (see above).
+    for id in [
+        "parameter-mondrian-effect-builtin-qualifier-hue-center-label",
+        "parameter-mondrian-effect-builtin-qualifier-hue-width-label",
+        "parameter-mondrian-effect-builtin-qualifier-hue-softness-label",
+        "parameter-mondrian-effect-builtin-qualifier-saturation-low-label",
+        "parameter-mondrian-effect-builtin-qualifier-saturation-high-label",
+        "parameter-mondrian-effect-builtin-qualifier-saturation-softness-label",
+        "parameter-mondrian-effect-builtin-qualifier-luminance-low-label",
+        "parameter-mondrian-effect-builtin-qualifier-luminance-high-label",
+        "parameter-mondrian-effect-builtin-qualifier-luminance-softness-label",
+        "parameter-mondrian-effect-builtin-qualifier-three-d-tolerance-label",
+        "parameter-mondrian-effect-builtin-qualifier-three-d-softness-label",
+        "parameter-mondrian-effect-builtin-qualifier-matte-preview-label",
+        "parameter-group-qualifier-3d",
+        "parameter-group-qualifier-matte",
+        "parameter-group-qualifier",
+    ] {
+        assert!(
+            pseudo.requested.get_message(id).is_some(),
+            "legacy Qualifier copy missing {id}"
+        );
+    }
+}
+
+#[test]
 fn key11_chroma_key_localization_covers_workbook_labels_options_and_groups() {
     let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
     let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
@@ -545,6 +712,7 @@ impl Localizer {
             || address.starts_with("builtin.gamut_compression.")
             || address.starts_with("builtin.gamut_mapping.")
             || address.starts_with("builtin.grain.")
+            || address.starts_with("builtin.qualifier.")
             || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
@@ -699,6 +867,9 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "Qualifier" => Some("parameter-group-qualifier"),
         "Qualifier · 3D" => Some("parameter-group-qualifier-3d"),
         "Qualifier · Matte" => Some("parameter-group-qualifier-matte"),
+        "HSL Keyer" => Some("parameter-group-hsl-keyer"),
+        "HSL Keyer · Finesse" => Some("parameter-group-hsl-keyer-finesse"),
+        "HSL Keyer · Garbage Matte" => Some("parameter-group-hsl-keyer-garbage-matte"),
         "VR 旋转球面" => Some("parameter-group-vr-rotate-sphere"),
         "VR 球面到平面" => Some("parameter-group-vr-sphere-to-plane"),
         "VR 平面到球面" => Some("parameter-group-vr-project-2d"),
@@ -4153,7 +4324,11 @@ mod tests {
                     line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
                 })
                 .collect::<BTreeSet<_>>();
-            assert_eq!(keys.len(), 5364, "{locale} raw catalog ids after Stage C");
+            assert_eq!(
+                keys.len(),
+                5397,
+                "{locale} raw catalog ids after KEY-14 Stage A"
+            );
         }
     }
 }

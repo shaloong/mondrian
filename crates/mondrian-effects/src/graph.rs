@@ -820,6 +820,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
             lut.retained_bytes_estimate()
         }
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
+        EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
         EffectRenderOp::ParticleSystem { particles, .. } => std::mem::size_of::<EffectRenderOp>()
@@ -3558,6 +3559,14 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
                 horizontal_pixels: qualifier.input_halo(),
                 vertical_pixels: qualifier.input_halo(),
             },
+            ..cpu_float
+        },
+        // KEY-14 Stage-A fresh HSL Keyer is CPU Float32 only, full-frame,
+        // deterministic, stateless and current-frame. It has no GPU lowering,
+        // point kind or spatial pass; legacy Qualifier keeps the arm above.
+        EffectRenderOp::QualifierKeyer { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
         EffectRenderOp::GaussianBlur { radius } => EffectImplementationRequirements {
