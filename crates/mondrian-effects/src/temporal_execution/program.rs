@@ -432,6 +432,24 @@ impl TemporalProgramBuilder<'_> {
                         }
                         Some(TemporalReads::Window { samples, len: plan.len() })
                     }
+                    crate::EffectRenderOp::ShadowHighlightTemporal { grade: _, plan } => {
+                        let stage = self.temporal_owner_stage(context, node_id, input)?;
+                        plan.validate().map_err(|_| {
+                            EffectTemporalExecutionError::InvalidTemporalOperation {
+                                reason: "shadow/highlight temporal plan is invalid",
+                            }
+                        })?;
+                        let mut samples = [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+                        for (slot, shift) in samples.iter_mut().zip(plan.shifts()) {
+                            // The zero shift is the ordinary input edge, already
+                            // visited and counted once above. Neighbour slots are
+                            // exact past/future samples of that entering value.
+                            if !shift.is_zero() {
+                                *slot = Some(self.visit_sample(context, stage, input, *shift)?);
+                            }
+                        }
+                        Some(TemporalReads::Window { samples, len: plan.len() })
+                    }
                     _ => None,
                 };
                 if let Some(reads) = reads {

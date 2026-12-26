@@ -1191,6 +1191,9 @@ pub enum EffectTemporalExecutionError {
     /// Auto Correct admission or Float32 frame execution failed.
     #[error(transparent)]
     AutoCorrect(crate::AutoCorrectError),
+    /// Shadow/Highlight admission or Float32 frame execution failed.
+    #[error(transparent)]
+    ShadowHighlight(crate::ShadowHighlightError),
     /// Paint Bucket admission or Float32 frame execution failed.
     #[error(transparent)]
     PaintBucket(crate::PaintBucketError),
@@ -2681,6 +2684,40 @@ fn validate_auto_correct_temporal_window(
     Ok(current_index)
 }
 
+/// Validate the projected `TemporalReads::Window` against a Shadow/Highlight
+/// temporal plan. The Stage-B op reuses the COL-18 bounded window and plan;
+/// malformed lengths, plans or slot shapes fail as typed graph-liveness
+/// errors before any raster is taken or mutated.
+fn validate_shadow_highlight_temporal_window(
+    plan: &crate::AutoCorrectTemporalPlan,
+    samples: &[Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: u8,
+) -> Result<usize, EffectTemporalExecutionError> {
+    if len != plan.len() {
+        return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "shadow/highlight temporal window length differs from its plan",
+        });
+    }
+    plan.validate()
+        .map_err(|_| EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "shadow/highlight temporal plan is invalid",
+        })?;
+    let len = usize::from(len);
+    let current_index =
+        plan.current_index().ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "shadow/highlight temporal plan has no current-frame shift",
+        })?;
+    for (index, slot) in samples.iter().enumerate() {
+        let expects_neighbour = index < len && index != current_index;
+        if slot.is_some() != expects_neighbour {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "shadow/highlight temporal window slots do not match its plan",
+            });
+        }
+    }
+    Ok(current_index)
+}
+
 struct ScalarTemporalEvaluator<'a> {
     request: &'a EffectTemporalExecutionRequest,
     input_roi: EffectInputRoi,
@@ -2973,6 +3010,13 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     self.temporal_program.address_for_input(context, input)?;
                                 self.temporal_auto_correct(input, address, grade, plan, control)?
                             }
+                            crate::EffectRenderOp::ShadowHighlightTemporal { grade, plan } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                self.temporal_shadow_highlight(
+                                    input, address, grade, plan, control,
+                                )?
+                            }
                             crate::EffectRenderOp::VectorBlur { grade } => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -3179,6 +3223,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                             EffectTemporalExecutionError::ParticleSystem,
                                             EffectTemporalExecutionError::OcioColorSpaceTransform,
                                             EffectTemporalExecutionError::AutoCorrect,
+                                            EffectTemporalExecutionError::ShadowHighlight,
                                             EffectTemporalExecutionError::PaintBucket,
                                             EffectTemporalExecutionError::PixelPolly,
                                             EffectTemporalExecutionError::BallAction,
@@ -4023,6 +4068,117 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         Ok(current)
     }
 
+    /// Apply bounded temporal Shadow/Highlight using the planned exact-time
+    /// window.
+    ///
+    /// The plan and planned window reads are validated before the current
+    /// raster is taken or mutated. Neighbours are taken in chronological plan
+    /// order and released after the kernel returns; the current frame remains
+    /// the node output. Cancellation returns a typed error with the local
+    /// current value dropped, so a partially mutated local is never published.
+    fn temporal_shadow_highlight(
+        &mut self,
+        input: TemporalValueAddress,
+        address: TemporalValueAddress,
+        grade: crate::ShadowHighlightGrade,
+        plan: crate::AutoCorrectTemporalPlan,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let Some(program::TemporalReads::Window { samples, len }) =
+            self.temporal_program.temporal_reads(address)
+        else {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "shadow/highlight temporal value has no planned window reads",
+            });
+        };
+        let current_index = validate_shadow_highlight_temporal_window(&plan, &samples, len)?;
+        let len = usize::from(len);
+        let mut current = self.take_value(input)?;
+        let frame_pixels = (self.raster_region.frame_width() as usize)
+            .checked_mul(self.raster_region.frame_height() as usize)
+            .ok_or(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "shadow/highlight temporal full-frame extent overflowed",
+            })?;
+        if !self.raster_region.is_full_frame() || current.len() != frame_pixels {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "shadow/highlight temporal smoothing requires the complete input raster",
+            });
+        }
+        let mut neighbours: [Option<Vec<[f32; 4]>>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            std::array::from_fn(|_| None);
+        for (index, slot) in samples.iter().enumerate().take(len) {
+            if index == current_index {
+                continue;
+            }
+            let neighbour = slot.ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "shadow/highlight temporal neighbour slot is missing",
+            })?;
+            let pixels = self.take_value(neighbour)?;
+            if pixels.len() != current.len() {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "shadow/highlight temporal input frames do not have equal pixel counts",
+                });
+            }
+            neighbours[index] = Some(pixels);
+        }
+        let mut window: [Option<&[[f32; 4]]>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+        for (index, slot) in window.iter_mut().enumerate().take(len) {
+            if index != current_index {
+                *slot = neighbours[index].as_deref();
+            }
+        }
+        let outcome = crate::shadow_highlight::apply_shadow_highlight_temporal_f32_controlled(
+            &mut current,
+            self.raster_region.frame_width() as usize,
+            self.raster_region.frame_height() as usize,
+            &window[..len],
+            current_index,
+            &grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        );
+        match outcome {
+            Ok(_changed) => {}
+            Err(crate::shadow_highlight::ShadowHighlightTemporalControlledError::Checkpoint(
+                error,
+            )) => {
+                return Err(error);
+            }
+            Err(
+                crate::shadow_highlight::ShadowHighlightTemporalControlledError::ExtentMismatch {
+                    ..
+                },
+            ) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason:
+                        "shadow/highlight temporal raster extent does not match the full input grid",
+                });
+            }
+            Err(
+                crate::shadow_highlight::ShadowHighlightTemporalControlledError::InvalidWindow(_),
+            ) => {
+                return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                    reason: "shadow/highlight temporal window is malformed",
+                });
+            }
+            Err(crate::shadow_highlight::ShadowHighlightTemporalControlledError::InvalidRaster) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "shadow/highlight temporal current raster does not match the full input grid",
+                });
+            }
+            Err(crate::shadow_highlight::ShadowHighlightTemporalControlledError::CountOverflow) => {
+                return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                    reason: "shadow/highlight temporal histogram count overflowed",
+                });
+            }
+        }
+        for neighbour in neighbours.into_iter().flatten() {
+            drop(neighbour);
+            self.working.release_frame()?;
+        }
+        Ok(current)
+    }
+
     fn take_value(
         &mut self,
         address: TemporalValueAddress,
@@ -4457,6 +4613,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Grain { .. } => "grain",
         crate::EffectRenderOp::FilmGrain { .. } => "film_grain",
         crate::EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
+        crate::EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         crate::EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         crate::EffectRenderOp::Invert { .. } => "invert",
         crate::EffectRenderOp::BoxBlur { .. } => "box_blur",

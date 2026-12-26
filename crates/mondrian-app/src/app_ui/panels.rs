@@ -3388,12 +3388,14 @@ impl InspectorPanelModel {
                         // shown as editable legacy rows).
                         let film_grain_controlled = effect.effect_type == EffectType::Grain
                             && mondrian_effects::grain_uses_film_grain_dialect(effect);
-                        // COL-14 additive v2 on the legacy Highlight Recovery
-                        // builtin: the fresh 15-property bag hides the inert
-                        // legacy threshold/rolloff/strength rows behind the 12
-                        // Stage-A workbook controls; a legacy bag keeps only
-                        // those three rows, and a malformed bag carrying any v2
-                        // key stays v2 (never shown as editable legacy rows).
+                        // COL-14 additive v2 Stage A/B on the legacy Highlight
+                        // Recovery builtin: the fresh 17-property bag hides the
+                        // inert legacy threshold/rolloff/strength rows behind
+                        // the 12 Stage-A + 2 Stage-B temporal workbook controls;
+                        // a legacy bag keeps only those three rows, and a
+                        // malformed bag carrying any v2 key stays v2 (never
+                        // shown as editable legacy rows). A preserved Stage-A
+                        // 15-property bag shows only the 12 rows it stores.
                         let shadow_highlight_controlled = effect.effect_type
                             == EffectType::HighlightRecovery
                             && mondrian_effects::shadow_highlight_uses_shadow_highlight_dialect(

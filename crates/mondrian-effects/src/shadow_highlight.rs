@@ -1,34 +1,45 @@
-//! COL-14 Shadow/Highlight additive v2 **Stage A** on `builtin.highlight_recovery`.
+//! COL-14 Shadow/Highlight additive v2 **Stage A + Stage B** on
+//! `builtin.highlight_recovery`.
 //!
 //! Fresh `builtin.highlight_recovery` nodes carry the frozen legacy HDR
 //! highlight-chroma rows (`threshold` / `rolloff` / `strength` under `高光恢复`)
-//! plus twelve workbook Shadow/Highlight controls under the new `阴影/高光`
-//! group: `auto_amounts`, `shadow_amount`, `highlight_amount`,
-//! `shadow_tonal_width`, `shadow_radius`, `highlight_tonal_width`,
-//! `highlight_radius`, `color_correction`, `midtone_contrast`, `black_clip`,
-//! `white_clip` and `blend_with_original`.
+//! plus twelve workbook Shadow/Highlight controls under the `阴影/高光` group
+//! (`auto_amounts`, `shadow_amount`, `highlight_amount`, `shadow_tonal_width`,
+//! `shadow_radius`, `highlight_tonal_width`, `highlight_radius`,
+//! `color_correction`, `midtone_contrast`, `black_clip`, `white_clip`,
+//! `blend_with_original`), followed by the two Stage-B temporal controls
+//! `temporal_smoothing` (`瞬时平滑（秒）`, Float 0..10 default 0 step 0.01,
+//! `TimelineTime`) and `scene_detection` (`场景检测`, Float 0..1 default 0
+//! step 0.01, `Unitless`).
 //!
-//! Additive-v2 landing rule: storing any of the twelve v2 keys selects the
-//! fresh dialect, and that bag must be exactly the complete fifteen-property
-//! bag (the three legacy rows plus the twelve v2 keys). The preserved legacy
-//! dialect is any saved subset of the frozen three rows with no v2 key. Partial,
-//! mixed, duplicate, extra, wrong-type, non-finite and out-of-range bags fail
-//! closed as `InvalidAuthorState`; nothing is defaulted, clamped or
-//! auto-upgraded. The legacy three values are inert in v2: they never enter
-//! the grade, hash, op or pixels.
+//! Additive-v2 landing rule: storing any v2 key selects a fresh dialect and
+//! that bag must be structurally complete. The preserved legacy dialect is any
+//! saved subset of the frozen three rows with no v2 key. Any Stage-B temporal
+//! key selects the **Stage-B** dialect, which requires exactly all seventeen
+//! descriptors (legacy three + Stage-A twelve + temporal two). A Stage-A bag
+//! with exactly the fifteen legacy+Stage-A descriptors and no temporal key
+//! stays valid and is interpreted as temporal-off (smoothing 0, scene 0); it
+//! compiles to the unchanged Stage-A `ShadowHighlight` op. Missing temporal
+//! keys are never filled into any other malformed bag. Partial, mixed,
+//! duplicate, extra, wrong-type, non-finite and out-of-range bags fail closed
+//! as `InvalidAuthorState`; nothing is defaulted, clamped or auto-upgraded.
+//! The legacy three values are inert in both v2 dialects: they never enter the
+//! grade, hash, op or pixels.
 //!
 //! Legacy bags keep the old `HighlightRecovery { grade }` op (hash 17, shape
 //! 18), its scene-linear chroma-reconstruction pixels and its CPU+GPU point
-//! admission. Fresh bags emit [`crate::EffectRenderOp::ShadowHighlight`]
+//! admission. Temporal-off fresh bags emit [`crate::EffectRenderOp::ShadowHighlight`]
 //! (hash/shape tag 198), CPU Float32 only, FullFrame, cost 8, two frame-owned
-//! scratch equivalents and no temporal reads. Fresh default nodes are
-//! non-identity. No GPU point kind, spatial pass, temporal state or renderer
-//! edit is added.
+//! scratch equivalents and no temporal reads. Temporal-capable bags emit
+//! [`crate::EffectRenderOp::ShadowHighlightTemporal`] (hash/shape tag 200,
+//! next free 201), CPU Float32 only, FullFrame, cost `8 + (N - 1)` for an
+//! `N`-sample plan and the same two-scratch-frame upper bound. No GPU point
+//! kind, spatial pass or renderer edit is added.
 //!
 //! **Clean-room disclosure.** Every formula, constant, range, default and
-//! threshold below is a self-chosen Mondrian Stage-A contract, not an Adobe or
-//! Resolve algorithm or pixel-parity claim. The workbook supplies the twelve
-//! labels, defaults and ranges; the math is invented:
+//! threshold below is a self-chosen Mondrian contract, not an Adobe or
+//! Resolve algorithm or pixel-parity claim. The workbook supplies the
+//! fourteen labels, defaults and ranges; the math is invented:
 //!
 //! 1. Eligibility: a pixel participates iff all four channels are finite,
 //!    `alpha > 0`, and its working-space luminance `Y = dot(rgb, coeffs)` is
@@ -75,11 +86,36 @@
 //!    (possible only from pathological extended inputs) leaves the original
 //!    pixel untouched.
 //!
-//! Stage A covers **12 of the 14** workbook controls only. Temporal Smoothing
-//! (`瞬时平滑（秒）`) and Scene Detection (`场景检测`) are deliberately omitted:
-//! there are no schema rows, no inert placeholders, no history and no temporal
-//! reads. Stage B is a separate later design reusing the COL-18
-//! `TemporalReads::Window` contract.
+//! **Stage B temporal contract (bounded, EXACT-sampled; not contiguous).**
+//! The smoothing value `W` seconds is resolved on the owner frame grid with
+//! the COL-18 bounded symmetric planner (`plan_auto_correct_temporal`):
+//! `R = max(1, floor(W * fps) / 2)` for `W > 0`, offsets `{-R, -1, 0, +1, +R}`
+//! clamped to the owner range and deduplicated to at most five exact samples.
+//! `W == 0` (or a one-frame owner) gives a one-sample current window. `R > 2`
+//! is therefore deterministic sparse sampling around the current frame, not a
+//! contiguous `0..W` average; a contiguous/variable-length smoothing window is
+//! not provided. Temporal smoothing is active only when `auto_amounts` is
+//! true; with `auto_amounts=false` the window is inert, the node (when kept
+//! for an animation) uses a one-sample plan and no neighbour is requested.
+//! `scene_detection == 0` never cuts. A nonzero threshold cuts at an adjacent
+//! sample pair when either frame has no eligible pixel or the COL-18
+//! histogram CDF-L1/Wasserstein score is `>= threshold`; only the maximal
+//! contiguous same-scene run containing the current sample contributes.
+//!
+//! For each contributing sample frame the unchanged Stage-A auto-amount
+//! heuristic (§5.4) is evaluated on that frame itself: its own eligible-luma
+//! histogram supplies its own whole-bin black/white clip anchors, its own
+//! stretched tone histogram supplies `dark`/`bright`, and its own `(As, Ah)`
+//! are produced. The current frame's automatic amounts are the arithmetic
+//! mean of those per-frame amounts over the contributing run (equal weight per
+//! frame with at least one eligible pixel; empty run frames carry no evidence).
+//! That single averaged pair feeds the current frame's masks, gain and colour
+//! correction. The current frame's own black/white clip anchors and stretch,
+//! its own local box means, and midtone contrast remain current-frame output
+//! operations; neighbour colours are never blended into the output. With a
+//! one-sample window or current-only contributing run the result is bit-equal
+//! to the Stage-A automatic-amount kernel. All temporal rules are Mondrian
+//! clean-room semantics, not Adobe/Resolve parity.
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -102,10 +138,8 @@ pub const SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS: [&str; 3] = [
     HIGHLIGHT_RECOVERY_LEGACY_STRENGTH_PARAMETER,
 ];
 
-/// The twelve Stage-A v2-exclusive stored property IDs, in workbook/schema and
-/// hash order. `temporal_smoothing` and `scene_detection` are intentionally
-/// absent (Stage B).
-pub const SHADOW_HIGHLIGHT_V2_PARAMETER_IDS: [&str; 12] = [
+/// The twelve Stage-A workbook controls, in workbook/schema and hash order.
+pub const SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS: [&str; 12] = [
     "auto_amounts",
     "shadow_amount",
     "highlight_amount",
@@ -118,6 +152,29 @@ pub const SHADOW_HIGHLIGHT_V2_PARAMETER_IDS: [&str; 12] = [
     "black_clip",
     "white_clip",
     "blend_with_original",
+];
+
+/// The two Stage-B temporal controls, in schema and hash order.
+pub const SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS: [&str; 2] =
+    ["temporal_smoothing", "scene_detection"];
+
+/// Every v2-exclusive stored property ID, in workbook/schema and hash order:
+/// the twelve Stage-A controls followed by the two Stage-B temporal controls.
+pub const SHADOW_HIGHLIGHT_V2_PARAMETER_IDS: [&str; 14] = [
+    "auto_amounts",
+    "shadow_amount",
+    "highlight_amount",
+    "shadow_tonal_width",
+    "shadow_radius",
+    "highlight_tonal_width",
+    "highlight_radius",
+    "color_correction",
+    "midtone_contrast",
+    "black_clip",
+    "white_clip",
+    "blend_with_original",
+    "temporal_smoothing",
+    "scene_detection",
 ];
 
 /// Fixed estimate of the incremental scalar work (tone/histogram prep, up to
@@ -154,6 +211,10 @@ pub const SHADOW_HIGHLIGHT_DEFAULT_BLACK_CLIP: f32 = 0.01;
 pub const SHADOW_HIGHLIGHT_DEFAULT_WHITE_CLIP: f32 = 0.01;
 /// Workbook default `blend_with_original` in `[0, 100]` percent.
 pub const SHADOW_HIGHLIGHT_DEFAULT_BLEND_WITH_ORIGINAL: f32 = 0.0;
+/// Workbook default `temporal_smoothing` in seconds.
+pub const SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING: f32 = 0.0;
+/// Workbook default `scene_detection` threshold in `[0, 1]`.
+pub const SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION: f32 = 0.0;
 
 /// Upper bound of `shadow_amount`.
 pub const SHADOW_HIGHLIGHT_MAX_SHADOW_AMOUNT: f32 = 100.0;
@@ -181,6 +242,14 @@ pub const SHADOW_HIGHLIGHT_MAX_BLACK_CLIP: f32 = 50.0;
 pub const SHADOW_HIGHLIGHT_MAX_WHITE_CLIP: f32 = 50.0;
 /// Upper bound of `blend_with_original` (percent).
 pub const SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL: f32 = 100.0;
+/// Lower bound of `temporal_smoothing` (seconds).
+pub const SHADOW_HIGHLIGHT_MIN_TEMPORAL_SMOOTHING: f32 = 0.0;
+/// Upper bound of `temporal_smoothing` (seconds).
+pub const SHADOW_HIGHLIGHT_MAX_TEMPORAL_SMOOTHING: f32 = 10.0;
+/// Lower bound of `scene_detection`.
+pub const SHADOW_HIGHLIGHT_MIN_SCENE_DETECTION: f32 = 0.0;
+/// Upper bound of `scene_detection`.
+pub const SHADOW_HIGHLIGHT_MAX_SCENE_DETECTION: f32 = 1.0;
 
 /// Deep-shadow auto-mass threshold on `t`.
 pub const SHADOW_MASS_TONE: f32 = 0.25;
@@ -200,7 +269,8 @@ const TONE_PREP_CHUNK: usize = 4_096;
 /// Final-map chunk size in pixels (one checkpoint per chunk).
 const FINAL_MAP_CHUNK: usize = 4_096;
 
-/// The twelve authored Stage-A workbook controls.
+/// The fourteen authored workbook controls: twelve Stage-A controls plus the
+/// two Stage-B temporal controls.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowHighlightParameters {
     /// Per-frame auto amounts from the current post-clip tone histogram.
@@ -227,6 +297,10 @@ pub struct ShadowHighlightParameters {
     pub white_clip: f32,
     /// Final mix back to the untouched original RGB in `[0, 100]` percent.
     pub blend_with_original: f32,
+    /// Bounded symmetric temporal smoothing span in seconds (`0..=10`).
+    pub temporal_smoothing: f32,
+    /// Scene-cut threshold in `[0, 1]` (`0` disables cuts).
+    pub scene_detection: f32,
 }
 
 impl Default for ShadowHighlightParameters {
@@ -244,6 +318,8 @@ impl Default for ShadowHighlightParameters {
             black_clip: SHADOW_HIGHLIGHT_DEFAULT_BLACK_CLIP,
             white_clip: SHADOW_HIGHLIGHT_DEFAULT_WHITE_CLIP,
             blend_with_original: SHADOW_HIGHLIGHT_DEFAULT_BLEND_WITH_ORIGINAL,
+            temporal_smoothing: SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
+            scene_detection: SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION,
         }
     }
 }
@@ -253,8 +329,12 @@ impl Default for ShadowHighlightParameters {
 pub enum ShadowHighlightDialect {
     /// The frozen legacy high-chroma-recovery subset: old `HighlightRecovery` op.
     Legacy,
-    /// The complete fresh fifteen-property bag: the additive `ShadowHighlight` op.
+    /// The complete Stage-A fifteen-property bag (legacy three plus the twelve
+    /// Stage-A controls, no temporal key): temporal-off `ShadowHighlight` op.
     ShadowHighlight,
+    /// The complete Stage-B seventeen-property bag (legacy three, the twelve
+    /// Stage-A controls and both temporal controls): the temporal dialect.
+    ShadowHighlightTemporal,
 }
 
 /// Why Shadow/Highlight v2 controls or a frame could not be accepted.
@@ -297,6 +377,9 @@ pub enum ShadowHighlightError {
         "Shadow/Highlight frame dimensions must be non-overflowing and match the pixel buffer"
     )]
     InvalidRaster,
+    /// A temporal-op was sent to the single-frame Float32/U8 dispatcher.
+    #[error("Shadow/Highlight temporal smoothing requires the bounded temporal window executor")]
+    TemporalWindowRequired,
 }
 
 /// Normalises a finite value's negative zero to positive zero so the same
@@ -417,6 +500,18 @@ impl ShadowHighlightGrade {
             0.0,
             SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL,
         )?;
+        let temporal_smoothing = validate_parameter(
+            "temporal_smoothing",
+            parameters.temporal_smoothing,
+            SHADOW_HIGHLIGHT_MIN_TEMPORAL_SMOOTHING,
+            SHADOW_HIGHLIGHT_MAX_TEMPORAL_SMOOTHING,
+        )?;
+        let scene_detection = validate_parameter(
+            "scene_detection",
+            parameters.scene_detection,
+            SHADOW_HIGHLIGHT_MIN_SCENE_DETECTION,
+            SHADOW_HIGHLIGHT_MAX_SCENE_DETECTION,
+        )?;
         Ok(Self {
             parameters: ShadowHighlightParameters {
                 auto_amounts: parameters.auto_amounts,
@@ -431,6 +526,8 @@ impl ShadowHighlightGrade {
                 black_clip,
                 white_clip,
                 blend_with_original,
+                temporal_smoothing,
+                scene_detection,
             },
             luminance_coefficients: working_color_space.luminance_coefficients(),
         })
@@ -448,6 +545,18 @@ impl ShadowHighlightGrade {
         self.luminance_coefficients
     }
 
+    /// Resolved bounded temporal smoothing span in seconds.
+    #[must_use]
+    pub const fn temporal_smoothing_seconds(&self) -> f32 {
+        self.parameters.temporal_smoothing
+    }
+
+    /// Resolved scene-cut threshold in `[0, 1]`.
+    #[must_use]
+    pub const fn scene_detection(&self) -> f32 {
+        self.parameters.scene_detection
+    }
+
     /// Whether the configuration is the exact identity.
     ///
     /// Per the Stage-A contract this is true iff `blend_with_original >= 100`.
@@ -459,16 +568,26 @@ impl ShadowHighlightGrade {
         self.parameters.blend_with_original >= SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL
     }
 
-    /// Hashes the v2 op identity and every effective input in fixed order:
-    /// tag `198`, the Bool as one byte, the eleven Floats in schema order as
-    /// their bit patterns, then the three working-space luminance coefficients
-    /// (negative zero canonicalised).
+    /// Hashes the temporal-off Stage-A op identity and every effective input in
+    /// fixed order: tag `198`, the Bool as one byte, the eleven Stage-A Floats
+    /// in schema order as their bit patterns, then the three working-space
+    /// luminance coefficients (negative zero canonicalised).
     ///
-    /// All twelve controls are hashed even when `auto_amounts` ignores the
-    /// manual amounts or a stage is a no-op. The three inert legacy rows are
-    /// deliberately absent.
+    /// All twelve Stage-A controls are hashed even when `auto_amounts` ignores
+    /// the manual amounts or a stage is a no-op. The two temporal controls are
+    /// deliberately absent from this temporal-off identity: they are inert
+    /// without a temporal window, so a Stage-A bag and a fresh default bag
+    /// (temporal controls at 0/0) produce the exact same Stage-A hash bytes.
+    /// The three inert legacy rows are also absent.
     pub fn hash_state(&self, state: &mut impl Hasher) {
         198u8.hash(state);
+        self.hash_effective_controls(state, false);
+    }
+
+    /// Hashes the effective controls shared by both op identities. With
+    /// `include_temporal` the two resolved temporal controls follow the eleven
+    /// Stage-A Floats (schema order) before the luminance coefficients.
+    fn hash_effective_controls(&self, state: &mut impl Hasher, include_temporal: bool) {
         u8::from(self.parameters.auto_amounts).hash(state);
         let p = &self.parameters;
         for value in [
@@ -486,9 +605,21 @@ impl ShadowHighlightGrade {
         ] {
             value.to_bits().hash(state);
         }
+        if include_temporal {
+            p.temporal_smoothing.to_bits().hash(state);
+            p.scene_detection.to_bits().hash(state);
+        }
         for value in self.luminance_coefficients {
             canonical_zero(value).to_bits().hash(state);
         }
+    }
+
+    /// Hashes the temporal op payload *excluding* the leading tag: all fourteen
+    /// resolved workbook controls in schema order (Bool, the eleven Stage-A
+    /// Floats, the two temporal Floats) followed by the working-space
+    /// coefficients. The caller writes tag `200` and then the resolved plan.
+    pub fn temporal_hash_state(&self, state: &mut impl Hasher) {
+        self.hash_effective_controls(state, true);
     }
 }
 
@@ -521,10 +652,10 @@ fn has_parameter(effect: &EffectNode, parameter: &str) -> bool {
 }
 
 /// Structural presentation predicate: true when a Highlight Recovery bag
-/// stores at least one of the twelve v2-exclusive keys, even when the rest of
-/// the bag is malformed. Legacy bags store none of them. Definition-stable
-/// identity keeps the answer unchanged after clip placement namespaces the
-/// authoring paths.
+/// stores at least one of the fourteen v2-exclusive keys (twelve Stage-A or
+/// two Stage-B), even when the rest of the bag is malformed. Legacy bags
+/// store none of them. Definition-stable identity keeps the answer unchanged
+/// after clip placement namespaces the authoring paths.
 #[must_use]
 pub fn shadow_highlight_uses_shadow_highlight_dialect(effect: &EffectNode) -> bool {
     if effect.effect_type != EffectType::HighlightRecovery {
@@ -537,18 +668,27 @@ pub fn shadow_highlight_uses_shadow_highlight_dialect(effect: &EffectNode) -> bo
 
 /// Classifies a Highlight Recovery bag and enforces the complete-bag rule.
 ///
-/// The legacy dialect is any saved subset of `threshold`/`rolloff`/`strength`
-/// with no v2 key and no other key. Any v2 key selects the fresh dialect,
-/// which must carry exactly the fifteen canonical descriptors (the three
-/// legacy rows plus all twelve v2 keys). Partial, mixed, duplicate and
-/// extra-key bags fail closed; nothing is defaulted, inferred or migrated.
+/// * The legacy dialect is any saved subset of `threshold`/`rolloff`/`strength`
+///   with no v2 key and no other key.
+/// * A bag storing either Stage-B temporal key selects the temporal dialect,
+///   which must carry exactly the seventeen canonical descriptors (legacy
+///   three + Stage-A twelve + temporal two). A missing temporal key in such a
+///   bag is `MissingParameter`; temporal keys are never backfilled.
+/// * A bag storing only Stage-A keys (no temporal key) selects the Stage-A
+///   dialect, which must carry exactly the fifteen canonical descriptors.
+///   That preserved Stage-A bag is accepted as temporal-off (smoothing 0,
+///   scene 0).
+///
+/// Partial, mixed, duplicate and extra-key bags fail closed; nothing is
+/// defaulted, inferred or migrated. Removing *both* temporal keys from a
+/// Stage-B bag yields a structurally valid Stage-A bag by construction.
 ///
 /// # Errors
 ///
 /// Returns [`ShadowHighlightError::WrongEffectType`] for another effect,
-/// [`ShadowHighlightError::MissingParameter`] for an incomplete v2 bag and
-/// [`ShadowHighlightError::MixedDialect`] for duplicate, extra or non-canonical
-/// keys.
+/// [`ShadowHighlightError::MissingParameter`] for an incomplete Stage-A or
+/// Stage-B bag and [`ShadowHighlightError::MixedDialect`] for duplicate, extra
+/// or non-canonical keys.
 pub fn shadow_highlight_dialect(
     effect: &EffectNode,
 ) -> Result<ShadowHighlightDialect, ShadowHighlightError> {
@@ -570,7 +710,10 @@ pub fn shadow_highlight_dialect(
         let expected = shadow_highlight_parameter_id(parameter);
         stored.contains(&&expected)
     };
-    if !SHADOW_HIGHLIGHT_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter)) {
+    let has_stage_a = SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.iter().any(|parameter| has(parameter));
+    let has_temporal =
+        SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS.iter().any(|parameter| has(parameter));
+    if !has_stage_a && !has_temporal {
         let only_legacy = stored.iter().all(|parameter_id| {
             SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
                 .iter()
@@ -581,16 +724,36 @@ pub fn shadow_highlight_dialect(
         }
         return Ok(ShadowHighlightDialect::Legacy);
     }
+    if has_temporal {
+        for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
+            .into_iter()
+            .chain(SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS)
+            .chain(SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS)
+        {
+            if !has(parameter) {
+                return Err(ShadowHighlightError::MissingParameter { parameter });
+            }
+        }
+        if stored.len()
+            != SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS.len()
+                + SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.len()
+                + SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS.len()
+        {
+            return Err(ShadowHighlightError::MixedDialect);
+        }
+        return Ok(ShadowHighlightDialect::ShadowHighlightTemporal);
+    }
     for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
         .into_iter()
-        .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
+        .chain(SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS)
     {
         if !has(parameter) {
             return Err(ShadowHighlightError::MissingParameter { parameter });
         }
     }
     if stored.len()
-        != SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS.len() + SHADOW_HIGHLIGHT_V2_PARAMETER_IDS.len()
+        != SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS.len()
+            + SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.len()
     {
         return Err(ShadowHighlightError::MixedDialect);
     }
@@ -616,7 +779,8 @@ pub fn shadow_highlight_grade_from_node(
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
 ) -> Result<Option<ShadowHighlightGrade>, ShadowHighlightError> {
-    if shadow_highlight_dialect(effect)? == ShadowHighlightDialect::Legacy {
+    let dialect = shadow_highlight_dialect(effect)?;
+    if dialect == ShadowHighlightDialect::Legacy {
         return Ok(None);
     }
     let value = |parameter: &'static str| -> Result<PropertyValue, ShadowHighlightError> {
@@ -636,6 +800,19 @@ pub fn shadow_highlight_grade_from_node(
             return Err(ShadowHighlightError::WrongType { parameter: "auto_amounts" });
         }
     };
+    // A validated Stage-A bag (fifteen descriptors, no temporal key) is
+    // explicitly temporal-off: both temporal controls resolve to their
+    // documented zero defaults. The Stage-B dialect guarantees both keys are
+    // present, so `None` there is a missing (not defaulted) parameter.
+    let temporal_number =
+        |parameter: &'static str, fallback: f32| -> Result<f32, ShadowHighlightError> {
+            match effect.evaluate_parameter(&shadow_highlight_parameter_id(parameter), time) {
+                Some(PropertyValue::Float(number)) => Ok(number),
+                Some(_) => Err(ShadowHighlightError::WrongType { parameter }),
+                None if dialect == ShadowHighlightDialect::ShadowHighlight => Ok(fallback),
+                None => Err(ShadowHighlightError::MissingParameter { parameter }),
+            }
+        };
     let parameters = ShadowHighlightParameters {
         auto_amounts,
         shadow_amount: number("shadow_amount")?,
@@ -649,11 +826,145 @@ pub fn shadow_highlight_grade_from_node(
         black_clip: number("black_clip")?,
         white_clip: number("white_clip")?,
         blend_with_original: number("blend_with_original")?,
+        temporal_smoothing: temporal_number(
+            "temporal_smoothing",
+            SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
+        )?,
+        scene_detection: temporal_number(
+            "scene_detection",
+            SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION,
+        )?,
     };
     Ok(Some(ShadowHighlightGrade::new(
         parameters,
         working_color_space,
     )?))
+}
+
+/// Whether the instance can ever activate bounded temporal smoothing.
+///
+/// `temporal_smoothing` only matters when `auto_amounts` can be true; scene
+/// detection only matters while smoothing is on. A statically 100% blend is
+/// the universal identity and declares no temporal capability. Any animated
+/// `auto_amounts`/`temporal_smoothing` (or unreadable invalid static value)
+/// keeps the instance temporal-capable so node presence is stable across all
+/// output times, exactly like COL-18's `is_temporal_capable`; the builder
+/// resolves the actual values at the output time.
+pub(crate) fn shadow_highlight_temporal_capability(
+    auto_animated: bool,
+    auto_static: Option<bool>,
+    smoothing_animated: bool,
+    smoothing_static: Option<f32>,
+    blend_animated: bool,
+    blend_static: Option<f32>,
+) -> bool {
+    let identity_forever =
+        !blend_animated && blend_static == Some(SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL);
+    if identity_forever {
+        return false;
+    }
+    let auto_capable = auto_animated || auto_static != Some(false);
+    let smoothing_capable = smoothing_animated
+        || smoothing_static.is_none_or(|seconds| {
+            !seconds.is_finite()
+                || !(SHADOW_HIGHLIGHT_MIN_TEMPORAL_SMOOTHING
+                    ..=SHADOW_HIGHLIGHT_MAX_TEMPORAL_SMOOTHING)
+                    .contains(&seconds)
+                || seconds > 0.0
+        });
+    auto_capable && smoothing_capable
+}
+
+/// Read an unanimated Bool control; `None` means animated or wrong-type.
+fn static_bool_control(effect: &EffectNode, parameter: &str, fallback: bool) -> Option<bool> {
+    let id = shadow_highlight_parameter_id(parameter);
+    if crate::auto_correct::parameter_is_animated(effect, &id) {
+        return None;
+    }
+    match effect.evaluate_parameter(&id, TimelineTime::ZERO) {
+        None => Some(fallback),
+        Some(PropertyValue::Bool(value)) => Some(value),
+        Some(_) => None,
+    }
+}
+
+/// Read an unanimated Float control; `None` means animated or wrong-type.
+fn static_float_control(effect: &EffectNode, parameter: &str, fallback: f32) -> Option<f32> {
+    let id = shadow_highlight_parameter_id(parameter);
+    if crate::auto_correct::parameter_is_animated(effect, &id) {
+        return None;
+    }
+    match effect.evaluate_parameter(&id, TimelineTime::ZERO) {
+        None => Some(fallback),
+        Some(PropertyValue::Float(value)) => Some(value),
+        Some(_) => None,
+    }
+}
+
+/// Instance-level temporal capability used by both `author_time_extent` and
+/// the graph builder. Stage-A bags (missing temporal keys) are temporal-off
+/// because their smoothing falls back to zero and is not animated.
+pub(crate) fn shadow_highlight_is_temporal_capable(effect: &EffectNode) -> bool {
+    let auto_animated = crate::auto_correct::parameter_is_animated(
+        effect,
+        &shadow_highlight_parameter_id("auto_amounts"),
+    );
+    let smoothing_animated = crate::auto_correct::parameter_is_animated(
+        effect,
+        &shadow_highlight_parameter_id("temporal_smoothing"),
+    );
+    let blend_animated = crate::auto_correct::parameter_is_animated(
+        effect,
+        &shadow_highlight_parameter_id("blend_with_original"),
+    );
+    let auto_static = static_bool_control(
+        effect,
+        "auto_amounts",
+        SHADOW_HIGHLIGHT_DEFAULT_AUTO_AMOUNTS,
+    );
+    let smoothing_static = static_float_control(
+        effect,
+        "temporal_smoothing",
+        SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
+    );
+    let blend_static = static_float_control(
+        effect,
+        "blend_with_original",
+        SHADOW_HIGHLIGHT_DEFAULT_BLEND_WITH_ORIGINAL,
+    );
+    shadow_highlight_temporal_capability(
+        auto_animated,
+        auto_static,
+        smoothing_animated,
+        smoothing_static,
+        blend_animated,
+        blend_static,
+    )
+}
+
+/// Declared primary temporal input extent for one authored Highlight Recovery.
+///
+/// Temporal-capable instances (see [`shadow_highlight_is_temporal_capable`])
+/// declare the conservative symmetric `±available_range.duration` envelope;
+/// the op's own requirement stays tight to the resolved shifts. Temporal-off
+/// instances (every legacy and Stage-A-compatible bag, every static
+/// `auto_amounts=false` or static `temporal_smoothing=0` instance, and a
+/// statically 100% blend) keep `CURRENT_FRAME`. Without a frame grid the floor
+/// is `UNBOUNDED`, and the builder fails closed for temporal capability.
+pub(crate) fn author_time_extent(
+    effect: &EffectNode,
+    frame_context: Option<crate::EffectFrameContext>,
+) -> crate::EffectTemporalInputExtent {
+    use crate::EffectTemporalInputExtent;
+
+    if !shadow_highlight_is_temporal_capable(effect) {
+        return EffectTemporalInputExtent::CURRENT_FRAME;
+    }
+    let Some(frame) = frame_context else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
+    EffectTemporalInputExtent { past: span, future: span }
 }
 
 /// Keeps Shadow/Highlight v2 authoring errors parameter-named when the generic
@@ -878,8 +1189,8 @@ pub fn shadow_highlight_frame_f32(
         .map_err(|never| match never {})
 }
 
-/// Applies the v2 pipeline in place to one full-frame CPU Float32 buffer with
-/// cooperative cancellation.
+/// Applies the temporal-off Stage-A pipeline in place to one full-frame CPU
+/// Float32 buffer with cooperative cancellation.
 ///
 /// Scratch discipline: five full-frame f32 planes at peak (tone, weight,
 /// horizontal numerator, denominator/mean scratch and output mean) = 20
@@ -904,6 +1215,28 @@ pub(crate) fn apply_shadow_highlight_f32_controlled<E>(
     width: usize,
     height: usize,
     grade: ShadowHighlightGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    apply_shadow_highlight_with_amounts_controlled(pixels, width, height, grade, None, checkpoint)
+}
+
+/// Shared Stage-A mapping core with an optional externally resolved
+/// `(shadow_amount, highlight_amount)` pair.
+///
+/// The static entry point passes `None` and derives amounts exactly as Stage A
+/// did (frame-local auto histogram or manual pair). The temporal kernel passes
+/// `Some((As, Ah))`: the run-averaged auto amounts that replace only the
+/// amount-selection step, while every current-frame stage below (eligibility,
+/// clip anchors/stretch, local box means, masks, gain, colour correction,
+/// midtone contrast, blend) is the unchanged current-frame pipeline. Passing
+/// `None` with `auto_amounts=false` makes the temporal kernel byte-identical
+/// to Stage A.
+fn apply_shadow_highlight_with_amounts_controlled<E>(
+    pixels: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: ShadowHighlightGrade,
+    forced_amounts: Option<(f32, f32)>,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
     checkpoint()?;
@@ -974,8 +1307,11 @@ pub(crate) fn apply_shadow_highlight_f32_controlled<E>(
         }
     }
 
-    // Amounts: frame-local auto heuristic or the authored manual amounts.
-    let (shadow_amount, highlight_amount) = if parameters.auto_amounts {
+    // Amounts: an externally resolved temporal pair, else the frame-local auto
+    // heuristic, else the authored manual amounts.
+    let (shadow_amount, highlight_amount) = if let Some(forced) = forced_amounts {
+        forced
+    } else if parameters.auto_amounts {
         auto_amounts(&tone_histogram, count)
     } else {
         (parameters.shadow_amount, parameters.highlight_amount)
@@ -1141,6 +1477,316 @@ pub(crate) fn apply_shadow_highlight_f32_controlled<E>(
     Ok(changed)
 }
 
+/// Cancellable bounded temporal Shadow/Highlight failure, preserving both
+/// failure kinds.
+#[derive(Debug)]
+pub(crate) enum ShadowHighlightTemporalControlledError<E> {
+    /// The caller's cancellation checkpoint failed.
+    Checkpoint(E),
+    /// One supplied neighbour raster does not have the current pixel count.
+    ExtentMismatch { expected: usize, actual: usize },
+    /// The caller supplied a malformed chronological window description.
+    InvalidWindow(&'static str),
+    /// The current raster does not match the supplied frame dimensions.
+    InvalidRaster,
+    /// An integer histogram count overflowed `u64`.
+    CountOverflow,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for ShadowHighlightTemporalControlledError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Checkpoint(error) => {
+                write!(formatter, "shadow/highlight temporal checkpoint failed: {error}")
+            }
+            Self::ExtentMismatch { expected, actual } => write!(
+                formatter,
+                "shadow/highlight temporal raster extent mismatch: expected {expected} pixels, got {actual}"
+            ),
+            Self::InvalidWindow(reason) => {
+                write!(formatter, "shadow/highlight temporal window is invalid: {reason}")
+            }
+            Self::InvalidRaster => {
+                write!(formatter, "shadow/highlight temporal frame dimensions are invalid")
+            }
+            Self::CountOverflow => {
+                write!(formatter, "shadow/highlight temporal histogram count overflowed")
+            }
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error
+    for ShadowHighlightTemporalControlledError<E>
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Checkpoint(error) => Some(error),
+            Self::ExtentMismatch { .. }
+            | Self::InvalidWindow(_)
+            | Self::InvalidRaster
+            | Self::CountOverflow => None,
+        }
+    }
+}
+
+/// Scan one complete frame into the shared 256-bin RGB scene histogram.
+///
+/// Eligibility is Shadow/Highlight's own `active_luma` rule (finite RGBA,
+/// `alpha > 0`, finite positive luminance) so scene detection counts exactly
+/// the pixels Shadow/Highlight can see. Each eligible pixel votes once per
+/// channel at `round(clamp(rgb, 0, 1) * 255)`; the CDF-L1/Wasserstein score,
+/// inclusive threshold and empty-frame barrier are the unchanged COL-18
+/// `scene_change_score`/`contributing_run` semantics.
+fn scan_shadow_scene_histogram<E>(
+    pixels: &[[f32; 4]],
+    coefficients: [f32; 3],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<crate::auto_correct::FrameHistogram, ShadowHighlightTemporalControlledError<E>> {
+    let mut histogram = crate::auto_correct::FrameHistogram::default();
+    checkpoint().map_err(ShadowHighlightTemporalControlledError::Checkpoint)?;
+    for chunk in pixels.chunks(TONE_PREP_CHUNK) {
+        checkpoint().map_err(ShadowHighlightTemporalControlledError::Checkpoint)?;
+        for pixel in chunk {
+            if active_luma(pixel, coefficients).is_none() {
+                continue;
+            }
+            histogram.eligible = histogram
+                .eligible
+                .checked_add(1)
+                .ok_or(ShadowHighlightTemporalControlledError::CountOverflow)?;
+            for (channel, value) in pixel.iter().enumerate().take(3) {
+                let bin = &mut histogram.rgb[channel][usize::from(quantize_tone(*value))];
+                *bin = bin
+                    .checked_add(1)
+                    .ok_or(ShadowHighlightTemporalControlledError::CountOverflow)?;
+            }
+        }
+    }
+    Ok(histogram)
+}
+
+/// Evaluate the unchanged Stage-A auto-amount heuristic on one sample frame.
+///
+/// The frame supplies its own eligible-luma histogram, its own whole-bin
+/// black/white clip anchors (from the authored clip percentages) and its own
+/// stretched-tone histogram H1; `dark`/`bright` and `(As, Ah)` then follow
+/// §5.4 exactly. `Ok(None)` means the frame has no eligible pixel and so no
+/// tone evidence. This is only used for contributing-run frames; the current
+/// frame's output clip/stretch is still applied separately by the shared core.
+fn frame_shadow_auto_amounts<E>(
+    pixels: &[[f32; 4]],
+    coefficients: [f32; 3],
+    black_clip: f32,
+    white_clip: f32,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<(f32, f32)>, ShadowHighlightTemporalControlledError<E>> {
+    let pixel_count = pixels.len();
+    checkpoint().map_err(ShadowHighlightTemporalControlledError::Checkpoint)?;
+    let mut raw_histogram = [0_u64; 256];
+    let mut count = 0_u64;
+    for chunk_start in (0..pixel_count).step_by(TONE_PREP_CHUNK) {
+        checkpoint().map_err(ShadowHighlightTemporalControlledError::Checkpoint)?;
+        let chunk_end = (chunk_start + TONE_PREP_CHUNK).min(pixel_count);
+        for pixel in &pixels[chunk_start..chunk_end] {
+            let Some(y) = active_luma(pixel, coefficients) else {
+                continue;
+            };
+            let yc = y.clamp(0.0, 1.0);
+            let bin = &mut raw_histogram[usize::from(quantize_tone(yc))];
+            *bin = bin
+                .checked_add(1)
+                .ok_or(ShadowHighlightTemporalControlledError::CountOverflow)?;
+            count = count
+                .checked_add(1)
+                .ok_or(ShadowHighlightTemporalControlledError::CountOverflow)?;
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let lo = f32::from(crate::auto_correct::lower_trim_bin(
+        &raw_histogram,
+        count,
+        black_clip,
+    )) / 255.0;
+    let hi = f32::from(crate::auto_correct::upper_trim_bin(
+        &raw_histogram,
+        count,
+        white_clip,
+    )) / 255.0;
+    let mut tone_histogram = [0_u64; 256];
+    for chunk_start in (0..pixel_count).step_by(TONE_PREP_CHUNK) {
+        checkpoint().map_err(ShadowHighlightTemporalControlledError::Checkpoint)?;
+        let chunk_end = (chunk_start + TONE_PREP_CHUNK).min(pixel_count);
+        for pixel in &pixels[chunk_start..chunk_end] {
+            let Some(y) = active_luma(pixel, coefficients) else {
+                continue;
+            };
+            let yc = y.clamp(0.0, 1.0);
+            let stretched = if hi > lo {
+                ((yc - lo) / (hi - lo)).clamp(0.0, 1.0)
+            } else {
+                yc
+            };
+            let bin = &mut tone_histogram[usize::from(quantize_tone(stretched))];
+            *bin = bin
+                .checked_add(1)
+                .ok_or(ShadowHighlightTemporalControlledError::CountOverflow)?;
+        }
+    }
+    Ok(Some(auto_amounts(&tone_histogram, count)))
+}
+
+/// The raster owned by one chronological window slot.
+fn temporal_window_pixels<'a>(
+    window: &'a [Option<&'a [[f32; 4]]>],
+    index: usize,
+    current: &'a [[f32; 4]],
+) -> &'a [[f32; 4]] {
+    match window[index] {
+        Some(pixels) => pixels,
+        None => current,
+    }
+}
+
+/// Apply bounded temporal Shadow/Highlight in place to the current frame.
+///
+/// `window` is chronological and aligned with the resolved
+/// `AutoCorrectTemporalPlan`: length `1..=5`, `window[current_index]` is
+/// `None` for the caller-owned current raster and every other in-window slot
+/// is `Some(neighbour)` with the same pixel count. Slots beyond `window.len()`
+/// are never read (the executor passes `&window[..len]`).
+///
+/// `auto_amounts=false` makes the window entirely inert: no neighbour is
+/// examined, no scene histogram is built, the manual amounts are used and the
+/// shared Stage-A core runs on the current frame only (bit-equal to Stage A).
+/// With `auto_amounts=true` the current frame must have at least one eligible
+/// pixel (otherwise `Ok(false)`, unchanged, like Stage A). Scene histograms
+/// for all selected samples define the maximal same-scene run containing the
+/// current sample using the shared COL-18 score/cut/run rule; each contributing
+/// frame with tone evidence contributes its own `(As, Ah)` and the current
+/// frame receives the arithmetic mean in `f64`, cast once to `f32`. A
+/// one-sample window or current-only run is bit-equal to Stage A auto.
+///
+/// The current raster may be partially mutated when a checkpoint fails
+/// mid-map; callers must never publish it on error. Neighbour rasters are only
+/// read, never modified. Returns `Ok(false)` for the exact identity, an empty
+/// frame, a frame with no eligible pixels or a bit-unchanged output.
+pub(crate) fn apply_shadow_highlight_temporal_f32_controlled<E>(
+    current: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    window: &[Option<&[[f32; 4]]>],
+    current_index: usize,
+    grade: &ShadowHighlightGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, ShadowHighlightTemporalControlledError<E>> {
+    if window.is_empty() || window.len() > crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES {
+        return Err(ShadowHighlightTemporalControlledError::InvalidWindow(
+            "temporal window must contain between one and five samples",
+        ));
+    }
+    if current_index >= window.len() {
+        return Err(ShadowHighlightTemporalControlledError::InvalidWindow(
+            "current sample index is outside the temporal window",
+        ));
+    }
+    for (index, slot) in window.iter().enumerate() {
+        if index == current_index {
+            if slot.is_some() {
+                return Err(ShadowHighlightTemporalControlledError::InvalidWindow(
+                    "current temporal slot must be the caller-owned current raster",
+                ));
+            }
+            continue;
+        }
+        let Some(sample) = slot else {
+            return Err(ShadowHighlightTemporalControlledError::InvalidWindow(
+                "every non-current temporal slot must name a neighbour raster",
+            ));
+        };
+        if sample.len() != current.len() {
+            return Err(ShadowHighlightTemporalControlledError::ExtentMismatch {
+                expected: current.len(),
+                actual: sample.len(),
+            });
+        }
+    }
+    if width == 0 || height == 0 {
+        return Ok(false);
+    }
+    let Some(pixel_count) = width.checked_mul(height) else {
+        return Err(ShadowHighlightTemporalControlledError::InvalidRaster);
+    };
+    if current.len() != pixel_count {
+        return Err(ShadowHighlightTemporalControlledError::InvalidRaster);
+    }
+    checkpoint().map_err(ShadowHighlightTemporalControlledError::Checkpoint)?;
+    if grade.is_identity() {
+        return Ok(false);
+    }
+
+    let parameters = grade.parameters;
+    let coefficients = grade.luminance_coefficients;
+    let forced_amounts = if parameters.auto_amounts {
+        let len = window.len();
+        let mut scene_histograms = [crate::auto_correct::FrameHistogram::default();
+            crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+        for (index, histogram) in scene_histograms.iter_mut().enumerate().take(len) {
+            let pixels = temporal_window_pixels(window, index, current);
+            *histogram = scan_shadow_scene_histogram(pixels, coefficients, checkpoint)?;
+        }
+        // The current frame always contributes to its own run; an empty current
+        // frame is returned bit-unchanged, exactly like the static kernel.
+        if scene_histograms[current_index].eligible == 0 {
+            return Ok(false);
+        }
+        let (start, end) = crate::auto_correct::contributing_run(
+            &scene_histograms,
+            len,
+            current_index,
+            parameters.scene_detection,
+        );
+        let mut shadow_sum = 0.0_f64;
+        let mut highlight_sum = 0.0_f64;
+        let mut samples = 0_u64;
+        for index in start..=end {
+            let pixels = temporal_window_pixels(window, index, current);
+            if let Some((shadow, highlight)) = frame_shadow_auto_amounts(
+                pixels,
+                coefficients,
+                parameters.black_clip,
+                parameters.white_clip,
+                checkpoint,
+            )? {
+                shadow_sum += f64::from(shadow);
+                highlight_sum += f64::from(highlight);
+                samples += 1;
+            }
+        }
+        if samples == 0 {
+            return Ok(false);
+        }
+        let sample_count = samples as f64;
+        Some((
+            (shadow_sum / sample_count) as f32,
+            (highlight_sum / sample_count) as f32,
+        ))
+    } else {
+        None
+    };
+    apply_shadow_highlight_with_amounts_controlled(
+        current,
+        width,
+        height,
+        *grade,
+        forced_amounts,
+        checkpoint,
+    )
+    .map_err(ShadowHighlightTemporalControlledError::Checkpoint)
+}
+
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
@@ -1266,6 +1912,8 @@ mod tests {
         assert_eq!(parameters.black_clip, 0.01);
         assert_eq!(parameters.white_clip, 0.01);
         assert_eq!(parameters.blend_with_original, 0.0);
+        assert_eq!(parameters.temporal_smoothing, 0.0);
+        assert_eq!(parameters.scene_detection, 0.0);
 
         let default_grade = ShadowHighlightGrade::default();
         assert_eq!(default_grade.parameters(), &parameters);
@@ -1323,6 +1971,10 @@ mod tests {
         check_numeric_range("blend_with_original", 0.0, 100.0, |p, v| {
             p.blend_with_original = v;
         });
+        check_numeric_range("temporal_smoothing", 0.0, 10.0, |p, v| {
+            p.temporal_smoothing = v;
+        });
+        check_numeric_range("scene_detection", 0.0, 1.0, |p, v| p.scene_detection = v);
 
         // Negative zero canonicalises for every float control and therefore
         // compares and hashes like its positive-zero counterpart.
@@ -1338,6 +1990,8 @@ mod tests {
             black_clip: -0.0,
             white_clip: -0.0,
             blend_with_original: -0.0,
+            temporal_smoothing: -0.0,
+            scene_detection: -0.0,
             ..Default::default()
         };
         let zeroed = ShadowHighlightParameters {
@@ -1352,6 +2006,8 @@ mod tests {
             black_clip: 0.0,
             white_clip: 0.0,
             blend_with_original: 0.0,
+            temporal_smoothing: 0.0,
+            scene_detection: 0.0,
             ..Default::default()
         };
         let negated_grade = grade(negated);
@@ -1369,6 +2025,8 @@ mod tests {
             p.black_clip,
             p.white_clip,
             p.blend_with_original,
+            p.temporal_smoothing,
+            p.scene_detection,
         ] {
             assert_eq!(value.to_bits(), 0, "negative zero must canonicalise");
         }
@@ -3055,6 +3713,7 @@ mod tests {
                 white_clip: 7.0,
                 blend_with_original: 35.0,
                 auto_amounts: false,
+                ..Default::default()
             },
             ShadowHighlightParameters {
                 shadow_amount: 30.0,
@@ -3069,6 +3728,7 @@ mod tests {
                 white_clip: 0.0,
                 blend_with_original: 0.0,
                 auto_amounts: false,
+                ..Default::default()
             },
             ShadowHighlightParameters {
                 auto_amounts: true,
@@ -3096,6 +3756,7 @@ mod tests {
                 white_clip: 5.0,
                 blend_with_original: 60.0,
                 auto_amounts: false,
+                ..Default::default()
             },
         ];
         let shapes = [(7_usize, 5_usize), (1, 6), (6, 1), (4, 4), (2, 1), (5, 3)];
@@ -3123,5 +3784,163 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn temporal_capability_table_requires_auto_and_smoothing_and_respects_identity() {
+        // auto=false never becomes temporal, however smoothing behaves.
+        assert!(!shadow_highlight_temporal_capability(
+            false,
+            Some(false),
+            false,
+            Some(2.0),
+            false,
+            Some(0.0),
+        ));
+        assert!(!shadow_highlight_temporal_capability(
+            false,
+            Some(false),
+            true,
+            Some(0.0),
+            false,
+            Some(0.0),
+        ));
+        // auto animated but smoothing statically zero: scene only is inert.
+        assert!(!shadow_highlight_temporal_capability(
+            true,
+            None,
+            false,
+            Some(0.0),
+            false,
+            Some(0.0),
+        ));
+        // static auto true + static nonzero smoothing.
+        assert!(shadow_highlight_temporal_capability(
+            false,
+            Some(true),
+            false,
+            Some(0.5),
+            false,
+            Some(0.0),
+        ));
+        // animated smoothing always temporal even at resolved W == 0.
+        assert!(shadow_highlight_temporal_capability(
+            false,
+            Some(true),
+            true,
+            Some(0.0),
+            false,
+            Some(0.0),
+        ));
+        // animated auto with static nonzero smoothing stays temporal at auto=false.
+        assert!(shadow_highlight_temporal_capability(
+            true,
+            None,
+            false,
+            Some(0.5),
+            false,
+            Some(0.0),
+        ));
+        // unreadable/invalid smoothing is treated as capable (fail-closed).
+        assert!(shadow_highlight_temporal_capability(
+            false,
+            Some(true),
+            false,
+            Some(f32::NAN),
+            false,
+            Some(0.0),
+        ));
+        assert!(shadow_highlight_temporal_capability(
+            false,
+            Some(true),
+            false,
+            Some(11.0),
+            false,
+            Some(0.0),
+        ));
+        // static blend 100 is the universal identity; animated blend keeps it.
+        assert!(!shadow_highlight_temporal_capability(
+            false,
+            Some(true),
+            false,
+            Some(0.5),
+            false,
+            Some(100.0),
+        ));
+        assert!(shadow_highlight_temporal_capability(
+            false,
+            Some(true),
+            false,
+            Some(0.5),
+            true,
+            Some(100.0),
+        ));
+    }
+
+    #[test]
+    fn temporal_hash_payload_is_tag_200_plus_all_17_controls_coefficients_and_plan() {
+        let grade = ShadowHighlightGrade::new(
+            ShadowHighlightParameters {
+                auto_amounts: true,
+                temporal_smoothing: 0.5,
+                scene_detection: 0.25,
+                blend_with_original: 35.0,
+                ..Default::default()
+            },
+            WS,
+        )
+        .expect("temporal grade");
+        let plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let op = crate::EffectRenderOp::ShadowHighlightTemporal { grade, plan };
+        let mut hasher = RecordingHasher::default();
+        op.hash_signature(&mut hasher);
+        let source = grade.parameters();
+        let mut expected = vec![200_u8, 1_u8];
+        for value in [
+            source.shadow_amount,
+            source.highlight_amount,
+            source.shadow_tonal_width,
+            source.shadow_radius,
+            source.highlight_tonal_width,
+            source.highlight_radius,
+            source.color_correction,
+            source.midtone_contrast,
+            source.black_clip,
+            source.white_clip,
+            source.blend_with_original,
+            source.temporal_smoothing,
+            source.scene_detection,
+        ] {
+            expected.extend_from_slice(&value.to_bits().to_ne_bytes());
+        }
+        for value in grade.luminance_coefficients() {
+            expected.extend_from_slice(&value.to_bits().to_ne_bytes());
+        }
+        expected.push(3);
+        for shift in plan.shifts() {
+            expected.extend_from_slice(&shift.numerator().to_ne_bytes());
+            expected.extend_from_slice(&shift.denominator().to_ne_bytes());
+        }
+        assert_eq!(
+            hasher.bytes, expected,
+            "tag 200 + schema-order payload + exact plan"
+        );
+        assert_eq!(hasher.bytes.len(), 115);
+
+        // Temporal-off hash_state still writes tag 198 with only the old 58 bytes.
+        let mut static_hasher = RecordingHasher::default();
+        grade.hash_state(&mut static_hasher);
+        assert_eq!(static_hasher.bytes.len(), 58);
+        assert_eq!(static_hasher.bytes[0], 198);
     }
 }

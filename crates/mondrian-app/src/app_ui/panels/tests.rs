@@ -6443,7 +6443,7 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
 }
 
 #[test]
-fn inspector_shows_shadow_highlight_stage_a_rows_hides_inert_legacy_and_keeps_legacy_rows() {
+fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_keeps_legacy_rows() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("shadow-highlight-inspector");
     let tb = sequence.time_base();
@@ -6476,10 +6476,13 @@ fn inspector_shows_shadow_highlight_stage_a_rows_hides_inert_legacy_and_keeps_le
         "修剪黑色",
         "修剪白色",
         "与原始图像混合",
+        "瞬时平滑（秒）",
+        "场景检测",
     ];
 
-    // Fresh additive v2: 12 Stage-A rows under the new 阴影/高光 group; the
-    // legacy threshold/rolloff/strength rows are stored but hidden as inert.
+    // Fresh additive v2: 12 Stage-A and 2 Stage-B rows under the 阴影/高光
+    // group; the legacy threshold/rolloff/strength rows are stored but hidden
+    // as inert.
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
     assert_eq!(fresh.label, "高光恢复");
@@ -6514,6 +6517,8 @@ fn inspector_shows_shadow_highlight_stage_a_rows_hides_inert_legacy_and_keeps_le
     assert_eq!(fresh.properties[9].value, PropertyValue::Float(0.01));
     assert_eq!(fresh.properties[10].value, PropertyValue::Float(0.01));
     assert_eq!(fresh.properties[11].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[12].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[13].value, PropertyValue::Float(0.0));
     assert!(fresh.properties.iter().all(|property| property.is_animatable));
 
     // Reopen the stored node and strip the 12 v2 keys: the bag is the frozen
@@ -6623,6 +6628,62 @@ fn inspector_shows_shadow_highlight_stage_a_rows_hides_inert_legacy_and_keeps_le
             && !labels.contains(&"恢复强度"),
         "malformed v2 must not reveal the legacy threshold/rolloff/strength rows"
     );
+
+    // A saved Stage-A 15-property bag (both temporal keys stripped) is still a
+    // valid temporal-off v2 bag. The Inspector honestly shows only the 12 rows
+    // that are actually stored; it never invents the two missing temporal rows
+    // and never falls back to the legacy three.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::HighlightRecovery,
+            },
+        ))
+        .expect("add third Highlight Recovery");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 3);
+    let third_id = models.inspector.effects[2].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let third = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == third_id)
+        .expect("third Highlight Recovery");
+    for parameter in mondrian_effects::SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS {
+        let expected = EffectType::HighlightRecovery
+            .parameter_id(parameter)
+            .expect("Stage-B parameter id");
+        let stored_path = third
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .unwrap_or_else(|| panic!("stored temporal path for {parameter}"));
+        assert!(
+            third.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    let stage_a_models = AppUiPanelModels::from_app_state(&state);
+    let stage_a_rows = &stage_a_models.inspector.effects[2];
+    assert_eq!(
+        stage_a_rows
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        stage_a_labels[..12].to_vec(),
+        "Stage-A 15 bags show only their stored 12 Stage-A workbook rows"
+    );
+    assert!(stage_a_rows
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("阴影/高光")));
 }
 
 #[test]

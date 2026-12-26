@@ -262,6 +262,8 @@ pub enum EffectFloatExecutionError {
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     /// Auto Correct admission or Float32 frame execution failed.
     AutoCorrect(crate::AutoCorrectError),
+    /// Shadow/Highlight admission or Float32 frame execution failed.
+    ShadowHighlight(crate::ShadowHighlightError),
     /// Paint Bucket admission or Float32 frame execution failed.
     PaintBucket(crate::PaintBucketError),
     /// Pixel Polly admission or Float32 frame execution failed.
@@ -2033,6 +2035,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::ParticleSystem,
                             EffectFloatExecutionError::OcioColorSpaceTransform,
                             EffectFloatExecutionError::AutoCorrect,
+                            EffectFloatExecutionError::ShadowHighlight,
                             EffectFloatExecutionError::PaintBucket,
                             EffectFloatExecutionError::PixelPolly,
                             EffectFloatExecutionError::BallAction,
@@ -2217,6 +2220,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::ParticleSystem,
                             EffectFloatExecutionError::OcioColorSpaceTransform,
                             EffectFloatExecutionError::AutoCorrect,
+                            EffectFloatExecutionError::ShadowHighlight,
                             EffectFloatExecutionError::PaintBucket,
                             EffectFloatExecutionError::PixelPolly,
                             EffectFloatExecutionError::BallAction,
@@ -3442,6 +3446,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Grain { .. } => "grain",
         EffectRenderOp::FilmGrain { .. } => "film_grain",
         EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
+        EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",

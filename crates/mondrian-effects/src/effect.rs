@@ -838,6 +838,21 @@ pub enum EffectRenderOp {
         /// Validated Stage-A parameters compiled for one working colour space.
         grade: crate::ShadowHighlightGrade,
     },
+    /// COL-14 Stage-B Shadow/Highlight: bounded temporal auto-amount smoothing
+    /// plus scene detection over an exact current/past/future sample window.
+    ///
+    /// CPU Float32 only, FullFrame, deterministic. Takes hash/shape tag 200
+    /// (next free 201/201). `grade` carries the fourteen validated workbook
+    /// controls (the full bag is seventeen descriptors including the three
+    /// inert legacy rows); `plan` is the resolved COL-18 bounded symmetric
+    /// window. The temporal-off Stage-A bag keeps the separate `ShadowHighlight`
+    /// op (tag 198).
+    ShadowHighlightTemporal {
+        /// All fourteen workbook controls resolved at the output instant.
+        grade: crate::ShadowHighlightGrade,
+        /// Exact resolved sample shifts including the current-frame zero.
+        plan: crate::AutoCorrectTemporalPlan,
+    },
     /// COL-23 Color Compressor: a validated clean-room CPU Float32 grade that
     /// converges HSL coordinates toward one target colour.
     ///
@@ -1892,6 +1907,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::ShadowHighlight { grade } => {
                 formatter.debug_struct("ShadowHighlight").field("grade", grade).finish()
             }
+            Self::ShadowHighlightTemporal { grade, plan } => formatter
+                .debug_struct("ShadowHighlightTemporal")
+                .field("grade", grade)
+                .field("plan", plan)
+                .finish(),
             Self::ColorCompressor { grade } => {
                 formatter.debug_struct("ColorCompressor").field("grade", grade).finish()
             }
@@ -2786,6 +2806,16 @@ impl EffectRenderOp {
                 // effective controls and the working-space luminance
                 // coefficients; the inert legacy three are deliberately absent.
                 grade.hash_state(state);
+            }
+            EffectRenderOp::ShadowHighlightTemporal { grade, plan } => {
+                // COL-14 Stage-B bounded temporal tag 200, the next free pair
+                // after COL-23's 199. Tag, the Bool, all thirteen Floats
+                // (eleven Stage-A plus temporal smoothing/scene detection) and
+                // the working-space coefficients are followed by the resolved
+                // plan's sample count and exact shifts.
+                200u8.hash(state);
+                grade.temporal_hash_state(state);
+                plan.hash_signature(state);
             }
             EffectRenderOp::ColorCompressor { grade } => {
                 // COL-23 takes hash tag 199, the next free pair after COL-14's
@@ -4064,6 +4094,12 @@ impl EffectRenderOp {
             | EffectRenderOp::HighlightRecovery { .. } => 1,
             EffectRenderOp::GamutLimiter { grade } => grade.estimated_cost(),
             EffectRenderOp::ShadowHighlight { .. } => crate::SHADOW_HIGHLIGHT_ESTIMATED_COST,
+            // Stage-B: the Stage-A per-frame pipeline cost plus one pass
+            // equivalent for every additional sampled frame's auto/scene scans.
+            EffectRenderOp::ShadowHighlightTemporal { plan, .. } => {
+                crate::SHADOW_HIGHLIGHT_ESTIMATED_COST
+                    .saturating_add(u32::from(plan.len()).saturating_sub(1))
+            }
             EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
@@ -5909,12 +5945,13 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::HighlightRecovery => {
-            // COL-14 Stage-A additive v2: the frozen legacy rows stay first
-            // and inert; the twelve workbook Shadow/Highlight controls follow
-            // in workbook order under the new 阴影/高光 group. A fresh bag
-            // carries all fifteen descriptors; legacy bags are never
-            // backfilled. Temporal Smoothing and Scene Detection are
-            // deliberately absent (no inert placeholder; Stage B later).
+            // COL-14 additive v2 Stage A + Stage B: the frozen legacy rows stay
+            // first and inert; the twelve workbook Shadow/Highlight controls
+            // follow in workbook order under 阴影/高光, then the two Stage-B
+            // temporal controls (`瞬时平滑（秒）` TimelineTime seconds 0..10 and
+            // `场景检测` Unitless 0..1). A fresh bag carries all seventeen
+            // descriptors; Stage-A bags carrying exactly fifteen (no temporal
+            // key) remain valid as temporal-off and are never backfilled.
             properties = legacy_highlight_recovery_properties();
             const GROUP: &str = "阴影/高光";
             let defaults = crate::ShadowHighlightParameters::default();
@@ -6017,6 +6054,22 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     0.0,
                     crate::SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL,
                     0.1,
+                ),
+                (
+                    "temporal_smoothing",
+                    "瞬时平滑（秒）",
+                    defaults.temporal_smoothing,
+                    crate::SHADOW_HIGHLIGHT_MIN_TEMPORAL_SMOOTHING,
+                    crate::SHADOW_HIGHLIGHT_MAX_TEMPORAL_SMOOTHING,
+                    0.01,
+                ),
+                (
+                    "scene_detection",
+                    "场景检测",
+                    defaults.scene_detection,
+                    crate::SHADOW_HIGHLIGHT_MIN_SCENE_DETECTION,
+                    crate::SHADOW_HIGHLIGHT_MAX_SCENE_DETECTION,
+                    0.01,
                 ),
             ] {
                 define_builtin_property(
@@ -21568,6 +21621,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::HighlightRecovery, "black_clip" | "white_clip" | "blend_with_original") => {
             ParameterUnit::Percent
         }
+        (EffectType::HighlightRecovery, "temporal_smoothing") => ParameterUnit::TimelineTime,
+        (EffectType::HighlightRecovery, "scene_detection") => ParameterUnit::Unitless,
         (EffectType::PaintBucket, "fill_point" | "context") => ParameterUnit::Pixels,
         (EffectType::PaintBucket, "tolerance") => ParameterUnit::Unitless,
         (EffectType::PaintBucket, "view_threshold" | "invert_fill") => ParameterUnit::Normalized,
@@ -24285,18 +24340,56 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let rolloff_id = builtin_parameter_id(effect_type, "rolloff");
             let strength_id = builtin_parameter_id(effect_type, "strength");
             Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
                 match crate::shadow_highlight::shadow_highlight_grade_from_node(
                     effect,
                     context.time,
                     context.working_color_space,
                 ) {
                     Ok(Some(grade)) => {
-                        // Fresh COL-14 Stage-A additive v2: emit the CPU-only
-                        // Shadow/Highlight op unless the exact validated grade
+                        // COL-14 additive v2 Stage A/B. A temporal-capable
+                        // instance always owns the temporal op so node presence
+                        // is stable across animated auto/smoothing/blend
+                        // controls; at an instant where auto is off or
+                        // smoothing resolves to zero the plan is the
+                        // one-sample current window and the kernel is
+                        // bit-equal to the Stage-A path. Otherwise emit the
+                        // unchanged Stage-A op unless the exact validated grade
                         // is the identity (blend 100). Never fall back to the
                         // legacy threshold/rolloff/strength path; those three
                         // rows are inert in v2.
-                        if !grade.is_identity() {
+                        if crate::shadow_highlight::shadow_highlight_is_temporal_capable(effect) {
+                            let frame = context.frame_context.ok_or_else(|| {
+                                invalid(
+                                    "shadow/highlight temporal smoothing requires the sequence frame grid"
+                                        .to_owned(),
+                                )
+                            })?;
+                            // Temporal smoothing only acts with Auto Amounts:
+                            // auto=false resolves an inert one-sample window
+                            // and requests no neighbour. Scene detection is a
+                            // modifier of that active smoothing window.
+                            let smoothing = if grade.parameters().auto_amounts {
+                                grade.temporal_smoothing_seconds()
+                            } else {
+                                0.0
+                            };
+                            let plan =
+                                crate::plan_auto_correct_temporal(frame, context.time, smoothing)
+                                    .map_err(|error| {
+                                    invalid(format!(
+                                        "shadow/highlight temporal window is invalid: {error}"
+                                    ))
+                                })?;
+                            graph.append_unary(EffectRenderOp::ShadowHighlightTemporal {
+                                grade,
+                                plan,
+                            });
+                        } else if !grade.is_identity() {
                             graph.append_unary(EffectRenderOp::ShadowHighlight { grade });
                         }
                         Ok(())

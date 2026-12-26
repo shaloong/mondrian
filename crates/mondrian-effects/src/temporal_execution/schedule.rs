@@ -131,6 +131,7 @@ pub(super) fn temporal_scalar_required_bytes(
                                 | crate::EffectRenderOp::Deflicker { .. }
                                 | crate::EffectRenderOp::SimpleWireRemoval { .. }
                                 | crate::EffectRenderOp::AutoCorrectTemporal { .. }
+                                | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
                         ) {
                             let reads = temporal_program.temporal_reads(*address).ok_or(
                                 EffectTemporalExecutionError::InvalidGraphLiveness {
@@ -153,6 +154,24 @@ pub(super) fn temporal_scalar_required_bytes(
                             // therefore needs only current + output.
                             if matches!(op, crate::EffectRenderOp::Deflicker { .. }) {
                                 working.ensure_transient(output_bytes)?;
+                            }
+                            // Stage-B Shadow/Highlight reuses the five-plane
+                            // current-frame mapping core (two declared frame
+                            // equivalents) while the current and all contributing
+                            // neighbour rasters are still resident. Charge that
+                            // scratch before the neighbour releases so the peak
+                            // is honest: scalar (N + 2)F, plus the provider's
+                            // retained N frames where reported.
+                            if matches!(op, crate::EffectRenderOp::ShadowHighlightTemporal { .. }) {
+                                let scratch_bytes = render_op_f32_scratch_frames(op)
+                                    .checked_mul(frame_bytes)
+                                    .ok_or(
+                                        EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                                            required_bytes: usize::MAX,
+                                            budget_bytes: usize::MAX,
+                                        },
+                                    )?;
+                                working.ensure_transient(scratch_bytes)?;
                             }
                             for _ in reads.values().skip(usize::from(resample)) {
                                 working.release_frame()?;

@@ -1354,15 +1354,15 @@ pub(crate) fn validate_effect_schema_in_project(
         return Ok(());
     }
     if effect.effect_type == crate::EffectType::HighlightRecovery {
-        // COL-14 Stage-A additive v2 on the legacy builtin: any of the twelve
-        // v2-exclusive keys selects the fresh dialect, which must carry exactly
-        // the full fifteen-descriptor bag (legacy threshold/rolloff/strength
-        // plus the twelve Stage-A keys). The legacy dialect is any saved subset
-        // of the frozen three descriptors validated against that frozen
-        // contract. Partial, mixed, duplicate and extra bags fail closed; old
-        // bags are never backfilled and old threshold/rolloff/strength are
-        // inert in v2. Temporal Smoothing and Scene Detection are deliberately
-        // absent from Stage A.
+        // COL-14 additive v2 Stage A + Stage B on the legacy builtin: any
+        // Stage-B temporal key selects the seventeen-descriptor temporal
+        // dialect; otherwise any Stage-A key selects the preserved
+        // fifteen-descriptor Stage-A dialect (legacy threshold/rolloff/strength
+        // plus the twelve Stage-A keys, accepted as temporal-off). The legacy
+        // dialect is any saved subset of the frozen three descriptors validated
+        // against that frozen contract. Partial, mixed, duplicate and extra
+        // bags fail closed; old bags are never backfilled and old
+        // threshold/rolloff/strength are inert in v2.
         let dialect =
             crate::shadow_highlight::shadow_highlight_dialect(effect).map_err(|error| {
                 EffectGraphBuildError::InvalidAuthorState {
@@ -1371,28 +1371,50 @@ pub(crate) fn validate_effect_schema_in_project(
                     reason: error.to_string(),
                 }
             })?;
-        if dialect == crate::ShadowHighlightDialect::ShadowHighlight {
-            let missing = expected
+        if dialect != crate::ShadowHighlightDialect::Legacy {
+            let temporal = dialect == crate::ShadowHighlightDialect::ShadowHighlightTemporal;
+            let mut required: Vec<&str> = crate::SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
+                .iter()
+                .chain(crate::SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.iter())
+                .copied()
+                .collect();
+            if temporal {
+                required.extend(crate::SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS);
+            }
+            let allowed_expected = required
+                .iter()
+                .filter_map(|parameter| {
+                    let parameter_id = effect.effect_type.parameter_id(parameter).ok()?;
+                    expected.get(&parameter_id).map(|schema| (parameter_id, *schema))
+                })
+                .collect::<HashMap<_, _>>();
+            let missing = allowed_expected
                 .keys()
                 .filter(|parameter_id| !actual.contains_key(*parameter_id))
                 .map(|parameter_id| parameter_id.as_str())
                 .collect::<Vec<_>>();
             let unexpected = actual
                 .keys()
-                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .filter(|parameter_id| !allowed_expected.contains_key(*parameter_id))
                 .map(|parameter_id| parameter_id.as_str())
                 .collect::<Vec<_>>();
             if !missing.is_empty() || !unexpected.is_empty() {
+                let dialect_name = if temporal {
+                    "Shadow/Highlight Stage-B temporal v2"
+                } else {
+                    "Shadow/Highlight Stage-A-compatible v2"
+                };
                 return Err(EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
                     reason: format!(
-                        "Shadow/Highlight v2 must carry exactly the 15 fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                        "{dialect_name} must carry exactly the {} parameters; missing: {missing:?}; unexpected: {unexpected:?}",
+                        required.len()
                     ),
                 });
             }
             for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
+                let Some(expected_schema) = allowed_expected.get(parameter_id) else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
@@ -1632,6 +1654,16 @@ fn specialize_builtin_definition(
             // the whole owner duration; without a frame grid the builder fails
             // closed and the contract keeps the unbounded floor.
             temporal_input: crate::auto_correct::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::HighlightRecovery => EffectExecutionContract {
+            // Stage-A-compatible, legacy, static-auto-off, zero-smoothing and
+            // statically 100% blend instances keep the current frame. A
+            // temporal-capable Stage-B instance declares a finite symmetric
+            // envelope of the whole owner duration; without a frame grid the
+            // builder fails closed and the contract keeps its current-frame
+            // floor (the legacy definition contract).
+            temporal_input: crate::shadow_highlight::author_time_extent(effect, frame_context),
             ..contract
         },
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {

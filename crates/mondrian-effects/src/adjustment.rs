@@ -203,6 +203,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::ShadowHighlightTemporal { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "shadow_highlight_temporal",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ColorCompressor { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "color_compressor",
@@ -1644,6 +1650,12 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // COL-14 Shadow/Highlight Stage A uses at most five f32 planes
         // (20 bytes/px), below two RGBA-f32 frame equivalents.
         EffectRenderOp::ShadowHighlight { .. } => 2,
+        // Stage B reuses the same five-plane current-frame mapping core (tone,
+        // weight, horizontal numerator, horizontal denominator, output mean);
+        // its per-frame auto-amount/scene histograms are small scalar stack
+        // arrays, not full-frame planes. The schedule charges these two frame
+        // equivalents while the N window rasters are still resident.
+        EffectRenderOp::ShadowHighlightTemporal { .. } => 2,
         EffectRenderOp::BoxBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
         EffectRenderOp::Flip { .. } => 0,
@@ -2014,6 +2026,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     ParticleSystem(crate::particle_system::ParticleError),
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     AutoCorrect(crate::AutoCorrectError),
+    ShadowHighlight(crate::ShadowHighlightError),
     PaintBucket(crate::PaintBucketError),
     PixelPolly(crate::PixelPollyError),
     BallAction(crate::BallActionError),
@@ -2036,6 +2049,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         particle_system: impl FnOnce(crate::particle_system::ParticleError) -> E,
         ocio: impl FnOnce(crate::OcioColorSpaceTransformError) -> E,
         auto_correct: impl FnOnce(crate::AutoCorrectError) -> E,
+        shadow_highlight: impl FnOnce(crate::ShadowHighlightError) -> E,
         paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
         pixel_polly: impl FnOnce(crate::PixelPollyError) -> E,
         ball_action: impl FnOnce(crate::BallActionError) -> E,
@@ -2050,6 +2064,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::ParticleSystem(error) => particle_system(error),
             Self::OcioColorSpaceTransform(error) => ocio(error),
             Self::AutoCorrect(error) => auto_correct(error),
+            Self::ShadowHighlight(error) => shadow_highlight(error),
             Self::PaintBucket(error) => paint_bucket(error),
             Self::PixelPolly(error) => pixel_polly(error),
             Self::BallAction(error) => ball_action(error),
@@ -2190,6 +2205,14 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
         EffectRenderOp::AutoCorrectTemporal { .. } => Err(ControlledRenderOpF32Error::AutoCorrect(
             crate::AutoCorrectError::TemporalWindowRequired,
         )),
+        // Stage-B Shadow/Highlight likewise needs the exact current/past/future
+        // window owned only by the temporal executor. The single-frame CPU
+        // dispatcher refuses it typed before touching any pixel, full or partial.
+        EffectRenderOp::ShadowHighlightTemporal { .. } => {
+            Err(ControlledRenderOpF32Error::ShadowHighlight(
+                crate::ShadowHighlightError::TemporalWindowRequired,
+            ))
+        }
         EffectRenderOp::PaintBucket { grade } => {
             if !region.is_full_frame() {
                 return Ok(false);
@@ -3615,6 +3638,9 @@ fn apply_render_op_f32_region_impl<E>(
             )?;
             Ok(true)
         }
+        // ShadowHighlightTemporal is intercepted and explicitly refused by the
+        // region wrapper; this unary fallback never executes it.
+        EffectRenderOp::ShadowHighlightTemporal { .. } => Ok(false),
         EffectRenderOp::ColorCompressor { grade } => {
             // COL-23 is a PixelLocal scalar point grade: every positive-
             // coverage pixel goes through the shared 4096-pixel checkpointed

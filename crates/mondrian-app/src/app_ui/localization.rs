@@ -3972,8 +3972,8 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
         .expect("Highlight Recovery definition");
     assert_eq!(
         effect.properties.iter().count(),
-        15,
-        "fresh Highlight Recovery carries the legacy three rows plus the 12 Stage-A controls"
+        17,
+        "fresh Highlight Recovery carries the legacy three rows plus the 12 Stage-A and two Stage-B temporal controls"
     );
 
     // The frozen legacy threshold/rolloff/strength copy and the existing
@@ -4016,7 +4016,8 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
         "Highlight recovery"
     );
 
-    // Twelve workbook-order Stage-A labels under the new 阴影/高光 group.
+    // Fourteen workbook-order labels (twelve Stage-A plus two Stage-B temporal)
+    // under the 阴影/高光 group.
     let labels = [
         ("auto_amounts", "自动数量", "Auto Amounts"),
         ("shadow_amount", "阴影数量", "Shadow Amount"),
@@ -4038,8 +4039,14 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
             "与原始图像混合",
             "Blend with Original",
         ),
+        (
+            "temporal_smoothing",
+            "瞬时平滑（秒）",
+            "Temporal Smoothing (seconds)",
+        ),
+        ("scene_detection", "场景检测", "Scene Detection"),
     ];
-    assert_eq!(labels.len(), 12);
+    assert_eq!(labels.len(), 14);
     assert_eq!(
         labels.map(|(parameter, _, _)| parameter),
         mondrian_effects::SHADOW_HIGHLIGHT_V2_PARAMETER_IDS
@@ -4081,7 +4088,7 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
             "{parameter} display name"
         );
     }
-    assert_eq!(label_keys.len(), 12, "12 new label ids");
+    assert_eq!(label_keys.len(), 14, "14 new label ids");
 
     // The new group maps and localizes; the legacy group address for a
     // legacy parameter is unchanged and distinct.
@@ -4123,11 +4130,11 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
         "Highlight recovery"
     );
 
-    // Both catalogs carry the 13 new COL-14 keys (12 labels + 1 group) and
+    // Both catalogs carry the 15 new COL-14 keys (14 labels + 1 group) and
     // retain every legacy Highlight Recovery key.
     let mut new_keys = label_keys;
     new_keys.insert("parameter-group-shadow-highlight".to_owned());
-    assert_eq!(new_keys.len(), 13, "12 labels + 1 group");
+    assert_eq!(new_keys.len(), 15, "14 labels + 1 group");
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
         let keys = catalog

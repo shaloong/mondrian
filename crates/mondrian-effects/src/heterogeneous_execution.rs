@@ -2617,6 +2617,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// Auto Correct admission or Float32 frame execution failed.
     #[error(transparent)]
     AutoCorrect(crate::AutoCorrectError),
+    /// Shadow/Highlight admission or Float32 frame execution failed.
+    #[error(transparent)]
+    ShadowHighlight(crate::ShadowHighlightError),
     /// Paint Bucket admission or Float32 frame execution failed.
     #[error(transparent)]
     PaintBucket(crate::PaintBucketError),
@@ -3024,6 +3027,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // COL-14 Shadow/Highlight Stage-A v2 takes the next free shape tag
         // after FLM-01's 197. It adds no fused point kind and no spatial pass.
         EffectRenderOp::ShadowHighlight { .. } => 198,
+        EffectRenderOp::ShadowHighlightTemporal { .. } => 200,
         // COL-23 Color Compressor takes the next free shape tag after COL-14's
         // 198. It adds no fused point kind and no spatial pass.
         EffectRenderOp::ColorCompressor { .. } => 199,
@@ -4203,6 +4207,7 @@ fn execute_cpu_dag_prefix(
                             PreparedHeterogeneousEffectWorkError::ParticleSystem,
                             PreparedHeterogeneousEffectWorkError::OcioColorSpaceTransform,
                             PreparedHeterogeneousEffectWorkError::AutoCorrect,
+                            PreparedHeterogeneousEffectWorkError::ShadowHighlight,
                             PreparedHeterogeneousEffectWorkError::PaintBucket,
                             PreparedHeterogeneousEffectWorkError::PixelPolly,
                             PreparedHeterogeneousEffectWorkError::BallAction,
@@ -5908,6 +5913,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Grain { .. }
             | crate::EffectRenderOp::FilmGrain { .. }
             | crate::EffectRenderOp::ShadowHighlight { .. }
+            | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
             | crate::EffectRenderOp::ColorCompressor { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }

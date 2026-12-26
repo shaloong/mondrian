@@ -1015,7 +1015,11 @@ pub(crate) fn scene_change_score(first: &FrameHistogram, second: &FrameHistogram
 /// either frame has no eligible pixel, or when the score is greater than or
 /// equal to the threshold promoted to `f64`. A higher authored threshold is
 /// therefore stricter.
-fn is_scene_cut(first: &FrameHistogram, second: &FrameHistogram, threshold: f32) -> bool {
+pub(crate) fn is_scene_cut(
+    first: &FrameHistogram,
+    second: &FrameHistogram,
+    threshold: f32,
+) -> bool {
     match scene_change_score(first, second) {
         None => true,
         Some(score) => score >= f64::from(threshold),
@@ -1023,7 +1027,7 @@ fn is_scene_cut(first: &FrameHistogram, second: &FrameHistogram, threshold: f32)
 }
 
 /// Maximal contiguous contributing run containing `current_index`.
-fn contributing_run(
+pub(crate) fn contributing_run(
     histograms: &[FrameHistogram; AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
     len: usize,
     current_index: usize,

@@ -13,7 +13,7 @@ use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError
 use mondrian_effects::{
     mask_path_stroke::MaskPathStrokeError, AutoCorrectError, BallActionError, CompiledEffectGraph,
     EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
-    PaintBucketError, PixelPollyError, VegasError,
+    PaintBucketError, PixelPollyError, ShadowHighlightError, VegasError,
 };
 use mondrian_renderer::{
     color::{
@@ -231,6 +231,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
             error,
             AutoCorrectError::NonFinite(_) | AutoCorrectError::OutOfRange(_)
         ),
+        TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::ShadowHighlight(error),
+        } => matches!(error, ShadowHighlightError::TemporalWindowRequired),
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::PaintBucket(_),
         } => false,
@@ -842,6 +845,37 @@ mod tests {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
                     reason: EffectFloatExecutionError::AutoCorrect(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn shadow_highlight_temporal_window_is_blocked_but_invalid_authored_fields_fail() {
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+        use ShadowHighlightError::{NonFinite, OutOfRange, TemporalWindowRequired, WrongType};
+
+        for (reason, disposition, detail) in [
+            (TemporalWindowRequired, Blocked, "TemporalWindowRequired"),
+            (
+                NonFinite { parameter: "temporal_smoothing" },
+                Failed,
+                "NonFinite",
+            ),
+            (
+                OutOfRange { parameter: "scene_detection" },
+                Failed,
+                "OutOfRange",
+            ),
+            (WrongType { parameter: "auto_amounts" }, Failed, "WrongType"),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::ShadowHighlight(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), disposition);

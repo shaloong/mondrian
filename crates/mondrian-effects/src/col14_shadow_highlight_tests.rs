@@ -1,4 +1,4 @@
-//! COL-14 Shadow/Highlight additive v2 Stage A: schema, frozen legacy,
+//! COL-14 Shadow/Highlight additive v2 Stage A + Stage B: schema, frozen legacy,
 //! structural dialect selection, validation, hashing, CPU graph execution,
 //! placement, routing and fail-closed GPU admission.
 //!
@@ -7,8 +7,10 @@
 //! frame-local histogram auto-amount heuristic, multiplicative shadow/
 //! highlight gain, saturation of changed pixels, a midtone luma curve and a
 //! final blend. It is not an Adobe/Resolve pixel-parity claim and intentionally
-//! covers only 12 of the 14 workbook controls (Stage A): Temporal Smoothing
-//! and Scene Detection are omitted, with no schema rows or inert placeholders.
+//! covers all 14 workbook controls: 12 Stage-A controls plus the two bounded
+//! temporal Stage-B controls (Temporal Smoothing seconds and Scene Detection).
+//! Stage-A-compatible 15-descriptor bags remain valid as temporal-off; the
+//! temporal semantics live in `col14b_shadow_highlight_temporal_tests.rs`.
 
 use std::hash::{Hash, Hasher};
 
@@ -24,7 +26,9 @@ use crate::{
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
     EffectWorkingPrecision, HighlightRecoveryGrade, ShadowHighlightDialect, ShadowHighlightError,
     ShadowHighlightGrade, ShadowHighlightParameters, SHADOW_HIGHLIGHT_DEFAULT_AUTO_AMOUNTS,
-    SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS, SHADOW_HIGHLIGHT_V2_PARAMETER_IDS,
+    SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION, SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
+    SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS, SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS,
+    SHADOW_HIGHLIGHT_V2_PARAMETER_IDS,
 };
 use mondrian_core::{
     automation::{Keyframe, PropertyDescriptor},
@@ -63,6 +67,16 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
             .set_static_value_by_parameter(&id(parameter), value.clone())
             .expect("set fresh v2 param");
     }
+    effect
+}
+
+/// Explicit valid Stage-A 15-descriptor bag: fresh Stage-B controls stripped
+/// out entirely (not defaulted into some other malformed bag). Accepted as
+/// temporal-off and compiled to the unchanged Stage-A op.
+fn stage_a_bag(params: &[(&str, PropertyValue)]) -> EffectNode {
+    let effect = fresh_node(params);
+    let mut effect = remove(&effect, "temporal_smoothing");
+    effect = remove(&effect, "scene_detection");
     effect
 }
 
@@ -205,6 +219,26 @@ fn shadow_op_count(graph: &EffectRenderGraph) -> usize {
             )
         })
         .count()
+}
+
+fn temporal_ops(
+    graph: &EffectRenderGraph,
+) -> Vec<(ShadowHighlightGrade, crate::AutoCorrectTemporalPlan)> {
+    graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::ShadowHighlightTemporal { grade, plan },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::ShadowHighlightTemporal { grade, plan },
+                ..
+            } => Some((*grade, *plan)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn legacy_op(graph: &EffectRenderGraph) -> Option<HighlightRecoveryGrade> {
@@ -395,7 +429,7 @@ fn validate_prepared(effect: &EffectNode) -> Result<(), EffectGraphBuildError> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_shadow_highlight_schema_has_legacy_rows_plus_12_stage_a_rows_in_order() {
+fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
     let ordered = default_grouped_schema();
     let mut expected_order = vec![
@@ -428,6 +462,8 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_12_stage_a_rows_in_order()
         ("black_clip", "修剪黑色"),
         ("white_clip", "修剪白色"),
         ("blend_with_original", "与原始图像混合"),
+        ("temporal_smoothing", "瞬时平滑（秒）"),
+        ("scene_detection", "场景检测"),
     ] {
         expected_order.push((
             parameter.to_owned(),
@@ -437,31 +473,25 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_12_stage_a_rows_in_order()
     }
     assert_eq!(
         ordered, expected_order,
-        "legacy rows first, then the twelve workbook-order Stage-A rows"
+        "legacy rows first, then the twelve Stage-A and two Stage-B workbook-order rows"
     );
-    assert_eq!(ordered.len(), 15);
-    assert_eq!(fresh.properties.iter().count(), 15);
+    assert_eq!(ordered.len(), 17);
+    assert_eq!(fresh.properties.iter().count(), 17);
     assert_eq!(
         instantiate_effect_node(EffectType::HighlightRecovery)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        15
+        17
     );
 
-    // Temporal Smoothing and Scene Detection are deliberately omitted: no
-    // inert placeholders, no alternate schema rows.
-    for absent in [
-        "temporal_smoothing",
-        "scene_detection",
-        "smoothing",
-        "scene_detect",
-        "auto",
-    ] {
+    // No alternate or alias temporal keys; the two Stage-B keys above are the
+    // only temporal rows.
+    for absent in ["smoothing", "scene_detect", "auto", "temporal", "scene"] {
         assert!(
             fresh.properties.property(&path(absent)).is_none(),
-            "Stage A must not add placeholder key {absent}"
+            "no alias key {absent}"
         );
     }
     assert_ne!(id("threshold"), id("shadow_amount"));
@@ -519,7 +549,7 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_12_stage_a_rows_in_order()
 
     // Numeric rows: exact workbook defaults, inclusive hard ranges, UI steps
     // and the design's physical units.
-    let scalar_rows: [(&str, f32, f64, f64, f64, ParameterUnit); 11] = [
+    let scalar_rows: [(&str, f32, f64, f64, f64, ParameterUnit); 13] = [
         (
             "shadow_amount",
             50.0,
@@ -594,8 +624,24 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_12_stage_a_rows_in_order()
             0.1,
             ParameterUnit::Percent,
         ),
+        (
+            "temporal_smoothing",
+            SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
+            0.0,
+            10.0,
+            0.01,
+            ParameterUnit::TimelineTime,
+        ),
+        (
+            "scene_detection",
+            SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION,
+            0.0,
+            1.0,
+            0.01,
+            ParameterUnit::Unitless,
+        ),
     ];
-    assert_eq!(scalar_rows.len(), 11);
+    assert_eq!(scalar_rows.len(), 13);
     for (parameter, default, minimum, maximum, step, unit) in scalar_rows {
         let schema = row(parameter);
         assert_eq!(schema.value_type, PropertyValueType::Float, "{parameter}");
@@ -912,7 +958,7 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
     assert!(shadow_highlight_uses_shadow_highlight_dialect(&fresh));
     assert_eq!(
         shadow_highlight_dialect(&fresh),
-        Ok(ShadowHighlightDialect::ShadowHighlight)
+        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
     );
     assert_eq!(
         shadow_highlight_grade_from_node(&fresh, tt(0), WS),
@@ -989,10 +1035,10 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
         pixels
     );
 
-    // Fresh serialization carries all 15 rows and round-trips exactly.
+    // Fresh serialization carries all 17 rows and round-trips exactly.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 15);
+    assert_eq!(bag.len(), 17);
     for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
         .into_iter()
         .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
@@ -1003,12 +1049,58 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
         );
     }
     let reopened: EffectNode = serde_json::from_value(serialized).expect("deserialize fresh v2");
-    assert_eq!(reopened.properties.iter().count(), 15);
+    assert_eq!(reopened.properties.iter().count(), 17);
     assert_eq!(node_grade(&reopened), ShadowHighlightGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(
         run_frame(&reopened, &pixels, width as u32, height as u32, tt(0)),
         actual
+    );
+
+    // Preserved Stage-A 15-descriptor bag: accepted as temporal-off, emits the
+    // unchanged Stage-A op with the same bytes and bit-identical pixels as the
+    // fresh Stage-B default instance (whose smoothing is zero/inactive because
+    // auto_amounts is false).
+    let stage_a = stage_a_bag(&[]);
+    assert_eq!(stage_a.properties.iter().count(), 15);
+    assert!(stage_a.properties.property(&path("temporal_smoothing")).is_none());
+    assert!(stage_a.properties.property(&path("scene_detection")).is_none());
+    assert!(shadow_highlight_uses_shadow_highlight_dialect(&stage_a));
+    assert_eq!(
+        shadow_highlight_dialect(&stage_a),
+        Ok(ShadowHighlightDialect::ShadowHighlight)
+    );
+    assert_eq!(node_grade(&stage_a), ShadowHighlightGrade::default());
+    let stage_a_graph = build(&stage_a).expect("Stage-A bag compiles");
+    assert_eq!(
+        shadow_op(&stage_a_graph),
+        Some(ShadowHighlightGrade::default())
+    );
+    assert!(temporal_ops(&stage_a_graph).is_empty());
+    assert_eq!(
+        op_hash_bytes(&EffectRenderOp::ShadowHighlight { grade: node_grade(&stage_a) }),
+        op_hash_bytes(&EffectRenderOp::ShadowHighlight { grade: node_grade(&fresh) }),
+        "Stage-A 15 bag and fresh Stage-B default share the unchanged Stage-A hash bytes"
+    );
+    assert_eq!(
+        run_frame(&stage_a, &pixels, width as u32, height as u32, tt(0)),
+        actual,
+        "Stage-A bag is temporal-off and byte-identical to fresh default pixels"
+    );
+    // A nonzero temporal smoothing with auto_amounts=false is inert: still the
+    // static Stage-A op (and still the same hash bytes / pixels).
+    let inert_temporal = fresh_node(&[("temporal_smoothing", float(2.0))]);
+    assert_eq!(
+        shadow_highlight_dialect(&inert_temporal),
+        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
+    );
+    let inert_graph = build(&inert_temporal).expect("inert temporal smoothing compiles");
+    assert_eq!(shadow_op(&inert_graph), Some(node_grade(&inert_temporal)));
+    assert!(temporal_ops(&inert_graph).is_empty());
+    assert_eq!(
+        run_frame(&inert_temporal, &pixels, width as u32, height as u32, tt(0)),
+        actual,
+        "smoothing without Auto Amounts is inert"
     );
 
     // Inert legacy rows: editing threshold/rolloff/strength on a v2 bag changes
@@ -1067,6 +1159,8 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
     assert_eq!(grade.parameters().black_clip, 1.25);
     assert_eq!(grade.parameters().white_clip, 2.5);
     assert_eq!(grade.parameters().blend_with_original, 30.0);
+    assert_eq!(grade.parameters().temporal_smoothing, 0.0);
+    assert_eq!(grade.parameters().scene_detection, 0.0);
     let mut kernel = pixels.clone();
     shadow_highlight_frame_f32(&mut kernel, width, height, &grade).expect("configured kernel");
     assert_eq!(
@@ -1081,7 +1175,7 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dialect_selection_is_structural_and_requires_the_complete_fifteen_key_bag() {
+fn dialect_selection_is_structural_and_requires_the_complete_seventeen_key_bag() {
     let fresh = fresh_node(&[]);
     let legacy = legacy_node(&[
         ("threshold", float(2.0)),
@@ -1090,8 +1184,9 @@ fn dialect_selection_is_structural_and_requires_the_complete_fifteen_key_bag() {
     ]);
     let empty_legacy = legacy_subset(&[], &[]);
 
-    // Removing any one of the 15 canonical keys keeps the bag structurally v2
-    // when a v2 key remains, and fails as MissingParameter naming that key.
+    // Removing any one of the 17 canonical keys (including either temporal key)
+    // keeps the bag structurally v2 when a v2 key remains, and fails as
+    // MissingParameter naming that key.
     for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
         .into_iter()
         .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
@@ -1112,6 +1207,51 @@ fn dialect_selection_is_structural_and_requires_the_complete_fifteen_key_bag() {
         let error = validate_prepared(&partial).expect_err("partial v2 must fail prepared gate");
         invalid(&error, parameter);
     }
+
+    // Explicit Stage-A 15-descriptor bag (no temporal key) is accepted as
+    // temporal-off and compiles to the old Stage-A op. Removing any Stage-A
+    // key from that bag stays a partial Stage-A bag and fails closed.
+    let stage_a = stage_a_bag(&[]);
+    assert!(shadow_highlight_uses_shadow_highlight_dialect(&stage_a));
+    assert_eq!(
+        shadow_highlight_dialect(&stage_a),
+        Ok(ShadowHighlightDialect::ShadowHighlight)
+    );
+    assert_eq!(
+        shadow_op(&build(&stage_a).expect("Stage-A bag builds")),
+        Some(ShadowHighlightGrade::default())
+    );
+    validate_prepared(&stage_a).expect("Stage-A 15 bag validates");
+    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
+        .into_iter()
+        .chain(SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS)
+    {
+        let partial = remove(&stage_a, parameter);
+        assert!(
+            shadow_highlight_uses_shadow_highlight_dialect(&partial),
+            "Stage-A partial missing {parameter} still carries other v2 keys"
+        );
+        assert_eq!(
+            shadow_highlight_dialect(&partial),
+            Err(ShadowHighlightError::MissingParameter { parameter }),
+            "Stage-A bag missing {parameter}"
+        );
+        assert!(build(&partial).is_err());
+        assert!(validate_prepared(&partial).is_err());
+    }
+    // A Stage-A bag plus only one temporal key is a malformed Stage-B bag, not
+    // a Stage-A bag with a default silently filled for the other key.
+    let one_temporal = fresh_node(&[]);
+    let one_temporal = remove(&one_temporal, "scene_detection");
+    assert_eq!(
+        shadow_highlight_dialect(&one_temporal),
+        Err(ShadowHighlightError::MissingParameter { parameter: "scene_detection" })
+    );
+    let other_temporal = remove(&fresh_node(&[]), "temporal_smoothing");
+    assert_eq!(
+        shadow_highlight_dialect(&other_temporal),
+        Err(ShadowHighlightError::MissingParameter { parameter: "temporal_smoothing" })
+    );
 
     // Legacy subsets (including the empty bag and one-key subsets) are legal.
     for subset in [
@@ -1204,7 +1344,7 @@ fn dialect_selection_is_structural_and_requires_the_complete_fifteen_key_bag() {
         .expect("edit inert threshold");
     assert_eq!(
         shadow_highlight_dialect(&edited),
-        Ok(ShadowHighlightDialect::ShadowHighlight)
+        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
     );
     assert_eq!(node_grade(&edited), ShadowHighlightGrade::default());
     validate_prepared(&edited).expect("v2 with valid in-range legacy edits validates");
@@ -1241,6 +1381,8 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
         ("black_clip", 0.0, 50.0),
         ("white_clip", 0.0, 50.0),
         ("blend_with_original", 0.0, 100.0),
+        ("temporal_smoothing", 0.0, 10.0),
+        ("scene_detection", 0.0, 1.0),
     ] {
         invalid_cases.push((parameter, serde_json::json!({"Bool": true}), parameter));
         invalid_cases.push((parameter, serde_json::json!({"Enum": "x"}), parameter));
@@ -1325,6 +1467,8 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
         ("black_clip", float(50.0)),
         ("white_clip", float(50.0)),
         ("blend_with_original", float(100.0)),
+        ("temporal_smoothing", float(10.0)),
+        ("scene_detection", float(1.0)),
     ]);
     let max_grade = node_grade(&maximum);
     assert_eq!(max_grade.parameters().shadow_amount, 100.0);
@@ -1332,6 +1476,8 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     assert_eq!(max_grade.parameters().color_correction, 100.0);
     assert_eq!(max_grade.parameters().black_clip, 50.0);
     assert_eq!(max_grade.parameters().blend_with_original, 100.0);
+    assert_eq!(max_grade.parameters().temporal_smoothing, 10.0);
+    assert_eq!(max_grade.parameters().scene_detection, 1.0);
     assert!(max_grade.is_identity(), "blend 100 is the exact identity");
     validate_prepared(&maximum).expect("all-max endpoints validate");
 
@@ -1347,12 +1493,16 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
         ("black_clip", float(0.0)),
         ("white_clip", float(0.0)),
         ("blend_with_original", float(0.0)),
+        ("temporal_smoothing", float(0.0)),
+        ("scene_detection", float(0.0)),
     ]);
     let min_grade = node_grade(&minimum);
     assert_eq!(min_grade.parameters().color_correction, -100.0);
     assert_eq!(min_grade.parameters().midtone_contrast, -100.0);
     assert_eq!(min_grade.parameters().black_clip, 0.0);
     assert_eq!(min_grade.parameters().white_clip, 0.0);
+    assert_eq!(min_grade.parameters().temporal_smoothing, 0.0);
+    assert_eq!(min_grade.parameters().scene_detection, 0.0);
     assert!(!min_grade.is_identity());
     validate_prepared(&minimum).expect("all-min endpoints validate");
 
@@ -1393,7 +1543,7 @@ fn animation_evaluates_controls_per_frame_and_invalid_frames_fail_closed() {
     }
     assert_eq!(
         node.properties.iter().count(),
-        15,
+        17,
         "animation adds no scalar aliases"
     );
     let at0 = node_grade_at(&node, tt(0));
@@ -1943,7 +2093,7 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
     assert!(shadow_highlight_uses_shadow_highlight_dialect(&fresh));
     assert_eq!(
         shadow_highlight_dialect(&fresh),
-        Ok(ShadowHighlightDialect::ShadowHighlight)
+        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
     );
     validate_prepared(&fresh).expect("placed fresh node validates");
     let placed_grade = node_grade(&fresh);
