@@ -543,6 +543,7 @@ impl Localizer {
             || address.starts_with("builtin.basic_correction.")
             || address.starts_with("builtin.deflicker.")
             || address.starts_with("builtin.gamut_compression.")
+            || address.starts_with("builtin.gamut_mapping.")
             || address.starts_with("builtin.grain.")
             || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
@@ -808,6 +809,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "自然饱和度" => Some("parameter-group-vibrance"),
         "色域压缩" => Some("parameter-group-gamut-compression"),
         "色域限制器" => Some("parameter-group-gamut-limiter"),
+        "色域映射" => Some("parameter-group-gamut-mapping"),
         "色差" => Some("parameter-group-chromatic-aberration"),
         "棱镜模糊" => Some("parameter-group-prism-blur"),
         "输入相位" => Some("parameter-group-colorama-input-phase"),
@@ -2195,8 +2197,9 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 189);
+        assert_eq!(universe.len(), 190);
         assert!(universe.contains("builtin.color_compressor"));
+        assert!(universe.contains("builtin.gamut_mapping"));
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.deflicker"));
         assert!(universe.contains("builtin.simple_wire_removal"));
@@ -4313,6 +4316,354 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
             "parameter-mondrian-effect-builtin-gamut-compression-amount-label",
         ] {
             assert!(keys.contains(legacy), "{locale} lost CMT-08 key {legacy}");
+        }
+        catalog_key_sets.push(keys);
+    }
+    assert_eq!(
+        catalog_key_sets[0], catalog_key_sets[1],
+        "catalog key sets must match"
+    );
+}
+
+#[test]
+fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_both_locales() {
+    use std::collections::BTreeSet;
+
+    use mondrian_core::automation::PropertyValue;
+
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+    let effect_type = mondrian_effects::EffectType::GamutMapping;
+    let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+        .expect("Gamut Mapping definition");
+    assert_eq!(
+        effect.properties.iter().count(),
+        14,
+        "fresh Gamut Mapping carries exactly the fourteen workbook controls"
+    );
+    assert_eq!(effect_type.key(), "builtin.gamut_mapping");
+    assert_eq!(effect_type.display_name(), "色域映射");
+    assert_eq!(effect_type.property_namespace(), "gamut_mapping");
+    assert_eq!(effect_type.category_path(), ["颜色", "调色"]);
+
+    // The new effect title localizes directly in both catalogs and in Pseudo.
+    assert_eq!(zh.text("effect-gamut-mapping"), "色域映射");
+    assert_eq!(en.text("effect-gamut-mapping"), "Gamut Mapping");
+    assert!(
+        pseudo.requested.get_message("effect-gamut-mapping").is_some(),
+        "missing Pseudo effect title"
+    );
+
+    // The new 色域映射 group maps to its FTL id and localizes in both locales.
+    assert_eq!(
+        builtin_parameter_group_message_id("色域映射"),
+        Some("parameter-group-gamut-mapping")
+    );
+    assert_eq!(zh.text("parameter-group-gamut-mapping"), "色域映射");
+    assert_eq!(en.text("parameter-group-gamut-mapping"), "Gamut Mapping");
+    assert!(
+        pseudo.requested.get_message("parameter-group-gamut-mapping").is_some(),
+        "missing Pseudo group heading"
+    );
+    assert_eq!(
+        zh.parameter_group_text("mondrian.effect.builtin.gamut_mapping.gamma", "色域映射",),
+        "色域映射"
+    );
+    assert_eq!(
+        en.parameter_group_text("mondrian.effect.builtin.gamut_mapping.gamma", "色域映射",),
+        "Gamut Mapping"
+    );
+
+    // Fourteen workbook-order labels with the definition's message id, copy,
+    // type, default and animation flag. The four menus are non-animatable.
+    let labels: [(&str, &str, &str, PropertyValue, bool); 14] = [
+        (
+            "gamma",
+            "伽马",
+            "Gamma",
+            PropertyValue::Enum("timeline".to_owned()),
+            false,
+        ),
+        (
+            "tone_mapping_method",
+            "色调映射方式",
+            "Tone Mapping Method",
+            PropertyValue::Enum("davinci".to_owned()),
+            false,
+        ),
+        (
+            "max_input_luminance",
+            "最大输入亮度",
+            "Max. Input Luminance",
+            PropertyValue::Float(100.0),
+            true,
+        ),
+        (
+            "max_output_luminance",
+            "最大输出亮度",
+            "Max. Output Luminance",
+            PropertyValue::Float(100.0),
+            true,
+        ),
+        (
+            "average_input_luminance",
+            "平均输入亮度",
+            "Avg. Input Luminance",
+            PropertyValue::Float(9.0),
+            true,
+        ),
+        (
+            "dynamic_range",
+            "动态范围",
+            "Dynamic Range",
+            PropertyValue::Enum("compress".to_owned()),
+            false,
+        ),
+        (
+            "saturation_rolloff_start",
+            "饱和度过渡开始（尼特）",
+            "Sat. Rolloff Start (nits)",
+            PropertyValue::Float(100.0),
+            true,
+        ),
+        (
+            "saturation_rolloff_limit",
+            "饱和度过渡限制（尼特）",
+            "Sat. Rolloff Limit (nits)",
+            PropertyValue::Float(10_000.0),
+            true,
+        ),
+        (
+            "gamut_mapping_method",
+            "色域映射方式",
+            "Gamut Mapping Method",
+            PropertyValue::Enum("none".to_owned()),
+            false,
+        ),
+        (
+            "saturation_knee",
+            "饱和度拐点",
+            "Saturation Knee",
+            PropertyValue::Float(0.9),
+            true,
+        ),
+        (
+            "saturation_max",
+            "饱和度最大值",
+            "Saturation Max.",
+            PropertyValue::Float(1.0),
+            true,
+        ),
+        (
+            "advanced",
+            "高级",
+            "Advanced",
+            PropertyValue::Float(1.0),
+            true,
+        ),
+        (
+            "apply_forward_ootf",
+            "应用正向OOTF",
+            "Apply Forward OOTF",
+            PropertyValue::Float(0.0),
+            true,
+        ),
+        (
+            "apply_inverse_ootf",
+            "应用反向OOTF",
+            "Apply Inverse OOTF",
+            PropertyValue::Float(0.0),
+            true,
+        ),
+    ];
+    assert_eq!(labels.len(), 14);
+    assert_eq!(
+        labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
+        mondrian_effects::GAMUT_MAPPING_PARAMETER_IDS.to_vec()
+    );
+    let mut label_keys = BTreeSet::new();
+    for (parameter, zh_label, en_label, default, animatable) in labels {
+        let address = format!("mondrian.effect.builtin.gamut_mapping.{parameter}.label");
+        assert_eq!(
+            zh.parameter_text(&address, "missing"),
+            zh_label,
+            "{address} zh"
+        );
+        assert_eq!(
+            en.parameter_text(&address, "missing"),
+            en_label,
+            "{address} en"
+        );
+        let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+        assert!(
+            pseudo.requested.get_message(&message).is_some(),
+            "missing Pseudo {message}"
+        );
+        label_keys.insert(message);
+        let row = effect
+            .properties
+            .property(&effect_type.property_path(parameter))
+            .expect("fresh Gamut Mapping row");
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some("色域映射"),
+            "{parameter} uses the new 色域映射 group"
+        );
+        assert_eq!(
+            row.descriptor.schema.message_id, address,
+            "{parameter} schema message id"
+        );
+        assert_eq!(
+            row.descriptor.display_name, zh_label,
+            "{parameter} display name"
+        );
+        assert_eq!(
+            row.descriptor.schema.default_value, default,
+            "{parameter} schema default"
+        );
+        assert_eq!(
+            row.descriptor.schema.is_animatable, animatable,
+            "{parameter} animation flag"
+        );
+    }
+    assert_eq!(label_keys.len(), 14, "fourteen new label ids");
+
+    // Eighteen options in workbook order: 7 gamma + 6 tone methods + 2 dynamic
+    // ranges + 3 gamut mapping methods. Every option resolves through the
+    // `builtin.gamut_mapping.` allowlist, not through its raw key.
+    let gamma_options = [
+        ("timeline", "使用时间线", "Use timeline"),
+        ("linear", "线性", "Linear"),
+        ("srgb", "sRGB", "sRGB"),
+        ("rec709", "Rec.709", "Rec.709"),
+        ("gamma_2_2", "Gamma 2.2", "Gamma 2.2"),
+        ("gamma_2_4", "Gamma 2.4", "Gamma 2.4"),
+        ("gamma_2_6", "Gamma 2.6", "Gamma 2.6"),
+    ];
+    let tone_options = [
+        ("none", "无", "None"),
+        ("clip", "裁切", "Clip"),
+        ("simple", "简单", "Simple"),
+        ("luminance_mapping", "亮度映射", "Luminance Mapping"),
+        ("davinci", "DaVinci", "DaVinci"),
+        (
+            "saturation_preserving",
+            "保留饱和度",
+            "Saturation Preserving",
+        ),
+    ];
+    let dynamic_range_options = [
+        ("compress", "压缩", "Compress"),
+        ("expand", "扩展", "Expand"),
+    ];
+    let gamut_options = [
+        ("none", "无", "None"),
+        (
+            "saturation_compression",
+            "饱和度压缩",
+            "Saturation Compression",
+        ),
+        ("clip", "裁切", "Clip"),
+    ];
+    let option_tables = [
+        ("gamma", gamma_options.as_slice()),
+        ("tone_mapping_method", tone_options.as_slice()),
+        ("dynamic_range", dynamic_range_options.as_slice()),
+        ("gamut_mapping_method", gamut_options.as_slice()),
+    ];
+    let mut option_keys = BTreeSet::new();
+    for (parameter, options) in option_tables {
+        let row = effect
+            .properties
+            .property(&effect_type.property_path(parameter))
+            .expect("fresh menu row");
+        assert_eq!(
+            row.descriptor
+                .schema
+                .enum_options
+                .iter()
+                .map(|option| option.key.as_str())
+                .collect::<Vec<_>>(),
+            options.iter().map(|(key, _, _)| *key).collect::<Vec<_>>(),
+            "{parameter} option order"
+        );
+        for (index, (key, zh_label, en_label)) in options.iter().enumerate() {
+            let option = &row.descriptor.schema.enum_options[index];
+            assert_eq!(
+                option.message_id,
+                format!("builtin.gamut_mapping.{parameter}.{key}"),
+                "{parameter}.{key} option message id"
+            );
+            assert_eq!(
+                option.display_name, *en_label,
+                "{parameter}.{key} schema fallback caption"
+            );
+            let address = format!("builtin.gamut_mapping.{parameter}.{key}");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                *zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                *en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            option_keys.insert(message);
+        }
+    }
+    assert_eq!(option_keys.len(), 18, "7 + 6 + 2 + 3 option copy addresses");
+
+    // Both catalogs carry the 34 new CMT-07 keys (title + group + fourteen
+    // labels + eighteen options), keep CMT-08/COL-23 copy untouched, are
+    // LF-only/BOM-free with identical key sets and a single final LF.
+    let mut new_keys = label_keys;
+    new_keys.extend(option_keys);
+    new_keys.insert("effect-gamut-mapping".to_owned());
+    new_keys.insert("parameter-group-gamut-mapping".to_owned());
+    assert_eq!(new_keys.len(), 34, "title + group + 14 labels + 18 options");
+    let mut catalog_key_sets = Vec::new();
+    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+        assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+        assert!(
+            !catalog.starts_with('\u{feff}'),
+            "{locale} catalog must be BOM-free"
+        );
+        assert!(
+            catalog.ends_with('\n'),
+            "{locale} catalog needs its final LF"
+        );
+        assert!(
+            !catalog.ends_with("\n\n"),
+            "{locale} catalog has a blank tail"
+        );
+        let keys = catalog
+            .lines()
+            .filter_map(|line| {
+                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+            })
+            .collect::<BTreeSet<_>>();
+        for key in &new_keys {
+            assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
+        }
+        for untouched in [
+            "effect-gamut-compression",
+            "parameter-group-gamut-limiter",
+            "parameter-mondrian-effect-builtin-gamut-compression-amount-label",
+            "effect-color-compressor",
+            "parameter-group-color-compressor",
+        ] {
+            assert!(
+                keys.contains(untouched),
+                "{locale} lost earlier key {untouched}"
+            );
         }
         catalog_key_sets.push(keys);
     }

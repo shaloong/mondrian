@@ -3448,6 +3448,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
         EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
+        EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",
         EffectRenderOp::HueSaturation { .. } => "hue_saturation",

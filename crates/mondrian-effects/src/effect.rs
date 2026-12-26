@@ -864,6 +864,17 @@ pub enum EffectRenderOp {
         /// Validated six-control grade with its precomputed target HSL.
         grade: crate::ColorCompressorGrade,
     },
+    /// CMT-07 Gamut Mapping: a validated clean-room CPU Float32 grade that
+    /// decodes, tone maps, gamut maps, optionally applies OOTF and re-encodes.
+    ///
+    /// This is a new effect (`builtin.gamut_mapping`), with no legacy op, no
+    /// GPU lowering and no CMT-08 dialect involvement. It takes hash/shape tag
+    /// 201 (next free 202/202), cost 4, zero scratch and PixelLocal CPU
+    /// Float32-only requirements.
+    GamutMapping {
+        /// Validated fourteen-control grade compiled for one working space.
+        grade: crate::GamutMappingGrade,
+    },
     /// Compiled RGB/YRGB and secondary color curves.
     ColorCurves {
         curves: Arc<crate::PreparedColorCurves>,
@@ -1915,6 +1926,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::ColorCompressor { grade } => {
                 formatter.debug_struct("ColorCompressor").field("grade", grade).finish()
             }
+            Self::GamutMapping { grade } => {
+                formatter.debug_struct("GamutMapping").field("grade", grade).finish()
+            }
             Self::ColorCurves { curves } => {
                 formatter.debug_struct("ColorCurves").field("curves", curves).finish()
             }
@@ -2823,6 +2837,14 @@ impl EffectRenderOp {
                 // control bit patterns in schema order; there is no working
                 // space, target-derived flag or legacy payload.
                 199u8.hash(state);
+                grade.hash_state(state);
+            }
+            EffectRenderOp::GamutMapping { grade } => {
+                // CMT-07 takes hash tag 201, the next free pair after COL-14
+                // Stage B's 200. The tag byte is followed by the fourteen
+                // canonical control values in schema order and the working
+                // space; derived coefficients and matrices are not hashed.
+                201u8.hash(state);
                 grade.hash_state(state);
             }
             EffectRenderOp::ColorCurves { curves } => {
@@ -4101,6 +4123,7 @@ impl EffectRenderOp {
                     .saturating_add(u32::from(plan.len()).saturating_sub(1))
             }
             EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
+            EffectRenderOp::GamutMapping { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -4824,7 +4847,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 189] {
+fn builtin_effect_types() -> [EffectType; 190] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -5015,6 +5038,7 @@ fn builtin_effect_types() -> [EffectType; 189] {
         EffectType::Deflicker,
         EffectType::SimpleWireRemoval,
         EffectType::ColorCompressor,
+        EffectType::GamutMapping,
     ]
 }
 
@@ -6121,6 +6145,201 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     Some(0.001),
                 );
             }
+        }
+        EffectType::GamutMapping => {
+            // CMT-07: a new effect with one current schema and no legacy or
+            // inert rows. The fourteen workbook controls are defined in exact
+            // workbook order under the new 色域映射 group: four non-animatable
+            // menus (7/6/2/3 options) and ten animatable Float values. All
+            // units stay Unitless like CMT-02; only the labels carry nits.
+            const GROUP: &str = "色域映射";
+            let defaults = crate::GamutMappingParameters::documented_defaults();
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "gamma",
+                GROUP,
+                "伽马",
+                crate::GamutMappingGamma::DEFAULT.as_key(),
+                crate::GamutMappingGamma::ALL
+                    .into_iter()
+                    .map(|gamma| {
+                        let key = gamma.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            gamma.caption(),
+                            format!("builtin.gamut_mapping.gamma.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "tone_mapping_method",
+                GROUP,
+                "色调映射方式",
+                crate::GamutMappingToneMapping::DEFAULT.as_key(),
+                crate::GamutMappingToneMapping::ALL
+                    .into_iter()
+                    .map(|method| {
+                        let key = method.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            method.caption(),
+                            format!("builtin.gamut_mapping.tone_mapping_method.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "max_input_luminance",
+                GROUP,
+                "最大输入亮度",
+                PropertyValue::Float(defaults.max_input_luminance),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NITS)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NITS)),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "max_output_luminance",
+                GROUP,
+                "最大输出亮度",
+                PropertyValue::Float(defaults.max_output_luminance),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NITS)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NITS)),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "average_input_luminance",
+                GROUP,
+                "平均输入亮度",
+                PropertyValue::Float(defaults.average_input_luminance),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_AVERAGE_INPUT_LUMINANCE)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_AVERAGE_INPUT_LUMINANCE)),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "dynamic_range",
+                GROUP,
+                "动态范围",
+                crate::GamutMappingDynamicRange::DEFAULT.as_key(),
+                crate::GamutMappingDynamicRange::ALL
+                    .into_iter()
+                    .map(|range| {
+                        let key = range.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            range.caption(),
+                            format!("builtin.gamut_mapping.dynamic_range.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "saturation_rolloff_start",
+                GROUP,
+                "饱和度过渡开始（尼特）",
+                PropertyValue::Float(defaults.saturation_rolloff_start),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NITS)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NITS)),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "saturation_rolloff_limit",
+                GROUP,
+                "饱和度过渡限制（尼特）",
+                PropertyValue::Float(defaults.saturation_rolloff_limit),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NITS)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NITS)),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "gamut_mapping_method",
+                GROUP,
+                "色域映射方式",
+                crate::GamutMappingMethod::DEFAULT.as_key(),
+                crate::GamutMappingMethod::ALL
+                    .into_iter()
+                    .map(|method| {
+                        let key = method.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            method.caption(),
+                            format!("builtin.gamut_mapping.gamut_mapping_method.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "saturation_knee",
+                GROUP,
+                "饱和度拐点",
+                PropertyValue::Float(defaults.saturation_knee),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NORMALIZED)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NORMALIZED)),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "saturation_max",
+                GROUP,
+                "饱和度最大值",
+                PropertyValue::Float(defaults.saturation_max),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NORMALIZED)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NORMALIZED)),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "advanced",
+                GROUP,
+                "高级",
+                PropertyValue::Float(defaults.advanced),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NORMALIZED)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NORMALIZED)),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "apply_forward_ootf",
+                GROUP,
+                "应用正向OOTF",
+                PropertyValue::Float(defaults.apply_forward_ootf),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NORMALIZED)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NORMALIZED)),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "apply_inverse_ootf",
+                GROUP,
+                "应用反向OOTF",
+                PropertyValue::Float(defaults.apply_inverse_ootf),
+                Some(f64::from(crate::GAMUT_MAPPING_MIN_NORMALIZED)),
+                Some(f64::from(crate::GAMUT_MAPPING_MAX_NORMALIZED)),
+                Some(1.0),
+            );
         }
         EffectType::Qualifier => {
             define_builtin_enum_property(
@@ -23616,6 +23835,14 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_linear
         },
+        EffectType::GamutMapping => EffectExecutionContract {
+            // CMT-07 is CPU Float32 only by definition: no GPU pass, admission
+            // or U8/temporal path exists. Deterministic, stateless,
+            // CURRENT_FRAME, PixelLocal, frame lifetime and LinearChain all come
+            // from cpu_linear; no per-instance narrowing is needed.
+            execution_modes: EffectExecutionModes::CPU_F32,
+            ..cpu_linear
+        },
     }
 }
 
@@ -24440,6 +24667,25 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             // is one scalar CPU point op; there is no fallback or legacy path.
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::ColorCompressor { grade });
+            }
+            Ok(())
+        })),
+        EffectType::GamutMapping => Some(Arc::new(move |effect, context, graph| {
+            let grade = crate::gamut_mapping_effect::gamut_mapping_grade_from_node(
+                effect,
+                context.time,
+                context.working_color_space,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            // CMT-07: the exact identity (Linear gamma, tone None, gamut None
+            // and no effective OOTF) emits no op. Any other grade is one scalar
+            // CPU point op; there is no fallback or legacy path.
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::GamutMapping { grade });
             }
             Ok(())
         })),
@@ -35506,6 +35752,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Deflicker => "去闪烁",
         EffectType::SimpleWireRemoval => "简易祛线",
         EffectType::ColorCompressor => "色彩压缩",
+        EffectType::GamutMapping => "色域映射",
         EffectType::External(_) => "外部效果",
     }
 }
@@ -36968,6 +37215,7 @@ mod tests {
             EffectType::Deflicker,
             EffectType::SimpleWireRemoval,
             EffectType::ColorCompressor,
+            EffectType::GamutMapping,
         ]
         .into_iter()
         .map(|effect_type| effect_type.key())

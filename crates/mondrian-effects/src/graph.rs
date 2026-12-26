@@ -4242,6 +4242,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
+        // CMT-07 Gamut Mapping is a CPU Float32 only, deterministic, stateless,
+        // current-frame scalar point pipeline: PixelLocal with no halo, no
+        // temporal read, no spatial pass and no GPU admission.
+        EffectRenderOp::GamutMapping { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            ..cpu_float
+        },
         EffectRenderOp::Scanlines { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             ..cpu_float

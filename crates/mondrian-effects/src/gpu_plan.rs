@@ -1174,6 +1174,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // `EffectGpuPointOp::ColorCompressor` variant and no spatial pass.
         // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
+        // CMT-07 Gamut Mapping is CPU-only: there is no
+        // `EffectGpuPointOp::GamutMapping` variant and no spatial pass.
+        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
         EffectRenderOp::ChromaKey { .. } => "chroma_key",

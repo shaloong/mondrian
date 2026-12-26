@@ -3031,6 +3031,9 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // COL-23 Color Compressor takes the next free shape tag after COL-14's
         // 198. It adds no fused point kind and no spatial pass.
         EffectRenderOp::ColorCompressor { .. } => 199,
+        // CMT-07 Gamut Mapping takes the next free shape tag after COL-14
+        // Stage B's 200. It adds no fused point kind and no spatial pass.
+        EffectRenderOp::GamutMapping { .. } => 201,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5915,6 +5918,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ShadowHighlight { .. }
             | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
             | crate::EffectRenderOp::ColorCompressor { .. }
+            | crate::EffectRenderOp::GamutMapping { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }
             | crate::EffectRenderOp::HueSaturation { .. }

@@ -326,7 +326,7 @@ fn deflicker_registration_category_and_builtin_count_are_consistent() {
         .filter(|effect_type| effect_type.key().starts_with("builtin."))
         .map(|effect_type| effect_type.key())
         .collect::<BTreeSet<_>>();
-    assert_eq!(builtins.len(), 189);
+    assert_eq!(builtins.len(), 190);
     assert!(builtins.contains("builtin.deflicker"));
     let colors = crate::effect_category_tree()
         .into_iter()

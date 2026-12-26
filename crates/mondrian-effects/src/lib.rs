@@ -63,6 +63,7 @@ pub use ocio_color_space_transform::{
 pub mod color_compressor;
 pub mod film_damage;
 pub mod film_grain;
+pub mod gamut_mapping_effect;
 pub mod glass;
 pub mod light_rays;
 pub mod lighting_effects;
@@ -816,6 +817,20 @@ pub use gamut_limiter::{
     GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER, GAMUT_LIMITER_V2_PARAMETER_IDS,
 };
 pub use gamut_mapping::{GamutCompressionGrade, GamutMappingError, HighlightRecoveryGrade};
+pub use gamut_mapping_effect::{
+    gamut_mapping_frame_f32, gamut_mapping_grade_from_node, GamutMappingDynamicRange,
+    GamutMappingEffectError, GamutMappingGamma, GamutMappingGrade, GamutMappingMethod,
+    GamutMappingOotf, GamutMappingParameters, GamutMappingToneMapping,
+    GAMUT_MAPPING_DEFAULT_ADVANCED, GAMUT_MAPPING_DEFAULT_APPLY_FORWARD_OOTF,
+    GAMUT_MAPPING_DEFAULT_APPLY_INVERSE_OOTF, GAMUT_MAPPING_DEFAULT_AVERAGE_INPUT_LUMINANCE,
+    GAMUT_MAPPING_DEFAULT_MAX_INPUT_LUMINANCE, GAMUT_MAPPING_DEFAULT_MAX_OUTPUT_LUMINANCE,
+    GAMUT_MAPPING_DEFAULT_SATURATION_KNEE, GAMUT_MAPPING_DEFAULT_SATURATION_MAX,
+    GAMUT_MAPPING_DEFAULT_SATURATION_ROLLOFF_LIMIT, GAMUT_MAPPING_DEFAULT_SATURATION_ROLLOFF_START,
+    GAMUT_MAPPING_ESTIMATED_COST, GAMUT_MAPPING_MAX_AVERAGE_INPUT_LUMINANCE,
+    GAMUT_MAPPING_MAX_NITS, GAMUT_MAPPING_MAX_NORMALIZED,
+    GAMUT_MAPPING_MIN_AVERAGE_INPUT_LUMINANCE, GAMUT_MAPPING_MIN_NITS,
+    GAMUT_MAPPING_MIN_NORMALIZED, GAMUT_MAPPING_PARAMETER_IDS,
+};
 pub use glow::{
     glow_frame_f32, GlowBasedOn, GlowColors, GlowComposite, GlowDimensions, GlowError, GlowGrade,
     GlowOperation, GLOW_AUTHOR_MAX_COLOR_LOOPS, GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES,
@@ -1459,3 +1474,6 @@ mod col14b_shadow_highlight_temporal_tests;
 
 #[cfg(test)]
 mod col23_color_compressor_tests;
+
+#[cfg(test)]
+mod cmt07_gamut_mapping_tests;

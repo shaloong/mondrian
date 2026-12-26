@@ -570,7 +570,10 @@ fn b01_schema_counts_tags_cost_scratch_requirements_and_single_frame_refusals() 
         .into_iter()
         .filter(|effect| !matches!(effect, EffectType::External(_)))
         .count();
-    assert_eq!(builtins, 189, "COL-14 Stage B adds no EffectType");
+    assert_eq!(
+        builtins, 190,
+        "COL-14 Stage B adds no EffectType; CMT-07 adds the 190th"
+    );
     let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
     assert_eq!(fresh.properties.iter().count(), 17);
     let fresh_grade = crate::shadow_highlight_grade_from_node(&fresh, TimelineTime::ZERO, WS)

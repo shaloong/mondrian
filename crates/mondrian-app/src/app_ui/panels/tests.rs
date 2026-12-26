@@ -17275,3 +17275,175 @@ mod channel_matrix_editor_tests {
         }
     }
 }
+
+#[test]
+fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
+    use mondrian_timeline::GradeScope;
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("gamut-mapping-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::GamutMapping },
+        ))
+        .expect("add Gamut Mapping");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 1);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.label, "色域映射");
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "伽马",
+            "色调映射方式",
+            "最大输入亮度",
+            "最大输出亮度",
+            "平均输入亮度",
+            "动态范围",
+            "饱和度过渡开始（尼特）",
+            "饱和度过渡限制（尼特）",
+            "色域映射方式",
+            "饱和度拐点",
+            "饱和度最大值",
+            "高级",
+            "应用正向OOTF",
+            "应用反向OOTF",
+        ],
+        "fresh Gamut Mapping shows exactly the fourteen workbook rows in order"
+    );
+    assert!(effect
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("色域映射")));
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.is_animatable)
+            .collect::<Vec<_>>(),
+        [false, false, true, true, true, false, true, true, false, true, true, true, true, true,],
+        "four non-animatable menus followed by ten animatable numeric rows"
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.value.clone())
+            .collect::<Vec<_>>(),
+        [
+            PropertyValue::Enum("timeline".to_owned()),
+            PropertyValue::Enum("davinci".to_owned()),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(9.0),
+            PropertyValue::Enum("compress".to_owned()),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(10_000.0),
+            PropertyValue::Enum("none".to_owned()),
+            PropertyValue::Float(0.9),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+        ],
+        "workbook defaults in schema order"
+    );
+
+    // Four localized menus with their exact 7/6/2/3 option tables.
+    let gamma = &effect.properties[0];
+    assert_eq!(gamma.enum_labels.len(), 7);
+    assert_eq!(gamma.enum_labels["timeline"], "使用时间线");
+    assert_eq!(gamma.enum_labels["linear"], "线性");
+    assert_eq!(gamma.enum_labels["srgb"], "sRGB");
+    assert_eq!(gamma.enum_labels["rec709"], "Rec.709");
+    assert_eq!(gamma.enum_labels["gamma_2_2"], "Gamma 2.2");
+    assert_eq!(gamma.enum_labels["gamma_2_4"], "Gamma 2.4");
+    assert_eq!(gamma.enum_labels["gamma_2_6"], "Gamma 2.6");
+    let tone = &effect.properties[1];
+    assert_eq!(tone.enum_labels.len(), 6);
+    assert_eq!(tone.enum_labels["none"], "无");
+    assert_eq!(tone.enum_labels["clip"], "裁切");
+    assert_eq!(tone.enum_labels["simple"], "简单");
+    assert_eq!(tone.enum_labels["luminance_mapping"], "亮度映射");
+    assert_eq!(tone.enum_labels["davinci"], "DaVinci");
+    assert_eq!(tone.enum_labels["saturation_preserving"], "保留饱和度");
+    let dynamic_range = &effect.properties[5];
+    assert_eq!(dynamic_range.enum_labels.len(), 2);
+    assert_eq!(dynamic_range.enum_labels["compress"], "压缩");
+    assert_eq!(dynamic_range.enum_labels["expand"], "扩展");
+    let gamut = &effect.properties[8];
+    assert_eq!(gamut.enum_labels.len(), 3);
+    assert_eq!(gamut.enum_labels["none"], "无");
+    assert_eq!(gamut.enum_labels["saturation_compression"], "饱和度压缩");
+    assert_eq!(gamut.enum_labels["clip"], "裁切");
+    for index in [2, 3, 4, 6, 7, 9, 10, 11, 12, 13] {
+        assert!(
+            effect.properties[index].enum_labels.is_empty(),
+            "numeric row {index} carries no enum options"
+        );
+    }
+
+    // Numeric hard bounds and UI steps from the schema render in the model.
+    for (index, hard_min, hard_max, step) in [
+        (2, 1.0, 10_000.0, 1.0),
+        (3, 1.0, 10_000.0, 1.0),
+        (4, 0.0, 100.0, 1.0),
+        (6, 1.0, 10_000.0, 1.0),
+        (7, 1.0, 10_000.0, 1.0),
+        (9, 0.0, 1.0, 0.01),
+        (10, 0.0, 1.0, 0.01),
+        (11, 0.0, 1.0, 1.0),
+        (12, 0.0, 1.0, 1.0),
+        (13, 0.0, 1.0, 1.0),
+    ] {
+        let property = &effect.properties[index];
+        assert_eq!(property.hard_min, Some(hard_min), "row {index} min");
+        assert_eq!(property.hard_max, Some(hard_max), "row {index} max");
+        assert_eq!(property.step, Some(step), "row {index} step");
+    }
+
+    // The add-node allowlist reaches the new effect from the grade hierarchy;
+    // its label is the localized 色域映射 and there is exactly one entry.
+    state
+        .dispatch_action(
+            ProductAction::Grade(GradeProductAction::CreateDefinition(
+                GradeCreateDefinitionPayload {
+                    name: "Gamut Mapping Grade".to_owned(),
+                    assign_to: Some(GradeScope::Clip(clip_id)),
+                },
+            ))
+            .into_external_action(),
+        )
+        .expect("create clip grade");
+    let models = AppUiPanelModels::from_app_state(&state);
+    let add_labels = models
+        .inspector
+        .grade
+        .add_node_actions
+        .iter()
+        .map(|action| action.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        add_labels.contains(&"色域映射"),
+        "add-node allowlist must expose 色域映射: {add_labels:?}"
+    );
+    assert_eq!(
+        add_labels.iter().filter(|label| **label == "色域映射").count(),
+        1,
+        "one add-node action for the new effect"
+    );
+}

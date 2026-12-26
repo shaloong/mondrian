@@ -215,6 +215,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::GamutMapping { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "gamut_mapping",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ColorCurves { curves } => {
             apply_point_grade_rgba8(working, |rgb| curves.apply(rgb));
         }
@@ -1860,6 +1866,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // COL-23 Color Compressor is a scalar HSL point grade: no frame-owned
         // scratch, temporal input or history.
         EffectRenderOp::ColorCompressor { .. } => 0,
+        // CMT-07 Gamut Mapping is a scalar luminance/HSV point pipeline: no
+        // frame-owned scratch, temporal input or history.
+        EffectRenderOp::GamutMapping { .. } => 0,
         EffectRenderOp::ColorAdjust { .. }
         | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
@@ -3643,6 +3652,14 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::ShadowHighlightTemporal { .. } => Ok(false),
         EffectRenderOp::ColorCompressor { grade } => {
             // COL-23 is a PixelLocal scalar point grade: every positive-
+            // coverage pixel goes through the shared 4096-pixel checkpointed
+            // helper (alpha gate, no scratch, no temporal read). The grade is
+            // always non-identity here because the builder emits it only then.
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::GamutMapping { grade } => {
+            // CMT-07 is a PixelLocal scalar point pipeline: every positive-
             // coverage pixel goes through the shared 4096-pixel checkpointed
             // helper (alpha gate, no scratch, no temporal read). The grade is
             // always non-identity here because the builder emits it only then.

@@ -362,6 +362,8 @@ pub enum EffectType {
     SimpleWireRemoval,
     /// Clean-room Color Compressor: HSL coordinates converge toward a target color.
     ColorCompressor,
+    /// Clean-room Gamut Mapping: decode, tone map, gamut map, OOTF and encode.
+    GamutMapping,
 }
 
 impl EffectType {
@@ -518,6 +520,7 @@ impl EffectType {
             Self::Deflicker => "builtin.deflicker".to_string(),
             Self::SimpleWireRemoval => "builtin.simple_wire_removal".to_string(),
             Self::ColorCompressor => "builtin.color_compressor".to_string(),
+            Self::GamutMapping => "builtin.gamut_mapping".to_string(),
             Self::VrRotateSphere => "builtin.vr_rotate_sphere".to_string(),
             Self::VrSphereToPlane => "builtin.vr_sphere_to_plane".to_string(),
             Self::VrProject2D => "builtin.vr_project_2d".to_string(),
@@ -713,6 +716,7 @@ impl EffectType {
             "builtin.deflicker" => Self::Deflicker,
             "builtin.simple_wire_removal" => Self::SimpleWireRemoval,
             "builtin.color_compressor" => Self::ColorCompressor,
+            "builtin.gamut_mapping" => Self::GamutMapping,
             "builtin.vr_rotate_sphere" => Self::VrRotateSphere,
             "builtin.vr_sphere_to_plane" => Self::VrSphereToPlane,
             "builtin.vr_project_2d" => Self::VrProject2D,
@@ -908,6 +912,7 @@ impl EffectType {
             Self::Deflicker => "去闪烁",
             Self::SimpleWireRemoval => "简易祛线",
             Self::ColorCompressor => "色彩压缩",
+            Self::GamutMapping => "色域映射",
             Self::VrRotateSphere => "VR 旋转球面",
             Self::VrSphereToPlane => "VR 球面到平面",
             Self::VrProject2D => "VR 平面到球面",
@@ -1081,6 +1086,7 @@ impl EffectType {
             Self::WireRemoval => vec!["修复"],
             Self::SimpleWireRemoval => vec!["抠像"],
             Self::ColorCompressor => vec!["颜色", "调色"],
+            Self::GamutMapping => vec!["颜色", "调色"],
             Self::Median => vec!["颜色", "模糊与锐化"],
             Self::SelectiveColor => vec!["颜色", "调色"],
             Self::RoughenEdges => vec!["风格化"],
@@ -1294,6 +1300,7 @@ impl EffectType {
             Self::Deflicker => "deflicker".to_string(),
             Self::SimpleWireRemoval => "simple_wire_removal".to_string(),
             Self::ColorCompressor => "color_compressor".to_string(),
+            Self::GamutMapping => "gamut_mapping".to_string(),
             Self::VrRotateSphere => "vr_rotate_sphere".to_string(),
             Self::VrSphereToPlane => "vr_sphere_to_plane".to_string(),
             Self::VrProject2D => "vr_project_2d".to_string(),
@@ -1861,6 +1868,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::Deflicker => Ok(()),
             Self::SimpleWireRemoval => Ok(()),
             Self::ColorCompressor => Ok(()),
+            Self::GamutMapping => Ok(()),
             Self::VrRotateSphere => Ok(()),
             Self::VrSphereToPlane => Ok(()),
             Self::VrProject2D => Ok(()),

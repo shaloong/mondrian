@@ -584,7 +584,7 @@ fn res07_v2_registration_counts_category_and_legacy_are_consistent() {
         .filter(|effect_type| effect_type.key().starts_with("builtin."))
         .map(|effect_type| effect_type.key())
         .collect::<BTreeSet<_>>();
-    assert_eq!(builtins.len(), 189);
+    assert_eq!(builtins.len(), 190);
     assert!(builtins.contains("builtin.simple_wire_removal"));
     assert!(builtins.contains("builtin.wire_removal"));
 
