@@ -192,7 +192,7 @@ impl AppState {
             mondrian_renderer::solve_shot_match(&reference_statistics, &payload.target_statistics);
         let mut effect = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
             .map_err(|error| gallery_error(error.to_string()))?;
-        // COL-09: fresh ColorWheel is the 35-key three-way bag. Shot Match is a
+        // COL-09: fresh ColorWheel is the 50-key three-way bag. Shot Match is a
         // legacy Gain/Offset Primaries solution, so bind the frozen four-key
         // schema explicitly and keep the old Primaries op, hash and pixels.
         effect.properties = mondrian_effects::legacy_color_wheel_properties();

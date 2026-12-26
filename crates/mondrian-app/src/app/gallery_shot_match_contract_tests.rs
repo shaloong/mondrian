@@ -212,7 +212,7 @@ fn gallery_capture_compare_and_shot_match_are_atomic_and_undoable() {
     assert!((authored_gain - glam::Vec3::splat(1.6)).abs().max_element() < 1.0e-6);
     // COL-09: Shot Match is a legacy Gain/Offset Primaries solution. It must
     // keep the frozen four-key legacy bag and emit the old Primaries op, never
-    // the fresh 35-key three-way dialect.
+    // the fresh 50-key three-way dialect.
     assert_eq!(effect.properties.iter().count(), 4);
     assert_eq!(
         mondrian_effects::color_wheel_dialect(effect).expect("Shot Match dialect"),

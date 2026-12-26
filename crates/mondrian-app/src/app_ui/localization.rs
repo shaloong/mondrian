@@ -719,6 +719,7 @@ impl Localizer {
             || address.starts_with("builtin.gamut_mapping.")
             || address.starts_with("builtin.grain.")
             || address.starts_with("builtin.qualifier.")
+            || address.starts_with("builtin.color_wheel.")
             || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
@@ -738,7 +739,8 @@ impl Localizer {
             || address.starts_with("mondrian.effect.curves.")
             || address.starts_with("mondrian.effect.qualifier.")
             || address.starts_with("builtin.lut_3d.")
-            || address.starts_with("builtin.basic_correction."))
+            || address.starts_with("builtin.basic_correction.")
+            || address.starts_with("builtin.color_wheel."))
         {
             return None;
         }
@@ -877,6 +879,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "三向色轮 · 阴影" => Some("parameter-group-color-wheel-shadows"),
         "三向色轮 · 中间调" => Some("parameter-group-color-wheel-midtones"),
         "三向色轮 · 高光" => Some("parameter-group-color-wheel-highlights"),
+        "三向色轮 · 辅助颜色校正" => Some("parameter-group-color-wheel-secondary"),
         "Qualifier" => Some("parameter-group-qualifier"),
         "Qualifier · 3D" => Some("parameter-group-qualifier-3d"),
         "Qualifier · Matte" => Some("parameter-group-qualifier-matte"),
@@ -4339,8 +4342,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5441,
-                "{locale} raw catalog ids after COL-09 Stage A"
+                5460,
+                "{locale} raw catalog ids after COL-09 Stage B"
             );
         }
     }
@@ -4710,8 +4713,10 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
 }
 
 #[test]
-fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_copy() {
+fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options_and_legacy_copy() {
     use std::collections::BTreeSet;
+
+    use mondrian_core::automation::PropertyValue;
 
     let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
     let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
@@ -4722,8 +4727,8 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
         .expect("Color Wheel definition");
     assert_eq!(
         effect.properties.iter().count(),
-        35,
-        "fresh Color Wheel carries exactly the 35 Stage-A three-way controls"
+        50,
+        "fresh Color Wheel carries exactly the 50 three-way controls"
     );
 
     // The old effect title and legacy Primaries copy are untouched by COL-09.
@@ -4758,9 +4763,10 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
         );
     }
 
-    // 35 workbook-order labels with exact FTL copy, message id, group and
-    // animation flags. Color rows remain animatable Color properties.
-    let labels: [(&str, &str, &str, &str); 35] = [
+    // 50 workbook-order labels with exact FTL copy, message id, group and
+    // animation flags. Color rows remain animatable Color properties; the
+    // invert enum is the single non-animatable row.
+    let labels: [(&str, &str, &str, &str); 50] = [
         (
             "black_balance",
             "黑平衡",
@@ -4971,11 +4977,91 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
             "Highlight Saturation",
             "三向色轮 · 高光",
         ),
+        (
+            "hue_start_threshold",
+            "色相·起始阈值",
+            "Hue Start Threshold",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "hue_start_softness",
+            "色相·起始柔和度",
+            "Hue Start Softness",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "hue_end_threshold",
+            "色相·结尾阈值",
+            "Hue End Threshold",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "hue_end_softness",
+            "色相·结尾柔和度",
+            "Hue End Softness",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "saturation_start_threshold",
+            "饱和度·起始阈值",
+            "Saturation Start Threshold",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "saturation_start_softness",
+            "饱和度·起始柔和度",
+            "Saturation Start Softness",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "saturation_end_threshold",
+            "饱和度·结尾阈值",
+            "Saturation End Threshold",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "saturation_end_softness",
+            "饱和度·结尾柔和度",
+            "Saturation End Softness",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "luminance_start_threshold",
+            "亮度·起始阈值",
+            "Luminance Start Threshold",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "luminance_start_softness",
+            "亮度·起始柔和度",
+            "Luminance Start Softness",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "luminance_end_threshold",
+            "亮度·结尾阈值",
+            "Luminance End Threshold",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        (
+            "luminance_end_softness",
+            "亮度·结尾柔和度",
+            "Luminance End Softness",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        ("soften", "柔化", "Soften", "三向色轮 · 辅助颜色校正"),
+        (
+            "edge_thinning",
+            "薄化边缘",
+            "Edge Thinning",
+            "三向色轮 · 辅助颜色校正",
+        ),
+        ("invert", "反转", "Invert", "三向色轮 · 辅助颜色校正"),
     ];
-    assert_eq!(labels.len(), 35);
+    assert_eq!(labels.len(), 50);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _)| *parameter).collect::<Vec<_>>(),
-        mondrian_effects::THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.to_vec()
+        mondrian_effects::THREE_WAY_COLOR_PARAMETER_IDS.to_vec()
     );
     let mut label_keys = BTreeSet::new();
     for (parameter, zh_label, en_label, group) in labels {
@@ -5009,15 +5095,23 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
             row.descriptor.schema.message_id, address,
             "{parameter} schema message id"
         );
-        assert!(
-            row.descriptor.schema.is_animatable,
-            "{parameter} is animatable"
-        );
+        if parameter == "invert" {
+            assert!(
+                !row.descriptor.schema.is_animatable,
+                "invert enum is not animatable"
+            );
+        } else {
+            assert!(
+                row.descriptor.schema.is_animatable,
+                "{parameter} is animatable"
+            );
+        }
     }
-    assert_eq!(label_keys.len(), 35, "35 new label ids");
+    assert_eq!(label_keys.len(), 50, "50 new label ids");
 
-    // Seven registered Stage-A groups with exact bilingual copy.
-    let groups: [(&str, &str, &str, &str, &str); 7] = [
+    // Eight registered three-way groups (seven Stage A + the secondary group)
+    // with exact bilingual copy.
+    let groups: [(&str, &str, &str, &str, &str); 8] = [
         (
             "三向色轮 · 色彩平衡",
             "parameter-group-color-wheel-balance",
@@ -5067,6 +5161,13 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
             "Three-Way Color · Highlights",
             "highlight_hue_angle",
         ),
+        (
+            "三向色轮 · 辅助颜色校正",
+            "parameter-group-color-wheel-secondary",
+            "三向色轮 · 辅助颜色校正",
+            "Three-Way Color · Secondary Color Correction",
+            "hue_start_threshold",
+        ),
     ];
     let mut group_keys = BTreeSet::new();
     for (literal, key, zh_group, en_group, representative) in groups {
@@ -5094,16 +5195,73 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
             "{literal} en heading"
         );
     }
-    assert_eq!(group_keys.len(), 7, "seven new group ids");
-    // No Stage-B secondary group is registered or present in this delivery.
+    assert_eq!(group_keys.len(), 8, "eight new group ids");
+
+    // The single Stage B enum has three localized menu labels, distinct
+    // messages, in schema order, and resolves through parameter_text.
+    let invert_row = effect
+        .properties
+        .property(&effect_type.property_path("invert"))
+        .expect("fresh invert row");
     assert_eq!(
-        builtin_parameter_group_message_id("三向色轮 · 辅助颜色校正"),
-        None
+        invert_row.descriptor.schema.default_value,
+        PropertyValue::Enum("none".to_owned())
     );
+    assert_eq!(
+        invert_row.descriptor.schema.enum_options.len(),
+        3,
+        "invert has the three documented options"
+    );
+    let options: [(&str, &str, &str, &str); 3] = [
+        (
+            "none",
+            "无",
+            "None",
+            "parameter-builtin-color-wheel-invert-none",
+        ),
+        (
+            "invert_limit_color",
+            "反转限制颜色",
+            "Invert Limit Color",
+            "parameter-builtin-color-wheel-invert-invert-limit-color",
+        ),
+        (
+            "invert_mask",
+            "反转蒙版",
+            "Invert Mask",
+            "parameter-builtin-color-wheel-invert-invert-mask",
+        ),
+    ];
+    let mut option_keys = BTreeSet::new();
+    for (option, (key, zh_label, en_label, ftl_key)) in
+        invert_row.descriptor.schema.enum_options.iter().zip(options.iter())
+    {
+        assert_eq!(option.key, *key, "invert option key");
+        assert_eq!(
+            option.display_name, *zh_label,
+            "invert option display label"
+        );
+        assert_eq!(
+            option.message_id,
+            format!("builtin.color_wheel.invert.{key}"),
+            "invert option message id"
+        );
+        assert_eq!(zh.parameter_text(&option.message_id, "missing"), *zh_label);
+        assert_eq!(en.parameter_text(&option.message_id, "missing"), *en_label);
+        assert!(
+            pseudo.requested.get_message(ftl_key).is_some(),
+            "missing Pseudo option {ftl_key}"
+        );
+        assert_eq!(zh.text(ftl_key), *zh_label);
+        assert_eq!(en.text(ftl_key), *en_label);
+        option_keys.insert((*ftl_key).to_owned());
+    }
+    assert_eq!(option_keys.len(), 3, "three new invert option ids");
 
     let mut new_keys = label_keys;
     new_keys.extend(group_keys);
-    assert_eq!(new_keys.len(), 42, "35 labels + 7 groups");
+    new_keys.extend(option_keys);
+    assert_eq!(new_keys.len(), 61, "50 labels + 3 options + 8 groups");
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
@@ -5119,8 +5277,8 @@ fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_co
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5441,
-            "{locale} raw catalog ids after COL-09 Stage A"
+            5460,
+            "{locale} raw catalog ids after COL-09 Stage B"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");

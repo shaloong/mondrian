@@ -799,16 +799,16 @@ pub enum EffectRenderOp {
     Primaries {
         grade: crate::PrimariesGrade,
     },
-    /// COL-09 Stage A Three-Way Color Corrector additive v2 dialect for
-    /// `builtin.color_wheel`: a validated clean-room CPU Float32 per-pixel
-    /// pipeline, full-frame only.
+    /// COL-09 Stage A+B Three-Way Color Corrector additive v2 dialect for
+    /// `builtin.color_wheel`: a validated clean-room CPU Float32 pipeline
+    /// (per-pixel or full-frame spatial secondary refinement), full-frame only.
     ///
     /// The legacy `Primaries { grade }` op above keeps hash tag 11, shape tag
     /// 12, its old pixels and the old CPU+GPU lane. This op takes hash/shape
     /// tag 203 (next free 204/204), cost 8 and the reserved ceiling of two f32
-    /// mask planes (Stage A allocates none). Its 35 authored controls plus the
-    /// fixed neutral Stage B tail and working-space luminance coefficients are
-    /// exactly the validated grade.
+    /// mask planes (allocated only for a spatial refine). Its 50 canonical
+    /// controls (a Stage A bag carries the 15 neutral secondary defaults) and
+    /// working-space luminance coefficients are exactly the validated grade.
     ThreeWayColor {
         grade: crate::ThreeWayColorGrade,
     },
@@ -2808,11 +2808,11 @@ impl EffectRenderOp {
                 }
             }
             EffectRenderOp::ThreeWayColor { grade } => {
-                // COL-09 Stage A takes the next free pair after KEY-14's 202.
-                // The tag byte is followed by the canonical 50-field control
-                // stream (35 authored + 15 neutral Stage B placeholders) and
-                // the working-space luminance coefficients. Legacy Primaries
-                // keeps tag 11 and its untouched field stream.
+                // COL-09 takes the next free pair after KEY-14's 202. The tag
+                // byte is followed by the canonical 50-field control stream
+                // (35 Stage A + 15 Stage B; Stage A bags carry neutral
+                // defaults) and the working-space luminance coefficients.
+                // Legacy Primaries keeps tag 11 and its untouched field stream.
                 203u8.hash(state);
                 grade.hash_state(state);
             }
@@ -5776,15 +5776,17 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::ColorWheel => {
-            // COL-09 Stage A: fresh nodes are the 35-key additive v2 three-way
-            // bag (workbook rows 4–38). The frozen legacy Primaries descriptors
+            // COL-09 Stage B: fresh nodes are the 50-key additive v2 three-way
+            // bag (workbook rows 4–53). The frozen legacy Primaries descriptors
             // live only in `legacy_color_wheel_properties`; no legacy key is
-            // retained in this fresh schema.
+            // retained in this fresh schema. Saved 35-key Stage A bags remain
+            // valid with the 15 secondary rows at their neutral defaults.
             use crate::three_way_color::{
                 THREE_WAY_COLOR_GROUP_BALANCE as BALANCE,
                 THREE_WAY_COLOR_GROUP_HIGHLIGHTS as HIGHLIGHTS,
                 THREE_WAY_COLOR_GROUP_LEVELS as LEVELS, THREE_WAY_COLOR_GROUP_MASTER as MASTER,
                 THREE_WAY_COLOR_GROUP_MIDTONES as MIDTONES,
+                THREE_WAY_COLOR_GROUP_SECONDARY as SECONDARY,
                 THREE_WAY_COLOR_GROUP_SHADOWS as SHADOWS,
                 THREE_WAY_COLOR_GROUP_TONE_RANGE as TONE_RANGE,
                 THREE_WAY_COLOR_REFERENCE_GRAY as GRAY,
@@ -5979,6 +5981,122 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     );
                 }
             }
+            // Stage B secondary colour correction: twelve hue/saturation/
+            // luminance range rows (all 0..100, step 0.1, unitless percentages
+            // of a turn / of the normalized feature), then soften, edge
+            // thinning and the three-option invert menu.
+            for (parameter, label, default, minimum, maximum, step) in [
+                ("hue_start_threshold", "色相·起始阈值", 0.0, 0.0, 100.0, 0.1),
+                (
+                    "hue_start_softness",
+                    "色相·起始柔和度",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                ("hue_end_threshold", "色相·结尾阈值", 100.0, 0.0, 100.0, 0.1),
+                ("hue_end_softness", "色相·结尾柔和度", 0.0, 0.0, 100.0, 0.1),
+                (
+                    "saturation_start_threshold",
+                    "饱和度·起始阈值",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "saturation_start_softness",
+                    "饱和度·起始柔和度",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "saturation_end_threshold",
+                    "饱和度·结尾阈值",
+                    100.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "saturation_end_softness",
+                    "饱和度·结尾柔和度",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "luminance_start_threshold",
+                    "亮度·起始阈值",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "luminance_start_softness",
+                    "亮度·起始柔和度",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "luminance_end_threshold",
+                    "亮度·结尾阈值",
+                    100.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                (
+                    "luminance_end_softness",
+                    "亮度·结尾柔和度",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                ("soften", "柔化", 0.0, 0.0, 50.0, 1.0),
+                ("edge_thinning", "薄化边缘", 0.0, -100.0, 100.0, 1.0),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    SECONDARY,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "invert",
+                SECONDARY,
+                "反转",
+                "none",
+                vec![
+                    ParameterEnumOption::new("none", "无", "builtin.color_wheel.invert.none"),
+                    ParameterEnumOption::new(
+                        "invert_limit_color",
+                        "反转限制颜色",
+                        "builtin.color_wheel.invert.invert_limit_color",
+                    ),
+                    ParameterEnumOption::new(
+                        "invert_mask",
+                        "反转蒙版",
+                        "builtin.color_wheel.invert.invert_mask",
+                    ),
+                ],
+            );
         }
         EffectType::HdrGrading => {
             for (parameter, label, value, minimum, maximum, step) in [
@@ -23731,11 +23849,11 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         },
         // COL-09 additive v2 on builtin.color_wheel: legacy four-key
         // Primaries bags keep the old CPU+GPU PixelLocal contract, while the
-        // fresh 35-key three-way dialect emits `ThreeWayColor` (CPU_F32 only,
-        // FullFrame). The definition envelope is the union; per-node dialect
-        // narrowing in prepared.rs preserves legacy GPU admission and reports
-        // the v2 node as CPU-only FullFrame (including the identity default,
-        // which emits no op).
+        // fresh 50-key three-way dialect (and any valid 35-key Stage A bag)
+        // emits `ThreeWayColor` (CPU_F32 only, FullFrame). The definition
+        // envelope is the union; per-node dialect narrowing in prepared.rs
+        // preserves legacy GPU admission and reports the v2 node as CPU-only
+        // FullFrame (including the identity default, which emits no op).
         EffectType::ColorWheel => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
@@ -25207,13 +25325,16 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                             glam::Vec3::ONE,
                             glam::Vec3::ONE,
                         ];
-                        for (index, (parameter, default)) in
-                            [("offset", glam::Vec3::ZERO), ("lift", glam::Vec3::ONE), ("gamma", glam::Vec3::ONE), ("gain", glam::Vec3::ONE)]
-                                .into_iter()
-                                .enumerate()
+                        for (index, (parameter, default)) in [
+                            ("offset", glam::Vec3::ZERO),
+                            ("lift", glam::Vec3::ONE),
+                            ("gamma", glam::Vec3::ONE),
+                            ("gain", glam::Vec3::ONE),
+                        ]
+                        .into_iter()
+                        .enumerate()
                         {
-                            let parameter_id =
-                                builtin_parameter_id(&effect.effect_type, parameter);
+                            let parameter_id = builtin_parameter_id(&effect.effect_type, parameter);
                             match effect.evaluate_parameter(&parameter_id, context.time) {
                                 Some(PropertyValue::Vec3(value)) => values[index] = value,
                                 Some(_) => {
@@ -25235,38 +25356,36 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                             gamma.to_array(),
                             gain.to_array(),
                         )
-                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
+                        .map_err(|error| {
+                            EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            }
                         })?;
                         if !grade.is_identity() {
                             graph.append_unary(EffectRenderOp::Primaries { grade });
                         }
                         Ok(())
                     }
-                    crate::three_way_color::ColorWheelDialect::ThreeWay => {
+                    crate::three_way_color::ColorWheelDialect::ThreeWay
+                    | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
                         let grade = crate::three_way_color::three_way_color_parameters(
                             effect,
                             context.time,
                             context.working_color_space,
                         )
-                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
+                        .map_err(|error| {
+                            EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            }
                         })?;
                         if !grade.is_identity() {
                             graph.append_unary(EffectRenderOp::ThreeWayColor { grade });
                         }
                         Ok(())
-                    }
-                    crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
-                        Err(EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: "COL-09 Stage B secondary controls are not available in this Stage-A build".to_owned(),
-                        })
                     }
                 }
             }))

@@ -1,6 +1,7 @@
-//! COL-09 Stage A Three-Way Color Corrector integration tests.
+//! COL-09 Stage A+B Three-Way Color Corrector integration tests.
 //!
-//! Covers the fresh 35-key schema/dialect, the frozen legacy Primaries
+//! Covers the fresh 50-key schema/dialect, the preserved 35-key Stage A
+//! secondary-neutral dialect, the frozen legacy Primaries
 //! dialect (hash 11 / shape 12 / CPU+GPU pixels), op tag 203 / shape 203 CPU
 //! admission, hash sensitivity, effective controls, animation/placement, and
 //! graph-vs-kernel parity. Kernel unit oracles live in `three_way_color.rs`.
@@ -9,9 +10,7 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use mondrian_core::{
-    automation::{
-        Keyframe, ParameterEnumOption, PropertyDescriptor, PropertyValue, PropertyValueType,
-    },
+    automation::{Keyframe, PropertyDescriptor, PropertyValue, PropertyValueType},
     Color, ColorFrameAlpha, ImageSampling, ParameterUnit, TimelineTime, WorkingColorSpace,
 };
 
@@ -24,11 +23,11 @@ use crate::{
     EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeKind,
     EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend, EffectRenderGraph,
     EffectRenderOp, EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, ThreeWayColorError, ThreeWayColorGrade,
+    EffectWorkingPrecision, ThreeWayColorError, ThreeWayColorGrade, ThreeWayColorInvert,
     LEGACY_COLOR_WHEEL_PARAMETER_IDS, THREE_WAY_COLOR_ESTIMATED_COST,
     THREE_WAY_COLOR_GROUP_BALANCE, THREE_WAY_COLOR_GROUP_HIGHLIGHTS, THREE_WAY_COLOR_GROUP_LEVELS,
-    THREE_WAY_COLOR_GROUP_MASTER, THREE_WAY_COLOR_GROUP_MIDTONES, THREE_WAY_COLOR_GROUP_SHADOWS,
-    THREE_WAY_COLOR_GROUP_TONE_RANGE, THREE_WAY_COLOR_PARAMETER_IDS,
+    THREE_WAY_COLOR_GROUP_MASTER, THREE_WAY_COLOR_GROUP_MIDTONES, THREE_WAY_COLOR_GROUP_SECONDARY,
+    THREE_WAY_COLOR_GROUP_SHADOWS, THREE_WAY_COLOR_GROUP_TONE_RANGE, THREE_WAY_COLOR_PARAMETER_IDS,
     THREE_WAY_COLOR_REFERENCE_GRAY, THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS,
     THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS,
 };
@@ -146,42 +145,18 @@ fn with_legacy_property(effect: &EffectNode, parameter: &str) -> EffectNode {
     copy
 }
 
-fn add_stage_b_placeholder(effect: &EffectNode, parameter: &str) -> EffectNode {
-    let mut copy = effect.clone();
-    let value = if parameter == "invert" {
-        PropertyValue::Enum("none".to_owned())
-    } else if matches!(
-        parameter,
-        "hue_end_threshold" | "saturation_end_threshold" | "luminance_end_threshold" | "soften"
-    ) {
-        if parameter == "soften" {
-            PropertyValue::Float(0.0)
-        } else {
-            PropertyValue::Float(100.0)
-        }
-    } else {
-        PropertyValue::Float(0.0)
-    };
-    let mut descriptor = PropertyDescriptor::new(parameter_path(parameter), parameter, value)
-        .with_parameter_id(parameter_id(parameter));
-    if parameter == "invert" {
-        descriptor = descriptor
-            .with_enum_options(vec![ParameterEnumOption::new(
-                "none",
-                "无",
-                "builtin.color_wheel.invert.none",
-            )])
-            .with_animatable(false);
-    }
-    copy.properties.define(descriptor);
-    copy
+fn enum_value(key: &str) -> PropertyValue {
+    PropertyValue::Enum(key.to_owned())
 }
 
-fn stage_b_placeholder_bag() -> EffectNode {
+/// A preserved Stage A 35-key bag: the fresh 50-key descriptors with the 15
+/// secondary rows removed, exactly as an older saved project stores them.
+fn stage_a_35_bag() -> EffectNode {
     let mut effect = fresh(&[]);
     for parameter in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
-        effect = add_stage_b_placeholder(&effect, parameter);
+        effect = remove_parameter(&effect, parameter);
     }
+    assert_eq!(effect.properties.iter().count(), 35);
     effect
 }
 
@@ -303,6 +278,10 @@ enum ExpectedKind {
         maximum: f64,
         step: f64,
         unit: ParameterUnit,
+    },
+    Enum {
+        default: &'static str,
+        options: &'static [(&'static str, &'static str, &'static str)],
     },
 }
 
@@ -586,16 +565,89 @@ fn expected_schema() -> Vec<ExpectedRow> {
     rows.extend(wheel_rows!("shadow", THREE_WAY_COLOR_GROUP_SHADOWS));
     rows.extend(wheel_rows!("midtone", THREE_WAY_COLOR_GROUP_MIDTONES));
     rows.extend(wheel_rows!("highlight", THREE_WAY_COLOR_GROUP_HIGHLIGHTS));
+    let secondary = THREE_WAY_COLOR_GROUP_SECONDARY;
+    for (parameter, label, default) in [
+        ("hue_start_threshold", "色相·起始阈值", 0.0),
+        ("hue_start_softness", "色相·起始柔和度", 0.0),
+        ("hue_end_threshold", "色相·结尾阈值", 100.0),
+        ("hue_end_softness", "色相·结尾柔和度", 0.0),
+        ("saturation_start_threshold", "饱和度·起始阈值", 0.0),
+        ("saturation_start_softness", "饱和度·起始柔和度", 0.0),
+        ("saturation_end_threshold", "饱和度·结尾阈值", 100.0),
+        ("saturation_end_softness", "饱和度·结尾柔和度", 0.0),
+        ("luminance_start_threshold", "亮度·起始阈值", 0.0),
+        ("luminance_start_softness", "亮度·起始柔和度", 0.0),
+        ("luminance_end_threshold", "亮度·结尾阈值", 100.0),
+        ("luminance_end_softness", "亮度·结尾柔和度", 0.0),
+    ] {
+        rows.push((
+            parameter,
+            label,
+            secondary,
+            ExpectedKind::Float {
+                default,
+                minimum: 0.0,
+                maximum: 100.0,
+                step: 0.1,
+                unit: Unitless,
+            },
+        ));
+    }
+    rows.push((
+        "soften",
+        "柔化",
+        secondary,
+        ExpectedKind::Float {
+            default: 0.0,
+            minimum: 0.0,
+            maximum: 50.0,
+            step: 1.0,
+            unit: Unitless,
+        },
+    ));
+    rows.push((
+        "edge_thinning",
+        "薄化边缘",
+        secondary,
+        ExpectedKind::Float {
+            default: 0.0,
+            minimum: -100.0,
+            maximum: 100.0,
+            step: 1.0,
+            unit: Unitless,
+        },
+    ));
+    rows.push((
+        "invert",
+        "反转",
+        secondary,
+        ExpectedKind::Enum {
+            default: "none",
+            options: &[
+                ("none", "无", "builtin.color_wheel.invert.none"),
+                (
+                    "invert_limit_color",
+                    "反转限制颜色",
+                    "builtin.color_wheel.invert.invert_limit_color",
+                ),
+                (
+                    "invert_mask",
+                    "反转蒙版",
+                    "builtin.color_wheel.invert.invert_mask",
+                ),
+            ],
+        },
+    ));
     rows
 }
 
 #[test]
-fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_groups() {
+fn fresh_schema_has_exactly_the_50_ordered_rows_defaults_ranges_steps_units_options_and_groups() {
     let effect = instantiate_effect_node(EffectType::ColorWheel).expect("Color Wheel definition");
-    assert_eq!(effect.properties.iter().count(), 35);
+    assert_eq!(effect.properties.iter().count(), 50);
     assert_eq!(
         EffectNode::with_defaults(EffectType::ColorWheel).properties.iter().count(),
-        35
+        50
     );
     assert_eq!(
         EffectNode::new(EffectType::ColorWheel).properties.iter().count(),
@@ -603,10 +655,10 @@ fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_
     );
 
     let expected = expected_schema();
-    assert_eq!(expected.len(), 35);
+    assert_eq!(expected.len(), 50);
     assert_eq!(
         expected.iter().map(|(key, _, _, _)| *key).collect::<Vec<_>>(),
-        THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS
+        THREE_WAY_COLOR_PARAMETER_IDS.to_vec()
     );
 
     let mut groups_in_order: Vec<&str> = Vec::new();
@@ -645,15 +697,15 @@ fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_
             "{key} order"
         );
         assert!(
-            descriptor.schema.enum_options.is_empty(),
-            "{key} has no menu"
-        );
-        assert!(
             !descriptor.ui_metadata.supports_spatial,
             "{key} is not spatial"
         );
         match kind {
             ExpectedKind::Color { default } => {
+                assert!(
+                    descriptor.schema.enum_options.is_empty(),
+                    "{key} has no menu"
+                );
                 assert_eq!(
                     descriptor.schema.value_type,
                     PropertyValueType::Color,
@@ -677,6 +729,10 @@ fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_
                 assert_eq!(descriptor.schema.unit, ParameterUnit::Unitless, "{key}");
             }
             ExpectedKind::Float { default, minimum, maximum, step, unit } => {
+                assert!(
+                    descriptor.schema.enum_options.is_empty(),
+                    "{key} has no menu"
+                );
                 assert_eq!(
                     descriptor.schema.value_type,
                     PropertyValueType::Float,
@@ -701,6 +757,40 @@ fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_
                 assert_eq!(numeric[0].soft_range.max, *maximum, "{key} soft max");
                 assert_eq!(numeric[0].step, Some(*step), "{key} step");
             }
+            ExpectedKind::Enum { default, options } => {
+                assert_eq!(
+                    descriptor.schema.value_type,
+                    PropertyValueType::Enum,
+                    "{key}"
+                );
+                assert_eq!(
+                    descriptor.schema.default_value,
+                    PropertyValue::Enum((*default).to_owned()),
+                    "{key} enum default"
+                );
+                assert!(
+                    !descriptor.schema.is_animatable,
+                    "{key} enum is not animatable"
+                );
+                assert!(
+                    descriptor.schema.numeric.is_none(),
+                    "{key} enum has no numeric range"
+                );
+                assert_eq!(descriptor.schema.unit, ParameterUnit::Unitless, "{key}");
+                assert_eq!(
+                    descriptor.schema.enum_options.len(),
+                    options.len(),
+                    "{key} option count"
+                );
+                for (option, (key_name, display_name, message_id)) in
+                    descriptor.schema.enum_options.iter().zip(options.iter())
+                {
+                    assert_eq!(option.key, *key_name, "{key} option key");
+                    assert_eq!(option.display_name, *display_name, "{key} option label");
+                    assert_eq!(option.message_id, *message_id, "{key} option message id");
+                    assert_eq!(option.display_rank, None, "{key} option rank");
+                }
+            }
         }
         if groups_in_order.last() != Some(group) {
             groups_in_order.push(group);
@@ -720,6 +810,7 @@ fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_
             THREE_WAY_COLOR_GROUP_SHADOWS,
             THREE_WAY_COLOR_GROUP_MIDTONES,
             THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+            THREE_WAY_COLOR_GROUP_SECONDARY,
         ]
     );
     assert_eq!(
@@ -732,9 +823,10 @@ fn fresh_schema_has_exactly_the_35_ordered_rows_defaults_ranges_steps_units_and_
             (THREE_WAY_COLOR_GROUP_SHADOWS, 5),
             (THREE_WAY_COLOR_GROUP_MIDTONES, 5),
             (THREE_WAY_COLOR_GROUP_HIGHLIGHTS, 5),
+            (THREE_WAY_COLOR_GROUP_SECONDARY, 15),
         ]
     );
-    // Legacy old four keys never appear in the fresh schema and none of the 35
+    // Legacy old four keys never appear in the fresh schema and none of the 50
     // keys reuse them.
     for legacy in LEGACY_COLOR_WHEEL_PARAMETER_IDS {
         assert!(
@@ -822,6 +914,32 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
     assert_eq!(signature(&thresholds_only), signature(&default_node));
     assert!(graph_ops(&built_graph(&thresholds_only)).is_empty());
     assert_eq!(run_frame(&thresholds_only, &pixels, 4, 1), output);
+
+    // All 15 Stage B controls changed together without a non-neutral primary
+    // are equally inert for pixels and do not defeat elision. Their hashes do
+    // change (checked in the kernel unit tests), but the default graph stays
+    // the identity.
+    let secondary_only = fresh(&[
+        ("hue_start_threshold", PropertyValue::Float(20.0)),
+        ("hue_start_softness", PropertyValue::Float(5.0)),
+        ("hue_end_threshold", PropertyValue::Float(60.0)),
+        ("hue_end_softness", PropertyValue::Float(5.0)),
+        ("saturation_start_threshold", PropertyValue::Float(10.0)),
+        ("saturation_start_softness", PropertyValue::Float(5.0)),
+        ("saturation_end_threshold", PropertyValue::Float(90.0)),
+        ("saturation_end_softness", PropertyValue::Float(5.0)),
+        ("luminance_start_threshold", PropertyValue::Float(10.0)),
+        ("luminance_start_softness", PropertyValue::Float(5.0)),
+        ("luminance_end_threshold", PropertyValue::Float(90.0)),
+        ("luminance_end_softness", PropertyValue::Float(5.0)),
+        ("soften", PropertyValue::Float(2.0)),
+        ("edge_thinning", PropertyValue::Float(30.0)),
+        ("invert", enum_value("invert_mask")),
+    ]);
+    assert!(node_grade(&secondary_only, tt(0)).is_identity());
+    assert_eq!(signature(&secondary_only), signature(&default_node));
+    assert!(graph_ops(&built_graph(&secondary_only)).is_empty());
+    assert_eq!(run_frame(&secondary_only, &pixels, 4, 1), output);
 
     // A non-neutral primary control (here only balance gain at magnitude zero)
     // defeats elision and emits the new op even though it is visually inert.
@@ -995,22 +1113,46 @@ fn frozen_legacy_four_key_bags_keep_primaries_tag_11_shape_12_gpu_and_pixels() {
 }
 
 #[test]
-fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
+fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() {
     let base = fresh(&[]);
-    // Remove each of the 35 controls in turn: every partial bag fails naming
-    // the missing parameter and never falls back to legacy.
-    for parameter in THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS {
+    let stage_a = stage_a_35_bag();
+    assert_eq!(base.properties.iter().count(), 50);
+    assert_eq!(
+        color_wheel_dialect(&base).expect("fresh 50-key dialect"),
+        ColorWheelDialect::ThreeWayStageB
+    );
+    assert_eq!(
+        color_wheel_dialect(&stage_a).expect("saved 35-key Stage A dialect"),
+        ColorWheelDialect::ThreeWay
+    );
+    assert!(color_wheel_uses_three_way_dialect(&stage_a));
+
+    // Remove each of the 50 controls in turn from the fresh bag: every partial
+    // bag (49 keys, or a 35-key Stage A bag missing one) fails naming the
+    // missing parameter and never falls back to legacy.
+    for parameter in THREE_WAY_COLOR_PARAMETER_IDS {
         let partial = remove_parameter(&base, parameter);
         let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
             .expect_err("partial fresh bag must fail");
         assert_invalid_author(
             &error,
-            "three-way color bag must carry exactly the 35 Stage-A controls",
+            "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag",
+        );
+        assert_invalid_author(&error, parameter);
+        assert_eq!(partial.properties.iter().count(), 49);
+    }
+    for parameter in THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS {
+        let partial = remove_parameter(&stage_a, parameter);
+        let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
+            .expect_err("partial Stage A bag must fail");
+        assert_invalid_author(
+            &error,
+            "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag",
         );
         assert_invalid_author(&error, parameter);
     }
     let error = build_effect_render_graph(
-        std::slice::from_ref(&remove_parameter(&base, "master_hue_angle")),
+        std::slice::from_ref(&remove_parameter(&stage_a, "master_hue_angle")),
         tt(0),
         WS,
     )
@@ -1034,6 +1176,8 @@ fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
         .expect_err("mixed legacy/fresh bag must fail");
     assert_invalid_author(&error, "three-way color bag must carry exactly");
     assert_invalid_author(&error, "black_balance");
+    assert_invalid_author(&error, "unexpected");
+    assert_invalid_author(&error, "offset");
 
     // Fresh + one legacy key is unexpected and explicitly not legacy.
     let mixed = with_legacy_property(&base, "offset");
@@ -1041,6 +1185,10 @@ fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
         .expect_err("fresh plus legacy key must fail");
     assert_invalid_author(&error, "three-way color bag must carry exactly");
     assert_invalid_author(&error, "offset");
+    // A saved 35-key Stage A bag plus a legacy key is mixed too.
+    let stage_a_mixed = with_legacy_property(&stage_a, "offset");
+    assert_build_invalid(&stage_a_mixed, "offset");
+    assert_build_invalid(&stage_a_mixed, "unexpected");
 
     // Legacy full plus a fresh key: mixed, never legacy.
     let mut legacy_plus_2 = legacy.clone();
@@ -1058,11 +1206,12 @@ fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
 
     // Unknown keys fail in both dialects.
     assert_build_invalid(&with_unknown_property(&base), "unexpected");
+    assert_build_invalid(&with_unknown_property(&stage_a), "unexpected");
     assert_build_invalid(&with_unknown_property(&legacy), "unexpected");
     assert_build_invalid(&with_unknown_property(&legacy_node(&[])), "unexpected");
 
     // Duplicate definition-stable identities fail before any recovery path.
-    for parameter in ["master_hue_angle", "offset"] {
+    for parameter in ["master_hue_angle", "soften", "invert", "offset"] {
         let duplicate = if parameter == "offset" {
             with_duplicate_property(&legacy, parameter)
         } else {
@@ -1092,6 +1241,21 @@ fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
         .expect_err("stale fresh schema must fail");
     assert_invalid_author(&error, "master_hue_angle");
 
+    // The same stale-schema guard applies to a Stage B row.
+    let mut stale_stage_b = base.clone();
+    let soften_path = parameter_path("soften");
+    let mut stale_soften = stale_stage_b
+        .properties
+        .property(&soften_path)
+        .expect("fresh soften row")
+        .clone();
+    stale_soften.descriptor.schema.default_value = PropertyValue::Float(2.0);
+    stale_stage_b.properties.upsert(stale_soften);
+    assert_build_invalid(&stale_stage_b, "differs from the bound definition");
+    let error = build_effect_render_graph(std::slice::from_ref(&stale_stage_b), tt(0), WS)
+        .expect_err("stale Stage B schema must fail");
+    assert_invalid_author(&error, "soften");
+
     let mut stale_legacy = legacy.clone();
     let gain_path = parameter_path("gain");
     let mut stale_gain = stale_legacy.properties.property(&gain_path).expect("legacy gain").clone();
@@ -1102,37 +1266,72 @@ fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
         .expect_err("stale legacy schema must fail");
     assert_invalid_author(&error, "gain");
 
-    // Stage B shapes: 36 keys (fresh + one secondary) and the complete 50-key
-    // bag both fail closed with an explicit Stage-A "Stage B" diagnostic.
-    let plus_one_stage_b = add_stage_b_placeholder(&base, "soften");
+    // Stage B partial bags: 36..49 keys fail closed and name the Stage B keys
+    // that are present and missing. The 36-key case is a preserved 35-key
+    // Stage A bag plus exactly one secondary key (`soften`).
+    let mut plus_one_stage_b = base.clone();
+    for parameter in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
+        if parameter != "soften" {
+            plus_one_stage_b = remove_parameter(&plus_one_stage_b, parameter);
+        }
+    }
     assert_eq!(plus_one_stage_b.properties.iter().count(), 36);
     let error = build_effect_render_graph(std::slice::from_ref(&plus_one_stage_b), tt(0), WS)
         .expect_err("36-key bag must fail");
-    assert_invalid_author(&error, "Stage B");
+    assert_invalid_author(&error, "three-way color bag must carry exactly");
     assert_invalid_author(&error, "soften");
-    let stage_b = stage_b_placeholder_bag();
-    assert_eq!(stage_b.properties.iter().count(), 50);
+    assert_invalid_author(&error, "Stage-B controls present");
+    assert_invalid_author(&error, "hue_start_threshold");
+    assert_invalid_author(&error, "invert");
+
+    for missing_count in 1..=14_usize {
+        let removed = THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS
+            .iter()
+            .rev()
+            .take(missing_count)
+            .copied()
+            .collect::<Vec<_>>();
+        let mut partial = base.clone();
+        for parameter in &removed {
+            partial = remove_parameter(&partial, parameter);
+        }
+        assert_eq!(partial.properties.iter().count(), 50 - missing_count);
+        let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
+            .expect_err("36..49-key bag must fail");
+        assert_invalid_author(&error, "three-way color bag must carry exactly");
+        for parameter in &removed {
+            assert_invalid_author(&error, parameter);
+        }
+        let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
+        let error = crate::prepared::validate_effect_schema_in_project(&partial, &definition, None)
+            .expect_err("prepared validation rejects partial Stage B bags");
+        assert_invalid_author(&error, removed[0]);
+        assert!(
+            three_way_color_parameters(&partial, tt(0), WS).is_err(),
+            "compiler rejects partial Stage B bags"
+        );
+    }
+
+    // The complete 50-key Stage B bag is now valid and compiles; the 35-key
+    // Stage A bag stays valid as secondary-neutral.
+    assert_eq!(base.properties.iter().count(), 50);
     assert_eq!(
-        color_wheel_dialect(&stage_b).expect("recognised Stage B shape"),
+        color_wheel_dialect(&base).expect("complete Stage B dialect"),
         ColorWheelDialect::ThreeWayStageB
     );
-    assert!(color_wheel_uses_three_way_dialect(&stage_b));
-    let error = build_effect_render_graph(std::slice::from_ref(&stage_b), tt(0), WS)
-        .expect_err("50-key Stage B bag must fail in Stage A");
-    assert_invalid_author(&error, "Stage B");
+    assert!(color_wheel_uses_three_way_dialect(&base));
     let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
-    let error = crate::prepared::validate_effect_schema_in_project(&stage_b, &definition, None)
-        .expect_err("prepared validation rejects Stage B in Stage A");
-    assert_invalid_author(&error, "Stage B");
-    let error =
-        three_way_color_parameters(&stage_b, tt(0), WS).expect_err("compiler rejects Stage B");
-    assert!(
-        matches!(error, ThreeWayColorError::StageBUnsupported { .. }),
-        "{error:?}"
-    );
+    crate::prepared::validate_effect_schema_in_project(&base, &definition, None)
+        .expect("50-key Stage B validates");
+    crate::prepared::validate_effect_schema_in_project(&stage_a, &definition, None)
+        .expect("35-key Stage A substitute validates");
+    node_grade(&base, tt(0));
+    node_grade(&stage_a, tt(0));
+    let _ = built_graph(&base);
+    let _ = built_graph(&stage_a);
 
     // Valid fresh and legacy bags pass prepared validation.
-    for valid in [&base, &legacy, &legacy_node(&[])] {
+    for valid in [&base, &stage_a, &legacy, &legacy_node(&[])] {
         crate::prepared::validate_effect_schema_in_project(valid, &definition, None)
             .expect("canonical bag validates");
     }
@@ -1143,6 +1342,13 @@ fn partial_mixed_stale_unknown_duplicate_and_stage_b_bags_fail_closed() {
     )
     .expect_err("prepared partial validation fails");
     assert_invalid_author(&error, "input_gray_picker");
+    let error = crate::prepared::validate_effect_schema_in_project(
+        &remove_parameter(&base, "invert"),
+        &definition,
+        None,
+    )
+    .expect_err("prepared partial Stage B validation fails");
+    assert_invalid_author(&error, "invert");
     let error = crate::prepared::validate_effect_schema_in_project(
         &with_legacy_property(&base, "lift"),
         &definition,
@@ -1340,6 +1546,94 @@ fn malformed_values_types_ranges_and_nonfinite_fail_closed_naming_the_parameter(
         assert_build_invalid(&tampered, parameter);
     }
 
+    // Stage B ranges, soften and edge thinning are Float rows with the same
+    // wrong-type, non-finite and out-of-range guarantees.
+    for parameter in [
+        "hue_start_threshold",
+        "hue_start_softness",
+        "hue_end_threshold",
+        "hue_end_softness",
+        "saturation_start_threshold",
+        "saturation_start_softness",
+        "saturation_end_threshold",
+        "saturation_end_softness",
+        "luminance_start_threshold",
+        "luminance_start_softness",
+        "luminance_end_threshold",
+        "luminance_end_softness",
+        "soften",
+        "edge_thinning",
+    ] {
+        let tampered = replace_static(&base, parameter, serde_json::json!({"Bool": true}));
+        assert_build_invalid(&tampered, parameter);
+        let tampered = replace_static(&base, parameter, serde_json::json!({"Float": 1.0e39}));
+        assert_build_invalid(&tampered, parameter);
+        let tampered = replace_static(
+            &base,
+            parameter,
+            serde_json::json!({"Color": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0}}),
+        );
+        assert_build_invalid(&tampered, parameter);
+    }
+    for parameter in [
+        "hue_start_threshold",
+        "hue_start_softness",
+        "hue_end_threshold",
+        "hue_end_softness",
+        "saturation_start_threshold",
+        "saturation_start_softness",
+        "saturation_end_threshold",
+        "saturation_end_softness",
+        "luminance_start_threshold",
+        "luminance_start_softness",
+        "luminance_end_threshold",
+        "luminance_end_softness",
+    ] {
+        let tampered = replace_static(&base, parameter, serde_json::json!({"Float": 100.5}));
+        assert_build_invalid(&tampered, parameter);
+        let tampered = replace_static(&base, parameter, serde_json::json!({"Float": -0.5}));
+        assert_build_invalid(&tampered, parameter);
+    }
+    for (parameter, out_of_range) in [
+        ("soften", 50.5),
+        ("soften", -0.5),
+        ("edge_thinning", 100.5),
+        ("edge_thinning", -100.5),
+    ] {
+        let tampered = replace_static(&base, parameter, serde_json::json!({"Float": out_of_range}));
+        assert_build_invalid(&tampered, parameter);
+    }
+
+    // Invert is an enum: a non-enum value is a wrong type, and an unknown menu
+    // key fails closed naming `invert` rather than silently falling back to
+    // `none`.
+    let tampered = replace_static(&base, "invert", serde_json::json!({"Float": 0.0}));
+    assert_build_invalid(&tampered, "invert");
+    let tampered = replace_static(&base, "invert", serde_json::json!({"Bool": false}));
+    assert_build_invalid(&tampered, "invert");
+    let tampered = replace_static(&base, "invert", serde_json::json!({"Enum": "bogus"}));
+    let error = build_effect_render_graph(std::slice::from_ref(&tampered), tt(0), WS)
+        .expect_err("unknown invert option must fail closed");
+    assert_invalid_author(&error, "invert");
+    assert_invalid_author(&error, "bogus");
+    assert!(matches!(
+        three_way_color_parameters(&tampered, tt(0), WS),
+        Err(ThreeWayColorError::InvalidOption { parameter: "invert", .. })
+    ));
+    // The three documented menu keys all compile and have distinct hashes.
+    for key in ["none", "invert_limit_color", "invert_mask"] {
+        let valid = replace_static(&base, "invert", serde_json::json!({"Enum": key}));
+        let grade = node_grade(&valid, tt(0));
+        assert_eq!(
+            grade.parameters().invert,
+            match key {
+                "none" => ThreeWayColorInvert::None,
+                "invert_limit_color" => ThreeWayColorInvert::InvertLimitColor,
+                _ => ThreeWayColorInvert::InvertMask,
+            }
+        );
+    }
+
     // Legacy wrong type/range still fails closed rather than defaulting.
     let legacy = legacy_node(&[]);
     let tampered = replace_static(&legacy, "gain", serde_json::json!({"Float": 1.5}));
@@ -1482,6 +1776,178 @@ fn effective_controls() -> Vec<ControlCase> {
     cases
 }
 
+/// One witness per Stage B control. Every base frame uses a desaturating
+/// primary (`master_saturation = 0`) so the secondary mask is observable:
+/// `m = 1` yields the grey correction, `m = 0` the original colour, and an
+/// interior `m` a partial blend. The 11-pixel row spans red/yellow/bright
+/// yellow-green/green/blue/cyan/magenta, low/medium/high saturation and a
+/// grey; the companion ranges place a pixel inside the relevant hard or
+/// feathered band.
+fn stage_b_effective_controls() -> Vec<ControlCase> {
+    let with_primary =
+        |extra: &[(&'static str, PropertyValue)]| -> Vec<(&'static str, PropertyValue)> {
+            let mut companions = vec![("master_saturation", PropertyValue::Float(0.0))];
+            companions.extend_from_slice(extra);
+            companions
+        };
+    vec![
+        (
+            "hue_start_threshold",
+            PropertyValue::Float(25.0),
+            with_primary(&[]),
+        ),
+        (
+            "hue_start_softness",
+            PropertyValue::Float(10.0),
+            with_primary(&[("hue_start_threshold", PropertyValue::Float(30.0))]),
+        ),
+        (
+            "hue_end_threshold",
+            PropertyValue::Float(30.0),
+            with_primary(&[]),
+        ),
+        (
+            "hue_end_softness",
+            PropertyValue::Float(10.0),
+            with_primary(&[("hue_end_threshold", PropertyValue::Float(30.0))]),
+        ),
+        (
+            "saturation_start_threshold",
+            PropertyValue::Float(50.0),
+            with_primary(&[]),
+        ),
+        (
+            "saturation_start_softness",
+            PropertyValue::Float(20.0),
+            with_primary(&[("saturation_start_threshold", PropertyValue::Float(50.0))]),
+        ),
+        (
+            "saturation_end_threshold",
+            PropertyValue::Float(50.0),
+            with_primary(&[]),
+        ),
+        (
+            "saturation_end_softness",
+            PropertyValue::Float(20.0),
+            with_primary(&[("saturation_end_threshold", PropertyValue::Float(50.0))]),
+        ),
+        (
+            "luminance_start_threshold",
+            PropertyValue::Float(50.0),
+            with_primary(&[]),
+        ),
+        (
+            "luminance_start_softness",
+            PropertyValue::Float(20.0),
+            with_primary(&[("luminance_start_threshold", PropertyValue::Float(50.0))]),
+        ),
+        (
+            "luminance_end_threshold",
+            PropertyValue::Float(50.0),
+            with_primary(&[]),
+        ),
+        (
+            "luminance_end_softness",
+            PropertyValue::Float(20.0),
+            with_primary(&[("luminance_end_threshold", PropertyValue::Float(50.0))]),
+        ),
+        (
+            "soften",
+            PropertyValue::Float(1.0),
+            with_primary(&[("hue_end_threshold", PropertyValue::Float(30.0))]),
+        ),
+        (
+            "edge_thinning",
+            PropertyValue::Float(100.0),
+            with_primary(&[
+                ("hue_end_threshold", PropertyValue::Float(30.0)),
+                ("hue_end_softness", PropertyValue::Float(20.0)),
+            ]),
+        ),
+        (
+            "invert",
+            enum_value("invert_limit_color"),
+            with_primary(&[]),
+        ),
+    ]
+}
+
+fn stage_b_frame() -> [[f32; 4]; 12] {
+    [
+        [0.9, 0.1, 0.1, 1.0],    // red: hue 0
+        [0.8, 0.7, 0.1, 1.0],    // yellow: hue 0.143, luminance 0.404
+        [0.8, 1.2, 0.2, 1.0],    // bright yellow-green: hue 0.233, luminance 0.510
+        [0.1, 0.8, 0.1, 1.0],    // green: hue 0.333
+        [0.1, 0.2, 0.9, 1.0],    // blue: hue 0.646
+        [0.1, 0.7, 0.8, 1.0],    // cyan: hue 0.524
+        [0.8, 0.1, 0.7, 1.0],    // magenta: hue 0.857
+        [0.4, 0.5, 0.45, 1.0],   // low saturation 0.20, hue 0.417
+        [0.3, 0.5, 0.35, 1.0],   // saturation 0.40, hue 0.375
+        [0.2, 0.5, 0.3, 1.0],    // saturation 0.60, hue 0.389
+        [0.8, 0.8, 0.8, 1.0],    // grey: saturation 0, hue 0
+        [0.03, 0.30, 0.06, 1.0], // boundary witness for soften/edge (greenish)
+    ]
+}
+
+#[test]
+fn every_stage_b_control_is_effective_on_pixels_and_changes_graph_hash_and_op() {
+    let cases = stage_b_effective_controls();
+    assert_eq!(
+        cases.iter().map(|(control, _, _)| *control).collect::<Vec<_>>(),
+        THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS,
+        "one effective case per Stage B control in workbook order"
+    );
+    let frame = stage_b_frame();
+    for (control, value, companions) in cases {
+        let mut parameters: Vec<(&str, PropertyValue)> = companions.to_vec();
+        let base = fresh(&parameters);
+        parameters.push((control, value));
+        let variant = fresh(&parameters);
+
+        let base_output = run_frame(&base, &frame, 12, 1);
+        let variant_output = run_frame(&variant, &frame, 12, 1);
+        assert_ne!(
+            variant_output, base_output,
+            "{control} must change at least one pixel of the effective frame"
+        );
+
+        let base_grade = node_grade(&base, tt(0));
+        let variant_grade = node_grade(&variant, tt(0));
+        assert_ne!(
+            grade_hash_bytes(&variant_grade),
+            grade_hash_bytes(&base_grade),
+            "{control} must change hash_state bits"
+        );
+        assert_ne!(
+            variant_grade.semantic_fingerprint(),
+            base_grade.semantic_fingerprint(),
+            "{control} must change the semantic fingerprint"
+        );
+        assert!(
+            !variant_grade.is_identity(),
+            "witness primary is non-neutral"
+        );
+
+        let base_ops = built_graph(&base);
+        let variant_ops = built_graph(&variant);
+        let variant_op = graph_ops(&variant_ops)
+            .into_iter()
+            .find(|op| matches!(op, EffectRenderOp::ThreeWayColor { .. }))
+            .unwrap_or_else(|| panic!("{control} variant must emit the three-way op"));
+        let base_op = graph_ops(&base_ops)
+            .into_iter()
+            .find(|op| matches!(op, EffectRenderOp::ThreeWayColor { .. }))
+            .unwrap_or_else(|| panic!("{control} base must emit the three-way op"));
+        assert_ne!(
+            op_hash_bytes(variant_op),
+            op_hash_bytes(base_op),
+            "{control} must change the op hash payload"
+        );
+        assert_eq!(shape_tag(variant_op), 203);
+        assert_eq!(op_hash_bytes(variant_op)[0], 203);
+    }
+}
+
 #[test]
 fn every_stage_a_control_is_effective_on_pixels_and_changes_graph_hash_and_op() {
     let cases = effective_controls();
@@ -1556,10 +2022,15 @@ fn serialization_round_trip_animation_and_exact_time_hash_and_pixels() {
         ("master_hue_angle", PropertyValue::Float(30.0)),
         ("input_gray_picker", color(0.4, 0.45, 0.47)),
         ("output_black_level", PropertyValue::Float(10.0)),
+        ("hue_start_threshold", PropertyValue::Float(20.0)),
+        ("hue_end_softness", PropertyValue::Float(15.0)),
+        ("soften", PropertyValue::Float(1.0)),
+        ("edge_thinning", PropertyValue::Float(40.0)),
+        ("invert", enum_value("invert_mask")),
     ]);
     let wire = serde_json::to_vec(&static_node).expect("serialize three-way node");
     let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen three-way node");
-    assert_eq!(reopened.properties.iter().count(), 35);
+    assert_eq!(reopened.properties.iter().count(), 50);
     assert_eq!(reopened, static_node);
     assert_eq!(signature(&reopened), signature(&static_node));
     let pixels = [
@@ -1622,6 +2093,76 @@ fn serialization_round_trip_animation_and_exact_time_hash_and_pixels() {
     );
     assert_eq!(shape_tag(&animated_mid_op), 203);
     assert_eq!(op_hash_bytes(&animated_mid_op)[0], 203);
+
+    // A Stage B Float is animatable: animate soften 0 -> 2 px over ten frames
+    // while the primary desaturates a hue-limited selection. Exact-time grades
+    // carry interpolated softness, op hashes and pixels change, and the static
+    // mid-frame grade reproduces t=5 bit-for-bit.
+    let mut animated_soften = fresh(&[
+        ("master_saturation", PropertyValue::Float(0.0)),
+        ("hue_end_threshold", PropertyValue::Float(60.0)),
+    ]);
+    let soften_path = parameter_path("soften");
+    animated_soften
+        .properties
+        .set_keyframe(
+            &soften_path,
+            Keyframe::linear(tt(0), PropertyValue::Float(0.0)),
+        )
+        .expect("soften start key");
+    animated_soften
+        .properties
+        .set_keyframe(
+            &soften_path,
+            Keyframe::linear(tt(10), PropertyValue::Float(2.0)),
+        )
+        .expect("soften end key");
+    let soften_grades =
+        times.iter().map(|time| node_grade(&animated_soften, *time)).collect::<Vec<_>>();
+    assert_eq!(soften_grades[0].parameters().soften, 0.0);
+    assert_eq!(soften_grades[1].parameters().soften, 1.0);
+    assert_eq!(soften_grades[2].parameters().soften, 2.0);
+    let soften_outputs = times
+        .iter()
+        .map(|time| run_frame_at(&animated_soften, &pixels, 4, 1, *time))
+        .collect::<Vec<_>>();
+    let static_no_soften = fresh(&[
+        ("master_saturation", PropertyValue::Float(0.0)),
+        ("hue_end_threshold", PropertyValue::Float(60.0)),
+    ]);
+    assert_eq!(
+        soften_outputs[0],
+        run_frame(&static_no_soften, &pixels, 4, 1),
+        "t=0 soften equals the same non-spatial range selection"
+    );
+    assert_ne!(soften_outputs[0], soften_outputs[1]);
+    assert_ne!(soften_outputs[1], soften_outputs[2]);
+    let static_one = fresh(&[
+        ("master_saturation", PropertyValue::Float(0.0)),
+        ("hue_end_threshold", PropertyValue::Float(60.0)),
+        ("soften", PropertyValue::Float(1.0)),
+    ]);
+    assert_eq!(soften_outputs[1], run_frame(&static_one, &pixels, 4, 1));
+    let static_one_op = graph_ops(&built_graph(&static_one))
+        .into_iter()
+        .next()
+        .expect("static soften op")
+        .clone();
+    assert_eq!(
+        op_hash_bytes(&EffectRenderOp::ThreeWayColor { grade: soften_grades[1] }),
+        op_hash_bytes(&static_one_op)
+    );
+    // Invert is non-animatable in the fresh schema.
+    assert!(
+        !instantiate_effect_node(EffectType::ColorWheel)
+            .expect("fresh ColorWheel")
+            .properties
+            .property(&parameter_path("invert"))
+            .expect("invert row")
+            .descriptor
+            .schema
+            .is_animatable
+    );
 }
 
 #[test]
@@ -1649,10 +2190,10 @@ fn placement_namespacing_keeps_parameter_ids_signature_pixels_and_validation() {
             .count(),
         1
     );
-    assert_eq!(placed.properties.iter().count(), 35);
+    assert_eq!(placed.properties.iter().count(), 50);
     assert_eq!(
         color_wheel_dialect(&placed).expect("placed dialect"),
-        ColorWheelDialect::ThreeWay
+        ColorWheelDialect::ThreeWayStageB
     );
     assert!(color_wheel_uses_three_way_dialect(&placed));
     let placed_grade = node_grade(&placed, tt(0));
@@ -1695,6 +2236,31 @@ fn placement_namespacing_keeps_parameter_ids_signature_pixels_and_validation() {
         run_frame(&edited, &pixels, 3, 1),
         run_frame(&placed, &pixels, 3, 1)
     );
+
+    // A placed 35-key Stage A bag stays the Stage A dialect and remains valid;
+    // its secondary-neutral grade equals the explicit 50-key default.
+    let stage_a_unplaced = stage_a_35_bag();
+    let mut stage_a_placed = stage_a_unplaced.clone();
+    stage_a_placed.instantiate_for_clip("三向色轮 Stage A".to_owned());
+    assert_eq!(
+        color_wheel_dialect(&stage_a_placed).expect("placed Stage A dialect"),
+        ColorWheelDialect::ThreeWay
+    );
+    assert_eq!(stage_a_placed.properties.iter().count(), 35);
+    assert!(color_wheel_uses_three_way_dialect(&stage_a_placed));
+    assert_eq!(
+        grade_hash_bytes(&node_grade(&stage_a_placed, tt(0))),
+        grade_hash_bytes(&node_grade(&fresh(&[]), tt(0))),
+        "placement and Stage-A tail neutrality preserve the 50-field hash"
+    );
+    assert_eq!(
+        signature(&stage_a_placed),
+        signature(&fresh(&[])),
+        "a default Stage-A bag is the same identity as the explicit 50-key default"
+    );
+    assert_eq!(signature(&stage_a_placed), signature(&stage_a_unplaced));
+    crate::prepared::validate_effect_schema_in_project(&stage_a_placed, &definition, None)
+        .expect("placed Stage A bag validates");
 
     // Placed legacy bag keeps the frozen four rows and same Primaries hash.
     let legacy_unplaced = legacy_node(&[("gain", glam::Vec3::splat(1.6))]);
@@ -1785,6 +2351,58 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
             .expect("scratch accounting"),
         1,
         "reserved upper bound is one RGBA-f32 frame (two f32 mask planes)"
+    );
+
+    // The spatial Stage B path (soften/edge/invert) keeps the same op tag,
+    // cost 8 and two-f32-plane scratch ceiling; no new spatial pass or point
+    // kind is introduced.
+    let spatial_node = fresh(&[
+        ("master_hue_angle", PropertyValue::Float(30.0)),
+        ("soften", PropertyValue::Float(2.0)),
+        ("edge_thinning", PropertyValue::Float(50.0)),
+        ("invert", enum_value("invert_mask")),
+    ]);
+    let spatial_graph = built_graph(&spatial_node);
+    let spatial_op = graph_ops(&spatial_graph)[0];
+    assert_eq!(shape_tag(spatial_op), 203);
+    assert_eq!(op_hash_bytes(spatial_op)[0], 203);
+    assert_eq!(spatial_op.estimated_cost(), THREE_WAY_COLOR_ESTIMATED_COST);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(spatial_op, 16, 9),
+        0
+    );
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(spatial_op),
+        1
+    );
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frame_upper_bound(spatial_op),
+        1
+    );
+    assert!(crate::gpu_pipeline::spatial_pass_for(spatial_op).is_none());
+    assert!(matches!(
+        crate::gpu_plan::lower_point_op(crate::EffectGraphNodeId(0), spatial_op)
+            .expect_err("spatial three-way op has no GPU lowering"),
+        crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "three_way_color", .. }
+    ));
+    let spatial_op_node = spatial_graph
+        .nodes
+        .iter()
+        .find(|node| {
+            matches!(
+                &node.kind,
+                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::ThreeWayColor { .. }, .. }
+                    | EffectGraphNodeKind::DomainEffect {
+                        op: EffectRenderOp::ThreeWayColor { .. },
+                        ..
+                    }
+            )
+        })
+        .expect("spatial ThreeWayColor graph node");
+    assert_eq!(
+        crate::heterogeneous_execution::cpu_node_scratch_frames(spatial_op_node)
+            .expect("spatial scratch accounting"),
+        1
     );
 
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), WS)
@@ -2147,4 +2765,527 @@ fn fresh_heterogeneous_work_routes_the_complete_graph_to_its_cpu_prefix() {
         "a fresh three-way graph has no GPU suffix; it routes by CPU fallback"
     );
     assert!(work.gpu_suffix().steps().is_empty());
+}
+
+fn stage_b_probe_frame() -> Vec<[f32; 4]> {
+    (0..40)
+        .map(|index| {
+            let x = index % 8;
+            let y = index / 8;
+            let r = 0.05 + 0.85 * ((x * 7 + y * 3) % 11) as f32 / 10.0;
+            let g = 0.05 + 0.85 * ((x * 5 + y * 7 + 2) % 13) as f32 / 12.0;
+            let b = 0.05 + 0.85 * ((x * 3 + y * 11 + 5) % 9) as f32 / 8.0;
+            [r, g, b, 1.0]
+        })
+        .collect()
+}
+
+fn rich_primary_parameters() -> Vec<(&'static str, PropertyValue)> {
+    vec![
+        ("black_balance", color(0.05, 0.02, 0.01)),
+        ("gray_balance", color(0.3, 0.35, 0.4)),
+        ("white_balance", color(0.95, 0.9, 0.85)),
+        ("input_black_level", PropertyValue::Float(20.0)),
+        ("input_gray_level", PropertyValue::Float(1.2)),
+        ("input_white_level", PropertyValue::Float(240.0)),
+        ("input_gray_picker", color(0.45, 0.47, 0.5)),
+        ("master_hue_angle", PropertyValue::Float(30.0)),
+        ("master_balance_magnitude", PropertyValue::Float(40.0)),
+        ("master_balance_angle", PropertyValue::Float(120.0)),
+        ("master_saturation", PropertyValue::Float(130.0)),
+        ("shadow_hue_angle", PropertyValue::Float(-30.0)),
+        ("shadow_saturation", PropertyValue::Float(70.0)),
+        ("midtone_balance_magnitude", PropertyValue::Float(35.0)),
+        ("midtone_balance_angle", PropertyValue::Float(80.0)),
+        ("highlight_saturation", PropertyValue::Float(60.0)),
+        ("output_black_level", PropertyValue::Float(10.0)),
+        ("output_white_level", PropertyValue::Float(240.0)),
+    ]
+}
+
+fn bits_of(pixels: &[[f32; 4]]) -> Vec<[u32; 4]> {
+    pixels.iter().map(|pixel| pixel.map(f32::to_bits)).collect()
+}
+
+#[test]
+fn stage_a_35_key_bags_stay_valid_and_match_explicit_50_defaults() {
+    let stage_a = stage_a_35_bag();
+    let fifty = fresh(&[]);
+    assert_eq!(stage_a.properties.iter().count(), 35);
+    assert_eq!(fifty.properties.iter().count(), 50);
+    assert_eq!(
+        color_wheel_dialect(&stage_a).expect("35-key dialect"),
+        ColorWheelDialect::ThreeWay
+    );
+    assert_eq!(
+        color_wheel_dialect(&fifty).expect("50-key dialect"),
+        ColorWheelDialect::ThreeWayStageB
+    );
+    assert!(color_wheel_uses_three_way_dialect(&stage_a));
+    assert!(color_wheel_uses_three_way_dialect(&fifty));
+
+    // Neutral Stage A tail: equal compiled grade, hash, fingerprint, signature
+    // and pixels with the explicit 50-key default.
+    let stage_a_grade = node_grade(&stage_a, tt(0));
+    let fifty_grade = node_grade(&fifty, tt(0));
+    assert_eq!(stage_a_grade, fifty_grade);
+    assert!(stage_a_grade.parameters().stage_b_is_neutral());
+    assert_eq!(
+        grade_hash_bytes(&stage_a_grade),
+        grade_hash_bytes(&fifty_grade)
+    );
+    assert_eq!(
+        stage_a_grade.semantic_fingerprint(),
+        fifty_grade.semantic_fingerprint()
+    );
+    assert_eq!(signature(&stage_a), signature(&fifty));
+    assert!(graph_ops(&built_graph(&stage_a)).is_empty());
+    assert!(graph_ops(&built_graph(&fifty)).is_empty());
+
+    let default_pixels = [
+        [0.2_f32, 0.4, 0.8, 0.5],
+        [-0.25, 2.0, 3.5, 1.0],
+        [0.5, 0.5, 0.5, 0.0],
+        [0.2, 0.4, 0.8, 0.75],
+    ];
+    let default_output = run_frame(&fifty, &default_pixels, 4, 1);
+    for (source, output) in default_pixels.iter().zip(default_output.iter()) {
+        assert_eq!(source.map(f32::to_bits), output.map(f32::to_bits));
+    }
+    assert_eq!(
+        bits_of(&run_frame(&stage_a, &default_pixels, 4, 1)),
+        bits_of(&default_output)
+    );
+
+    // Non-neutral primary: the 35-key bag compiles the identical 50-field
+    // grade, op bytes, signature and pixels as the explicit 50-key default.
+    let non_neutral_50 = fresh(&[
+        ("master_hue_angle", PropertyValue::Float(37.0)),
+        ("input_gray_level", PropertyValue::Float(1.4)),
+        ("shadow_saturation", PropertyValue::Float(60.0)),
+        ("output_black_level", PropertyValue::Float(12.0)),
+    ]);
+    assert_eq!(non_neutral_50.properties.iter().count(), 50);
+    let mut non_neutral_35 = non_neutral_50.clone();
+    for parameter in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
+        non_neutral_35 = remove_parameter(&non_neutral_35, parameter);
+    }
+    assert_eq!(non_neutral_35.properties.iter().count(), 35);
+    assert_eq!(
+        color_wheel_dialect(&non_neutral_35).expect("35-key non-neutral dialect"),
+        ColorWheelDialect::ThreeWay
+    );
+    let grade_35 = node_grade(&non_neutral_35, tt(0));
+    let grade_50 = node_grade(&non_neutral_50, tt(0));
+    assert_eq!(grade_35, grade_50);
+    assert!(!grade_35.is_identity());
+    assert_eq!(grade_hash_bytes(&grade_35), grade_hash_bytes(&grade_50));
+    assert_eq!(
+        grade_35.semantic_fingerprint(),
+        grade_50.semantic_fingerprint()
+    );
+    let graph_35 = built_graph(&non_neutral_35);
+    let graph_50 = built_graph(&non_neutral_50);
+    assert_eq!(graph_ops(&graph_35).len(), 1);
+    assert_eq!(graph_ops(&graph_50).len(), 1);
+    assert_eq!(
+        op_hash_bytes(graph_ops(&graph_35)[0]),
+        op_hash_bytes(graph_ops(&graph_50)[0])
+    );
+    assert_eq!(signature(&non_neutral_35), signature(&non_neutral_50));
+    let pixels = stage_b_probe_frame();
+    assert_eq!(
+        bits_of(&run_frame(&non_neutral_35, &pixels, 40, 1)),
+        bits_of(&run_frame(&non_neutral_50, &pixels, 40, 1))
+    );
+
+    // Serialization roundtrip preserves the 35 stored rows exactly.
+    let wire = serde_json::to_vec(&stage_a).expect("serialize Stage A bag");
+    let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen Stage A bag");
+    assert_eq!(reopened.properties.iter().count(), 35);
+    assert_eq!(reopened, stage_a);
+    assert_eq!(
+        grade_hash_bytes(&node_grade(&reopened, tt(0))),
+        grade_hash_bytes(&fifty_grade)
+    );
+
+    let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
+    for valid in [&stage_a, &fifty, &non_neutral_35, &non_neutral_50] {
+        crate::prepared::validate_effect_schema_in_project(valid, &definition, None)
+            .expect("both dialect bags validate");
+    }
+    // Stage A bag plus a Stage B key is a partial 36-key bag and fails naming
+    // the present secondary key.
+    let mut partial = stage_a.clone();
+    let soften = fifty
+        .properties
+        .property(&parameter_path("soften"))
+        .expect("soften descriptor")
+        .clone();
+    partial.properties.upsert(soften);
+    assert_eq!(partial.properties.iter().count(), 36);
+    let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
+        .expect_err("Stage A plus one secondary key must fail");
+    assert_invalid_author(&error, "soften");
+    assert_invalid_author(&error, "Stage-B controls present");
+}
+
+#[test]
+fn stage_b_invert_limit_color_and_mask_modes_differ_after_refine_and_agree_without() {
+    let with_secondary = |invert: &str, soften: f32, edge: f32| {
+        fresh(&[
+            ("master_saturation", PropertyValue::Float(0.0)),
+            ("hue_start_threshold", PropertyValue::Float(10.0)),
+            ("hue_end_threshold", PropertyValue::Float(45.0)),
+            ("hue_start_softness", PropertyValue::Float(10.0)),
+            ("hue_end_softness", PropertyValue::Float(20.0)),
+            ("saturation_start_threshold", PropertyValue::Float(10.0)),
+            ("saturation_end_threshold", PropertyValue::Float(85.0)),
+            ("saturation_start_softness", PropertyValue::Float(15.0)),
+            ("luminance_end_threshold", PropertyValue::Float(90.0)),
+            ("luminance_start_softness", PropertyValue::Float(10.0)),
+            ("soften", PropertyValue::Float(soften)),
+            ("edge_thinning", PropertyValue::Float(edge)),
+            ("invert", enum_value(invert)),
+        ])
+    };
+    let frame = stage_b_probe_frame();
+
+    // With refine (soften 2 px, edge thinning 60) the three modes are distinct.
+    // invert_mask is 1 - refine(m_raw); invert_limit_color is refine(1 - m_raw).
+    // Both are complement-symmetric for a box blur + unsharp, so the two
+    // refined inversions differ only in f32 evaluation order on this frame;
+    // the kernel unit test pins both formulas and the distinct hash/op bytes.
+    let none = with_secondary("none", 2.0, 60.0);
+    let limit = with_secondary("invert_limit_color", 2.0, 60.0);
+    let mask = with_secondary("invert_mask", 2.0, 60.0);
+    let out_none = run_frame(&none, &frame, 40, 1);
+    let out_limit = run_frame(&limit, &frame, 40, 1);
+    let out_mask = run_frame(&mask, &frame, 40, 1);
+    assert_ne!(bits_of(&out_none), bits_of(&out_limit));
+    assert_ne!(bits_of(&out_none), bits_of(&out_mask));
+    assert_ne!(
+        bits_of(&out_limit),
+        bits_of(&out_mask),
+        "with refine the two invert menu entries are not literal aliases (f32 ordering)"
+    );
+
+    let grade_none = node_grade(&none, tt(0));
+    let grade_limit = node_grade(&limit, tt(0));
+    let grade_mask = node_grade(&mask, tt(0));
+    assert_eq!(grade_none.parameters().invert, ThreeWayColorInvert::None);
+    assert_eq!(
+        grade_limit.parameters().invert,
+        ThreeWayColorInvert::InvertLimitColor
+    );
+    assert_eq!(
+        grade_mask.parameters().invert,
+        ThreeWayColorInvert::InvertMask
+    );
+    assert_eq!(grade_limit.parameters().invert.as_u8(), 1);
+    assert_eq!(grade_mask.parameters().invert.as_u8(), 2);
+    assert_ne!(
+        grade_limit.semantic_fingerprint(),
+        grade_mask.semantic_fingerprint()
+    );
+    let hashes = [&none, &limit, &mask].map(|node| {
+        let ops = built_graph(node);
+        let operations = graph_ops(&ops);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(shape_tag(operations[0]), 203);
+        assert_eq!(op_hash_bytes(operations[0])[0], 203);
+        op_hash_bytes(operations[0])
+    });
+    assert_ne!(hashes[0], hashes[1]);
+    assert_ne!(hashes[0], hashes[2]);
+    assert_ne!(hashes[1], hashes[2]);
+
+    // Without refine both invert modes collapse to the same 1 - m_raw mask
+    // and are bit-identical; none differs because it keeps the selection.
+    let none_flat = with_secondary("none", 0.0, 0.0);
+    let limit_flat = with_secondary("invert_limit_color", 0.0, 0.0);
+    let mask_flat = with_secondary("invert_mask", 0.0, 0.0);
+    let out_none_flat = run_frame(&none_flat, &frame, 40, 1);
+    let out_limit_flat = run_frame(&limit_flat, &frame, 40, 1);
+    let out_mask_flat = run_frame(&mask_flat, &frame, 40, 1);
+    assert_eq!(
+        bits_of(&out_limit_flat),
+        bits_of(&out_mask_flat),
+        "without refine the two invert modes are numerically identical"
+    );
+    assert_ne!(bits_of(&out_none_flat), bits_of(&out_limit_flat));
+    assert_ne!(
+        node_grade(&limit_flat, tt(0)).semantic_fingerprint(),
+        node_grade(&mask_flat, tt(0)).semantic_fingerprint(),
+        "the two menu entries still hash differently without refine"
+    );
+}
+
+#[test]
+fn stage_b_mask_is_selected_from_original_x0_and_limits_all_primary_corrections() {
+    // The primary desaturates green to grey. Selecting from x0 still matches
+    // the original green hue, so the green pixel receives the grey correction;
+    // a mask computed after correction (grey hue 0) would leave it original.
+    let select_green = fresh(&[
+        ("master_saturation", PropertyValue::Float(0.0)),
+        ("hue_start_threshold", PropertyValue::Float(30.0)),
+        ("hue_end_threshold", PropertyValue::Float(40.0)),
+    ]);
+    let frame = [
+        [0.1_f32, 0.8, 0.1, 1.0],
+        [0.8, 0.1, 0.1, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+    ];
+    let output = run_frame(&select_green, &frame, 3, 1);
+    let grey = 0.1 * WS.luminance_coefficients()[0]
+        + 0.8 * WS.luminance_coefficients()[1]
+        + 0.1 * WS.luminance_coefficients()[2];
+    for value in &output[0][..3] {
+        assert!((*value - grey).abs() <= 1.0e-6);
+        assert_eq!(value.to_bits(), grey.to_bits());
+    }
+    for index in [1_usize, 2] {
+        assert_eq!(
+            output[index].map(f32::to_bits),
+            frame[index].map(f32::to_bits)
+        );
+    }
+
+    // A fully loaded primary (reference balance, levels + gray picker, four
+    // wheel blocks, output levels): selected green pixels equal the full
+    // neutral-secondary correction bit-for-bit; unselected red/blue stay
+    // bit-original; alpha is untouched.
+    let mut full_parameters = rich_primary_parameters();
+    let full = fresh(&full_parameters);
+    full_parameters.extend([
+        ("hue_start_threshold", PropertyValue::Float(30.0)),
+        ("hue_end_threshold", PropertyValue::Float(40.0)),
+    ]);
+    let selected = fresh(&full_parameters);
+    let frame = [
+        [0.1_f32, 0.8, 0.1, 1.0],
+        [0.8, 0.1, 0.1, 1.0],
+        [0.1, 0.2, 0.9, 1.0],
+        [0.1, 0.8, 0.1, 1.0],
+    ];
+    let full_output = run_frame(&full, &frame, 4, 1);
+    let selected_output = run_frame(&selected, &frame, 4, 1);
+    for index in [0_usize, 3] {
+        assert_eq!(
+            bits_of(&selected_output[index..=index]),
+            bits_of(&full_output[index..=index]),
+            "selected pixel {index} receives the whole correction"
+        );
+        assert_eq!(
+            selected_output[index][3].to_bits(),
+            frame[index][3].to_bits()
+        );
+    }
+    for index in [1_usize, 2] {
+        assert_eq!(
+            selected_output[index].map(f32::to_bits),
+            frame[index].map(f32::to_bits),
+            "unselected pixel {index} stays bit-original"
+        );
+    }
+    // The full primary really changed the selected pixels, so the equality
+    // above is not trivially the input.
+    assert_ne!(bits_of(&full_output), bits_of(&frame));
+}
+
+#[test]
+fn stage_b_spatial_graph_kernel_parity_alpha_nonfinite_and_checkpoint() {
+    let mut parameters = rich_primary_parameters();
+    parameters.extend([
+        ("hue_start_threshold", PropertyValue::Float(20.0)),
+        ("hue_end_threshold", PropertyValue::Float(55.0)),
+        ("hue_start_softness", PropertyValue::Float(10.0)),
+        ("hue_end_softness", PropertyValue::Float(25.0)),
+        ("saturation_start_threshold", PropertyValue::Float(15.0)),
+        ("saturation_end_threshold", PropertyValue::Float(90.0)),
+        ("saturation_start_softness", PropertyValue::Float(10.0)),
+        ("saturation_end_softness", PropertyValue::Float(10.0)),
+        ("luminance_start_threshold", PropertyValue::Float(5.0)),
+        ("luminance_start_softness", PropertyValue::Float(10.0)),
+        ("luminance_end_threshold", PropertyValue::Float(95.0)),
+        ("luminance_end_softness", PropertyValue::Float(5.0)),
+        ("soften", PropertyValue::Float(3.0)),
+        ("edge_thinning", PropertyValue::Float(-40.0)),
+        ("invert", enum_value("invert_limit_color")),
+    ]);
+    let node = fresh(&parameters);
+    let grade = node_grade(&node, tt(0));
+    let (width, height) = (8_usize, 6_usize);
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in 0..height {
+        for column in 0..width {
+            let u = column as f32 / (width - 1) as f32;
+            let v = row as f32 / (height - 1) as f32;
+            let pixel = if (column, row) == (0, 0) {
+                [0.7, 0.3, 0.2, 0.0]
+            } else if (column, row) == (7, 5) {
+                // Extended but finite so the public graph frame contract
+                // accepts it; non-finite samples are exercised through the raw
+                // controlled op below (the graph view rejects them first).
+                [1.8, 0.2, 0.6, 1.0]
+            } else if (column, row) == (4, 3) {
+                [-0.25, 0.1, 1.5, 1.0]
+            } else {
+                [
+                    0.05 + 1.7 * u,
+                    0.08 + 1.3 * (1.0 - v),
+                    0.04 + 1.1 * ((u + v) * 0.5),
+                    (0.2 + 0.8 * u).clamp(0.0, 1.0),
+                ]
+            };
+            pixels.push(pixel);
+        }
+    }
+
+    let mut kernel_pixels = pixels.clone();
+    crate::apply_three_way_color_rgba_f32_controlled(
+        &mut kernel_pixels,
+        width,
+        height,
+        &grade,
+        &mut || Ok::<(), ()>(()),
+    )
+    .expect("direct spatial kernel");
+    let graph_output = run_frame(&node, &pixels, width as u32, height as u32);
+    assert_eq!(
+        bits_of(&graph_output),
+        bits_of(&kernel_pixels),
+        "graph and kernel must agree bit-for-bit for the spatial Stage B path"
+    );
+    for (index, (source, got)) in pixels.iter().zip(graph_output.iter()).enumerate() {
+        assert_eq!(
+            got[3].to_bits(),
+            source[3].to_bits(),
+            "alpha at {index} is never written"
+        );
+        let eligible = source[3] > 0.0 && source.iter().all(|channel| channel.is_finite());
+        if !eligible {
+            assert_eq!(
+                got.map(f32::to_bits),
+                source.map(f32::to_bits),
+                "ineligible pixel {index} is bit-identical"
+            );
+        } else {
+            assert!(got[..3].iter().all(|channel| channel.is_finite()));
+        }
+    }
+    assert_eq!(
+        graph_output[0].map(f32::to_bits),
+        pixels[0].map(f32::to_bits),
+        "zero-coverage pixel is untouched"
+    );
+    assert_ne!(
+        graph_output[7 * 6 - 1].map(f32::to_bits),
+        pixels[7 * 6 - 1].map(f32::to_bits),
+        "extended finite pixel is transformed"
+    );
+    assert_ne!(
+        graph_output[4 * 8 + 4],
+        pixels[4 * 8 + 4],
+        "extended-range eligible pixel is transformed"
+    );
+    assert!(
+        pixels
+            .iter()
+            .zip(graph_output.iter())
+            .filter(|(source, got)| source.map(f32::to_bits) != got.map(f32::to_bits))
+            .count()
+            > 0,
+        "the spatial Stage B grade transforms at least one eligible pixel"
+    );
+
+    // Non-finite samples are rejected by the public graph frame view first, so
+    // exercise them through the raw controlled op: ineligible pixels must be
+    // bit-identical to the direct kernel and must not poison neighbours.
+    let op = graph_ops(&built_graph(&node))[0].clone();
+    let nonfinite = vec![
+        [f32::NAN, 0.3, 0.2, 1.0],
+        [f32::INFINITY, 0.3, 0.2, 0.6],
+        [0.2, 0.3, 0.4, f32::NAN],
+        [0.2, 0.3, 0.4, 0.0],
+        [0.5, 0.6, 0.7, 0.5],
+    ];
+    let mut expected_nonfinite = nonfinite.clone();
+    crate::apply_three_way_color_rgba_f32_controlled(
+        &mut expected_nonfinite,
+        5,
+        1,
+        &grade,
+        &mut || Ok::<(), ()>(()),
+    )
+    .expect("direct kernel over non-finite samples");
+    let mut working_nonfinite = nonfinite.clone();
+    let supported = crate::adjustment::apply_render_op_f32_controlled(
+        &mut working_nonfinite,
+        5,
+        1,
+        ImageSampling::UNIT_SQUARE,
+        &op,
+        0,
+        &mut || Ok::<(), ()>(()),
+    )
+    .expect("raw spatial op accepts ineligible RGB without panicking");
+    assert!(supported);
+    assert_eq!(
+        bits_of(&working_nonfinite),
+        bits_of(&expected_nonfinite),
+        "raw op and direct kernel agree over non-finite samples"
+    );
+    for index in 0..4 {
+        assert_eq!(
+            working_nonfinite[index].map(f32::to_bits),
+            nonfinite[index].map(f32::to_bits),
+            "ineligible non-finite sample {index} is bit-identical"
+        );
+    }
+    assert!(working_nonfinite[4][..3].iter().all(|channel| channel.is_finite()));
+
+    // The public graph view still rejects non-finite frame samples first.
+    let compiled =
+        compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), WS).expect("compile");
+    let view = EffectFloatFrameView::new(
+        EffectFrameExtent::new(5, 1),
+        EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        ),
+        ImageSampling::UNIT_SQUARE,
+        &nonfinite,
+    );
+    assert!(apply_compiled_effect_graph_rgba_f32(view, &compiled, 0).is_err());
+
+    // Entry-level cancellation through the raw op leaves the buffer untouched.
+    let mut working = pixels.clone();
+    let mut calls = 0_usize;
+    let error = crate::adjustment::apply_render_op_f32_controlled(
+        &mut working,
+        width as u32,
+        height as u32,
+        ImageSampling::UNIT_SQUARE,
+        &op,
+        0,
+        &mut || {
+            calls += 1;
+            if calls >= 1 {
+                Err("cancel")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .expect_err("entry checkpoint must cancel");
+    match error {
+        crate::adjustment::ControlledRenderOpF32Error::Checkpoint(reason) => {
+            assert_eq!(reason, "cancel", "cancellation reason")
+        }
+        other => panic!("expected a checkpoint cancellation, got {other:?}"),
+    }
+    assert_eq!(calls, 1);
+    assert_eq!(working, pixels, "entry cancellation changes nothing");
 }

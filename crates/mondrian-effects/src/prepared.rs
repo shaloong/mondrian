@@ -753,8 +753,8 @@ pub(crate) fn validate_effect_schema_in_project(
     if effect.effect_type == crate::EffectType::ColorWheel {
         // COL-09 additive v2 on builtin.color_wheel. The legacy dialect is any
         // saved subset of the four frozen Primaries keys; a three-way bag must
-        // be exactly the 35 Stage-A keys. Stage B bags are recognised only so
-        // this Stage-A build can fail closed with an explicit diagnostic.
+        // be exactly the 35 Stage-A keys or the complete 50 Stage-A+B keys.
+        // Stage A bags compile with the 15 secondary controls neutral.
         let dialect = crate::three_way_color::color_wheel_dialect(effect).map_err(|reason| {
             EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -806,15 +806,45 @@ pub(crate) fn validate_effect_schema_in_project(
                 })?;
                 return Ok(());
             }
-            crate::three_way_color::ColorWheelDialect::ThreeWay => {
+            crate::three_way_color::ColorWheelDialect::ThreeWay
+            | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
+                // The structurally valid bag carries either the 35 Stage-A
+                // identities or all 50 identities. Compare against exactly
+                // that subset of the bound 50-row definition so a preserved
+                // Stage A bag is not asked to materialise secondary rows.
+                let mut bag_ids: Vec<mondrian_core::ParameterId> =
+                    crate::three_way_color::THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS
+                        .iter()
+                        .map(|parameter| {
+                            effect
+                                .effect_type
+                                .parameter_id(parameter)
+                                .expect("builtin Color Wheel Stage-A parameter id")
+                        })
+                        .collect();
+                if dialect == crate::three_way_color::ColorWheelDialect::ThreeWayStageB {
+                    bag_ids.extend(
+                        crate::three_way_color::THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.iter().map(
+                            |parameter| {
+                                effect
+                                    .effect_type
+                                    .parameter_id(parameter)
+                                    .expect("builtin Color Wheel Stage-B parameter id")
+                            },
+                        ),
+                    );
+                }
+                let bag_id_set = bag_ids.iter().collect::<HashSet<_>>();
                 let mut missing = expected
                     .keys()
-                    .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                    .filter(|parameter_id| {
+                        bag_id_set.contains(parameter_id) && !actual.contains_key(*parameter_id)
+                    })
                     .map(|parameter_id| parameter_id.as_str().to_owned())
                     .collect::<Vec<_>>();
                 let mut unexpected = actual
                     .keys()
-                    .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                    .filter(|parameter_id| !bag_id_set.contains(parameter_id))
                     .map(|parameter_id| parameter_id.as_str().to_owned())
                     .collect::<Vec<_>>();
                 missing.sort_unstable();
@@ -824,11 +854,20 @@ pub(crate) fn validate_effect_schema_in_project(
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
                         reason: format!(
-                            "three-way color bag must carry exactly the 35 Stage-A controls; missing: {missing:?}; unexpected: {unexpected:?}"
+                            "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}"
                         ),
                     });
                 }
-                for (parameter_id, expected_schema) in &expected {
+                for parameter_id in &bag_ids {
+                    let Some(expected_schema) = expected.get(parameter_id) else {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "bound definition has no schema for parameter `{parameter_id}`"
+                            ),
+                        });
+                    };
                     let Some(actual_schema) = actual.get(parameter_id) else {
                         return Err(EffectGraphBuildError::InvalidAuthorState {
                             effect_key: effect.effect_type.key(),
@@ -859,15 +898,6 @@ pub(crate) fn validate_effect_schema_in_project(
                     reason: error.to_string(),
                 })?;
                 return Ok(());
-            }
-            crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason:
-                        "COL-09 Stage B secondary controls are not available in this Stage-A build"
-                            .to_owned(),
-                });
             }
         }
     }

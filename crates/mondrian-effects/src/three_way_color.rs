@@ -1,4 +1,4 @@
-//! COL-09 Three-Way Color Corrector Stage A — additive v2 on `builtin.color_wheel`.
+//! COL-09 Three-Way Color Corrector Stage B — additive v2 on `builtin.color_wheel`.
 //!
 //! # Scope
 //!
@@ -9,21 +9,25 @@
 //! pixels and its GPU admission. Any saved subset of those four keys is a
 //! legacy bag; the fresh `with_defaults` node never contains them.
 //!
-//! A fresh node is the **Stage A** three-way dialect: exactly the 35
-//! v2-exclusive workbook controls (rows 4–38) in workbook order, grouped as
+//! A fresh node is the complete **Stage B** three-way dialect: exactly the 50
+//! v2-exclusive workbook controls (rows 4–53) in workbook order, grouped as
 //! Balance / Tonal Range / Master Wheel / Input-Output Levels / Shadows /
-//! Midtones / Highlights. Rows 1–3 (split-view preview only) and Stage B rows
-//! 39–53 (secondary colour correction) are deliberately **not** represented by
-//! schema, placeholder controls or inert keys in this delivery. The honest
-//! Stage A coverage is therefore **35/53 effective**, with a 50/53 ceiling once
-//! the 15 secondary controls exist; legacy Primaries keys count for none of
-//! the 53 workbook rows.
+//! Midtones / Highlights / Secondary Colour Correction. Rows 1–3 (split-view
+//! preview only) are deliberately **not** represented by schema, placeholder
+//! controls or inert keys: they have no pixel contract and no per-effect
+//! viewer route. The honest coverage is therefore **50/53 effective**, with
+//! that same **50/53 ceiling**; legacy Primaries keys count for none of the
+//! 53 workbook rows.
 //!
 //! Any v2 key selects the three-way dialect and requires exactly the complete
-//! 35-key Stage A bag. Partial (1..34), extra, mixed legacy+v2, stale
-//! descriptors, wrong types, non-finite numbers and out-of-range values fail
-//! closed naming the offending parameter; nothing is backfilled, migrated or
-//! silently treated as legacy.
+//! 35-key Stage A bag or the complete 50-key Stage A+B bag. A saved Stage A
+//! 35-key bag remains valid and compiles with the 15 secondary controls at
+//! their neutral defaults, so it is bit-identical to an explicit 50-key bag
+//! whose secondary controls are all default. Partial bags (1..34 or 36..49),
+//! extra keys, mixed legacy+v2, stale descriptors, wrong types, non-finite
+//! numbers, out-of-range values and unknown menu options fail closed naming
+//! the offending parameter; nothing is backfilled, migrated or silently
+//! treated as legacy.
 //!
 //! # Clean-room CPU f32 contract
 //!
@@ -64,22 +68,45 @@
 //! 5. **Output levels** (global): `x = OB + x*(OW-OB)` with
 //!    `OB = output_black_level/255`, `OW = output_white_level/255`, no clamp;
 //!    default `0/1` skips the stage.
+//! 6. **Secondary colour correction** (Stage B): the raw hue / saturation /
+//!    luminance matte is derived from the **original** `x0` (positive half
+//!    axis `max(x0, 0)`), never from the corrected colour, so edits to the
+//!    primary controls cannot drift the selection. Hue is a forward arc from
+//!    `hue_start_threshold` to `hue_end_threshold` (wrapping past 1.0) whose
+//!    two exterior boundaries feather outwards with their own softness and
+//!    combine with `max`; saturation and luminance are inclusive intervals
+//!    whose thresholds and softness are paired when the start exceeds the
+//!    end. `m_raw = hue_m * sat_m * lum_m`. `soften` is a `round`-pixel
+//!    separable box blur over eligible neighbours only (boundary-clamped
+//!    sampling, centre fallback when no neighbour is eligible, two passes);
+//!    `edge_thinning/100` is the fixed-order unsharp step
+//!    `clamp(m + k*(m - mean3x3(m)), 0, 1)` using the same eligible-weighted
+//!    3x3 mean. `refine(m) = edge_thinning(soften(m))`. Invert is `none:
+//!    refine(m_raw)`, `invert_limit_color: refine(1 - m_raw)` or
+//!    `invert_mask: 1 - refine(m_raw)`. The final RGB is
+//!    `x0 + m_eff*(corrected - x0)` (exact `x0` at `m_eff == 0`, exact
+//!    `corrected` at `m_eff == 1`), limiting
+//!    **all** primary correction including reference balance, levels and
+//!    wheel blocks.
 //!
 //! Eligibility is straight `alpha > 0` **and** all four channels finite;
 //! ineligible pixels (including hidden RGB under zero coverage and non-finite
 //! samples) are returned bit-for-bit unchanged. Alpha is never written.
-//! Neighbour passes do not exist in Stage A: the kernel is a single per-pixel
-//! pass. It allocates no scratch at all — the 8-byte-per-pixel (two f32 mask
-//! planes) budget is reserved only as the future Stage B upper bound of one
-//! RGBA-f32 scratch frame — is deterministic, stateless and reads only the
-//! current frame. The builder elides the op exactly for the documented primary
-//! defaults; the thresholds alone are inert without a non-neutral wheel block
-//! and therefore do not defeat elision.
+//! Ineligible neighbours are excluded from every mask pass (weight zero) and
+//! their pixels are never rewritten; eligible outputs whose centre is
+//! eligible always keep at least the centre sample. The neighbourhood passes
+//! exist only when at least one of `soften` (after rounding to a pixel
+//! radius) or `edge_thinning` is non-zero; with neutral secondary controls
+//! the kernel is a single per-pixel pass that allocates no scratch. A spatial
+//! refine allocates exactly two f32 mask planes (8 B/px), within the declared
+//! upper bound of one RGBA-f32 scratch frame. The kernel is deterministic,
+//! stateless and reads only the current frame.
 //!
-//! Stage B fields are carried internally as a fixed neutral tail so the hash
-//! and op tag are stable for the Stage B follow-up, but Stage A neither reads
-//! them from authored bags nor accepts non-neutral values: a 50-key Stage B
-//! bag fails closed with a "Stage B unavailable" diagnostic.
+//! The builder elides the op exactly for the documented primary defaults
+//! (`is_identity`); secondary ranges, soften, edge and invert alone are inert
+//! without a non-neutral primary and therefore do not defeat elision. The
+//! canonical 50-field hash always covers the actual authored secondary fields,
+//! and the working-space luminance coefficients.
 //!
 //! The grade is CPU Float32 only, full-frame, cost `8`. There is no GPU
 //! lowering, point kind or spatial pass; rendering reaches the typed
@@ -139,9 +166,8 @@ pub const THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS: [&str; 35] = [
     "highlight_saturation",
 ];
 
-/// Stage B secondary-colour-correction keys (workbook rows 39–53). They are
-/// carried only for the fixed 50-field internal hash/order; Stage A does not
-/// expose or accept them.
+/// Stage B secondary-colour-correction keys (workbook rows 39–53), appended
+/// after the 35 Stage A keys in workbook order.
 pub const THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS: [&str; 15] = [
     "hue_start_threshold",
     "hue_start_softness",
@@ -160,8 +186,8 @@ pub const THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS: [&str; 15] = [
     "invert",
 ];
 
-/// The full canonical 50-field order: 35 Stage A controls followed by the 15
-/// neutral Stage B placeholders.
+/// The full canonical 50-field order: the 35 Stage A controls followed by the
+/// 15 Stage B secondary controls.
 pub const THREE_WAY_COLOR_PARAMETER_IDS: [&str; 50] = [
     "black_balance",
     "gray_balance",
@@ -218,15 +244,16 @@ pub const THREE_WAY_COLOR_PARAMETER_IDS: [&str; 50] = [
 /// Fixed incremental per-pixel cost estimate for the three-way kernel.
 pub const THREE_WAY_COLOR_ESTIMATED_COST: u32 = 8;
 
-/// Stage B's declared upper bound: two scalar f32 mask planes (8 B/px), charged
-/// conservatively as one RGBA-f32 scratch frame. Stage A itself allocates zero.
+/// Declared spatial-refine upper bound: two scalar f32 mask planes (8 B/px),
+/// charged conservatively as one RGBA-f32 scratch frame. Per-pixel and
+/// pointwise secondary grades allocate zero scratch.
 pub const THREE_WAY_COLOR_MAX_MASK_PLANES: usize = 2;
 
 /// Domain separator of the optional SHA-256 semantic fingerprint. The render
 /// op hash itself is the shared tag-203 + canonical-field stream.
 pub const THREE_WAY_COLOR_FINGERPRINT_DOMAIN: &[u8] = b"mondrian.three-way-color.v1";
 
-/// Actual `group` literals of the seven Stage A groups (workbook order).
+/// Actual `group` literals of the eight three-way groups (workbook order).
 pub const THREE_WAY_COLOR_GROUP_BALANCE: &str = "三向色轮 · 色彩平衡";
 /// Actual group literal for the four tonal-range controls.
 pub const THREE_WAY_COLOR_GROUP_TONE_RANGE: &str = "三向色轮 · 色调范围";
@@ -240,6 +267,8 @@ pub const THREE_WAY_COLOR_GROUP_SHADOWS: &str = "三向色轮 · 阴影";
 pub const THREE_WAY_COLOR_GROUP_MIDTONES: &str = "三向色轮 · 中间调";
 /// Actual group literal for the five highlight wheel controls.
 pub const THREE_WAY_COLOR_GROUP_HIGHLIGHTS: &str = "三向色轮 · 高光";
+/// Actual group literal for the fifteen secondary colour-correction controls.
+pub const THREE_WAY_COLOR_GROUP_SECONDARY: &str = "三向色轮 · 辅助颜色校正";
 
 /// `128/255`, the default gray balance/picker and the reference mid-gray.
 pub const THREE_WAY_COLOR_REFERENCE_GRAY: f32 = 128.0 / 255.0;
@@ -290,12 +319,11 @@ pub enum ColorWheelDialect {
     Legacy,
     /// Exactly the complete 35-key Stage A three-way bag.
     ThreeWay,
-    /// A complete 50-key Stage A+B bag. Recognised so Stage A can reject it
-    /// with a precise "Stage B unavailable" diagnostic; no schema exists yet.
+    /// Exactly the complete 50-key Stage A+B three-way bag.
     ThreeWayStageB,
 }
 
-/// The (future) Stage B invert menu. Stage A carries only its neutral `None`.
+/// The three-way invert menu (`none` / `invert_limit_color` / `invert_mask`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThreeWayColorInvert {
     /// No inversion (`0`).
@@ -318,20 +346,14 @@ impl ThreeWayColorInvert {
     }
 }
 
-/// Author/compile-time failure of the three-way Stage A dialect.
+/// Author/compile-time failure of the three-way dialect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreeWayColorError {
     /// The node is not a `builtin.color_wheel`.
     WrongEffectType,
     /// The bag is a legacy Primaries bag and must not enter the v2 compiler.
     WrongDialect,
-    /// The bag or parameter set requests Stage B secondary correction, which
-    /// this Stage A build does not implement.
-    StageBUnsupported {
-        /// Offending parameter name(s) or a short reason.
-        parameter: String,
-    },
-    /// A canonical Stage A parameter has no evaluated value.
+    /// A canonical three-way parameter has no evaluated value.
     MissingParameter {
         /// Schema key / full builtin parameter id.
         parameter: &'static str,
@@ -351,6 +373,14 @@ pub enum ThreeWayColorError {
         /// Schema key.
         parameter: &'static str,
     },
+    /// The `invert` property carried an enumerated value outside the three
+    /// documented menu keys.
+    InvalidOption {
+        /// Schema key.
+        parameter: &'static str,
+        /// Stored option string.
+        value: String,
+    },
     /// The bag's stored parameter identities are partial, mixed, duplicated or
     /// otherwise not a canonical dialect (message carries the details).
     InvalidDialect {
@@ -366,22 +396,31 @@ impl fmt::Display for ThreeWayColorError {
             Self::WrongDialect => {
                 formatter.write_str("legacy Primaries color wheel is not a three-way bag")
             }
-            Self::StageBUnsupported { parameter } => write!(
-                formatter,
-                "COL-09 Stage B secondary controls are not available in this Stage-A build: {parameter}"
-            ),
             Self::MissingParameter { parameter } => {
                 write!(formatter, "missing three-way color parameter `{parameter}`")
             }
             Self::WrongType { parameter } => {
-                write!(formatter, "three-way color parameter `{parameter}` has the wrong type")
+                write!(
+                    formatter,
+                    "three-way color parameter `{parameter}` has the wrong type"
+                )
             }
             Self::NonFinite { parameter } => {
-                write!(formatter, "three-way color parameter `{parameter}` must be finite")
+                write!(
+                    formatter,
+                    "three-way color parameter `{parameter}` must be finite"
+                )
             }
             Self::OutOfRange { parameter } => {
-                write!(formatter, "three-way color parameter `{parameter}` is out of range")
+                write!(
+                    formatter,
+                    "three-way color parameter `{parameter}` is out of range"
+                )
             }
+            Self::InvalidOption { parameter, value } => write!(
+                formatter,
+                "three-way color parameter `{parameter}` has unsupported option `{value}`"
+            ),
             Self::InvalidDialect { reason } => formatter.write_str(reason),
         }
     }
@@ -389,7 +428,7 @@ impl fmt::Display for ThreeWayColorError {
 
 impl std::error::Error for ThreeWayColorError {}
 
-/// Failure to execute the three-way Stage A CPU kernel. `E` is the caller's
+/// Failure to execute the three-way CPU kernel. `E` is the caller's
 /// cooperative checkpoint error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreeWayColorExecutionError<E> {
@@ -432,11 +471,9 @@ impl<E: std::error::Error + 'static> std::error::Error for ThreeWayColorExecutio
 
 /// Canonical 50-control parameter set in schema order.
 ///
-/// Stage A authors populate the first 35 fields; the final 15 are fixed neutral
-/// placeholders so the canonical field hash and op tag stay stable when Stage B
-/// secondary correction lands. [`ThreeWayColorGrade::new`] rejects non-neutral
-/// Stage B values in this build, and [`three_way_color_parameters`] never reads
-/// them from an authored bag.
+/// A 35-key Stage A bag fills the first 35 fields and leaves the final 15 at
+/// their neutral defaults; a 50-key Stage A+B bag fills all of them. The field
+/// stream (including the neutral tail for Stage A bags) is the canonical hash.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreeWayColorParameters {
     /// Reference black sample (RGB, `0..=1`).
@@ -509,35 +546,35 @@ pub struct ThreeWayColorParameters {
     pub highlight_balance_angle: f32,
     /// Highlight saturation (`0..=200` percent).
     pub highlight_saturation: f32,
-    /// Stage B placeholder: hue start threshold (`0..=100`).
+    /// Stage B: hue start threshold (`0..=100`, percent of a turn).
     pub hue_start_threshold: f32,
-    /// Stage B placeholder: hue start softness (`0..=100`).
+    /// Stage B: hue start softness (`0..=100`, percent of a turn).
     pub hue_start_softness: f32,
-    /// Stage B placeholder: hue end threshold (`0..=100`).
+    /// Stage B: hue end threshold (`0..=100`, percent of a turn).
     pub hue_end_threshold: f32,
-    /// Stage B placeholder: hue end softness (`0..=100`).
+    /// Stage B: hue end softness (`0..=100`, percent of a turn).
     pub hue_end_softness: f32,
-    /// Stage B placeholder: saturation start threshold (`0..=100`).
+    /// Stage B: saturation start threshold (`0..=100`, percent).
     pub saturation_start_threshold: f32,
-    /// Stage B placeholder: saturation start softness (`0..=100`).
+    /// Stage B: saturation start softness (`0..=100`, percent).
     pub saturation_start_softness: f32,
-    /// Stage B placeholder: saturation end threshold (`0..=100`).
+    /// Stage B: saturation end threshold (`0..=100`, percent).
     pub saturation_end_threshold: f32,
-    /// Stage B placeholder: saturation end softness (`0..=100`).
+    /// Stage B: saturation end softness (`0..=100`, percent).
     pub saturation_end_softness: f32,
-    /// Stage B placeholder: luminance start threshold (`0..=100`).
+    /// Stage B: luminance start threshold (`0..=100`, percent).
     pub luminance_start_threshold: f32,
-    /// Stage B placeholder: luminance start softness (`0..=100`).
+    /// Stage B: luminance start softness (`0..=100`, percent).
     pub luminance_start_softness: f32,
-    /// Stage B placeholder: luminance end threshold (`0..=100`).
+    /// Stage B: luminance end threshold (`0..=100`, percent).
     pub luminance_end_threshold: f32,
-    /// Stage B placeholder: luminance end softness (`0..=100`).
+    /// Stage B: luminance end softness (`0..=100`, percent).
     pub luminance_end_softness: f32,
-    /// Stage B placeholder: soften radius (`0..=50` pixels).
+    /// Stage B: soften box radius (`0..=50` pixels, rounded to whole pixels).
     pub soften: f32,
-    /// Stage B placeholder: edge thinning (`-100..=100`).
+    /// Stage B: edge thinning (`-100..=100`).
     pub edge_thinning: f32,
-    /// Stage B placeholder: invert menu (neutral `None`).
+    /// Stage B: invert menu, default `None`.
     pub invert: ThreeWayColorInvert,
 }
 
@@ -661,7 +698,8 @@ impl ThreeWayColorParameters {
         }
     }
 
-    /// Whether the 15 Stage B fields are all at their neutral placeholders.
+    /// Whether the 15 Stage B secondary fields are all at their neutral
+    /// defaults.
     #[must_use]
     pub fn stage_b_is_neutral(&self) -> bool {
         self.hue_start_threshold == 0.0
@@ -736,6 +774,16 @@ impl ThreeWayColorParameters {
             && self.input_levels_are_default()
             && self.wheel_blocks_are_default()
             && self.output_levels_are_default()
+    }
+
+    /// Whole-pixel `soften` radius (`round(soften)`, 0..=50).
+    fn soften_radius(&self) -> usize {
+        self.soften.round().max(0.0) as usize
+    }
+
+    /// Whether the secondary mask needs the frame neighbourhood passes.
+    fn secondary_requires_spatial_pass(&self) -> bool {
+        self.soften_radius() > 0 || self.edge_thinning != 0.0
     }
 }
 
@@ -1008,10 +1056,10 @@ fn validate_parameters(parameters: &ThreeWayColorParameters) -> Result<(), Three
     Ok(())
 }
 
-/// Validated Stage A grade compiled for one working colour space.
+/// Validated three-way grade compiled for one working colour space.
 ///
-/// Holds the canonical 35 authored controls (plus the fixed neutral Stage B
-/// tail), the working-space luminance coefficients that participate in the
+/// Holds the canonical 50 controls (Stage A bags carry the 15 secondary
+/// defaults), the working-space luminance coefficients that participate in the
 /// hash, and no other derived state. Cloning is cheap and deterministic.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreeWayColorGrade {
@@ -1021,9 +1069,9 @@ pub struct ThreeWayColorGrade {
 }
 
 impl ThreeWayColorGrade {
-    /// Validates every control, canonicalises negative zeros and compiles the
-    /// working-space coefficients. Non-neutral Stage B fields are rejected in
-    /// this Stage A build with [`ThreeWayColorError::StageBUnsupported`].
+    /// Validates every control (including the 15 secondary fields),
+    /// canonicalises negative zeros and compiles the working-space
+    /// coefficients.
     pub fn new(
         parameters: ThreeWayColorParameters,
         working_color_space: WorkingColorSpace,
@@ -1031,12 +1079,6 @@ impl ThreeWayColorGrade {
         let mut parameters = parameters;
         parameters.canonicalize_negative_zero();
         validate_parameters(&parameters)?;
-        if !parameters.stage_b_is_neutral() {
-            return Err(ThreeWayColorError::StageBUnsupported {
-                parameter: "Stage B secondary controls are neutral placeholders in Stage A"
-                    .to_owned(),
-            });
-        }
         Ok(Self {
             parameters,
             working_color_space,
@@ -1072,11 +1114,11 @@ impl ThreeWayColorGrade {
     ///
     /// Only the reference balance, all five input-level controls (levels and
     /// pickers), all four five-control wheel blocks and both output levels are
-    /// required to be at their defaults. Threshold/softness rows and the future
-    /// Stage B rows are inert without a non-neutral primary and therefore do
-    /// not defeat elision. The default fresh bag is this identity; changing
-    /// e.g. only a balance gain or angle is *not* the identity even though its
-    /// block may be visually inert at magnitude zero.
+    /// required to be at their defaults. Threshold/softness rows and all 15
+    /// Stage B secondary rows are inert without a non-neutral primary and
+    /// therefore do not defeat elision. The default fresh bag is this identity;
+    /// changing e.g. only a balance gain or angle is *not* the identity even
+    /// though its block may be visually inert at magnitude zero.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         self.parameters.primary_controls_are_default()
@@ -1178,25 +1220,34 @@ impl ThreeWayColorGrade {
         fingerprint
     }
 
-    /// Applies the primary pipeline to one finite RGB triple.
+    /// Applies the grade to one finite RGB triple, treating it as a 1×1 frame.
     ///
-    /// Non-finite triples are returned bit-for-bit unchanged. The documented
-    /// primary identity and default-identity elision return the input bits
-    /// untouched. Alpha is not part of this helper; see [`Self::apply_pixel`]
-    /// and [`Self::apply_frame`] for the straight-coverage eligibility gate.
+    /// The full primary pipeline runs first and the secondary matte is derived
+    /// from the same original triple; a 1×1 frame has no neighbourhood, so the
+    /// spatial refine (`soften` / `edge_thinning`) is the identity on its
+    /// single sample. Non-finite triples are returned bit-for-bit unchanged;
+    /// the documented primary identity is returned untouched. Alpha is not
+    /// part of this helper; see [`Self::apply_pixel`] and [`Self::apply_frame`]
+    /// for the straight-coverage eligibility gate and the real 2D passes.
     #[must_use]
     pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         if rgb.iter().any(|channel| !channel.is_finite()) || self.is_identity() {
             return rgb;
         }
-        self.apply_pipeline(rgb)
+        let corrected = self.apply_pipeline(rgb);
+        if self.parameters.stage_b_is_neutral() {
+            corrected
+        } else {
+            self.apply_pointwise_secondary(rgb, corrected)
+        }
     }
 
-    /// Applies the grade to one straight RGBA pixel.
+    /// Applies the grade to one straight RGBA pixel as a 1×1 frame.
     ///
     /// `alpha > 0` and all four channels finite are required; every other
     /// pixel (zero coverage, non-finite RGB or non-finite alpha) is returned
-    /// bit-for-bit unchanged. Alpha is never written.
+    /// bit-for-bit unchanged. Alpha is never written. As with [`Self::apply_rgb`],
+    /// the neighbourhood refine has no neighbours to read on a 1×1 frame.
     #[must_use]
     pub fn apply_pixel(&self, pixel: [f32; 4]) -> [f32; 4] {
         if !pixel_is_eligible(&pixel) {
@@ -1206,16 +1257,20 @@ impl ThreeWayColorGrade {
         [rgb[0], rgb[1], rgb[2], pixel[3]]
     }
 
-    /// Applies the grade in place to a dense straight RGBA row slice.
+    /// Applies the grade in place to a dense straight RGBA slice interpreted as
+    /// a **single row** (`width = pixels.len()`, `height = 1`).
     ///
-    /// This is the unchecked convenience helper for kernel tests and callers
-    /// that already own a contiguous frame; use
-    /// [`apply_three_way_color_rgba_f32_controlled`] for extent validation and
-    /// cooperative cancellation.
+    /// This is the unchecked convenience helper for kernel tests and 1D
+    /// frames; for a 2D frame call
+    /// [`apply_three_way_color_rgba_f32_controlled`] with the real width and
+    /// height (it also provides extent validation and cooperative
+    /// cancellation).
     pub fn apply_frame(&self, pixels: &mut [[f32; 4]]) {
-        for pixel in pixels {
-            *pixel = self.apply_pixel(*pixel);
-        }
+        let width = pixels.len();
+        apply_three_way_color_rgba_f32_controlled(pixels, width, 1, self, &mut || {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("the infallible three-way checkpoint cannot fail");
     }
 
     fn apply_pipeline(&self, mut x: [f32; 3]) -> [f32; 3] {
@@ -1407,6 +1462,223 @@ impl ThreeWayColorGrade {
             black + x[2] * (white - black),
         ]
     }
+
+    /// Pointwise secondary application for a non-spatial grade (or a 1×1
+    /// frame): both invert modes coincide with `1 - m_raw` because refine has
+    /// no neighbourhood to read.
+    fn apply_pointwise_secondary(&self, x0: [f32; 3], corrected: [f32; 3]) -> [f32; 3] {
+        let raw = self.raw_secondary_matte(x0);
+        let m_eff = match self.parameters.invert {
+            ThreeWayColorInvert::None => raw,
+            ThreeWayColorInvert::InvertLimitColor | ThreeWayColorInvert::InvertMask => 1.0 - raw,
+        };
+        blend_secondary(x0, corrected, m_eff)
+    }
+
+    /// Forward hue arc `[start, end]` (wrapping past 1.0) with exterior
+    /// feathering and `max` combination of the two soft boundaries.
+    fn secondary_hue_matte(&self, hue: f32) -> f32 {
+        let p = &self.parameters;
+        let start = p.hue_start_threshold / 100.0;
+        let end = p.hue_end_threshold / 100.0;
+        let start_softness = p.hue_start_softness / 100.0;
+        let end_softness = p.hue_end_softness / 100.0;
+        let length = if end >= start {
+            end - start
+        } else {
+            1.0 - start + end
+        };
+        if length >= 1.0 {
+            return 1.0;
+        }
+        let u = (hue - start).rem_euclid(1.0);
+        let gap = 1.0 - length;
+        let start_softness = start_softness.min(gap);
+        let end_softness = end_softness.min(gap);
+        let (m_end, m_start) = if u <= length {
+            (1.0, 1.0)
+        } else {
+            (
+                1.0 - crate::hsl_space::smoothstep(length, length + end_softness, u),
+                crate::hsl_space::smoothstep(1.0 - start_softness, 1.0, u),
+            )
+        };
+        m_end.max(m_start)
+    }
+
+    /// Inclusive `[lo, hi]` interval with exterior feathering. When the start
+    /// threshold exceeds the end threshold, threshold and softness swap as a
+    /// pair so the low end keeps its own softness.
+    fn secondary_level_matte(
+        &self,
+        value: f32,
+        start_threshold: f32,
+        start_softness: f32,
+        end_threshold: f32,
+        end_softness: f32,
+    ) -> f32 {
+        let (low, low_softness, high, high_softness) = if start_threshold <= end_threshold {
+            (
+                start_threshold / 100.0,
+                start_softness / 100.0,
+                end_threshold / 100.0,
+                end_softness / 100.0,
+            )
+        } else {
+            (
+                end_threshold / 100.0,
+                end_softness / 100.0,
+                start_threshold / 100.0,
+                start_softness / 100.0,
+            )
+        };
+        if value < low {
+            crate::hsl_space::smoothstep(low - low_softness, low, value)
+        } else if value <= high {
+            1.0
+        } else {
+            1.0 - crate::hsl_space::smoothstep(high, high + high_softness, value)
+        }
+    }
+
+    /// Raw secondary matte `hue_m * sat_m * lum_m` from the **original**
+    /// positive-half-axis RGB triple.
+    fn raw_secondary_matte(&self, rgb: [f32; 3]) -> f32 {
+        let p = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+        let (high, low) = crate::hsl_space::extremes(p);
+        let chroma = high - low;
+        let hue = if chroma <= crate::hsl_space::NEUTRAL_CHROMA {
+            0.0
+        } else {
+            crate::hsl_space::hue_turns(p, high, chroma)
+        };
+        let saturation = if high <= f32::EPSILON {
+            0.0
+        } else {
+            (chroma / high).clamp(0.0, 1.0)
+        };
+        let luminance = {
+            let y = dot(p, self.luminance).max(0.0);
+            y / (1.0 + y)
+        };
+        let params = &self.parameters;
+        self.secondary_hue_matte(hue)
+            * self.secondary_level_matte(
+                saturation,
+                params.saturation_start_threshold,
+                params.saturation_start_softness,
+                params.saturation_end_threshold,
+                params.saturation_end_softness,
+            )
+            * self.secondary_level_matte(
+                luminance,
+                params.luminance_start_threshold,
+                params.luminance_start_softness,
+                params.luminance_end_threshold,
+                params.luminance_end_softness,
+            )
+    }
+
+    /// Builds the effective secondary matte (`refine` + `invert`) for a 2D
+    /// frame whose spatial refine is active, checkpointing once per row of
+    /// every pass.
+    fn build_effective_secondary_mask<E>(
+        &self,
+        source: &[[f32; 4]],
+        width: usize,
+        height: usize,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<f32>, ThreeWayColorExecutionError<E>> {
+        let p = &self.parameters;
+        let pixel_count = width * height;
+        let pre_invert = p.invert == ThreeWayColorInvert::InvertLimitColor;
+        let mut mask = vec![0.0_f32; pixel_count];
+        for row in 0..height {
+            checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+            let row_start = row * width;
+            for column in 0..width {
+                let index = row_start + column;
+                let pixel = source[index];
+                let finite_rgb = pixel[..3].iter().all(|channel| channel.is_finite());
+                let raw = if finite_rgb {
+                    self.raw_secondary_matte([pixel[0], pixel[1], pixel[2]])
+                } else {
+                    0.0
+                };
+                mask[index] = if pre_invert { 1.0 - raw } else { raw };
+            }
+        }
+        let radius = p.soften_radius();
+        if radius > 0 || p.edge_thinning != 0.0 {
+            let mut scratch = vec![0.0_f32; pixel_count];
+            if radius > 0 {
+                box_blur_axis(
+                    &mask,
+                    &mut scratch,
+                    source,
+                    width,
+                    height,
+                    radius,
+                    true,
+                    checkpoint,
+                )?;
+                box_blur_axis(
+                    &scratch, &mut mask, source, width, height, radius, false, checkpoint,
+                )?;
+            }
+            if p.edge_thinning != 0.0 {
+                edge_thin(
+                    &mask,
+                    &mut scratch,
+                    source,
+                    width,
+                    height,
+                    p.edge_thinning / 100.0,
+                    checkpoint,
+                )?;
+                std::mem::swap(&mut mask, &mut scratch);
+            }
+        }
+        if p.invert == ThreeWayColorInvert::InvertMask {
+            for row in 0..height {
+                checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+                let row_start = row * width;
+                for column in 0..width {
+                    let index = row_start + column;
+                    mask[index] = 1.0 - mask[index];
+                }
+            }
+        }
+        checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+        Ok(mask)
+    }
+
+    /// Executes the spatial Stage B kernel: build the full effective mask,
+    /// then apply `x0 + m_eff*(corrected - x0)` chunk by chunk.
+    fn apply_spatial_frame_controlled<E>(
+        &self,
+        frame: &mut [[f32; 4]],
+        width: usize,
+        height: usize,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), ThreeWayColorExecutionError<E>> {
+        let mask = self.build_effective_secondary_mask(frame, width, height, checkpoint)?;
+        for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter_mut().enumerate() {
+                if !pixel_is_eligible(pixel) {
+                    continue;
+                }
+                let index = start + offset;
+                let x0 = [pixel[0], pixel[1], pixel[2]];
+                let corrected = self.apply_pipeline(x0);
+                let rgb = blend_secondary(x0, corrected, mask[index]);
+                *pixel = [rgb[0], rgb[1], rgb[2], pixel[3]];
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for ThreeWayColorGrade {
@@ -1436,6 +1708,123 @@ fn mix(a: [f32; 3], b: [f32; 3], weight: f32) -> [f32; 3] {
     ]
 }
 
+/// Final secondary blend. The exact endpoints return `x0`/`corrected` bits
+/// rather than rounding through the lerp expression, matching the written
+/// contract (`m == 0` original pixels, `m == 1` corrected pixels).
+fn blend_secondary(x0: [f32; 3], corrected: [f32; 3], mask: f32) -> [f32; 3] {
+    let m = mask.clamp(0.0, 1.0);
+    if m == 0.0 {
+        return x0;
+    }
+    if m == 1.0 {
+        return corrected;
+    }
+    [
+        x0[0] + m * (corrected[0] - x0[0]),
+        x0[1] + m * (corrected[1] - x0[1]),
+        x0[2] + m * (corrected[2] - x0[2]),
+    ]
+}
+
+/// One separable box-blur pass over eligible samples only.
+///
+/// Window `[-radius, radius]` with boundary-clamped sample positions; every
+/// ineligible sample carries weight zero (and is not counted). A window with
+/// no eligible sample keeps its centre value. Lines are processed one at a
+/// time with a cooperative checkpoint at the start of each line.
+#[allow(clippy::too_many_arguments)]
+fn box_blur_axis<E>(
+    source: &[f32],
+    destination: &mut [f32],
+    pixels: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    radius: usize,
+    horizontal: bool,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), ThreeWayColorExecutionError<E>> {
+    let (line_count, line_len, stride, line_step) = if horizontal {
+        (height, width, 1_usize, width)
+    } else {
+        (width, height, width, 1_usize)
+    };
+    let last = (line_len - 1) as i64;
+    let radius = radius as i64;
+    for line in 0..line_count {
+        checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+        let line_start = line * line_step;
+        for position in 0..line_len {
+            let mut sum = 0.0_f32;
+            let mut count = 0_usize;
+            for offset in -radius..=radius {
+                let sample = (position as i64 + offset).clamp(0, last) as usize;
+                let (sample_x, sample_y) = if horizontal {
+                    (sample, line)
+                } else {
+                    (line, sample)
+                };
+                let index = sample_y * width + sample_x;
+                if pixel_is_eligible(&pixels[index]) {
+                    sum += source[index];
+                    count += 1;
+                }
+            }
+            let centre = line_start + position * stride;
+            destination[centre] = if count == 0 {
+                source[centre]
+            } else {
+                sum / count as f32
+            };
+        }
+    }
+    checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)
+}
+
+/// Eligible-weighted boundary-clamped 3×3 mean unsharp step:
+/// `clamp(m + k*(m - mean3x3(m)), 0, 1)`. No eligible neighbour keeps the
+/// centre sample. The destination must not alias `source`.
+#[allow(clippy::too_many_arguments)]
+fn edge_thin<E>(
+    source: &[f32],
+    destination: &mut [f32],
+    pixels: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    k: f32,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), ThreeWayColorExecutionError<E>> {
+    let last_row = (height - 1) as i64;
+    let last_column = (width - 1) as i64;
+    for row in 0..height {
+        checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+        for column in 0..width {
+            let index = row * width + column;
+            let centre = source[index];
+            let mut sum = 0.0_f32;
+            let mut count = 0_usize;
+            for row_offset in -1_i64..=1 {
+                let sample_row = (row as i64 + row_offset).clamp(0, last_row) as usize;
+                for column_offset in -1_i64..=1 {
+                    let sample_column =
+                        (column as i64 + column_offset).clamp(0, last_column) as usize;
+                    let sample_index = sample_row * width + sample_column;
+                    if pixel_is_eligible(&pixels[sample_index]) {
+                        sum += source[sample_index];
+                        count += 1;
+                    }
+                }
+            }
+            let mean = if count == 0 {
+                centre
+            } else {
+                sum / count as f32
+            };
+            destination[index] = (centre + k * (centre - mean)).clamp(0.0, 1.0);
+        }
+    }
+    checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)
+}
+
 fn color_wheel_parameter_id(parameter: &str) -> ParameterId {
     EffectType::ColorWheel
         .parameter_id(parameter)
@@ -1452,7 +1841,7 @@ fn is_legacy_color_wheel_id(parameter_id: &ParameterId) -> bool {
         .any(|parameter| &legacy_parameter_id(parameter) == parameter_id)
 }
 
-fn stage_a_parameter_id(parameter: &str) -> ParameterId {
+fn three_way_parameter_id(parameter: &str) -> ParameterId {
     color_wheel_parameter_id(parameter)
 }
 
@@ -1462,14 +1851,12 @@ fn stage_a_parameter_id(parameter: &str) -> ParameterId {
 /// * Legacy: any saved subset (0–4 keys) of `offset`/`lift`/`gamma`/`gain` and
 ///   no other key. Missing legacy keys keep the frozen old defaults.
 /// * Three-way Stage A: exactly the 35 v2-exclusive Stage A identities.
-/// * Three-way Stage B: exactly the 50 Stage A+B identities. This Stage A build
-///   recognises that shape so it can fail closed with a Stage B diagnostic;
-///   no Stage B schema exists yet.
+/// * Three-way Stage B: exactly the 50 Stage A+B identities.
 ///
 /// Any duplicate, partial, mixed, stale or unknown key fails with an error
-/// naming the missing/unexpected parameter identities. Classification uses
-/// definition-stable parameter ids, so clip placement namespacing does not
-/// change the answer.
+/// naming the missing/unexpected parameter identities (including the Stage B
+/// keys present in an incomplete bag). Classification uses definition-stable
+/// parameter ids, so clip placement namespacing does not change the answer.
 ///
 /// # Errors
 ///
@@ -1500,38 +1887,53 @@ pub fn color_wheel_dialect(effect: &EffectNode) -> Result<ColorWheelDialect, Str
     if stored.iter().all(|parameter_id| is_legacy_color_wheel_id(parameter_id)) {
         return Ok(ColorWheelDialect::Legacy);
     }
-    let stage_a_ids = THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.map(stage_a_parameter_id);
+    let stage_a_ids = THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.map(three_way_parameter_id);
     let stage_b_ids = THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.map(color_wheel_parameter_id);
-    let mut missing = stage_a_ids
+    let missing_a = stage_a_ids
         .iter()
-        .filter(|id| !stored.contains(id))
+        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let missing_b = stage_b_ids
+        .iter()
+        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut present_b = stored
+        .iter()
+        .filter(|stored_id| stage_b_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
         .map(|id| id.as_str().to_owned())
         .collect::<Vec<_>>();
     let mut unexpected = stored
         .iter()
-        .filter(|id| !stage_a_ids.contains(*id))
+        .filter(|stored_id| {
+            !stage_a_ids.iter().any(|stage_a| stage_a.as_str() == stored_id.as_str())
+                && !stage_b_ids.iter().any(|stage_b| stage_b.as_str() == stored_id.as_str())
+        })
         .map(|id| id.as_str().to_owned())
         .collect::<Vec<_>>();
+    let mut missing = missing_a.iter().chain(missing_b.iter()).cloned().collect::<Vec<_>>();
     missing.sort_unstable();
     unexpected.sort_unstable();
-    if missing.is_empty() && unexpected.is_empty() {
-        return Ok(ColorWheelDialect::ThreeWay);
-    }
-    if missing.is_empty()
-        && stored.len() == THREE_WAY_COLOR_PARAMETER_IDS.len()
-        && stage_b_ids.iter().all(|id| stored.iter().any(|stored_id| **stored_id == *id))
-    {
+    let has_all_a = missing_a.is_empty();
+    let complete_bag_a = has_all_a
+        && stored
+            .iter()
+            .all(|id| stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str()));
+    let complete_bag_b = has_all_a && missing_b.is_empty() && unexpected.is_empty();
+    if complete_bag_b {
         return Ok(ColorWheelDialect::ThreeWayStageB);
     }
-    let stage_b_present = unexpected
-        .iter()
-        .any(|id| stage_b_ids.iter().any(|stage_b| stage_b.as_str() == id.as_str()));
+    if complete_bag_a {
+        return Ok(ColorWheelDialect::ThreeWay);
+    }
+    present_b.sort_unstable();
     Err(format!(
-        "three-way color bag must carry exactly the 35 Stage-A controls; missing: {missing:?}; unexpected: {unexpected:?}{}",
-        if stage_b_present {
-            " (COL-09 Stage B secondary controls are not available in this Stage-A build)"
+        "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}{}",
+        if present_b.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("; Stage-B controls present: {present_b:?}")
         }
     ))
 }
@@ -1553,12 +1955,15 @@ pub fn color_wheel_uses_three_way_dialect(effect: &EffectNode) -> bool {
             .any(|(_, property)| !is_legacy_color_wheel_id(property.descriptor.parameter_id()))
 }
 
-/// Evaluates the 35 Stage A controls of a canonical three-way bag at `time`
-/// and compiles the validated grade for `working_color_space`.
+/// Evaluates the canonical three-way bag at `time` and compiles the validated
+/// grade for `working_color_space`.
 ///
-/// Every stored canonical value is evaluated at the exact authored time and
-/// validated: missing, wrong-typed, non-finite or out-of-range values fail
-/// closed with a parameter-naming error. Legacy bags and Stage B bags are not
+/// A 35-key Stage A bag reads the 35 primary controls and leaves the 15
+/// secondary fields at their neutral defaults. A 50-key Stage A+B bag also
+/// reads the twelve ranges, soften, edge thinning and the invert menu. Every
+/// stored canonical value is evaluated at the exact authored time and
+/// validated: missing, wrong-typed, non-finite, out-of-range and unknown
+/// menu values fail closed with a parameter-naming error. Legacy bags are not
 /// accepted here. This is the single compiler shared by the graph builder and
 /// `prepared` author-state validation, so animated frames and zero-time checks
 /// agree.
@@ -1577,30 +1982,24 @@ pub fn three_way_color_parameters(
     }
     let dialect = color_wheel_dialect(effect)
         .map_err(|reason| ThreeWayColorError::InvalidDialect { reason })?;
-    match dialect {
-        ColorWheelDialect::Legacy => return Err(ThreeWayColorError::WrongDialect),
-        ColorWheelDialect::ThreeWayStageB => {
-            return Err(ThreeWayColorError::StageBUnsupported {
-                parameter: "50-key Stage B bag".to_owned(),
-            });
-        }
-        ColorWheelDialect::ThreeWay => {}
+    if dialect == ColorWheelDialect::Legacy {
+        return Err(ThreeWayColorError::WrongDialect);
     }
     let number = |parameter: &'static str| -> Result<f32, ThreeWayColorError> {
-        match effect.evaluate_parameter(&stage_a_parameter_id(parameter), time) {
+        match effect.evaluate_parameter(&three_way_parameter_id(parameter), time) {
             Some(PropertyValue::Float(value)) => Ok(value),
             Some(_) => Err(ThreeWayColorError::WrongType { parameter }),
             None => Err(ThreeWayColorError::MissingParameter { parameter }),
         }
     };
     let color = |parameter: &'static str| -> Result<[f32; 3], ThreeWayColorError> {
-        match effect.evaluate_parameter(&stage_a_parameter_id(parameter), time) {
+        match effect.evaluate_parameter(&three_way_parameter_id(parameter), time) {
             Some(PropertyValue::Color(Color { r, g, b, .. })) => Ok([r, g, b]),
             Some(_) => Err(ThreeWayColorError::WrongType { parameter }),
             None => Err(ThreeWayColorError::MissingParameter { parameter }),
         }
     };
-    let parameters = ThreeWayColorParameters {
+    let mut parameters = ThreeWayColorParameters {
         black_balance: color("black_balance")?,
         gray_balance: color("gray_balance")?,
         white_balance: color("white_balance")?,
@@ -1638,16 +2037,51 @@ pub fn three_way_color_parameters(
         highlight_saturation: number("highlight_saturation")?,
         ..ThreeWayColorParameters::documented_defaults()
     };
+    if dialect == ColorWheelDialect::ThreeWayStageB {
+        parameters.hue_start_threshold = number("hue_start_threshold")?;
+        parameters.hue_start_softness = number("hue_start_softness")?;
+        parameters.hue_end_threshold = number("hue_end_threshold")?;
+        parameters.hue_end_softness = number("hue_end_softness")?;
+        parameters.saturation_start_threshold = number("saturation_start_threshold")?;
+        parameters.saturation_start_softness = number("saturation_start_softness")?;
+        parameters.saturation_end_threshold = number("saturation_end_threshold")?;
+        parameters.saturation_end_softness = number("saturation_end_softness")?;
+        parameters.luminance_start_threshold = number("luminance_start_threshold")?;
+        parameters.luminance_start_softness = number("luminance_start_softness")?;
+        parameters.luminance_end_threshold = number("luminance_end_threshold")?;
+        parameters.luminance_end_softness = number("luminance_end_softness")?;
+        parameters.soften = number("soften")?;
+        parameters.edge_thinning = number("edge_thinning")?;
+        parameters.invert = match effect.evaluate_parameter(&three_way_parameter_id("invert"), time)
+        {
+            Some(PropertyValue::Enum(value)) => match value.as_str() {
+                "none" => ThreeWayColorInvert::None,
+                "invert_limit_color" => ThreeWayColorInvert::InvertLimitColor,
+                "invert_mask" => ThreeWayColorInvert::InvertMask,
+                other => {
+                    return Err(ThreeWayColorError::InvalidOption {
+                        parameter: "invert",
+                        value: other.to_owned(),
+                    });
+                }
+            },
+            Some(_) => return Err(ThreeWayColorError::WrongType { parameter: "invert" }),
+            None => return Err(ThreeWayColorError::MissingParameter { parameter: "invert" }),
+        };
+    }
     ThreeWayColorGrade::new(parameters, working_color_space)
 }
 
-/// Applies a validated Stage A grade in place to a dense straight RGBA-f32
-/// frame with cooperative checkpointing.
+/// Applies a validated grade in place to a dense straight RGBA-f32 frame with
+/// cooperative checkpointing.
 ///
-/// The pass is full-frame and per-pixel; it allocates no scratch (the Stage B
-/// two-f32-plane budget is not used in Stage A). The checkpoint is polled at
-/// entry, once per 4096-pixel output chunk and once at the end; a checkpoint
-/// failure is returned unchanged.
+/// A neutral secondary tail (including every Stage A bag) or a non-spatial
+/// secondary selection is a single per-pixel pass with zero scratch: the
+/// checkpoint is polled at entry, once per 4096-pixel output chunk and once at
+/// the end. A spatial secondary refine (`round(soften) > 0` or non-zero
+/// `edge_thinning`) allocates two f32 mask planes, polls one checkpoint per
+/// row in every mask pass and one per 4096-pixel output chunk, then the final
+/// checkpoint. A checkpoint failure is returned unchanged.
 ///
 /// `width * height` must fit in `usize`, and `pixels` must hold at least
 /// `width * height` pixels. Extras beyond that count are not read or written.
@@ -1678,10 +2112,18 @@ pub fn apply_three_way_color_rgba_f32_controlled<E>(
             actual: pixels.len(),
         });
     }
-    for chunk in pixels[..pixel_count].chunks_mut(CHECKPOINT_PIXELS) {
-        checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
-        for pixel in chunk {
-            *pixel = grade.apply_pixel(*pixel);
+    let frame = &mut pixels[..pixel_count];
+    let spatial = !grade.is_identity()
+        && !grade.parameters.stage_b_is_neutral()
+        && grade.parameters.secondary_requires_spatial_pass();
+    if spatial {
+        grade.apply_spatial_frame_controlled(frame, width, height, checkpoint)?;
+    } else {
+        for chunk in frame.chunks_mut(CHECKPOINT_PIXELS) {
+            checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
+            for pixel in chunk {
+                *pixel = grade.apply_pixel(*pixel);
+            }
         }
     }
     checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
@@ -2503,7 +2945,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_nonfinite_out_of_range_and_non_neutral_stage_b() {
+    fn validation_rejects_nonfinite_and_out_of_range_for_all_stage_b_controls() {
         for (parameter, mutate) in [
             (
                 "black_balance",
@@ -2558,6 +3000,37 @@ mod tests {
                 p.highlight_balance_angle = 360.01
             }),
             ("highlight_saturation", |p| p.highlight_saturation = -0.01),
+            ("hue_start_threshold", |p| p.hue_start_threshold = 100.01),
+            ("hue_start_softness", |p| p.hue_start_softness = -0.01),
+            ("hue_end_threshold", |p| p.hue_end_threshold = 100.01),
+            ("hue_end_softness", |p| p.hue_end_softness = -0.01),
+            ("saturation_start_threshold", |p| {
+                p.saturation_start_threshold = 100.01
+            }),
+            ("saturation_start_softness", |p| {
+                p.saturation_start_softness = -0.01
+            }),
+            ("saturation_end_threshold", |p| {
+                p.saturation_end_threshold = 100.01
+            }),
+            ("saturation_end_softness", |p| {
+                p.saturation_end_softness = -0.01
+            }),
+            ("luminance_start_threshold", |p| {
+                p.luminance_start_threshold = 100.01
+            }),
+            ("luminance_start_softness", |p| {
+                p.luminance_start_softness = -0.01
+            }),
+            ("luminance_end_threshold", |p| {
+                p.luminance_end_threshold = 100.01
+            }),
+            ("luminance_end_softness", |p| {
+                p.luminance_end_softness = -0.01
+            }),
+            ("soften", |p| p.soften = 50.01),
+            ("edge_thinning", |p| p.edge_thinning = 100.01),
+            ("edge_thinning", |p| p.edge_thinning = -100.01),
         ] {
             expect_out_of_range(parameter, mutate);
         }
@@ -2575,6 +3048,15 @@ mod tests {
             ("highlight_saturation", |p| {
                 p.highlight_saturation = f32::INFINITY
             }),
+            ("hue_start_threshold", |p| p.hue_start_threshold = f32::NAN),
+            ("saturation_end_softness", |p| {
+                p.saturation_end_softness = f32::INFINITY
+            }),
+            ("luminance_start_softness", |p| {
+                p.luminance_start_softness = f32::NEG_INFINITY
+            }),
+            ("soften", |p| p.soften = f32::INFINITY),
+            ("edge_thinning", |p| p.edge_thinning = f32::NAN),
         ] {
             expect_non_finite(parameter, mutate);
         }
@@ -2617,29 +3099,33 @@ mod tests {
         boundaries.highlight_balance_gain = 1.0;
         boundaries.highlight_balance_angle = 360.0;
         boundaries.highlight_saturation = 200.0;
+        boundaries.hue_start_threshold = 0.0;
+        boundaries.hue_start_softness = 100.0;
+        boundaries.hue_end_threshold = 100.0;
+        boundaries.hue_end_softness = 100.0;
+        boundaries.saturation_start_threshold = 0.0;
+        boundaries.saturation_start_softness = 100.0;
+        boundaries.saturation_end_threshold = 100.0;
+        boundaries.saturation_end_softness = 100.0;
+        boundaries.luminance_start_threshold = 0.0;
+        boundaries.luminance_start_softness = 100.0;
+        boundaries.luminance_end_threshold = 100.0;
+        boundaries.luminance_end_softness = 100.0;
+        boundaries.soften = 50.0;
+        boundaries.edge_thinning = -100.0;
+        boundaries.invert = ThreeWayColorInvert::InvertLimitColor;
         let boundary_grade =
             ThreeWayColorGrade::new(boundaries, WS).expect("inclusive endpoints compile");
         assert!(!boundary_grade.is_identity());
-
-        // Stage B values are neutral-only placeholders in Stage A.
-        expect_stage_b("soften", |p| p.soften = 1.0);
-        expect_stage_b("invert", |p| p.invert = ThreeWayColorInvert::InvertMask);
-        expect_stage_b("hue_start_threshold", |p| p.hue_start_threshold = 10.0);
-        expect_stage_b("edge_thinning", |p| p.edge_thinning = -1.0);
-        expect_stage_b("luminance_end_softness", |p| p.luminance_end_softness = 5.0);
-    }
-
-    fn expect_stage_b(label: &str, mutate: impl FnOnce(&mut ThreeWayColorParameters)) {
-        let mut parameters = default_parameters();
-        mutate(&mut parameters);
-        match ThreeWayColorGrade::new(parameters, WS) {
-            Err(ThreeWayColorError::StageBUnsupported { parameter }) => {
-                assert!(
-                    parameter.contains(label) || parameter.contains("Stage B"),
-                    "Stage B diagnostic for {label}: {parameter}"
-                );
-            }
-            other => panic!("expected StageBUnsupported for {label}, got {other:?}"),
+        // All three invert menu values are accepted; the enum is exhaustive.
+        for invert in [
+            ThreeWayColorInvert::None,
+            ThreeWayColorInvert::InvertLimitColor,
+            ThreeWayColorInvert::InvertMask,
+        ] {
+            let mut parameters = default_parameters();
+            parameters.invert = invert;
+            ThreeWayColorGrade::new(parameters, WS).expect("valid invert option");
         }
     }
 
@@ -2656,6 +3142,12 @@ mod tests {
         parameters.shadow_hue_angle = -0.0;
         parameters.midtone_balance_angle = -0.0;
         parameters.highlight_balance_magnitude = 0.0;
+        parameters.hue_start_threshold = -0.0;
+        parameters.hue_end_softness = -0.0;
+        parameters.saturation_start_softness = -0.0;
+        parameters.luminance_start_threshold = -0.0;
+        parameters.soften = -0.0;
+        parameters.edge_thinning = -0.0;
         let grade = ThreeWayColorGrade::new(parameters, WS).expect("negative zero compiles");
         let stored = grade.parameters();
         assert_eq!(stored.black_balance[0].to_bits(), 0.0_f32.to_bits());
@@ -2663,6 +3155,18 @@ mod tests {
         assert_eq!(stored.master_balance_angle.to_bits(), 0.0_f32.to_bits());
         assert_eq!(stored.input_black_picker[0].to_bits(), 0.0_f32.to_bits());
         assert_eq!(stored.output_black_level.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(stored.hue_start_threshold.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(stored.hue_end_softness.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            stored.saturation_start_softness.to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            stored.luminance_start_threshold.to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(stored.soften.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(stored.edge_thinning.to_bits(), 0.0_f32.to_bits());
         let default = grade_with(|_| {});
         assert_eq!(hash_bytes(&grade), hash_bytes(&default));
         assert_eq!(grade.semantic_fingerprint(), default.semantic_fingerprint());
@@ -2670,14 +3174,14 @@ mod tests {
     }
 
     #[test]
-    fn hash_state_and_fingerprint_cover_all_35_controls_working_space_and_inert_fields() {
+    fn hash_state_and_fingerprint_cover_all_50_controls_working_space_and_inert_fields() {
         let base = grade_with(|_| {});
         let base_hash = hash_bytes(&base);
         let base_fingerprint = base.semantic_fingerprint();
         assert_ne!(base_fingerprint, [0_u8; 32]);
         assert_eq!(base.semantic_fingerprint(), base_fingerprint);
 
-        let mutations: [ControlMutation; 35] = [
+        let mutations: [ControlMutation; 50] = [
             ("black_balance", |p| p.black_balance = [0.1, 0.05, 0.02]),
             ("gray_balance", |p| p.gray_balance = [0.3, 0.35, 0.4]),
             ("white_balance", |p| p.white_balance = [0.95, 0.9, 0.85]),
@@ -2731,10 +3235,39 @@ mod tests {
                 p.highlight_balance_angle = 90.0
             }),
             ("highlight_saturation", |p| p.highlight_saturation = 120.0),
+            ("hue_start_threshold", |p| p.hue_start_threshold = 10.0),
+            ("hue_start_softness", |p| p.hue_start_softness = 5.0),
+            ("hue_end_threshold", |p| p.hue_end_threshold = 80.0),
+            ("hue_end_softness", |p| p.hue_end_softness = 5.0),
+            ("saturation_start_threshold", |p| {
+                p.saturation_start_threshold = 10.0
+            }),
+            ("saturation_start_softness", |p| {
+                p.saturation_start_softness = 5.0
+            }),
+            ("saturation_end_threshold", |p| {
+                p.saturation_end_threshold = 80.0
+            }),
+            ("saturation_end_softness", |p| {
+                p.saturation_end_softness = 5.0
+            }),
+            ("luminance_start_threshold", |p| {
+                p.luminance_start_threshold = 10.0
+            }),
+            ("luminance_start_softness", |p| {
+                p.luminance_start_softness = 5.0
+            }),
+            ("luminance_end_threshold", |p| {
+                p.luminance_end_threshold = 80.0
+            }),
+            ("luminance_end_softness", |p| p.luminance_end_softness = 5.0),
+            ("soften", |p| p.soften = 1.0),
+            ("edge_thinning", |p| p.edge_thinning = 10.0),
+            ("invert", |p| p.invert = ThreeWayColorInvert::InvertMask),
         ];
         assert_eq!(
             mutations.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-            THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS
+            THREE_WAY_COLOR_PARAMETER_IDS.to_vec()
         );
         let mut observed = vec![base_fingerprint];
         for (name, mutate) in mutations {
@@ -2754,6 +3287,17 @@ mod tests {
                 "{name} fingerprint must be distinct"
             );
             observed.push(fingerprint);
+            if THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.contains(&name) {
+                assert!(
+                    grade.is_identity(),
+                    "secondary-only mutation {name} must not defeat elision"
+                );
+                assert_eq!(
+                    grade.apply_pixel([0.2, 0.4, 0.8, 1.0]),
+                    [0.2, 0.4, 0.8, 1.0],
+                    "secondary-only mutation {name} is pixel-inert without a primary"
+                );
+            }
         }
 
         // Working-space luminance coefficients are part of the hash/fingerprint.
@@ -2796,8 +3340,975 @@ mod tests {
             assert!(!grade.is_identity());
             assert_ne!(hash_bytes(&grade), base_hash);
         }
-        // Stage B neutral defaults are constant and non-neutral values cannot
-        // reach a grade at all (validation rejects them above).
+        // The 35-key Stage A bag compiles to exactly the documented 50-field
+        // defaults, so it shares the hash, fingerprint and pixels with an
+        // explicit 50-key default bag. (The bag-level round trip lives in the
+        // integration tests.)
+        let stage_a_defaults = ThreeWayColorParameters::documented_defaults();
+        assert!(stage_a_defaults.stage_b_is_neutral());
+        let stage_a_grade = ThreeWayColorGrade::new(stage_a_defaults, WS).expect("defaults");
+        assert_eq!(hash_bytes(&stage_a_grade), base_hash);
+        assert_eq!(stage_a_grade.semantic_fingerprint(), base_fingerprint);
+    }
+
+    fn mask_for(
+        grade: &ThreeWayColorGrade,
+        pixels: &[[f32; 4]],
+        width: usize,
+        height: usize,
+    ) -> Vec<f32> {
+        grade
+            .build_effective_secondary_mask(pixels, width, height, &mut || Ok::<(), ()>(()))
+            .expect("mask build")
+    }
+
+    fn run_grade(
+        grade: &ThreeWayColorGrade,
+        pixels: &[[f32; 4]],
+        width: usize,
+        height: usize,
+    ) -> Vec<[f32; 4]> {
+        let mut output = pixels.to_vec();
+        apply_three_way_color_rgba_f32_controlled(&mut output, width, height, grade, &mut || {
+            Ok::<(), ()>(())
+        })
+        .expect("direct controlled grade");
+        output
+    }
+
+    fn assert_mask_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= tolerance,
+                "mask[{index}]: expected {want}, got {got} (tolerance {tolerance})"
+            );
+        }
+    }
+
+    const RED: [f32; 4] = [0.9, 0.1, 0.1, 1.0];
+    const GREEN: [f32; 4] = [0.1, 0.8, 0.1, 1.0];
+    const BLUE: [f32; 4] = [0.1, 0.2, 0.9, 1.0];
+
+    #[test]
+    fn secondary_hue_arc_wraps_softens_clamps_and_matches_worked_values() {
+        let defaults = grade_with(|_| {});
+        for hue in [0.0, 0.1, 0.25, 0.333, 0.5, 0.75, 0.99] {
+            assert_eq!(defaults.secondary_hue_matte(hue), 1.0, "default hue {hue}");
+        }
+
+        // A full circle remains a full pass even with both softnesses set.
+        let full = grade_with(|p| {
+            p.hue_start_softness = 25.0;
+            p.hue_end_softness = 25.0;
+        });
+        for hue in [0.0, 0.1, 0.5, 0.99] {
+            assert_eq!(full.secondary_hue_matte(hue), 1.0);
+        }
+
+        // Hard arc [0.25, 0.50]: both endpoints and the interior are included.
+        let arc = grade_with(|p| {
+            p.hue_start_threshold = 25.0;
+            p.hue_end_threshold = 50.0;
+        });
+        for hue in [0.25, 0.3, 0.49, 0.5] {
+            assert_eq!(arc.secondary_hue_matte(hue), 1.0, "arc includes {hue}");
+        }
+        for hue in [0.0, 0.24, 0.51, 0.75, 0.99] {
+            assert_eq!(arc.secondary_hue_matte(hue), 0.0, "arc excludes {hue}");
+        }
+
+        // Wrap arc 80% -> 20% has length 40%: it covers [0.8, 1) and [0, 0.2].
+        let wrap = grade_with(|p| {
+            p.hue_start_threshold = 80.0;
+            p.hue_end_threshold = 20.0;
+        });
+        for hue in [0.0, 0.1, 0.2, 0.8, 0.9, 0.999] {
+            assert_eq!(
+                wrap.secondary_hue_matte(hue),
+                1.0,
+                "wrapped arc includes {hue}"
+            );
+        }
+        for hue in [0.201, 0.3, 0.5, 0.79, 0.799] {
+            assert_eq!(
+                wrap.secondary_hue_matte(hue),
+                0.0,
+                "wrapped arc excludes {hue}"
+            );
+        }
+
+        // Both exterior boundaries feather outwards: start 0.20 (softness 0.05)
+        // and end 0.40 (softness 0.10).
+        let feather = grade_with(|p| {
+            p.hue_start_threshold = 20.0;
+            p.hue_end_threshold = 40.0;
+            p.hue_start_softness = 5.0;
+            p.hue_end_softness = 10.0;
+        });
+        assert_eq!(feather.secondary_hue_matte(0.35), 1.0);
+        close(feather.secondary_hue_matte(0.45), 0.5, 1.0e-6);
+        assert_eq!(feather.secondary_hue_matte(0.65), 0.0);
+        // Below start: hue 0.18 -> u = wrap(0.18 - 0.20) = 0.98; t = (0.98 - 0.95)/0.05
+        // = 0.6 -> smoothstep = 0.648.
+        close(feather.secondary_hue_matte(0.18), 0.648, 1.0e-5);
+        assert_eq!(feather.secondary_hue_matte(0.555), 0.0);
+
+        // Overlapping feathers combine with max. Arc 0.10..0.30 length 0.20,
+        // gap 0.80, both softnesses 0.60 (min(0.60, gap) = 0.60).
+        let overlap = grade_with(|p| {
+            p.hue_start_threshold = 10.0;
+            p.hue_end_threshold = 30.0;
+            p.hue_start_softness = 60.0;
+            p.hue_end_softness = 60.0;
+        });
+        // u = 0.50: end = 1 - smoothstep(0.2, 0.8, 0.5) = 0.5; start =
+        // smoothstep(0.4, 1, 0.5) = 0.0741; max = 0.5.
+        close(overlap.secondary_hue_matte(0.6), 0.5, 1.0e-5);
+        // u = 0.70: end = 0.0741, start = 0.5; max = 0.5.
+        close(overlap.secondary_hue_matte(0.8), 0.5, 1.0e-5);
+
+        // Softness is clamped to the gap: arc 0.0..0.90 length 0.90, gap 0.10,
+        // both softnesses 0.50 become 0.10. At u = 0.95 both contribute 0.5.
+        let clamped = grade_with(|p| {
+            p.hue_end_threshold = 90.0;
+            p.hue_start_softness = 50.0;
+            p.hue_end_softness = 50.0;
+        });
+        close(clamped.secondary_hue_matte(0.95), 0.5, 1.0e-5);
+
+        // A zero-length arc selects one hard hue; s=1.0 with e=0.0 is the same
+        // point at hue 0 after wrapping.
+        let point = grade_with(|p| {
+            p.hue_start_threshold = 25.0;
+            p.hue_end_threshold = 25.0;
+        });
+        assert_eq!(point.secondary_hue_matte(0.25), 1.0);
+        assert_eq!(point.secondary_hue_matte(0.2501), 0.0);
+        let wrap_point = grade_with(|p| {
+            p.hue_start_threshold = 100.0;
+            p.hue_end_threshold = 0.0;
+        });
+        assert_eq!(wrap_point.secondary_hue_matte(0.0), 1.0);
+        assert_eq!(wrap_point.secondary_hue_matte(0.5), 0.0);
+    }
+
+    #[test]
+    fn secondary_saturation_and_luminance_ranges_swap_softness_and_are_inclusive() {
+        let defaults = grade_with(|_| {});
+        for value in [0.0, 0.25, 0.5, 1.0] {
+            assert_eq!(
+                defaults.secondary_level_matte(value, 0.0, 0.0, 100.0, 0.0),
+                1.0,
+                "default range passes {value}"
+            );
+        }
+
+        // Start 30 (softness 10), end 80 (softness 20).
+        let range = |value| defaults.secondary_level_matte(value, 30.0, 10.0, 80.0, 20.0);
+        assert_eq!(range(0.2), 0.0);
+        close(range(0.25), 0.5, 1.0e-6);
+        assert_eq!(range(0.3), 1.0);
+        assert_eq!(range(0.5), 1.0);
+        assert_eq!(range(0.8), 1.0);
+        close(range(0.9), 0.5, 1.0e-6);
+        assert_eq!(range(1.0), 0.0);
+        assert_eq!(range(1.2), 0.0);
+
+        // Start > end: thresholds and softness swap as a pair. Here the low
+        // end is 30 with the END softness (5) and the high end is 80 with the
+        // START softness (20).
+        let swapped = |value| defaults.secondary_level_matte(value, 80.0, 20.0, 30.0, 5.0);
+        // low softness 0.05 around 0.30: value 0.27 -> t = 0.4 -> 0.352.
+        close(swapped(0.27), 0.352, 1.0e-6);
+        assert_eq!(swapped(0.3), 1.0);
+        assert_eq!(swapped(0.5), 1.0);
+        assert_eq!(swapped(0.8), 1.0);
+        // high softness 0.20 around 0.80: value 0.85 -> t = 0.25 -> 0.15625 -> 0.84375.
+        close(swapped(0.85), 0.84375, 1.0e-6);
+        assert_eq!(swapped(1.0), 0.0);
+        // Using the unswapped pair would give a different value here: at 0.85
+        // with start-softness 0.20 the high side would be 1 - smoothstep(0.80,0.90,0.85) = 0.5.
+        assert!((swapped(0.85) - 0.5).abs() > 0.2);
+
+        // Equal hard thresholds select exactly that value and exclude the
+        // immediate neighbours; feathered equal thresholds fade both ways.
+        let hard_point = |value| defaults.secondary_level_matte(value, 50.0, 0.0, 50.0, 0.0);
+        assert_eq!(hard_point(0.5), 1.0);
+        assert_eq!(hard_point(0.499), 0.0);
+        assert_eq!(hard_point(0.501), 0.0);
+        let soft_point = |value| defaults.secondary_level_matte(value, 50.0, 10.0, 50.0, 10.0);
+        close(soft_point(0.45), 0.5, 1.0e-6);
+        assert_eq!(soft_point(0.5), 1.0);
+        close(soft_point(0.55), 0.5, 1.0e-6);
+
+        // Endpoint softness extends outside [0, 1] naturally.
+        close(
+            defaults.secondary_level_matte(-0.1, 0.0, 20.0, 100.0, 0.0),
+            0.5,
+            1.0e-6,
+        );
+        close(
+            defaults.secondary_level_matte(1.1, 0.0, 0.0, 100.0, 20.0),
+            0.5,
+            1.0e-6,
+        );
+        assert_eq!(
+            defaults.secondary_level_matte(0.0, 0.0, 20.0, 100.0, 20.0),
+            1.0
+        );
+        assert_eq!(
+            defaults.secondary_level_matte(1.0, 0.0, 20.0, 100.0, 20.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn secondary_raw_matte_uses_positive_half_axis_hue_saturation_and_tone_map() {
+        // Hue arc [0.30, 0.40) selects green only.
+        let hue_arc = grade_with(|p| {
+            p.hue_start_threshold = 30.0;
+            p.hue_end_threshold = 40.0;
+        });
+        assert_eq!(hue_arc.raw_secondary_matte([0.1, 0.8, 0.1]), 1.0);
+        assert_eq!(hue_arc.raw_secondary_matte([0.8, 0.1, 0.1]), 0.0);
+        assert_eq!(hue_arc.raw_secondary_matte([0.5, 0.5, 0.5]), 0.0);
+        assert_eq!(hue_arc.raw_secondary_matte([0.1, 0.7, 0.8]), 0.0);
+
+        // Saturation = chroma / max(positive); start 50 stops low-saturation
+        // colours but passes the saturated green.
+        let sat_high = grade_with(|p| p.saturation_start_threshold = 50.0);
+        assert_eq!(sat_high.raw_secondary_matte([0.1, 0.8, 0.1]), 1.0);
+        assert_eq!(sat_high.raw_secondary_matte([0.4, 0.5, 0.45]), 0.0);
+        assert_eq!(sat_high.raw_secondary_matte([0.0, 0.0, 0.0]), 0.0);
+
+        // Saturation end 50 passes low-saturation colour, excludes high.
+        let sat_low = grade_with(|p| p.saturation_end_threshold = 50.0);
+        assert_eq!(sat_low.raw_secondary_matte([0.4, 0.5, 0.45]), 1.0);
+        assert_eq!(sat_low.raw_secondary_matte([0.1, 0.8, 0.1]), 0.0);
+
+        // Luminance = Yp / (1 + Yp): neutral 1.0 maps to 0.5, 2.0 to 2/3.
+        let lum_high = grade_with(|p| p.luminance_start_threshold = 50.0);
+        assert_eq!(lum_high.raw_secondary_matte([1.0, 1.0, 1.0]), 1.0);
+        assert_eq!(lum_high.raw_secondary_matte([0.9, 0.9, 0.9]), 0.0);
+        assert_eq!(lum_high.raw_secondary_matte([2.0, 2.0, 2.0]), 1.0);
+        let lum_low = grade_with(|p| p.luminance_end_threshold = 50.0);
+        assert_eq!(lum_low.raw_secondary_matte([0.9, 0.9, 0.9]), 1.0);
+        assert_eq!(lum_low.raw_secondary_matte([1.0, 1.0, 1.0]), 1.0);
+        assert_eq!(lum_low.raw_secondary_matte([2.0, 2.0, 2.0]), 0.0);
+
+        // Positive half axis: negative channels clamp to zero before hue,
+        // saturation and luminance are derived. Without max(0) the hue of the
+        // first sample would be 0.372 (outside the 30..40 arc) and the
+        // saturation would be 1.3/0.8 > 1.
+        let positive = grade_with(|p| {
+            p.hue_start_threshold = 30.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 90.0;
+            p.luminance_start_threshold = 30.0;
+        });
+        assert_eq!(positive.raw_secondary_matte([-0.5, 0.8, -0.2]), 1.0);
+        // All-negative sample maps to p = 0, where saturation and luminance
+        // are zero by their epsilon guards.
+        let dark = grade_with(|p| {
+            p.saturation_start_threshold = 1.0;
+            p.luminance_start_threshold = 1.0;
+        });
+        assert_eq!(dark.raw_secondary_matte([-1.0, -2.0, -3.0]), 0.0);
+
+        // Hue reports 0 when chroma <= 1e-6. A near-grey sample therefore
+        // matches a hue arc around red and misses one around green.
+        let near_grey = [0.5, 0.5 + 5.0e-7, 0.5];
+        let around_red = grade_with(|p| {
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 30.0;
+        });
+        let around_green = grade_with(|p| {
+            p.hue_start_threshold = 30.0;
+            p.hue_end_threshold = 40.0;
+        });
+        assert_eq!(around_red.raw_secondary_matte(near_grey), 1.0);
+        assert_eq!(around_green.raw_secondary_matte(near_grey), 0.0);
+
+        // Product: all three ranges must pass.
+        let product = grade_with(|p| {
+            p.hue_start_threshold = 30.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 50.0;
+            p.luminance_start_threshold = 30.0;
+        });
+        assert_eq!(product.raw_secondary_matte([0.1, 0.8, 0.1]), 1.0);
+        assert_eq!(product.raw_secondary_matte([0.1, 0.3, 0.1]), 0.0); // lum too low
+        assert_eq!(product.raw_secondary_matte([0.8, 0.1, 0.1]), 0.0); // hue
+    }
+
+    #[test]
+    fn secondary_soften_is_an_eligible_weighted_separable_clamped_box_blur() {
+        // Hard selection of red (hue 0), with saturation >= 1% to exclude greys.
+        let select_red = |mutate: &mut ThreeWayColorParameters| {
+            mutate.master_saturation = 0.0;
+            mutate.hue_start_threshold = 0.0;
+            mutate.hue_end_threshold = 10.0;
+            mutate.saturation_start_threshold = 1.0;
+        };
+
+        // 1D row: raw [1, 0, 0, 1, 0], radius 1; boundary-clamped windows.
+        let row = [RED, GREEN, GREEN, RED, GREEN];
+        let soft5 = grade_with(|p| {
+            select_red(p);
+            p.soften = 1.0;
+        });
+        assert_mask_close(
+            &mask_for(&soft5, &row, 5, 1),
+            &[2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+            2.0e-6,
+        );
+
+        // 2D 2x2 frame: raw [1,0,0,0]; horizontal + vertical clamped windows.
+        let square = [RED, GREEN, GREEN, GREEN];
+        assert_mask_close(
+            &mask_for(&soft5, &square, 2, 2),
+            &[4.0 / 9.0, 2.0 / 9.0, 2.0 / 9.0, 1.0 / 9.0],
+            2.0e-6,
+        );
+
+        // Ineligible neighbours carry weight zero and are not counted:
+        // [red(eligible), green(alpha 0), blue(eligible)] with arc [0, 40]
+        // (red and green raw = 1, blue raw = 0), radius 1. The eligible red
+        // output averages only its two clamped red samples -> 1.0, not 2/3.
+        let eligible = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 1.0;
+        });
+        let hole = [RED, [0.1, 0.8, 0.1, 0.0], BLUE];
+        assert_eq!(mask_for(&eligible, &hole, 3, 1), vec![1.0, 0.5, 0.0]);
+
+        // No eligible sample anywhere: every window falls back to its centre
+        // raw value. Raw is [red 1, green 1, blue 0] for arc [0, 40].
+        let all_ineligible = [
+            [0.9, 0.1, 0.1, 0.0],
+            [0.1, 0.8, 0.1, 0.0],
+            [0.1, 0.2, 0.9, 0.0],
+        ];
+        let soft2 = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 2.0;
+        });
+        assert_eq!(mask_for(&soft2, &all_ineligible, 3, 1), vec![1.0, 1.0, 0.0]);
+
+        // soften rounds to whole pixels: 0.4 -> radius 0 (raw unchanged),
+        // 0.6 -> radius 1.
+        let raw_arc = [RED, GREEN, BLUE];
+        let round0 = grade_with(|p| {
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 0.4;
+        });
+        assert_eq!(mask_for(&round0, &raw_arc, 3, 1), vec![1.0, 1.0, 0.0]);
+        let round1 = grade_with(|p| {
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 0.6;
+        });
+        assert_mask_close(
+            &mask_for(&round1, &raw_arc, 3, 1),
+            &[1.0, 2.0 / 3.0, 1.0 / 3.0],
+            2.0e-6,
+        );
+        assert_eq!(round0.parameters().soften_radius(), 0);
+        assert_eq!(round1.parameters().soften_radius(), 1);
+
+        // Maximum radius 50 stays finite and bounded on a larger frame.
+        let soft50 = grade_with(|p| {
+            select_red(p);
+            p.soften = 50.0;
+        });
+        let larger: Vec<[f32; 4]> =
+            (0..12).map(|index| if index % 3 == 0 { RED } else { GREEN }).collect();
+        let mask = mask_for(&soft50, &larger, 4, 3);
+        assert_eq!(mask.len(), 12);
+        assert!(
+            mask.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+            "maximum radius mask stays bounded: {mask:?}"
+        );
+    }
+
+    #[test]
+    fn secondary_edge_thinning_is_eligible_weighted_clamped_unsharp_with_fixed_order() {
+        let all_eligible = [[0.2_f32, 0.4, 0.6, 1.0]; 9];
+        let mut destination = [0.0_f32; 9];
+        let uniform = [0.5_f32; 9];
+        edge_thin(
+            &uniform,
+            &mut destination,
+            &all_eligible,
+            3,
+            3,
+            0.5,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("uniform edge pass");
+        assert_eq!(destination, uniform, "uniform mask is a fixed point");
+
+        // Isolated 0.5 at the centre: mean3x3 = 0.5/9, k=0.5 -> 0.7222.
+        let mut isolated = [0.0_f32; 9];
+        isolated[4] = 0.5;
+        edge_thin(
+            &isolated,
+            &mut destination,
+            &all_eligible,
+            3,
+            3,
+            0.5,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("isolated edge pass");
+        close(destination[4], 0.5 + 0.5 * (0.5 - 0.5 / 9.0), 2.0e-6);
+        assert_eq!(destination[0], 0.0, "clamp zero side at the corner");
+
+        // k = +1 raises contrast; clamps at both ends.
+        let mut peak = [0.0_f32; 9];
+        peak[4] = 1.0;
+        edge_thin(
+            &peak,
+            &mut destination,
+            &all_eligible,
+            3,
+            3,
+            1.0,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("clamped high pass");
+        assert_eq!(destination[4], 1.0, "unsharp overshoot clamps to 1");
+        let mut trough = [1.0_f32; 9];
+        trough[4] = 0.0;
+        edge_thin(
+            &trough,
+            &mut destination,
+            &all_eligible,
+            3,
+            3,
+            1.0,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("clamped low pass");
+        assert_eq!(destination[4], 0.0, "unsharp undershoot clamps to 0");
+
+        // Eligibility-weighted 3x3 mean: corners ineligible; centre 0.6 and
+        // the four edges 0.9 -> mean = 4.2/5 = 0.84, k=0.5 -> 0.48 (an
+        // unweighted mean 0.8 would give 0.5).
+        let mut mixed_pixels = [[0.2_f32, 0.4, 0.6, 1.0]; 9];
+        for corner in [0_usize, 2, 6, 8] {
+            mixed_pixels[corner][3] = 0.0;
+        }
+        let source = [0.9, 0.9, 0.9, 0.9, 0.6, 0.9, 0.9, 0.9, 0.9];
+        edge_thin(
+            &source,
+            &mut destination,
+            &mixed_pixels,
+            3,
+            3,
+            0.5,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("weighted edge pass");
+        close(destination[4], 0.48, 2.0e-6);
+
+        // No eligible pixel in the window: centre fallback (identity).
+        let none_eligible = [[0.2_f32, 0.4, 0.6, 0.0]; 9];
+        edge_thin(
+            &source,
+            &mut destination,
+            &none_eligible,
+            3,
+            3,
+            0.5,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("no-eligible edge pass");
+        assert_eq!(destination, source);
+
+        // Clamped 2x2 boundary: source [0.5, 0, 0, 0], k=1 -> corner mean = 2/9.
+        let square_pixels = [[0.2_f32, 0.4, 0.6, 1.0]; 4];
+        edge_thin(
+            &[0.5, 0.0, 0.0, 0.0],
+            &mut destination[..4],
+            &square_pixels,
+            2,
+            2,
+            1.0,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("clamped boundary edge pass");
+        close(destination[0], 7.0 / 9.0, 2.0e-6);
+
+        // Fixed order refine(m) = edge_thinning(soften(m)). Compute the
+        // soften-only mask, then run the documented edge step manually and
+        // require the combined grade mask to match bit-for-bit. The opposite
+        // order (edge then blur) differs.
+        let row = [RED, GREEN, GREEN, RED, GREEN];
+        let soften_only = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 10.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 1.0;
+        });
+        let raw_only = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 10.0;
+            p.saturation_start_threshold = 1.0;
+        });
+        let both = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 10.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 1.0;
+            p.edge_thinning = 100.0;
+        });
+        let softened = mask_for(&soften_only, &row, 5, 1);
+        let mut expected = vec![0.0_f32; 5];
+        edge_thin(&softened, &mut expected, &row, 5, 1, 1.0, &mut || {
+            Ok::<(), ()>(())
+        })
+        .expect("manual edge reference");
+        let combined = mask_for(&both, &row, 5, 1);
+        assert_eq!(
+            combined, expected,
+            "refine order is soften then edge_thinning"
+        );
+        assert_ne!(combined, softened);
+        assert_mask_close(
+            &combined,
+            &[7.0 / 9.0, 2.0 / 9.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+            2.0e-6,
+        );
+        // Opposite order: edge the raw mask first, then box blur it.
+        let raw = mask_for(&raw_only, &row, 5, 1);
+        let mut edge_first = vec![0.0_f32; 5];
+        edge_thin(&raw, &mut edge_first, &row, 5, 1, 1.0, &mut || {
+            Ok::<(), ()>(())
+        })
+        .expect("edge-first reference");
+        let mut scratch = vec![0.0_f32; 5];
+        box_blur_axis(&edge_first, &mut scratch, &row, 5, 1, 1, true, &mut || {
+            Ok::<(), ()>(())
+        })
+        .expect("edge-first blur");
+        let mut edge_first_blurred = vec![0.0_f32; 5];
+        box_blur_axis(
+            &scratch,
+            &mut edge_first_blurred,
+            &row,
+            5,
+            1,
+            1,
+            false,
+            &mut || Ok::<(), ()>(()),
+        )
+        .expect("edge-first blur vertical");
+        assert_ne!(combined, edge_first_blurred, "order matters");
+
+        // Edge-only on a non-uniform raw ramp (hue end 30, feather 20).
+        let ramp = [
+            RED,
+            [0.8, 0.7, 0.1, 1.0],
+            [0.8, 1.2, 0.2, 1.0],
+            GREEN,
+            BLUE,
+            [0.1, 0.7, 0.8, 1.0],
+            [0.8, 0.1, 0.7, 1.0],
+            [0.4, 0.5, 0.45, 1.0],
+            [0.3, 0.5, 0.35, 1.0],
+            [0.2, 0.5, 0.3, 1.0],
+            [0.8, 0.8, 0.8, 1.0],
+        ];
+        let edge_only = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_end_threshold = 30.0;
+            p.hue_end_softness = 20.0;
+            p.edge_thinning = 100.0;
+        });
+        let edge_mask = mask_for(&edge_only, &ramp, 11, 1);
+        assert_mask_close(
+            &edge_mask,
+            &[
+                1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.3990644, 0.8196069, 0.4104532, 1.0,
+            ],
+            2.0e-5,
+        );
+    }
+
+    #[test]
+    fn secondary_refine_invert_modes_and_final_blend_match_the_written_contract() {
+        // The same deterministic 40-pixel row used by the delivery probe:
+        // varied hue, saturation and luminance so the refined mask is far from
+        // a hard 0/1 step and floating-point ordering shows up.
+        let frame: Vec<[f32; 4]> = (0..40)
+            .map(|index| {
+                let x = index % 8;
+                let y = index / 8;
+                let r = 0.05 + 0.85 * ((x * 7 + y * 3) % 11) as f32 / 10.0;
+                let g = 0.05 + 0.85 * ((x * 5 + y * 7 + 2) % 13) as f32 / 12.0;
+                let b = 0.05 + 0.85 * ((x * 3 + y * 11 + 5) % 9) as f32 / 8.0;
+                [r, g, b, 1.0]
+            })
+            .collect();
+        let secondary = |p: &mut ThreeWayColorParameters, invert: ThreeWayColorInvert| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 10.0;
+            p.hue_end_threshold = 45.0;
+            p.hue_start_softness = 10.0;
+            p.hue_end_softness = 20.0;
+            p.saturation_start_threshold = 10.0;
+            p.saturation_end_threshold = 85.0;
+            p.saturation_start_softness = 15.0;
+            p.luminance_end_threshold = 90.0;
+            p.luminance_start_softness = 10.0;
+            p.soften = 2.0;
+            p.edge_thinning = 60.0;
+            p.invert = invert;
+        };
+        let none_grade = grade_with(|p| secondary(p, ThreeWayColorInvert::None));
+        let limit_grade = grade_with(|p| secondary(p, ThreeWayColorInvert::InvertLimitColor));
+        let mask_grade = grade_with(|p| secondary(p, ThreeWayColorInvert::InvertMask));
+        let raw_none = mask_for(&none_grade, &frame, 40, 1);
+        let refined_limit = mask_for(&limit_grade, &frame, 40, 1);
+        let refined_mask = mask_for(&mask_grade, &frame, 40, 1);
+
+        // invert_mask is exactly 1 - refine(m_raw).
+        for index in 0..40 {
+            assert_eq!(
+                refined_mask[index].to_bits(),
+                (1.0 - raw_none[index]).to_bits(),
+                "invert_mask is 1 - refine(m_raw) at {index}"
+            );
+        }
+        // invert_limit_color is refine(1 - m_raw): algebraically the same
+        // complement for this symmetric refine, so it agrees within f32
+        // rounding and differs in bit order on the crafted frame.
+        assert_mask_close(&refined_limit, &refined_mask, 1.0e-5);
+        assert!(
+            refined_limit
+                .iter()
+                .zip(refined_mask.iter())
+                .any(|(limit, mask)| limit.to_bits() != mask.to_bits()),
+            "invert_limit_color vs invert_mask must be bit-distinct under this refine"
+        );
+
+        // Final blend: x0 + m*(corrected - x0), with exact x0 at 0 and exact
+        // corrected at 1. `full` is the same primary pipeline with neutral
+        // secondary, so its apply_rgb output is the corrected colour.
+        let primary_only = grade_with(|p| p.master_saturation = 0.0);
+        let output_none = run_grade(&none_grade, &frame, 40, 1);
+        for (index, (source, got)) in frame.iter().zip(output_none.iter()).enumerate() {
+            let x0 = [source[0], source[1], source[2]];
+            let corrected = primary_only.apply_rgb(x0);
+            let m = raw_none[index];
+            let expected = if m == 0.0 {
+                x0
+            } else if m == 1.0 {
+                corrected
+            } else {
+                [
+                    x0[0] + m * (corrected[0] - x0[0]),
+                    x0[1] + m * (corrected[1] - x0[1]),
+                    x0[2] + m * (corrected[2] - x0[2]),
+                ]
+            };
+            assert_eq!(
+                got[..3].iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                "final blend at {index} with mask {m}"
+            );
+            assert_eq!(got[3].to_bits(), source[3].to_bits());
+        }
+
+        // No refine: both invert modes collapse to 1 - m_raw and are equal
+        // bit-for-bit; `none` differs because it keeps the selection.
+        let mut outputs = Vec::new();
+        for invert in [
+            ThreeWayColorInvert::None,
+            ThreeWayColorInvert::InvertLimitColor,
+            ThreeWayColorInvert::InvertMask,
+        ] {
+            let grade = grade_with(|p| {
+                p.master_saturation = 0.0;
+                p.hue_start_threshold = 10.0;
+                p.hue_end_threshold = 45.0;
+                p.invert = invert;
+            });
+            outputs.push(run_grade(&grade, &frame[..8], 8, 1));
+        }
+        assert_eq!(
+            outputs[1].iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+            outputs[2].iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+            "without refine the two invert modes are numerically identical"
+        );
+        assert_ne!(
+            outputs[0].iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+            outputs[1].iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>()
+        );
+
+        // Default ranges (m_raw = 1): none gives the corrected pixel exactly;
+        // both invert modes give the original pixel exactly, including -0.0
+        // bits, because blend_secondary takes the exact endpoints.
+        let endpoint_pixels = [[-0.0_f32, 0.5, 0.0, 1.0], [0.9, 0.1, 0.1, 1.0]];
+        let none_default = grade_with(|p| p.master_saturation = 0.0);
+        let out = run_grade(&none_default, &endpoint_pixels, 2, 1);
+        for (source, got) in endpoint_pixels.iter().zip(out.iter()) {
+            let corrected = none_default.apply_rgb([source[0], source[1], source[2]]);
+            assert_eq!(
+                got[..3].iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                corrected.iter().map(|c| c.to_bits()).collect::<Vec<_>>()
+            );
+        }
+        for invert in [
+            ThreeWayColorInvert::InvertLimitColor,
+            ThreeWayColorInvert::InvertMask,
+        ] {
+            let inverted = grade_with(|p| {
+                p.master_saturation = 0.0;
+                p.invert = invert;
+            });
+            let out = run_grade(&inverted, &endpoint_pixels, 2, 1);
+            for (source, got) in endpoint_pixels.iter().zip(out.iter()) {
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    source.map(f32::to_bits),
+                    "inverted default mask returns the original bits ({invert:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_mask_uses_x0_and_limits_every_primary_correction_stage() {
+        // Mask selected from x0: the primary desaturates green to grey, whose
+        // hue would no longer fall in the green arc if the mask were computed
+        // from corrected colour. Selecting from x0 yields the grey correction.
+        let select_green = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 30.0;
+            p.hue_end_threshold = 40.0;
+        });
+        let frame = [GREEN, RED, [0.5, 0.5, 0.5, 1.0]];
+        let output = run_grade(&select_green, &frame, 3, 1);
+        let grey = dot([GREEN[0], GREEN[1], GREEN[2]], WS.luminance_coefficients());
+        channels_close(
+            [output[0][0], output[0][1], output[0][2]],
+            [grey; 3],
+            1.0e-6,
+        );
+        assert_eq!(output[0][3].to_bits(), GREEN[3].to_bits());
+        for index in [1_usize, 2] {
+            assert_eq!(
+                output[index].map(f32::to_bits),
+                frame[index].map(f32::to_bits),
+                "unselected pixel {index} is unchanged"
+            );
+        }
+
+        // A fully-loaded primary pipeline: reference balance, input levels and
+        // gray picker, master + shadow/midtone/highlight wheels, output levels.
+        // A green-only mask at m=1 applies the entire correction; an unselected
+        // pixel stays bit-original; interior masks lerp the full corrected
+        // result, proving levels/balance/wheels are all limited by the matte.
+        fn rich_primary(p: &mut ThreeWayColorParameters) {
+            p.black_balance = [0.05, 0.02, 0.01];
+            p.gray_balance = [0.3, 0.35, 0.4];
+            p.white_balance = [0.95, 0.9, 0.85];
+            p.input_black_level = 20.0;
+            p.input_gray_level = 1.2;
+            p.input_white_level = 240.0;
+            p.input_gray_picker = [0.45, 0.47, 0.5];
+            p.master_hue_angle = 30.0;
+            p.master_balance_magnitude = 40.0;
+            p.master_balance_angle = 120.0;
+            p.master_saturation = 130.0;
+            p.shadow_hue_angle = -30.0;
+            p.shadow_saturation = 70.0;
+            p.midtone_balance_magnitude = 35.0;
+            p.midtone_balance_angle = 80.0;
+            p.highlight_saturation = 60.0;
+            p.output_black_level = 10.0;
+            p.output_white_level = 240.0;
+        }
+        let full = grade_with(rich_primary);
+        let selected = grade_with(|p| {
+            rich_primary(p);
+            p.hue_start_threshold = 30.0;
+            p.hue_end_threshold = 40.0;
+        });
+        let frame = [GREEN, RED, BLUE, GREEN];
+        let out = run_grade(&selected, &frame, 4, 1);
+        for (index, source) in frame.iter().enumerate() {
+            let x0 = [source[0], source[1], source[2]];
+            let corrected = full.apply_rgb(x0);
+            let expected = if index == 0 || index == 3 {
+                corrected
+            } else {
+                x0
+            };
+            assert_eq!(
+                out[index][..3].iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                "selected/unselected primary limitation at {index}"
+            );
+            assert_eq!(out[index][3].to_bits(), source[3].to_bits());
+        }
+
+        // Interior matte (hue end 30 with feather 20, soften 1) blends the full
+        // corrected result on every pixel.
+        let interior = grade_with(|p| {
+            rich_primary(p);
+            p.hue_end_threshold = 30.0;
+            p.hue_end_softness = 20.0;
+            p.soften = 1.0;
+        });
+        let mask = mask_for(&interior, &frame, 4, 1);
+        let out = run_grade(&interior, &frame, 4, 1);
+        for (index, source) in frame.iter().enumerate() {
+            let x0 = [source[0], source[1], source[2]];
+            let corrected = full.apply_rgb(x0);
+            let m = mask[index];
+            let expected = if m == 0.0 {
+                x0
+            } else if m == 1.0 {
+                corrected
+            } else {
+                [
+                    x0[0] + m * (corrected[0] - x0[0]),
+                    x0[1] + m * (corrected[1] - x0[1]),
+                    x0[2] + m * (corrected[2] - x0[2]),
+                ]
+            };
+            assert_eq!(
+                out[index][..3].iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                "interior matte blend at {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_spatial_kernel_excludes_ineligible_neighbours_and_checkpoints_spatially() {
+        // Non-finite neighbour: raw would be 1 for green-hue pixels, but the
+        // NaN centre is ineligible and excluded from the blur. Red's eligible
+        // output therefore stays fully selected (m=1), not 2/3.
+        let select_red_green = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_start_threshold = 0.0;
+            p.hue_end_threshold = 40.0;
+            p.saturation_start_threshold = 1.0;
+            p.soften = 1.0;
+        });
+        let nan_pixel = [f32::NAN, 0.5, 0.5, 1.0];
+        let frame = [RED, nan_pixel, BLUE];
+        let out = run_grade(&select_red_green, &frame, 3, 1);
+        let grey = dot([RED[0], RED[1], RED[2]], WS.luminance_coefficients());
+        channels_close([out[0][0], out[0][1], out[0][2]], [grey; 3], 1.0e-6);
+        assert_eq!(out[1].map(f32::to_bits), nan_pixel.map(f32::to_bits));
+        assert_eq!(out[2].map(f32::to_bits), BLUE.map(f32::to_bits));
+
+        // Same shape with a zero-coverage green whose raw mask would be 1:
+        // the hidden pixel is untouched and excluded from neighbours.
+        let hidden = [0.1, 0.8, 0.1, 0.0];
+        let frame = [RED, hidden, BLUE];
+        let out = run_grade(&select_red_green, &frame, 3, 1);
+        channels_close([out[0][0], out[0][1], out[0][2]], [grey; 3], 1.0e-6);
+        assert_eq!(out[1].map(f32::to_bits), hidden.map(f32::to_bits));
+        assert_eq!(out[2].map(f32::to_bits), BLUE.map(f32::to_bits));
+
+        // Spatial checkpoint cadence: entry (1) + per-row mask fill (7) +
+        // horizontal blur (7 rows + pass final = 8) + vertical blur (8 rows +
+        // pass final = 9) + edge thinning (7 rows + pass final = 8) +
+        // mask-build final (1) + one output chunk (56 pixels) + outer final
+        // = 36 checkpoints.
+        let spatial = grade_with(|p| {
+            p.master_saturation = 0.0;
+            p.hue_end_threshold = 30.0;
+            p.hue_end_softness = 20.0;
+            p.soften = 2.0;
+            p.edge_thinning = 100.0;
+        });
+        let pixels: Vec<[f32; 4]> = (0..56)
+            .map(|index| {
+                let u = (index % 8) as f32 / 7.0;
+                let v = (index / 8) as f32 / 6.0;
+                [0.1 + 0.7 * u, 0.15 + 0.6 * (1.0 - v), 0.1 + 0.5 * v, 1.0]
+            })
+            .collect();
+        let mut working = pixels.clone();
+        let mut calls = 0_usize;
+        apply_three_way_color_rgba_f32_controlled(&mut working, 8, 7, &spatial, &mut || {
+            calls += 1;
+            Ok::<(), &'static str>(())
+        })
+        .expect("spatial controlled pass");
+        assert_eq!(calls, 36, "spatial checkpoint cadence");
+        assert_ne!(working, pixels);
+
+        // Cancelling inside mask construction (call 2) leaves the buffer
+        // untouched; cancelling at the output-chunk checkpoint (call 35) also
+        // happens before the output loop writes anything.
+        for cancel_at in [2_usize, 35] {
+            let mut working = pixels.clone();
+            let mut calls = 0_usize;
+            let error = apply_three_way_color_rgba_f32_controlled(
+                &mut working,
+                8,
+                7,
+                &spatial,
+                &mut || {
+                    calls += 1;
+                    if calls >= cancel_at {
+                        Err("cancel")
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .expect_err("spatial cancellation");
+            assert_eq!(error, ThreeWayColorExecutionError::Checkpoint("cancel"));
+            assert_eq!(calls, cancel_at);
+            assert_eq!(
+                working, pixels,
+                "cancel at {cancel_at} leaves pixels untouched"
+            );
+        }
+
+        // Extent checks still precede any spatial work.
+        let mut short = vec![[0.0_f32; 4]; 55];
+        assert_eq!(
+            apply_three_way_color_rgba_f32_controlled(&mut short, 8, 7, &spatial, &mut || Ok::<
+                (),
+                (),
+            >(
+                ()
+            ),),
+            Err(ThreeWayColorExecutionError::FrameTooSmall { expected: 56, actual: 55 })
+        );
+        let mut empty: Vec<[f32; 4]> = Vec::new();
+        assert_eq!(
+            apply_three_way_color_rgba_f32_controlled(&mut empty, 0, 0, &spatial, &mut || Ok::<
+                (),
+                (),
+            >(
+                ()
+            ),),
+            Ok(())
+        );
     }
 
     fn defaults_weights(grade: &ThreeWayColorGrade, y: f32) -> (f32, f32, f32) {
