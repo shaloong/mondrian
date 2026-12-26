@@ -362,6 +362,7 @@ pub(crate) mod straight_alpha;
 pub mod strobe;
 pub mod temporal_execution;
 pub mod test_signals;
+pub mod three_way_color;
 #[cfg(test)]
 mod throughput;
 pub mod tracking;
@@ -733,15 +734,16 @@ pub use detail_preserving_upscale::{
 pub use effect::{
     build_effect_render_graph, compile_clip_effect_graph, effect_category_tree, effect_definition,
     effect_display_name, effect_library_types, effect_registry_revision, instantiate_effect_node,
-    instantiate_effect_node_with_project_geometry, legacy_grain_properties,
-    legacy_highlight_recovery_properties, legacy_qualifier_properties, register_effect_definition,
-    CustomEffectProcessorBinding, EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode,
-    EffectColorDomain, EffectColorDomainContract, EffectDefinition, EffectDefinitionError,
-    EffectEvalContext, EffectFrameContext, EffectFrameContextError, EffectGraphBuildError,
-    EffectGraphBuilder, EffectGraphPreparer, EffectInstantiationError, EffectNode, EffectNodeExt,
-    EffectPreparationContext, EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp,
-    EffectRenderParamsBuilder, EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery,
-    EffectType, PreparedEffectEvaluator, PreparedLut3D,
+    instantiate_effect_node_with_project_geometry, legacy_color_wheel_properties,
+    legacy_grain_properties, legacy_highlight_recovery_properties, legacy_qualifier_properties,
+    register_effect_definition, CustomEffectProcessorBinding, EffectCacheKeyBuilder,
+    EffectCachePolicy, EffectCategoryNode, EffectColorDomain, EffectColorDomainContract,
+    EffectDefinition, EffectDefinitionError, EffectEvalContext, EffectFrameContext,
+    EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder, EffectGraphPreparer,
+    EffectInstantiationError, EffectNode, EffectNodeExt, EffectPreparationContext,
+    EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp, EffectRenderParamsBuilder,
+    EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery, EffectType,
+    PreparedEffectEvaluator, PreparedLut3D,
 };
 pub use execution::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_pass,
@@ -1171,6 +1173,18 @@ pub use temporal_execution::{
     PreparedTemporalFrameSetError, TemporalGpuContext, TemporalGpuLeaf, TemporalGpuLeafRequest,
     TemporalGpuStep, TemporalGpuStepOperation, TemporalGpuValue,
 };
+pub use three_way_color::{
+    apply_three_way_color_rgba_f32_controlled, color_wheel_dialect,
+    color_wheel_uses_three_way_dialect, three_way_color_parameters, ColorWheelDialect,
+    ThreeWayColorError, ThreeWayColorExecutionError, ThreeWayColorGrade, ThreeWayColorInvert,
+    ThreeWayColorParameters, LEGACY_COLOR_WHEEL_PARAMETER_IDS, THREE_WAY_COLOR_ESTIMATED_COST,
+    THREE_WAY_COLOR_FINGERPRINT_DOMAIN, THREE_WAY_COLOR_GROUP_BALANCE,
+    THREE_WAY_COLOR_GROUP_HIGHLIGHTS, THREE_WAY_COLOR_GROUP_LEVELS, THREE_WAY_COLOR_GROUP_MASTER,
+    THREE_WAY_COLOR_GROUP_MIDTONES, THREE_WAY_COLOR_GROUP_SHADOWS,
+    THREE_WAY_COLOR_GROUP_TONE_RANGE, THREE_WAY_COLOR_MAX_MASK_PLANES,
+    THREE_WAY_COLOR_PARAMETER_IDS, THREE_WAY_COLOR_REFERENCE_GRAY,
+    THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS, THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS,
+};
 pub use threshold::{ThresholdError, ThresholdGrade, THRESHOLD_MAX_LEVEL, THRESHOLD_MIN_LEVEL};
 pub use tint::{tint_frame_f32, TintError, TintGrade};
 pub use tracking::{
@@ -1456,6 +1470,9 @@ mod key12_luma_key_tests;
 
 #[cfg(test)]
 mod key14_hsl_keyer_tests;
+
+#[cfg(test)]
+mod col09_three_way_color_tests;
 
 #[cfg(test)]
 mod key11_chroma_key_tests;

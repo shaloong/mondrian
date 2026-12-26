@@ -521,6 +521,34 @@ fn legacy_qualifier_parameters_valid(effect: &EffectNode) -> Result<(), String> 
     .map_err(|error| error.to_string())
 }
 
+/// Validate a frozen legacy color-wheel Primaries bag at zero time and run the
+/// original `PrimariesGrade::new` range/type checks. Bag identity and frozen
+/// descriptor checks happen in the caller; absent legacy keys keep the old
+/// default vectors and every present key must still be a `Vec3`.
+fn legacy_color_wheel_parameters_valid(effect: &EffectNode) -> Result<(), String> {
+    let parameter = |name: &str| {
+        crate::EffectType::ColorWheel
+            .parameter_id(name)
+            .unwrap_or_else(|_| panic!("builtin Color Wheel parameter `{name}`"))
+    };
+    let vector = |name: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
+        match effect.evaluate_parameter(&parameter(name), TimelineTime::ZERO) {
+            Some(PropertyValue::Vec3(value)) => Ok(value.to_array()),
+            Some(_) => Err(format!(
+                "legacy Primaries color wheel parameter `{name}` must remain Vec3"
+            )),
+            None => Ok(default),
+        }
+    };
+    let offset = vector("offset", [0.0; 3])?;
+    let lift = vector("lift", [1.0; 3])?;
+    let gamma = vector("gamma", [1.0; 3])?;
+    let gain = vector("gain", [1.0; 3])?;
+    crate::PrimariesGrade::new(offset, lift, gamma, gain)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn validate_effect_schema_in_project(
     effect: &EffectNode,
     definition: &EffectDefinition,
@@ -721,6 +749,127 @@ pub(crate) fn validate_effect_schema_in_project(
             )?;
         }
         return Ok(());
+    }
+    if effect.effect_type == crate::EffectType::ColorWheel {
+        // COL-09 additive v2 on builtin.color_wheel. The legacy dialect is any
+        // saved subset of the four frozen Primaries keys; a three-way bag must
+        // be exactly the 35 Stage-A keys. Stage B bags are recognised only so
+        // this Stage-A build can fail closed with an explicit diagnostic.
+        let dialect = crate::three_way_color::color_wheel_dialect(effect).map_err(|reason| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            }
+        })?;
+        match dialect {
+            crate::three_way_color::ColorWheelDialect::Legacy => {
+                // Frozen legacy bags may store any saved subset (0–4) of the
+                // original descriptors. Every stored schema must match the
+                // frozen contract and no other key may appear.
+                let legacy = crate::effect::legacy_color_wheel_properties();
+                let expected_legacy = legacy
+                    .iter()
+                    .map(|(_, property)| {
+                        (
+                            property.descriptor.parameter_id().clone(),
+                            &property.descriptor.schema,
+                        )
+                    })
+                    .collect::<HashMap<_, _>>();
+                for (parameter_id, actual_schema) in &actual {
+                    let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "legacy Primaries color wheel may carry only offset/lift/gamma/gain; unexpected `{parameter_id}`"
+                            ),
+                        });
+                    };
+                    if *actual_schema != *expected_schema {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "legacy Primaries color wheel parameter schema `{parameter_id}` differs from the frozen contract"
+                            ),
+                        });
+                    }
+                }
+                legacy_color_wheel_parameters_valid(effect).map_err(|reason| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason,
+                    }
+                })?;
+                return Ok(());
+            }
+            crate::three_way_color::ColorWheelDialect::ThreeWay => {
+                let mut missing = expected
+                    .keys()
+                    .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                    .map(|parameter_id| parameter_id.as_str().to_owned())
+                    .collect::<Vec<_>>();
+                let mut unexpected = actual
+                    .keys()
+                    .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                    .map(|parameter_id| parameter_id.as_str().to_owned())
+                    .collect::<Vec<_>>();
+                missing.sort_unstable();
+                unexpected.sort_unstable();
+                if !missing.is_empty() || !unexpected.is_empty() {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "three-way color bag must carry exactly the 35 Stage-A controls; missing: {missing:?}; unexpected: {unexpected:?}"
+                        ),
+                    });
+                }
+                for (parameter_id, expected_schema) in &expected {
+                    let Some(actual_schema) = actual.get(parameter_id) else {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!("missing parameter schema `{parameter_id}`"),
+                        });
+                    };
+                    if *actual_schema != *expected_schema {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "parameter schema `{parameter_id}` differs from the bound definition"
+                            ),
+                        });
+                    }
+                }
+                // Validation is working-space independent; LinearRec709 is the
+                // canonical zero-time validation space.
+                crate::three_way_color::three_way_color_parameters(
+                    effect,
+                    TimelineTime::ZERO,
+                    WorkingColorSpace::LinearRec709,
+                )
+                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: error.to_string(),
+                })?;
+                return Ok(());
+            }
+            crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason:
+                        "COL-09 Stage B secondary controls are not available in this Stage-A build"
+                            .to_owned(),
+                });
+            }
+        }
     }
     if effect.effect_type == crate::EffectType::Qualifier {
         let dialect =
@@ -2088,6 +2237,7 @@ fn evaluate_instance_into_builder(
                 instance.effect.effect_type,
                 crate::EffectType::Crop
                     | crate::EffectType::Vignette
+                    | crate::EffectType::ColorWheel
                     | crate::EffectType::Qualifier
                     | crate::EffectType::LumaKey
                     | crate::EffectType::ChromaKey
@@ -2109,6 +2259,24 @@ fn evaluate_instance_into_builder(
                     violation: Box::new(violation),
                 }
             })?;
+            // COL-09: a fresh three-way identity default emits no op. The
+            // generic no-op requirement is the identity union (CPU+GPU,
+            // PixelLocal); the authored dialect is CPU-only and FullFrame, so
+            // report that narrowed contract consistently for the v2 node even
+            // when it is an identity. Legacy four-key bags (including an empty
+            // legacy bag) keep the union/PixelLocal result computed above.
+            let binding_contract = if instance.effect.effect_type == crate::EffectType::ColorWheel
+                && crate::three_way_color::color_wheel_uses_three_way_dialect(&instance.effect)
+                && staged.node_ids_since(checkpoint).is_empty()
+            {
+                EffectExecutionContract {
+                    execution_modes: EffectExecutionModes::CPU_F32,
+                    roi_propagation: EffectRoiPropagation::FullFrame,
+                    ..contract
+                }
+            } else {
+                binding_contract
+            };
             let binding = CompiledEffectStageBinding::new(
                 stage_index,
                 binding_contract,

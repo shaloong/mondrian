@@ -221,6 +221,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::ThreeWayColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "three_way_color",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ColorCurves { curves } => {
             apply_point_grade_rgba8(working, |rgb| curves.apply(rgb));
         }
@@ -1592,6 +1598,10 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         // scratch frame in `render_op_f32_scratch_frame_upper_bound`; no
         // explicit tile bytes are added on top.
         EffectRenderOp::QualifierKeyer { .. } => 0,
+        // COL-09 Stage A is a scalar per-pixel pass with zero heap scratch. The
+        // reserved two-plane Stage B budget is charged as one scratch frame in
+        // `render_op_f32_scratch_frame_upper_bound`; no tile bytes are added.
+        EffectRenderOp::ThreeWayColor { .. } => 0,
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
@@ -1661,6 +1671,10 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // KEY-14 reserves at most two scalar f32 planes (8 bytes/pixel) and
         // conservatively charges one RGBA-f32 scratch frame (16 bytes/pixel).
         EffectRenderOp::QualifierKeyer { .. } => 1,
+        // COL-09 reserves at most two scalar f32 mask planes for the future
+        // Stage B secondary pass (8 bytes/pixel) and conservatively charges one
+        // RGBA-f32 scratch frame (16 bytes/pixel). Stage A allocates none.
+        EffectRenderOp::ThreeWayColor { .. } => 1,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
         // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
@@ -2408,6 +2422,32 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                     ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
                 }
                 crate::QualifierKeyerExecutionError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::ThreeWayColor { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::apply_three_way_color_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.frame_width as usize,
+                region.frame_height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::ThreeWayColorExecutionError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::ThreeWayColorExecutionError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::ThreeWayColorExecutionError::FrameTooSmall { expected, actual } => {
                     ControlledRenderOpF32Error::Frame(
                         crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
                     )
@@ -3947,7 +3987,8 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::Custom { .. }
         | EffectRenderOp::LumaKeyMatte { .. }
-        | EffectRenderOp::QualifierKeyer { .. } => Ok(false),
+        | EffectRenderOp::QualifierKeyer { .. }
+        | EffectRenderOp::ThreeWayColor { .. } => Ok(false),
     }
 }
 

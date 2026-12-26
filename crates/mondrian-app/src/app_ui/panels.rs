@@ -3404,6 +3404,14 @@ impl InspectorPanelModel {
                             && mondrian_effects::shadow_highlight_uses_shadow_highlight_dialect(
                                 effect,
                             );
+                        // COL-09 additive v2 on builtin.color_wheel: the fresh
+                        // 35-property bag hides the frozen legacy Primaries
+                        // rows; a legacy bag (0–4 keys) keeps only those old
+                        // rows, and a malformed bag carrying any v2 key stays
+                        // v2 (never shown as editable legacy rows).
+                        let color_wheel_three_way = effect.effect_type
+                            == EffectType::ColorWheel
+                            && mondrian_effects::color_wheel_uses_three_way_dialect(effect);
                         let mut properties = effect.properties.iter().collect::<Vec<_>>();
                         properties.sort_by(|(left_path, left), (right_path, right)| {
                             left.descriptor
@@ -3510,6 +3518,21 @@ impl InspectorPanelModel {
                                                 .contains(&name)
                                                 || shadow_highlight_controlled
                                         }
+                                    };
+                                    if !belongs {
+                                        return false;
+                                    }
+                                }
+                                if effect.effect_type == EffectType::ColorWheel {
+                                    let parameter = property.descriptor.parameter_id();
+                                    let name =
+                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
+                                    let belongs = if color_wheel_three_way {
+                                        !mondrian_effects::LEGACY_COLOR_WHEEL_PARAMETER_IDS
+                                            .contains(&name)
+                                    } else {
+                                        mondrian_effects::LEGACY_COLOR_WHEEL_PARAMETER_IDS
+                                            .contains(&name)
                                     };
                                     if !belongs {
                                         return false;

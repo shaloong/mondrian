@@ -4258,6 +4258,15 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
+        // COL-09 Stage A Three-Way Color is CPU Float32 only, deterministic,
+        // stateless and current-frame. The full-frame scalar pipeline reserves
+        // the Stage B two-mask-plane budget but has no spatial pass, point kind
+        // or GPU lowering; legacy `Primaries` above keeps CPU+GPU PixelLocal.
+        EffectRenderOp::ThreeWayColor { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         EffectRenderOp::Scanlines { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             ..cpu_float

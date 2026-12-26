@@ -799,6 +799,19 @@ pub enum EffectRenderOp {
     Primaries {
         grade: crate::PrimariesGrade,
     },
+    /// COL-09 Stage A Three-Way Color Corrector additive v2 dialect for
+    /// `builtin.color_wheel`: a validated clean-room CPU Float32 per-pixel
+    /// pipeline, full-frame only.
+    ///
+    /// The legacy `Primaries { grade }` op above keeps hash tag 11, shape tag
+    /// 12, its old pixels and the old CPU+GPU lane. This op takes hash/shape
+    /// tag 203 (next free 204/204), cost 8 and the reserved ceiling of two f32
+    /// mask planes (Stage A allocates none). Its 35 authored controls plus the
+    /// fixed neutral Stage B tail and working-space luminance coefficients are
+    /// exactly the validated grade.
+    ThreeWayColor {
+        grade: crate::ThreeWayColorGrade,
+    },
     /// Sampled six-zone scene-linear HDR correction.
     HdrGrading {
         grade: Arc<crate::PreparedHdrGrading>,
@@ -1911,6 +1924,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Primaries { grade } => {
                 formatter.debug_struct("Primaries").field("grade", grade).finish()
             }
+            Self::ThreeWayColor { grade } => {
+                formatter.debug_struct("ThreeWayColor").field("grade", grade).finish()
+            }
             Self::HdrGrading { grade } => formatter
                 .debug_struct("HdrGrading")
                 .field("semantic_fingerprint", grade.semantic_fingerprint())
@@ -2790,6 +2806,15 @@ impl EffectRenderOp {
                 {
                     value.to_bits().hash(state);
                 }
+            }
+            EffectRenderOp::ThreeWayColor { grade } => {
+                // COL-09 Stage A takes the next free pair after KEY-14's 202.
+                // The tag byte is followed by the canonical 50-field control
+                // stream (35 authored + 15 neutral Stage B placeholders) and
+                // the working-space luminance coefficients. Legacy Primaries
+                // keeps tag 11 and its untouched field stream.
+                203u8.hash(state);
+                grade.hash_state(state);
             }
             EffectRenderOp::HdrGrading { grade } => {
                 18u8.hash(state);
@@ -4150,6 +4175,7 @@ impl EffectRenderOp {
             }
             EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
             EffectRenderOp::GamutMapping { grade } => grade.estimated_cost(),
+            EffectRenderOp::ThreeWayColor { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -5750,50 +5776,209 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::ColorWheel => {
+            // COL-09 Stage A: fresh nodes are the 35-key additive v2 three-way
+            // bag (workbook rows 4–38). The frozen legacy Primaries descriptors
+            // live only in `legacy_color_wheel_properties`; no legacy key is
+            // retained in this fresh schema.
+            use crate::three_way_color::{
+                THREE_WAY_COLOR_GROUP_BALANCE as BALANCE,
+                THREE_WAY_COLOR_GROUP_HIGHLIGHTS as HIGHLIGHTS,
+                THREE_WAY_COLOR_GROUP_LEVELS as LEVELS, THREE_WAY_COLOR_GROUP_MASTER as MASTER,
+                THREE_WAY_COLOR_GROUP_MIDTONES as MIDTONES,
+                THREE_WAY_COLOR_GROUP_SHADOWS as SHADOWS,
+                THREE_WAY_COLOR_GROUP_TONE_RANGE as TONE_RANGE,
+                THREE_WAY_COLOR_REFERENCE_GRAY as GRAY,
+            };
+            for (parameter, label, color) in [
+                (
+                    "black_balance",
+                    "黑平衡",
+                    Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+                ),
+                (
+                    "gray_balance",
+                    "灰平衡",
+                    Color { r: GRAY, g: GRAY, b: GRAY, a: 1.0 },
+                ),
+                (
+                    "white_balance",
+                    "白平衡",
+                    Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    BALANCE,
+                    label,
+                    PropertyValue::Color(color),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            for (parameter, label, default, minimum, maximum, step) in [
+                ("shadow_threshold", "阴影阈值", 64.0, 0.0, 255.0, 1.0),
+                ("shadow_softness", "阴影柔和度", 10.0, 0.0, 255.0, 1.0),
+                ("highlight_threshold", "高光阈值", 192.0, 0.0, 253.0, 1.0),
+                ("highlight_softness", "高光柔和度", 10.0, 0.0, 255.0, 1.0),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    TONE_RANGE,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
+            // The master wheel precedes the input/output levels in workbook
+            // order; the three tonal wheel blocks follow them.
+            for (parameter, label, default, minimum, maximum, step) in [
+                ("master_hue_angle", "色相角度", 0.0, -180.0, 180.0, 0.1),
+                (
+                    "master_balance_magnitude",
+                    "平衡数量级",
+                    0.0,
+                    0.0,
+                    100.0,
+                    0.1,
+                ),
+                ("master_balance_gain", "平衡增益", 50.0, 1.0, 100.0, 0.1),
+                ("master_balance_angle", "平衡角度", 0.0, 0.0, 360.0, 0.1),
+                ("master_saturation", "饱和度", 100.0, 0.0, 200.0, 0.1),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    MASTER,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
+            // Input/output levels and their three picker rows interleave in
+            // workbook order; the colors are independent Color properties.
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "offset",
-                "Primaries",
-                "Offset",
-                PropertyValue::Vec3(glam::Vec3::ZERO),
-                Some(-2.0),
-                Some(2.0),
-                Some(0.001),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "lift",
-                "Primaries",
-                "Lift",
-                PropertyValue::Vec3(glam::Vec3::ONE),
+                "input_black_level",
+                LEVELS,
+                "输入黑色阶",
+                PropertyValue::Float(0.0),
                 Some(0.0),
+                Some(253.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "input_black_picker",
+                LEVELS,
+                "输入黑色拾色器",
+                PropertyValue::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "input_gray_level",
+                LEVELS,
+                "输入灰色阶",
+                PropertyValue::Float(1.0),
+                Some(0.1),
+                Some(9.97),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "input_gray_picker",
+                LEVELS,
+                "输入灰色拾色器",
+                PropertyValue::Color(Color { r: GRAY, g: GRAY, b: GRAY, a: 1.0 }),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "input_white_level",
+                LEVELS,
+                "输入白色阶",
+                PropertyValue::Float(255.0),
                 Some(2.0),
-                Some(0.01),
+                Some(255.0),
+                Some(1.0),
             );
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "gamma",
-                "Primaries",
-                "Gamma",
-                PropertyValue::Vec3(glam::Vec3::ONE),
-                Some(0.01),
-                Some(4.0),
-                Some(0.01),
+                "input_white_picker",
+                LEVELS,
+                "输入白色拾色器",
+                PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+                None,
+                None,
+                None,
             );
             define_builtin_property(
                 &mut properties,
                 &effect_type,
-                "gain",
-                "Primaries",
-                "Gain",
-                PropertyValue::Vec3(glam::Vec3::ONE),
+                "output_black_level",
+                LEVELS,
+                "输出黑色阶",
+                PropertyValue::Float(0.0),
                 Some(0.0),
-                Some(4.0),
-                Some(0.01),
+                Some(253.0),
+                Some(1.0),
             );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "output_white_level",
+                LEVELS,
+                "输出白色阶",
+                PropertyValue::Float(255.0),
+                Some(2.0),
+                Some(255.0),
+                Some(1.0),
+            );
+            for (prefix, group) in [
+                ("shadow", SHADOWS),
+                ("midtone", MIDTONES),
+                ("highlight", HIGHLIGHTS),
+            ] {
+                for (suffix, label, default, minimum, maximum, step) in [
+                    ("hue_angle", "色相角度", 0.0, -180.0, 180.0, 0.1),
+                    ("balance_magnitude", "平衡数量级", 0.0, 0.0, 100.0, 0.1),
+                    ("balance_gain", "平衡增益", 50.0, 1.0, 100.0, 0.1),
+                    ("balance_angle", "平衡角度", 0.0, 0.0, 360.0, 0.1),
+                    ("saturation", "饱和度", 100.0, 0.0, 200.0, 0.1),
+                ] {
+                    define_builtin_property(
+                        &mut properties,
+                        &effect_type,
+                        &format!("{prefix}_{suffix}"),
+                        group,
+                        label,
+                        PropertyValue::Float(default),
+                        Some(minimum),
+                        Some(maximum),
+                        Some(step),
+                    );
+                }
+            }
         }
         EffectType::HdrGrading => {
             for (parameter, label, value, minimum, maximum, step) in [
@@ -22374,8 +22559,91 @@ pub fn legacy_highlight_recovery_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy `builtin.color_wheel` Primaries schema: `offset`
+/// (`Vec3`, default `0`, `-2..=2`), `lift` (default `1`, `0..=2`), `gamma`
+/// (default `1`, `0.01..=4`) and `gain` (default `1`, `0..=4`) under the
+/// original `Primaries` group, with the original labels and steps. A legacy bag
+/// may store any saved subset (0–4 keys) of these four and is never backfilled
+/// with any of the 35 three-way keys; a three-way bag never stores them.
+///
+/// This helper is public so tests, projection fixtures and sibling crates can
+/// explicitly build a frozen legacy node instead of mutating the fresh
+/// three-way v2 bag. The legacy path keeps `PrimariesGrade` /
+/// `EffectRenderOp::Primaries`, hash tag 11, shape tag 12, its old CPU/GPU
+/// pixels and its GPU admission unchanged.
+pub fn legacy_color_wheel_properties() -> PropertyBag {
+    let effect_type = EffectType::ColorWheel;
+    let mut properties = PropertyBag::default();
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "offset",
+        "Primaries",
+        "Offset",
+        PropertyValue::Vec3(glam::Vec3::ZERO),
+        Some(-2.0),
+        Some(2.0),
+        Some(0.001),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "lift",
+        "Primaries",
+        "Lift",
+        PropertyValue::Vec3(glam::Vec3::ONE),
+        Some(0.0),
+        Some(2.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "gamma",
+        "Primaries",
+        "Gamma",
+        PropertyValue::Vec3(glam::Vec3::ONE),
+        Some(0.01),
+        Some(4.0),
+        Some(0.01),
+    );
+    define_builtin_property(
+        &mut properties,
+        &effect_type,
+        "gain",
+        "Primaries",
+        "Gain",
+        PropertyValue::Vec3(glam::Vec3::ONE),
+        Some(0.0),
+        Some(4.0),
+        Some(0.01),
+    );
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
+        // COL-09 Stage A three-way wheel blocks: the two angle rows of each
+        // block are Degrees, the saturation row is Percent. Everything else
+        // (tonal thresholds/softness, levels and pickers) is Unitless.
+        (
+            EffectType::ColorWheel,
+            "master_hue_angle"
+            | "master_balance_angle"
+            | "shadow_hue_angle"
+            | "shadow_balance_angle"
+            | "midtone_hue_angle"
+            | "midtone_balance_angle"
+            | "highlight_hue_angle"
+            | "highlight_balance_angle",
+        ) => ParameterUnit::Degrees,
+        (
+            EffectType::ColorWheel,
+            "master_saturation"
+            | "shadow_saturation"
+            | "midtone_saturation"
+            | "highlight_saturation",
+        ) => ParameterUnit::Percent,
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
         (EffectType::Vignette, "pin_highlights") => ParameterUnit::Percent,
         (EffectType::Vignette, "amount" | "center_x" | "center_y" | "intensity" | "feather") => {
@@ -23452,7 +23720,6 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
     match effect_type {
         EffectType::BasicCorrection
         | EffectType::WhiteBalance
-        | EffectType::ColorWheel
         | EffectType::HdrGrading
         | EffectType::AscCdl
         | EffectType::Curves
@@ -23460,6 +23727,18 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::HighlightRecovery
         | EffectType::Vignette => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        // COL-09 additive v2 on builtin.color_wheel: legacy four-key
+        // Primaries bags keep the old CPU+GPU PixelLocal contract, while the
+        // fresh 35-key three-way dialect emits `ThreeWayColor` (CPU_F32 only,
+        // FullFrame). The definition envelope is the union; per-node dialect
+        // narrowing in prepared.rs preserves legacy GPU admission and reports
+        // the v2 node as CPU-only FullFrame (including the identity default,
+        // which emits no op).
+        EffectType::ColorWheel => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
         // Qualifier is an additive dialect family: legacy 19-key nodes keep a
@@ -24908,35 +25187,88 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             }))
         }
         EffectType::ColorWheel => {
-            let offset_id = builtin_parameter_id(effect_type, "offset");
-            let lift_id = builtin_parameter_id(effect_type, "lift");
-            let gamma_id = builtin_parameter_id(effect_type, "gamma");
-            let gain_id = builtin_parameter_id(effect_type, "gain");
             Some(Arc::new(move |effect, context, graph| {
-                let offset = effect
-                    .evaluate_vec3_parameter(&offset_id, context.time, glam::Vec3::ZERO)
-                    .to_array();
-                let lift = effect
-                    .evaluate_vec3_parameter(&lift_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let gamma = effect
-                    .evaluate_vec3_parameter(&gamma_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let gain = effect
-                    .evaluate_vec3_parameter(&gain_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let grade =
-                    crate::PrimariesGrade::new(offset, lift, gamma, gain).map_err(|error| {
+                let dialect =
+                    crate::three_way_color::color_wheel_dialect(effect).map_err(|reason| {
                         EffectGraphBuildError::InvalidAuthorState {
                             effect_key: effect.effect_type.key(),
                             effect_id: effect.id,
-                            reason: error.to_string(),
+                            reason,
                         }
                     })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::Primaries { grade });
+                match dialect {
+                    crate::three_way_color::ColorWheelDialect::Legacy => {
+                        // Frozen old Primaries path: absent legacy keys keep
+                        // their original defaults; every present value must be
+                        // the old Vec3 type. Nothing is migrated to v2.
+                        let mut values = [
+                            glam::Vec3::ZERO,
+                            glam::Vec3::ONE,
+                            glam::Vec3::ONE,
+                            glam::Vec3::ONE,
+                        ];
+                        for (index, (parameter, default)) in
+                            [("offset", glam::Vec3::ZERO), ("lift", glam::Vec3::ONE), ("gamma", glam::Vec3::ONE), ("gain", glam::Vec3::ONE)]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            let parameter_id =
+                                builtin_parameter_id(&effect.effect_type, parameter);
+                            match effect.evaluate_parameter(&parameter_id, context.time) {
+                                Some(PropertyValue::Vec3(value)) => values[index] = value,
+                                Some(_) => {
+                                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                                        effect_key: effect.effect_type.key(),
+                                        effect_id: effect.id,
+                                        reason: format!(
+                                            "legacy Primaries color wheel parameter `{parameter}` must remain Vec3"
+                                        ),
+                                    });
+                                }
+                                None => values[index] = default,
+                            }
+                        }
+                        let [offset, lift, gamma, gain] = values;
+                        let grade = crate::PrimariesGrade::new(
+                            offset.to_array(),
+                            lift.to_array(),
+                            gamma.to_array(),
+                            gain.to_array(),
+                        )
+                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: error.to_string(),
+                        })?;
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::Primaries { grade });
+                        }
+                        Ok(())
+                    }
+                    crate::three_way_color::ColorWheelDialect::ThreeWay => {
+                        let grade = crate::three_way_color::three_way_color_parameters(
+                            effect,
+                            context.time,
+                            context.working_color_space,
+                        )
+                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: error.to_string(),
+                        })?;
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::ThreeWayColor { grade });
+                        }
+                        Ok(())
+                    }
+                    crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
+                        Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "COL-09 Stage B secondary controls are not available in this Stage-A build".to_owned(),
+                        })
+                    }
                 }
-                Ok(())
             }))
         }
         EffectType::HdrGrading => {
@@ -38386,6 +38718,11 @@ mod tests {
 
         let mut primaries =
             instantiate_effect_node(EffectType::ColorWheel).expect("Primaries definition");
+        // COL-09: fresh ColorWheel is the 35-key three-way bag. This test pins
+        // the frozen legacy Primaries animation path, so bind the old four-key
+        // schema explicitly; its offset keyframes, op hash and pixels are all
+        // the unchanged legacy ones.
+        primaries.properties = legacy_color_wheel_properties();
         let offset_path = EffectType::ColorWheel.property_path("offset");
         primaries
             .apply_property_mutation(PropertyMutation::SetKeyframe {

@@ -3038,6 +3038,10 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // 201. It adds no fused point kind and no spatial pass; legacy
         // Qualifier keeps its shape tag 15 and GPU lowering.
         EffectRenderOp::QualifierKeyer { .. } => 202,
+        // COL-09 Stage A Three-Way Color takes the next free shape tag after
+        // KEY-14's 202. It adds no fused point kind and no spatial pass; legacy
+        // `Primaries` keeps its shape tag 12 and GPU lowering.
+        EffectRenderOp::ThreeWayColor { .. } => 203,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5924,6 +5928,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
             | crate::EffectRenderOp::ColorCompressor { .. }
             | crate::EffectRenderOp::GamutMapping { .. }
+            | crate::EffectRenderOp::ThreeWayColor { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }
             | crate::EffectRenderOp::HueSaturation { .. }

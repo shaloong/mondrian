@@ -2,7 +2,9 @@ use super::*;
 use crate::app::preview_unavailability::PreviewOutputStage;
 use crate::app::product_action::TimelineSelectionEdit;
 use crate::app::AppMessage;
-use mondrian_core::automation::{ParameterInvalidValuePolicy, ParameterNumericContract};
+use mondrian_core::automation::{
+    ParameterInvalidValuePolicy, ParameterNumericContract, PropertyValueType,
+};
 use mondrian_export::queue::{ExportFailure, ExportFailureReason};
 use mondrian_ui_widgets::CurvePointTarget;
 
@@ -6194,17 +6196,37 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
 
     let primaries = &models.inspector.effects[1];
     assert_eq!(primaries.label, "主色轮");
+    // COL-09 Stage A: the fresh ColorWheel row is now the 35-control
+    // three-way bag (legacy four-row Primaries is covered by the dedicated
+    // legacy/malformed test below).
+    assert_eq!(primaries.properties.len(), 35);
     assert_eq!(
         primaries
             .properties
             .iter()
             .map(|property| property.label.as_str())
+            .take(8)
             .collect::<Vec<_>>(),
-        ["偏移", "暗部（Lift）", "中间调（Gamma）", "亮部（Gain）"]
+        [
+            "黑平衡",
+            "灰平衡",
+            "白平衡",
+            "阴影阈值",
+            "阴影柔和度",
+            "高光阈值",
+            "高光柔和度",
+            "色相角度"
+        ]
     );
-    assert!(primaries.properties.iter().all(|property| {
-        property.is_animatable && matches!(property.value, PropertyValue::Vec3(_))
-    }));
+    assert!(primaries.properties.iter().all(|property| property.is_animatable));
+    assert_eq!(
+        primaries
+            .properties
+            .iter()
+            .filter(|property| matches!(property.value, PropertyValue::Color(_)))
+            .count(),
+        6
+    );
 
     let cdl = &models.inspector.effects[2];
     assert_eq!(cdl.label, "ASC CDL");
@@ -18018,4 +18040,356 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
         "{reason}"
     );
     assert!(reason.contains("HSL Keyer must carry exactly"), "{reason}");
+}
+
+#[test]
+fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
+    use mondrian_effects::{
+        color_wheel_uses_three_way_dialect, legacy_color_wheel_properties,
+        THREE_WAY_COLOR_GROUP_BALANCE, THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_LEVELS, THREE_WAY_COLOR_GROUP_MASTER, THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_SHADOWS, THREE_WAY_COLOR_GROUP_TONE_RANGE,
+    };
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("col09-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add video clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::ColorWheel },
+        ))
+        .expect("add Color Wheel effect");
+
+    let fresh_labels = [
+        "黑平衡",
+        "灰平衡",
+        "白平衡",
+        "阴影阈值",
+        "阴影柔和度",
+        "高光阈值",
+        "高光柔和度",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "输入黑色阶",
+        "输入黑色拾色器",
+        "输入灰色阶",
+        "输入灰色拾色器",
+        "输入白色阶",
+        "输入白色拾色器",
+        "输出黑色阶",
+        "输出白色阶",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+    ];
+    let fresh_groups = [
+        THREE_WAY_COLOR_GROUP_BALANCE,
+        THREE_WAY_COLOR_GROUP_BALANCE,
+        THREE_WAY_COLOR_GROUP_BALANCE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+    ];
+
+    // Fresh bag: all 35 rows, their workbook order, groups, types and defaults.
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.label, "主色轮");
+        assert_eq!(effect.properties.len(), 35);
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            fresh_groups.map(Some)
+        );
+        assert!(effect.properties.iter().all(|property| property.is_animatable));
+        let color_rows: Vec<_> = effect
+            .properties
+            .iter()
+            .filter(|property| matches!(property.value, PropertyValue::Color(_)))
+            .collect();
+        assert_eq!(color_rows.len(), 6, "six independent Color picker rows");
+        for (index, expected) in [
+            (0, Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+            (
+                1,
+                Color {
+                    r: 128.0 / 255.0,
+                    g: 128.0 / 255.0,
+                    b: 128.0 / 255.0,
+                    a: 1.0,
+                },
+            ),
+            (2, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+            (13, Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+            (
+                15,
+                Color {
+                    r: 128.0 / 255.0,
+                    g: 128.0 / 255.0,
+                    b: 128.0 / 255.0,
+                    a: 1.0,
+                },
+            ),
+            (17, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+        ] {
+            assert_eq!(
+                effect.properties[index].value,
+                PropertyValue::Color(expected),
+                "fresh Color row {index}"
+            );
+        }
+        assert_eq!(
+            effect.properties[0].schema.value_type,
+            PropertyValueType::Color
+        );
+        assert_eq!(effect.properties[13].label, "输入黑色拾色器");
+        assert_eq!(effect.properties[15].label, "输入灰色拾色器");
+        assert_eq!(effect.properties[17].label, "输入白色拾色器");
+        assert_eq!(effect.properties[3].value, PropertyValue::Float(64.0));
+        assert_eq!(effect.properties[8].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[9].value, PropertyValue::Float(50.0));
+        assert_eq!(effect.properties[11].value, PropertyValue::Float(100.0));
+        assert_eq!(
+            effect.properties[13].schema.value_type,
+            PropertyValueType::Color
+        );
+    }
+
+    // Picker rows use the existing typed Color property path: editing one
+    // round-trips a Color value through the Inspector action and undo. The
+    // shared widget layer already renders PropertyValue::Color with the
+    // ColorPickerTrigger + Eyedropper (COL-21).
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        let picker = &models.inspector.effects[0].properties[13];
+        assert_eq!(picker.label, "输入黑色拾色器");
+        let effect_id = models.inspector.effects[0].effect_id;
+        let edited = Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 };
+        let action = inspector_effect_property_action(
+            Some(selection),
+            effect_id,
+            picker.address.clone(),
+            PropertyValue::Color(edited),
+        )
+        .expect("typed Color picker edit action");
+        state.dispatch_action(action).expect("edit input black picker");
+        let after = AppUiPanelModels::from_app_state(&state);
+        assert_eq!(
+            after.inspector.effects[0].properties[13].value,
+            PropertyValue::Color(edited)
+        );
+        state
+            .dispatch_action(mondrian_editor_state::Action::Undo)
+            .expect("undo Color picker edit");
+        let undone = AppUiPanelModels::from_app_state(&state);
+        assert_eq!(
+            undone.inspector.effects[0].properties[13].value,
+            PropertyValue::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+        );
+    }
+
+    // Legacy four-key bag shows only the old Primaries rows and group.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        sequence.video_tracks[0].clips[0].effects[0].properties = legacy_color_wheel_properties();
+    }
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert!(!color_wheel_uses_three_way_dialect(
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0]
+        ));
+        assert_eq!(effect.properties.len(), 4);
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            ["偏移", "暗部（Lift）", "中间调（Gamma）", "亮部（Gain）"]
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("一级调色"); 4]
+        );
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.is_animatable
+                && matches!(property.value, PropertyValue::Vec3(_))));
+    }
+
+    // A saved legacy subset keeps only the rows it stores.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
+        assert!(
+            effect
+                .properties
+                .remove_property(&EffectType::ColorWheel.property_path("offset"))
+                .is_some(),
+            "remove offset"
+        );
+        assert!(
+            effect
+                .properties
+                .remove_property(&EffectType::ColorWheel.property_path("gamma"))
+                .is_some(),
+            "remove gamma"
+        );
+    }
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.properties.len(), 2);
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            ["暗部（Lift）", "亮部（Gain）"]
+        );
+    }
+
+    // Malformed fresh + legacy key: v2 dialect wins and the old row is hidden;
+    // all 35 stored v2 rows remain visible.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
+            .expect("fresh ColorWheel")
+            .properties;
+        let old_offset = legacy_color_wheel_properties()
+            .property(&EffectType::ColorWheel.property_path("offset"))
+            .expect("legacy offset descriptor")
+            .clone();
+        properties.upsert(old_offset);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        assert!(color_wheel_uses_three_way_dialect(stored));
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(
+            effect.properties.len(),
+            35,
+            "malformed v2 bag never shows legacy rows"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels
+        );
+        assert!(effect.properties.iter().all(|property| property.label != "偏移"));
+    }
+
+    // Malformed legacy + one v2 key: stays v2 and shows only the stored v2 row,
+    // never the legacy four-row editor.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = legacy_color_wheel_properties();
+        let fresh_saturation = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
+            .expect("fresh ColorWheel")
+            .properties
+            .property(&EffectType::ColorWheel.property_path("master_saturation"))
+            .expect("fresh master saturation")
+            .clone();
+        properties.upsert(fresh_saturation);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        assert!(color_wheel_uses_three_way_dialect(stored));
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.properties.len(), 1);
+        assert_eq!(effect.properties[0].label, "饱和度");
+        assert_eq!(
+            effect.properties[0].group_label.as_deref(),
+            Some("三向色轮 · 主色轮")
+        );
+        assert_eq!(effect.properties[0].value, PropertyValue::Float(100.0));
+    }
+
+    // The full legacy bag is still accepted by the public helper classification
+    // and fresh bag by the structural predicate (no stale cache).
+    let fresh = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel).expect("fresh");
+    assert!(color_wheel_uses_three_way_dialect(&fresh));
+    let mut legacy = EffectNode::with_defaults(EffectType::ColorWheel);
+    legacy.properties = legacy_color_wheel_properties();
+    assert!(!color_wheel_uses_three_way_dialect(&legacy));
 }

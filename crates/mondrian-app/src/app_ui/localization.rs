@@ -870,6 +870,13 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "JPEG 损坏" => Some("parameter-group-jpeg-damage"),
         "LUT" => Some("parameter-group-lut"),
         "Primaries" => Some("parameter-group-primaries"),
+        "三向色轮 · 色彩平衡" => Some("parameter-group-color-wheel-balance"),
+        "三向色轮 · 色调范围" => Some("parameter-group-color-wheel-tone-range"),
+        "三向色轮 · 主色轮" => Some("parameter-group-color-wheel-master"),
+        "三向色轮 · 输入输出色阶" => Some("parameter-group-color-wheel-levels"),
+        "三向色轮 · 阴影" => Some("parameter-group-color-wheel-shadows"),
+        "三向色轮 · 中间调" => Some("parameter-group-color-wheel-midtones"),
+        "三向色轮 · 高光" => Some("parameter-group-color-wheel-highlights"),
         "Qualifier" => Some("parameter-group-qualifier"),
         "Qualifier · 3D" => Some("parameter-group-qualifier-3d"),
         "Qualifier · Matte" => Some("parameter-group-qualifier-matte"),
@@ -4332,8 +4339,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5399,
-                "{locale} raw catalog ids after KEY-14 Stage B"
+                5441,
+                "{locale} raw catalog ids after COL-09 Stage A"
             );
         }
     }
@@ -4693,6 +4700,444 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
             "parameter-mondrian-effect-builtin-gamut-compression-amount-label",
         ] {
             assert!(keys.contains(legacy), "{locale} lost CMT-08 key {legacy}");
+        }
+        catalog_key_sets.push(keys);
+    }
+    assert_eq!(
+        catalog_key_sets[0], catalog_key_sets[1],
+        "catalog key sets must match"
+    );
+}
+
+#[test]
+fn col09_three_way_color_localization_covers_stage_a_labels_groups_and_legacy_copy() {
+    use std::collections::BTreeSet;
+
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+    let effect_type = mondrian_effects::EffectType::ColorWheel;
+    let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+        .expect("Color Wheel definition");
+    assert_eq!(
+        effect.properties.iter().count(),
+        35,
+        "fresh Color Wheel carries exactly the 35 Stage-A three-way controls"
+    );
+
+    // The old effect title and legacy Primaries copy are untouched by COL-09.
+    assert_eq!(zh.text("effect-color-wheel"), "主色轮");
+    assert_eq!(en.text("effect-color-wheel"), "Primaries");
+    assert_eq!(
+        builtin_effect_message_id(&effect_type).as_deref(),
+        Some("effect-color-wheel")
+    );
+    assert_eq!(zh.text("parameter-group-primaries"), "一级调色");
+    assert_eq!(en.text("parameter-group-primaries"), "Primaries");
+    assert_eq!(
+        builtin_parameter_group_message_id("Primaries"),
+        Some("parameter-group-primaries")
+    );
+    for (key, zh_label, en_label) in [
+        ("offset", "偏移", "Offset"),
+        ("lift", "暗部（Lift）", "Lift"),
+        ("gamma", "中间调（Gamma）", "Gamma"),
+        ("gain", "亮部（Gain）", "Gain"),
+    ] {
+        let address = format!("mondrian.effect.builtin.color_wheel.{key}.label");
+        assert_eq!(
+            zh.parameter_text(&address, "missing"),
+            zh_label,
+            "legacy {key} zh"
+        );
+        assert_eq!(
+            en.parameter_text(&address, "missing"),
+            en_label,
+            "legacy {key} en"
+        );
+    }
+
+    // 35 workbook-order labels with exact FTL copy, message id, group and
+    // animation flags. Color rows remain animatable Color properties.
+    let labels: [(&str, &str, &str, &str); 35] = [
+        (
+            "black_balance",
+            "黑平衡",
+            "Black Balance",
+            "三向色轮 · 色彩平衡",
+        ),
+        (
+            "gray_balance",
+            "灰平衡",
+            "Gray Balance",
+            "三向色轮 · 色彩平衡",
+        ),
+        (
+            "white_balance",
+            "白平衡",
+            "White Balance",
+            "三向色轮 · 色彩平衡",
+        ),
+        (
+            "shadow_threshold",
+            "阴影阈值",
+            "Shadow Threshold",
+            "三向色轮 · 色调范围",
+        ),
+        (
+            "shadow_softness",
+            "阴影柔和度",
+            "Shadow Softness",
+            "三向色轮 · 色调范围",
+        ),
+        (
+            "highlight_threshold",
+            "高光阈值",
+            "Highlight Threshold",
+            "三向色轮 · 色调范围",
+        ),
+        (
+            "highlight_softness",
+            "高光柔和度",
+            "Highlight Softness",
+            "三向色轮 · 色调范围",
+        ),
+        (
+            "master_hue_angle",
+            "色相角度",
+            "Master Hue Angle",
+            "三向色轮 · 主色轮",
+        ),
+        (
+            "master_balance_magnitude",
+            "平衡数量级",
+            "Master Balance Magnitude",
+            "三向色轮 · 主色轮",
+        ),
+        (
+            "master_balance_gain",
+            "平衡增益",
+            "Master Balance Gain",
+            "三向色轮 · 主色轮",
+        ),
+        (
+            "master_balance_angle",
+            "平衡角度",
+            "Master Balance Angle",
+            "三向色轮 · 主色轮",
+        ),
+        (
+            "master_saturation",
+            "饱和度",
+            "Master Saturation",
+            "三向色轮 · 主色轮",
+        ),
+        (
+            "input_black_level",
+            "输入黑色阶",
+            "Input Black Level",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "input_black_picker",
+            "输入黑色拾色器",
+            "Input Black Picker",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "input_gray_level",
+            "输入灰色阶",
+            "Input Gray Level",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "input_gray_picker",
+            "输入灰色拾色器",
+            "Input Gray Picker",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "input_white_level",
+            "输入白色阶",
+            "Input White Level",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "input_white_picker",
+            "输入白色拾色器",
+            "Input White Picker",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "output_black_level",
+            "输出黑色阶",
+            "Output Black Level",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "output_white_level",
+            "输出白色阶",
+            "Output White Level",
+            "三向色轮 · 输入输出色阶",
+        ),
+        (
+            "shadow_hue_angle",
+            "色相角度",
+            "Shadow Hue Angle",
+            "三向色轮 · 阴影",
+        ),
+        (
+            "shadow_balance_magnitude",
+            "平衡数量级",
+            "Shadow Balance Magnitude",
+            "三向色轮 · 阴影",
+        ),
+        (
+            "shadow_balance_gain",
+            "平衡增益",
+            "Shadow Balance Gain",
+            "三向色轮 · 阴影",
+        ),
+        (
+            "shadow_balance_angle",
+            "平衡角度",
+            "Shadow Balance Angle",
+            "三向色轮 · 阴影",
+        ),
+        (
+            "shadow_saturation",
+            "饱和度",
+            "Shadow Saturation",
+            "三向色轮 · 阴影",
+        ),
+        (
+            "midtone_hue_angle",
+            "色相角度",
+            "Midtone Hue Angle",
+            "三向色轮 · 中间调",
+        ),
+        (
+            "midtone_balance_magnitude",
+            "平衡数量级",
+            "Midtone Balance Magnitude",
+            "三向色轮 · 中间调",
+        ),
+        (
+            "midtone_balance_gain",
+            "平衡增益",
+            "Midtone Balance Gain",
+            "三向色轮 · 中间调",
+        ),
+        (
+            "midtone_balance_angle",
+            "平衡角度",
+            "Midtone Balance Angle",
+            "三向色轮 · 中间调",
+        ),
+        (
+            "midtone_saturation",
+            "饱和度",
+            "Midtone Saturation",
+            "三向色轮 · 中间调",
+        ),
+        (
+            "highlight_hue_angle",
+            "色相角度",
+            "Highlight Hue Angle",
+            "三向色轮 · 高光",
+        ),
+        (
+            "highlight_balance_magnitude",
+            "平衡数量级",
+            "Highlight Balance Magnitude",
+            "三向色轮 · 高光",
+        ),
+        (
+            "highlight_balance_gain",
+            "平衡增益",
+            "Highlight Balance Gain",
+            "三向色轮 · 高光",
+        ),
+        (
+            "highlight_balance_angle",
+            "平衡角度",
+            "Highlight Balance Angle",
+            "三向色轮 · 高光",
+        ),
+        (
+            "highlight_saturation",
+            "饱和度",
+            "Highlight Saturation",
+            "三向色轮 · 高光",
+        ),
+    ];
+    assert_eq!(labels.len(), 35);
+    assert_eq!(
+        labels.iter().map(|(parameter, _, _, _)| *parameter).collect::<Vec<_>>(),
+        mondrian_effects::THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.to_vec()
+    );
+    let mut label_keys = BTreeSet::new();
+    for (parameter, zh_label, en_label, group) in labels {
+        let address = format!("mondrian.effect.builtin.color_wheel.{parameter}.label");
+        assert_eq!(
+            zh.parameter_text(&address, "missing"),
+            zh_label,
+            "{address} zh"
+        );
+        assert_eq!(
+            en.parameter_text(&address, "missing"),
+            en_label,
+            "{address} en"
+        );
+        let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+        assert!(
+            pseudo.requested.get_message(&message).is_some(),
+            "missing Pseudo {message}"
+        );
+        label_keys.insert(message);
+        let row = effect
+            .properties
+            .property(&effect_type.property_path(parameter))
+            .unwrap_or_else(|| panic!("fresh Color Wheel row {parameter}"));
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some(group),
+            "{parameter} uses its Stage-A group"
+        );
+        assert_eq!(
+            row.descriptor.schema.message_id, address,
+            "{parameter} schema message id"
+        );
+        assert!(
+            row.descriptor.schema.is_animatable,
+            "{parameter} is animatable"
+        );
+    }
+    assert_eq!(label_keys.len(), 35, "35 new label ids");
+
+    // Seven registered Stage-A groups with exact bilingual copy.
+    let groups: [(&str, &str, &str, &str, &str); 7] = [
+        (
+            "三向色轮 · 色彩平衡",
+            "parameter-group-color-wheel-balance",
+            "三向色轮 · 色彩平衡",
+            "Three-Way Color · Balance",
+            "black_balance",
+        ),
+        (
+            "三向色轮 · 色调范围",
+            "parameter-group-color-wheel-tone-range",
+            "三向色轮 · 色调范围",
+            "Three-Way Color · Tonal Range",
+            "shadow_threshold",
+        ),
+        (
+            "三向色轮 · 主色轮",
+            "parameter-group-color-wheel-master",
+            "三向色轮 · 主色轮",
+            "Three-Way Color · Master Wheel",
+            "master_hue_angle",
+        ),
+        (
+            "三向色轮 · 输入输出色阶",
+            "parameter-group-color-wheel-levels",
+            "三向色轮 · 输入输出色阶",
+            "Three-Way Color · Input/Output Levels",
+            "input_black_level",
+        ),
+        (
+            "三向色轮 · 阴影",
+            "parameter-group-color-wheel-shadows",
+            "三向色轮 · 阴影",
+            "Three-Way Color · Shadows",
+            "shadow_hue_angle",
+        ),
+        (
+            "三向色轮 · 中间调",
+            "parameter-group-color-wheel-midtones",
+            "三向色轮 · 中间调",
+            "Three-Way Color · Midtones",
+            "midtone_hue_angle",
+        ),
+        (
+            "三向色轮 · 高光",
+            "parameter-group-color-wheel-highlights",
+            "三向色轮 · 高光",
+            "Three-Way Color · Highlights",
+            "highlight_hue_angle",
+        ),
+    ];
+    let mut group_keys = BTreeSet::new();
+    for (literal, key, zh_group, en_group, representative) in groups {
+        assert_eq!(
+            builtin_parameter_group_message_id(literal),
+            Some(key),
+            "group arm {literal}"
+        );
+        assert_eq!(zh.text(key), zh_group, "{key} zh");
+        assert_eq!(en.text(key), en_group, "{key} en");
+        assert!(
+            pseudo.requested.get_message(key).is_some(),
+            "missing Pseudo group {key}"
+        );
+        group_keys.insert(key.to_owned());
+        let address = format!("mondrian.effect.builtin.color_wheel.{representative}.label");
+        assert_eq!(
+            zh.parameter_group_text(&address, literal),
+            zh_group,
+            "{literal} zh heading"
+        );
+        assert_eq!(
+            en.parameter_group_text(&address, literal),
+            en_group,
+            "{literal} en heading"
+        );
+    }
+    assert_eq!(group_keys.len(), 7, "seven new group ids");
+    // No Stage-B secondary group is registered or present in this delivery.
+    assert_eq!(
+        builtin_parameter_group_message_id("三向色轮 · 辅助颜色校正"),
+        None
+    );
+
+    let mut new_keys = label_keys;
+    new_keys.extend(group_keys);
+    assert_eq!(new_keys.len(), 42, "35 labels + 7 groups");
+    let mut catalog_key_sets = Vec::new();
+    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+        assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+        assert!(
+            catalog.ends_with('\n'),
+            "{locale} catalog needs its final LF"
+        );
+        let keys = catalog
+            .lines()
+            .filter_map(|line| {
+                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            keys.len(),
+            5441,
+            "{locale} raw catalog ids after COL-09 Stage A"
+        );
+        for key in &new_keys {
+            assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
+        }
+        for untouched in [
+            "effect-color-wheel",
+            "parameter-group-primaries",
+            "parameter-mondrian-effect-builtin-color-wheel-offset-label",
+            "parameter-mondrian-effect-builtin-color-wheel-lift-label",
+            "parameter-mondrian-effect-builtin-color-wheel-gamma-label",
+            "parameter-mondrian-effect-builtin-color-wheel-gain-label",
+            "effect-color-balance",
+        ] {
+            assert!(
+                keys.contains(untouched),
+                "{locale} lost earlier key {untouched}"
+            );
         }
         catalog_key_sets.push(keys);
     }

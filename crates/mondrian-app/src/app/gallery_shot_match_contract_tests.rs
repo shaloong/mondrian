@@ -210,6 +210,37 @@ fn gallery_capture_compare_and_shot_match_are_atomic_and_undoable() {
     let authored_gain =
         effect.evaluate_vec3_parameter(&gain_parameter, TimelineTime::ZERO, glam::Vec3::ZERO);
     assert!((authored_gain - glam::Vec3::splat(1.6)).abs().max_element() < 1.0e-6);
+    // COL-09: Shot Match is a legacy Gain/Offset Primaries solution. It must
+    // keep the frozen four-key legacy bag and emit the old Primaries op, never
+    // the fresh 35-key three-way dialect.
+    assert_eq!(effect.properties.iter().count(), 4);
+    assert_eq!(
+        mondrian_effects::color_wheel_dialect(effect).expect("Shot Match dialect"),
+        mondrian_effects::ColorWheelDialect::Legacy
+    );
+    assert!(!mondrian_effects::color_wheel_uses_three_way_dialect(
+        effect
+    ));
+    let offset_parameter = EffectType::ColorWheel.parameter_id("offset").expect("Offset parameter");
+    let authored_offset =
+        effect.evaluate_vec3_parameter(&offset_parameter, TimelineTime::ZERO, glam::Vec3::ZERO);
+    assert!(authored_offset.is_finite());
+    let shot_match_graph = mondrian_effects::build_effect_render_graph(
+        std::slice::from_ref(effect),
+        TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .expect("legacy Shot Match node builds");
+    assert!(shot_match_graph.nodes.iter().any(|node| matches!(
+        &node.kind,
+        mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+            op: mondrian_effects::EffectRenderOp::Primaries { .. },
+            ..
+        } | mondrian_effects::EffectGraphNodeKind::DomainEffect {
+            op: mondrian_effects::EffectRenderOp::Primaries { .. },
+            ..
+        }
+    )));
 
     state
         .dispatch_action(
