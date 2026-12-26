@@ -3749,7 +3749,7 @@ mod tests {
     }
 
     #[test]
-    fn flm01_film_grain_localization_covers_stage_ab_labels_options_and_legacy_copy() {
+    fn flm01_film_grain_localization_covers_stage_abc_labels_options_and_legacy_copy() {
         use std::collections::BTreeSet;
 
         use mondrian_core::automation::PropertyValue;
@@ -3763,8 +3763,8 @@ mod tests {
             .expect("Grain definition");
         assert_eq!(
             effect.properties.iter().count(),
-            33,
-            "fresh Grain carries the legacy amount/size rows plus the 31 Stage-A/B controls"
+            44,
+            "fresh Grain carries the legacy amount/size rows plus the 31 Stage-A/B and 11 Stage C controls"
         );
 
         // The legacy amount/size copy and the existing 颗粒/Grain group heading
@@ -3831,13 +3831,29 @@ mod tests {
             ("animation_speed", "动画速度", "Animation Speed"),
             ("animation_smoothly", "动画流畅", "Animation Smoothly"),
             ("random_seed", "随机植入", "Random Seed"),
+            ("blend_amount", "数量", "Amount"),
+            (
+                "matte_combination",
+                "结合匹配和蒙版使用",
+                "Combine Match and Mask Using",
+            ),
+            ("matte_blur", "模糊遮罩", "Blur Matte"),
+            ("match_mode", "匹配颜色使用", "Match Color Using"),
+            ("match_color", "匹配颜色", "Matching Color"),
+            ("match_tolerance", "匹配容差", "Matching Tolerance"),
+            ("match_softness", "匹配柔和度", "Matching Softness"),
+            ("match_invert", "反转匹配", "Invert Match"),
+            ("matte_source", "蒙版图层", "Mask Layer"),
+            ("matte_channel", "蒙版模式", "Masking Mode"),
+            ("matte_size", "如果蒙版大小不同", "If Mask Size Differs"),
         ];
-        assert_eq!(labels.len(), 31);
+        assert_eq!(labels.len(), 42);
         let mut label_keys = BTreeSet::new();
         for (parameter, zh_label, en_label) in labels {
             assert!(
-                mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS.contains(&parameter),
-                "{parameter} is a declared Stage-A/B id"
+                mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS.contains(&parameter)
+                    || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS.contains(&parameter),
+                "{parameter} is a declared Stage-A/B/C id"
             );
             let address = format!("mondrian.effect.builtin.grain.{parameter}.label");
             assert_eq!(
@@ -3874,7 +3890,7 @@ mod tests {
                 "{parameter} display name"
             );
         }
-        assert_eq!(label_keys.len(), 31, "31 new label ids");
+        assert_eq!(label_keys.len(), 42, "42 v2 label ids");
 
         // Five blend-mode options resolve through the new `builtin.grain.`
         // allowlist; the existing legacy label addresses keep their copy.
@@ -3934,11 +3950,71 @@ mod tests {
             );
         }
 
-        // Both catalogs carry the 36 new FLM-01 keys (31 labels + 5 options;
-        // the group already existed) and keep all legacy Grain copy.
+        // Stage C: sixteen new option messages across the four protection
+        // menus. `builtin.grain.` is already on the parameter allowlist, and
+        // FTL keys normalize the repeated underscores in inverted_* keys.
+        let stage_c_options = [
+            ("matte_combination", "multiply", "正片叠底", "Multiply"),
+            ("matte_combination", "screen", "滤色", "Screen"),
+            ("match_mode", "off", "关闭", "Off"),
+            ("match_mode", "rgb", "RGB", "RGB"),
+            ("match_mode", "hue", "色相", "Hue"),
+            ("match_mode", "chroma", "色度", "Chroma"),
+            ("match_mode", "luminance", "亮度", "Luminance"),
+            ("match_mode", "red", "红色通道", "Red Channel"),
+            ("match_mode", "green", "绿色通道", "Green Channel"),
+            ("match_mode", "blue", "蓝色通道", "Blue Channel"),
+            ("matte_channel", "intensity", "强度", "Intensity"),
+            ("matte_channel", "alpha", "Alpha", "Alpha"),
+            (
+                "matte_channel",
+                "inverted_intensity",
+                "反转强度",
+                "Inverted Intensity",
+            ),
+            (
+                "matte_channel",
+                "inverted_alpha",
+                "反转 Alpha",
+                "Inverted Alpha",
+            ),
+            ("matte_size", "center", "居中", "Center"),
+            ("matte_size", "stretch", "拉伸以适合", "Stretch to Fit"),
+        ];
+        for (parameter, key, zh_label, en_label) in stage_c_options {
+            let address = format!("builtin.grain.{parameter}.{key}");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            option_keys.insert(message);
+        }
+        assert_eq!(
+            option_keys.len(),
+            21,
+            "five blend options + sixteen Stage C option ids"
+        );
+
+        // Both catalogs carry the 63 Stage A/B/C FLM-01 keys (42 labels +
+        // 21 options; the group already existed) and keep all legacy Grain copy.
         let mut new_keys = label_keys;
         new_keys.extend(option_keys);
-        assert_eq!(new_keys.len(), 36, "31 labels + 5 blend options");
+        assert_eq!(
+            new_keys.len(),
+            63,
+            "42 labels + 5 blend options + 16 Stage C options"
+        );
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
             assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
             let keys = catalog
@@ -3958,6 +4034,126 @@ mod tests {
             ] {
                 assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
             }
+        }
+    }
+
+    #[test]
+    fn flm01_film_grain_stage_c_menu_schema_and_catalog_counts_match() {
+        use std::collections::BTreeSet;
+
+        use mondrian_core::automation::PropertyValue;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let effect = mondrian_effects::instantiate_effect_node(mondrian_effects::EffectType::Grain)
+            .expect("Grain definition");
+        let cases: [(&str, &str, &[&str], &[&str], &[&str]); 4] = [
+            (
+                "matte_combination",
+                "multiply",
+                &["multiply", "screen"],
+                &["正片叠底", "滤色"],
+                &["Multiply", "Screen"],
+            ),
+            (
+                "match_mode",
+                "rgb",
+                &[
+                    "off",
+                    "rgb",
+                    "hue",
+                    "chroma",
+                    "luminance",
+                    "red",
+                    "green",
+                    "blue",
+                ],
+                &[
+                    "关闭",
+                    "RGB",
+                    "色相",
+                    "色度",
+                    "亮度",
+                    "红色通道",
+                    "绿色通道",
+                    "蓝色通道",
+                ],
+                &[
+                    "Off",
+                    "RGB",
+                    "Hue",
+                    "Chroma",
+                    "Luminance",
+                    "Red Channel",
+                    "Green Channel",
+                    "Blue Channel",
+                ],
+            ),
+            (
+                "matte_channel",
+                "intensity",
+                &["intensity", "alpha", "inverted_intensity", "inverted_alpha"],
+                &["强度", "Alpha", "反转强度", "反转 Alpha"],
+                &["Intensity", "Alpha", "Inverted Intensity", "Inverted Alpha"],
+            ),
+            (
+                "matte_size",
+                "center",
+                &["center", "stretch"],
+                &["居中", "拉伸以适合"],
+                &["Center", "Stretch to Fit"],
+            ),
+        ];
+        for (parameter, default_key, expected_keys, zh_labels, en_labels) in cases {
+            let row = effect
+                .properties
+                .property(&mondrian_effects::EffectType::Grain.property_path(parameter))
+                .unwrap_or_else(|| panic!("Stage C row {parameter}"));
+            let schema = &row.descriptor.schema;
+            assert_eq!(
+                schema.value_type,
+                mondrian_core::PropertyValueType::Enum,
+                "{parameter}"
+            );
+            assert_eq!(
+                schema.default_value,
+                PropertyValue::Enum(default_key.to_owned()),
+                "{parameter} default"
+            );
+            assert!(!schema.is_animatable, "{parameter} is a static menu");
+            let keys =
+                schema.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>();
+            assert_eq!(
+                keys.as_slice(),
+                expected_keys,
+                "{parameter} stable key order"
+            );
+            for ((option, zh_label), en_label) in
+                schema.enum_options.iter().zip(zh_labels).zip(en_labels)
+            {
+                let address = format!("builtin.grain.{parameter}.{}", option.key);
+                assert_eq!(option.message_id, address, "{parameter} option message id");
+                assert_eq!(
+                    zh.parameter_text(&option.message_id, "missing"),
+                    *zh_label,
+                    "{address} zh"
+                );
+                assert_eq!(
+                    en.parameter_text(&option.message_id, "missing"),
+                    *en_label,
+                    "{address} en"
+                );
+            }
+        }
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(keys.len(), 5364, "{locale} raw catalog ids after Stage C");
         }
     }
 }

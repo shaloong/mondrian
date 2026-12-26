@@ -1,4 +1,4 @@
-//! FLM-01 Film Grain Stage A+B additive v2 dialect on `builtin.grain`.
+//! FLM-01 Film Grain Stage A+B+C additive v2 dialect on `builtin.grain`.
 //!
 //! Fresh `builtin.grain` nodes carry the frozen legacy `amount` and `size`
 //! rows plus the 31 Stage-A/B controls of the workbook's Add Grain layout:
@@ -9,14 +9,28 @@
 //! `*_highlights`) and the deterministic animation controls
 //! (speed/smoothness/seed).
 //!
-//! Additive-v2 landing rule: storing any of the 31 v2 keys selects the fresh
-//! dialect, and that bag must be the complete 33-property bag (legacy
-//! `amount` and `size` plus the 31 v2 keys). The preserved legacy dialect is
-//! any saved subset of the frozen `amount`/`size` pair with no v2 key. Partial,
-//! mixed, extra, wrong-type, non-finite, out-of-range and unknown-option bags
-//! fail closed as `InvalidAuthorState`; nothing is defaulted, clamped or
-//! auto-upgraded. The legacy `amount` and `size` are inert in v2: they never
-//! enter the grade, hash, op or pixels.
+//! Stage C appends the eleven matte/mask controls after `random_seed`:
+//! `blend_amount`, `matte_combination`, `matte_blur`, `match_mode`,
+//! `match_color`, `match_tolerance`, `match_softness`, `match_invert`,
+//! `matte_source`, `matte_channel` and `matte_size`. They are not part of the
+//! [`FilmGrainGrade`] kernel or its hash: the builder compiles them into the
+//! existing Qualifier / SetMatte(aux Layer) / MaskCombine / MatteFeather /
+//! MatteMix graph nodes around the unchanged `FilmGrain` op. With no colour
+//! match and no bound mask layer the matte is all black (the Amount control is
+//! a matte-white restore toward the original, not a global opacity). A zero
+//! `blend_amount` and an identity grain both emit no matte nodes at all.
+//!
+//! Additive-v2 landing rule: a fresh bag carries all 44 descriptors (legacy
+//! `amount`/`size`, the 31 Stage-A/B keys and the 11 Stage C keys). Any Stage C
+//! key selects the Stage-C shape, which requires exactly those 44 properties.
+//! A bag carrying only the 33 legacy + Stage-A/B descriptors is the preserved
+//! Stage-A/B shape and remains valid at its old defaults (no matte nodes). The
+//! preserved legacy dialect is any saved subset of the frozen `amount`/`size`
+//! pair with no v2 key. Partial, mixed, extra, wrong-type, non-finite,
+//! out-of-range and unknown-option bags fail closed as `InvalidAuthorState`;
+//! nothing is defaulted, clamped or auto-upgraded. The legacy `amount` and
+//! `size` are inert in every v2 dialect: they never enter the grade, hash, op
+//! or pixels.
 //!
 //! Legacy bags keep [`crate::adjustment`]'s old `Grain { amount }` op (hash 5,
 //! shape 6), its raw RGBA8/CPU/GPU pixels and the legacy point kind 4. Fresh
@@ -45,20 +59,37 @@
 //! pixels bit-for-bit. `monochrome` ignores the RGB channel-balance block
 //! exactly as it ignores RGB strengths, RGB sizes and saturation.
 //!
-//! Deferred and deliberately absent: matte/mask and `数量` restore controls
-//! (Stage C), the numeric preset menu (no grounded stock assets), and
-//! preview-region Center/Width/Height (editor UI only). FLM-01 remains P1
-//! partial: Stage A+B covers 31 of the 46 workbook rows.
+//! Stage C is a disclosed Mondrian clean-room matte/mask contract built from
+//! the already-landed RES-01 primitives. Colour matching uses the existing
+//! [`GrainColorMatchMode`] coverage contract from the ungraded entering image
+//! in working scene-linear RGB; a bound `matte_source` is an external RGBA
+//! raster projected through Set Matte's centered/stretched contracts; the two
+//! branches combine by Multiply/Screen then optionally feather through the
+//! existing AlphaMask-only box blur; finally MatteMix restores the original
+//! RGB through `clamp01(matte) * blend_amount/100`. Alpha is never changed by
+//! the matte path. No new render op, hash/shape tag, temporal op, GPU lane or
+//! renderer/WGSL change is introduced.
+//!
+//! Deferred and deliberately absent: the numeric preset menu (no grounded
+//! stock assets), and preview-region Center/Width/Height (editor UI only).
+//! FLM-01 remains P1 partial: Stage A+B+C covers 42 of the 46 workbook rows
+//! (42 of the 43 output-affecting rows); true Match Grain source matching is
+//! still outside those controls.
 
 use std::hash::{Hash, Hasher};
 
-use mondrian_core::{PropertyValue, TimelineTime};
+use mondrian_core::{Color, PropertyValue, TimelineTime, VisualSourceReference};
 
 use crate::noise::{
     noise_hash, noise_sample, NOISE_SALT_BLUE, NOISE_SALT_GREEN, NOISE_SALT_LUMINANCE,
     NOISE_SALT_RED,
 };
-use crate::{EffectFrameContext, EffectNode, EffectType};
+use crate::{
+    EffectColorDomain, EffectColorDomainContract, EffectEvalContext, EffectFrameContext,
+    EffectGraphBuildError, EffectGraphBuilderState, EffectGraphNodeId, EffectNode, EffectRenderOp,
+    EffectType, EffectValueFormat, EffectWorkingPrecision, GrainColorMatchMode, MaskCombineMode,
+    PreparedQualifier, SetMatteChannel,
+};
 
 /// Stored key of the frozen legacy Grain strength row.
 pub const GRAIN_LEGACY_AMOUNT_PARAMETER: &str = "amount";
@@ -104,6 +135,21 @@ pub const FILM_GRAIN_V2_PARAMETER_IDS: [&str; 31] = [
     "random_seed",
 ];
 
+/// The eleven Stage C matte/mask stored property IDs, in schema order.
+pub const FILM_GRAIN_STAGE_C_PARAMETER_IDS: [&str; 11] = [
+    "blend_amount",
+    "matte_combination",
+    "matte_blur",
+    "match_mode",
+    "match_color",
+    "match_tolerance",
+    "match_softness",
+    "match_invert",
+    "matte_source",
+    "matte_channel",
+    "matte_size",
+];
+
 /// Fixed Mondrian grain depth: `delta_c = 0.04 * intensity * gain_c * W * g_c`.
 pub const FILM_GRAIN_DEPTH: f32 = 0.04;
 /// Fixed fallback frame rate when no `EffectFrameContext` is available.
@@ -139,6 +185,16 @@ pub const FILM_GRAIN_DEFAULT_ANIMATION_SPEED: f32 = 1.0;
 pub const FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY: f32 = 0.0;
 /// Default `random_seed` in `[0, 10000]`.
 pub const FILM_GRAIN_DEFAULT_RANDOM_SEED: f32 = 0.0;
+/// Default `blend_amount` in `[0, 100]` (0 leaves the grain untouched).
+pub const FILM_GRAIN_DEFAULT_BLEND_AMOUNT: f32 = 0.0;
+/// Default `matte_blur` in `[0, 100]` pixels.
+pub const FILM_GRAIN_DEFAULT_MATTE_BLUR: f32 = 0.0;
+/// Default `match_color` RGB in `[0, 1]^3` (neutral mid-grey).
+pub const FILM_GRAIN_DEFAULT_MATCH_COLOR: [f32; 3] = [0.5, 0.5, 0.5];
+/// Default `match_tolerance` in `[0, 1]`.
+pub const FILM_GRAIN_DEFAULT_MATCH_TOLERANCE: f32 = 0.1;
+/// Default `match_softness` in `[0, 1]`.
+pub const FILM_GRAIN_DEFAULT_MATCH_SOFTNESS: f32 = 0.1;
 
 /// Upper bound of `intensity`.
 pub const FILM_GRAIN_MAX_INTENSITY: f32 = 100.0;
@@ -170,6 +226,14 @@ pub const FILM_GRAIN_MAX_ANIMATION_SPEED: f32 = 1.0;
 pub const FILM_GRAIN_MAX_ANIMATION_SMOOTHLY: f32 = 1.0;
 /// Upper bound of `random_seed`.
 pub const FILM_GRAIN_MAX_RANDOM_SEED: f32 = 10000.0;
+/// Upper bound of `blend_amount`.
+pub const FILM_GRAIN_MAX_BLEND_AMOUNT: f32 = 100.0;
+/// Upper bound of `matte_blur` in pixels.
+pub const FILM_GRAIN_MAX_MATTE_BLUR: f32 = 100.0;
+/// Upper bound of each `match_color` RGBA component.
+pub const FILM_GRAIN_MAX_MATCH_COLOR: f32 = 1.0;
+/// Upper bound of `match_tolerance` and `match_softness`.
+pub const FILM_GRAIN_MAX_MATCH_NORMALIZED: f32 = 1.0;
 
 /// The five AE-documented Add Grain blending modes, in documented order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -236,6 +300,153 @@ impl FilmGrainBlendMode {
     }
 
     /// Resolves a stored menu key.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_key() == key)
+    }
+}
+
+/// How the colour-key matte and external layer matte combine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilmGrainMatteCombination {
+    /// Coverages multiply: `C * L`.
+    Multiply,
+    /// Coverage screen: `C + (1 - C) * L`.
+    Screen,
+}
+
+impl FilmGrainMatteCombination {
+    /// Mondrian default choice (`Multiply`, the first host option).
+    pub const DEFAULT: Self = Self::Multiply;
+
+    /// Every menu entry in host menu order.
+    pub const ALL: [Self; 2] = [Self::Multiply, Self::Screen];
+
+    /// Stable persisted menu key.
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+        }
+    }
+
+    /// Schema-owned fallback caption (localized copy lives in FTL).
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::Multiply => "正片叠底",
+            Self::Screen => "滤色",
+        }
+    }
+
+    /// Resolves a persisted menu key.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_key() == key)
+    }
+}
+
+/// Source channel interpreted by the Stage C layer matte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilmGrainMatteChannel {
+    /// Premultiplied 0.299/0.587/0.114 luma, not inverted.
+    Intensity,
+    /// Alpha, not inverted.
+    Alpha,
+    /// One minus the premultiplied intensity.
+    InvertedIntensity,
+    /// One minus alpha.
+    InvertedAlpha,
+}
+
+impl FilmGrainMatteChannel {
+    /// Mondrian default choice (`Intensity`, the first host option).
+    pub const DEFAULT: Self = Self::Intensity;
+
+    /// Every menu entry in host menu order.
+    pub const ALL: [Self; 4] = [
+        Self::Intensity,
+        Self::Alpha,
+        Self::InvertedIntensity,
+        Self::InvertedAlpha,
+    ];
+
+    /// Stable persisted menu key.
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Intensity => "intensity",
+            Self::Alpha => "alpha",
+            Self::InvertedIntensity => "inverted_intensity",
+            Self::InvertedAlpha => "inverted_alpha",
+        }
+    }
+
+    /// Schema-owned fallback caption (localized copy lives in FTL).
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::Intensity => "强度",
+            Self::Alpha => "Alpha",
+            Self::InvertedIntensity => "反转强度",
+            Self::InvertedAlpha => "反转 Alpha",
+        }
+    }
+
+    /// Resolves a persisted menu key.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_key() == key)
+    }
+
+    /// Set Matte source channel and post-extraction inversion flag.
+    #[must_use]
+    pub(crate) const fn set_matte_channel(self) -> (SetMatteChannel, bool) {
+        match self {
+            Self::Intensity => (SetMatteChannel::Luminance, false),
+            Self::Alpha => (SetMatteChannel::Alpha, false),
+            Self::InvertedIntensity => (SetMatteChannel::Luminance, true),
+            Self::InvertedAlpha => (SetMatteChannel::Alpha, true),
+        }
+    }
+}
+
+/// Projection mode for a layer matte whose extent differs from the primary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilmGrainMatteSize {
+    /// Integer-texel centering; outside the layer is transparent.
+    Center,
+    /// Bilinear stretch over the primary frame with transparent borders.
+    Stretch,
+}
+
+impl FilmGrainMatteSize {
+    /// Mondrian default choice (`Center`, the first host option).
+    pub const DEFAULT: Self = Self::Center;
+
+    /// Every menu entry in host menu order.
+    pub const ALL: [Self; 2] = [Self::Center, Self::Stretch];
+
+    /// Stable persisted menu key.
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    /// Schema-owned fallback caption (localized copy lives in FTL).
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::Center => "居中",
+            Self::Stretch => "拉伸以适合",
+        }
+    }
+
+    /// Resolves a persisted menu key.
     #[must_use]
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.as_key() == key)
@@ -347,13 +558,82 @@ impl Default for FilmGrainParameters {
     }
 }
 
-/// Legacy/v2 structural classification of a `builtin.grain` bag.
+/// The eleven validated Stage C matte/mask controls for one frame.
+///
+/// These values do not enter [`FilmGrainGrade`] or its hash. The builder turns
+/// them into existing matte nodes around the unchanged grain op; the defaults
+/// compose to an inert all-black matte with `blend_amount = 0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmGrainStageC {
+    /// Percentage of the original RGB restored through matte-white coverage, `[0, 100]`.
+    pub blend_amount: f32,
+    /// Multiply or Screen when both the colour-key matte and layer matte exist.
+    pub matte_combination: FilmGrainMatteCombination,
+    /// Final AlphaMask box-feather radius in output pixels, `[0, 100]`.
+    pub matte_blur: f32,
+    /// Colour-key matching criterion; `Off` omits the branch.
+    pub match_mode: GrainColorMatchMode,
+    /// Matching colour RGB in `[0, 1]^3` (the stored alpha is validated and ignored).
+    pub match_color: [f32; 3],
+    /// Inclusive colour-distance tolerance in `[0, 1]`.
+    pub match_tolerance: f32,
+    /// Soft transition width in `[0, 1]`.
+    pub match_softness: f32,
+    /// Invert the colour-match coverage after matching.
+    pub match_invert: bool,
+    /// Bound external RGBA layer reference, or `Unbound` to omit the branch.
+    pub matte_source: VisualSourceReference,
+    /// Channel interpreted from the projected layer raster.
+    pub matte_channel: FilmGrainMatteChannel,
+    /// Centered or stretched projection of a differently sized layer.
+    pub matte_size: FilmGrainMatteSize,
+}
+
+impl Default for FilmGrainStageC {
+    fn default() -> Self {
+        Self {
+            blend_amount: FILM_GRAIN_DEFAULT_BLEND_AMOUNT,
+            matte_combination: FilmGrainMatteCombination::DEFAULT,
+            matte_blur: FILM_GRAIN_DEFAULT_MATTE_BLUR,
+            match_mode: GrainColorMatchMode::Rgb,
+            match_color: FILM_GRAIN_DEFAULT_MATCH_COLOR,
+            match_tolerance: FILM_GRAIN_DEFAULT_MATCH_TOLERANCE,
+            match_softness: FILM_GRAIN_DEFAULT_MATCH_SOFTNESS,
+            match_invert: false,
+            matte_source: VisualSourceReference::Unbound,
+            matte_channel: FilmGrainMatteChannel::DEFAULT,
+            matte_size: FilmGrainMatteSize::DEFAULT,
+        }
+    }
+}
+
+impl FilmGrainStageC {
+    /// Whether a colour-key or layer matte branch would be built when the
+    /// amount is positive. False means the matte is all black and Amount is inert.
+    #[must_use]
+    pub const fn has_matte_branch(&self) -> bool {
+        !matches!(self.match_mode, GrainColorMatchMode::Off)
+            || !matches!(self.matte_source, VisualSourceReference::Unbound)
+    }
+
+    /// Unit MatteMix amount derived from the percentage control.
+    #[must_use]
+    pub const fn mix_amount(&self) -> f32 {
+        self.blend_amount / 100.0
+    }
+}
+
+/// Legacy/Stage-A/B/Stage-C structural classification of a `builtin.grain` bag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilmGrainDialect {
     /// The frozen `amount`/`size` subset: old `Grain { amount }` op.
     Legacy,
-    /// The complete fresh 33-property bag: the additive `FilmGrain` op.
-    FilmGrain,
+    /// The preserved complete 33-property legacy + Stage-A/B bag: the additive
+    /// `FilmGrain` op with no matte nodes.
+    StageAb,
+    /// The complete 44-property fresh bag: the additive `FilmGrain` op plus
+    /// optional Stage C matte/mask graph nodes.
+    StageC,
 }
 
 /// Why Film Grain v2 controls or a frame could not be accepted.
@@ -377,13 +657,19 @@ pub enum FilmGrainError {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored blend-mode key is not one of the five supported options.
-    #[error("Film Grain parameter `{parameter}` has unknown blend mode `{key}`")]
+    /// The stored menu key is not one of that parameter's supported options.
+    #[error("Film Grain parameter `{parameter}` has unknown option `{key}`")]
     UnknownOption {
         /// Parameter identifier.
         parameter: &'static str,
         /// The unrecognized stored menu key.
         key: String,
+    },
+    /// A stored VisualSource value is present but is not a valid static source binding.
+    #[error("Film Grain parameter `{parameter}` is not a valid visual source")]
+    InvalidVisualSource {
+        /// Parameter identifier.
+        parameter: &'static str,
     },
     /// A complete fresh v2 bag is missing a key.
     #[error("Film Grain bag is missing parameter `{parameter}`")]
@@ -391,8 +677,11 @@ pub enum FilmGrainError {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored bag is not a legacy subset or the complete fresh bag.
-    #[error("Film Grain bag must be a legacy amount/size subset or the complete fresh v2 bag")]
+    /// The stored bag is not a legacy subset, the complete Stage-A/B bag or the
+    /// complete fresh Stage-C bag.
+    #[error(
+        "Film Grain bag must be a legacy amount/size subset, the complete 33-property Stage-A/B bag, or the complete fresh 44-property v2 bag"
+    )]
     MixedDialect,
     /// Film Grain controls were requested for a different effect type.
     #[error("Film Grain controls may only be evaluated on builtin.grain")]
@@ -874,9 +1163,10 @@ fn has_grain_parameter(effect: &EffectNode, parameter: &str) -> bool {
 }
 
 /// Structural presentation predicate: true when a Grain bag stores at least
-/// one of the 31 v2-exclusive keys, even when the rest of the bag is malformed.
-/// Legacy bags store none of them. Definition-stable identity keeps the answer
-/// unchanged after clip placement namespaces the authoring paths.
+/// one of the 42 v2-exclusive keys (Stage A/B or Stage C), even when the rest
+/// of the bag is malformed. Legacy bags store none of them. Definition-stable
+/// identity keeps the answer unchanged after clip placement namespaces the
+/// authoring paths.
 #[must_use]
 pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
     if effect.effect_type != EffectType::Grain {
@@ -884,16 +1174,19 @@ pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
     }
     FILM_GRAIN_V2_PARAMETER_IDS
         .iter()
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS.iter())
         .any(|parameter| has_grain_parameter(effect, parameter))
 }
 
 /// Classifies a Grain bag and enforces the complete-bag rule.
 ///
 /// The legacy dialect is any saved subset of `amount`/`size` with no v2 key
-/// and no other key. Any v2 key selects the fresh dialect, which must carry
-/// exactly the 33 canonical descriptors (both legacy rows plus all 31 v2 keys).
-/// Partial, mixed, duplicate and extra-key bags fail closed; nothing is
-/// defaulted, inferred or silently migrated here.
+/// and no other key. A Stage-A/B-only v2 key selects the preserved complete
+/// 33-property shape (both legacy rows plus all 31 Stage-A/B keys). Any Stage C
+/// key selects the fresh Stage-C shape, which must carry exactly all 44
+/// canonical descriptors (legacy + 31 Stage-A/B + 11 Stage C). Partial, mixed,
+/// duplicate and extra-key bags fail closed; nothing is defaulted, inferred or
+/// silently migrated here.
 ///
 /// # Errors
 ///
@@ -919,7 +1212,9 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
         let expected = grain_parameter_id(parameter);
         stored.contains(&&expected)
     };
-    if !FILM_GRAIN_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter)) {
+    let has_stage_c = FILM_GRAIN_STAGE_C_PARAMETER_IDS.iter().any(|parameter| has(parameter));
+    let has_stage_ab = FILM_GRAIN_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter));
+    if !has_stage_ab && !has_stage_c {
         let only_legacy = stored.iter().all(|parameter_id| {
             FILM_GRAIN_LEGACY_PARAMETER_IDS
                 .iter()
@@ -930,26 +1225,37 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
         }
         return Ok(FilmGrainDialect::Legacy);
     }
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_V2_PARAMETER_IDS)
-    {
+    let stage_c = has_stage_c;
+    let mut required = FILM_GRAIN_LEGACY_PARAMETER_IDS.to_vec();
+    required.extend(FILM_GRAIN_V2_PARAMETER_IDS);
+    if stage_c {
+        required.extend(FILM_GRAIN_STAGE_C_PARAMETER_IDS);
+    }
+    for parameter in &required {
         if !has(parameter) {
             return Err(FilmGrainError::MissingParameter { parameter });
         }
     }
-    if stored.len() != FILM_GRAIN_LEGACY_PARAMETER_IDS.len() + FILM_GRAIN_V2_PARAMETER_IDS.len() {
+    if stored.len() != required.len() {
         return Err(FilmGrainError::MixedDialect);
     }
-    Ok(FilmGrainDialect::FilmGrain)
+    Ok(if stage_c {
+        FilmGrainDialect::StageC
+    } else {
+        FilmGrainDialect::StageAb
+    })
 }
 
 /// Evaluates a Grain node at `time`.
 ///
 /// Returns `Ok(None)` for the frozen legacy dialect (the caller keeps the old
-/// `amount` path, reading only `amount`). A v2 node returns the validated
-/// canonical grade compiled for the resolved frame coordinate; the legacy
-/// `amount` and `size` are never read in that dialect. Every v2 property is
-/// evaluated at the exact authored time and validated, so animated values are
-/// checked per frame. Any failure is a typed error naming the parameter; the
+/// `amount` path, reading only `amount`). A Stage-A/B or Stage-C node returns
+/// the validated canonical grade compiled for the resolved frame coordinate;
+/// the legacy `amount` and `size` are never read in those dialects. Every
+/// Stage-A/B property is evaluated at the exact authored time and validated,
+/// so animated values are checked per frame. A Stage-C node also validates the
+/// 11 matte/mask controls (their nodes are appended by the builder, not folded
+/// into the grade). Any failure is a typed error naming the parameter; the
 /// caller must fail closed as `InvalidAuthorState` and never fall back to
 /// legacy.
 ///
@@ -961,13 +1267,15 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
 /// # Errors
 ///
 /// Propagates the structural/dialect and per-parameter validation errors from
-/// [`film_grain_dialect`], the value readers and [`FilmGrainGrade::new`].
+/// [`film_grain_dialect`], the value readers, [`FilmGrainGrade::new`] and
+/// [`film_grain_stage_c_from_node`].
 pub fn film_grain_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
     frame_context: Option<EffectFrameContext>,
 ) -> Result<Option<FilmGrainGrade>, FilmGrainError> {
-    if film_grain_dialect(effect)? == FilmGrainDialect::Legacy {
+    let dialect = film_grain_dialect(effect)?;
+    if dialect == FilmGrainDialect::Legacy {
         return Ok(None);
     }
     let value = |parameter: &'static str| -> Result<PropertyValue, FilmGrainError> {
@@ -984,22 +1292,7 @@ pub fn film_grain_grade_from_node(
         _ => Err(FilmGrainError::WrongType { parameter }),
     };
     let tint_color = match value("tint_color")? {
-        PropertyValue::Color(color) => {
-            if !color.r.is_finite()
-                || !color.g.is_finite()
-                || !color.b.is_finite()
-                || !color.a.is_finite()
-            {
-                return Err(FilmGrainError::NonFinite { parameter: "tint_color" });
-            }
-            // A stored Color is RGBA; the tint formula uses RGB only. The alpha
-            // component is validated against the same hard 0..1 range as RGB
-            // and otherwise ignored, so HDR/negative tint alpha cannot leak in.
-            if !(0.0..=1.0).contains(&color.a) {
-                return Err(FilmGrainError::OutOfRange { parameter: "tint_color" });
-            }
-            [color.r, color.g, color.b]
-        }
+        PropertyValue::Color(color) => validated_color_rgb("tint_color", color)?,
         _ => return Err(FilmGrainError::WrongType { parameter: "tint_color" }),
     };
     let blend_mode = match value("blend_mode")? {
@@ -1043,7 +1336,148 @@ pub fn film_grain_grade_from_node(
     let frame_coordinate = frame_context
         .map(|frames| frames.frame_coordinate(time))
         .unwrap_or_else(|| time.to_f64() * FILM_GRAIN_FALLBACK_FRAME_RATE);
-    Ok(Some(FilmGrainGrade::new(parameters, frame_coordinate)?))
+    let grade = FilmGrainGrade::new(parameters, frame_coordinate)?;
+    if dialect == FilmGrainDialect::StageC {
+        parse_stage_c(effect, time)?;
+    }
+    Ok(Some(grade))
+}
+
+/// Validates and compiles the eleven Stage C matte/mask controls for `time`.
+///
+/// Returns `Ok(None)` for the frozen legacy dialect and the preserved
+/// Stage-A/B dialect (which never reads a Stage C key). A Stage-C node returns
+/// the canonical controls in schema order with the same finiteness, hard-range
+/// and menu-key validation as the grade. `matte_source` must be a valid static
+/// [`PropertyValue::VisualSource`] (bound or explicitly `Unbound`); a wrong
+/// value type is [`FilmGrainError::WrongType`] and an invalid stored source
+/// binding is [`FilmGrainError::InvalidVisualSource`].
+///
+/// # Errors
+///
+/// Propagates structural errors from [`film_grain_dialect`] and parameter-named
+/// value errors. Every Stage C control fails closed; nothing is defaulted,
+/// clamped or migrated.
+pub fn film_grain_stage_c_from_node(
+    effect: &EffectNode,
+    time: TimelineTime,
+) -> Result<Option<FilmGrainStageC>, FilmGrainError> {
+    if film_grain_dialect(effect)? != FilmGrainDialect::StageC {
+        return Ok(None);
+    }
+    parse_stage_c(effect, time).map(Some)
+}
+
+/// Validates one stored RGBA color using the hard 0..1 contract and returns its
+/// RGB channels. Every component (including the ignored alpha) must be finite
+/// and within range.
+fn validated_color_rgb(parameter: &'static str, color: Color) -> Result<[f32; 3], FilmGrainError> {
+    if !color.r.is_finite() || !color.g.is_finite() || !color.b.is_finite() || !color.a.is_finite()
+    {
+        return Err(FilmGrainError::NonFinite { parameter });
+    }
+    if !(0.0..=1.0).contains(&color.r)
+        || !(0.0..=1.0).contains(&color.g)
+        || !(0.0..=1.0).contains(&color.b)
+        || !(0.0..=1.0).contains(&color.a)
+    {
+        return Err(FilmGrainError::OutOfRange { parameter });
+    }
+    Ok([color.r, color.g, color.b])
+}
+
+/// Parses and validates the 11 Stage C controls of an already-classified
+/// Stage-C bag, in schema order.
+fn parse_stage_c(
+    effect: &EffectNode,
+    time: TimelineTime,
+) -> Result<FilmGrainStageC, FilmGrainError> {
+    let value = |parameter: &'static str| -> Result<PropertyValue, FilmGrainError> {
+        effect
+            .evaluate_parameter(&grain_parameter_id(parameter), time)
+            .ok_or(FilmGrainError::MissingParameter { parameter })
+    };
+    let number = |parameter: &'static str| match value(parameter)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(FilmGrainError::WrongType { parameter }),
+    };
+    let boolean = |parameter: &'static str| match value(parameter)? {
+        PropertyValue::Bool(flag) => Ok(flag),
+        _ => Err(FilmGrainError::WrongType { parameter }),
+    };
+    let enum_key = |parameter: &'static str| match value(parameter)? {
+        PropertyValue::Enum(key) => Ok(key),
+        _ => Err(FilmGrainError::WrongType { parameter }),
+    };
+    let blend_amount = validate_parameter(
+        "blend_amount",
+        number("blend_amount")?,
+        0.0,
+        FILM_GRAIN_MAX_BLEND_AMOUNT,
+    )?;
+    let matte_combination_key = enum_key("matte_combination")?;
+    let matte_combination = FilmGrainMatteCombination::from_key(&matte_combination_key).ok_or(
+        FilmGrainError::UnknownOption {
+            parameter: "matte_combination",
+            key: matte_combination_key,
+        },
+    )?;
+    let matte_blur = validate_parameter(
+        "matte_blur",
+        number("matte_blur")?,
+        0.0,
+        FILM_GRAIN_MAX_MATTE_BLUR,
+    )?;
+    let match_mode_key = enum_key("match_mode")?;
+    let match_mode = GrainColorMatchMode::from_key(&match_mode_key)
+        .ok_or(FilmGrainError::UnknownOption { parameter: "match_mode", key: match_mode_key })?;
+    let match_color = match value("match_color")? {
+        PropertyValue::Color(color) => validated_color_rgb("match_color", color)?,
+        _ => return Err(FilmGrainError::WrongType { parameter: "match_color" }),
+    };
+    let match_tolerance = validate_parameter(
+        "match_tolerance",
+        number("match_tolerance")?,
+        0.0,
+        FILM_GRAIN_MAX_MATCH_NORMALIZED,
+    )?;
+    let match_softness = validate_parameter(
+        "match_softness",
+        number("match_softness")?,
+        0.0,
+        FILM_GRAIN_MAX_MATCH_NORMALIZED,
+    )?;
+    let match_invert = boolean("match_invert")?;
+    let matte_source = match value("matte_source")? {
+        PropertyValue::VisualSource(reference) => {
+            let parameter_id = grain_parameter_id("matte_source");
+            if effect.evaluate_visual_source_parameter(&parameter_id) != Some(reference) {
+                return Err(FilmGrainError::InvalidVisualSource { parameter: "matte_source" });
+            }
+            reference
+        }
+        _ => return Err(FilmGrainError::WrongType { parameter: "matte_source" }),
+    };
+    let matte_channel_key = enum_key("matte_channel")?;
+    let matte_channel = FilmGrainMatteChannel::from_key(&matte_channel_key).ok_or(
+        FilmGrainError::UnknownOption { parameter: "matte_channel", key: matte_channel_key },
+    )?;
+    let matte_size_key = enum_key("matte_size")?;
+    let matte_size = FilmGrainMatteSize::from_key(&matte_size_key)
+        .ok_or(FilmGrainError::UnknownOption { parameter: "matte_size", key: matte_size_key })?;
+    Ok(FilmGrainStageC {
+        blend_amount,
+        matte_combination,
+        matte_blur,
+        match_mode,
+        match_color,
+        match_tolerance,
+        match_softness,
+        match_invert,
+        matte_source,
+        matte_channel,
+        matte_size,
+    })
 }
 
 /// Keeps Film Grain v2 authoring errors parameter-named when the generic
@@ -1056,6 +1490,140 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
     film_grain_grade_from_node(effect, TimelineTime::ZERO, None)
         .err()
         .map(|error| error.to_string())
+}
+
+/// Primitive temporal input extent declared for a Stage C Grain instance.
+///
+/// Only a Stage-C bag with a potentially positive mix and a bound, retimed
+/// visual-source matte reads an auxiliary history sample. The finite extent is
+/// the exact authored retime offset; every other Stage C (and every legacy or
+/// Stage-A/B) instance stays current-frame. The grain kernel never reads
+/// primary history.
+pub(crate) fn author_time_extent(effect: &EffectNode) -> crate::EffectTemporalInputExtent {
+    if !matches!(film_grain_dialect(effect), Ok(FilmGrainDialect::StageC)) {
+        return crate::EffectTemporalInputExtent::CURRENT_FRAME;
+    }
+    let amount = grain_parameter_id("blend_amount");
+    let may_mix = effect.properties.iter().any(|(_, property)| {
+        property.descriptor.parameter_id() == &amount
+            && (matches!(property.static_value(), PropertyValue::Float(value) if *value > 0.0)
+                || (property.is_enabled() && property.is_animated()))
+    });
+    if !may_mix {
+        return crate::EffectTemporalInputExtent::CURRENT_FRAME;
+    }
+    let source = grain_parameter_id("matte_source");
+    match effect
+        .evaluate_visual_source_parameter(&source)
+        .and_then(VisualSourceReference::retime)
+    {
+        Some(retime) => crate::graph::temporal_input_extent_for_sample_offset(retime.time_offset),
+        None => crate::EffectTemporalInputExtent::CURRENT_FRAME,
+    }
+}
+
+fn append_film_grain_color_matte(
+    graph: &mut EffectGraphBuilderState,
+    original: EffectGraphNodeId,
+    qualifier: PreparedQualifier,
+) -> EffectGraphNodeId {
+    graph.set_current_output(original);
+    graph.append_unary_in_domain(
+        EffectRenderOp::Qualifier { qualifier: std::sync::Arc::new(qualifier) },
+        EffectColorDomainContract {
+            input: EffectColorDomain::SceneLinearRgb,
+            output: EffectColorDomain::AlphaMask,
+        },
+    )
+}
+
+/// Appends the Stage C matte branch around an already-emitted `FilmGrain`
+/// operation and returns the final AlphaMask node, or `None` when neither the
+/// colour match nor the layer branch exists (the matte is all black).
+///
+/// On the `None` path the current output is restored to the graded image, so
+/// the builder can skip `MatteMix` and leave the Stage-B graph untouched. The
+/// colour branch reads the ungraded entering picture; the layer branch opens
+/// the existing Float32 scene-linear straight auxiliary raster. Both feed the
+/// existing Multiply/Screen combine, optional alpha-only feather and the
+/// caller's MatteMix. No uniform full-matte fallback is ever synthesized.
+pub(crate) fn append_film_grain_matte(
+    effect: &EffectNode,
+    context: EffectEvalContext,
+    graph: &mut EffectGraphBuilderState,
+    original: EffectGraphNodeId,
+    matte: &FilmGrainStageC,
+) -> Result<Option<EffectGraphNodeId>, EffectGraphBuildError> {
+    let graded = graph.current_output();
+    if matte.blend_amount <= 0.0 {
+        graph.set_current_output(graded);
+        return Ok(None);
+    }
+    let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+        effect_key: effect.effect_type.key(),
+        effect_id: effect.id,
+        reason,
+    };
+    let color_mask = if matte.match_mode == GrainColorMatchMode::Off {
+        None
+    } else {
+        let qualifier = PreparedQualifier::new_color_match(
+            matte.match_mode,
+            matte.match_color,
+            matte.match_tolerance,
+            matte.match_softness,
+            matte.match_invert,
+            context.working_color_space,
+        )
+        .map_err(|error| invalid(error.to_string()))?
+        .ok_or_else(|| invalid("Film Grain colour match is enabled without a qualifier".into()))?;
+        Some(append_film_grain_color_matte(graph, original, qualifier))
+    };
+    let layer_mask = match matte.matte_source {
+        VisualSourceReference::Unbound => None,
+        _ => {
+            let source = grain_parameter_id("matte_source");
+            let (channel, invert) = matte.matte_channel.set_matte_channel();
+            let auxiliary = graph.append_visual_source_input(
+                effect,
+                &source,
+                EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                EffectColorDomainContract::SCENE_LINEAR,
+            )?;
+            Some(graph.add_layer_matte(
+                original,
+                auxiliary,
+                channel,
+                invert,
+                matte.matte_size == FilmGrainMatteSize::Stretch,
+            ))
+        }
+    };
+    let matte_node = match (color_mask, layer_mask) {
+        (Some(color), Some(layer)) => {
+            let combination = match matte.matte_combination {
+                FilmGrainMatteCombination::Multiply => MaskCombineMode::Multiply,
+                FilmGrainMatteCombination::Screen => MaskCombineMode::Screen,
+            };
+            graph.add_mask_combine_with_mode(color, layer, combination)
+        }
+        (Some(mask), None) | (None, Some(mask)) => mask,
+        (None, None) => {
+            // Neither branch exists: the matte is all black. Keep the graded
+            // image as current output and never synthesize Denoise's full matte.
+            graph.set_current_output(graded);
+            return Ok(None);
+        }
+    };
+    graph.set_current_output(matte_node);
+    let feathered = graph
+        .append_matte_feather(matte.matte_blur)
+        .map_err(|_| invalid("Film Grain matte_blur could not be applied".into()))?;
+    Ok(Some(feathered))
 }
 
 /// Per-channel lattice scales for one compiled grade: `(sx, sy)` for each

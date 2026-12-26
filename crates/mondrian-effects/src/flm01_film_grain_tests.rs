@@ -1,4 +1,4 @@
-//! FLM-01 Film Grain Stage A+B additive v2 dialect: schema, frozen legacy,
+//! FLM-01 Film Grain Stage A+B+C additive v2 dialect: schema, frozen legacy,
 //! structural dialect selection, validation, hashing, CPU graph execution,
 //! placement, RGB channel balance, routing and golden vectors.
 //!
@@ -6,9 +6,11 @@
 //! hash-lattice grain sampled at frame-absolute pixel centres, five disclosed
 //! blend equations, a triangular tone basis, channel strength/size fields,
 //! saturation/tint, a compiled animation fade and the Stage-B per-channel RGB
-//! tonal-balance block. It is not an Adobe/Resolve pixel-parity claim and it
-//! intentionally covers only Stage A+B (31 of the 46 workbook rows, still P1
-//! partial; Stage C matte/mask remains out of scope).
+//! tonal-balance block. Stage C matte/mask schema/legacy compatibility and its
+//! graph and pixel contracts are exercised in `flm01_film_grain_stage_c_tests`.
+//! This is not an Adobe/Resolve pixel-parity claim: Stage A+B+C covers 42 of
+//! the 46 workbook rows and remains P1 partial (preset, preview-region UI and
+//! true Match Grain source matching are still absent).
 
 use std::hash::Hasher;
 
@@ -16,31 +18,37 @@ use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32, build_effect_render_graph,
     compile_clip_effect_graph, compile_reference_effect_graph,
     compiled_effect_graph_supports_rgba_f32, effect_definition, film_grain_dialect,
-    film_grain_frame_f32, film_grain_grade_from_node, grain_uses_film_grain_dialect,
-    instantiate_effect_node, lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectDeterminism,
-    EffectExecutionModes, EffectFloatFrameView, EffectFrameContext, EffectFrameExtent,
-    EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectNode, EffectNodeExt,
-    EffectProcessingBackend, EffectProjectGeometry, EffectRenderGraph, EffectRenderOp,
-    EffectRenderPlan, EffectRoiPropagation, EffectTemporalInputExtent, EffectType,
-    EffectValueFormat, EffectWorkingPrecision, FilmGrainBlendMode, FilmGrainDialect,
-    FilmGrainError, FilmGrainGrade, FilmGrainParameters, LutPreparationCache,
-    PreparedEffectProgram, FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY,
-    FILM_GRAIN_DEFAULT_ANIMATION_SPEED, FILM_GRAIN_DEFAULT_ASPECT_RATIO,
+    film_grain_frame_f32, film_grain_grade_from_node, film_grain_stage_c_from_node,
+    grain_uses_film_grain_dialect, instantiate_effect_node, lower_effect_graph_to_gpu_plan,
+    EffectColorDomain, EffectDeterminism, EffectExecutionModes, EffectFloatFrameView,
+    EffectFrameContext, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId,
+    EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend, EffectProjectGeometry,
+    EffectRenderGraph, EffectRenderOp, EffectRenderPlan, EffectRoiPropagation,
+    EffectTemporalInputExtent, EffectType, EffectValueFormat, EffectWorkingPrecision,
+    FilmGrainBlendMode, FilmGrainDialect, FilmGrainError, FilmGrainGrade, FilmGrainMatteChannel,
+    FilmGrainMatteCombination, FilmGrainMatteSize, FilmGrainParameters, FilmGrainStageC,
+    GrainColorMatchMode, LutPreparationCache, PreparedEffectProgram,
+    FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY, FILM_GRAIN_DEFAULT_ANIMATION_SPEED,
+    FILM_GRAIN_DEFAULT_ASPECT_RATIO, FILM_GRAIN_DEFAULT_BLEND_AMOUNT,
     FILM_GRAIN_DEFAULT_CHANNEL_BALANCE, FILM_GRAIN_DEFAULT_CHANNEL_SIZE,
     FILM_GRAIN_DEFAULT_CHANNEL_STRENGTH, FILM_GRAIN_DEFAULT_GRAIN_SIZE,
-    FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MIDPOINT, FILM_GRAIN_DEFAULT_RANDOM_SEED,
+    FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MATCH_COLOR,
+    FILM_GRAIN_DEFAULT_MATCH_SOFTNESS, FILM_GRAIN_DEFAULT_MATCH_TOLERANCE,
+    FILM_GRAIN_DEFAULT_MATTE_BLUR, FILM_GRAIN_DEFAULT_MIDPOINT, FILM_GRAIN_DEFAULT_RANDOM_SEED,
     FILM_GRAIN_DEFAULT_SATURATION, FILM_GRAIN_DEFAULT_SOFTNESS, FILM_GRAIN_DEFAULT_TINT_AMOUNT,
     FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT, FILM_GRAIN_LEGACY_PARAMETER_IDS,
     FILM_GRAIN_MAX_ANIMATION_SMOOTHLY, FILM_GRAIN_MAX_ANIMATION_SPEED, FILM_GRAIN_MAX_ASPECT_RATIO,
-    FILM_GRAIN_MAX_CHANNEL_BALANCE, FILM_GRAIN_MAX_CHANNEL_SIZE, FILM_GRAIN_MAX_CHANNEL_STRENGTH,
-    FILM_GRAIN_MAX_GRAIN_SIZE, FILM_GRAIN_MAX_INTENSITY, FILM_GRAIN_MAX_MIDPOINT,
-    FILM_GRAIN_MAX_RANDOM_SEED, FILM_GRAIN_MAX_SATURATION, FILM_GRAIN_MAX_SOFTNESS,
-    FILM_GRAIN_MAX_TINT_AMOUNT, FILM_GRAIN_MAX_TINT_COLOR, FILM_GRAIN_MAX_TONE_WEIGHT,
-    FILM_GRAIN_V2_PARAMETER_IDS,
+    FILM_GRAIN_MAX_BLEND_AMOUNT, FILM_GRAIN_MAX_CHANNEL_BALANCE, FILM_GRAIN_MAX_CHANNEL_SIZE,
+    FILM_GRAIN_MAX_CHANNEL_STRENGTH, FILM_GRAIN_MAX_GRAIN_SIZE, FILM_GRAIN_MAX_INTENSITY,
+    FILM_GRAIN_MAX_MATCH_COLOR, FILM_GRAIN_MAX_MATCH_NORMALIZED, FILM_GRAIN_MAX_MATTE_BLUR,
+    FILM_GRAIN_MAX_MIDPOINT, FILM_GRAIN_MAX_RANDOM_SEED, FILM_GRAIN_MAX_SATURATION,
+    FILM_GRAIN_MAX_SOFTNESS, FILM_GRAIN_MAX_TINT_AMOUNT, FILM_GRAIN_MAX_TINT_COLOR,
+    FILM_GRAIN_MAX_TONE_WEIGHT, FILM_GRAIN_STAGE_C_PARAMETER_IDS, FILM_GRAIN_V2_PARAMETER_IDS,
 };
 use mondrian_core::{
     Color, ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType,
-    Rational, SampleAspectRatio, TimelineTime, TimelineTimeRange, WorkingColorSpace,
+    Rational, SampleAspectRatio, TimelineTime, TimelineTimeRange, VisualSourceReference,
+    WorkingColorSpace,
 };
 
 const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -83,6 +91,24 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
         effect
             .set_static_value_by_parameter(&id(parameter), value.clone())
             .expect("set fresh v2 param");
+    }
+    effect
+}
+
+/// Builds an explicit 33-property Stage-A/B bag: fresh Stage C keys are stripped
+/// so the bag has no Stage C key and must remain valid without matte nodes.
+fn stage_ab_node(params: &[(&str, PropertyValue)]) -> EffectNode {
+    stage_ab_with_c_keys(params, &[])
+}
+
+/// Builds a 33-property Stage-A/B bag plus only the listed Stage C keys. This is
+/// useful for proving that any Stage C key selects the complete 44-property shape.
+fn stage_ab_with_c_keys(params: &[(&str, PropertyValue)], keep_stage_c: &[&str]) -> EffectNode {
+    let mut effect = fresh_node(params);
+    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
+        if !keep_stage_c.contains(&parameter) {
+            effect = remove(&effect, parameter);
+        }
     }
     effect
 }
@@ -160,6 +186,17 @@ fn with_extra_key(effect: &EffectNode) -> EffectNode {
         .expect("property object")
         .insert(path("bogus"), amount);
     serde_json::from_value(value).expect("deserialize extra-key effect")
+}
+
+/// Inserts one fresh Stage C property into another Grain bag by stored path.
+fn with_fresh_property(base: &EffectNode, fresh: &EffectNode, parameter: &str) -> EffectNode {
+    let mut value = serde_json::to_value(base).expect("serialize base");
+    let fresh_value = serde_json::to_value(fresh).expect("serialize fresh");
+    value["properties"]["properties"].as_object_mut().expect("property map").insert(
+        path(parameter),
+        fresh_value["properties"]["properties"][path(parameter)].clone(),
+    );
+    serde_json::from_value(value).expect("deserialize inserted Stage C property")
 }
 
 fn build(effect: &EffectNode) -> Result<EffectRenderGraph, EffectGraphBuildError> {
@@ -377,7 +414,7 @@ fn default_parameters() -> FilmGrainParameters {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
+fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
     let ordered = default_grouped_schema();
     let mut expected_order = vec![
@@ -420,27 +457,39 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
         ("animation_speed", "动画速度"),
         ("animation_smoothly", "动画流畅"),
         ("random_seed", "随机植入"),
+        ("blend_amount", "数量"),
+        ("matte_combination", "结合匹配和蒙版使用"),
+        ("matte_blur", "模糊遮罩"),
+        ("match_mode", "匹配颜色使用"),
+        ("match_color", "匹配颜色"),
+        ("match_tolerance", "匹配容差"),
+        ("match_softness", "匹配柔和度"),
+        ("match_invert", "反转匹配"),
+        ("matte_source", "蒙版图层"),
+        ("matte_channel", "蒙版模式"),
+        ("matte_size", "如果蒙版大小不同"),
     ];
     for (parameter, label) in labels {
         expected_order.push((parameter.to_owned(), label.to_owned(), "颗粒".to_owned()));
     }
     assert_eq!(
         ordered, expected_order,
-        "legacy rows first, then 31 Stage-A/B rows"
+        "legacy rows first, then 31 Stage-A/B rows, then 11 Stage C rows"
     );
-    assert_eq!(ordered.len(), 33);
-    assert_eq!(fresh.properties.iter().count(), 33);
+    assert_eq!(ordered.len(), 44);
+    assert_eq!(fresh.properties.iter().count(), 44);
     assert_eq!(
         instantiate_effect_node(EffectType::Grain)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        33
+        44
     );
 
-    // No placeholder keys for the deferred Stage C surfaces, presets or
-    // preview-region UI controls. (Stage B RGB balance keys are implemented.)
+    // No placeholder keys for the deferred preset/preview surfaces or for the
+    // rejected Stage C synonyms. The chosen Stage C keys use the RES-01 matte
+    // naming block above.
     for absent in [
         "preset",
         "center",
@@ -451,17 +500,13 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
         "combine",
         "blur_matte",
         "match_color_using",
-        "match_color",
-        "match_tolerance",
-        "match_softness",
-        "match_invert",
         "mask_layer",
         "mask_mode",
         "if_mask_size_differs",
     ] {
         assert!(
             fresh.properties.property(&path(absent)).is_none(),
-            "Stage A/B must not add placeholder key {absent}"
+            "Stage A/B/C must not add placeholder or synonym key {absent}"
         );
     }
     // The new Size key is distinct from the legacy `size` ID.
@@ -485,7 +530,8 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
             .schema
             .clone()
     };
-    // All rows reuse the existing 颗粒 group and the builtin label address shape.
+    // Legacy and Stage A/B rows stay all-unitless; every fresh row reuses the
+    // existing 颗粒 group and the builtin label address shape.
     for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_V2_PARAMETER_IDS)
     {
         let schema = row(parameter);
@@ -501,6 +547,29 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
         if parameter != "blend_mode" {
             assert!(schema.is_animatable, "{parameter} must be animatable");
         }
+    }
+    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
+        let schema = row(parameter);
+        assert_eq!(
+            schema.parameter_id.as_str(),
+            format!("mondrian.effect.builtin.grain.{parameter}")
+        );
+        assert_eq!(
+            schema.message_id,
+            format!("mondrian.effect.builtin.grain.{parameter}.label")
+        );
+        assert_eq!(
+            fresh
+                .properties
+                .property(&path(parameter))
+                .expect("Stage C row")
+                .descriptor
+                .ui_metadata
+                .group_name
+                .as_deref(),
+            Some("颗粒"),
+            "{parameter} reuses the existing 颗粒 group"
+        );
     }
 
     // Numeric scalar rows: type Float, exact workbook defaults and hard ranges.
@@ -673,8 +742,32 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
             0.0,
             FILM_GRAIN_MAX_RANDOM_SEED,
         ),
+        (
+            "blend_amount",
+            FILM_GRAIN_DEFAULT_BLEND_AMOUNT,
+            0.0,
+            FILM_GRAIN_MAX_BLEND_AMOUNT,
+        ),
+        (
+            "matte_blur",
+            FILM_GRAIN_DEFAULT_MATTE_BLUR,
+            0.0,
+            FILM_GRAIN_MAX_MATTE_BLUR,
+        ),
+        (
+            "match_tolerance",
+            FILM_GRAIN_DEFAULT_MATCH_TOLERANCE,
+            0.0,
+            FILM_GRAIN_MAX_MATCH_NORMALIZED,
+        ),
+        (
+            "match_softness",
+            FILM_GRAIN_DEFAULT_MATCH_SOFTNESS,
+            0.0,
+            FILM_GRAIN_MAX_MATCH_NORMALIZED,
+        ),
     ];
-    assert_eq!(scalar_rows.len(), 28);
+    assert_eq!(scalar_rows.len(), 32);
     for (parameter, default, minimum, maximum) in scalar_rows {
         let schema = row(parameter);
         assert_eq!(schema.value_type, PropertyValueType::Float, "{parameter}");
@@ -689,6 +782,10 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
         );
         assert!(numeric[0].step.is_some(), "{parameter} needs a UI step");
     }
+    assert_eq!(row("blend_amount").unit, ParameterUnit::Percent);
+    assert_eq!(row("matte_blur").unit, ParameterUnit::Pixels);
+    assert_eq!(row("match_tolerance").unit, ParameterUnit::Normalized);
+    assert_eq!(row("match_softness").unit, ParameterUnit::Normalized);
 
     // monochrome is the Bool checkbox (workbook writes 0-1).
     let monochrome = row("monochrome");
@@ -745,6 +842,176 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
         );
     }
 
+    // Stage C stored-colour/default and checkbox rows.
+    let match_color = row("match_color");
+    assert_eq!(match_color.value_type, PropertyValueType::Color);
+    assert_eq!(
+        match_color.default_value,
+        PropertyValue::Color(Color {
+            r: FILM_GRAIN_DEFAULT_MATCH_COLOR[0],
+            g: FILM_GRAIN_DEFAULT_MATCH_COLOR[1],
+            b: FILM_GRAIN_DEFAULT_MATCH_COLOR[2],
+            a: 1.0,
+        })
+    );
+    let match_color_numeric = match_color.numeric.as_ref().expect("match_color numeric contract");
+    assert_eq!(match_color_numeric.len(), 4, "RGBA channels");
+    for contract in match_color_numeric {
+        assert_eq!(contract.hard_range.min, 0.0);
+        assert_eq!(
+            contract.hard_range.max,
+            f64::from(FILM_GRAIN_MAX_MATCH_COLOR)
+        );
+    }
+    assert_eq!(match_color.unit, ParameterUnit::Unitless);
+    assert!(match_color.is_animatable);
+    let match_invert = row("match_invert");
+    assert_eq!(match_invert.value_type, PropertyValueType::Bool);
+    assert_eq!(match_invert.default_value, boolean(false));
+    assert!(match_invert.numeric.is_none());
+    assert!(match_invert.is_animatable);
+    let matte_source = row("matte_source");
+    assert_eq!(matte_source.value_type, PropertyValueType::VisualSource);
+    assert_eq!(
+        matte_source.default_value,
+        PropertyValue::VisualSource(VisualSourceReference::Unbound)
+    );
+    assert!(!matte_source.is_animatable);
+    assert!(matte_source.numeric.is_none());
+    assert!(matte_source.enum_options.is_empty());
+    assert_eq!(matte_source.unit, ParameterUnit::Unitless);
+
+    // Stable key-only Stage C menus in host order, default and option captions.
+    let matte_combination = row("matte_combination");
+    assert_eq!(matte_combination.value_type, PropertyValueType::Enum);
+    assert_eq!(matte_combination.default_value, menu("multiply"));
+    assert!(!matte_combination.is_animatable);
+    assert!(matte_combination.numeric.is_none());
+    assert_eq!(
+        matte_combination
+            .enum_options
+            .iter()
+            .map(|option| option.key.as_str())
+            .collect::<Vec<_>>(),
+        ["multiply", "screen"]
+    );
+    assert_eq!(
+        matte_combination
+            .enum_options
+            .iter()
+            .map(|option| option.display_name.as_str())
+            .collect::<Vec<_>>(),
+        ["正片叠底", "滤色"]
+    );
+    for option in &matte_combination.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("builtin.grain.matte_combination.{}", option.key)
+        );
+    }
+
+    let match_mode = row("match_mode");
+    assert_eq!(match_mode.value_type, PropertyValueType::Enum);
+    assert_eq!(match_mode.default_value, menu("rgb"));
+    assert!(!match_mode.is_animatable);
+    assert!(match_mode.numeric.is_none());
+    assert_eq!(
+        match_mode
+            .enum_options
+            .iter()
+            .map(|option| option.key.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "off",
+            "rgb",
+            "hue",
+            "chroma",
+            "luminance",
+            "red",
+            "green",
+            "blue"
+        ]
+    );
+    assert_eq!(
+        match_mode
+            .enum_options
+            .iter()
+            .map(|option| option.display_name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "关闭",
+            "RGB",
+            "色相",
+            "色度",
+            "亮度",
+            "红色通道",
+            "绿色通道",
+            "蓝色通道"
+        ]
+    );
+    for option in &match_mode.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("builtin.grain.match_mode.{}", option.key)
+        );
+    }
+
+    let matte_channel = row("matte_channel");
+    assert_eq!(matte_channel.value_type, PropertyValueType::Enum);
+    assert_eq!(matte_channel.default_value, menu("intensity"));
+    assert!(!matte_channel.is_animatable);
+    assert!(matte_channel.numeric.is_none());
+    assert_eq!(
+        matte_channel
+            .enum_options
+            .iter()
+            .map(|option| option.key.as_str())
+            .collect::<Vec<_>>(),
+        ["intensity", "alpha", "inverted_intensity", "inverted_alpha"]
+    );
+    assert_eq!(
+        matte_channel
+            .enum_options
+            .iter()
+            .map(|option| option.display_name.as_str())
+            .collect::<Vec<_>>(),
+        ["强度", "Alpha", "反转强度", "反转 Alpha"]
+    );
+    for option in &matte_channel.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("builtin.grain.matte_channel.{}", option.key)
+        );
+    }
+
+    let matte_size = row("matte_size");
+    assert_eq!(matte_size.value_type, PropertyValueType::Enum);
+    assert_eq!(matte_size.default_value, menu("center"));
+    assert!(!matte_size.is_animatable);
+    assert!(matte_size.numeric.is_none());
+    assert_eq!(
+        matte_size
+            .enum_options
+            .iter()
+            .map(|option| option.key.as_str())
+            .collect::<Vec<_>>(),
+        ["center", "stretch"]
+    );
+    assert_eq!(
+        matte_size
+            .enum_options
+            .iter()
+            .map(|option| option.display_name.as_str())
+            .collect::<Vec<_>>(),
+        ["居中", "拉伸以适合"]
+    );
+    for option in &matte_size.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("builtin.grain.matte_size.{}", option.key)
+        );
+    }
+
     // Frozen legacy schema is exactly the original two descriptors; no v2 IDs.
     let legacy = crate::effect::legacy_grain_properties();
     assert_eq!(legacy.iter().count(), 2);
@@ -758,7 +1025,8 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_31_stage_ab_rows_in_order() {
                 .descriptor
         );
     }
-    for parameter in FILM_GRAIN_V2_PARAMETER_IDS {
+    for parameter in FILM_GRAIN_V2_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+    {
         assert!(
             legacy.property(&path(parameter)).is_none(),
             "legacy Grain must not carry {parameter}"
@@ -910,7 +1178,8 @@ fn legacy_amount_and_size_subsets_are_frozen_across_schema_serialization_op_hash
     let bag = json["properties"]["properties"].as_object().expect("property map");
     assert_eq!(bag.len(), 1);
     assert!(bag.contains_key(&path("amount")));
-    for parameter in FILM_GRAIN_V2_PARAMETER_IDS {
+    for parameter in FILM_GRAIN_V2_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+    {
         assert!(
             !bag.contains_key(&path(parameter)),
             "legacy JSON grew {parameter}"
@@ -940,6 +1209,7 @@ fn legacy_amount_and_size_subsets_are_frozen_across_schema_serialization_op_hash
         &size_only,
         &legacy_node(&[]),
         &fresh_node(&[]),
+        &stage_ab_node(&[]),
     ] {
         crate::prepared::validate_effect_schema_in_project(legal, &definition, None)
             .expect("legal Grain bag validates");
@@ -1000,14 +1270,24 @@ fn legacy_expected_pixels(
 fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     let fresh = fresh_node(&[]);
     assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::FilmGrain));
+    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageC));
     assert_eq!(
         film_grain_grade_from_node(&fresh, tt(0), None),
         Ok(Some(FilmGrainGrade::default()))
     );
+    assert_eq!(
+        film_grain_stage_c_from_node(&fresh, tt(0)),
+        Ok(Some(FilmGrainStageC::default())),
+        "fresh defaults carry the inert all-black matte controls"
+    );
     let graph = build(&fresh).expect("default fresh Grain compiles");
     assert_eq!(film_grain_op(&graph), Some(FilmGrainGrade::default()));
     assert_eq!(film_grain_op_count(&graph), 1);
+    assert_eq!(
+        graph.nodes.len(),
+        2,
+        "blend_amount = 0 appends no matte/MatteMix nodes to the Stage-B graph"
+    );
     assert_eq!(
         legacy_op(&graph),
         None,
@@ -1057,12 +1337,35 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     assert_ne!(actual, pixels, "the fresh default is non-identity");
 
-    // The fresh bag serializes all 33 rows; reopening reproduces op, signature
+    // Preserved Stage-A/B compatibility: stripping the 11 Stage C keys leaves
+    // exactly the old 33-property bag, still valid, with the identical graph,
+    // signature and pixels as the fresh Stage-C default.
+    let stage_ab = stage_ab_node(&[]);
+    assert!(grain_uses_film_grain_dialect(&stage_ab));
+    assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
+    assert_eq!(film_grain_stage_c_from_node(&stage_ab, tt(0)), Ok(None));
+    assert_eq!(
+        film_grain_grade_from_node(&stage_ab, tt(0), None),
+        Ok(Some(FilmGrainGrade::default()))
+    );
+    assert_eq!(stage_ab.properties.iter().count(), 33);
+    let stage_ab_graph = build(&stage_ab).expect("preserved Stage-A/B bag compiles");
+    assert_eq!(stage_ab_graph.nodes.len(), 2);
+    assert_eq!(signature(&stage_ab), signature(&fresh));
+    assert_eq!(run_frame(&stage_ab, &pixels, width, height, tt(0)), actual);
+    let definition = effect_definition(&EffectType::Grain).expect("definition");
+    crate::prepared::validate_effect_schema_in_project(&stage_ab, &definition, None)
+        .expect("33-property Stage-A/B bag remains valid");
+
+    // The fresh bag serializes all 44 rows; reopening reproduces op, signature
     // and pixels. The legacy amount/size are carried but inert in v2.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 33);
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_V2_PARAMETER_IDS)
+    assert_eq!(bag.len(), 44);
+    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS
+        .into_iter()
+        .chain(FILM_GRAIN_V2_PARAMETER_IDS)
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
     {
         assert!(
             bag.contains_key(&path(parameter)),
@@ -1071,7 +1374,8 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh v2 node");
-    assert_eq!(reopened.properties.iter().count(), 33);
+    assert_eq!(reopened.properties.iter().count(), 44);
+    assert_eq!(film_grain_dialect(&reopened), Ok(FilmGrainDialect::StageC));
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(run_frame(&reopened, &pixels, width, height, tt(0)), actual);
@@ -1112,6 +1416,24 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     let identity_amount_graph = build(&identity_with_amount).expect("identity+amount compiles");
     assert_eq!(film_grain_op(&identity_amount_graph), None);
     assert_eq!(legacy_op(&identity_amount_graph), None);
+    // An identity grade skips the whole matte block even with a positive
+    // Amount, a matching colour and a bound layer would otherwise be active.
+    let identity_with_stage_c = fresh_node(&[
+        ("intensity", float(0.0)),
+        ("blend_amount", float(100.0)),
+        ("match_invert", boolean(true)),
+    ]);
+    assert_eq!(
+        film_grain_stage_c_from_node(&identity_with_stage_c, tt(0))
+            .expect("valid inert Stage C metadata")
+            .expect("Stage-C bag")
+            .blend_amount,
+        100.0
+    );
+    let identity_stage_c_graph =
+        build(&identity_with_stage_c).expect("identity + Stage C controls compiles");
+    assert!(identity_stage_c_graph.is_identity());
+    assert_eq!(identity_stage_c_graph.nodes.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,6 +1467,29 @@ fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
             "grade for missing {parameter} must fail"
         );
     }
+    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
+        let partial = remove(&fresh, parameter);
+        assert!(
+            grain_uses_film_grain_dialect(&partial),
+            "missing Stage C {parameter} stays v2 for the Inspector"
+        );
+        assert_eq!(
+            film_grain_dialect(&partial),
+            Err(FilmGrainError::MissingParameter { parameter }),
+            "missing Stage C {parameter}"
+        );
+        let error = build(&partial).expect_err("partial Stage C bag must fail");
+        invalid(&error, "film grain");
+        invalid(&error, parameter);
+        assert!(
+            film_grain_grade_from_node(&partial, tt(0), None).is_err(),
+            "grade for missing Stage C {parameter} must fail"
+        );
+        assert_eq!(
+            film_grain_stage_c_from_node(&partial, tt(0)),
+            Err(FilmGrainError::MissingParameter { parameter })
+        );
+    }
     // Both legacy rows are mandatory in the fresh v2 bag (inert but stored).
     for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS {
         let partial = remove(&fresh, parameter);
@@ -1169,8 +1514,53 @@ fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
         );
         let error = build(&effect).expect_err("extra key must fail");
         invalid(&error, "legacy amount/size subset");
-        invalid(&error, "complete fresh v2 bag");
+        invalid(&error, "fresh 44-property v2 bag");
     }
+
+    // Preserved Stage-A/B bags (exactly legacy + 31, no Stage C key) remain
+    // valid and compile with the unchanged FilmGrain op and no matte nodes.
+    let stage_ab = stage_ab_node(&[]);
+    assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
+    assert_eq!(film_grain_stage_c_from_node(&stage_ab, tt(0)), Ok(None));
+    let definition = effect_definition(&EffectType::Grain).expect("definition");
+    crate::prepared::validate_effect_schema_in_project(&stage_ab, &definition, None)
+        .expect("Stage-A/B bag validates against 33-property shape");
+    let stage_ab_changed = stage_ab_node(&[("intensity", float(2.0))]);
+    assert_eq!(
+        film_grain_dialect(&stage_ab_changed),
+        Ok(FilmGrainDialect::StageAb)
+    );
+    let changed_graph = build(&stage_ab_changed).expect("non-default Stage-A/B compiles");
+    assert_eq!(film_grain_op_count(&changed_graph), 1);
+    assert!(film_grain_stage_c_from_node(&stage_ab_changed, tt(0)).is_ok());
+    assert_eq!(
+        film_grain_stage_c_from_node(&stage_ab_changed, tt(0)),
+        Ok(None)
+    );
+
+    // A 33-property bag plus only a subset of Stage C keys selects Stage C and
+    // fails closed naming the first missing Stage C parameter.
+    let stage_ab_with_subset =
+        stage_ab_with_c_keys(&[("blend_amount", float(50.0))], &["blend_amount"]);
+    assert!(grain_uses_film_grain_dialect(&stage_ab_with_subset));
+    assert_eq!(
+        film_grain_dialect(&stage_ab_with_subset),
+        Err(FilmGrainError::MissingParameter { parameter: "matte_combination" })
+    );
+    let error = build(&stage_ab_with_subset).expect_err("33 + subset Stage C must fail");
+    invalid(&error, "matte_combination");
+
+    // Adding any Stage C key to a legacy bag selects Stage C and fails as
+    // incomplete rather than silently keeping the legacy dialect.
+    let legacy_for_mix = legacy_node(&[("amount", float(0.25))]);
+    let legacy_with_stage_c = with_fresh_property(&legacy_for_mix, &fresh, "blend_amount");
+    assert!(grain_uses_film_grain_dialect(&legacy_with_stage_c));
+    assert_eq!(
+        film_grain_dialect(&legacy_with_stage_c),
+        Err(FilmGrainError::MissingParameter { parameter: "intensity" })
+    );
+    let error = build(&legacy_with_stage_c).expect_err("legacy + Stage C key must fail closed");
+    invalid(&error, "intensity");
 
     // Legacy subsets (amount-only, size-only, both, empty) stay legacy; adding
     // any v2 key to such a bag selects v2 and then fails as incomplete.
@@ -1186,19 +1576,8 @@ fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
             "{label}"
         );
     }
-    let legacy_for_mix = legacy_node(&[("amount", float(0.25))]);
     // Add the single v2 key `intensity` by round-tripping one fresh property.
-    let mut legacy_json = serde_json::to_value(&legacy_for_mix).expect("serialize legacy");
-    let fresh_json = serde_json::to_value(&fresh).expect("serialize fresh");
-    legacy_json["properties"]["properties"]
-        .as_object_mut()
-        .expect("legacy map")
-        .insert(
-            path("intensity"),
-            fresh_json["properties"]["properties"][path("intensity")].clone(),
-        );
-    let legacy_with_one_v2: EffectNode =
-        serde_json::from_value(legacy_json).expect("legacy + one v2 key");
+    let legacy_with_one_v2 = with_fresh_property(&legacy_for_mix, &fresh, "intensity");
     assert!(grain_uses_film_grain_dialect(&legacy_with_one_v2));
     assert_eq!(
         film_grain_dialect(&legacy_with_one_v2),
@@ -1554,6 +1933,220 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
             "blend_mode",
         ),
         ("blend_mode", serde_json::json!({"Enum": ""}), "blend_mode"),
+        // Stage C: wrong stored types for every control.
+        (
+            "blend_amount",
+            serde_json::json!({"Bool": true}),
+            "blend_amount",
+        ),
+        (
+            "matte_combination",
+            serde_json::json!({"Bool": true}),
+            "matte_combination",
+        ),
+        ("matte_blur", serde_json::json!({"Enum": "x"}), "matte_blur"),
+        (
+            "match_mode",
+            serde_json::json!({"Bool": true}),
+            "match_mode",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Float": 0.5}),
+            "match_color",
+        ),
+        (
+            "match_tolerance",
+            serde_json::json!({"Enum": "x"}),
+            "match_tolerance",
+        ),
+        (
+            "match_softness",
+            serde_json::json!({"Bool": true}),
+            "match_softness",
+        ),
+        (
+            "match_invert",
+            serde_json::json!({"Float": 0.0}),
+            "match_invert",
+        ),
+        (
+            "matte_source",
+            serde_json::json!({"Float": 0.5}),
+            "matte_source",
+        ),
+        (
+            "matte_channel",
+            serde_json::json!({"Float": 1.0}),
+            "matte_channel",
+        ),
+        (
+            "matte_size",
+            serde_json::json!({"Bool": true}),
+            "matte_size",
+        ),
+        // Stage C scalar hard ranges, both sides.
+        (
+            "blend_amount",
+            serde_json::json!({"Float": 100.5}),
+            "blend_amount",
+        ),
+        (
+            "blend_amount",
+            serde_json::json!({"Float": -0.5}),
+            "blend_amount",
+        ),
+        (
+            "matte_blur",
+            serde_json::json!({"Float": 100.5}),
+            "matte_blur",
+        ),
+        (
+            "matte_blur",
+            serde_json::json!({"Float": -0.5}),
+            "matte_blur",
+        ),
+        (
+            "match_tolerance",
+            serde_json::json!({"Float": 1.1}),
+            "match_tolerance",
+        ),
+        (
+            "match_tolerance",
+            serde_json::json!({"Float": -0.1}),
+            "match_tolerance",
+        ),
+        (
+            "match_softness",
+            serde_json::json!({"Float": 1.1}),
+            "match_softness",
+        ),
+        (
+            "match_softness",
+            serde_json::json!({"Float": -0.1}),
+            "match_softness",
+        ),
+        // Stage C match colour RGB and ignored alpha hard ranges.
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 1.5, "g": 0.5, "b": 0.5, "a": 1.0}}),
+            "match_color",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 0.5, "g": -0.1, "b": 0.5, "a": 1.0}}),
+            "match_color",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 0.5, "g": 0.5, "b": 1.1, "a": 1.0}}),
+            "match_color",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 0.5, "g": 0.5, "b": 0.5, "a": 1.5}}),
+            "match_color",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 0.5, "g": 0.5, "b": 0.5, "a": -0.1}}),
+            "match_color",
+        ),
+        // Stage C non-finite scalars and colours (JSON overflow to f32 infinity).
+        (
+            "blend_amount",
+            serde_json::json!({"Float": 1.0e39}),
+            "blend_amount",
+        ),
+        (
+            "blend_amount",
+            serde_json::json!({"Float": -1.0e39}),
+            "blend_amount",
+        ),
+        (
+            "matte_blur",
+            serde_json::json!({"Float": 1.0e39}),
+            "matte_blur",
+        ),
+        (
+            "matte_blur",
+            serde_json::json!({"Float": -1.0e39}),
+            "matte_blur",
+        ),
+        (
+            "match_tolerance",
+            serde_json::json!({"Float": 1.0e39}),
+            "match_tolerance",
+        ),
+        (
+            "match_softness",
+            serde_json::json!({"Float": -1.0e39}),
+            "match_softness",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 1.0e39, "g": 0.5, "b": 0.5, "a": 1.0}}),
+            "match_color",
+        ),
+        (
+            "match_color",
+            serde_json::json!({"Color": {"r": 0.5, "g": 0.5, "b": 0.5, "a": -1.0e39}}),
+            "match_color",
+        ),
+        // Stage C unknown menu keys, case-sensitive and excluding the rejected
+        // host separator (match_mode has exactly eight real options).
+        (
+            "matte_combination",
+            serde_json::json!({"Enum": "add"}),
+            "matte_combination",
+        ),
+        (
+            "matte_combination",
+            serde_json::json!({"Enum": "Multiply"}),
+            "matte_combination",
+        ),
+        (
+            "matte_combination",
+            serde_json::json!({"Enum": ""}),
+            "matte_combination",
+        ),
+        (
+            "match_mode",
+            serde_json::json!({"Enum": "difference"}),
+            "match_mode",
+        ),
+        (
+            "match_mode",
+            serde_json::json!({"Enum": "Off"}),
+            "match_mode",
+        ),
+        ("match_mode", serde_json::json!({"Enum": "2"}), "match_mode"),
+        (
+            "matte_channel",
+            serde_json::json!({"Enum": "luminance"}),
+            "matte_channel",
+        ),
+        (
+            "matte_channel",
+            serde_json::json!({"Enum": "inverted intensity"}),
+            "matte_channel",
+        ),
+        (
+            "matte_channel",
+            serde_json::json!({"Enum": ""}),
+            "matte_channel",
+        ),
+        (
+            "matte_size",
+            serde_json::json!({"Enum": "fit"}),
+            "matte_size",
+        ),
+        (
+            "matte_size",
+            serde_json::json!({"Enum": "Stretch to Fit"}),
+            "matte_size",
+        ),
+        ("matte_size", serde_json::json!({"Enum": ""}), "matte_size"),
     ];
     for (parameter, value, needle) in invalid_cases {
         let tampered = replace(&base, parameter, value.clone());
@@ -1599,6 +2192,29 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
         serde_json::from_value(double_bad_json).expect("deserialize double-bad effect");
     invalid(&build(&double_bad).expect_err("double bad"), "intensity");
 
+    // A VisualSource-typed binding that fails static property validation is
+    // reported by the film-grain-specific validator, not as a generic schema
+    // or missing-key error.
+    let mut invalid_source_json = serde_json::to_value(&base).expect("serialize base");
+    invalid_source_json["properties"]["properties"][path("matte_source")]
+        .as_object_mut()
+        .expect("matte_source property")
+        .insert("animation_enabled".into(), serde_json::json!(true));
+    let invalid_source: EffectNode =
+        serde_json::from_value(invalid_source_json).expect("deserialize invalid visual source");
+    assert_eq!(
+        film_grain_stage_c_from_node(&invalid_source, tt(0)),
+        Err(FilmGrainError::InvalidVisualSource { parameter: "matte_source" })
+    );
+    assert_eq!(
+        film_grain_grade_from_node(&invalid_source, tt(0), None),
+        Err(FilmGrainError::InvalidVisualSource { parameter: "matte_source" })
+    );
+    let error = build(&invalid_source).expect_err("invalid visual source must fail closed");
+    invalid(&error, "film grain");
+    invalid(&error, "matte_source");
+    invalid(&error, "valid visual source");
+
     // Inclusive hard-range endpoints are accepted on an active grade.
     let maximum = fresh_node(&[
         ("intensity", float(100.0)),
@@ -1623,6 +2239,16 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
         ("animation_speed", float(1.0)),
         ("animation_smoothly", float(1.0)),
         ("random_seed", float(10000.0)),
+        ("blend_amount", float(100.0)),
+        ("matte_combination", menu("screen")),
+        ("matte_blur", float(100.0)),
+        ("match_mode", menu("blue")),
+        ("match_color", color(1.0, 1.0, 1.0)),
+        ("match_tolerance", float(1.0)),
+        ("match_softness", float(1.0)),
+        ("match_invert", boolean(true)),
+        ("matte_channel", menu("inverted_alpha")),
+        ("matte_size", menu("stretch")),
     ]);
     let max_grade = node_grade(&maximum);
     assert_eq!(max_grade.parameters().intensity, 100.0);
@@ -1639,6 +2265,22 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     assert_eq!(max_grade.parameters().random_seed, 10000.0);
     assert_eq!(max_grade.seed(), 10000);
     assert_eq!(max_grade.sample_index(), 0);
+    assert_eq!(
+        film_grain_stage_c_from_node(&maximum, tt(0)),
+        Ok(Some(FilmGrainStageC {
+            blend_amount: 100.0,
+            matte_combination: FilmGrainMatteCombination::Screen,
+            matte_blur: 100.0,
+            match_mode: GrainColorMatchMode::Blue,
+            match_color: [1.0, 1.0, 1.0],
+            match_tolerance: 1.0,
+            match_softness: 1.0,
+            match_invert: true,
+            matte_source: VisualSourceReference::Unbound,
+            matte_channel: FilmGrainMatteChannel::InvertedAlpha,
+            matte_size: FilmGrainMatteSize::Stretch,
+        }))
+    );
     // Minimum-strength probes that are not identity: zero sizes, zero midpoint,
     // frozen speed, seed 10000, one active strength and highlight tone only.
     let minimum = fresh_node(&[
@@ -1664,6 +2306,16 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
         ("animation_speed", float(0.0)),
         ("animation_smoothly", float(0.0)),
         ("random_seed", float(10000.0)),
+        ("blend_amount", float(0.0)),
+        ("matte_combination", menu("multiply")),
+        ("matte_blur", float(0.0)),
+        ("match_mode", menu("off")),
+        ("match_color", color(0.0, 0.0, 0.0)),
+        ("match_tolerance", float(0.0)),
+        ("match_softness", float(0.0)),
+        ("match_invert", boolean(false)),
+        ("matte_channel", menu("intensity")),
+        ("matte_size", menu("center")),
     ]);
     let min_grade = node_grade(&minimum);
     assert_eq!(min_grade.parameters().grain_size, 0.0);
@@ -1676,6 +2328,22 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     assert_eq!(min_grade.blend_weight(), 0.0);
     assert_eq!(min_grade.seed(), 10000);
     assert!(!min_grade.is_identity());
+    assert_eq!(
+        film_grain_stage_c_from_node(&minimum, tt(0)),
+        Ok(Some(FilmGrainStageC {
+            blend_amount: 0.0,
+            matte_combination: FilmGrainMatteCombination::Multiply,
+            matte_blur: 0.0,
+            match_mode: GrainColorMatchMode::Off,
+            match_color: [0.0, 0.0, 0.0],
+            match_tolerance: 0.0,
+            match_softness: 0.0,
+            match_invert: false,
+            matte_source: VisualSourceReference::Unbound,
+            matte_channel: FilmGrainMatteChannel::Intensity,
+            matte_size: FilmGrainMatteSize::Center,
+        }))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2160,7 +2828,7 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
         "clip placement must namespace authoring paths"
     );
     assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::FilmGrain));
+    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageC));
     let definition = effect_definition(&EffectType::Grain).expect("definition");
     crate::prepared::validate_effect_schema_in_project(&fresh, &definition, None)
         .expect("placed fresh node validates");
@@ -2173,6 +2841,48 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
         .set_static_value_by_parameter(&id("softness"), float(9.0))
         .expect("set placed v2 softness");
     assert_eq!(node_grade(&placed_changed).parameters().softness, 9.0);
+    // Editing a placed Stage C control resolves by definition-stable identity
+    // too, and its active matte branch reaches the placed clip graph.
+    let mut placed_stage_c = fresh.clone();
+    placed_stage_c
+        .set_static_value_by_parameter(&id("blend_amount"), float(50.0))
+        .expect("set placed blend_amount");
+    placed_stage_c
+        .set_static_value_by_parameter(&id("match_mode"), menu("red"))
+        .expect("set placed match_mode");
+    let placed_stage_c_parsed = film_grain_stage_c_from_node(&placed_stage_c, tt(0))
+        .expect("placed Stage C validates")
+        .expect("placed Stage-C bag");
+    assert_eq!(
+        placed_stage_c_parsed,
+        FilmGrainStageC {
+            blend_amount: 50.0,
+            match_mode: GrainColorMatchMode::Red,
+            ..Default::default()
+        }
+    );
+    let placed_stage_c_graph = build(&placed_stage_c).expect("placed active matte compiles");
+    assert!(placed_stage_c_graph.nodes.iter().any(|node| {
+        matches!(node.kind, EffectGraphNodeKind::MatteMix { amount, .. } if amount == 0.5)
+    }));
+    assert_ne!(signature(&placed_stage_c), signature(&fresh));
+
+    // A placed preserved Stage-A/B bag still selects StageAb and shows the
+    // no-matte behavior; namespacing does not turn it into Stage C.
+    let mut placed_stage_ab = stage_ab_node(&[]);
+    placed_stage_ab.instantiate_for_clip("颗粒".to_owned());
+    assert!(grain_uses_film_grain_dialect(&placed_stage_ab));
+    assert_eq!(
+        film_grain_dialect(&placed_stage_ab),
+        Ok(FilmGrainDialect::StageAb)
+    );
+    assert_eq!(
+        film_grain_stage_c_from_node(&placed_stage_ab, tt(0)),
+        Ok(None)
+    );
+    crate::prepared::validate_effect_schema_in_project(&placed_stage_ab, &definition, None)
+        .expect("placed Stage-A/B node validates");
+    assert_eq!(signature(&placed_stage_ab), signature(&fresh_node(&[])));
     // Setting the inert placed legacy amount does not change the grade.
     let mut placed_inert = fresh.clone();
     placed_inert

@@ -1257,13 +1257,14 @@ pub(crate) fn validate_effect_schema_in_project(
         return Ok(());
     }
     if effect.effect_type == crate::EffectType::Grain {
-        // FLM-01 additive v2 on the legacy builtin: any of the 31 v2-exclusive
-        // keys selects the fresh dialect, which must carry exactly the full
-        // 33-descriptor bag (legacy amount/size plus the 31 Stage-A/B keys). The
-        // legacy dialect is any saved subset of amount/size validated against
-        // the frozen two-descriptor contract. Partial, mixed, duplicate and
-        // extra bags fail closed; old bags are never backfilled and the legacy
-        // amount/size are inert in v2.
+        // FLM-01 additive v2 on the legacy builtin: a bag with only Stage-A/B
+        // keys must carry exactly the preserved 33-descriptor shape (legacy
+        // amount/size plus the 31 Stage-A/B keys). Any Stage C key selects the
+        // fresh Stage-C shape, which must carry exactly all 44 descriptors
+        // (legacy + 31 Stage-A/B + 11 Stage C). The legacy dialect is any saved
+        // subset of amount/size validated against the frozen two-descriptor
+        // contract. Partial, mixed, duplicate and extra bags fail closed; old
+        // bags are never backfilled and the legacy amount/size are inert in v2.
         let dialect = crate::film_grain::film_grain_dialect(effect).map_err(|error| {
             EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -1271,28 +1272,47 @@ pub(crate) fn validate_effect_schema_in_project(
                 reason: error.to_string(),
             }
         })?;
-        if dialect == crate::FilmGrainDialect::FilmGrain {
-            let missing = expected
+        if dialect != crate::FilmGrainDialect::Legacy {
+            let stage_c = dialect == crate::FilmGrainDialect::StageC;
+            let mut required = crate::FILM_GRAIN_LEGACY_PARAMETER_IDS.to_vec();
+            required.extend(crate::FILM_GRAIN_V2_PARAMETER_IDS);
+            if stage_c {
+                required.extend(crate::FILM_GRAIN_STAGE_C_PARAMETER_IDS);
+            }
+            let allowed_expected = required
+                .iter()
+                .filter_map(|parameter| {
+                    let parameter_id = effect.effect_type.parameter_id(parameter).ok()?;
+                    expected.get(&parameter_id).map(|schema| (parameter_id, *schema))
+                })
+                .collect::<HashMap<_, _>>();
+            let missing = allowed_expected
                 .keys()
                 .filter(|parameter_id| !actual.contains_key(*parameter_id))
                 .map(|parameter_id| parameter_id.as_str())
                 .collect::<Vec<_>>();
             let unexpected = actual
                 .keys()
-                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .filter(|parameter_id| !allowed_expected.contains_key(*parameter_id))
                 .map(|parameter_id| parameter_id.as_str())
                 .collect::<Vec<_>>();
             if !missing.is_empty() || !unexpected.is_empty() {
+                let dialect_name = if stage_c {
+                    "Film Grain Stage-C v2"
+                } else {
+                    "Film Grain Stage-A/B v2"
+                };
                 return Err(EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
                     reason: format!(
-                        "Film Grain v2 must carry exactly the 33 fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                        "{dialect_name} must carry exactly the {} fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}",
+                        required.len()
                     ),
                 });
             }
             for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
+                let Some(expected_schema) = allowed_expected.get(parameter_id) else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
@@ -1313,6 +1333,15 @@ pub(crate) fn validate_effect_schema_in_project(
                 effect,
                 mondrian_core::TimelineTime::ZERO,
                 None,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            crate::film_grain::film_grain_stage_c_from_node(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
             )
             .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -1669,6 +1698,24 @@ fn specialize_builtin_definition(
             temporal_input: crate::shadow_highlight::author_time_extent(effect, frame_context),
             ..contract
         },
+        crate::EffectType::Grain => {
+            // Stage C bags build a matte/mask DAG around the unchanged CPU-only
+            // FilmGrain op, so they alone opt into GeneralDag. A retimed bound
+            // mask source raises the declared temporal input to its exact
+            // authored offset when the amount can activate the matte; legacy
+            // and preserved Stage-A/B bags keep the static Grain contract.
+            if !matches!(
+                crate::film_grain::film_grain_dialect(effect),
+                Ok(crate::FilmGrainDialect::StageC)
+            ) {
+                return definition;
+            }
+            EffectExecutionContract {
+                topology: EffectGraphTopology::GeneralDag,
+                temporal_input: crate::film_grain::author_time_extent(effect),
+                ..contract
+            }
+        }
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             topology: EffectGraphTopology::GeneralDag,

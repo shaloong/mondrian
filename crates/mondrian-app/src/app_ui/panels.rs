@@ -3382,11 +3382,13 @@ impl InspectorPanelModel {
                                 effect,
                             );
                         // FLM-01 additive v2 on the legacy Grain builtin: the
-                        // fresh 33-property bag hides the inert legacy
-                        // `amount`/`size` rows behind the 31 Stage-A/B controls;
-                        // the legacy bag keeps only `amount`/`size`, and a
-                        // malformed bag carrying any v2 key stays v2 (never
-                        // shown as editable legacy rows).
+                        // fresh 44-property bag hides the inert legacy
+                        // `amount`/`size` rows behind the 42 Stage-A/B/C
+                        // controls; the legacy bag keeps only `amount`/`size`,
+                        // a preserved Stage-A/B bag shows its 31 stored rows
+                        // without synthesized Stage C rows, and a malformed bag
+                        // carrying any v2 key stays v2 (never shown as editable
+                        // legacy rows).
                         let film_grain_controlled = effect.effect_type == EffectType::Grain
                             && mondrian_effects::grain_uses_film_grain_dialect(effect);
                         // COL-14 additive v2 Stage A/B on the legacy Highlight
@@ -3484,8 +3486,10 @@ impl InspectorPanelModel {
                                     let belongs = match name {
                                         "amount" | "size" => !film_grain_controlled,
                                         _ => {
-                                            !mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS
+                                            !(mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS
                                                 .contains(&name)
+                                                || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS
+                                                    .contains(&name))
                                                 || film_grain_controlled
                                         }
                                     };

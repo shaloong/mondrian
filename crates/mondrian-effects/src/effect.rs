@@ -6738,8 +6738,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             // first and inert; the 31 Stage-A/B controls follow in workbook
             // order under the existing 颗粒 group, including the nine RGB
             // tonal-balance weights between midpoint and the animation rows.
-            // A fresh bag carries all 33 descriptors; legacy bags are never
-            // backfilled.
+            // The 11 Stage C matte/mask controls are appended after random_seed.
+            // A fresh bag carries all 44 descriptors; legacy bags are never
+            // backfilled and preserved 33-property Stage-A/B bags stay valid.
             properties = legacy_grain_properties();
             const GROUP: &str = "颗粒";
             let defaults = crate::FilmGrainParameters::default();
@@ -7063,6 +7064,177 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     Some(step),
                 );
             }
+            // FLM-01 Stage C: the matte/mask protection block, appended after
+            // random_seed in workbook/host order and kept under the existing
+            // 颗粒 group. Fresh nodes store all 44 descriptors; their defaults
+            // (blend_amount = 0) remain inert.
+            let stage_c = crate::FilmGrainStageC::default();
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "blend_amount",
+                GROUP,
+                "数量",
+                PropertyValue::Float(stage_c.blend_amount),
+                Some(0.0),
+                Some(f64::from(crate::FILM_GRAIN_MAX_BLEND_AMOUNT)),
+                Some(0.01),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "matte_combination",
+                GROUP,
+                "结合匹配和蒙版使用",
+                crate::FilmGrainMatteCombination::DEFAULT.as_key(),
+                crate::FilmGrainMatteCombination::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        let key = mode.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            mode.caption(),
+                            format!("builtin.grain.matte_combination.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "matte_blur",
+                GROUP,
+                "模糊遮罩",
+                PropertyValue::Float(stage_c.matte_blur),
+                Some(0.0),
+                Some(f64::from(crate::FILM_GRAIN_MAX_MATTE_BLUR)),
+                Some(0.01),
+            );
+            let match_mode_captions = [
+                "关闭",
+                "RGB",
+                "色相",
+                "色度",
+                "亮度",
+                "红色通道",
+                "绿色通道",
+                "蓝色通道",
+            ];
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "match_mode",
+                GROUP,
+                "匹配颜色使用",
+                crate::GrainColorMatchMode::Rgb.key(),
+                crate::GrainColorMatchMode::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mode)| {
+                        let key = mode.key();
+                        ParameterEnumOption::new(
+                            key,
+                            match_mode_captions[index],
+                            format!("builtin.grain.match_mode.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            // Like tint_color, match_color is stored RGBA; the matching formula
+            // uses RGB only and validates the ignored alpha against 0..1 too.
+            let match_color = stage_c.match_color;
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "match_color",
+                GROUP,
+                "匹配颜色",
+                PropertyValue::Color(Color {
+                    r: match_color[0],
+                    g: match_color[1],
+                    b: match_color[2],
+                    a: 1.0,
+                }),
+                Some(0.0),
+                Some(f64::from(crate::FILM_GRAIN_MAX_MATCH_COLOR)),
+                Some(0.01),
+            );
+            for (parameter, label, default) in [
+                ("match_tolerance", "匹配容差", stage_c.match_tolerance),
+                ("match_softness", "匹配柔和度", stage_c.match_softness),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(0.0),
+                    Some(f64::from(crate::FILM_GRAIN_MAX_MATCH_NORMALIZED)),
+                    Some(0.01),
+                );
+            }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "match_invert",
+                GROUP,
+                "反转匹配",
+                PropertyValue::Bool(false),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "matte_source",
+                GROUP,
+                "蒙版图层",
+                PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+                None,
+                None,
+                None,
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "matte_channel",
+                GROUP,
+                "蒙版模式",
+                crate::FilmGrainMatteChannel::DEFAULT.as_key(),
+                crate::FilmGrainMatteChannel::ALL
+                    .into_iter()
+                    .map(|channel| {
+                        let key = channel.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            channel.caption(),
+                            format!("builtin.grain.matte_channel.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "matte_size",
+                GROUP,
+                "如果蒙版大小不同",
+                crate::FilmGrainMatteSize::DEFAULT.as_key(),
+                crate::FilmGrainMatteSize::ALL
+                    .into_iter()
+                    .map(|size| {
+                        let key = size.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            size.caption(),
+                            format!("builtin.grain.matte_size.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
         }
         EffectType::ChromaKey => {
             define_builtin_property(
@@ -21755,9 +21927,9 @@ pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
 /// original descriptors (`amount`: Float `0..=1`, default `0`, label `颗粒强度`;
 /// `size`: Float `0.1..=4`, default `1`, label `颗粒尺寸`) under group `颗粒`.
 /// A legacy bag may store either or both of them (any saved subset) and is
-/// never backfilled with the 31 v2-exclusive IDs. This helper is public so
+/// never backfilled with any of the 42 v2-exclusive IDs. This helper is public so
 /// tests and callers in sibling crates can explicitly construct a legacy node
-/// instead of mutating the fresh 33-property v2 bag.
+/// instead of mutating the fresh 44-property v2 bag.
 pub fn legacy_grain_properties() -> PropertyBag {
     let effect_type = EffectType::Grain;
     let mut properties = PropertyBag::default();
@@ -22169,6 +22341,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "texture" | "solid_cleanup" | "motion_sensitivity" | "detail_threshold"
             | "match_tolerance" | "match_softness",
         ) => ParameterUnit::Normalized,
+        (EffectType::Grain, "blend_amount") => ParameterUnit::Percent,
+        (EffectType::Grain, "matte_blur") => ParameterUnit::Pixels,
+        (EffectType::Grain, "match_tolerance" | "match_softness") => ParameterUnit::Normalized,
         (EffectType::KeyCleaner, "other_edge_radius") => ParameterUnit::Pixels,
         (EffectType::KeyCleaner, "reduce_chatter") => ParameterUnit::Normalized,
         (EffectType::KeyCleaner, "alpha_contrast" | "strength") => ParameterUnit::Percent,
@@ -22460,6 +22635,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::CompoundBlur
                 | EffectType::Texturize
                 | EffectType::Denoise
+                | EffectType::Grain
         ) {
             definition.with_branching_graph_builder(graph_builder)
         } else {
@@ -25220,8 +25396,36 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                         // unless the exact validated grade is the identity.
                         // Never fall back to the legacy amount path; the old
                         // amount/size are inert here.
-                        if !grade.is_identity() {
-                            graph.append_unary(EffectRenderOp::FilmGrain { grade });
+                        if grade.is_identity() {
+                            return Ok(());
+                        }
+                        let original = graph.current_output();
+                        graph.append_unary(EffectRenderOp::FilmGrain { grade });
+                        let graded = graph.current_output();
+                        // Stage C appends the matte/mask branch around the
+                        // unchanged FilmGrain node. Stage-A/B nodes and default
+                        // Stage-C nodes (blend_amount = 0) leave the graph
+                        // byte-for-byte identical to the Stage-B graph.
+                        let matte =
+                            crate::film_grain::film_grain_stage_c_from_node(effect, context.time)
+                                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            })?;
+                        if let Some(matte) = matte
+                            && matte.blend_amount > 0.0
+                            && let Some(matte_node) = crate::film_grain::append_film_grain_matte(
+                                effect, context, graph, original, &matte,
+                            )?
+                        {
+                            let mixed = graph.add_matte_mix_with_amount(
+                                graded,
+                                original,
+                                matte_node,
+                                matte.mix_amount(),
+                            );
+                            graph.set_current_output(mixed);
                         }
                         Ok(())
                     }
