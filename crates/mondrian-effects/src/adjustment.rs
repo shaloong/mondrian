@@ -197,6 +197,12 @@ pub(crate) fn apply_render_op(
         EffectRenderOp::HighlightRecovery { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
+        EffectRenderOp::ShadowHighlight { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "shadow_highlight",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ColorCurves { curves } => {
             apply_point_grade_rgba8(working, |rgb| curves.apply(rgb));
         }
@@ -1629,6 +1635,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
         // The planner charges both planes for every active blur frame.
         EffectRenderOp::PrismBlur { .. } => 2,
+        // COL-14 Shadow/Highlight Stage A uses at most five f32 planes
+        // (20 bytes/px), below two RGBA-f32 frame equivalents.
+        EffectRenderOp::ShadowHighlight { .. } => 2,
         EffectRenderOp::BoxBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
         EffectRenderOp::Flip { .. } => 0,
@@ -3574,6 +3583,21 @@ fn apply_render_op_f32_region_impl<E>(
                 return Ok(false);
             }
             crate::prism_blur::apply_prism_blur_f32_controlled(
+                working.as_mut_slice(),
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ShadowHighlight { grade } => {
+            // FullFrame requirement: a non-full region is unreachable in a
+            // planned graph; fail closed like the legacy op.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::shadow_highlight::apply_shadow_highlight_f32_controlled(
                 working.as_mut_slice(),
                 width as usize,
                 height as usize,

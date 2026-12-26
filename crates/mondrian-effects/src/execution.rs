@@ -3441,6 +3441,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::PrismBlur { .. } => "prism_blur",
         EffectRenderOp::Grain { .. } => "grain",
         EffectRenderOp::FilmGrain { .. } => "film_grain",
+        EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",
         EffectRenderOp::HueSaturation { .. } => "hue_saturation",

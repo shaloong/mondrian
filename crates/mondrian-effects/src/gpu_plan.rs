@@ -1165,6 +1165,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::GamutLimiter { .. } => "gamut_limiter",
         EffectRenderOp::HighlightRecovery { .. } => "highlight_recovery",
+        // COL-14 Shadow/Highlight Stage A v2 is CPU-only: there is no
+        // `EffectGpuPointOp::ShadowHighlight` variant and no spatial pass.
+        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
         EffectRenderOp::ChromaKey { .. } => "chroma_key",

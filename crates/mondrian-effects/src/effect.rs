@@ -826,6 +826,18 @@ pub enum EffectRenderOp {
     HighlightRecovery {
         grade: crate::HighlightRecoveryGrade,
     },
+    /// COL-14 Stage-A Shadow/Highlight additive v2 on
+    /// `builtin.highlight_recovery`: a validated clean-room CPU Float32 grade.
+    ///
+    /// The legacy `HighlightRecovery` op above keeps hash tag 17, shape tag 18,
+    /// its cost/CPU+GPU admission and its pixels. This op takes hash/shape tag
+    /// 198 (next free 199/199). Its twelve effective controls plus the
+    /// working-space luma coefficients are exactly the validated grade; the
+    /// legacy `threshold`/`rolloff`/`strength` are inert.
+    ShadowHighlight {
+        /// Validated Stage-A parameters compiled for one working colour space.
+        grade: crate::ShadowHighlightGrade,
+    },
     /// Compiled RGB/YRGB and secondary color curves.
     ColorCurves {
         curves: Arc<crate::PreparedColorCurves>,
@@ -1866,6 +1878,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::HighlightRecovery { grade } => {
                 formatter.debug_struct("HighlightRecovery").field("grade", grade).finish()
             }
+            Self::ShadowHighlight { grade } => {
+                formatter.debug_struct("ShadowHighlight").field("grade", grade).finish()
+            }
             Self::ColorCurves { curves } => {
                 formatter.debug_struct("ColorCurves").field("curves", curves).finish()
             }
@@ -2750,6 +2765,13 @@ impl EffectRenderOp {
                 for value in grade.luminance_coefficients() {
                     value.to_bits().hash(state);
                 }
+            }
+            EffectRenderOp::ShadowHighlight { grade } => {
+                // COL-14 Stage-A additive v2 tag 198, the next free pair after
+                // FLM-01's 197. `hash_state` covers the tag, all twelve
+                // effective controls and the working-space luminance
+                // coefficients; the inert legacy three are deliberately absent.
+                grade.hash_state(state);
             }
             EffectRenderOp::ColorCurves { curves } => {
                 13u8.hash(state);
@@ -4019,6 +4041,7 @@ impl EffectRenderOp {
             | EffectRenderOp::GamutCompression { .. }
             | EffectRenderOp::HighlightRecovery { .. } => 1,
             EffectRenderOp::GamutLimiter { grade } => grade.estimated_cost(),
+            EffectRenderOp::ShadowHighlight { .. } => crate::SHADOW_HIGHLIGHT_ESTIMATED_COST,
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -5862,20 +5885,125 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::HighlightRecovery => {
+            // COL-14 Stage-A additive v2: the frozen legacy rows stay first
+            // and inert; the twelve workbook Shadow/Highlight controls follow
+            // in workbook order under the new 阴影/高光 group. A fresh bag
+            // carries all fifteen descriptors; legacy bags are never
+            // backfilled. Temporal Smoothing and Scene Detection are
+            // deliberately absent (no inert placeholder; Stage B later).
+            properties = legacy_highlight_recovery_properties();
+            const GROUP: &str = "阴影/高光";
+            let defaults = crate::ShadowHighlightParameters::default();
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "auto_amounts",
+                GROUP,
+                "自动数量",
+                PropertyValue::Bool(defaults.auto_amounts),
+                None,
+                None,
+                None,
+            );
             for (parameter, label, default, minimum, maximum, step) in [
-                ("threshold", "起始阈值", 1.0, 0.0, 16.0, 0.01),
-                ("rolloff", "过渡宽度", 1.0, 0.01, 16.0, 0.01),
-                ("strength", "恢复强度", 1.0, 0.0, 1.0, 0.01),
+                (
+                    "shadow_amount",
+                    "阴影数量",
+                    defaults.shadow_amount,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_SHADOW_AMOUNT,
+                    0.1,
+                ),
+                (
+                    "highlight_amount",
+                    "高光数量",
+                    defaults.highlight_amount,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_HIGHLIGHT_AMOUNT,
+                    0.1,
+                ),
+                (
+                    "shadow_tonal_width",
+                    "阴影色调宽度",
+                    defaults.shadow_tonal_width,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_SHADOW_TONAL_WIDTH,
+                    0.1,
+                ),
+                (
+                    "shadow_radius",
+                    "阴影半径",
+                    defaults.shadow_radius,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_SHADOW_RADIUS,
+                    1.0,
+                ),
+                (
+                    "highlight_tonal_width",
+                    "高光色调宽度",
+                    defaults.highlight_tonal_width,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_HIGHLIGHT_TONAL_WIDTH,
+                    0.1,
+                ),
+                (
+                    "highlight_radius",
+                    "高光半径",
+                    defaults.highlight_radius,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_HIGHLIGHT_RADIUS,
+                    1.0,
+                ),
+                (
+                    "color_correction",
+                    "颜色校正",
+                    defaults.color_correction,
+                    crate::SHADOW_HIGHLIGHT_MIN_COLOR_CORRECTION,
+                    crate::SHADOW_HIGHLIGHT_MAX_COLOR_CORRECTION,
+                    1.0,
+                ),
+                (
+                    "midtone_contrast",
+                    "中间调对比度",
+                    defaults.midtone_contrast,
+                    crate::SHADOW_HIGHLIGHT_MIN_MIDTONE_CONTRAST,
+                    crate::SHADOW_HIGHLIGHT_MAX_MIDTONE_CONTRAST,
+                    1.0,
+                ),
+                (
+                    "black_clip",
+                    "修剪黑色",
+                    defaults.black_clip,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_BLACK_CLIP,
+                    0.01,
+                ),
+                (
+                    "white_clip",
+                    "修剪白色",
+                    defaults.white_clip,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_WHITE_CLIP,
+                    0.01,
+                ),
+                (
+                    "blend_with_original",
+                    "与原始图像混合",
+                    defaults.blend_with_original,
+                    0.0,
+                    crate::SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL,
+                    0.1,
+                ),
             ] {
                 define_builtin_property(
                     &mut properties,
                     &effect_type,
                     parameter,
-                    "高光恢复",
+                    GROUP,
                     label,
                     PropertyValue::Float(default),
-                    Some(minimum),
-                    Some(maximum),
+                    Some(f64::from(minimum)),
+                    Some(f64::from(maximum)),
                     Some(step),
                 );
             }
@@ -21325,6 +21453,38 @@ pub fn legacy_grain_properties() -> PropertyBag {
     properties
 }
 
+/// Frozen legacy Highlight Recovery schema: the three preserved descriptors
+/// (`threshold`: Float `0..=16` default `1` label `起始阈值`; `rolloff`: Float
+/// `0.01..=16` default `1` label `过渡宽度`; `strength`: Float `0..=1` default
+/// `1` label `恢复强度`) under the original `高光恢复` group. A legacy bag may
+/// store any saved subset of these three rows and is never backfilled with the
+/// twelve v2-exclusive IDs. This helper is public so tests and callers in
+/// sibling crates can explicitly construct a legacy node instead of mutating
+/// the fresh fifteen-property v2 bag. The three rows are stored but inert in
+/// v2 (never read, hashed or applied there).
+pub fn legacy_highlight_recovery_properties() -> PropertyBag {
+    let effect_type = EffectType::HighlightRecovery;
+    let mut properties = PropertyBag::default();
+    for (parameter, label, default, minimum, maximum, step) in [
+        ("threshold", "起始阈值", 1.0, 0.0, 16.0, 0.01),
+        ("rolloff", "过渡宽度", 1.0, 0.01, 16.0, 0.01),
+        ("strength", "恢复强度", 1.0, 0.0, 1.0, 0.01),
+    ] {
+        define_builtin_property(
+            &mut properties,
+            &effect_type,
+            parameter,
+            "高光恢复",
+            label,
+            PropertyValue::Float(default),
+            Some(minimum),
+            Some(maximum),
+            Some(step),
+        );
+    }
+    properties
+}
+
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
@@ -21338,6 +21498,15 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Percent
         }
         (EffectType::AutoCorrect, "neutral_midtones") => ParameterUnit::Normalized,
+        // COL-14 Stage-A Shadow/Highlight: radii are rendered-frame pixels;
+        // the two trims and the final mix are workbook percentages. The
+        // remaining amounts/widths/corrections are plain numbers.
+        (EffectType::HighlightRecovery, "shadow_radius" | "highlight_radius") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::HighlightRecovery, "black_clip" | "white_clip" | "blend_with_original") => {
+            ParameterUnit::Percent
+        }
         (EffectType::PaintBucket, "fill_point" | "context") => ParameterUnit::Pixels,
         (EffectType::PaintBucket, "tolerance") => ParameterUnit::Unitless,
         (EffectType::PaintBucket, "view_threshold" | "invert_fill") => ParameterUnit::Normalized,
@@ -24047,24 +24216,53 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let rolloff_id = builtin_parameter_id(effect_type, "rolloff");
             let strength_id = builtin_parameter_id(effect_type, "strength");
             Some(Arc::new(move |effect, context, graph| {
-                let threshold = effect.evaluate_f32_parameter(&threshold_id, context.time, 1.0);
-                let rolloff = effect.evaluate_f32_parameter(&rolloff_id, context.time, 1.0);
-                let strength = effect.evaluate_f32_parameter(&strength_id, context.time, 1.0);
-                let grade = crate::HighlightRecoveryGrade::new(
-                    threshold,
-                    rolloff,
-                    strength,
+                match crate::shadow_highlight::shadow_highlight_grade_from_node(
+                    effect,
+                    context.time,
                     context.working_color_space,
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::HighlightRecovery { grade });
+                ) {
+                    Ok(Some(grade)) => {
+                        // Fresh COL-14 Stage-A additive v2: emit the CPU-only
+                        // Shadow/Highlight op unless the exact validated grade
+                        // is the identity (blend 100). Never fall back to the
+                        // legacy threshold/rolloff/strength path; those three
+                        // rows are inert in v2.
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::ShadowHighlight { grade });
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        // Frozen legacy subset: unchanged old chroma path.
+                        let threshold =
+                            effect.evaluate_f32_parameter(&threshold_id, context.time, 1.0);
+                        let rolloff = effect.evaluate_f32_parameter(&rolloff_id, context.time, 1.0);
+                        let strength =
+                            effect.evaluate_f32_parameter(&strength_id, context.time, 1.0);
+                        let grade = crate::HighlightRecoveryGrade::new(
+                            threshold,
+                            rolloff,
+                            strength,
+                            context.working_color_space,
+                        )
+                        .map_err(|error| {
+                            EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            }
+                        })?;
+                        if !grade.is_identity() {
+                            graph.append_unary(EffectRenderOp::HighlightRecovery { grade });
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    }),
                 }
-                Ok(())
             }))
         }
         EffectType::Qualifier => {
@@ -37208,6 +37406,11 @@ mod tests {
 
         let mut highlight =
             instantiate_effect_node(EffectType::HighlightRecovery).expect("highlight definition");
+        // COL-14 makes the fresh Highlight Recovery node the additive v2
+        // Shadow/Highlight dialect, where `strength` is inert. This test pins
+        // the frozen legacy HDR chroma path by binding its original
+        // three-property bag.
+        highlight.properties = crate::effect::legacy_highlight_recovery_properties();
         let strength_path = EffectType::HighlightRecovery.property_path("strength");
         highlight
             .apply_property_mutation(PropertyMutation::SetStaticValue {

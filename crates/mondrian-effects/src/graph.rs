@@ -4206,6 +4206,16 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             determinism: EffectDeterminism::FrameSeeded,
             ..cpu_float
         },
+        // COL-14 Shadow/Highlight Stage A v2 is CPU Float32 only, deterministic,
+        // stateless and current-frame. Its 100 px radius and clamped gradient
+        // edges require the complete frame ROI; there is no halo claim, no
+        // temporal read and no GPU admission. Legacy HighlightRecovery above
+        // keeps its CPU+GPU PixelLocal contract.
+        EffectRenderOp::ShadowHighlight { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         EffectRenderOp::Scanlines { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             ..cpu_float

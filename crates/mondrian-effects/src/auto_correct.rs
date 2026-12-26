@@ -619,7 +619,7 @@ fn quantize(value: f32) -> u8 {
 
 /// Smallest occupied bin for a zero black trim, otherwise the smallest bin
 /// whose cumulative count reaches the requested percentage of eligible pixels.
-fn lower_trim_bin(histogram: &[u64; 256], count: u64, trim_black: f32) -> u8 {
+pub(crate) fn lower_trim_bin(histogram: &[u64; 256], count: u64, trim_black: f32) -> u8 {
     if trim_black == 0.0 {
         return histogram.iter().position(|sample_count| *sample_count > 0).unwrap_or(0) as u8;
     }
@@ -638,7 +638,7 @@ fn lower_trim_bin(histogram: &[u64; 256], count: u64, trim_black: f32) -> u8 {
 
 /// Largest occupied bin for a zero white trim, otherwise the largest bin whose
 /// descending tail first reaches the requested percentage of eligible pixels.
-fn upper_trim_bin(histogram: &[u64; 256], count: u64, trim_white: f32) -> u8 {
+pub(crate) fn upper_trim_bin(histogram: &[u64; 256], count: u64, trim_white: f32) -> u8 {
     if trim_white == 0.0 {
         return histogram.iter().rposition(|sample_count| *sample_count > 0).unwrap_or(255) as u8;
     }

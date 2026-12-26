@@ -855,6 +855,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "定向改色" => Some("parameter-group-change-to-color"),
         "马赛克" => Some("parameter-group-mosaic"),
         "高光恢复" => Some("parameter-group-highlight-recovery"),
+        "阴影/高光" => Some("parameter-group-shadow-highlight"),
         "黑白" => Some("parameter-group-black-and-white"),
         "颜色平衡" => Some("parameter-group-color-balance"),
         "中间值" => Some("parameter-group-median"),
@@ -3952,6 +3953,198 @@ mod tests {
             ] {
                 assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
             }
+        }
+    }
+}
+
+#[test]
+fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_copy() {
+    use std::collections::BTreeSet;
+
+    let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+    let effect_type = mondrian_effects::EffectType::HighlightRecovery;
+    let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+        .expect("Highlight Recovery definition");
+    assert_eq!(
+        effect.properties.iter().count(),
+        15,
+        "fresh Highlight Recovery carries the legacy three rows plus the 12 Stage-A controls"
+    );
+
+    // The frozen legacy threshold/rolloff/strength copy and the existing
+    // 高光恢复 group heading stay registered for legacy bags.
+    for (address, zh_label, en_label) in [
+        (
+            "mondrian.effect.builtin.highlight_recovery.threshold.label",
+            "起始阈值",
+            "Threshold",
+        ),
+        (
+            "mondrian.effect.builtin.highlight_recovery.rolloff.label",
+            "过渡宽度",
+            "Rolloff width",
+        ),
+        (
+            "mondrian.effect.builtin.highlight_recovery.strength.label",
+            "恢复强度",
+            "Recovery strength",
+        ),
+    ] {
+        assert_eq!(
+            zh.parameter_text(address, "missing"),
+            zh_label,
+            "{address} zh"
+        );
+        assert_eq!(
+            en.parameter_text(address, "missing"),
+            en_label,
+            "{address} en"
+        );
+    }
+    assert_eq!(
+        builtin_parameter_group_message_id("高光恢复"),
+        Some("parameter-group-highlight-recovery")
+    );
+    assert_eq!(zh.text("parameter-group-highlight-recovery"), "高光恢复");
+    assert_eq!(
+        en.text("parameter-group-highlight-recovery"),
+        "Highlight recovery"
+    );
+
+    // Twelve workbook-order Stage-A labels under the new 阴影/高光 group.
+    let labels = [
+        ("auto_amounts", "自动数量", "Auto Amounts"),
+        ("shadow_amount", "阴影数量", "Shadow Amount"),
+        ("highlight_amount", "高光数量", "Highlight Amount"),
+        ("shadow_tonal_width", "阴影色调宽度", "Shadow Tonal Width"),
+        ("shadow_radius", "阴影半径", "Shadow Radius"),
+        (
+            "highlight_tonal_width",
+            "高光色调宽度",
+            "Highlight Tonal Width",
+        ),
+        ("highlight_radius", "高光半径", "Highlight Radius"),
+        ("color_correction", "颜色校正", "Color Correction"),
+        ("midtone_contrast", "中间调对比度", "Midtone Contrast"),
+        ("black_clip", "修剪黑色", "Black Clip"),
+        ("white_clip", "修剪白色", "White Clip"),
+        (
+            "blend_with_original",
+            "与原始图像混合",
+            "Blend with Original",
+        ),
+    ];
+    assert_eq!(labels.len(), 12);
+    assert_eq!(
+        labels.map(|(parameter, _, _)| parameter),
+        mondrian_effects::SHADOW_HIGHLIGHT_V2_PARAMETER_IDS
+    );
+    let mut label_keys = BTreeSet::new();
+    for (parameter, zh_label, en_label) in labels {
+        let address = format!("mondrian.effect.builtin.highlight_recovery.{parameter}.label");
+        assert_eq!(
+            zh.parameter_text(&address, "missing"),
+            zh_label,
+            "{address} zh"
+        );
+        assert_eq!(
+            en.parameter_text(&address, "missing"),
+            en_label,
+            "{address} en"
+        );
+        let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+        assert!(
+            pseudo.requested.get_message(&message).is_some(),
+            "missing Pseudo {message}"
+        );
+        label_keys.insert(message);
+        let row = effect
+            .properties
+            .property(&effect_type.property_path(parameter))
+            .expect("fresh Stage-A row");
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some("阴影/高光"),
+            "{parameter} uses the new Shadow/Highlight group"
+        );
+        assert_eq!(
+            row.descriptor.schema.message_id, address,
+            "{parameter} schema message id"
+        );
+        assert_eq!(
+            row.descriptor.display_name, zh_label,
+            "{parameter} display name"
+        );
+    }
+    assert_eq!(label_keys.len(), 12, "12 new label ids");
+
+    // The new group maps and localizes; the legacy group address for a
+    // legacy parameter is unchanged and distinct.
+    assert_eq!(
+        builtin_parameter_group_message_id("阴影/高光"),
+        Some("parameter-group-shadow-highlight")
+    );
+    assert_eq!(zh.text("parameter-group-shadow-highlight"), "阴影/高光");
+    assert_eq!(
+        en.text("parameter-group-shadow-highlight"),
+        "Shadow/Highlight"
+    );
+    assert_eq!(
+        zh.parameter_group_text(
+            "mondrian.effect.builtin.highlight_recovery.shadow_amount",
+            "阴影/高光",
+        ),
+        "阴影/高光"
+    );
+    assert_eq!(
+        en.parameter_group_text(
+            "mondrian.effect.builtin.highlight_recovery.shadow_amount",
+            "阴影/高光",
+        ),
+        "Shadow/Highlight"
+    );
+    assert_eq!(
+        zh.parameter_group_text(
+            "mondrian.effect.builtin.highlight_recovery.threshold",
+            "高光恢复",
+        ),
+        "高光恢复"
+    );
+    assert_eq!(
+        en.parameter_group_text(
+            "mondrian.effect.builtin.highlight_recovery.threshold",
+            "高光恢复",
+        ),
+        "Highlight recovery"
+    );
+
+    // Both catalogs carry the 13 new COL-14 keys (12 labels + 1 group) and
+    // retain every legacy Highlight Recovery key.
+    let mut new_keys = label_keys;
+    new_keys.insert("parameter-group-shadow-highlight".to_owned());
+    assert_eq!(new_keys.len(), 13, "12 labels + 1 group");
+    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+        assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+        let keys = catalog
+            .lines()
+            .filter_map(|line| {
+                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+            })
+            .collect::<BTreeSet<_>>();
+        for key in &new_keys {
+            assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
+        }
+        for legacy in [
+            "parameter-group-highlight-recovery",
+            "parameter-mondrian-effect-builtin-highlight-recovery-threshold-label",
+            "parameter-mondrian-effect-builtin-highlight-recovery-rolloff-label",
+            "parameter-mondrian-effect-builtin-highlight-recovery-strength-label",
+            "effect-highlight-recovery",
+        ] {
+            assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
         }
     }
 }

@@ -488,6 +488,9 @@ pub(crate) fn validate_effect_schema_in_project(
         } else if effect.effect_type == crate::EffectType::Grain {
             crate::film_grain::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::HighlightRecovery {
+            crate::shadow_highlight::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -1347,6 +1350,111 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::HighlightRecovery {
+        // COL-14 Stage-A additive v2 on the legacy builtin: any of the twelve
+        // v2-exclusive keys selects the fresh dialect, which must carry exactly
+        // the full fifteen-descriptor bag (legacy threshold/rolloff/strength
+        // plus the twelve Stage-A keys). The legacy dialect is any saved subset
+        // of the frozen three descriptors validated against that frozen
+        // contract. Partial, mixed, duplicate and extra bags fail closed; old
+        // bags are never backfilled and old threshold/rolloff/strength are
+        // inert in v2. Temporal Smoothing and Scene Detection are deliberately
+        // absent from Stage A.
+        let dialect =
+            crate::shadow_highlight::shadow_highlight_dialect(effect).map_err(|error| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: error.to_string(),
+                }
+            })?;
+        if dialect == crate::ShadowHighlightDialect::ShadowHighlight {
+            let missing = expected
+                .keys()
+                .filter(|parameter_id| !actual.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            let unexpected = actual
+                .keys()
+                .filter(|parameter_id| !expected.contains_key(*parameter_id))
+                .map(|parameter_id| parameter_id.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() || !unexpected.is_empty() {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "Shadow/Highlight v2 must carry exactly the 15 fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
+                    ),
+                });
+            }
+            for (parameter_id, actual_schema) in &actual {
+                let Some(expected_schema) = expected.get(parameter_id) else {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!("missing parameter schema `{parameter_id}`"),
+                    });
+                };
+                if *actual_schema != *expected_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+            }
+            // Sample-space validity is independent of the working coefficients;
+            // LinearRec709 is only the canonical validation space.
+            crate::shadow_highlight::shadow_highlight_grade_from_node(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
+                mondrian_core::WorkingColorSpace::LinearRec709,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            return Ok(());
+        }
+        // Frozen legacy bags may store any saved subset of the original three
+        // descriptors. Every stored schema must match the frozen contract; no
+        // other key may appear.
+        let legacy = crate::effect::legacy_highlight_recovery_properties();
+        let expected_legacy = legacy
+            .iter()
+            .map(|(_, property)| {
+                (
+                    property.descriptor.parameter_id().clone(),
+                    &property.descriptor.schema,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Highlight Recovery may carry only the frozen threshold/rolloff/strength parameters; unexpected `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "legacy Highlight Recovery parameter schema `{parameter_id}` differs from the frozen contract"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -1737,6 +1845,7 @@ fn evaluate_instance_into_builder(
                     | crate::EffectType::WhiteBalance
                     | crate::EffectType::GamutCompression
                     | crate::EffectType::Grain
+                    | crate::EffectType::HighlightRecovery
             ) {
                 staged.dialect_execution_contract_since(checkpoint, contract)
             } else {

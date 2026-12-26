@@ -3021,6 +3021,9 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // FLM-01 Stage-A Film Grain v2 takes the next free shape tag after
         // CMT-08's 196. It adds no fused point kind and no spatial pass.
         EffectRenderOp::FilmGrain { .. } => 197,
+        // COL-14 Shadow/Highlight Stage-A v2 takes the next free shape tag
+        // after FLM-01's 197. It adds no fused point kind and no spatial pass.
+        EffectRenderOp::ShadowHighlight { .. } => 198,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5901,6 +5904,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Vignette { .. }
             | crate::EffectRenderOp::Grain { .. }
             | crate::EffectRenderOp::FilmGrain { .. }
+            | crate::EffectRenderOp::ShadowHighlight { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }
             | crate::EffectRenderOp::HueSaturation { .. }

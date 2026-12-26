@@ -68,6 +68,7 @@ pub mod lighting_effects;
 pub mod liquify;
 pub mod paint;
 mod rgba_mips;
+pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade, CameraLensBlurParameters,
     LensMapChannel, LensMapPlacement,
@@ -724,14 +725,14 @@ pub use effect::{
     build_effect_render_graph, compile_clip_effect_graph, effect_category_tree, effect_definition,
     effect_display_name, effect_library_types, effect_registry_revision, instantiate_effect_node,
     instantiate_effect_node_with_project_geometry, legacy_grain_properties,
-    register_effect_definition, CustomEffectProcessorBinding, EffectCacheKeyBuilder,
-    EffectCachePolicy, EffectCategoryNode, EffectColorDomain, EffectColorDomainContract,
-    EffectDefinition, EffectDefinitionError, EffectEvalContext, EffectFrameContext,
-    EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder, EffectGraphPreparer,
-    EffectInstantiationError, EffectNode, EffectNodeExt, EffectPreparationContext,
-    EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp, EffectRenderParamsBuilder,
-    EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery, EffectType,
-    PreparedEffectEvaluator, PreparedLut3D,
+    legacy_highlight_recovery_properties, register_effect_definition, CustomEffectProcessorBinding,
+    EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode, EffectColorDomain,
+    EffectColorDomainContract, EffectDefinition, EffectDefinitionError, EffectEvalContext,
+    EffectFrameContext, EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder,
+    EffectGraphPreparer, EffectInstantiationError, EffectNode, EffectNodeExt,
+    EffectPreparationContext, EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp,
+    EffectRenderParamsBuilder, EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery,
+    EffectType, PreparedEffectEvaluator, PreparedLut3D,
 };
 pub use execution::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_pass,
@@ -1029,6 +1030,29 @@ pub use ramp::{
 };
 pub use remove_color_matting::{
     remove_color_matting_frame_f32, RemoveColorMattingError, RemoveColorMattingGrade,
+};
+pub use shadow_highlight::{
+    shadow_highlight_dialect, shadow_highlight_frame_f32, shadow_highlight_grade_from_node,
+    shadow_highlight_uses_shadow_highlight_dialect, ShadowHighlightDialect, ShadowHighlightError,
+    ShadowHighlightGrade, ShadowHighlightParameters, AUTO_MASS_NORMALIZATION, HIGHLIGHT_MASS_TONE,
+    HIGHLIGHT_MAX_ATTENUATION, HIGHLIGHT_RECOVERY_LEGACY_ROLLOFF_PARAMETER,
+    HIGHLIGHT_RECOVERY_LEGACY_STRENGTH_PARAMETER, HIGHLIGHT_RECOVERY_LEGACY_THRESHOLD_PARAMETER,
+    MIDTONE_CONTRAST_SCALE, SHADOW_HIGHLIGHT_DEFAULT_AUTO_AMOUNTS,
+    SHADOW_HIGHLIGHT_DEFAULT_BLACK_CLIP, SHADOW_HIGHLIGHT_DEFAULT_BLEND_WITH_ORIGINAL,
+    SHADOW_HIGHLIGHT_DEFAULT_COLOR_CORRECTION, SHADOW_HIGHLIGHT_DEFAULT_HIGHLIGHT_AMOUNT,
+    SHADOW_HIGHLIGHT_DEFAULT_HIGHLIGHT_RADIUS, SHADOW_HIGHLIGHT_DEFAULT_HIGHLIGHT_TONAL_WIDTH,
+    SHADOW_HIGHLIGHT_DEFAULT_MIDTONE_CONTRAST, SHADOW_HIGHLIGHT_DEFAULT_SHADOW_AMOUNT,
+    SHADOW_HIGHLIGHT_DEFAULT_SHADOW_RADIUS, SHADOW_HIGHLIGHT_DEFAULT_SHADOW_TONAL_WIDTH,
+    SHADOW_HIGHLIGHT_DEFAULT_WHITE_CLIP, SHADOW_HIGHLIGHT_ESTIMATED_COST,
+    SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS, SHADOW_HIGHLIGHT_MAX_BLACK_CLIP,
+    SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL, SHADOW_HIGHLIGHT_MAX_COLOR_CORRECTION,
+    SHADOW_HIGHLIGHT_MAX_HIGHLIGHT_AMOUNT, SHADOW_HIGHLIGHT_MAX_HIGHLIGHT_RADIUS,
+    SHADOW_HIGHLIGHT_MAX_HIGHLIGHT_TONAL_WIDTH, SHADOW_HIGHLIGHT_MAX_MIDTONE_CONTRAST,
+    SHADOW_HIGHLIGHT_MAX_SHADOW_AMOUNT, SHADOW_HIGHLIGHT_MAX_SHADOW_RADIUS,
+    SHADOW_HIGHLIGHT_MAX_SHADOW_TONAL_WIDTH, SHADOW_HIGHLIGHT_MAX_WHITE_CLIP,
+    SHADOW_HIGHLIGHT_MIN_COLOR_CORRECTION, SHADOW_HIGHLIGHT_MIN_MIDTONE_CONTRAST,
+    SHADOW_HIGHLIGHT_MIN_TONAL_WIDTH_FRACTION, SHADOW_HIGHLIGHT_SCRATCH_FRAMES,
+    SHADOW_HIGHLIGHT_V2_PARAMETER_IDS, SHADOW_MASS_TONE, SHADOW_MAX_GAIN,
 };
 
 pub use scanlines::{
@@ -1416,3 +1440,6 @@ mod cmt08_gamut_limiter_tests;
 
 #[cfg(test)]
 mod flm01_film_grain_tests;
+
+#[cfg(test)]
+mod col14_shadow_highlight_tests;
