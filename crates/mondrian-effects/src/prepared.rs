@@ -766,7 +766,7 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         // Legacy 19-key bags keep the frozen descriptors and are validated
         // against the old `PreparedQualifier` contract; they never fall back
-        // into the fresh 39-key path.
+        // into the fresh 41-key (or frozen 39-key Stage-A) path.
         let legacy = crate::effect::legacy_qualifier_properties();
         let expected_legacy = legacy
             .iter()

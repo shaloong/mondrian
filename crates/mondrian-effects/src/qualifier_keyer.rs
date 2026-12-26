@@ -9,10 +9,12 @@
 //!
 //! A stored 19-key Qualifier bag is the frozen legacy dialect and keeps
 //! [`crate::PreparedQualifier`], hash tag 14, shape tag 15, the old CPU/GPU
-//! kernels and the old pixels. A bag carrying any of the twenty KEY-14 Stage-A
-//! keys must be the complete 39-key fresh bag; a partial, mixed, unknown or
-//! malformed bag fails closed. Classification is by stable parameter identity
-//! only, never by values or defaults.
+//! kernels and the old pixels. A bag carrying any of the twenty-two KEY-14
+//! Stage-A/B keys must be the complete 41-key fresh bag, or the frozen 39-key
+//! Stage-A bag whose two absent filter controls read `0.0`. A 40-key bag with
+//! only one filter, or any partial, mixed, duplicate, unknown or malformed bag,
+//! fails closed. Classification is by stable parameter identity only, never by
+//! values or defaults.
 //!
 //! # Pixel contract (Stage A, CPU Float32, full frame)
 //!
@@ -31,10 +33,30 @@
 //! RGB pixel with positive coverage keeps `clamp(a) * 1` and its RGB is
 //! untouched). Matte preview shows the forced `1.0` under neutral bank controls.
 //!
+//! Stage B adds two bounded clean-room approximations, both disabled at their
+//! `0.0` default and both bit-identical to Stage A at zero:
+//!
+//! - `pre_filter`: before selection, take the arithmetic mean of positive
+//!   clamped RGB over the eligible 3x3 neighbours (centre included) and use
+//!   `rgb' = mix(original, mean, pre_filter)` for selection only. The original
+//!   source RGB remains the tone and post-filter guide and is never rewritten.
+//! - `post_filter`: after the tone step and before garbage matte, average the
+//!   current matte over eligible 3x3 neighbours (centre included) with joint
+//!   bilateral weights `exp(-||rgb_j - rgb_i||^2 / (2 * 0.1^2))` taken from
+//!   the original source RGB, then `m = mix(m, m_guided, post_filter)`.
+//!
+//! Both windows are the in-bounds part of the 3x3 neighbourhood (no repeat
+//! edge): a centre pixel has at most nine neighbours and frame edges have
+//! fewer. Ineligible pixels never contribute to a mean or a bilateral weight,
+//! and an ineligible centre is left at its forced `1.0` matte. All arithmetic
+//! is f32 in fixed row-major neighbourhood order. These filters are not a
+//! claim of Resolve guided-filter mathematics or hair recovery.
+//!
 //! Selection is the legacy HSL formula with each disabled axis replaced by
 //! `1.0` (all three disabled selects nothing), or the legacy 3D sampled-volume
-//! formula. Invert is applied **before** finesse: `m = invert ? 1-raw : raw`.
-//! Stage-A finesse then runs in this fixed order:
+//! formula, evaluated on `rgb'` when `pre_filter > 0`. Invert is applied
+//! **before** finesse: `m = invert ? 1-raw : raw`. Stage-A finesse then runs in
+//! this fixed order:
 //!
 //! 1. clean black: `(m - cb)/(1 - cb)` for `cb > 0`
 //! 2. clean white: `m/(1 - cw)` for `cw > 0`
@@ -50,15 +72,19 @@
 //! 8. denoise: separable repeat-edge box average of radius `denoise_radius`
 //! 9. shadow/midtone/highlight: gain from the original RGB tone weights;
 //!    defaults give identity; ineligible pixels are forced to `1.0`
-//! 10. garbage matte: rectangle/ellipse gate with normalised centre,
+//! 10. post filter: 3x3 joint-bilateral matte refinement using the original
+//!     source RGB as guide; `0` is identity
+//! 11. garbage matte: rectangle/ellipse gate with normalised centre,
 //!     width/height, rotation and smoothstep softness; `none` is identity
-//! 11. output as described above.
+//! 12. output as described above.
 //!
-//! All spatial passes use only the current frame. The kernel is deterministic,
-//! stateless and checkpointed at entry, per row band and per 4096-pixel output
-//! chunk. It reserves at most two scalar f32 planes (8 bytes/pixel) through
-//! checked `try_reserve_exact`; the planner conservatively charges one
-//! RGBA-f32 scratch frame (16 bytes/pixel).
+//! All spatial passes use only the current frame. The pre filter reads the
+//! source frame directly and the post filter writes into the existing matte
+//! scratch plane, so the kernel still reserves at most two scalar f32 planes
+//! (8 bytes/pixel) through checked `try_reserve_exact`; the planner
+//! conservatively charges one RGBA-f32 scratch frame (16 bytes/pixel). The
+//! kernel is deterministic, stateless and checkpointed at entry, per row band
+//! and per 4096-pixel output chunk.
 
 use std::sync::Arc;
 
@@ -75,7 +101,7 @@ pub const MAX_QUALIFIER_KEYER_BLUR_RADIUS: f32 = 2000.0;
 pub const MAX_QUALIFIER_KEYER_MORPH_RADIUS: f32 = 8.0;
 /// Maximum authored morph iteration multiplier (`1..=4`).
 pub const MAX_QUALIFIER_KEYER_MORPH_ITERATIONS: u32 = 4;
-/// Fixed planning cost of one KEY-14 Stage-A keyer op.
+/// Fixed planning cost of one KEY-14 Stage-A/B keyer op.
 pub const QUALIFIER_KEYER_ESTIMATED_COST: u32 = 8;
 /// Domain separator of the fresh semantic fingerprint.
 const FINGERPRINT_DOMAIN: &[u8] = b"mondrian.qualifier-keyer.v1";
@@ -84,11 +110,13 @@ const CHECKPOINT_PIXELS: usize = 4096;
 /// Number of separable fractional-box passes used by the blur approximation.
 const GAUSSIAN_BOX_PASS_COUNT: usize = 3;
 
-/// The 20 Stage-A properties that select the fresh HSL Keyer dialect.
-pub(crate) const KEY14_NEW_PARAMETERS: [&str; 20] = [
+/// The 20 Stage-A plus 2 Stage-B properties that select the fresh HSL Keyer
+/// dialect.
+pub(crate) const KEY14_NEW_PARAMETERS: [&str; 22] = [
     "use_hue",
     "use_saturation",
     "use_luminance",
+    "pre_filter",
     "black_clip",
     "white_clip",
     "in_out_ratio",
@@ -99,6 +127,7 @@ pub(crate) const KEY14_NEW_PARAMETERS: [&str; 20] = [
     "shadow",
     "midtone",
     "highlight",
+    "post_filter",
     "garbage_matte_shape",
     "garbage_matte_softness",
     "garbage_matte_invert",
@@ -107,6 +136,13 @@ pub(crate) const KEY14_NEW_PARAMETERS: [&str; 20] = [
     "garbage_matte_height",
     "garbage_matte_rotation",
 ];
+
+/// The two Stage-B filter controls. A Stage-A 39-key bag omits both and reads
+/// them as `0.0`; a bag carrying exactly one of them is partial and rejected.
+pub(crate) const KEY14_FILTER_PARAMETERS: [&str; 2] = ["pre_filter", "post_filter"];
+
+/// Range sigma of the joint-bilateral post-filter guide weight.
+const POST_FILTER_GUIDE_SIGMA: f32 = 0.1;
 
 /// Authored morph operation. Stable English keys are Mondrian's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +294,7 @@ pub struct QualifierKeyerOptions<'a> {
     pub use_hue: bool,
     pub use_saturation: bool,
     pub use_luminance: bool,
+    pub pre_filter: f32,
     pub black_clip: f32,
     pub white_clip: f32,
     pub in_out_ratio: f32,
@@ -268,6 +305,7 @@ pub struct QualifierKeyerOptions<'a> {
     pub shadow: f32,
     pub midtone: f32,
     pub highlight: f32,
+    pub post_filter: f32,
     pub garbage_matte_shape: QualifierGarbageMatteShape,
     pub garbage_matte_softness: f32,
     pub garbage_matte_invert: bool,
@@ -303,6 +341,7 @@ impl Default for QualifierKeyerOptions<'static> {
             use_hue: true,
             use_saturation: true,
             use_luminance: true,
+            pre_filter: 0.0,
             black_clip: 0.0,
             white_clip: 100.0,
             in_out_ratio: 0.0,
@@ -313,6 +352,7 @@ impl Default for QualifierKeyerOptions<'static> {
             shadow: 1.0,
             midtone: 1.0,
             highlight: 1.0,
+            post_filter: 0.0,
             garbage_matte_shape: QualifierGarbageMatteShape::None,
             garbage_matte_softness: 0.35,
             garbage_matte_invert: false,
@@ -356,6 +396,7 @@ pub struct PreparedQualifierKeyer {
     use_hue: bool,
     use_saturation: bool,
     use_luminance: bool,
+    pre_filter: f32,
     black_clip: f32,
     white_clip: f32,
     in_out_ratio: f32,
@@ -366,6 +407,7 @@ pub struct PreparedQualifierKeyer {
     shadow: f32,
     midtone: f32,
     highlight: f32,
+    post_filter: f32,
     garbage_matte_shape: QualifierGarbageMatteShape,
     garbage_matte_softness: f32,
     garbage_matte_invert: bool,
@@ -453,7 +495,8 @@ impl<E: std::error::Error + 'static> std::error::Error for QualifierKeyerExecuti
 pub enum QualifierKeyerDialect {
     /// The frozen 19-key bag: legacy `PreparedQualifier`, tag 14/15, GPU lane.
     Legacy,
-    /// The complete 39-key HSL Keyer Stage-A bag: `QualifierKeyer`, tag 202/202.
+    /// The complete 41-key Stage-A/B bag, or the frozen 39-key Stage-A bag with
+    /// both filters read as `0.0`: `QualifierKeyer`, tag 202/202.
     HslKeyer,
 }
 
@@ -467,6 +510,25 @@ fn is_key14_new_parameter(parameter_id: &mondrian_core::ParameterId) -> bool {
     KEY14_NEW_PARAMETERS
         .iter()
         .any(|parameter| &qualifier_parameter_id(parameter) == parameter_id)
+}
+
+fn is_key14_filter_parameter(parameter_id: &mondrian_core::ParameterId) -> bool {
+    KEY14_FILTER_PARAMETERS
+        .iter()
+        .any(|parameter| &qualifier_parameter_id(parameter) == parameter_id)
+}
+
+/// The frozen 39-key Stage-A fresh schema: today's fresh bag without the two
+/// Stage-B filter descriptors. Used only for exact Stage-A bag recognition.
+fn stage_a_qualifier_properties() -> mondrian_core::automation::PropertyBag {
+    let fresh = crate::effect::fresh_qualifier_properties();
+    let mut stage_a = mondrian_core::automation::PropertyBag::default();
+    for (_, property) in fresh.iter() {
+        if !is_key14_filter_parameter(property.descriptor.parameter_id()) {
+            stage_a.upsert(property.clone());
+        }
+    }
+    stage_a
 }
 
 fn describe_bag_difference(
@@ -530,10 +592,12 @@ fn describe_bag_difference(
 
 /// Classify a Qualifier node from its stored stable parameter identities.
 ///
-/// A bag with any of the twenty Stage-A keys must be exactly the 39-key fresh
-/// bag with the fresh descriptors. A bag without them must be exactly the
-/// frozen 19-key legacy bag. Partial, mixed, extended, duplicate and
-/// stale-descriptor bags are rejected; classification never looks at values.
+/// A bag with any of the twenty-two Stage-A/B keys must be exactly the 41-key
+/// fresh bag with the fresh descriptors, or the frozen 39-key Stage-A fresh bag
+/// (its two absent filter controls read `0.0`). A bag with only one filter is
+/// partial. A bag without any of them must be exactly the frozen 19-key legacy
+/// bag. Partial, mixed, extended, duplicate and stale-descriptor bags are
+/// rejected; classification never looks at values.
 pub fn qualifier_keyer_dialect(effect: &EffectNode) -> Result<QualifierKeyerDialect, String> {
     if effect.effect_type != EffectType::Qualifier {
         return Err("HSL Keyer dialect requested for another effect type".to_owned());
@@ -544,8 +608,24 @@ pub fn qualifier_keyer_dialect(effect: &EffectNode) -> Result<QualifierKeyerDial
         .iter()
         .any(|(_, property)| is_key14_new_parameter(property.descriptor.parameter_id()));
     if has_new_key {
-        describe_bag_difference(effect, &fresh, "HSL Keyer")?;
-        return Ok(QualifierKeyerDialect::HslKeyer);
+        let full_error = describe_bag_difference(effect, &fresh, "HSL Keyer").err();
+        if full_error.is_none() {
+            return Ok(QualifierKeyerDialect::HslKeyer);
+        }
+        let has_filter = effect
+            .properties
+            .iter()
+            .any(|(_, property)| is_key14_filter_parameter(property.descriptor.parameter_id()));
+        if !has_filter {
+            let stage_a = stage_a_qualifier_properties();
+            match describe_bag_difference(effect, &stage_a, "HSL Keyer") {
+                Ok(()) => return Ok(QualifierKeyerDialect::HslKeyer),
+                // A Stage-A candidate with no filter key gets the clearer
+                // 39-key error (for example a missing Stage-A control).
+                Err(stage_a_error) => return Err(stage_a_error),
+            }
+        }
+        return Err(full_error.expect("full fresh mismatch was just observed"));
     }
     let legacy = crate::effect::legacy_qualifier_properties();
     describe_bag_difference(effect, &legacy, "legacy Qualifier")?;
@@ -629,6 +709,7 @@ impl PreparedQualifierKeyer {
         )?;
         let _clean_black = bounded(options.clean_black, 0.0, 0.49, "clean_black")?;
         let _clean_white = bounded(options.clean_white, 0.0, 0.49, "clean_white")?;
+        let _pre_filter = bounded(options.pre_filter, 0.0, 1.0, "pre_filter")?;
         let _black_clip = bounded(options.black_clip, 0.0, 100.0, "black_clip")?;
         let _white_clip = bounded(options.white_clip, 0.0, 100.0, "white_clip")?;
         let _in_out_ratio = bounded(options.in_out_ratio, -100.0, 100.0, "in_out_ratio")?;
@@ -647,6 +728,7 @@ impl PreparedQualifierKeyer {
         let _shadow = bounded(options.shadow, 0.0, 2.0, "shadow")?;
         let _midtone = bounded(options.midtone, 0.0, 2.0, "midtone")?;
         let _highlight = bounded(options.highlight, 0.0, 2.0, "highlight")?;
+        let _post_filter = bounded(options.post_filter, 0.0, 1.0, "post_filter")?;
         let _garbage_matte_softness = bounded(
             options.garbage_matte_softness,
             0.0,
@@ -728,6 +810,7 @@ impl PreparedQualifierKeyer {
             use_hue: options.use_hue,
             use_saturation: options.use_saturation,
             use_luminance: options.use_luminance,
+            pre_filter: options.pre_filter,
             black_clip: options.black_clip,
             white_clip: options.white_clip,
             in_out_ratio: options.in_out_ratio,
@@ -738,6 +821,7 @@ impl PreparedQualifierKeyer {
             shadow: options.shadow,
             midtone: options.midtone,
             highlight: options.highlight,
+            post_filter: options.post_filter,
             garbage_matte_shape: options.garbage_matte_shape,
             garbage_matte_softness: options.garbage_matte_softness,
             garbage_matte_invert: options.garbage_matte_invert,
@@ -788,6 +872,16 @@ impl PreparedQualifierKeyer {
     /// Enabled HSL selection axes in `[hue, saturation, luminance]` order.
     pub const fn use_controls(&self) -> [bool; 3] {
         [self.use_hue, self.use_saturation, self.use_luminance]
+    }
+
+    /// Authored Stage-B pre-selection 3x3 box blend (`0` is identity).
+    pub const fn pre_filter(&self) -> f32 {
+        self.pre_filter
+    }
+
+    /// Authored Stage-B post-tone joint-bilateral matte blend (`0` is identity).
+    pub const fn post_filter(&self) -> f32 {
+        self.post_filter
     }
 
     /// Authored three-pass box-blur sigma source (`sigma = radius / 3`).
@@ -992,6 +1086,7 @@ fn semantic_fingerprint(
         options.blur_radius,
         options.clean_black,
         options.clean_white,
+        options.pre_filter,
         options.black_clip,
         options.white_clip,
         options.in_out_ratio,
@@ -999,6 +1094,7 @@ fn semantic_fingerprint(
         options.shadow,
         options.midtone,
         options.highlight,
+        options.post_filter,
         options.garbage_matte_softness,
         options.garbage_matte_center[0],
         options.garbage_matte_center[1],
@@ -1044,8 +1140,10 @@ fn semantic_fingerprint(
     hasher.finalize().into()
 }
 
-/// Evaluate and strictly validate the 39 fresh properties at the exact graph
-/// time, returning the prepared immutable keyer.
+/// Evaluate and strictly validate the 41 fresh properties at the exact graph
+/// time, returning the prepared immutable keyer. For the frozen 39-key Stage-A
+/// bag the two absent filter properties read `0.0`; a bag carrying only one
+/// filter was already rejected by [`qualifier_keyer_dialect`].
 pub fn qualifier_keyer_parameters(
     effect: &EffectNode,
     time: TimelineTime,
@@ -1074,6 +1172,16 @@ pub fn qualifier_keyer_parameters(
             _ => Err(format!(
                 "Qualifier keyer {parameter} must be a Float property value"
             )),
+        }
+    };
+    let filter_float = |parameter: &'static str| -> Result<f32, String> {
+        match effect.evaluate_parameter(&qualifier_parameter_id(parameter), time) {
+            Some(mondrian_core::PropertyValue::Float(value)) => Ok(value),
+            Some(_) => Err(format!(
+                "Qualifier keyer {parameter} must be a Float property value"
+            )),
+            // Only the frozen 39-key Stage-A bag may omit filters; both read 0.
+            None => Ok(0.0),
         }
     };
     let integer = |parameter: &'static str| -> Result<u32, String> {
@@ -1160,6 +1268,7 @@ pub fn qualifier_keyer_parameters(
         use_hue: boolean("use_hue")?,
         use_saturation: boolean("use_saturation")?,
         use_luminance: boolean("use_luminance")?,
+        pre_filter: filter_float("pre_filter")?,
         black_clip: float("black_clip")?,
         white_clip: float("white_clip")?,
         in_out_ratio: float("in_out_ratio")?,
@@ -1170,6 +1279,7 @@ pub fn qualifier_keyer_parameters(
         shadow: float("shadow")?,
         midtone: float("midtone")?,
         highlight: float("highlight")?,
+        post_filter: filter_float("post_filter")?,
         garbage_matte_shape,
         garbage_matte_softness: float("garbage_matte_softness")?,
         garbage_matte_invert: boolean("garbage_matte_invert")?,
@@ -1187,7 +1297,9 @@ pub fn qualifier_keyer_parameters(
 /// alpha, ready for the following `MattePreview` node) and alpha carries the
 /// canonical AlphaMask matte. The graph builder follows this op
 /// with `MaskOp::Add`, which applies the source coverage `clamp(a,0,1)` exactly
-/// once: final alpha = `clamp(a,0,1) * matte`. At most two scalar f32 planes are reserved with
+/// once: final alpha = `clamp(a,0,1) * matte`. Stage-B `pre_filter` reads the
+/// original frame directly and `post_filter` writes its guided matte into the
+/// existing scratch plane, so at most two scalar f32 planes are reserved with
 /// `try_reserve_exact`; any reservation failure is a typed allocation error.
 /// The caller's checkpoint is polled at entry, per row band during every pass,
 /// per 4096-pixel output chunk and once at the end. A checkpoint failure is
@@ -1226,17 +1338,29 @@ pub fn apply_qualifier_keyer_rgba_f32_controlled<E>(
     planes.resize(plane_elements, 0.0_f32);
     let (matte, scratch) = planes.split_at_mut(pixel_count);
 
-    // Selection and the fresh invert step, before any finesse.
-    for (row, source) in frame.chunks_exact(width).enumerate() {
+    // Selection and the fresh invert step, before any finesse. The Stage-B pre
+    // filter blends only the RGB used for selection; the source frame itself is
+    // never rewritten and remains the tone/post-filter guide and output RGB.
+    let source_frame: &[[f32; 4]] = frame;
+    for (row, source) in source_frame.chunks_exact(width).enumerate() {
         checkpoint().map_err(QualifierKeyerExecutionError::Checkpoint)?;
         for (column, pixel) in source.iter().enumerate() {
             let index = row * width + column;
-            let eligible = pixel[0].is_finite()
-                && pixel[1].is_finite()
-                && pixel[2].is_finite()
-                && pixel[3] > 0.0;
-            matte[index] = if eligible {
-                let raw = keyer.raw_matte([pixel[0], pixel[1], pixel[2]]);
+            matte[index] = if pixel_is_eligible(pixel) {
+                let selection_rgb = if keyer.pre_filter > 0.0 {
+                    prefiltered_rgb(
+                        source_frame,
+                        width,
+                        height,
+                        column,
+                        row,
+                        pixel,
+                        keyer.pre_filter,
+                    )
+                } else {
+                    [pixel[0], pixel[1], pixel[2]]
+                };
+                let raw = keyer.raw_matte(selection_rgb);
                 if keyer.invert {
                     1.0 - raw
                 } else {
@@ -1289,6 +1413,17 @@ pub fn apply_qualifier_keyer_rgba_f32_controlled<E>(
         )?;
     }
     apply_tone_gains(frame, matte, width, height, keyer, checkpoint)?;
+    if keyer.post_filter > 0.0 {
+        joint_bilateral_matte(
+            frame,
+            matte,
+            scratch,
+            width,
+            height,
+            keyer.post_filter,
+            checkpoint,
+        )?;
+    }
     if keyer.garbage_matte_shape != QualifierGarbageMatteShape::None {
         apply_garbage_matte(matte, width, height, keyer, checkpoint)?;
     }
@@ -1594,6 +1729,10 @@ fn morph_matte<E>(
     Ok(())
 }
 
+fn pixel_is_eligible(pixel: &[f32; 4]) -> bool {
+    pixel[0].is_finite() && pixel[1].is_finite() && pixel[2].is_finite() && pixel[3] > 0.0
+}
+
 fn apply_tone_gains<E>(
     frame: &[[f32; 4]],
     matte: &mut [f32],
@@ -1607,11 +1746,7 @@ fn apply_tone_gains<E>(
         for column in 0..width {
             let index = row * width + column;
             let pixel = frame[index];
-            let eligible = pixel[0].is_finite()
-                && pixel[1].is_finite()
-                && pixel[2].is_finite()
-                && pixel[3] > 0.0;
-            if !eligible {
+            if !pixel_is_eligible(&pixel) {
                 // Ineligible pixels are forced back to 1.0 and never read their
                 // RGB for tone weights.
                 matte[index] = 1.0;
@@ -1681,6 +1816,113 @@ fn apply_garbage_matte<E>(
         }
     }
     Ok(())
+}
+
+/// Stage-B pre filter: mean of positive-clamped RGB over the in-bounds eligible
+/// 3x3 neighbourhood (centre included), then `mix(original, mean, amount)`.
+/// Row-major f32 accumulation order; ineligible neighbours never contribute.
+fn prefiltered_rgb(
+    frame: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    column: usize,
+    row: usize,
+    centre: &[f32; 4],
+    amount: f32,
+) -> [f32; 3] {
+    let mut sums = [0.0_f32; 3];
+    let mut count = 0_u32;
+    for dy in -1_isize..=1 {
+        let neighbour_row = row as isize + dy;
+        if neighbour_row < 0 || neighbour_row >= height as isize {
+            continue;
+        }
+        for dx in -1_isize..=1 {
+            let neighbour_column = column as isize + dx;
+            if neighbour_column < 0 || neighbour_column >= width as isize {
+                continue;
+            }
+            let neighbour = &frame[neighbour_row as usize * width + neighbour_column as usize];
+            if !pixel_is_eligible(neighbour) {
+                continue;
+            }
+            let positive = [
+                neighbour[0].max(0.0),
+                neighbour[1].max(0.0),
+                neighbour[2].max(0.0),
+            ];
+            for channel in 0..3 {
+                sums[channel] += positive[channel];
+            }
+            count += 1;
+        }
+    }
+    let count = count as f32;
+    let mut blended = [0.0_f32; 3];
+    for channel in 0..3 {
+        let mean = sums[channel] / count;
+        blended[channel] = centre[channel] * (1.0 - amount) + mean * amount;
+    }
+    blended
+}
+
+/// Stage-B post filter: 3x3 joint-bilateral average of the toned matte using
+/// the original source RGB as guide. Centre included; ineligible neighbours
+/// never contribute and an ineligible centre is left at its forced matte.
+/// Row-major f32 accumulation order, then `mix(m, m_guided, amount)`.
+#[allow(clippy::too_many_arguments)]
+fn joint_bilateral_matte<E>(
+    frame: &[[f32; 4]],
+    matte: &mut [f32],
+    guided: &mut [f32],
+    width: usize,
+    height: usize,
+    amount: f32,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), QualifierKeyerExecutionError<E>> {
+    let denominator = 2.0 * POST_FILTER_GUIDE_SIGMA * POST_FILTER_GUIDE_SIGMA;
+    for row in 0..height {
+        checkpoint().map_err(QualifierKeyerExecutionError::Checkpoint)?;
+        for column in 0..width {
+            let index = row * width + column;
+            let centre = frame[index];
+            if !pixel_is_eligible(&centre) {
+                guided[index] = matte[index];
+                continue;
+            }
+            let mut weight_sum = 0.0_f32;
+            let mut matte_sum = 0.0_f32;
+            for dy in -1_isize..=1 {
+                let neighbour_row = row as isize + dy;
+                if neighbour_row < 0 || neighbour_row >= height as isize {
+                    continue;
+                }
+                for dx in -1_isize..=1 {
+                    let neighbour_column = column as isize + dx;
+                    if neighbour_column < 0 || neighbour_column >= width as isize {
+                        continue;
+                    }
+                    let neighbour_index =
+                        neighbour_row as usize * width + neighbour_column as usize;
+                    let neighbour = frame[neighbour_index];
+                    if !pixel_is_eligible(&neighbour) {
+                        continue;
+                    }
+                    let red = neighbour[0] - centre[0];
+                    let green = neighbour[1] - centre[1];
+                    let blue = neighbour[2] - centre[2];
+                    let squared_distance = red * red + green * green + blue * blue;
+                    let weight = (-squared_distance / denominator).exp();
+                    weight_sum += weight;
+                    matte_sum += weight * matte[neighbour_index];
+                }
+            }
+            let guided_matte = matte_sum / weight_sum;
+            guided[index] = matte[index] * (1.0 - amount) + guided_matte * amount;
+        }
+    }
+    matte.copy_from_slice(guided);
+    checkpoint().map_err(QualifierKeyerExecutionError::Checkpoint)
 }
 
 fn normalized_rgb_coordinate(rgb: [f32; 3]) -> [f32; 3] {
@@ -1840,6 +2082,154 @@ mod tests {
 
     fn bits_from_alphas(alphas: &[f32]) -> Vec<u8> {
         alphas.iter().map(|alpha| u8::from(*alpha > 0.5)).collect()
+    }
+
+    fn kernel_alphas(
+        options: QualifierKeyerOptions<'_>,
+        frame: &[[f32; 4]],
+        width: usize,
+        height: usize,
+    ) -> Vec<f32> {
+        let mut pixels = frame.to_vec();
+        run(&prepared(options), &mut pixels, width, height);
+        alphas(&pixels)
+    }
+
+    fn assert_alphas_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "alpha {index}: actual {actual}, expected {expected} (tolerance {tolerance})"
+            );
+        }
+    }
+
+    fn test_pixel_is_eligible(pixel: &[f32; 4]) -> bool {
+        pixel[0].is_finite() && pixel[1].is_finite() && pixel[2].is_finite() && pixel[3] > 0.0
+    }
+
+    fn reference_tone_gain(keyer: &PreparedQualifierKeyer, rgb: [f32; 3]) -> f32 {
+        let positive = rgb.map(|channel| channel.max(0.0));
+        let luminance = tone_map_positive(dot(positive, keyer.luminance_coefficients));
+        let shadow_weight = 1.0 - smoothstep(0.0, 0.5, luminance);
+        let highlight_weight = smoothstep(0.5, 1.0, luminance);
+        let midtone_weight = 1.0 - shadow_weight - highlight_weight;
+        keyer.shadow * shadow_weight
+            + keyer.midtone * midtone_weight
+            + keyer.highlight * highlight_weight
+    }
+
+    /// Independent test-side oracle for the documented pre-filter: in-bounds
+    /// eligible 3x3 arithmetic mean of positive-clamped RGB, f32 row-major sum,
+    /// original-mean mix for selection only, then original-RGB tone gains.
+    fn reference_prefilter_mattes(
+        keyer: &PreparedQualifierKeyer,
+        frame: &[[f32; 4]],
+        width: usize,
+        height: usize,
+        amount: f32,
+    ) -> Vec<f32> {
+        let mut result = vec![0.0_f32; width * height];
+        for row in 0..height {
+            for column in 0..width {
+                let index = row * width + column;
+                let centre = frame[index];
+                if !test_pixel_is_eligible(&centre) {
+                    result[index] = 1.0;
+                    continue;
+                }
+                let mut sums = [0.0_f32; 3];
+                let mut count = 0_u32;
+                for dy in -1_isize..=1 {
+                    let neighbour_row = row as isize + dy;
+                    if neighbour_row < 0 || neighbour_row >= height as isize {
+                        continue;
+                    }
+                    for dx in -1_isize..=1 {
+                        let neighbour_column = column as isize + dx;
+                        if neighbour_column < 0 || neighbour_column >= width as isize {
+                            continue;
+                        }
+                        let neighbour =
+                            frame[neighbour_row as usize * width + neighbour_column as usize];
+                        if !test_pixel_is_eligible(&neighbour) {
+                            continue;
+                        }
+                        for channel in 0..3 {
+                            sums[channel] += neighbour[channel].max(0.0);
+                        }
+                        count += 1;
+                    }
+                }
+                let count = count as f32;
+                let mut selection_rgb = [0.0_f32; 3];
+                for channel in 0..3 {
+                    let mean = sums[channel] / count;
+                    selection_rgb[channel] = centre[channel] * (1.0 - amount) + mean * amount;
+                }
+                let raw = keyer.raw_matte(selection_rgb);
+                let mut matte = if keyer.invert() { 1.0 - raw } else { raw };
+                matte = (matte * reference_tone_gain(keyer, [centre[0], centre[1], centre[2]]))
+                    .clamp(0.0, 1.0);
+                result[index] = matte;
+            }
+        }
+        result
+    }
+
+    /// Independent test-side oracle for the documented post-filter: 3x3
+    /// joint-bilateral average of already-toned mattes using original source
+    /// RGB as guide, sigma 0.1, in-bounds eligible neighbours only.
+    fn reference_postfilter_mattes(
+        staged: &[f32],
+        frame: &[[f32; 4]],
+        width: usize,
+        height: usize,
+        amount: f32,
+    ) -> Vec<f32> {
+        let denominator = 2.0 * 0.1_f32 * 0.1_f32;
+        let mut result = vec![0.0_f32; width * height];
+        for row in 0..height {
+            for column in 0..width {
+                let index = row * width + column;
+                let centre = frame[index];
+                if !test_pixel_is_eligible(&centre) {
+                    result[index] = staged[index];
+                    continue;
+                }
+                let mut weight_sum = 0.0_f32;
+                let mut matte_sum = 0.0_f32;
+                for dy in -1_isize..=1 {
+                    let neighbour_row = row as isize + dy;
+                    if neighbour_row < 0 || neighbour_row >= height as isize {
+                        continue;
+                    }
+                    for dx in -1_isize..=1 {
+                        let neighbour_column = column as isize + dx;
+                        if neighbour_column < 0 || neighbour_column >= width as isize {
+                            continue;
+                        }
+                        let neighbour_index =
+                            neighbour_row as usize * width + neighbour_column as usize;
+                        let neighbour = frame[neighbour_index];
+                        if !test_pixel_is_eligible(&neighbour) {
+                            continue;
+                        }
+                        let red = neighbour[0] - centre[0];
+                        let green = neighbour[1] - centre[1];
+                        let blue = neighbour[2] - centre[2];
+                        let squared_distance = red * red + green * green + blue * blue;
+                        let weight = (-squared_distance / denominator).exp();
+                        weight_sum += weight;
+                        matte_sum += weight * staged[neighbour_index];
+                    }
+                }
+                let guided = matte_sum / weight_sum;
+                result[index] = staged[index] * (1.0 - amount) + guided * amount;
+            }
+        }
+        result
     }
 
     #[test]
@@ -3268,6 +3658,320 @@ mod tests {
     }
 
     #[test]
+    fn pre_filter_blends_positive_clamped_3x3_mean_before_selection_and_keeps_original_for_tone() {
+        let base = QualifierKeyerOptions {
+            use_hue: false,
+            use_saturation: false,
+            use_luminance: true,
+            luminance_low: 0.4,
+            luminance_high: 1.0,
+            luminance_softness: 0.2,
+            invert: false,
+            shadow: 1.0,
+            midtone: 0.5,
+            highlight: 1.0,
+            ..QualifierKeyerOptions::default()
+        };
+        let frame = vec![
+            [0.50_f32, 0.50, 0.50, 1.0],
+            [-0.50, -0.50, -0.50, 1.0],
+            [0.90, 0.90, 0.90, 0.0],
+            [0.50, 0.50, 0.50, 1.0],
+            [0.45, 0.45, 0.45, 1.0],
+            [f32::NAN, 0.90, 0.90, 1.0],
+            [0.50, 0.50, 0.50, 1.0],
+            [0.52, 0.52, 0.52, 1.0],
+            [0.48, 0.48, 0.48, 1.0],
+        ];
+        let (width, height) = (3_usize, 3_usize);
+
+        // pre=0 is the Stage-A path: selection reads original finite RGB and
+        // both ineligible kinds are forced to matte 1.0.
+        let stage_a = kernel_alphas(base, &frame, width, height);
+        let zero_oracle = reference_prefilter_mattes(&prepared(base), &frame, width, height, 0.0);
+        assert_alphas_close(&stage_a, &zero_oracle, 1e-7);
+        assert_eq!(stage_a[2], 1.0, "zero-alpha centre gets the forced matte");
+        assert_eq!(
+            stage_a[5], 1.0,
+            "non-finite RGB centre gets the forced matte"
+        );
+        assert_eq!(
+            stage_a[1], 0.0,
+            "negative RGB selects nothing under luma-zero"
+        );
+        assert!(stage_a[0] > 0.2 && stage_a[0] < 0.6);
+
+        // The oracle uses in-bounds 3x3 windows only, positive-clamped RGB for
+        // the mean (negative and ineligible neighbours contribute accordingly),
+        // f32 row-major sums, the original-mean mix for selection and the
+        // original RGB for the tone gains.
+        for amount in [0.25_f32, 0.5, 1.0] {
+            let keyer = prepared(QualifierKeyerOptions { pre_filter: amount, ..base });
+            let actual = kernel_alphas(
+                QualifierKeyerOptions { pre_filter: amount, ..base },
+                &frame,
+                width,
+                height,
+            );
+            let expected = reference_prefilter_mattes(&keyer, &frame, width, height, amount);
+            assert_alphas_close(&actual, &expected, 1e-7);
+            assert_eq!(
+                actual[2], 1.0,
+                "zero-alpha centre stays forced for pre={amount}"
+            );
+            assert_eq!(
+                actual[5], 1.0,
+                "non-finite centre stays forced for pre={amount}"
+            );
+            assert!(
+                actual.iter().all(|alpha| alpha.is_finite() && (0.0..=1.0).contains(alpha)),
+                "pre={amount} produces a finite bounded matte"
+            );
+        }
+
+        let half = kernel_alphas(
+            QualifierKeyerOptions { pre_filter: 0.5, ..base },
+            &frame,
+            width,
+            height,
+        );
+        let full = kernel_alphas(
+            QualifierKeyerOptions { pre_filter: 1.0, ..base },
+            &frame,
+            width,
+            height,
+        );
+        assert!(
+            (half[4] - stage_a[4]).abs() > 1e-4,
+            "pre_filter 0.5 changes selection at the centre"
+        );
+        assert!(
+            (full[4] - stage_a[4]).abs() > 1e-4,
+            "pre_filter 1.0 changes selection at the centre"
+        );
+        assert!(
+            (full[4] - half[4]).abs() > 1e-4,
+            "intermediate pre_filter blends original and mean, not just the mean"
+        );
+        assert!(
+            (full[1] - stage_a[1]).abs() > 1e-4,
+            "a negative centre is pulled toward the positive-clamped neighbour mean"
+        );
+        // The original RGB is still the tone guide: the reference already uses
+        // original-RGB tone gains, and changing shadow/midtone/highlight changes
+        // the pre-filtered result on the same selection.
+        let neutral_tone = kernel_alphas(
+            QualifierKeyerOptions {
+                pre_filter: 1.0,
+                shadow: 1.0,
+                midtone: 1.0,
+                highlight: 1.0,
+                ..base
+            },
+            &frame,
+            width,
+            height,
+        );
+        assert!(
+            (full[4] - neutral_tone[4]).abs() > 1e-4,
+            "tone gains are applied after pre-filtered selection"
+        );
+        let selection_changed_by_tone = reference_prefilter_mattes(
+            &prepared(QualifierKeyerOptions {
+                pre_filter: 1.0,
+                shadow: 1.0,
+                midtone: 1.0,
+                highlight: 1.0,
+                ..base
+            }),
+            &frame,
+            width,
+            height,
+            1.0,
+        );
+        assert_alphas_close(&neutral_tone, &selection_changed_by_tone, 1e-7);
+    }
+
+    #[test]
+    fn post_filter_is_a_joint_bilateral_after_tone_with_original_rgb_and_mix_amount() {
+        let base = QualifierKeyerOptions {
+            use_hue: false,
+            use_saturation: false,
+            use_luminance: true,
+            luminance_low: 0.4,
+            luminance_high: 1.0,
+            luminance_softness: 0.2,
+            invert: false,
+            shadow: 1.0,
+            midtone: 0.5,
+            highlight: 1.0,
+            ..QualifierKeyerOptions::default()
+        };
+        // Horizontal 1x3 row: the left pair has guides 0.05 apart (range weight
+        // exp(-0.375)), while the right pixel's guide is 1.5 away from its
+        // neighbour, so its bilateral weight underflows to exactly zero.
+        let frame = vec![
+            [0.45_f32, 0.45, 0.45, 1.0],
+            [0.50, 0.50, 0.50, 1.0],
+            [2.0, 2.0, 2.0, 1.0],
+        ];
+        let (width, height) = (3_usize, 1_usize);
+        let baseline = kernel_alphas(base, &frame, width, height);
+        assert!(
+            baseline[0] < baseline[1] && baseline[1] < baseline[2],
+            "tone-mapped Stage-A mattes increase across the row: {baseline:?}"
+        );
+
+        for amount in [0.0_f32, 0.25, 0.5, 1.0] {
+            let actual = kernel_alphas(
+                QualifierKeyerOptions { post_filter: amount, ..base },
+                &frame,
+                width,
+                height,
+            );
+            let expected = reference_postfilter_mattes(&baseline, &frame, width, height, amount);
+            assert_alphas_close(&actual, &expected, 1e-6);
+            if amount == 0.0 {
+                assert_eq!(
+                    actual, baseline,
+                    "post_filter=0 must be bit-identical to the Stage-A path"
+                );
+            }
+        }
+
+        let half = kernel_alphas(
+            QualifierKeyerOptions { post_filter: 0.5, ..base },
+            &frame,
+            width,
+            height,
+        );
+        let full = kernel_alphas(
+            QualifierKeyerOptions { post_filter: 1.0, ..base },
+            &frame,
+            width,
+            height,
+        );
+        assert!(
+            full[1] < baseline[1],
+            "similar darker guide pulls the centre down"
+        );
+        assert!(
+            full[0] > baseline[0],
+            "similar brighter guide pulls the left pixel up"
+        );
+        assert_eq!(
+            full[2], baseline[2],
+            "a far-colour neighbour has zero bilateral weight (edge-aware)"
+        );
+        assert!(
+            half[1] > full[1] && half[1] < baseline[1],
+            "intermediate post_filter mixes baseline and full guided matte"
+        );
+        assert!(full.iter().all(|alpha| alpha.is_finite() && (0.0..=1.0).contains(alpha)));
+    }
+
+    #[test]
+    fn post_filter_runs_after_tone_before_garbage_and_skips_ineligible_guides() {
+        let base = QualifierKeyerOptions {
+            use_hue: false,
+            use_saturation: false,
+            use_luminance: true,
+            luminance_low: 0.4,
+            luminance_high: 1.0,
+            luminance_softness: 0.2,
+            invert: false,
+            shadow: 1.0,
+            midtone: 0.5,
+            highlight: 1.0,
+            ..QualifierKeyerOptions::default()
+        };
+        let frame = vec![
+            [0.45_f32, 0.45, 0.45, 1.0],
+            [0.50, 0.50, 0.50, 1.0],
+            [2.0, 2.0, 2.0, 1.0],
+        ];
+        let width = 3_usize;
+        let height = 1_usize;
+
+        // Post runs before garbage: the centre guided matte is computed from
+        // the ungated toned mattes, then the gate multiplies it. A gate-first
+        // order would have zeroed the two outside neighbours before averaging.
+        let ungated_baseline = kernel_alphas(
+            QualifierKeyerOptions { post_filter: 0.0, ..base },
+            &frame,
+            width,
+            height,
+        );
+        let ungated_guided =
+            reference_postfilter_mattes(&ungated_baseline, &frame, width, height, 1.0);
+        let gated = kernel_alphas(
+            QualifierKeyerOptions {
+                post_filter: 1.0,
+                garbage_matte_shape: QualifierGarbageMatteShape::Rectangle,
+                garbage_matte_center: [0.5, 0.5],
+                garbage_matte_width: 0.5,
+                garbage_matte_height: 0.5,
+                garbage_matte_softness: 0.0,
+                ..base
+            },
+            &frame,
+            width,
+            height,
+        );
+        assert_eq!(gated[0], 0.0, "hard rectangle gate keys the left pixel out");
+        assert_eq!(
+            gated[2], 0.0,
+            "hard rectangle gate keys the right pixel out"
+        );
+        assert_alphas_close(&gated[1..2], &ungated_guided[1..2], 1e-6);
+        let gate_first = reference_postfilter_mattes(
+            &[0.0, ungated_baseline[1], 0.0],
+            &frame,
+            width,
+            height,
+            1.0,
+        );
+        assert!(
+            (gated[1] - gate_first[1]).abs() > 1e-4,
+            "gate-first order would produce a different centre matte"
+        );
+
+        // Ineligible centres stay forced at 1.0, and ineligible neighbours with
+        // near-identical guide RGB never contribute to a bilateral weight.
+        for blocked in [[0.51_f32, 0.51, 0.51, 0.0], [f32::NAN, 0.51, 0.51, 1.0]] {
+            let frame = vec![
+                [0.50_f32, 0.50, 0.50, 1.0],
+                blocked,
+                [0.50, 0.50, 0.50, 1.0],
+            ];
+            let baseline = kernel_alphas(
+                QualifierKeyerOptions { post_filter: 0.0, ..base },
+                &frame,
+                width,
+                height,
+            );
+            let actual = kernel_alphas(
+                QualifierKeyerOptions { post_filter: 1.0, ..base },
+                &frame,
+                width,
+                height,
+            );
+            let expected = reference_postfilter_mattes(&baseline, &frame, width, height, 1.0);
+            assert_alphas_close(&actual, &expected, 1e-6);
+            assert_eq!(actual[1], 1.0, "ineligible centre keeps its forced matte");
+            assert_eq!(
+                actual[0], baseline[0],
+                "ineligible guide must not change its neighbour"
+            );
+            assert_eq!(
+                actual[2], baseline[2],
+                "ineligible guide must not change its neighbour"
+            );
+            assert!(actual.iter().all(|alpha| alpha.is_finite()));
+        }
+    }
+
+    #[test]
     fn validation_rejects_nonfinite_out_of_range_and_invalid_samples() {
         let base = QualifierKeyerOptions::default();
         let reject = |options: QualifierKeyerOptions<'_>, parameter: &'static str| {
@@ -3279,7 +3983,7 @@ mod tests {
             }
         };
         type OptionMutator = fn(&mut QualifierKeyerOptions<'static>);
-        let float_checks: [(&'static str, OptionMutator); 28] = [
+        let float_checks: [(&'static str, OptionMutator); 34] = [
             ("hue_center", |o| o.hue_center_degrees = -0.1),
             ("hue_width", |o| o.hue_width_degrees = 360.1),
             ("hue_softness", |o| o.hue_softness_degrees = 180.1),
@@ -3294,6 +3998,9 @@ mod tests {
             ("blur_radius", |o| o.blur_radius = 2000.1),
             ("clean_black", |o| o.clean_black = 0.5),
             ("clean_white", |o| o.clean_white = -0.01),
+            ("pre_filter", |o| o.pre_filter = 1.01),
+            ("pre_filter", |o| o.pre_filter = -0.01),
+            ("pre_filter", |o| o.pre_filter = f32::NAN),
             ("black_clip", |o| o.black_clip = -0.1),
             ("white_clip", |o| o.white_clip = 100.1),
             ("in_out_ratio", |o| o.in_out_ratio = 101.0),
@@ -3301,6 +4008,9 @@ mod tests {
             ("shadow", |o| o.shadow = 2.01),
             ("midtone", |o| o.midtone = -0.01),
             ("highlight", |o| o.highlight = 2.01),
+            ("post_filter", |o| o.post_filter = 1.01),
+            ("post_filter", |o| o.post_filter = -0.01),
+            ("post_filter", |o| o.post_filter = f32::INFINITY),
             ("garbage_matte_softness", |o| {
                 o.garbage_matte_softness = 1.01
             }),
@@ -3336,6 +4046,7 @@ mod tests {
         // Inclusive endpoints are accepted.
         let endpoints = [
             QualifierKeyerOptions { blur_radius: 2000.0, ..base },
+            QualifierKeyerOptions { pre_filter: 1.0, post_filter: 1.0, ..base },
             QualifierKeyerOptions {
                 hue_center_degrees: 360.0,
                 hue_width_degrees: 0.0,
@@ -3389,6 +4100,8 @@ mod tests {
         assert!(default.invert());
         assert!(!default.matte_preview());
         assert_eq!(default.use_controls(), [true, true, true]);
+        assert_eq!(default.pre_filter(), 0.0);
+        assert_eq!(default.post_filter(), 0.0);
         assert_eq!(default.clean_controls(), [0.0, 0.0]);
         assert_eq!(default.clip_controls(), [0.0, 100.0]);
         assert_eq!(default.in_out_ratio(), 0.0);
@@ -3425,6 +4138,14 @@ mod tests {
             },
             QualifierKeyerOptions {
                 use_luminance: false,
+                ..QualifierKeyerOptions::default()
+            },
+            QualifierKeyerOptions {
+                pre_filter: 0.25,
+                ..QualifierKeyerOptions::default()
+            },
+            QualifierKeyerOptions {
+                post_filter: 0.25,
                 ..QualifierKeyerOptions::default()
             },
             QualifierKeyerOptions {

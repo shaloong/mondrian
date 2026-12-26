@@ -3034,7 +3034,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // CMT-07 Gamut Mapping takes the next free shape tag after COL-14
         // Stage B's 200. It adds no fused point kind and no spatial pass.
         EffectRenderOp::GamutMapping { .. } => 201,
-        // KEY-14 Stage-A HSL Keyer takes the next free shape tag after CMT-07's
+        // KEY-14 Stage-A/B HSL Keyer takes the next free shape tag after CMT-07's
         // 201. It adds no fused point kind and no spatial pass; legacy
         // Qualifier keeps its shape tag 15 and GPU lowering.
         EffectRenderOp::QualifierKeyer { .. } => 202,

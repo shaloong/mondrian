@@ -251,8 +251,8 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
         .expect("Qualifier definition");
     assert_eq!(
         effect.properties.iter().count(),
-        39,
-        "fresh Qualifier carries the 19 legacy rows plus 20 KEY-14 Stage-A rows"
+        41,
+        "fresh Qualifier carries the 19 legacy rows plus 20 KEY-14 Stage-A rows and two Stage-B filter rows"
     );
 
     // The five reused legacy ids keep their FTL ids but now carry workbook
@@ -278,6 +278,7 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
         ("use-hue", "使用色相", "Use Hue"),
         ("use-saturation", "使用饱和度", "Use Saturation"),
         ("use-luminance", "使用亮度", "Use Luminance"),
+        ("pre-filter", "预处理滤波器", "Pre Filter"),
         ("black-clip", "黑场裁切", "Black Clip"),
         ("white-clip", "白场裁切", "White Clip"),
         ("in-out-ratio", "内/外比例", "In/Out Ratio"),
@@ -288,6 +289,7 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
         ("shadow", "阴影", "Shadow"),
         ("midtone", "中间调", "Midtone"),
         ("highlight", "高光", "Highlight"),
+        ("post-filter", "后处理滤波器", "Post Filter"),
         ("garbage-matte-shape", "蒙版形状", "Matte Shape"),
         ("garbage-matte-softness", "边缘柔化", "Edge Softness"),
         ("garbage-matte-invert", "反向", "Invert"),
@@ -305,7 +307,11 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
         );
         assert!(expected_ids.insert(id));
     }
-    assert_eq!(expected_ids.len(), 20, "twenty new labels");
+    assert_eq!(
+        expected_ids.len(),
+        22,
+        "twenty Stage-A labels plus two Stage-B labels"
+    );
 
     for (key, zh_value, en_value) in [
         ("morph-operation-shrink", "收缩", "Shrink"),
@@ -379,7 +385,7 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
         assert_eq!(zh.parameter_group_text(address, literal), zh_value);
         assert_eq!(en.parameter_group_text(address, literal), en_value);
     }
-    assert_eq!(expected_ids.len(), 33, "20 labels + 10 options + 3 groups");
+    assert_eq!(expected_ids.len(), 35, "22 labels + 10 options + 3 groups");
 
     // Every legacy-only label and group stays registered for old 19-key bags;
     // shared rows show the updated workbook wording (see above).
@@ -4326,8 +4332,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5397,
-                "{locale} raw catalog ids after KEY-14 Stage A"
+                5399,
+                "{locale} raw catalog ids after KEY-14 Stage B"
             );
         }
     }

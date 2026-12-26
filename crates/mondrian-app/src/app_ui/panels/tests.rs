@@ -17634,6 +17634,7 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
                 "使用色相",
                 "使用饱和度",
                 "使用亮度",
+                "预处理滤波器",
                 "黑场裁切",
                 "白场裁切",
                 "内/外比例",
@@ -17644,6 +17645,7 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
                 "阴影",
                 "中间调",
                 "高光",
+                "后处理滤波器",
                 "蒙版形状",
                 "边缘柔化",
                 "反向",
@@ -17652,7 +17654,7 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
                 "边框高度",
                 "旋转",
             ],
-            "fresh 39-key HSL Keyer shows every legacy and Stage-A row in schema order"
+            "fresh 41-key HSL Keyer shows every legacy, Stage-A and Stage-B row in schema order"
         );
         assert_eq!(
             effect
@@ -17693,6 +17695,8 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
                 Some("HSL 键控 · 蒙版优化"),
                 Some("HSL 键控 · 蒙版优化"),
                 Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
                 Some("HSL 键控 · 垃圾蒙版"),
                 Some("HSL 键控 · 垃圾蒙版"),
                 Some("HSL 键控 · 垃圾蒙版"),
@@ -17716,58 +17720,70 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
         assert_eq!(effect.properties[19].value, PropertyValue::Bool(true));
         assert_eq!(effect.properties[21].value, PropertyValue::Bool(true));
         assert_eq!(effect.properties[22].value, PropertyValue::Float(0.0));
-        assert_eq!(effect.properties[23].value, PropertyValue::Float(100.0));
-        assert_eq!(effect.properties[24].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[22].label, "预处理滤波器");
+        assert_eq!(effect.properties[22].hard_min, Some(0.0));
+        assert_eq!(effect.properties[22].hard_max, Some(1.0));
+        assert_eq!(effect.properties[22].step, Some(0.01));
+        assert_eq!(effect.properties[23].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[24].value, PropertyValue::Float(100.0));
+        assert_eq!(effect.properties[25].value, PropertyValue::Float(0.0));
         assert_eq!(
-            effect.properties[25].value,
+            effect.properties[26].value,
             PropertyValue::Enum("closing".to_owned())
         );
         assert_eq!(
-            effect.properties[26].value,
+            effect.properties[27].value,
             PropertyValue::Enum("circle".to_owned())
         );
-        assert_eq!(effect.properties[27].value, PropertyValue::Float(0.0));
-        assert_eq!(effect.properties[28].value, PropertyValue::Int(1));
-        assert_eq!(effect.properties[29].value, PropertyValue::Float(1.0));
-        assert_eq!(effect.properties[31].value, PropertyValue::Float(1.0));
+        assert_eq!(effect.properties[28].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[29].value, PropertyValue::Int(1));
+        assert_eq!(effect.properties[30].value, PropertyValue::Float(1.0));
+        assert_eq!(effect.properties[32].value, PropertyValue::Float(1.0));
+        assert_eq!(effect.properties[33].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[33].label, "后处理滤波器");
+        assert_eq!(effect.properties[33].hard_min, Some(0.0));
+        assert_eq!(effect.properties[33].hard_max, Some(1.0));
+        assert_eq!(effect.properties[33].step, Some(0.01));
         assert_eq!(
-            effect.properties[32].value,
+            effect.properties[34].value,
             PropertyValue::Enum("none".to_owned())
         );
-        assert_eq!(effect.properties[33].value, PropertyValue::Float(0.35));
-        assert_eq!(effect.properties[34].value, PropertyValue::Bool(false));
+        assert_eq!(effect.properties[35].value, PropertyValue::Float(0.35));
+        assert_eq!(effect.properties[36].value, PropertyValue::Bool(false));
         assert_eq!(
-            effect.properties[35].value,
+            effect.properties[37].value,
             PropertyValue::Vec2(glam::Vec2::new(0.5, 0.5))
         );
-        assert_eq!(effect.properties[36].value, PropertyValue::Float(0.75));
-        assert_eq!(effect.properties[37].value, PropertyValue::Float(0.75));
-        assert_eq!(effect.properties[38].value, PropertyValue::Float(0.0));
-        for index in [0, 1, 25, 26, 32] {
+        assert_eq!(effect.properties[38].value, PropertyValue::Float(0.75));
+        assert_eq!(effect.properties[39].value, PropertyValue::Float(0.75));
+        assert_eq!(effect.properties[40].value, PropertyValue::Float(0.0));
+        for index in [0, 1, 26, 27, 34] {
             assert!(
                 !effect.properties[index].is_animatable,
                 "menu/sample row {index} is not animatable"
             );
         }
-        for index in [17, 19, 22, 28, 35] {
+        for index in [17, 19, 22, 23, 28, 29, 30, 33, 37] {
             assert!(
                 effect.properties[index].is_animatable,
                 "boolean/int/vec2 row {index} is animatable at exact time"
             );
         }
         assert_eq!(effect.properties[13].enum_labels.len(), 0);
-        let morph_operation = &effect.properties[25];
+        assert_eq!(effect.properties[22].enum_labels.len(), 0);
+        assert_eq!(effect.properties[33].enum_labels.len(), 0);
+        let morph_operation = &effect.properties[26];
         assert_eq!(morph_operation.enum_labels.len(), 4);
         assert_eq!(morph_operation.enum_labels["shrink"], "收缩");
         assert_eq!(morph_operation.enum_labels["grow"], "扩展");
         assert_eq!(morph_operation.enum_labels["opening"], "开放");
         assert_eq!(morph_operation.enum_labels["closing"], "闭合");
-        let morph_shape = &effect.properties[26];
+        let morph_shape = &effect.properties[27];
         assert_eq!(morph_shape.enum_labels.len(), 3);
         assert_eq!(morph_shape.enum_labels["circle"], "圆形");
         assert_eq!(morph_shape.enum_labels["square"], "方形");
         assert_eq!(morph_shape.enum_labels["diamond"], "菱形");
-        let garbage_shape = &effect.properties[32];
+        let garbage_shape = &effect.properties[34];
         assert_eq!(garbage_shape.enum_labels.len(), 3);
         assert_eq!(garbage_shape.enum_labels["none"], "无");
         assert_eq!(garbage_shape.enum_labels["rectangle"], "矩形");
@@ -17849,4 +17865,157 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
             .all(|property| property.label != "形态学操作" && property.label != "边框宽度"),
         "legacy rows must not leak the fresh Stage-A controls"
     );
+}
+
+#[test]
+fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_b_rows() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("key14-stage-a-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Qualifier },
+        ))
+        .expect("add Qualifier");
+
+    let (fresh_properties, pre_filter_path, post_filter_path) = {
+        let sequence = state.active_sequence().expect("sequence");
+        let properties = &sequence.video_tracks[0].clips[0].effects[0].properties;
+        let pre_filter_id = EffectType::Qualifier
+            .parameter_id("pre_filter")
+            .expect("pre_filter parameter ID");
+        let post_filter_id = EffectType::Qualifier
+            .parameter_id("post_filter")
+            .expect("post_filter parameter ID");
+        let path_for = |parameter_id: &mondrian_core::ParameterId| {
+            properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == parameter_id)
+                .map(|(path, _)| path.to_owned())
+                .expect("fresh filter property")
+        };
+        (
+            properties.clone(),
+            path_for(&pre_filter_id),
+            path_for(&post_filter_id),
+        )
+    };
+
+    // A stored 39-key Stage-A bag stays displayable with only its stored rows:
+    // the inspector must not synthesize either Stage-B filter control.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
+        effect.properties = fresh_properties.clone();
+        assert!(effect.properties.remove_property(&pre_filter_path).is_some());
+        assert!(effect.properties.remove_property(&post_filter_path).is_some());
+        assert_eq!(effect.properties.iter().count(), 39);
+    }
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    let stage_a_labels = effect
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stage_a_labels.len(),
+        39,
+        "only the stored Stage-A controls are shown"
+    );
+    assert_eq!(
+        &stage_a_labels[19..],
+        [
+            "使用色相",
+            "使用饱和度",
+            "使用亮度",
+            "黑场裁切",
+            "白场裁切",
+            "内/外比例",
+            "形态学操作",
+            "变形形状",
+            "形态学算法半径",
+            "变形迭代",
+            "阴影",
+            "中间调",
+            "高光",
+            "蒙版形状",
+            "边缘柔化",
+            "反向",
+            "中心",
+            "边框宽度",
+            "边框高度",
+            "旋转",
+        ],
+        "the frozen Stage-A rows keep their stored order"
+    );
+    assert!(
+        stage_a_labels
+            .iter()
+            .all(|label| *label != "预处理滤波器" && *label != "后处理滤波器"),
+        "Stage-B filter rows must not be synthesized for a 39-key bag"
+    );
+    assert_eq!(effect.properties[22].label, "黑场裁切");
+    assert_eq!(effect.properties[31].label, "高光");
+    assert_eq!(effect.properties[32].label, "蒙版形状");
+    assert_eq!(effect.properties[33].label, "边缘柔化");
+    assert_eq!(
+        effect.properties[32].group_label.as_deref(),
+        Some("HSL 键控 · 垃圾蒙版")
+    );
+
+    let stage_a_node =
+        state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0].clone();
+    mondrian_effects::build_effect_render_graph(
+        std::slice::from_ref(&stage_a_node),
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .expect("the frozen 39-key Stage-A bag remains valid as a filters-off fresh keyer");
+
+    // A 40-key bag carrying only pre_filter is malformed: the inspector shows
+    // exactly the stored rows and the graph boundary fails closed, naming the
+    // missing filter rather than repairing it to Stage-A or Stage-B.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
+        effect.properties = fresh_properties;
+        assert!(effect.properties.remove_property(&post_filter_path).is_some());
+        assert_eq!(effect.properties.iter().count(), 40);
+    }
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    let partial_labels = effect
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(partial_labels.len(), 40);
+    assert!(partial_labels.contains(&"预处理滤波器"));
+    assert!(
+        !partial_labels.contains(&"后处理滤波器"),
+        "a partial filter bag must not gain a synthesized post_filter row"
+    );
+    let partial_node =
+        state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0].clone();
+    let error = mondrian_effects::build_effect_render_graph(
+        std::slice::from_ref(&partial_node),
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .expect_err("39 Stage-A keys plus one filter must fail closed");
+    let reason = format!("{error:?}");
+    assert!(reason.contains("missing:"), "{reason}");
+    assert!(
+        reason.contains("mondrian.effect.builtin.qualifier.post_filter"),
+        "{reason}"
+    );
+    assert!(reason.contains("HSL Keyer must carry exactly"), "{reason}");
 }

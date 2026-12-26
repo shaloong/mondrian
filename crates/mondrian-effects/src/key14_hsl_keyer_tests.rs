@@ -1,8 +1,9 @@
-//! KEY-14 Stage-A HSL Keyer schema, dialect, graph, hash and admission tests.
+//! KEY-14 Stage-A/B HSL Keyer schema, dialect, graph, hash and admission tests.
 //!
 //! The clean-room kernel oracles live in `qualifier_keyer.rs`; these tests pin
-//! the public authoring boundary, the additive 39-key fresh schema, the frozen
-//! 19-key legacy dialect and the CPU-only / GPU-refusal execution contract.
+//! the public authoring boundary, the additive 41-key fresh schema (with the
+//! frozen 39-key Stage-A bag accepted), the frozen 19-key legacy dialect and
+//! the CPU-only / GPU-refusal execution contract.
 
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -46,10 +47,11 @@ const LEGACY_NAMES: [&str; 19] = [
     "invert",
     "matte_preview",
 ];
-const NEW_NAMES: [&str; 20] = [
+const NEW_NAMES: [&str; 22] = [
     "use_hue",
     "use_saturation",
     "use_luminance",
+    "pre_filter",
     "black_clip",
     "white_clip",
     "in_out_ratio",
@@ -60,6 +62,7 @@ const NEW_NAMES: [&str; 20] = [
     "shadow",
     "midtone",
     "highlight",
+    "post_filter",
     "garbage_matte_shape",
     "garbage_matte_softness",
     "garbage_matte_invert",
@@ -92,6 +95,21 @@ fn fresh(parameters: &[(&str, PropertyValue)]) -> EffectNode {
             .set_static_value_by_parameter(&parameter_id(parameter), value.clone())
             .unwrap_or_else(|error| panic!("set {parameter}: {error:?}"));
     }
+    effect
+}
+
+/// The frozen 39-key Stage-A fresh bag: today's fresh 41-key node without the
+/// two Stage-B filter controls. Its absent filters must read as `0.0`.
+fn stage_a(parameters: &[(&str, PropertyValue)]) -> EffectNode {
+    let mut effect = fresh(parameters);
+    for parameter in ["pre_filter", "post_filter"] {
+        let path = parameter_path(parameter);
+        assert!(
+            effect.properties.remove_property(&path).is_some(),
+            "fresh node should carry {parameter}"
+        );
+    }
+    assert_eq!(effect.properties.iter().count(), 39);
     effect
 }
 
@@ -148,6 +166,22 @@ fn with_unknown_property(effect: &EffectNode) -> EffectNode {
         )
         .with_parameter_id(EffectType::LumaKey.parameter_id("key_type").expect("foreign id")),
     );
+    copy
+}
+
+fn with_duplicate_property(effect: &EffectNode, parameter: &str) -> EffectNode {
+    let mut copy = effect.clone();
+    let mut duplicate = copy
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id(parameter))
+        .map(|(_, property)| property.clone())
+        .unwrap_or_else(|| panic!("the bag should carry {parameter}"));
+    // Keep the owner-wide animation-track identity valid so the bag reaches
+    // the dialect classifier's duplicate-parameter check.
+    duplicate.fork_author_identities();
+    duplicate.descriptor.path.push_str("#duplicate");
+    copy.properties.upsert(duplicate);
     copy
 }
 
@@ -268,7 +302,7 @@ fn shape_tag(op: &EffectRenderOp) -> u8 {
 }
 
 #[test]
-fn fresh_schema_has_exactly_the_39_ordered_rows_defaults_ranges_steps_units_and_menus() {
+fn fresh_schema_has_exactly_the_41_ordered_rows_defaults_ranges_steps_units_and_menus() {
     use std::collections::HashMap;
     let effect = fresh(&[]);
     let properties: HashMap<String, _> = effect
@@ -309,7 +343,7 @@ fn fresh_schema_has_exactly_the_39_ordered_rows_defaults_ranges_steps_units_and_
         .collect();
     let expected_names: Vec<_> = LEGACY_NAMES.iter().chain(NEW_NAMES.iter()).copied().collect();
     assert_eq!(actual_names, expected_names);
-    assert_eq!(properties.len(), 39);
+    assert_eq!(properties.len(), 41);
 
     // All 19 legacy identities remain, with the fresh shared descriptors
     // differing exactly where the design says: invert default and blur range.
@@ -394,6 +428,7 @@ fn fresh_schema_has_exactly_the_39_ordered_rows_defaults_ranges_steps_units_and_
         ("use_hue", "HSL Keyer"),
         ("use_saturation", "HSL Keyer"),
         ("use_luminance", "HSL Keyer"),
+        ("pre_filter", "HSL Keyer · Finesse"),
         ("black_clip", "HSL Keyer · Finesse"),
         ("white_clip", "HSL Keyer · Finesse"),
         ("in_out_ratio", "HSL Keyer · Finesse"),
@@ -404,6 +439,7 @@ fn fresh_schema_has_exactly_the_39_ordered_rows_defaults_ranges_steps_units_and_
         ("shadow", "HSL Keyer · Finesse"),
         ("midtone", "HSL Keyer · Finesse"),
         ("highlight", "HSL Keyer · Finesse"),
+        ("post_filter", "HSL Keyer · Finesse"),
         ("garbage_matte_shape", "HSL Keyer · Garbage Matte"),
         ("garbage_matte_softness", "HSL Keyer · Garbage Matte"),
         ("garbage_matte_invert", "HSL Keyer · Garbage Matte"),
@@ -546,6 +582,22 @@ fn fresh_schema_has_exactly_the_39_ordered_rows_defaults_ranges_steps_units_and_
             0.0_f64,
             100.0_f64,
             1.0_f64,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "pre_filter",
+            0.0_f64,
+            0.0_f64,
+            1.0_f64,
+            0.01_f64,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "post_filter",
+            0.0_f64,
+            0.0_f64,
+            1.0_f64,
+            0.01_f64,
             ParameterUnit::Unitless,
         ),
         (
@@ -951,12 +1003,15 @@ fn with_legacy_static(effect: &EffectNode, parameter: &str, value: PropertyValue
 #[test]
 fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
     let base = fresh(&[]);
+    let stage_a_base = stage_a(&[]);
     // Missing any fresh property is a partial bag, never silently repaired.
     for parameter in [
         "use_hue",
         "black_clip",
         "morph_operation",
         "garbage_matte_rotation",
+        "pre_filter",
+        "post_filter",
         "invert",
         "blur_radius",
     ] {
@@ -967,6 +1022,33 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         assert_invalid_author(&error, parameter);
     }
     assert_build_invalid(&remove_parameter(&base, "use_hue"), "missing:");
+    // A 40-key bag with exactly one of the two filters is partial: removing
+    // either filter from the fresh bag must fail naming the missing one.
+    assert_build_invalid(
+        &remove_parameter(&base, "pre_filter"),
+        "missing: [\"mondrian.effect.builtin.qualifier.pre_filter\"]",
+    );
+    assert_build_invalid(
+        &remove_parameter(&base, "post_filter"),
+        "missing: [\"mondrian.effect.builtin.qualifier.post_filter\"]",
+    );
+
+    // The frozen 39-key Stage-A fresh bag is exact: no filter key at all is a
+    // recognized Stage-A dialect (absent filters read 0.0), but removing any
+    // Stage-A row is still a partial bag and fails closed.
+    assert_eq!(
+        qualifier_keyer_dialect(&stage_a_base).expect("Stage-A dialect"),
+        QualifierKeyerDialect::HslKeyer
+    );
+    built_graph(&stage_a_base);
+    for parameter in ["use_hue", "blur_radius", "morph_operation", "invert"] {
+        let partial = remove_parameter(&stage_a_base, parameter);
+        let error =
+            build_effect_render_graph(std::slice::from_ref(&partial), tt(0), TEST_WORKING_SPACE)
+                .expect_err("partial Stage-A bag must fail");
+        assert_invalid_author(&error, "HSL Keyer must carry exactly");
+        assert_invalid_author(&error, parameter);
+    }
 
     // A partial legacy bag is rejected against the frozen 19-key contract.
     let legacy = legacy_node();
@@ -1000,9 +1082,44 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
     assert_invalid_author(&error, "HSL Keyer must carry exactly");
     assert_invalid_author(&error, "use_saturation");
 
+    // Legacy keys plus only a Stage-B filter are still a partial fresh bag,
+    // never a legacy node that stores an inert filter.
+    let mut legacy_plus_filter = legacy.clone();
+    for (_, property) in fresh(&[]).properties.iter() {
+        if property.descriptor.parameter_id() == &parameter_id("pre_filter") {
+            legacy_plus_filter.properties.upsert(property.clone());
+        }
+    }
+    let error = build_effect_render_graph(
+        std::slice::from_ref(&legacy_plus_filter),
+        tt(0),
+        TEST_WORKING_SPACE,
+    )
+    .expect_err("legacy bag plus one filter must fail");
+    assert_invalid_author(&error, "HSL Keyer must carry exactly");
+    assert_invalid_author(&error, "use_saturation");
+
     // Unknown keys fail in both dialects.
     assert_build_invalid(&with_unknown_property(&base), "unexpected");
     assert_build_invalid(&with_unknown_property(&legacy), "unexpected");
+    assert_build_invalid(&with_unknown_property(&stage_a_base), "unexpected");
+
+    // Duplicate stable identities fail even when an authoring path differs.
+    // Effect identity validation catches them before graph classification;
+    // both layers fail closed and the error names the duplicated parameter.
+    for (bag, parameter) in [
+        (&base, "use_hue"),
+        (&base, "pre_filter"),
+        (&stage_a_base, "use_hue"),
+    ] {
+        let duplicated = with_duplicate_property(bag, parameter);
+        let error =
+            build_effect_render_graph(std::slice::from_ref(&duplicated), tt(0), TEST_WORKING_SPACE)
+                .expect_err("duplicate parameter identity must fail");
+        let reason = format!("{error:?}");
+        assert!(reason.contains("duplicate"), "{reason}");
+        assert!(reason.contains(parameter), "{reason}");
+    }
 
     // Stale shared descriptors fail: the fresh invert must not carry the old
     // default, and the legacy blur_radius must not carry the widened range.
@@ -1024,10 +1141,25 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
     assert_build_invalid(&stale_legacy, "schema differs");
     assert_build_invalid(&stale_legacy, "blur_radius");
 
+    // Stage-B filter descriptors are bound to the fresh schema as well.
+    let mut stale_filter = base.clone();
+    let mut stale_pre = stale_filter
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id("pre_filter"))
+        .map(|(_, property)| property.clone())
+        .expect("fresh pre_filter");
+    stale_pre.descriptor.schema.default_value = PropertyValue::Float(0.5);
+    stale_filter.properties.upsert(stale_pre);
+    assert_build_invalid(&stale_filter, "schema differs");
+    assert_build_invalid(&stale_filter, "pre_filter");
+
     // Prepared schema validation agrees and accepts the exact fresh/legacy bags.
     let definition = effect_definition(&EffectType::Qualifier).expect("Qualifier definition");
     crate::prepared::validate_effect_schema_in_project(&base, &definition, None)
-        .expect("fresh 39-key bag validates");
+        .expect("fresh 41-key bag validates");
+    crate::prepared::validate_effect_schema_in_project(&stage_a_base, &definition, None)
+        .expect("frozen 39-key Stage-A bag validates");
     crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
         .expect("frozen legacy 19-key bag validates");
     let error = crate::prepared::validate_effect_schema_in_project(
@@ -1037,6 +1169,13 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
     )
     .expect_err("partial fresh bag must fail prepared validation");
     assert_invalid_author(&error, "use_hue");
+    let error = crate::prepared::validate_effect_schema_in_project(
+        &remove_parameter(&base, "post_filter"),
+        &definition,
+        None,
+    )
+    .expect_err("40-key filter bag must fail prepared validation");
+    assert_invalid_author(&error, "post_filter");
     let error = crate::prepared::validate_effect_schema_in_project(
         &with_unknown_property(&legacy),
         &definition,
@@ -1059,6 +1198,32 @@ fn malformed_values_and_unknown_enum_keys_fail_closed_naming_the_parameter() {
             "use_saturation",
             serde_json::json!({"Float": 1.0}),
             "use_saturation",
+        ),
+        ("pre_filter", serde_json::json!({"Int": 1}), "pre_filter"),
+        (
+            "post_filter",
+            serde_json::json!({"Bool": true}),
+            "post_filter",
+        ),
+        (
+            "pre_filter",
+            serde_json::json!({"Float": 1.01}),
+            "pre_filter",
+        ),
+        (
+            "pre_filter",
+            serde_json::json!({"Float": -0.01}),
+            "pre_filter",
+        ),
+        (
+            "post_filter",
+            serde_json::json!({"Float": 2.0}),
+            "post_filter",
+        ),
+        (
+            "post_filter",
+            serde_json::json!({"Float": -1.0}),
+            "post_filter",
         ),
         (
             "black_clip",
@@ -1273,6 +1438,7 @@ fn serialization_round_trip_and_animation_retarget_op_fingerprint_and_pixels_at_
         ("mode", PropertyValue::Enum("three_dimensional".to_owned())),
         ("three_d_tolerance", PropertyValue::Float(0.2)),
         ("three_d_softness", PropertyValue::Float(0.15)),
+        ("pre_filter", PropertyValue::Float(0.35)),
         ("morph_operation", PropertyValue::Enum("grow".to_owned())),
         ("morph_shape", PropertyValue::Enum("diamond".to_owned())),
         ("morph_radius", PropertyValue::Float(1.5)),
@@ -1286,6 +1452,7 @@ fn serialization_round_trip_and_animation_retarget_op_fingerprint_and_pixels_at_
             PropertyValue::Vec2(glam::Vec2::new(0.4, 0.6)),
         ),
         ("blur_radius", PropertyValue::Float(4.0)),
+        ("post_filter", PropertyValue::Float(0.25)),
     ]);
     let wire = serde_json::to_vec(&effect).expect("serialize fresh Qualifier");
     let decoded: EffectNode = serde_json::from_slice(&wire).expect("deserialize fresh Qualifier");
@@ -1315,6 +1482,8 @@ fn serialization_round_trip_and_animation_retarget_op_fingerprint_and_pixels_at_
     assert_eq!(rebuilt_keyer.morph_radius(), 1.5);
     assert_eq!(rebuilt_keyer.morph_iterations(), 2);
     assert_eq!(rebuilt_keyer.blur_radius(), 4.0);
+    assert_eq!(rebuilt_keyer.pre_filter(), 0.35);
+    assert_eq!(rebuilt_keyer.post_filter(), 0.25);
     assert_eq!(
         rebuilt_keyer.garbage_matte_shape(),
         QualifierGarbageMatteShape::Ellipse
@@ -1791,4 +1960,216 @@ fn fresh_heterogeneous_work_routes_the_complete_graph_to_its_cpu_prefix() {
         "a fresh HSL Keyer graph has no GPU suffix; it routes by CPU fallback"
     );
     assert!(work.gpu_suffix().steps().is_empty());
+}
+
+#[test]
+fn stage_a_39_bag_is_inert_filters_with_same_tag_202_while_stage_b_41_bags_are_exact_and_hashed() {
+    let full = fresh(&[]);
+    let stage_a_node = stage_a(&[]);
+    assert_eq!(full.properties.iter().count(), 41);
+    assert_eq!(stage_a_node.properties.iter().count(), 39);
+    assert_eq!(
+        qualifier_keyer_dialect(&stage_a_node).expect("Stage-A dialect"),
+        QualifierKeyerDialect::HslKeyer
+    );
+    let explicit_zero = fresh(&[
+        ("pre_filter", PropertyValue::Float(0.0)),
+        ("post_filter", PropertyValue::Float(0.0)),
+    ]);
+
+    let input = [
+        [0.5_f32, 0.5, 0.5, 1.0],
+        [0.0, 1.0, 0.0, 0.75],
+        [1.0, 0.0, 0.0, 0.25],
+        [0.3, 0.4, 0.5, 0.0],
+        [-0.25, 0.2, 0.3, 0.8],
+    ];
+    let stage_a_output = run_frame(&stage_a_node, &input, 5, 1);
+
+    for node in [&stage_a_node, &full, &explicit_zero] {
+        let graph = built_graph(node);
+        let keyers = built_keyers(&graph);
+        assert_eq!(keyers.len(), 1);
+        assert_eq!(keyers[0].pre_filter(), 0.0);
+        assert_eq!(keyers[0].post_filter(), 0.0);
+        let op = graph_ops(&graph)
+            .into_iter()
+            .find(|op| matches!(op, EffectRenderOp::QualifierKeyer { .. }))
+            .expect("QualifierKeyer op");
+        assert_eq!(shape_tag(op), 202);
+        assert_eq!(op_hash_bytes(op)[0], 202);
+        assert_eq!(op.estimated_cost(), 8);
+        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 1);
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frame_upper_bound(op),
+            1
+        );
+        let compiled =
+            compile_clip_effect_graph(std::slice::from_ref(node), &[], tt(0), TEST_WORKING_SPACE)
+                .expect("compile filters-off fresh keyer");
+        assert_eq!(
+            compiled.stage_bindings()[0].contract().execution_modes,
+            EffectExecutionModes::CPU_F32
+        );
+        assert_eq!(
+            compiled.stage_bindings()[0].contract().roi_propagation,
+            EffectRoiPropagation::FullFrame
+        );
+    }
+
+    let stage_a_keyer = built_keyers(&built_graph(&stage_a_node))
+        .into_iter()
+        .next()
+        .expect("Stage-A keyer");
+    let full_keyer = built_keyers(&built_graph(&full)).into_iter().next().expect("full keyer");
+    let zero_keyer = built_keyers(&built_graph(&explicit_zero))
+        .into_iter()
+        .next()
+        .expect("zero keyer");
+    assert_eq!(
+        stage_a_keyer.semantic_fingerprint(),
+        full_keyer.semantic_fingerprint(),
+        "absent filters and explicit zero filters share the same semantic identity"
+    );
+    assert_eq!(
+        stage_a_keyer.semantic_fingerprint(),
+        zero_keyer.semantic_fingerprint()
+    );
+    assert_eq!(signature(&stage_a_node), signature(&full));
+    assert_eq!(signature(&stage_a_node), signature(&explicit_zero));
+    assert_eq!(run_frame(&full, &input, 5, 1), stage_a_output);
+    assert_eq!(run_frame(&explicit_zero, &input, 5, 1), stage_a_output);
+
+    // Namespacing placed Stage-A identity keeps the same fingerprint, pixels
+    // and tag; no path-derived field participates in the semantic identity.
+    let mut placed_stage_a = stage_a_node.clone();
+    placed_stage_a.instantiate_for_clip("HSL 键控".to_owned());
+    assert!(
+        placed_stage_a.properties.iter().all(|(stored_path, _)| !stored_path
+            .starts_with("mondrian.effect.builtin.qualifier.")
+            || stored_path.contains(&placed_stage_a.id.to_string())),
+        "placed Stage-A paths are namespaced"
+    );
+    let placed_keyer =
+        crate::qualifier_keyer_parameters(&placed_stage_a, tt(0), TEST_WORKING_SPACE)
+            .expect("placed Stage-A parameters");
+    assert_eq!(
+        placed_keyer.semantic_fingerprint(),
+        stage_a_keyer.semantic_fingerprint()
+    );
+    assert_eq!(signature(&placed_stage_a), signature(&stage_a_node));
+    assert_eq!(run_frame(&placed_stage_a, &input, 5, 1), stage_a_output);
+    let definition = effect_definition(&EffectType::Qualifier).expect("Qualifier definition");
+    crate::prepared::validate_effect_schema_in_project(&stage_a_node, &definition, None)
+        .expect("frozen 39-key Stage-A bag validates");
+    crate::prepared::validate_effect_schema_in_project(&placed_stage_a, &definition, None)
+        .expect("placed frozen 39-key Stage-A bag validates");
+
+    // A Stage-B filter participates in the fingerprint even while the other
+    // filter is inert and even when the value would not change a given frame.
+    for (parameter, value) in [("pre_filter", 0.5_f32), ("post_filter", 0.5)] {
+        let active = fresh(&[(parameter, PropertyValue::Float(value))]);
+        let active_graph = built_graph(&active);
+        let active_keyer = built_keyers(&active_graph)[0].clone();
+        assert_ne!(
+            active_keyer.semantic_fingerprint(),
+            stage_a_keyer.semantic_fingerprint(),
+            "{parameter} is part of the fresh fingerprint"
+        );
+        assert_ne!(signature(&active), signature(&stage_a_node));
+        let active_op = graph_ops(&active_graph)
+            .into_iter()
+            .find(|op| matches!(op, EffectRenderOp::QualifierKeyer { .. }))
+            .expect("active filter op");
+        assert_eq!(shape_tag(active_op), 202);
+        assert_eq!(op_hash_bytes(active_op)[0], 202);
+        assert_eq!(active_op.estimated_cost(), 8);
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(active_op),
+            1
+        );
+    }
+    let pre_only = fresh(&[("pre_filter", PropertyValue::Float(0.5))]);
+    let post_only = fresh(&[("post_filter", PropertyValue::Float(0.5))]);
+    assert_ne!(signature(&pre_only), signature(&post_only));
+    assert_ne!(
+        built_keyers(&built_graph(&pre_only))[0].semantic_fingerprint(),
+        built_keyers(&built_graph(&post_only))[0].semantic_fingerprint()
+    );
+}
+
+#[test]
+fn stage_b_filters_animate_at_exact_times_and_change_pixels_and_fingerprints() {
+    let base_parameters: [(&str, PropertyValue); 9] = [
+        ("use_hue", PropertyValue::Bool(false)),
+        ("use_saturation", PropertyValue::Bool(false)),
+        ("use_luminance", PropertyValue::Bool(true)),
+        ("luminance_low", PropertyValue::Float(0.4)),
+        ("luminance_high", PropertyValue::Float(1.0)),
+        ("luminance_softness", PropertyValue::Float(0.2)),
+        ("invert", PropertyValue::Bool(false)),
+        ("midtone", PropertyValue::Float(0.5)),
+        ("pre_filter", PropertyValue::Float(0.0)),
+    ];
+    let mut animated = fresh(&base_parameters);
+    for parameter in ["pre_filter", "post_filter"] {
+        let path = parameter_path(parameter);
+        animated
+            .properties
+            .set_keyframe(&path, Keyframe::linear(tt(0), PropertyValue::Float(0.0)))
+            .unwrap_or_else(|error| panic!("{parameter} start key: {error:?}"));
+        animated
+            .properties
+            .set_keyframe(&path, Keyframe::linear(tt(10), PropertyValue::Float(1.0)))
+            .unwrap_or_else(|error| panic!("{parameter} end key: {error:?}"));
+    }
+    let frame = vec![
+        [0.45_f32, 0.45, 0.45, 1.0],
+        [0.50, 0.50, 0.50, 1.0],
+        [2.0, 2.0, 2.0, 1.0],
+    ];
+    let frames = [tt(0), tt(5), tt(10)];
+    let parameters = frames
+        .iter()
+        .map(|time| {
+            let keyer = crate::qualifier_keyer_parameters(&animated, *time, TEST_WORKING_SPACE)
+                .expect("animated keyer parameters");
+            (
+                keyer.pre_filter(),
+                keyer.post_filter(),
+                keyer.semantic_fingerprint().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(parameters[0].0, 0.0);
+    assert_eq!(parameters[0].1, 0.0);
+    assert_eq!(parameters[1].0, 0.5);
+    assert_eq!(parameters[1].1, 0.5);
+    assert_eq!(parameters[2].0, 1.0);
+    assert_eq!(parameters[2].1, 1.0);
+    assert_ne!(parameters[0].2, parameters[1].2);
+    assert_ne!(parameters[1].2, parameters[2].2);
+
+    let outputs = frames
+        .iter()
+        .map(|time| run_frame_at(&animated, &frame, 3, 1, *time))
+        .collect::<Vec<_>>();
+    let signatures = frames.iter().map(|time| signature_at(&animated, *time)).collect::<Vec<_>>();
+    assert_ne!(signatures[0], signatures[1]);
+    assert_ne!(signatures[1], signatures[2]);
+    assert_ne!(
+        outputs[0][1][3], outputs[2][1][3],
+        "post animation changes the centre alpha"
+    );
+    assert_ne!(outputs[1][1][3], outputs[2][1][3]);
+    // At t=0 both animated filters are exactly zero, so the frame equals a
+    // static filters-off node with the same selection and tone controls.
+    let mut static_parameters = base_parameters.to_vec();
+    static_parameters.push(("post_filter", PropertyValue::Float(0.0)));
+    let static_node = fresh(&static_parameters);
+    assert_eq!(
+        run_frame_at(&animated, &frame, 3, 1, tt(0)),
+        run_frame(&static_node, &frame, 3, 1)
+    );
+    assert_ne!(outputs[2], run_frame(&static_node, &frame, 3, 1));
 }

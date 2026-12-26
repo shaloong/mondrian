@@ -887,14 +887,15 @@ pub enum EffectRenderOp {
     Qualifier {
         qualifier: Arc<crate::PreparedQualifier>,
     },
-    /// KEY-14 Stage-A HSL Keyer additive v2 dialect for `builtin.qualifier`:
+    /// KEY-14 Stage-A/B HSL Keyer additive v2 dialect for `builtin.qualifier`:
     /// a validated clean-room CPU Float32 keyer, full-frame only.
     ///
     /// The legacy `Qualifier { qualifier }` op above keeps hash tag 14, shape
     /// tag 15, its old kernel, old pixels and the old GPU lane. This op takes
     /// hash/shape tag 202 (next free 203/203), cost 8 and one RGBA-f32 scratch
-    /// frame. Its 39 fresh controls and working-space luminance coefficients
-    /// are exactly the validated keyer.
+    /// frame. Its 41 fresh controls (39 stored by the frozen Stage-A bag), the
+    /// two Stage-B filter blends and working-space luminance coefficients are
+    /// exactly the validated keyer.
     QualifierKeyer {
         keyer: Arc<crate::PreparedQualifierKeyer>,
     },
@@ -2877,9 +2878,10 @@ impl EffectRenderOp {
                 qualifier.semantic_fingerprint().hash(state);
             }
             EffectRenderOp::QualifierKeyer { keyer } => {
-                // KEY-14 Stage A takes hash tag 202, the next free pair after
+                // KEY-14 Stage A/B keeps hash tag 202, the next free pair after
                 // CMT-07 Gamut Mapping's 201. The tag byte is followed by the
-                // SHA-256 fingerprint over all 39 fresh controls, samples and
+                // SHA-256 fingerprint over all 41 fresh controls (including
+                // both inert-at-zero Stage-B filters), samples and
                 // working-space luminance coefficients. Legacy Qualifier keeps
                 // tag 14 and its untouched fingerprint.
                 202u8.hash(state);
@@ -6369,9 +6371,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::Qualifier => {
-            // KEY-14 Stage A: fresh nodes are the additive HSL Keyer v2 bag.
+            // KEY-14 Stage A/B: fresh nodes are the additive HSL Keyer v2 bag.
             // All 19 legacy keys are retained verbatim by identity for KEY-02
-            // Color Range authoring and matte-preview; the 20 new keys follow
+            // Color Range authoring and matte-preview; the 22 new keys follow
             // in workbook order. Old 19-key bags are frozen by
             // `legacy_qualifier_properties` and never reach this schema.
             define_builtin_enum_property(
@@ -6466,7 +6468,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 );
             }
 
-            // --- KEY-14 Stage-A workbook properties (workbook order) ---
+            // --- KEY-14 Stage-A/B workbook properties (workbook order) ---
             for (parameter, label) in [
                 ("use_hue", "使用色相"),
                 ("use_saturation", "使用饱和度"),
@@ -6484,6 +6486,18 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     None,
                 );
             }
+            // Stage-B row 10: the pre-selection 3x3 box blend.
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "pre_filter",
+                "HSL Keyer · Finesse",
+                "预处理滤波器",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(0.01),
+            );
             for (parameter, label, default, minimum, maximum, step) in [
                 ("black_clip", "黑场裁切", 0.0, 0.0, 100.0, 1.0),
                 ("white_clip", "白场裁切", 100.0, 0.0, 100.0, 1.0),
@@ -6599,6 +6613,18 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     Some(0.01),
                 );
             }
+            // Stage-B row 26: the post-tone joint-bilateral matte blend.
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "post_filter",
+                "HSL Keyer · Finesse",
+                "后处理滤波器",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(0.01),
+            );
             define_builtin_enum_property(
                 &mut properties,
                 &effect_type,
@@ -22184,7 +22210,7 @@ pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
 /// Frozen legacy Qualifier schema (19 keys), copied verbatim from the pre-KEY-14
 /// definition. Old stored nodes keep these descriptors, the legacy
 /// `PreparedQualifier` op, hash tag 14, shape tag 15 and the legacy GPU lane.
-/// Fresh nodes carry the 39-key HSL Keyer v2 bag in `default_properties_for`.
+/// Fresh nodes carry the 41-key HSL Keyer v2 bag in `default_properties_for`.
 pub fn legacy_qualifier_properties() -> PropertyBag {
     let effect_type = EffectType::Qualifier;
     let mut properties = PropertyBag::default();
@@ -22279,7 +22305,9 @@ pub fn legacy_qualifier_properties() -> PropertyBag {
     properties
 }
 
-/// Fresh KEY-14 Stage-A 39-property schema, used for dialect classification.
+/// Fresh KEY-14 Stage-A/B 41-property schema, used for dialect classification.
+/// The frozen 39-key Stage-A fresh bag is recognized separately by omitting the
+/// two Stage-B filter descriptors (`pre_filter`, `post_filter`).
 pub(crate) fn fresh_qualifier_properties() -> PropertyBag {
     default_properties_for(EffectType::Qualifier)
 }
@@ -22458,6 +22486,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "in_out_ratio"
             | "black_clip"
             | "white_clip"
+            | "pre_filter"
+            | "post_filter"
             | "shadow"
             | "midtone"
             | "highlight"
@@ -23433,7 +23463,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         // Qualifier is an additive dialect family: legacy 19-key nodes keep a
-        // CPU+GPU Expand{input_halo} contract, while fresh 39-key HSL Keyer
+        // CPU+GPU Expand{input_halo} contract, while fresh 41/39-key HSL Keyer
         // nodes emit `QualifierKeyer` (CPU_F32 only, FullFrame). The definition
         // envelope is the union, and per-node dialect narrowing in the compiled
         // stage binding preserves the old legacy contract and GPU admission.
@@ -38213,7 +38243,7 @@ mod tests {
                 &node.kind,
                 EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Qualifier { .. }, .. }
             )),
-            "fresh 39-key bags must never fall back to the legacy Qualifier op"
+            "fresh 41-key bags must never fall back to the legacy Qualifier op"
         );
         assert_ne!(qualifier.0, [0; 32]);
         assert_eq!(
