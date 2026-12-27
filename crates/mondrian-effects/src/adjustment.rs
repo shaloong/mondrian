@@ -1682,9 +1682,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // RGBA-f32 scratch frame (16 bytes/pixel). Stage A allocates none.
         EffectRenderOp::ThreeWayColor { .. } => 1,
         // COL-01 reserves up to two RGBA-f32 frame equivalents for its spatial
-        // Stage B sharpen and future Stage C passes (mask refine, box blur).
-        // Point-only Stage A/B grades allocate none; creative sharpen allocates
-        // one RGBA-f32 equivalent, within this declared ceiling.
+        // Stage B sharpen and Stage C passes (mask refine, box blur, local
+        // sharpen). Point-only grades allocate none; the spatial path peaks at
+        // eight f32 planes = two RGBA-f32 equivalents, this declared ceiling.
         EffectRenderOp::LumetriColor { .. } => 2,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
@@ -2467,8 +2467,8 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::LumetriColor { grade } => {
-            // COL-01 Stage A is FullFrame: a partial region is unreachable in a
-            // planned graph and fails closed without touching the buffer.
+            // COL-01 Stage A+B+C is FullFrame: a partial region is unreachable
+            // in a planned graph and fails closed without touching the buffer.
             if !region.is_full_frame() {
                 return Ok(false);
             }

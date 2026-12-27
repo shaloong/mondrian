@@ -1947,10 +1947,12 @@ pub(crate) fn validate_effect_schema_in_project(
         return Ok(());
     }
     if effect.effect_type == crate::EffectType::LumetriColor {
-        // COL-01 Lumetri Color accepts exactly two stored prefixes: the 13-key
-        // Stage A bag (Stage B tail neutral, never back-filled) or the complete
-        // 20-key Stage A+B bag. `lumetri_color_dialect` names missing Stage B
-        // keys for 14..=19 partial bags, unexpected/stale keys and duplicates.
+        // COL-01 Lumetri Color accepts exactly three stored prefixes: the
+        // 13-key Stage A bag (Stage B/C tails neutral), the complete 20-key
+        // Stage A+B bag (Stage C tail neutral) or the complete 36-key
+        // Stage A+B+C bag; tails are never back-filled. `lumetri_color_dialect`
+        // names missing Stage B/C keys for partial bags, unexpected/stale keys
+        // and duplicates.
         let dialect = crate::lumetri_color::lumetri_color_dialect(effect).map_err(|reason| {
             EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -1963,6 +1965,9 @@ pub(crate) fn validate_effect_schema_in_project(
                 &crate::lumetri_color::LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
             }
             crate::lumetri_color::LumetriColorDialect::StageB => {
+                &crate::lumetri_color::LUMETRI_COLOR_PARAMETER_IDS[..20]
+            }
+            crate::lumetri_color::LumetriColorDialect::StageC => {
                 &crate::lumetri_color::LUMETRI_COLOR_PARAMETER_IDS
             }
         };
@@ -1999,8 +2004,8 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         // Typed value validation shares the exact reader the builder and the
         // direct grade entry use; Color channels, the Look option and inert
-        // controls all fail closed. Valid Stage A and Stage A+B bags pass
-        // unchanged.
+        // controls all fail closed. Valid Stage A, Stage A+B and Stage A+B+C
+        // bags pass unchanged.
         crate::lumetri_color::lumetri_color_grade_from_node(
             effect,
             mondrian_core::TimelineTime::ZERO,

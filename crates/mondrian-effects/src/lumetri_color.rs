@@ -1,5 +1,5 @@
-//! COL-01 Lumetri Color Stage A+B (`builtin.lumetri_color`): clean-room CPU
-//! Float32 Basic Correction + HDR + Creative kernel.
+//! COL-01 Lumetri Color Stage A+B+C (`builtin.lumetri_color`): clean-room CPU
+//! Float32 Basic Correction + HDR + Creative + HSL Secondary + Vignette kernel.
 //!
 //! This is a new built-in effect, not a third dialect of
 //! `builtin.basic_correction`, `builtin.color_wheel`, `builtin.white_balance`,
@@ -8,12 +8,14 @@
 //! new `builtin.lumetri_color` key and the new `EffectRenderOp::LumetriColor`
 //! operation (hash/shape tag `204`, next free `205`).
 //!
-//! # Workbook scope (Stage A+B)
+//! # Workbook scope (Stage A+B+C)
 //!
 //! The workbook lists 50 rows for Adobe's Lumetri Color panel. This stage
-//! implements **20 of those 50 rows** in exact workbook order: the thirteen
-//! Stage A Basic Correction rows under `基本校正` (Basic Correction) followed
-//! by the seven Stage B Creative rows under `创意` (Creative):
+//! implements **36 of those 50 rows** in exact workbook order: the thirteen
+//! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
+//! Stage B Creative rows under `创意` (Creative), the twelve HSL Secondary rows
+//! under `HSL 辅助` (HSL Secondary) and the four Vignette rows under `晕影`
+//! (Vignette):
 //!
 //! | # | key | type | default | hard range | step | unit |
 //! |---:|---|---|---:|---|---:|---|
@@ -37,23 +39,37 @@
 //! | 21 | `vibrance` | Float | `0` | `-100..=100` | `0.1` | — |
 //! | 22 | `creative_saturation` | Float | `100` | `0..=300` | `0.1` | Percent |
 //! | 23 | `tint_balance` | Float | `0` | `-150..=150` | `0.1` | — |
+//! | 32 | `hsl_set_color` | Color | `0,0,0,a=1` | RGB/A `0..=1` | — | — |
+//! | 33 | `hsl_add_color` | Color | `0,0,0,a=1` | RGB/A `0..=1` | — | — |
+//! | 34 | `hsl_remove_color` | Color | `0,0,0,a=1` | RGB/A `0..=1` | — | — |
+//! | 35 | `hsl_show_mask` | Bool | `false` | — | — | — |
+//! | 36 | `hsl_invert_mask` | Bool | `false` | — | — | — |
+//! | 37 | `hsl_denoise` | Float | `0` | `0..=100` | `0.1` | — |
+//! | 38 | `hsl_blur` | Float | `0` | `0..=1000` | `0.1` | — |
+//! | 39 | `hsl_correction_temperature` | Float | `0` | `-300..=300` | `0.1` | — |
+//! | 40 | `hsl_correction_tint` | Float | `0` | `-300..=300` | `0.1` | — |
+//! | 41 | `hsl_correction_contrast` | Float | `0` | `-150..=150` | `0.1` | — |
+//! | 42 | `hsl_correction_sharpen` | Float | `0` | `-100..=100` | `0.1` | — |
+//! | 43 | `hsl_correction_saturation` | Float | `100` | `0..=300` | `0.1` | Percent |
+//! | 44 | `vignette_amount` | Float | `0` | `-5..=5` | `0.01` | — |
+//! | 45 | `vignette_midpoint` | Float | `50` | `0..=100` | `0.1` | — |
+//! | 46 | `vignette_roundness` | Float | `0` | `-100..=100` | `0.1` | — |
+//! | 47 | `vignette_feather` | Float | `50` | `0..=100` | `0.1` | — |
 //!
-//! The Bool and the Enum are non-animatable; all seventeen Floats and the
-//! single Color row are animatable. The workbook has no Brightness row: row 10
-//! is the single `contrast` control, with "Light" only a group caption. The
-//! Look menu is the Mondrian clean-room eight-profile set (`none`, `warm_film`,
-//! `cool_film`, `faded_matte`, `high_contrast`, `bleach_bypass`, `monochrome`,
-//! `teal_orange`), not the host's 1..69 Adobe Look directory.
+//! The three Bools and the Enum are non-animatable; all twenty-eight Floats
+//! and the four Color rows are animatable. The workbook has no Brightness row:
+//! row 10 is the single `contrast` control, with "Light" only a group caption.
+//! The Look menu is the Mondrian clean-room eight-profile set (`none`,
+//! `warm_film`, `cool_film`, `faded_matte`, `high_contrast`, `bleach_bypass`,
+//! `monochrome`, `teal_orange`), not the host's 1..69 Adobe Look directory.
 //!
-//! The other workbook rows are deliberately **not** represented by schema,
-//! placeholder or inert keys. Stage C (HSL Secondary + Vignette, 16 rows)
-//! remains a future stage; the 14 excluded rows (Input LUT, Auto Tone
-//! intensity, Look colour space, HDR Range, five curve selectors, Face
-//! Detection, Wheels HDR White, SpeedGrade custom layer, Legacy Tone And
-//! Saturation, Auto Color Active) stay excluded and never enter this effect's
-//! schema. The honest ceiling is therefore **36/50** once all three stages
-//! land; Stage A+B delivers **20/50 effective controls**. It is a P1 partial
-//! implementation and does not claim 50/50.
+//! The remaining fourteen workbook rows are deliberately **not** represented
+//! by schema, placeholder or inert keys: Input LUT, Auto Tone intensity, Look
+//! colour space, HDR Range, five curve selectors, Face Detection, Wheels HDR
+//! White, SpeedGrade custom layer, Legacy Tone And Saturation and Auto Color
+//! Active never enter this effect's schema. The honest ceiling is therefore
+//! **36/50** (Stage A 13 + Stage B 7 + Stage C 16) effective controls. It is a
+//! P1 partial implementation and does not claim 50/50.
 //!
 //! # Clean-room contract
 //!
@@ -62,8 +78,12 @@
 //! pixel-parity claim. HDR here is a simplified scalar luminance domain on
 //! working-space RGB; it is not PQ/HLG, display management, camera log decode
 //! or host HDR mode equivalence. The eight Look profiles are original Mondrian
-//! constants, not Adobe stock Looks or LUTs. There is no LUT, curve, colour
-//! wheel, qualifier, vignette, temporal read or frame analysis in this stage.
+//! constants, not Adobe stock Looks or LUTs. The HSL Secondary key anchors,
+//! fixed tolerances, median/box refinement and correction map are disclosed
+//! Mondrian contracts, not host qualifier sampling or H/S/L range controls;
+//! likewise the vignette is the explicit coordinate formula below. There is no
+//! LUT, curve, colour wheel, qualifier range panel, temporal read or frame
+//! analysis in this effect.
 //!
 //! ## Shared rules
 //!
@@ -88,6 +108,12 @@
 //!   contributes its original RGB (the bit-exact fallback it would publish);
 //!   if the centre's earlier intermediate is non-finite the centre returns its
 //!   original. No non-finite intermediate ever enters a mean.
+//! - Stage C refines only eligible neighbours in in-bounds windows. A pixel
+//!   whose Stage A/B intermediate is non-finite keeps its original bits; for
+//!   the Stage C spatial passes it contributes its original RGB as the
+//!   fallback value it would publish (the same rule as Stage B). Ineligible
+//!   pixels (zero/non-positive/non-finite alpha or non-finite RGB) never enter
+//!   a median, box blur or local-sharpen mean.
 //!
 //! ## Pipeline (fixed order)
 //!
@@ -144,27 +170,71 @@
 //! 10. **Tint balance**: when `tint_balance != 0`, `u = tint_balance/150`,
 //!     `r *= exp2(0.25u)`, `b *= exp2(0.25u)`, `g *= exp2(-0.5u)`. Positive is
 //!     magenta, negative is green; default `0` is an exact skip.
+//! 11. **HSL key mask** (Stage C): the three Color rows are persistent key
+//!     anchors, not host eyedropper actions. A colour is active iff
+//!     `max(r,g,b) > 0`; all three defaults are inactive and select the whole
+//!     frame (`m_raw = 1`). Pixel features come from the Stage A+B `pre` RGB
+//!     clamped to `[0,1]`, converted to standard HSL `(h,s,l)`. For an active
+//!     anchor `c` the similarity is brightness-only when the anchor is neutral
+//!     (`s_c <= 1e-4`), zero when a chromatic anchor meets a neutral pixel, and
+//!     otherwise the product of wrapped hue, saturation and lightness
+//!     smoothstep windows (`0.04..0.10` turns hue, `0.12..0.30` for s and l).
+//!     `set` gives the base, `add` takes the maximum, and an active `remove`
+//!     multiplies the base (or `1 - K(remove)` when no set/add anchor is
+//!     active); no active anchor yields `m_raw = 1`.
+//! 12. **Mask refine**: `hsl_denoise` blends the pixel's `m_raw` with the
+//!     median of its in-bounds eligible 3x3 window (`raw + (d/100)*(median -
+//!     raw)`, exact skip at `0`). `hsl_blur` is a separable horizontal then
+//!     vertical box mean of the mask (not a picture blur) with radius
+//!     `ceil(hsl_blur/20)` clamped to `1..=50` px, weighted only by eligible
+//!     neighbours and falling back to the centre when the window has none;
+//!     the result is clamped to `[0,1]`. `hsl_invert_mask` then maps
+//!     `m_eff = 1 - m2`; otherwise `m_eff = m2`. `hsl_show_mask` writes
+//!     `[m_eff,m_eff,m_eff,x0.a]` for eligible pixels that reached Stage C and
+//!     terminates, skipping local correction and vignette.
+//! 13. **HSL correction**: the five correction controls are the Stage A
+//!     temperature/tint gains, contrast gain (`t = Y/(Y+0.18)` when `Y > 0`),
+//!     fixed-radius 3x3 eligible-neighbour sharpen and final saturation,
+//!     evaluated on `pre` and the `pre`-derived mask (never the corrected
+//!     pixel). The result is mixed as `pre + m_eff*(c - pre)`; `m_eff == 0`
+//!     publishes `pre` exactly and `m_eff == 1` publishes `c` exactly. All
+//!     five controls default to neutral and skip the local map.
+//! 14. **Vignette** (last, after correction; exact skip at `amount == 0`):
+//!     `u = ((px+0.5)/width)*2-1`, `v = ((py+0.5)/height)*2-1`,
+//!     `r_c = sqrt(u^2+v^2)/sqrt(2)`, `r_r = max(|u|,|v|)`, `q = roundness/100`,
+//!     `d = 0.5*((1-q)*r_r + (1+q)*r_c)`, `r0 = midpoint/100`,
+//!     `wf = 0.5*(feather/100)`, `t = feather==0 ? (d>=r0?1:0) :
+//!     smoothstep(r0-wf, r0+wf, d)` and
+//!     `mult = (1-t) + t*exp2(0.5*amount)`; every RGB channel is multiplied
+//!     (no clamp, alpha unchanged). Midpoint/roundness/feather alone are inert
+//!     while amount is zero.
 //!
 //! `is_identity()` is true exactly when all effective controls are neutral:
 //! default reference RGB (`G0`) with temperature/tint `0`, exposure `0`,
 //! basic saturation `100`, all five tone controls `0`, and either HDR off or
 //! `hdr_specular == 0`; and Stage B is neutral when `(look == none ||
 //! look_intensity == 0)`, `faded_film == 0`, `creative_sharpen == 0`,
-//! `vibrance == 0`, `creative_saturation == 100` and `tint_balance == 0`. The
-//! HDR switch and `basic_hdr_white` alone (with neutral tone controls and
-//! specular `0`), `look none` with any intensity, and a non-none `look` with
-//! intensity `0` are inert, so changing them alone neither emits an operation
-//! nor changes pixels.
+//! `vibrance == 0`, `creative_saturation == 100` and `tint_balance == 0`; and
+//! Stage C is neutral when `!hsl_show_mask`, the five correction controls are
+//! neutral (temperature/tint/contrast/sharpen `0`, saturation `100`) and
+//! `vignette_amount == 0`. The HDR switch and `basic_hdr_white` alone (with
+//! neutral tone controls and specular `0`), `look none` with any intensity, a
+//! non-none `look` with intensity `0`, the three HSL anchor colours, refine
+//! controls, invert mask, and midpoint/roundness/feather while their stages
+//! are inert are therefore ignored by `is_identity()`, so changing them alone
+//! neither emits an operation nor changes pixels.
 //!
 //! # Operation properties
 //!
 //! CPU Float32 only, deterministic, stateless, `CURRENT_FRAME`, FullFrame,
 //! `GeneralDag`, hash/shape tag `204`, cost `12`, reserved upper bound of two
-//! RGBA-f32 scratch frames. The Stage A and Stage B point-only paths allocate
-//! no scratch; the Stage B spatial sharpen path allocates one RGBA-f32
-//! equivalent (four f32 planes: pre-sharpen RGB plus a 0/1/-1 eligibility and
-//! success flag), within the declared two-frame ceiling. There is no GPU point
-//! kind, WGSL kernel or separate spatial pass: GPU lowering reaches the typed
+//! RGBA-f32 scratch frames. Point-only grades allocate no scratch. The spatial
+//! path (`creative_sharpen`, effective HSL refine, or local sharpen) peaks at
+//! eight f32 planes = two RGBA-f32 frame equivalents: Stage B's before-sharpen
+//! scratch plus the `pre` scratch, then `pre` plus the mask raw/denoise/blur
+//! work planes, then `pre`, the final mask and the local-correction q planes.
+//! The declared upper bound stays `2`; there is no GPU point kind, WGSL kernel
+//! or separate spatial pass: GPU lowering reaches the typed
 //! `UnsupportedOperation { op: "lumetri_color" }` refusal and RGBA8 execution
 //! fails with `requires_float32`.
 
@@ -206,9 +276,8 @@ pub const LUMETRI_COLOR_STAGE_B_PARAMETER_IDS: [&str; 7] = [
     "tint_balance",
 ];
 
-/// The sixteen future Stage C HSL Secondary + Vignette controls in workbook
-/// order. They are intentionally **not** part of the current schema, reader or
-/// hash; the constant documents the honest remaining stage and its order.
+/// The sixteen Stage C HSL Secondary + Vignette controls in schema, workbook
+/// and hash order.
 pub const LUMETRI_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
     "hsl_set_color",
     "hsl_add_color",
@@ -228,8 +297,8 @@ pub const LUMETRI_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
     "vignette_feather",
 ];
 
-/// The currently implemented parameter set: Stage A followed by Stage B.
-pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 20] = [
+/// The complete implemented parameter set: Stage A, Stage B and Stage C.
+pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 36] = [
     "high_dynamic_range",
     "basic_hdr_white",
     "white_balance",
@@ -250,12 +319,32 @@ pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 20] = [
     "vibrance",
     "creative_saturation",
     "tint_balance",
+    "hsl_set_color",
+    "hsl_add_color",
+    "hsl_remove_color",
+    "hsl_show_mask",
+    "hsl_invert_mask",
+    "hsl_denoise",
+    "hsl_blur",
+    "hsl_correction_temperature",
+    "hsl_correction_tint",
+    "hsl_correction_contrast",
+    "hsl_correction_sharpen",
+    "hsl_correction_saturation",
+    "vignette_amount",
+    "vignette_midpoint",
+    "vignette_roundness",
+    "vignette_feather",
 ];
 
 /// The Stage A parameter group literal.
 pub const LUMETRI_COLOR_GROUP_BASIC: &str = "基本校正";
 /// The Stage B parameter group literal.
 pub const LUMETRI_COLOR_GROUP_CREATIVE: &str = "创意";
+/// The Stage C HSL Secondary parameter group literal.
+pub const LUMETRI_COLOR_GROUP_HSL: &str = "HSL 辅助";
+/// The Stage C Vignette parameter group literal.
+pub const LUMETRI_COLOR_GROUP_VIGNETTE: &str = "晕影";
 
 /// The eight clean-room Look option keys in menu and hash order.
 pub const LUMETRI_COLOR_LOOK_KEYS: [&str; 8] = [
@@ -327,12 +416,40 @@ pub const LUMETRI_COLOR_MAX_CREATIVE_SATURATION: f32 = 300.0;
 pub const LUMETRI_COLOR_MIN_TINT_BALANCE: f32 = -150.0;
 /// Inclusive upper bound of tint balance.
 pub const LUMETRI_COLOR_MAX_TINT_BALANCE: f32 = 150.0;
+/// Inclusive lower bound of HSL denoise.
+pub const LUMETRI_COLOR_MIN_HSL_DENOISE: f32 = 0.0;
+/// Inclusive upper bound of HSL denoise.
+pub const LUMETRI_COLOR_MAX_HSL_DENOISE: f32 = 100.0;
+/// Inclusive lower bound of HSL blur.
+pub const LUMETRI_COLOR_MIN_HSL_BLUR: f32 = 0.0;
+/// Inclusive upper bound of HSL blur.
+pub const LUMETRI_COLOR_MAX_HSL_BLUR: f32 = 1000.0;
+/// Inclusive lower bound of vignette amount.
+pub const LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT: f32 = -5.0;
+/// Inclusive upper bound of vignette amount.
+pub const LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT: f32 = 5.0;
+/// Workbook default vignette midpoint (`50`, in percent).
+pub const LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT: f32 = 50.0;
+/// Inclusive lower bound of vignette midpoint.
+pub const LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT: f32 = 0.0;
+/// Inclusive upper bound of vignette midpoint.
+pub const LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT: f32 = 100.0;
+/// Inclusive lower bound of vignette roundness.
+pub const LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS: f32 = -100.0;
+/// Inclusive upper bound of vignette roundness.
+pub const LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS: f32 = 100.0;
+/// Workbook default vignette feather (`50`, in percent).
+pub const LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER: f32 = 50.0;
+/// Inclusive lower bound of vignette feather.
+pub const LUMETRI_COLOR_MIN_VIGNETTE_FEATHER: f32 = 0.0;
+/// Inclusive upper bound of vignette feather.
+pub const LUMETRI_COLOR_MAX_VIGNETTE_FEATHER: f32 = 100.0;
 
 /// Fixed incremental scalar cost of the multi-stage grade.
 pub const LUMETRI_COLOR_ESTIMATED_COST: u32 = 12;
 /// Reserved upper bound of frame-sized scratch owned by the operation. The
-/// point-only paths allocate none; the Stage B spatial sharpen path allocates
-/// one RGBA-f32 equivalent, within this two-frame ceiling.
+/// point-only paths allocate none; the spatial path peaks at eight f32 planes
+/// (two RGBA-f32 equivalents), exactly this declared ceiling.
 pub const LUMETRI_COLOR_MAX_SCRATCH_FRAMES: usize = 2;
 
 /// Semantic fingerprint domain separator.
@@ -680,20 +797,178 @@ fn look_graded_value(
     tint_balance_value(x, profile.tint_balance)
 }
 
-/// Author/compile-time failure of a Lumetri Color Stage A+B grade.
+/// Neutral-anchor / neutral-pixel saturation threshold of the HSL key contract.
+const LUMETRI_COLOR_HSL_NEUTRAL_SATURATION: f32 = 1.0e-4;
+/// Active-anchor threshold: any positive RGB channel makes a Color anchor active.
+const LUMETRI_COLOR_HSL_ANCHOR_ACTIVE_EPSILON: f32 = 0.0;
+
+/// Standard HSL `(h turns, s, l)` of an RGB triple clamped to `[0,1]`.
+///
+/// Neutral triples carry hue `0` and saturation `0`; chromatic triples use the
+/// standard `(max-min)/(1-|2l-1|)` saturation. The function is total over
+/// finite RGB because the contract clamps first.
+fn hsl_triplet(rgb: [f32; 3]) -> (f32, f32, f32) {
+    let clamped = [
+        rgb[0].clamp(0.0, 1.0),
+        rgb[1].clamp(0.0, 1.0),
+        rgb[2].clamp(0.0, 1.0),
+    ];
+    let (high, low) = crate::hsl_space::extremes(clamped);
+    let chroma = high - low;
+    let lightness = 0.5 * (high + low);
+    if chroma <= 0.0 {
+        return (0.0, 0.0, lightness);
+    }
+    let hue = crate::hsl_space::hue_turns(clamped, high, chroma);
+    let range = 1.0 - (2.0 * lightness - 1.0).abs();
+    let saturation = if range > 0.0 { chroma / range } else { 0.0 };
+    (hue, saturation, lightness)
+}
+
+/// Whether a stored Color anchor is active: `max(r,g,b) > 0`.
+fn hsl_anchor_is_active(anchor: [f32; 4]) -> bool {
+    anchor[0].max(anchor[1]).max(anchor[2]) > LUMETRI_COLOR_HSL_ANCHOR_ACTIVE_EPSILON
+}
+
+/// Similarity `K(p, c)` in `[0,1]` between a clamped RGB sample and an active
+/// anchor colour, per the disclosed fixed-tolerance clean-room contract.
+fn hsl_key_similarity(sample: [f32; 3], anchor: [f32; 3]) -> f32 {
+    let (h_p, s_p, l_p) = hsl_triplet(sample);
+    let (h_c, s_c, l_c) = hsl_triplet(anchor);
+    if s_c <= LUMETRI_COLOR_HSL_NEUTRAL_SATURATION {
+        return 1.0 - crate::hsl_space::smoothstep(0.12, 0.30, (l_p - l_c).abs());
+    }
+    if s_p <= LUMETRI_COLOR_HSL_NEUTRAL_SATURATION {
+        return 0.0;
+    }
+    let hue_key = 1.0
+        - crate::hsl_space::smoothstep(0.04, 0.10, crate::hsl_space::hue_distance_turns(h_p, h_c));
+    let saturation_key = 1.0 - crate::hsl_space::smoothstep(0.12, 0.30, (s_p - s_c).abs());
+    let lightness_key = 1.0 - crate::hsl_space::smoothstep(0.12, 0.30, (l_p - l_c).abs());
+    hue_key * saturation_key * lightness_key
+}
+
+/// Raw HSL key mask `m_raw` for one clamped RGB sample and the three anchors.
+///
+/// `set` seeds the base, `add` takes the elementwise maximum, and an active
+/// `remove` multiplies by `1 - K(remove)` (or `1 - K(remove)` when only remove
+/// is active). No active anchor selects the whole frame (`1`).
+fn hsl_key_mask_value(parameters: &LumetriColorParameters, rgb: [f32; 3]) -> f32 {
+    let set_active = hsl_anchor_is_active(parameters.hsl_set_color);
+    let add_active = hsl_anchor_is_active(parameters.hsl_add_color);
+    let remove_active = hsl_anchor_is_active(parameters.hsl_remove_color);
+    let mut base = 0.0_f32;
+    let mut has_base = false;
+    if set_active {
+        base = hsl_key_similarity(
+            rgb,
+            [
+                parameters.hsl_set_color[0],
+                parameters.hsl_set_color[1],
+                parameters.hsl_set_color[2],
+            ],
+        );
+        has_base = true;
+    }
+    if add_active {
+        let add = hsl_key_similarity(
+            rgb,
+            [
+                parameters.hsl_add_color[0],
+                parameters.hsl_add_color[1],
+                parameters.hsl_add_color[2],
+            ],
+        );
+        base = base.max(add);
+        has_base = true;
+    }
+    if remove_active {
+        let remove = hsl_key_similarity(
+            rgb,
+            [
+                parameters.hsl_remove_color[0],
+                parameters.hsl_remove_color[1],
+                parameters.hsl_remove_color[2],
+            ],
+        );
+        return if has_base {
+            base * (1.0 - remove)
+        } else {
+            1.0 - remove
+        };
+    }
+    if has_base {
+        base
+    } else {
+        1.0
+    }
+}
+
+/// Box-blur radius in pixels: `ceil(hsl_blur/20)` clamped to `1..=50` for any
+/// positive `hsl_blur` (zero is an exact skip handled by the caller).
+fn hsl_blur_radius(hsl_blur: f32) -> usize {
+    let radius = (hsl_blur / 20.0).ceil();
+    if !radius.is_finite() {
+        return 50;
+    }
+    (radius as i64).clamp(1, 50) as usize
+}
+
+/// Vignette multiplier for one pixel of a `width x height` frame.
+///
+/// The amount-zero skip is handled by the caller. Returns `None` when any
+/// intermediate overflows; the caller then restores the original pixel bits.
+fn vignette_multiplier(
+    parameters: &LumetriColorParameters,
+    column: usize,
+    row: usize,
+    width: usize,
+    height: usize,
+) -> Option<f32> {
+    let amount = parameters.vignette_amount;
+    let midpoint = parameters.vignette_midpoint;
+    let roundness = parameters.vignette_roundness;
+    let feather = parameters.vignette_feather;
+    let u = ((column as f32 + 0.5) / width as f32) * 2.0 - 1.0;
+    let v = ((row as f32 + 0.5) / height as f32) * 2.0 - 1.0;
+    let radial = (u * u + v * v).sqrt() / std::f32::consts::SQRT_2;
+    let rectangular = u.abs().max(v.abs());
+    let q = roundness / 100.0;
+    let distance = 0.5 * ((1.0 - q) * rectangular + (1.0 + q) * radial);
+    let r0 = midpoint / 100.0;
+    let half_width = 0.5 * (feather / 100.0);
+    let weight = if feather == 0.0 {
+        if distance >= r0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        crate::hsl_space::smoothstep(r0 - half_width, r0 + half_width, distance)
+    };
+    let gain = exp2(0.5 * amount);
+    if !gain.is_finite() || !weight.is_finite() {
+        return None;
+    }
+    let multiplier = (1.0 - weight) + weight * gain;
+    multiplier.is_finite().then_some(multiplier)
+}
+
+/// Author/compile-time failure of a Lumetri Color Stage A+B+C grade.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LumetriColorError {
     /// Lumetri Color controls were requested for a different effect type.
     #[error("Lumetri Color controls may only be evaluated on builtin.lumetri_color")]
     WrongEffectType,
-    /// The stored bag is not exactly the 13-key Stage A prefix or the complete
-    /// 20-key Stage A+B prefix (missing, extra, stale or duplicate keys).
+    /// The stored bag is not exactly the 13-key Stage A prefix, the complete
+    /// 20-key Stage A+B bag or the complete 36-key Stage A+B+C bag (missing,
+    /// extra, stale or duplicate keys).
     #[error("invalid Lumetri Color bag: {reason}")]
     InvalidBag {
         /// Human-readable structural diagnostic naming the affected keys.
         reason: String,
     },
-    /// The bag is missing a canonical Stage A key.
+    /// The bag is missing a canonical parameter.
     #[error("Lumetri Color bag is missing parameter `{parameter}`")]
     MissingParameter {
         /// Parameter identifier.
@@ -727,14 +1002,17 @@ pub enum LumetriColorError {
     },
 }
 
-/// The two accepted stored bag prefixes for the current Stage A+B schema.
+/// The three accepted stored bag prefixes for the Stage A+B+C schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LumetriColorDialect {
     /// Exactly the thirteen Stage A keys; the Stage B tail is neutral and must
     /// not be written back to the stored bag.
     StageA,
-    /// The complete twenty-key Stage A+B bag.
+    /// The complete twenty-key Stage A+B bag; the Stage C tail is neutral and
+    /// must not be written back to the stored bag.
     StageB,
+    /// The complete thirty-six-key Stage A+B+C bag.
+    StageC,
 }
 
 /// Failure to execute the Lumetri Color CPU kernel. `E` is the caller's
@@ -778,10 +1056,12 @@ impl<E: std::error::Error + 'static> std::error::Error for LumetriColorExecution
     }
 }
 
-/// Canonical twenty-control Stage A+B parameter set in workbook order.
+/// Canonical thirty-six-control Stage A+B+C parameter set in workbook order.
 ///
 /// `white_balance` stores its Color RGBA channels; RGB is the reference neutral
 /// sample, while the stored alpha is validated but ignored by pixels and hash.
+/// The three HSL anchor Colors follow the same rule: RGB selects the key
+/// anchors, alpha is validated, ignored by pixels and excluded from the hash.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LumetriColorParameters {
     /// Workbook row 1: HDR switch (`false` = SDR).
@@ -824,6 +1104,38 @@ pub struct LumetriColorParameters {
     pub creative_saturation: f32,
     /// Workbook row 23: tint balance `-150..=150`.
     pub tint_balance: f32,
+    /// Workbook row 32: HSL Secondary set-colour key anchor, RGB/A `0..=1`.
+    pub hsl_set_color: [f32; 4],
+    /// Workbook row 33: HSL Secondary add-colour key anchor, RGB/A `0..=1`.
+    pub hsl_add_color: [f32; 4],
+    /// Workbook row 34: HSL Secondary remove-colour key anchor, RGB/A `0..=1`.
+    pub hsl_remove_color: [f32; 4],
+    /// Workbook row 35: Show Mask terminal output switch (`false` default).
+    pub hsl_show_mask: bool,
+    /// Workbook row 36: Invert Mask switch (`false` default).
+    pub hsl_invert_mask: bool,
+    /// Workbook row 37: HSL mask median-denoise blend `0..=100`.
+    pub hsl_denoise: f32,
+    /// Workbook row 38: HSL mask box-blur amount `0..=1000`.
+    pub hsl_blur: f32,
+    /// Workbook row 39: HSL correction relative temperature `-300..=300`.
+    pub hsl_correction_temperature: f32,
+    /// Workbook row 40: HSL correction relative tint `-300..=300`.
+    pub hsl_correction_tint: f32,
+    /// Workbook row 41: HSL correction contrast `-150..=150`.
+    pub hsl_correction_contrast: f32,
+    /// Workbook row 42: HSL correction sharpen `-100..=100`.
+    pub hsl_correction_sharpen: f32,
+    /// Workbook row 43: HSL correction saturation `0..=300` percent.
+    pub hsl_correction_saturation: f32,
+    /// Workbook row 44: vignette amount `-5..=5`.
+    pub vignette_amount: f32,
+    /// Workbook row 45: vignette midpoint `0..=100` (default `50`).
+    pub vignette_midpoint: f32,
+    /// Workbook row 46: vignette roundness `-100..=100`.
+    pub vignette_roundness: f32,
+    /// Workbook row 47: vignette feather `0..=100` (default `50`).
+    pub vignette_feather: f32,
 }
 
 impl LumetriColorParameters {
@@ -856,6 +1168,22 @@ impl LumetriColorParameters {
             vibrance: 0.0,
             creative_saturation: LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION,
             tint_balance: 0.0,
+            hsl_set_color: [0.0, 0.0, 0.0, 1.0],
+            hsl_add_color: [0.0, 0.0, 0.0, 1.0],
+            hsl_remove_color: [0.0, 0.0, 0.0, 1.0],
+            hsl_show_mask: false,
+            hsl_invert_mask: false,
+            hsl_denoise: 0.0,
+            hsl_blur: 0.0,
+            hsl_correction_temperature: 0.0,
+            hsl_correction_tint: 0.0,
+            hsl_correction_contrast: 0.0,
+            hsl_correction_sharpen: 0.0,
+            hsl_correction_saturation: LUMETRI_COLOR_DEFAULT_SATURATION,
+            vignette_amount: 0.0,
+            vignette_midpoint: LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT,
+            vignette_roundness: 0.0,
+            vignette_feather: LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER,
         }
     }
 }
@@ -881,6 +1209,16 @@ fn check_float(
     Ok(())
 }
 
+fn check_color(parameter: &'static str, color: [f32; 4]) -> Result<(), LumetriColorError> {
+    if color.iter().any(|channel| !channel.is_finite()) {
+        return Err(LumetriColorError::NonFinite { parameter });
+    }
+    if color.iter().any(|channel| !(0.0..=1.0).contains(channel)) {
+        return Err(LumetriColorError::OutOfRange { parameter });
+    }
+    Ok(())
+}
+
 fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), LumetriColorError> {
     check_float(
         "basic_hdr_white",
@@ -888,12 +1226,7 @@ fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), Lumetr
         LUMETRI_COLOR_MIN_HDR_WHITE,
         LUMETRI_COLOR_MAX_HDR_WHITE,
     )?;
-    if parameters.white_balance.iter().any(|channel| !channel.is_finite()) {
-        return Err(LumetriColorError::NonFinite { parameter: "white_balance" });
-    }
-    if parameters.white_balance.iter().any(|channel| !(0.0..=1.0).contains(channel)) {
-        return Err(LumetriColorError::OutOfRange { parameter: "white_balance" });
-    }
+    check_color("white_balance", parameters.white_balance)?;
     check_float(
         "temperature",
         parameters.temperature,
@@ -969,6 +1302,75 @@ fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), Lumetr
         LUMETRI_COLOR_MIN_TINT_BALANCE,
         LUMETRI_COLOR_MAX_TINT_BALANCE,
     )?;
+    check_color("hsl_set_color", parameters.hsl_set_color)?;
+    check_color("hsl_add_color", parameters.hsl_add_color)?;
+    check_color("hsl_remove_color", parameters.hsl_remove_color)?;
+    check_float(
+        "hsl_denoise",
+        parameters.hsl_denoise,
+        LUMETRI_COLOR_MIN_HSL_DENOISE,
+        LUMETRI_COLOR_MAX_HSL_DENOISE,
+    )?;
+    check_float(
+        "hsl_blur",
+        parameters.hsl_blur,
+        LUMETRI_COLOR_MIN_HSL_BLUR,
+        LUMETRI_COLOR_MAX_HSL_BLUR,
+    )?;
+    check_float(
+        "hsl_correction_temperature",
+        parameters.hsl_correction_temperature,
+        LUMETRI_COLOR_MIN_TEMPERATURE,
+        LUMETRI_COLOR_MAX_TEMPERATURE,
+    )?;
+    check_float(
+        "hsl_correction_tint",
+        parameters.hsl_correction_tint,
+        LUMETRI_COLOR_MIN_TEMPERATURE,
+        LUMETRI_COLOR_MAX_TEMPERATURE,
+    )?;
+    check_float(
+        "hsl_correction_contrast",
+        parameters.hsl_correction_contrast,
+        LUMETRI_COLOR_MIN_TONE,
+        LUMETRI_COLOR_MAX_TONE,
+    )?;
+    check_float(
+        "hsl_correction_sharpen",
+        parameters.hsl_correction_sharpen,
+        LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
+        LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+    )?;
+    check_float(
+        "hsl_correction_saturation",
+        parameters.hsl_correction_saturation,
+        LUMETRI_COLOR_MIN_SATURATION,
+        LUMETRI_COLOR_MAX_SATURATION,
+    )?;
+    check_float(
+        "vignette_amount",
+        parameters.vignette_amount,
+        LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
+        LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT,
+    )?;
+    check_float(
+        "vignette_midpoint",
+        parameters.vignette_midpoint,
+        LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
+        LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT,
+    )?;
+    check_float(
+        "vignette_roundness",
+        parameters.vignette_roundness,
+        LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS,
+        LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS,
+    )?;
+    check_float(
+        "vignette_feather",
+        parameters.vignette_feather,
+        LUMETRI_COLOR_MIN_VIGNETTE_FEATHER,
+        LUMETRI_COLOR_MAX_VIGNETTE_FEATHER,
+    )?;
     Ok(())
 }
 
@@ -993,11 +1395,31 @@ fn canonicalize(parameters: &mut LumetriColorParameters) {
     parameters.vibrance = canonical_zero(parameters.vibrance);
     parameters.creative_saturation = canonical_zero(parameters.creative_saturation);
     parameters.tint_balance = canonical_zero(parameters.tint_balance);
+    for color in [
+        &mut parameters.hsl_set_color,
+        &mut parameters.hsl_add_color,
+        &mut parameters.hsl_remove_color,
+    ] {
+        for channel in color {
+            *channel = canonical_zero(*channel);
+        }
+    }
+    parameters.hsl_denoise = canonical_zero(parameters.hsl_denoise);
+    parameters.hsl_blur = canonical_zero(parameters.hsl_blur);
+    parameters.hsl_correction_temperature = canonical_zero(parameters.hsl_correction_temperature);
+    parameters.hsl_correction_tint = canonical_zero(parameters.hsl_correction_tint);
+    parameters.hsl_correction_contrast = canonical_zero(parameters.hsl_correction_contrast);
+    parameters.hsl_correction_sharpen = canonical_zero(parameters.hsl_correction_sharpen);
+    parameters.hsl_correction_saturation = canonical_zero(parameters.hsl_correction_saturation);
+    parameters.vignette_amount = canonical_zero(parameters.vignette_amount);
+    parameters.vignette_midpoint = canonical_zero(parameters.vignette_midpoint);
+    parameters.vignette_roundness = canonical_zero(parameters.vignette_roundness);
+    parameters.vignette_feather = canonical_zero(parameters.vignette_feather);
 }
 
-/// A validated, canonical Lumetri Color Stage A+B grade.
+/// A validated, canonical Lumetri Color Stage A+B+C grade.
 ///
-/// Holds the twenty canonical controls, the working colour space and its
+/// Holds the thirty-six canonical controls, the working colour space and its
 /// precomputed luminance coefficients. It has no temporal state, frame
 /// analysis or derived pixel buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1008,13 +1430,14 @@ pub struct LumetriColorGrade {
 }
 
 impl LumetriColorGrade {
-    /// Validates all twenty controls in schema order, canonicalises negative
+    /// Validates all thirty-six controls in schema order, canonicalises negative
     /// zero and compiles the working-space luminance coefficients.
     ///
     /// Every control is validated even when the grade is otherwise the
     /// identity (for example `hdr_specular` while HDR is off,
-    /// `basic_hdr_white` while HDR is off, or `look_intensity` while
-    /// `look == none`). Nothing is clamped or defaulted.
+    /// `basic_hdr_white` while HDR is off, `look_intensity` while
+    /// `look == none`, or the HSL anchors/refine controls while the mask is
+    /// inert). Nothing is clamped or defaulted.
     ///
     /// # Errors
     ///
@@ -1059,14 +1482,17 @@ impl LumetriColorGrade {
         LUMETRI_COLOR_ESTIMATED_COST
     }
 
-    /// Whether the grade is the documented Stage A+B identity.
+    /// Whether the grade is the documented Stage A+B+C identity.
     ///
     /// The HDR switch and `basic_hdr_white` are inert while all tone controls
     /// and `hdr_specular` are neutral; `white_balance` alpha is ignored; all
     /// other controls must be at their exact documented defaults. Stage B is
     /// inert when `look == none` or `look_intensity == 0`, with faded film,
     /// creative sharpen, vibrance and tint balance at zero and creative
-    /// saturation at 100.
+    /// saturation at 100. Stage C is inert while `hsl_show_mask` is off, all
+    /// five correction controls are neutral and `vignette_amount == 0`: the
+    /// three key anchors, refine controls, invert mask and the midpoint,
+    /// roundness and feather fields do not defeat elision on their own.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         let p = &self.parameters;
@@ -1089,24 +1515,77 @@ impl LumetriColorGrade {
             && p.vibrance == 0.0
             && p.creative_saturation == LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION
             && p.tint_balance == 0.0
+            && !p.hsl_show_mask
+            && p.hsl_correction_temperature == 0.0
+            && p.hsl_correction_tint == 0.0
+            && p.hsl_correction_contrast == 0.0
+            && p.hsl_correction_sharpen == 0.0
+            && p.hsl_correction_saturation == LUMETRI_COLOR_DEFAULT_SATURATION
+            && p.vignette_amount == 0.0
     }
 
-    /// Whether the stage B spatial sharpen path runs for this grade: the 3x3
-    /// eligible-neighbour pass allocates one RGBA-f32 scratch equivalent only
-    /// when `creative_sharpen != 0`; point-only grades allocate none.
+    /// Whether the Stage B creative sharpen (3x3 unsharp) runs for this grade.
     #[must_use]
     pub fn uses_spatial_sharpen(&self) -> bool {
         self.parameters.creative_sharpen != 0.0
     }
 
-    /// Hashes every canonical Stage A+B control in schema order, then the three
-    /// working-space luminance coefficients.
+    /// Whether the kernel must run its multi-pass spatial path for this grade.
     ///
-    /// The Bool is one byte `0/1`; the Look enum is one byte `0..=7`; every
-    /// Float is its four-byte bit pattern; the Color contributes exactly its
-    /// RGB channel bits (alpha is excluded); the luminance coefficients follow
-    /// as three `f32` bit patterns. The outer render-op hash writes tag `204`
-    /// before this stream. Derived values are not hashed.
+    /// True for Stage B's creative sharpen, and for effective Stage C mask
+    /// refinement (`hsl_denoise` / `hsl_blur` while Show Mask or a non-neutral
+    /// correction makes the mask effective) or local sharpen. Point-only
+    /// grades allocate no scratch and run the scalar per-pixel pipeline.
+    #[must_use]
+    pub fn uses_spatial_pass(&self) -> bool {
+        let p = &self.parameters;
+        if self.uses_spatial_sharpen() || !self.mask_is_needed() {
+            return self.uses_spatial_sharpen();
+        }
+        let anchors_active = self.hsl_anchors_are_active();
+        if anchors_active && (p.hsl_denoise != 0.0 || p.hsl_blur > 0.0) {
+            return true;
+        }
+        // Local sharpen is scalar when the mask is constant: with inactive
+        // anchors it is active only when the constant mask is 1 (not inverted).
+        !p.hsl_show_mask
+            && p.hsl_correction_sharpen != 0.0
+            && (anchors_active || !p.hsl_invert_mask)
+    }
+
+    /// Whether any of the five HSL correction controls is non-neutral.
+    fn correction_is_active(&self) -> bool {
+        let p = &self.parameters;
+        p.hsl_correction_temperature != 0.0
+            || p.hsl_correction_tint != 0.0
+            || p.hsl_correction_contrast != 0.0
+            || p.hsl_correction_sharpen != 0.0
+            || p.hsl_correction_saturation != LUMETRI_COLOR_DEFAULT_SATURATION
+    }
+
+    /// Whether Stage C's mask has an observable consumer (Show Mask or a
+    /// non-neutral local correction).
+    fn mask_is_needed(&self) -> bool {
+        self.parameters.hsl_show_mask || self.correction_is_active()
+    }
+
+    /// Whether at least one of the three Color anchors is active
+    /// (`max(r,g,b) > 0`).
+    fn hsl_anchors_are_active(&self) -> bool {
+        let p = &self.parameters;
+        hsl_anchor_is_active(p.hsl_set_color)
+            || hsl_anchor_is_active(p.hsl_add_color)
+            || hsl_anchor_is_active(p.hsl_remove_color)
+    }
+
+    /// Hashes every canonical Stage A+B+C control in schema order, then the
+    /// three working-space luminance coefficients.
+    ///
+    /// The Bools are one byte each (`0/1`); the Look enum is one byte `0..=7`;
+    /// every Float is its four-byte bit pattern; every Color contributes exactly
+    /// its RGB channel bits (alpha is excluded); the luminance coefficients
+    /// follow as three `f32` bit patterns. The outer render-op hash writes tag
+    /// `204` before this stream. Derived values are not hashed.
     pub fn hash_state(&self, state: &mut impl Hasher) {
         let p = &self.parameters;
         u8::from(p.high_dynamic_range).hash(state);
@@ -1136,6 +1615,28 @@ impl LumetriColorGrade {
             p.vibrance,
             p.creative_saturation,
             p.tint_balance,
+        ] {
+            canonical_zero(value).to_bits().hash(state);
+        }
+        for color in [p.hsl_set_color, p.hsl_add_color, p.hsl_remove_color] {
+            for channel in [color[0], color[1], color[2]] {
+                canonical_zero(channel).to_bits().hash(state);
+            }
+        }
+        u8::from(p.hsl_show_mask).hash(state);
+        u8::from(p.hsl_invert_mask).hash(state);
+        for value in [
+            p.hsl_denoise,
+            p.hsl_blur,
+            p.hsl_correction_temperature,
+            p.hsl_correction_tint,
+            p.hsl_correction_contrast,
+            p.hsl_correction_sharpen,
+            p.hsl_correction_saturation,
+            p.vignette_amount,
+            p.vignette_midpoint,
+            p.vignette_roundness,
+            p.vignette_feather,
         ] {
             canonical_zero(value).to_bits().hash(state);
         }
@@ -1179,6 +1680,28 @@ impl LumetriColorGrade {
             p.vibrance,
             p.creative_saturation,
             p.tint_balance,
+        ] {
+            hasher.update(canonical_zero(value).to_bits().to_le_bytes());
+        }
+        for color in [p.hsl_set_color, p.hsl_add_color, p.hsl_remove_color] {
+            for channel in [color[0], color[1], color[2]] {
+                hasher.update(canonical_zero(channel).to_bits().to_le_bytes());
+            }
+        }
+        hasher.update([u8::from(p.hsl_show_mask)]);
+        hasher.update([u8::from(p.hsl_invert_mask)]);
+        for value in [
+            p.hsl_denoise,
+            p.hsl_blur,
+            p.hsl_correction_temperature,
+            p.hsl_correction_tint,
+            p.hsl_correction_contrast,
+            p.hsl_correction_sharpen,
+            p.hsl_correction_saturation,
+            p.vignette_amount,
+            p.vignette_midpoint,
+            p.vignette_roundness,
+            p.vignette_feather,
         ] {
             hasher.update(canonical_zero(value).to_bits().to_le_bytes());
         }
@@ -1378,25 +1901,209 @@ impl LumetriColorGrade {
         tint_balance_value(x, p.tint_balance)
     }
 
+    /// Stage C local correction map up to (but excluding) sharpen: the shared
+    /// temperature/tint gains followed by the contrast tone gain (`Y > 0` only).
+    fn correction_pre_sharpen(&self, rgb: [f32; 3]) -> Option<[f32; 3]> {
+        let p = &self.parameters;
+        let mut q = rgb;
+        if p.hsl_correction_temperature != 0.0 || p.hsl_correction_tint != 0.0 {
+            let u = p.hsl_correction_temperature / 300.0;
+            let v = p.hsl_correction_tint / 300.0;
+            let red_gain = exp2(0.5 * u + 0.25 * v);
+            let green_gain = exp2(-0.5 * v);
+            let blue_gain = exp2(-0.5 * u + 0.25 * v);
+            q = [q[0] * red_gain, q[1] * green_gain, q[2] * blue_gain];
+            if !all_finite(q) {
+                return None;
+            }
+        }
+        if p.hsl_correction_contrast != 0.0 {
+            let y = dot(q, self.luminance);
+            if !y.is_finite() {
+                return None;
+            }
+            if y > 0.0 {
+                let t = y / (y + LUMETRI_COLOR_PIVOT);
+                if !t.is_finite() {
+                    return None;
+                }
+                let delta = (p.hsl_correction_contrast / 150.0) * (2.0 * t - 1.0);
+                if !delta.is_finite() {
+                    return None;
+                }
+                let gain = exp2(delta);
+                if !gain.is_finite() {
+                    return None;
+                }
+                q = [q[0] * gain, q[1] * gain, q[2] * gain];
+                if !all_finite(q) {
+                    return None;
+                }
+            }
+        }
+        Some(q)
+    }
+
+    /// Stage C local correction map after `correction_pre_sharpen`: the fixed
+    /// radius 3x3 unsharp against `mean` when sharpen is non-zero, then
+    /// saturation. `mean == q` (the 1x1 / point-only case) leaves sharpen as the
+    /// identity. Returns `None` on any non-finite intermediate.
+    fn correction_after_sharpen(&self, q: [f32; 3], mean: [f32; 3]) -> Option<[f32; 3]> {
+        let p = &self.parameters;
+        let mut c = q;
+        if p.hsl_correction_sharpen != 0.0 {
+            let k = p.hsl_correction_sharpen / 100.0;
+            c = [
+                q[0] + k * (q[0] - mean[0]),
+                q[1] + k * (q[1] - mean[1]),
+                q[2] + k * (q[2] - mean[2]),
+            ];
+            if !all_finite(c) {
+                return None;
+            }
+        }
+        if p.hsl_correction_saturation != LUMETRI_COLOR_DEFAULT_SATURATION {
+            let y = dot(c, self.luminance);
+            if !y.is_finite() {
+                return None;
+            }
+            let scale = p.hsl_correction_saturation / 100.0;
+            c = [
+                y + (c[0] - y) * scale,
+                y + (c[1] - y) * scale,
+                y + (c[2] - y) * scale,
+            ];
+            if !all_finite(c) {
+                return None;
+            }
+        }
+        Some(c)
+    }
+
+    /// Full scalar Stage C local correction for a pixel without spatial
+    /// aggregation (`creative_sharpen`-style 1x1 mean = q).
+    fn correction_value(&self, pre: [f32; 3]) -> Option<[f32; 3]> {
+        let q = self.correction_pre_sharpen(pre)?;
+        self.correction_after_sharpen(q, q)
+    }
+
+    /// Vignette multiplier applied to one RGB triple at `(column, row)`.
+    /// `vignette_amount == 0` is an exact skip; `None` means a non-finite
+    /// intermediate and the caller restores the original pixel bits.
+    fn apply_vignette(
+        &self,
+        rgb: [f32; 3],
+        column: usize,
+        row: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<[f32; 3]> {
+        let p = &self.parameters;
+        if p.vignette_amount == 0.0 {
+            return Some(rgb);
+        }
+        let multiplier = vignette_multiplier(p, column, row, width, height)?;
+        let out = [
+            rgb[0] * multiplier,
+            rgb[1] * multiplier,
+            rgb[2] * multiplier,
+        ];
+        all_finite(out).then_some(out)
+    }
+
+    /// Effective mask after clamping to `[0,1]` and the optional inversion.
+    fn effective_mask(&self, raw: f32) -> f32 {
+        let clamped = raw.clamp(0.0, 1.0);
+        if self.parameters.hsl_invert_mask {
+            1.0 - clamped
+        } else {
+            clamped
+        }
+    }
+
+    /// Applies Stage C to one `pre` RGB triple with no Stage C spatial
+    /// aggregation (the scalar point-only path, where refine is zero and the
+    /// local sharpen mean equals `q`). Returns `None` when any intermediate is
+    /// non-finite.
+    fn apply_stage_c_scalar(
+        &self,
+        pre: [f32; 3],
+        column: usize,
+        row: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<[f32; 3]> {
+        let p = &self.parameters;
+        if p.hsl_show_mask {
+            let raw = hsl_key_mask_value(p, pre);
+            let mask = self.effective_mask(raw);
+            return Some([mask, mask, mask]);
+        }
+        let mut x = pre;
+        if self.correction_is_active() {
+            let mask = if self.mask_is_needed() {
+                self.effective_mask(hsl_key_mask_value(p, pre))
+            } else {
+                1.0
+            };
+            if mask != 0.0 {
+                let corrected = self.correction_value(pre)?;
+                x = if mask == 1.0 {
+                    corrected
+                } else {
+                    let mixed = [
+                        pre[0] + mask * (corrected[0] - pre[0]),
+                        pre[1] + mask * (corrected[1] - pre[1]),
+                        pre[2] + mask * (corrected[2] - pre[2]),
+                    ];
+                    if !all_finite(mixed) {
+                        return None;
+                    }
+                    mixed
+                };
+            }
+        }
+        self.apply_vignette(x, column, row, width, height)
+    }
+
+    /// Applies Stage B and scalar Stage C to one RGB triple at an explicit
+    /// pixel coordinate. `None` means the caller restores the original bits.
+    fn apply_rgb_at(
+        &self,
+        rgb: [f32; 3],
+        column: usize,
+        row: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<[f32; 3]> {
+        if self.is_identity() {
+            return Some(rgb);
+        }
+        let pre = self.apply_before_sharpen(rgb).and_then(|value| {
+            // A 1x1 window has mean == pre, so creative sharpen is the identity
+            // on this scalar entry; the spatial pass uses the real 3x3 mean.
+            self.apply_after_sharpen(value, value)
+        })?;
+        let x = self.apply_stage_c_scalar(pre, column, row, width, height)?;
+        all_finite(x).then_some(x)
+    }
+
     /// Applies this grade to one working-space RGB triple, treating it as a
     /// 1x1 frame.
     ///
     /// The identity, every non-finite triple and every triple whose stage
     /// intermediate overflows returns the input bits unchanged. A 1x1 frame has
-    /// no neighbours, so `creative_sharpen` has `mean == x` and is the
-    /// identity on this entry point; use [`Self::apply_frame`],
+    /// no neighbours, so creative sharpen and HSL local sharpen have `mean ==
+    /// q` and are the identity on this entry point; use [`Self::apply_frame`],
     /// [`lumetri_color_frame_f32`] or the controlled helper for the real 3x3
-    /// spatial pass. Alpha is not part of this entry point; see
+    /// spatial passes. Alpha is not part of this entry point; see
     /// [`Self::apply_pixel`] for the straight-alpha eligibility gate.
     #[must_use]
     pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
-        if self.is_identity() || !all_finite(rgb) {
+        if !all_finite(rgb) {
             return rgb;
         }
-        let Some(pre) = self.apply_before_sharpen(rgb) else {
-            return rgb;
-        };
-        match self.apply_after_sharpen(pre, pre) {
+        match self.apply_rgb_at(rgb, 0, 0, 1, 1) {
             Some(out) if all_finite(out) => out,
             _ => rgb,
         }
@@ -1407,8 +2114,8 @@ impl LumetriColorGrade {
     /// A pixel participates iff `alpha > 0` and all four channels are finite;
     /// every other pixel is returned bit-for-bit unchanged. Alpha is never
     /// written and no implicit clamp is applied. As with [`Self::apply_rgb`],
-    /// the 3x3 creative sharpen has no neighbours on a 1x1 frame and is the
-    /// identity there; multi-pixel frames run the real spatial pass through
+    /// the 3x3 spatial passes have no neighbours on a 1x1 frame and are the
+    /// identity there; multi-pixel frames run the real spatial passes through
     /// [`Self::apply_frame`], [`lumetri_color_frame_f32`] or the controlled
     /// helper.
     #[must_use]
@@ -1416,11 +2123,11 @@ impl LumetriColorGrade {
         if !pixel_is_eligible(&pixel) {
             return pixel;
         }
-        let rgb = self.apply_rgb([pixel[0], pixel[1], pixel[2]]);
-        if !all_finite(rgb) {
-            return pixel;
+        let rgb = [pixel[0], pixel[1], pixel[2]];
+        match self.apply_rgb_at(rgb, 0, 0, 1, 1) {
+            Some(out) if all_finite(out) => [out[0], out[1], out[2], pixel[3]],
+            _ => pixel,
         }
-        [rgb[0], rgb[1], rgb[2], pixel[3]]
     }
 
     /// Applies the grade in place to a dense straight RGBA slice interpreted as
@@ -1436,13 +2143,13 @@ impl LumetriColorGrade {
 }
 
 impl Default for LumetriColorGrade {
-    /// The documented Stage A+B defaults compiled for the default working space.
+    /// The documented Stage A+B+C defaults compiled for the default working space.
     fn default() -> Self {
         Self::new(
             LumetriColorParameters::default(),
             WorkingColorSpace::LinearRec709,
         )
-        .expect("the documented Lumetri Color Stage A+B defaults are in range")
+        .expect("the documented Lumetri Color Stage A+B+C defaults are in range")
     }
 }
 
@@ -1454,14 +2161,17 @@ fn lumetri_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
 }
 
 /// Classifies the stored bag of a Lumetri Color node as the exact 13-key Stage
-/// A prefix, the complete 20-key Stage A+B bag, or a fail-closed diagnostic.
+/// A prefix, the complete 20-key Stage A+B bag, the complete 36-key Stage
+/// A+B+C bag, or a fail-closed diagnostic.
 ///
 /// The classification is definition-stable and placement-independent. A 13-key
-/// Stage A bag is accepted as-is with its Stage B tail neutral; it is never
-/// rewritten or back-filled. Any 14..=19-key partial bag, mixed/stale/extra
-/// key, duplicate identity or missing Stage A key is rejected; the diagnostic
-/// lists all missing keys (so partial bags name the missing Stage B keys), any
-/// unexpected keys and any Stage B controls present.
+/// Stage A bag is accepted as-is with its Stage B and C tails neutral; a 20-key
+/// Stage A+B bag is accepted with its Stage C tail neutral; neither is ever
+/// rewritten or back-filled. Any 14..=19-key partial bag, any 21..=35-key
+/// partial bag, mixed/stale/extra key, duplicate identity or missing Stage A
+/// key is rejected; the diagnostic lists all missing keys (so partial bags name
+/// the missing Stage B/C keys), any unexpected keys and any Stage B/C controls
+/// present.
 ///
 /// # Errors
 ///
@@ -1491,6 +2201,7 @@ pub fn lumetri_color_dialect(effect: &EffectNode) -> Result<LumetriColorDialect,
     }
     let stage_a_ids = LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.map(lumetri_color_parameter_id);
     let stage_b_ids = LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.map(lumetri_color_parameter_id);
+    let stage_c_ids = LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.map(lumetri_color_parameter_id);
     let missing_a = stage_a_ids
         .iter()
         .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
@@ -1501,9 +2212,19 @@ pub fn lumetri_color_dialect(effect: &EffectNode) -> Result<LumetriColorDialect,
         .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
         .map(|id| id.as_str().to_owned())
         .collect::<Vec<_>>();
+    let missing_c = stage_c_ids
+        .iter()
+        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
     let mut present_b = stored
         .iter()
         .filter(|stored_id| stage_b_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut present_c = stored
+        .iter()
+        .filter(|stored_id| stage_c_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
         .map(|id| id.as_str().to_owned())
         .collect::<Vec<_>>();
     let mut unexpected = stored
@@ -1511,31 +2232,50 @@ pub fn lumetri_color_dialect(effect: &EffectNode) -> Result<LumetriColorDialect,
         .filter(|stored_id| {
             !stage_a_ids.iter().any(|stage_a| stage_a.as_str() == stored_id.as_str())
                 && !stage_b_ids.iter().any(|stage_b| stage_b.as_str() == stored_id.as_str())
+                && !stage_c_ids.iter().any(|stage_c| stage_c.as_str() == stored_id.as_str())
         })
         .map(|id| id.as_str().to_owned())
         .collect::<Vec<_>>();
-    let mut missing = missing_a.iter().chain(missing_b.iter()).cloned().collect::<Vec<_>>();
+    let mut missing = missing_a
+        .iter()
+        .chain(missing_b.iter())
+        .chain(missing_c.iter())
+        .cloned()
+        .collect::<Vec<_>>();
     missing.sort_unstable();
     unexpected.sort_unstable();
     present_b.sort_unstable();
+    present_c.sort_unstable();
     let has_all_a = missing_a.is_empty();
-    let complete_bag_a = has_all_a
-        && stored
-            .iter()
-            .all(|id| stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str()));
-    let complete_bag_b = has_all_a && missing_b.is_empty() && unexpected.is_empty();
-    if complete_bag_b {
+    let has_all_b = missing_b.is_empty();
+    let has_all_c = missing_c.is_empty();
+    let only_a = stored
+        .iter()
+        .all(|id| stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str()));
+    let only_ab = stored.iter().all(|id| {
+        stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str())
+            || stage_b_ids.iter().any(|stage_b| stage_b.as_str() == id.as_str())
+    });
+    if has_all_a && has_all_b && has_all_c && unexpected.is_empty() {
+        return Ok(LumetriColorDialect::StageC);
+    }
+    if has_all_a && has_all_b && only_ab {
         return Ok(LumetriColorDialect::StageB);
     }
-    if complete_bag_a {
+    if has_all_a && only_a {
         return Ok(LumetriColorDialect::StageA);
     }
     Err(format!(
-        "Lumetri Color bag must carry exactly the 13 Stage-A controls or the complete 20-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}{}",
+        "Lumetri Color bag must carry exactly the 13 Stage-A controls, the complete 20-key Stage-A+B bag or the complete 36-key Stage-A+B+C bag; missing: {missing:?}; unexpected: {unexpected:?}{}{}",
         if present_b.is_empty() {
             String::new()
         } else {
             format!("; Stage-B controls present: {present_b:?}")
+        },
+        if present_c.is_empty() {
+            String::new()
+        } else {
+            format!("; Stage-C controls present: {present_c:?}")
         }
     ))
 }
@@ -1543,10 +2283,13 @@ pub fn lumetri_color_dialect(effect: &EffectNode) -> Result<LumetriColorDialect,
 /// Evaluates a Lumetri Color node at `time` and validates all accepted controls
 /// for `working_color_space`.
 ///
-/// A 13-key Stage A bag reads its thirteen controls and leaves the seven Stage
-/// B fields at their documented neutral defaults. A complete 20-key Stage A+B
-/// bag also reads the Look menu, intensity, faded film, creative sharpen,
-/// vibrance, creative saturation and tint balance. Every stored control is read
+/// A 13-key Stage A bag reads its thirteen controls and leaves the Stage B and
+/// Stage C fields at their documented neutral defaults. A complete 20-key Stage
+/// A+B bag also reads the Look menu, intensity, faded film, creative sharpen,
+/// vibrance, creative saturation and tint balance, leaving Stage C at neutral
+/// defaults. A complete 36-key Stage A+B+C bag reads all of the above plus the
+/// three HSL anchor Colors, Show/Invert Mask, denoise, blur, the five correction
+/// controls and amount/midpoint/roundness/feather. Every stored control is read
 /// at the exact authored time and validated in schema order: missing, extra,
 /// duplicate, wrong-type, non-finite, out-of-range and unknown Look keys fail
 /// closed with the parameter named. No value is defaulted into the bag,
@@ -1585,14 +2328,17 @@ pub fn lumetri_color_grade_from_node(
             _ => Err(LumetriColorError::WrongType { parameter }),
         }
     };
+    let color_value = |parameter: &'static str| -> Result<[f32; 4], LumetriColorError> {
+        match value(parameter)? {
+            PropertyValue::Color(color) => Ok([color.r, color.g, color.b, color.a]),
+            _ => Err(LumetriColorError::WrongType { parameter }),
+        }
+    };
     // Read every control in exact schema order so a bag with several failures
     // always names the first failing parameter of the workbook order.
     let high_dynamic_range = boolean("high_dynamic_range")?;
     let basic_hdr_white = number("basic_hdr_white")?;
-    let white_balance = match value("white_balance")? {
-        PropertyValue::Color(color) => [color.r, color.g, color.b, color.a],
-        _ => return Err(LumetriColorError::WrongType { parameter: "white_balance" }),
-    };
+    let white_balance = color_value("white_balance")?;
     let temperature = number("temperature")?;
     let tint = number("tint")?;
     let basic_saturation = number("basic_saturation")?;
@@ -1619,7 +2365,7 @@ pub fn lumetri_color_grade_from_node(
         hdr_specular,
         ..LumetriColorParameters::documented_defaults()
     };
-    if dialect == LumetriColorDialect::StageB {
+    if dialect != LumetriColorDialect::StageA {
         parameters.look = match value("look")? {
             PropertyValue::Enum(key) => LumetriColorLook::from_key(&key)
                 .ok_or(LumetriColorError::InvalidOption { parameter: "look", value: key })?,
@@ -1632,13 +2378,31 @@ pub fn lumetri_color_grade_from_node(
         parameters.creative_saturation = number("creative_saturation")?;
         parameters.tint_balance = number("tint_balance")?;
     }
+    if dialect == LumetriColorDialect::StageC {
+        parameters.hsl_set_color = color_value("hsl_set_color")?;
+        parameters.hsl_add_color = color_value("hsl_add_color")?;
+        parameters.hsl_remove_color = color_value("hsl_remove_color")?;
+        parameters.hsl_show_mask = boolean("hsl_show_mask")?;
+        parameters.hsl_invert_mask = boolean("hsl_invert_mask")?;
+        parameters.hsl_denoise = number("hsl_denoise")?;
+        parameters.hsl_blur = number("hsl_blur")?;
+        parameters.hsl_correction_temperature = number("hsl_correction_temperature")?;
+        parameters.hsl_correction_tint = number("hsl_correction_tint")?;
+        parameters.hsl_correction_contrast = number("hsl_correction_contrast")?;
+        parameters.hsl_correction_sharpen = number("hsl_correction_sharpen")?;
+        parameters.hsl_correction_saturation = number("hsl_correction_saturation")?;
+        parameters.vignette_amount = number("vignette_amount")?;
+        parameters.vignette_midpoint = number("vignette_midpoint")?;
+        parameters.vignette_roundness = number("vignette_roundness")?;
+        parameters.vignette_feather = number("vignette_feather")?;
+    }
     LumetriColorGrade::new(parameters, working_color_space)
 }
 
 /// Keeps Lumetri Color authoring errors parameter-named when the generic
 /// property-schema gate rejects an out-of-range, non-finite, wrong-type or
-/// invalid-option value first. Valid Stage A or Stage A+B bags return `None`
-/// and keep the generic schema message.
+/// invalid-option value first. Valid Stage A, Stage A+B or Stage A+B+C bags
+/// return `None` and keep the generic schema message.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::LumetriColor {
         return None;
@@ -1652,13 +2416,13 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
 /// straight working-space RGBA Float32 pixels.
 ///
 /// This is an independent reference entry; the production CPU path uses the
-/// same controlled helper. Point-only grades run the scalar per-pixel pipeline;
-/// a non-zero `creative_sharpen` runs the 3x3 eligible-neighbour unsharp pass
-/// with one RGBA-f32-equivalent scratch buffer. The helper returns `true` when
-/// the dimensions are non-zero and match the pixel buffer exactly (including
-/// for the exact identity, which writes nothing); zero dimensions, a
-/// width/height overflow or a buffer-length mismatch return `false` without
-/// writing anything.
+/// same controlled helper. Point-only grades run the scalar per-pixel pipeline
+/// with no scratch. The spatial path (`creative_sharpen`, effective HSL refine,
+/// or local sharpen) uses bounded scratch that peaks at two RGBA-f32 frame
+/// equivalents. The helper returns `true` when the dimensions are non-zero and
+/// match the pixel buffer exactly (including for the exact identity, which
+/// writes nothing); zero dimensions, a width/height overflow or a buffer-length
+/// mismatch return `false` without writing anything.
 pub fn lumetri_color_frame_f32(
     pixels: &mut [[f32; 4]],
     width: usize,
@@ -1685,16 +2449,17 @@ pub fn lumetri_color_frame_f32(
 ///
 /// The checkpoint cadence is fixed and deterministic:
 ///
-/// - point-only grades (including every Stage A-only grade, every Stage B
-///   point-only grade and any grade with `creative_sharpen == 0`): polled at
-///   entry, once before each 4096-pixel output chunk and once at the end; the
-///   kernel allocates no scratch.
-/// - grades with a non-zero `creative_sharpen`: polled at entry, once before
-///   each 4096-pixel chunk of the pre-sharpen scratch-fill pass, once before
-///   each 4096-pixel chunk of the output pass and once at the end. That path
-///   allocates one RGBA-f32-equivalent scratch vector (pre-sharpen RGB plus a
-///   0/1/-1 ineligible/success/failure flag), within the declared two-frame
-///   ceiling.
+/// - point-only grades (no `creative_sharpen`, and no effective Stage C spatial
+///   refine/local sharpen): polled at entry, once before each 4096-pixel output
+///   chunk and once at the end; the kernel allocates no scratch.
+/// - spatial grades: polled at entry, once before each 4096-pixel chunk of
+///   every scratch pass, once before each 4096-pixel chunk of the final output
+///   pass and once at the end. Pass order is fixed: Stage B pre-sharpen scratch
+///   (when `creative_sharpen != 0`), Stage B `pre` scratch (or its point-only
+///   fill), HSL raw mask, median denoise (when active), horizontal then vertical
+///   mask blur (when active), local-correction q scratch (when local sharpen is
+///   active), then the final output pass. A 5000-pixel frame with all-active
+///   controls therefore polls 18 times (entry + eight two-chunk passes + final).
 ///
 /// `width * height` must fit in `usize`, and `pixels` must hold at least
 /// `width * height` pixels; extras beyond that count are not read or written.
@@ -1726,94 +2491,430 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
         });
     }
     let frame = &mut pixels[..pixel_count];
-    if !grade.uses_spatial_sharpen() {
-        for chunk in frame.chunks_mut(CHECKPOINT_PIXELS) {
+
+    if !grade.uses_spatial_pass() {
+        for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
             checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
-            for pixel in chunk {
-                *pixel = grade.apply_pixel(*pixel);
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter_mut().enumerate() {
+                let index = start + offset;
+                let source = *pixel;
+                if !pixel_is_eligible(&source) {
+                    continue;
+                }
+                let rgb = [source[0], source[1], source[2]];
+                let column = index % width;
+                let row = index / width;
+                let Some(out) = grade.apply_rgb_at(rgb, column, row, width, height) else {
+                    continue;
+                };
+                if !all_finite(out) {
+                    continue;
+                }
+                *pixel = [out[0], out[1], out[2], source[3]];
             }
         }
         checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
         return Ok(());
     }
 
-    // Stage B spatial path. Pass 1 evaluates every eligible pixel up to (but
-    // not including) creative sharpen into row-major scratch. The fourth
-    // channel is a flag: 0 = ineligible (hidden RGB never enters a mean),
-    // 1 = eligible with a finite pre-sharpen intermediate, -1 = eligible whose
-    // earlier intermediate was non-finite (its original RGB contributes, and
-    // the pixel itself stays original).
-    let mut scratch = vec![[0.0_f32; 4]; pixel_count];
-    for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
-        let start = chunk_index * CHECKPOINT_PIXELS;
-        for (offset, pixel) in chunk.iter().enumerate() {
-            let index = start + offset;
-            let x0 = [pixel[0], pixel[1], pixel[2]];
-            if !pixel_is_eligible(pixel) {
-                scratch[index] = [0.0, 0.0, 0.0, 0.0];
-                continue;
-            }
-            match grade.apply_before_sharpen(x0) {
-                Some(pre) if all_finite(pre) => {
-                    scratch[index] = [pre[0], pre[1], pre[2], 1.0];
+    // ------------------------------------------------------------------
+    // Stage A+B: build the `pre` scratch (RGB + flag).
+    // Flag: 0 = ineligible, 1 = eligible with finite Stage A+B result,
+    // -1 = eligible whose earlier intermediate was non-finite (the pixel
+    // keeps its original bits; spatial passes treat its original RGB as the
+    // fallback value it would publish).
+    // ------------------------------------------------------------------
+    let mut pre = vec![[0.0_f32; 4]; pixel_count];
+    if grade.uses_spatial_sharpen() {
+        let mut before = vec![[0.0_f32; 4]; pixel_count];
+        for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter().enumerate() {
+                let index = start + offset;
+                if !pixel_is_eligible(pixel) {
+                    before[index] = [0.0, 0.0, 0.0, 0.0];
+                    continue;
                 }
-                _ => scratch[index] = [x0[0], x0[1], x0[2], -1.0],
+                let x0 = [pixel[0], pixel[1], pixel[2]];
+                match grade.apply_before_sharpen(x0) {
+                    Some(value) if all_finite(value) => {
+                        before[index] = [value[0], value[1], value[2], 1.0];
+                    }
+                    _ => before[index] = [x0[0], x0[1], x0[2], -1.0],
+                }
+            }
+        }
+        for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter().enumerate() {
+                let index = start + offset;
+                let center = before[index];
+                if center[3] == 0.0 {
+                    continue;
+                }
+                let x0 = [pixel[0], pixel[1], pixel[2]];
+                if center[3] != 1.0 {
+                    pre[index] = [x0[0], x0[1], x0[2], -1.0];
+                    continue;
+                }
+                let row = index / width;
+                let column = index % width;
+                let first_row = row.saturating_sub(1);
+                let last_row = (row + 1).min(height - 1);
+                let first_column = column.saturating_sub(1);
+                let last_column = (column + 1).min(width - 1);
+                let mut sum = [0.0_f32; 3];
+                let mut count = 0_u32;
+                for neighbour_row in first_row..=last_row {
+                    for neighbour_column in first_column..=last_column {
+                        let neighbour = before[neighbour_row * width + neighbour_column];
+                        if neighbour[3] == 0.0 {
+                            continue;
+                        }
+                        sum[0] += neighbour[0];
+                        sum[1] += neighbour[1];
+                        sum[2] += neighbour[2];
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    pre[index] = [x0[0], x0[1], x0[2], -1.0];
+                    continue;
+                }
+                let mean = [
+                    sum[0] / count as f32,
+                    sum[1] / count as f32,
+                    sum[2] / count as f32,
+                ];
+                let pre_rgb = [center[0], center[1], center[2]];
+                match grade.apply_after_sharpen(pre_rgb, mean) {
+                    Some(value) if all_finite(value) => {
+                        pre[index] = [value[0], value[1], value[2], 1.0];
+                    }
+                    _ => pre[index] = [x0[0], x0[1], x0[2], -1.0],
+                }
+            }
+        }
+    } else {
+        for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter().enumerate() {
+                let index = start + offset;
+                if !pixel_is_eligible(pixel) {
+                    continue;
+                }
+                let x0 = [pixel[0], pixel[1], pixel[2]];
+                let value = grade
+                    .apply_before_sharpen(x0)
+                    .and_then(|pre| grade.apply_after_sharpen(pre, pre));
+                match value {
+                    Some(value) if all_finite(value) => {
+                        pre[index] = [value[0], value[1], value[2], 1.0];
+                    }
+                    _ => pre[index] = [x0[0], x0[1], x0[2], -1.0],
+                }
             }
         }
     }
 
-    // Pass 2: in-bounds 3x3 equal-weight eligible mean in fixed row-major
-    // order, then sharpen + vibrance/saturation + tint balance. A pixel whose
-    // earlier intermediate, mean or later intermediate is non-finite keeps its
-    // original bits.
+    // ------------------------------------------------------------------
+    // Stage C mask: raw key mask -> median denoise -> box blur -> invert.
+    // When the mask has no consumer (correction neutral, Show Mask off), the
+    // effective mask stays 1.0 and no mask scratch is allocated.
+    // ------------------------------------------------------------------
+    let parameters = grade.parameters();
+    let mask_needed = grade.mask_is_needed();
+    let mut effective_mask = vec![1.0_f32; pixel_count];
+    if mask_needed {
+        let mut raw = vec![0.0_f32; pixel_count];
+        for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter().enumerate() {
+                let index = start + offset;
+                if pre[index][3] == 0.0 {
+                    continue;
+                }
+                let sample = if pre[index][3] == 1.0 {
+                    [pre[index][0], pre[index][1], pre[index][2]]
+                } else {
+                    // Stage B failed for this eligible pixel: its fallback RGB is
+                    // the original sample, which is what feeds the mask.
+                    [pixel[0], pixel[1], pixel[2]]
+                };
+                raw[index] = hsl_key_mask_value(parameters, sample);
+            }
+        }
+        let denoised: Vec<f32> = if parameters.hsl_denoise != 0.0 {
+            let mut out = vec![0.0_f32; pixel_count];
+            for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+                checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+                let start = chunk_index * CHECKPOINT_PIXELS;
+                for (offset, _pixel) in chunk.iter().enumerate() {
+                    let index = start + offset;
+                    if pre[index][3] == 0.0 {
+                        continue;
+                    }
+                    let row = index / width;
+                    let column = index % width;
+                    let first_row = row.saturating_sub(1);
+                    let last_row = (row + 1).min(height - 1);
+                    let first_column = column.saturating_sub(1);
+                    let last_column = (column + 1).min(width - 1);
+                    let mut values = Vec::with_capacity(9);
+                    for neighbour_row in first_row..=last_row {
+                        for neighbour_column in first_column..=last_column {
+                            let neighbour_index = neighbour_row * width + neighbour_column;
+                            if pre[neighbour_index][3] != 0.0 {
+                                values.push(raw[neighbour_index]);
+                            }
+                        }
+                    }
+                    if values.is_empty() {
+                        out[index] = raw[index];
+                        continue;
+                    }
+                    values.sort_unstable_by(|left, right| left.total_cmp(right));
+                    let length = values.len();
+                    let median = if length % 2 == 1 {
+                        values[length / 2]
+                    } else {
+                        0.5 * (values[length / 2 - 1] + values[length / 2])
+                    };
+                    out[index] =
+                        raw[index] + (parameters.hsl_denoise / 100.0) * (median - raw[index]);
+                }
+            }
+            out
+        } else {
+            raw
+        };
+        let blurred: Vec<f32> = if parameters.hsl_blur > 0.0 {
+            let radius = hsl_blur_radius(parameters.hsl_blur);
+            let mut horizontal = vec![0.0_f32; pixel_count];
+            for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+                checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+                let start = chunk_index * CHECKPOINT_PIXELS;
+                for (offset, _pixel) in chunk.iter().enumerate() {
+                    let index = start + offset;
+                    if pre[index][3] == 0.0 {
+                        continue;
+                    }
+                    let row = index / width;
+                    let column = index % width;
+                    let first_column = column.saturating_sub(radius);
+                    let last_column = (column + radius).min(width - 1);
+                    let mut sum = 0.0_f32;
+                    let mut count = 0_u32;
+                    for neighbour_column in first_column..=last_column {
+                        let neighbour_index = row * width + neighbour_column;
+                        if pre[neighbour_index][3] == 0.0 {
+                            continue;
+                        }
+                        sum += denoised[neighbour_index];
+                        count += 1;
+                    }
+                    horizontal[index] = if count == 0 {
+                        denoised[index]
+                    } else {
+                        sum / count as f32
+                    };
+                }
+            }
+            let mut out = vec![0.0_f32; pixel_count];
+            for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+                checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+                let start = chunk_index * CHECKPOINT_PIXELS;
+                for (offset, _pixel) in chunk.iter().enumerate() {
+                    let index = start + offset;
+                    if pre[index][3] == 0.0 {
+                        continue;
+                    }
+                    let row = index / width;
+                    let column = index % width;
+                    let first_row = row.saturating_sub(radius);
+                    let last_row = (row + radius).min(height - 1);
+                    let mut sum = 0.0_f32;
+                    let mut count = 0_u32;
+                    for neighbour_row in first_row..=last_row {
+                        let neighbour_index = neighbour_row * width + column;
+                        if pre[neighbour_index][3] == 0.0 {
+                            continue;
+                        }
+                        sum += horizontal[neighbour_index];
+                        count += 1;
+                    }
+                    out[index] = if count == 0 {
+                        denoised[index]
+                    } else {
+                        (sum / count as f32).clamp(0.0, 1.0)
+                    };
+                }
+            }
+            out
+        } else {
+            denoised.into_iter().map(|value| value.clamp(0.0, 1.0)).collect()
+        };
+        for (index, value) in effective_mask.iter_mut().enumerate() {
+            if pre[index][3] == 0.0 {
+                *value = 0.0;
+            } else {
+                *value = if parameters.hsl_invert_mask {
+                    1.0 - blurred[index]
+                } else {
+                    blurred[index]
+                };
+            }
+        }
+    }
+
+    // Show Mask is terminal: eligible pixels that reached Stage C publish the
+    // effective mask as gray RGB and skip local correction and vignette. A
+    // pixel whose Stage A/B intermediate was non-finite keeps its original bits.
+    if parameters.hsl_show_mask {
+        for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter_mut().enumerate() {
+                let index = start + offset;
+                if pre[index][3] != 1.0 {
+                    continue;
+                }
+                let mask = effective_mask[index];
+                let alpha = pixel[3];
+                *pixel = [mask, mask, mask, alpha];
+            }
+        }
+        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+        return Ok(());
+    }
+
+    let correction_active = grade.correction_is_active();
+    let local_sharpen_spatial = correction_active && parameters.hsl_correction_sharpen != 0.0;
+    // Local sharpen needs the neighbour q values. One three-plane RGB scratch
+    // plus a per-pixel state byte (0 ineligible, 1 finite q, 2 fallback to the
+    // original bits) keeps the peak at pre (4) + mask (1) + q (3) f32 planes.
+    let mut q_scratch: Option<(Vec<[f32; 3]>, Vec<u8>)> = None;
+    if local_sharpen_spatial {
+        let mut q = vec![[0.0_f32; 3]; pixel_count];
+        let mut state = vec![0_u8; pixel_count];
+        for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            let start = chunk_index * CHECKPOINT_PIXELS;
+            for (offset, pixel) in chunk.iter().enumerate() {
+                let index = start + offset;
+                let flag = pre[index][3];
+                if flag == 0.0 {
+                    continue;
+                }
+                if flag != 1.0 {
+                    // Stage B failed: this eligible pixel's fallback RGB is its
+                    // original RGB and that is its contribution to a mean.
+                    q[index] = [pixel[0], pixel[1], pixel[2]];
+                    state[index] = 2;
+                    continue;
+                }
+                let pre_rgb = [pre[index][0], pre[index][1], pre[index][2]];
+                match grade.correction_pre_sharpen(pre_rgb) {
+                    Some(value) if all_finite(value) => {
+                        q[index] = value;
+                        state[index] = 1;
+                    }
+                    _ => {
+                        q[index] = [pixel[0], pixel[1], pixel[2]];
+                        state[index] = 2;
+                    }
+                }
+            }
+        }
+        q_scratch = Some((q, state));
+    }
+
+    // Final output pass. The frame still holds the original pixels, so every
+    // fail-closed branch simply `continue`s and publishes the original bits.
     for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
         checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
         let start = chunk_index * CHECKPOINT_PIXELS;
         for (offset, pixel) in chunk.iter_mut().enumerate() {
             let index = start + offset;
-            let center = scratch[index];
-            if center[3] != 1.0 {
+            if pre[index][3] != 1.0 {
                 continue;
             }
-            let row = index / width;
-            let column = index % width;
-            let first_row = row.saturating_sub(1);
-            let last_row = (row + 1).min(height - 1);
-            let first_column = column.saturating_sub(1);
-            let last_column = (column + 1).min(width - 1);
-            let mut sum = [0.0_f32; 3];
-            let mut count = 0_u32;
-            for neighbour_row in first_row..=last_row {
-                for neighbour_column in first_column..=last_column {
-                    let neighbour = scratch[neighbour_row * width + neighbour_column];
-                    if neighbour[3] == 0.0 {
-                        continue;
+            let pre_rgb = [pre[index][0], pre[index][1], pre[index][2]];
+            let mask = effective_mask[index];
+            let mut x = pre_rgb;
+            if correction_active && mask != 0.0 {
+                let corrected: Option<[f32; 3]> = if let Some((q, state)) = &q_scratch {
+                    if state[index] != 1 {
+                        None
+                    } else {
+                        let q0 = q[index];
+                        let row = index / width;
+                        let column = index % width;
+                        let first_row = row.saturating_sub(1);
+                        let last_row = (row + 1).min(height - 1);
+                        let first_column = column.saturating_sub(1);
+                        let last_column = (column + 1).min(width - 1);
+                        let mut sum = [0.0_f32; 3];
+                        let mut count = 0_u32;
+                        for neighbour_row in first_row..=last_row {
+                            for neighbour_column in first_column..=last_column {
+                                let neighbour_index = neighbour_row * width + neighbour_column;
+                                if state[neighbour_index] == 0 {
+                                    continue;
+                                }
+                                let value = q[neighbour_index];
+                                sum[0] += value[0];
+                                sum[1] += value[1];
+                                sum[2] += value[2];
+                                count += 1;
+                            }
+                        }
+                        if count == 0 {
+                            None
+                        } else {
+                            let mean = [
+                                sum[0] / count as f32,
+                                sum[1] / count as f32,
+                                sum[2] / count as f32,
+                            ];
+                            grade.correction_after_sharpen(q0, mean)
+                        }
                     }
-                    sum[0] += neighbour[0];
-                    sum[1] += neighbour[1];
-                    sum[2] += neighbour[2];
-                    count += 1;
+                } else {
+                    grade.correction_value(pre_rgb)
+                };
+                match corrected {
+                    Some(value) if all_finite(value) => {
+                        if mask == 1.0 {
+                            x = value;
+                        } else {
+                            let mixed = [
+                                pre_rgb[0] + mask * (value[0] - pre_rgb[0]),
+                                pre_rgb[1] + mask * (value[1] - pre_rgb[1]),
+                                pre_rgb[2] + mask * (value[2] - pre_rgb[2]),
+                            ];
+                            if !all_finite(mixed) {
+                                continue;
+                            }
+                            x = mixed;
+                        }
+                    }
+                    _ => continue,
                 }
             }
-            if count == 0 {
+            let out = match grade.apply_vignette(x, index % width, index / width, width, height) {
+                Some(value) => value,
+                None => continue,
+            };
+            if !all_finite(out) {
                 continue;
             }
-            let mean = [
-                sum[0] / count as f32,
-                sum[1] / count as f32,
-                sum[2] / count as f32,
-            ];
-            let pre = [center[0], center[1], center[2]];
-            match grade.apply_after_sharpen(pre, mean) {
-                Some(out) if all_finite(out) => {
-                    let alpha = pixel[3];
-                    *pixel = [out[0], out[1], out[2], alpha];
-                }
-                _ => {
-                    // Keep the original pixel bits; pass 1 did not modify frame.
-                }
-            }
+            *pixel = [out[0], out[1], out[2], pixel[3]];
         }
     }
     checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
@@ -1868,6 +2969,22 @@ mod tests {
             vibrance: 25.0,
             creative_saturation: 120.0,
             tint_balance: 15.0,
+            hsl_set_color: [0.8, 0.1, 0.1, 1.0],
+            hsl_add_color: [0.1, 0.8, 0.1, 1.0],
+            hsl_remove_color: [0.1, 0.1, 0.8, 1.0],
+            hsl_show_mask: false,
+            hsl_invert_mask: false,
+            hsl_denoise: 30.0,
+            hsl_blur: 40.0,
+            hsl_correction_temperature: 15.0,
+            hsl_correction_tint: -10.0,
+            hsl_correction_contrast: 20.0,
+            hsl_correction_sharpen: 25.0,
+            hsl_correction_saturation: 115.0,
+            vignette_amount: -1.25,
+            vignette_midpoint: 45.0,
+            vignette_roundness: 20.0,
+            vignette_feather: 35.0,
         }
     }
 
@@ -1903,6 +3020,22 @@ mod tests {
         assert_eq!(defaults.vibrance, 0.0);
         assert_eq!(defaults.creative_saturation, 100.0);
         assert_eq!(defaults.tint_balance, 0.0);
+        assert_eq!(defaults.hsl_set_color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(defaults.hsl_add_color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(defaults.hsl_remove_color, [0.0, 0.0, 0.0, 1.0]);
+        assert!(!defaults.hsl_show_mask);
+        assert!(!defaults.hsl_invert_mask);
+        assert_eq!(defaults.hsl_denoise, 0.0);
+        assert_eq!(defaults.hsl_blur, 0.0);
+        assert_eq!(defaults.hsl_correction_temperature, 0.0);
+        assert_eq!(defaults.hsl_correction_tint, 0.0);
+        assert_eq!(defaults.hsl_correction_contrast, 0.0);
+        assert_eq!(defaults.hsl_correction_sharpen, 0.0);
+        assert_eq!(defaults.hsl_correction_saturation, 100.0);
+        assert_eq!(defaults.vignette_amount, 0.0);
+        assert_eq!(defaults.vignette_midpoint, 50.0);
+        assert_eq!(defaults.vignette_roundness, 0.0);
+        assert_eq!(defaults.vignette_feather, 50.0);
         let default_grade = LumetriColorGrade::default();
         assert_eq!(default_grade.parameters(), &defaults);
         assert_eq!(default_grade.working_color_space(), WS);
@@ -1917,23 +3050,28 @@ mod tests {
         assert_eq!(LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(LUMETRI_COLOR_PARAMETER_IDS.len(), 20);
+        assert_eq!(LUMETRI_COLOR_PARAMETER_IDS.len(), 36);
         assert_eq!(
             &LUMETRI_COLOR_PARAMETER_IDS[..13],
             &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
         );
         assert_eq!(
-            &LUMETRI_COLOR_PARAMETER_IDS[13..],
+            &LUMETRI_COLOR_PARAMETER_IDS[13..20],
             &LUMETRI_COLOR_STAGE_B_PARAMETER_IDS
+        );
+        assert_eq!(
+            &LUMETRI_COLOR_PARAMETER_IDS[20..],
+            &LUMETRI_COLOR_STAGE_C_PARAMETER_IDS
         );
         assert_eq!(LUMETRI_COLOR_DEFAULT_GRAY, 192.0 / 255.0);
         assert_eq!(LUMETRI_COLOR_PIVOT, 0.18);
         assert!(!default_grade.uses_spatial_sharpen());
+        assert!(!default_grade.uses_spatial_pass());
     }
 
     #[test]
     fn identity_truth_table_ignores_only_documented_inert_bits() {
-        let inert: [fn(&mut LumetriColorParameters); 10] = [
+        let inert: [fn(&mut LumetriColorParameters); 19] = [
             |p| p.high_dynamic_range = true,
             |p| p.basic_hdr_white = 1000.0,
             |p| {
@@ -1956,12 +3094,39 @@ mod tests {
                 p.look = LumetriColorLook::Monochrome;
                 p.look_intensity = -0.0;
             },
+            |p| p.hsl_set_color = [1.0, 0.0, 0.0, 1.0],
+            |p| p.hsl_add_color = [0.0, 1.0, 0.0, 1.0],
+            |p| p.hsl_remove_color = [0.0, 0.0, 1.0, 1.0],
+            |p| p.hsl_invert_mask = true,
+            |p| p.hsl_denoise = 100.0,
+            |p| p.hsl_blur = 1000.0,
+            |p| {
+                p.hsl_show_mask = false;
+                p.hsl_correction_temperature = 0.0;
+                p.hsl_correction_tint = 0.0;
+                p.hsl_correction_contrast = 0.0;
+                p.hsl_correction_sharpen = 0.0;
+                p.hsl_correction_saturation = 100.0;
+                p.vignette_amount = 0.0;
+                p.vignette_midpoint = 0.0;
+                p.vignette_roundness = -100.0;
+                p.vignette_feather = 0.0;
+            },
+            |p| {
+                p.hsl_set_color = [0.9, 0.2, 0.1, 0.5];
+                p.vignette_midpoint = 100.0;
+            },
+            |p| {
+                p.vignette_midpoint = 0.0;
+                p.vignette_roundness = 100.0;
+                p.vignette_feather = 0.0;
+            },
         ];
         for mutate in inert {
             let grade = grade(mutate);
             assert!(grade.is_identity(), "inert bit must stay identity");
         }
-        let active: [fn(&mut LumetriColorParameters); 20] = [
+        let active: [fn(&mut LumetriColorParameters); 28] = [
             |p| p.white_balance[0] = 0.9,
             |p| p.temperature = 0.1,
             |p| p.tint = -0.1,
@@ -1994,6 +3159,14 @@ mod tests {
                 p.look = LumetriColorLook::Monochrome;
                 p.look_intensity = 10.0;
             },
+            |p| p.hsl_show_mask = true,
+            |p| p.hsl_correction_temperature = 0.1,
+            |p| p.hsl_correction_tint = 0.1,
+            |p| p.hsl_correction_contrast = 0.1,
+            |p| p.hsl_correction_sharpen = 0.1,
+            |p| p.hsl_correction_saturation = 99.9,
+            |p| p.vignette_amount = 0.01,
+            |p| p.vignette_amount = -0.01,
         ];
         for mutate in active {
             assert!(
@@ -2165,6 +3338,150 @@ mod tests {
         assert_eq!(endpoint_grade.parameters().vibrance, -100.0);
         assert_eq!(endpoint_grade.parameters().creative_saturation, 300.0);
         assert_eq!(endpoint_grade.parameters().tint_balance, -150.0);
+
+        // Stage C validation uses the same schema-order, fail-closed contract:
+        // non-finite before range within each control, inclusive endpoints
+        // accepted.
+        let stage_c_nonfinite: [(&'static str, ParameterMutation); 11] = [
+            ("hsl_denoise", |p| p.hsl_denoise = f32::NAN),
+            ("hsl_blur", |p| p.hsl_blur = f32::INFINITY),
+            ("hsl_correction_temperature", |p| {
+                p.hsl_correction_temperature = f32::NEG_INFINITY
+            }),
+            ("hsl_correction_tint", |p| p.hsl_correction_tint = f32::NAN),
+            ("hsl_correction_contrast", |p| {
+                p.hsl_correction_contrast = f32::INFINITY
+            }),
+            ("hsl_correction_sharpen", |p| {
+                p.hsl_correction_sharpen = f32::NEG_INFINITY
+            }),
+            ("hsl_correction_saturation", |p| {
+                p.hsl_correction_saturation = f32::NAN
+            }),
+            ("vignette_amount", |p| p.vignette_amount = f32::INFINITY),
+            ("vignette_midpoint", |p| p.vignette_midpoint = f32::NAN),
+            ("vignette_roundness", |p| {
+                p.vignette_roundness = f32::NEG_INFINITY
+            }),
+            ("vignette_feather", |p| p.vignette_feather = f32::NAN),
+        ];
+        for (parameter, mutate) in stage_c_nonfinite {
+            assert_eq!(
+                LumetriColorGrade::new(parameters_with(mutate), WS),
+                Err(LumetriColorError::NonFinite { parameter })
+            );
+        }
+        let stage_c_out_of_range: [(&'static str, ParameterMutation); 22] = [
+            ("hsl_denoise", |p| p.hsl_denoise = -0.1),
+            ("hsl_denoise", |p| p.hsl_denoise = 100.1),
+            ("hsl_blur", |p| p.hsl_blur = -0.1),
+            ("hsl_blur", |p| p.hsl_blur = 1000.1),
+            ("hsl_correction_temperature", |p| {
+                p.hsl_correction_temperature = -300.1
+            }),
+            ("hsl_correction_temperature", |p| {
+                p.hsl_correction_temperature = 300.1
+            }),
+            ("hsl_correction_tint", |p| p.hsl_correction_tint = -300.1),
+            ("hsl_correction_tint", |p| p.hsl_correction_tint = 300.1),
+            ("hsl_correction_contrast", |p| {
+                p.hsl_correction_contrast = -150.1
+            }),
+            ("hsl_correction_contrast", |p| {
+                p.hsl_correction_contrast = 150.1
+            }),
+            ("hsl_correction_sharpen", |p| {
+                p.hsl_correction_sharpen = -100.1
+            }),
+            ("hsl_correction_sharpen", |p| {
+                p.hsl_correction_sharpen = 100.1
+            }),
+            ("hsl_correction_saturation", |p| {
+                p.hsl_correction_saturation = -0.1
+            }),
+            ("hsl_correction_saturation", |p| {
+                p.hsl_correction_saturation = 300.1
+            }),
+            ("vignette_amount", |p| p.vignette_amount = -5.01),
+            ("vignette_amount", |p| p.vignette_amount = 5.01),
+            ("vignette_midpoint", |p| p.vignette_midpoint = -0.1),
+            ("vignette_midpoint", |p| p.vignette_midpoint = 100.1),
+            ("vignette_roundness", |p| p.vignette_roundness = -100.1),
+            ("vignette_roundness", |p| p.vignette_roundness = 100.1),
+            ("vignette_feather", |p| p.vignette_feather = -0.1),
+            ("vignette_feather", |p| p.vignette_feather = 100.1),
+        ];
+        for (parameter, mutate) in stage_c_out_of_range {
+            assert_eq!(
+                LumetriColorGrade::new(parameters_with(mutate), WS),
+                Err(LumetriColorError::OutOfRange { parameter })
+            );
+        }
+        for parameter in ["hsl_set_color", "hsl_add_color", "hsl_remove_color"] {
+            for channel in 0..4 {
+                let mut nonfinite = parameters_with(|_| {});
+                get_color_mut(&mut nonfinite, parameter)[channel] = f32::NAN;
+                assert_eq!(
+                    LumetriColorGrade::new(nonfinite, WS),
+                    Err(LumetriColorError::NonFinite { parameter })
+                );
+                let mut out_of_range = parameters_with(|_| {});
+                get_color_mut(&mut out_of_range, parameter)[channel] = 1.1;
+                assert_eq!(
+                    LumetriColorGrade::new(out_of_range, WS),
+                    Err(LumetriColorError::OutOfRange { parameter })
+                );
+            }
+        }
+        let stage_c_order = parameters_with(|p| {
+            p.hsl_denoise = f32::NAN;
+            p.hsl_set_color[0] = f32::NAN;
+        });
+        assert_eq!(
+            LumetriColorGrade::new(stage_c_order, WS),
+            Err(LumetriColorError::NonFinite { parameter: "hsl_set_color" })
+        );
+        let stage_c_order_late = parameters_with(|p| {
+            p.vignette_amount = 10.0;
+            p.hsl_correction_saturation = -1.0;
+        });
+        assert_eq!(
+            LumetriColorGrade::new(stage_c_order_late, WS),
+            Err(LumetriColorError::OutOfRange { parameter: "hsl_correction_saturation" })
+        );
+        let stage_c_endpoint = parameters_with(|endpoint| {
+            endpoint.hsl_set_color = [0.0, 0.0, 0.0, 0.0];
+            endpoint.hsl_add_color = [1.0, 1.0, 1.0, 1.0];
+            endpoint.hsl_remove_color = [1.0, 0.0, 0.5, 0.5];
+            endpoint.hsl_denoise = LUMETRI_COLOR_MAX_HSL_DENOISE;
+            endpoint.hsl_blur = LUMETRI_COLOR_MAX_HSL_BLUR;
+            endpoint.hsl_correction_temperature = LUMETRI_COLOR_MIN_TEMPERATURE;
+            endpoint.hsl_correction_tint = LUMETRI_COLOR_MAX_TEMPERATURE;
+            endpoint.hsl_correction_contrast = LUMETRI_COLOR_MIN_TONE;
+            endpoint.hsl_correction_sharpen = LUMETRI_COLOR_MAX_CREATIVE_SHARPEN;
+            endpoint.hsl_correction_saturation = LUMETRI_COLOR_MAX_SATURATION;
+            endpoint.vignette_amount = LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT;
+            endpoint.vignette_midpoint = LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT;
+            endpoint.vignette_roundness = LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS;
+            endpoint.vignette_feather = LUMETRI_COLOR_MAX_VIGNETTE_FEATHER;
+        });
+        let stage_c_endpoint_grade = LumetriColorGrade::new(stage_c_endpoint, WS)
+            .expect("all Stage C inclusive endpoints must validate");
+        assert_eq!(stage_c_endpoint_grade.parameters().hsl_blur, 1000.0);
+        assert_eq!(stage_c_endpoint_grade.parameters().vignette_amount, -5.0);
+        assert_eq!(stage_c_endpoint_grade.parameters().vignette_feather, 100.0);
+    }
+
+    fn get_color_mut<'a>(
+        parameters: &'a mut LumetriColorParameters,
+        parameter: &str,
+    ) -> &'a mut [f32; 4] {
+        match parameter {
+            "hsl_set_color" => &mut parameters.hsl_set_color,
+            "hsl_add_color" => &mut parameters.hsl_add_color,
+            "hsl_remove_color" => &mut parameters.hsl_remove_color,
+            _ => panic!("unknown color parameter {parameter}"),
+        }
     }
 
     #[test]
@@ -2276,6 +3593,8 @@ mod tests {
         let point_only = grade(|p| p.creative_sharpen = 0.0);
         assert!(active.uses_spatial_sharpen());
         assert!(!point_only.uses_spatial_sharpen());
+        assert!(active.uses_spatial_pass());
+        assert!(!point_only.uses_spatial_pass());
         let pixels = vec![
             [0.8_f32, 0.2, 0.1, 1.0],
             [0.2, 0.4, 0.6, 0.0],
@@ -2400,8 +3719,9 @@ mod tests {
             Err(LumetriColorExecutionError::Checkpoint("chunk cancel"))
         );
         assert_eq!(calls, 3);
-        // A non-cancelled spatial run polls entry + two point chunks + two
-        // output chunks + final = six times and equals the frame helper.
+        // A non-cancelled all-active spatial run polls entry + eight two-chunk
+        // passes (B before, B pre, raw mask, median, blur h, blur v, q,
+        // output) + final = 18 times and equals the frame helper.
         let mut controlled = large.clone();
         let mut calls = 0usize;
         apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &active, &mut || {
@@ -2410,8 +3730,8 @@ mod tests {
         })
         .expect("non-cancelled run");
         assert_eq!(
-            calls, 6,
-            "spatial: entry + 2 scratch chunks + 2 output chunks + final"
+            calls, 18,
+            "all-active spatial: entry + 8 two-chunk passes + final"
         );
         let mut helper = large.clone();
         assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &active));
@@ -2470,8 +3790,8 @@ mod tests {
         let bytes = state_bytes(&base);
         assert_eq!(
             bytes.len(),
-            94,
-            "bool + look byte + 20 f32 words + 3 luminance words; no tag"
+            176,
+            "3 Bool bytes + look byte + 38 f32 words (28 floats + 3 Color RGB x 3 + 3 luminance); no tag"
         );
         assert_eq!(
             bytes[0], 1,
@@ -2481,6 +3801,21 @@ mod tests {
             bytes[57], 1,
             "Look WarmFilm is enum index 1 after the thirteen Stage A controls; the op writes tag 204 before this stream"
         );
+        // Stage C starts at byte 82 (after look + six Stage B floats): three
+        // Color RGB triples (36 bytes), Show/Invert Bool bytes, then the eleven
+        // floats in schema order.
+        let mut set_bits = Vec::new();
+        for channel in &base_parameters.hsl_set_color[..3] {
+            set_bits.extend_from_slice(&channel.to_bits().to_le_bytes());
+        }
+        assert_eq!(&bytes[82..94], set_bits.as_slice(), "set colour RGB bits");
+        assert_eq!(bytes[118], 0, "Show Mask Bool byte");
+        assert_eq!(bytes[119], 0, "Invert Mask Bool byte");
+        assert_eq!(
+            &bytes[120..124],
+            base_parameters.hsl_denoise.to_bits().to_le_bytes().as_slice(),
+            "denoise starts the Stage C float words"
+        );
         let mut op_hasher = Recording::default();
         EffectRenderOp::LumetriColor { grade: base }.hash_signature(&mut op_hasher);
         assert_eq!(op_hasher.bytes[0], 204);
@@ -2489,6 +3824,9 @@ mod tests {
         // Stored Color alpha is ignored by the hash streams and fingerprint.
         let mut alpha_parameters = base_parameters;
         alpha_parameters.white_balance[3] = 0.25;
+        alpha_parameters.hsl_set_color[3] = 0.25;
+        alpha_parameters.hsl_add_color[3] = 0.25;
+        alpha_parameters.hsl_remove_color[3] = 0.25;
         let alpha = LumetriColorGrade::new(alpha_parameters, WS).expect("alpha grade");
         assert_ne!(alpha, base);
         assert_eq!(state_bytes(&alpha), bytes);
@@ -2503,9 +3841,10 @@ mod tests {
             base.semantic_fingerprint()
         );
 
-        // Changing any one of the twenty controls changes the hash state and
-        // the fingerprint (white_balance is exercised through RGB, alpha is not).
-        let variants: [fn(&mut LumetriColorParameters); 22] = [
+        // Changing any one of the thirty-six controls changes the hash state and
+        // the fingerprint (the four Colors are exercised through RGB, alpha is
+        // not; inert fields still hash).
+        let variants: [fn(&mut LumetriColorParameters); 44] = [
             |p| p.high_dynamic_range = false,
             |p| p.basic_hdr_white = 350.0,
             |p| p.white_balance[0] = 0.8,
@@ -2528,6 +3867,28 @@ mod tests {
             |p| p.vibrance = 10.0,
             |p| p.creative_saturation = 90.0,
             |p| p.tint_balance = 30.0,
+            |p| p.hsl_set_color[0] = 0.7,
+            |p| p.hsl_set_color[1] = 0.2,
+            |p| p.hsl_set_color[2] = 0.2,
+            |p| p.hsl_add_color[0] = 0.2,
+            |p| p.hsl_add_color[1] = 0.7,
+            |p| p.hsl_add_color[2] = 0.2,
+            |p| p.hsl_remove_color[0] = 0.2,
+            |p| p.hsl_remove_color[1] = 0.2,
+            |p| p.hsl_remove_color[2] = 0.7,
+            |p| p.hsl_show_mask = true,
+            |p| p.hsl_invert_mask = true,
+            |p| p.hsl_denoise = 15.0,
+            |p| p.hsl_blur = 60.0,
+            |p| p.hsl_correction_temperature = 20.0,
+            |p| p.hsl_correction_tint = -5.0,
+            |p| p.hsl_correction_contrast = 30.0,
+            |p| p.hsl_correction_sharpen = 35.0,
+            |p| p.hsl_correction_saturation = 105.0,
+            |p| p.vignette_amount = -0.5,
+            |p| p.vignette_midpoint = 55.0,
+            |p| p.vignette_roundness = 10.0,
+            |p| p.vignette_feather = 45.0,
         ];
         for mutate in variants {
             let mut parameters = base_parameters;
@@ -2586,6 +3947,12 @@ mod tests {
             p.temperature = 0.0;
             p.look_intensity = 0.0;
             p.creative_saturation = 0.0;
+            p.hsl_set_color = [0.0; 4];
+            p.hsl_add_color = [0.0; 4];
+            p.hsl_remove_color = [0.0; 4];
+            p.hsl_correction_saturation = 0.0;
+            p.vignette_midpoint = 0.0;
+            p.vignette_feather = 0.0;
         });
         let mut negative = positive;
         negative.white_balance = [-0.0; 4];
@@ -2596,6 +3963,20 @@ mod tests {
         negative.vibrance = -0.0;
         negative.creative_saturation = -0.0;
         negative.tint_balance = -0.0;
+        negative.hsl_set_color = [-0.0; 4];
+        negative.hsl_add_color = [-0.0; 4];
+        negative.hsl_remove_color = [-0.0; 4];
+        negative.hsl_denoise = -0.0;
+        negative.hsl_blur = -0.0;
+        negative.hsl_correction_temperature = -0.0;
+        negative.hsl_correction_tint = -0.0;
+        negative.hsl_correction_contrast = -0.0;
+        negative.hsl_correction_sharpen = -0.0;
+        negative.hsl_correction_saturation = -0.0;
+        negative.vignette_amount = -0.0;
+        negative.vignette_midpoint = -0.0;
+        negative.vignette_roundness = -0.0;
+        negative.vignette_feather = -0.0;
         assert!(negative.look_intensity.is_sign_negative());
         assert!(negative.tint_balance.is_sign_negative());
         let positive_grade = LumetriColorGrade::new(positive, WS).expect("positive zero");
@@ -2613,8 +3994,26 @@ mod tests {
             positive_grade.parameters().vibrance,
             positive_grade.parameters().creative_saturation,
             positive_grade.parameters().tint_balance,
+            positive_grade.parameters().hsl_denoise,
+            positive_grade.parameters().hsl_blur,
+            positive_grade.parameters().hsl_correction_temperature,
+            positive_grade.parameters().hsl_correction_tint,
+            positive_grade.parameters().hsl_correction_contrast,
+            positive_grade.parameters().hsl_correction_sharpen,
+            positive_grade.parameters().hsl_correction_saturation,
+            positive_grade.parameters().vignette_amount,
+            positive_grade.parameters().vignette_midpoint,
+            positive_grade.parameters().vignette_roundness,
+            positive_grade.parameters().vignette_feather,
         ] {
             assert_eq!(value.to_bits(), 0.0_f32.to_bits());
+        }
+        for color in [
+            positive_grade.parameters().hsl_set_color,
+            positive_grade.parameters().hsl_add_color,
+            positive_grade.parameters().hsl_remove_color,
+        ] {
+            assert!(color.iter().all(|value| value.to_bits() == 0.0_f32.to_bits()));
         }
     }
 
@@ -2804,6 +4203,182 @@ mod tests {
             overflow_out[1][0] < 0.0,
             "the huge fallback neighbour must pull the sharpened centre negative: {:?}",
             overflow_out[1]
+        );
+    }
+
+    #[test]
+    fn hsl_key_similarity_uses_fixed_tolerance_windows_and_special_cases() {
+        let red = [1.0_f32, 0.0, 0.0];
+        assert_eq!(hsl_key_similarity(red, red), 1.0);
+        assert_eq!(hsl_key_similarity([0.0, 1.0, 0.0], red), 0.0);
+        assert_eq!(hsl_key_similarity([0.0, 0.0, 1.0], red), 0.0);
+        assert_eq!(hsl_key_similarity([0.5, 0.5, 0.5], red), 0.0);
+        // Near hue inside the 0.04-turn full-match window: [1,0.05,0] has hue
+        // 0.05/6 = 0.0083 turns.
+        let near_red = [1.0_f32, 0.05, 0.0];
+        assert!(hsl_key_similarity(near_red, red) > 0.99);
+        // Wrapped hue: [1,0,0.3] has hue 0.95 turns, distance 0.05 to red, just
+        // inside the 0.04..0.10 transition, so similarity is partial.
+        let wrapped = hsl_key_similarity([1.0, 0.0, 0.3], red);
+        assert!(
+            wrapped > 0.9 && wrapped < 1.0,
+            "wrapped hue distance must stay short: {wrapped}"
+        );
+        // A hue 1/6 turn away (magenta vs blue) is fully outside the window.
+        assert_eq!(hsl_key_similarity([0.5, 0.0, 0.5], [0.0, 0.0, 1.0]), 0.0);
+        // Neutral anchors use lightness only; neutral samples never match a
+        // chromatic anchor (checked above).
+        let gray = [0.5, 0.5, 0.5];
+        assert_eq!(hsl_key_similarity([0.5, 0.5, 0.5], gray), 1.0);
+        assert_eq!(hsl_key_similarity([1.0, 1.0, 1.0], gray), 0.0);
+        assert_eq!(hsl_key_similarity([0.0, 0.0, 0.0], gray), 0.0);
+        let partial = hsl_key_similarity([0.72, 0.72, 0.72], gray);
+        assert!(
+            partial > 0.0 && partial < 1.0,
+            "lightness window partial: {partial}"
+        );
+        // hsl_triplet clamps extended samples before deriving standard HSL.
+        assert_eq!(hsl_triplet([1.5, -0.2, 0.0]), hsl_triplet([1.0, 0.0, 0.0]));
+        // Anchors are active iff any RGB channel is positive; RGB alpha is
+        // irrelevant, and the all-black default is inactive.
+        assert!(!hsl_anchor_is_active([0.0, 0.0, 0.0, 1.0]));
+        assert!(hsl_anchor_is_active([0.0, 0.0, 0.001, 0.0]));
+        assert!(!hsl_anchor_is_active([0.0, 0.0, 0.0, 0.9]));
+    }
+
+    #[test]
+    fn hsl_blur_radius_maps_amounts_to_one_through_fifty_pixels() {
+        assert_eq!(hsl_blur_radius(0.1), 1);
+        assert_eq!(hsl_blur_radius(20.0), 1);
+        assert_eq!(hsl_blur_radius(20.1), 2);
+        assert_eq!(hsl_blur_radius(40.0), 2);
+        assert_eq!(hsl_blur_radius(980.0), 49);
+        assert_eq!(hsl_blur_radius(1000.0), 50);
+        assert_eq!(hsl_blur_radius(5000.0), 50, "radius clamps at 50");
+    }
+
+    #[test]
+    fn vignette_multiplier_matches_coordinates_roundness_and_feather() {
+        let params =
+            |amount: f32, midpoint: f32, roundness: f32, feather: f32| LumetriColorParameters {
+                vignette_amount: amount,
+                vignette_midpoint: midpoint,
+                vignette_roundness: roundness,
+                vignette_feather: feather,
+                ..LumetriColorParameters::default()
+            };
+        let vmult = |amount: f32,
+                     midpoint: f32,
+                     roundness: f32,
+                     feather: f32,
+                     column: usize,
+                     row: usize,
+                     width: usize,
+                     height: usize| {
+            vignette_multiplier(
+                &params(amount, midpoint, roundness, feather),
+                column,
+                row,
+                width,
+                height,
+            )
+        };
+        // Frame centre (u = v = 0 -> d = 0): default midpoint/feather gives 1.
+        assert_eq!(
+            vmult(2.0, 50.0, 0.0, 50.0, 1, 1, 3, 3).expect("centre multiplier"),
+            1.0
+        );
+        // Midpoint 0 keeps d = 0 >= r0, so the centre is fully vignetted.
+        assert!(
+            (vmult(2.0, 0.0, 0.0, 0.0, 1, 1, 3, 3).expect("centre") - 2.0_f32.powf(1.0)).abs()
+                <= 1.0e-6
+        );
+        // 3x3 corner: u = v = 1, d = 1, hard edge -> exp2(0.5*amount).
+        assert!(
+            (vmult(1.0, 50.0, 0.0, 0.0, 0, 0, 3, 3).expect("corner") - 2.0_f32.powf(0.5)).abs()
+                <= 1.0e-6
+        );
+        // Row edge u = 6.5/7*2-1 = 0.857, v = 0: r_r = 0.857, r_c = 0.606.
+        // Midpoint 70 / feather 0 / amount -2: roundness -100 reaches d = 0.857
+        // (full, gain 0.5), +100 uses d = 0.606 < 0.7 (none, multiplier 1).
+        assert!((vmult(-2.0, 70.0, -100.0, 0.0, 6, 0, 7, 1).unwrap() - 0.5).abs() <= 1.0e-6);
+        assert_eq!(vmult(-2.0, 70.0, 100.0, 0.0, 6, 0, 7, 1), Some(1.0));
+        // Feather 100 at midpoint 60: d=0.606 sits inside the soft ramp.
+        let soft = vmult(-2.0, 60.0, 0.0, 100.0, 6, 0, 7, 1).unwrap();
+        assert!(
+            soft > 0.5 && soft < 1.0,
+            "soft feather partial multiplier: {soft}"
+        );
+        // Feather 0 at the same point: d=0.606 >= r0=0.6 -> full gain.
+        assert!((vmult(-2.0, 60.0, 0.0, 0.0, 6, 0, 7, 1).unwrap() - 0.5).abs() <= 1.0e-6);
+        // Amount zero is the caller's exact skip; the helper itself has no
+        // special case and still returns a finite multiplier at the centre.
+        assert!(vmult(0.0, 50.0, 0.0, 50.0, 0, 0, 1, 1).is_some());
+    }
+
+    #[test]
+    fn stage_c_scalar_helpers_cover_show_mask_pre_pass_through_and_overflow_bits() {
+        let show_red = grade(|p| {
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+        });
+        assert_eq!(
+            bits4(show_red.apply_pixel([1.0, 0.0, 0.0, 0.25])),
+            bits4([1.0, 1.0, 1.0, 0.25])
+        );
+        assert_eq!(
+            bits4(show_red.apply_pixel([0.0, 1.0, 0.0, 1.0])),
+            bits4([0.0, 0.0, 0.0, 1.0])
+        );
+        // A selection-0 pixel publishes the exact pre bytes: exposure doubles the
+        // green sample, and the local contrast map is skipped even though active.
+        let mixed = grade(|p| {
+            p.exposure = 1.0;
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_correction_contrast = 150.0;
+        });
+        let exposure_only = grade(|p| p.exposure = 1.0);
+        let green = [0.0_f32, 0.5, 0.0, 1.0];
+        assert_eq!(
+            bits4(mixed.apply_pixel(green)),
+            bits4(exposure_only.apply_pixel(green)),
+            "m=0 must publish pre bytes"
+        );
+        // A selected red pixel (m=1) publishes c, not pre.
+        let red = [0.6_f32, 0.2, 0.1, 1.0];
+        assert_ne!(
+            bits4(mixed.apply_pixel(red)),
+            bits4(exposure_only.apply_pixel(red))
+        );
+        // If Stage A/B itself overflows, an otherwise-active Show Mask returns the
+        // original bits rather than exposing a half-processed mask.
+        let show_overflow = grade(|p| {
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+            p.exposure = 7.0;
+        });
+        let huge = [3.0e38_f32, 2.0e38, 1.0e38, 1.0];
+        assert_eq!(bits4(show_overflow.apply_pixel(huge)), bits4(huge));
+        // Non-finite inputs and zero/negative alpha stay bit-for-bit unchanged.
+        for pixel in [
+            [f32::NAN, 0.2, 0.3, 1.0],
+            [0.2, f32::INFINITY, 0.3, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, -0.25],
+        ] {
+            assert_eq!(bits4(show_red.apply_pixel(pixel)), bits4(pixel));
+        }
+        // Local map overflow at contrast 150 the huge sample fails closed to x0.
+        let contrast = grade(|p| p.hsl_correction_contrast = 150.0);
+        assert_eq!(bits4(contrast.apply_pixel(huge)), bits4(huge));
+        // Vignette overflow at amount 5 restores original bits and alpha.
+        let vignette = grade(|p| {
+            p.vignette_amount = 5.0;
+            p.vignette_feather = 0.0;
+        });
+        assert_eq!(
+            bits4(vignette.apply_pixel([huge[0], huge[1], huge[2], 0.5])),
+            bits4([huge[0], huge[1], huge[2], 0.5])
         );
     }
 }

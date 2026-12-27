@@ -1,12 +1,12 @@
-//! COL-01 Lumetri Color Stage A+B integration tests.
+//! COL-01 Lumetri Color Stage A+B+C integration tests.
 //!
-//! Covers the fresh 20-key schema and workbook order, the new `builtin.lumetri_color`
+//! Covers the fresh 36-key schema and workbook order, the new `builtin.lumetri_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
 //! CPU-only FullFrame admission, authored animation/placement, fail-closed
-//! validation, the two new groups, the 13-key Stage A prefix compatibility,
-//! every Stage B creative control and graph-vs-kernel parity. Kernel-level unit
-//! oracles live in `lumetri_color.rs`; the oracle below is an independent f64
-//! transcription of the disclosed Mondrian clean-room contract in
+//! validation, the four groups, the 13-key Stage A and 20-key Stage A+B prefix
+//! compatibility, every Stage B/C control and graph-vs-kernel parity.
+//! Kernel-level unit oracles live in `lumetri_color.rs`; the oracle below is an
+//! independent f64 transcription of the disclosed Mondrian clean-room contract in
 //! `.work/archive/designs/col01-design.md` §4, not an Adobe/Resolve parity
 //! reference.
 
@@ -30,9 +30,16 @@ use crate::{
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
     EffectWorkingPrecision, LumetriColorDialect, LumetriColorError, LumetriColorExecutionError,
     LumetriColorGrade, LumetriColorLook, LumetriColorParameters, ThreeWayColorGrade,
-    LUMETRI_COLOR_DEFAULT_GRAY, LUMETRI_COLOR_ESTIMATED_COST, LUMETRI_COLOR_GROUP_BASIC,
-    LUMETRI_COLOR_GROUP_CREATIVE, LUMETRI_COLOR_LOOK_KEYS, LUMETRI_COLOR_LOOK_PROFILES,
-    LUMETRI_COLOR_MAX_SCRATCH_FRAMES, LUMETRI_COLOR_PARAMETER_IDS,
+    LUMETRI_COLOR_DEFAULT_GRAY, LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER,
+    LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT, LUMETRI_COLOR_ESTIMATED_COST,
+    LUMETRI_COLOR_GROUP_BASIC, LUMETRI_COLOR_GROUP_CREATIVE, LUMETRI_COLOR_GROUP_HSL,
+    LUMETRI_COLOR_GROUP_VIGNETTE, LUMETRI_COLOR_LOOK_KEYS, LUMETRI_COLOR_LOOK_PROFILES,
+    LUMETRI_COLOR_MAX_HSL_BLUR, LUMETRI_COLOR_MAX_HSL_DENOISE, LUMETRI_COLOR_MAX_SCRATCH_FRAMES,
+    LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT, LUMETRI_COLOR_MAX_VIGNETTE_FEATHER,
+    LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT, LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS,
+    LUMETRI_COLOR_MIN_HSL_BLUR, LUMETRI_COLOR_MIN_HSL_DENOISE, LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
+    LUMETRI_COLOR_MIN_VIGNETTE_FEATHER, LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
+    LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS, LUMETRI_COLOR_PARAMETER_IDS,
     LUMETRI_COLOR_STAGE_A_PARAMETER_IDS, LUMETRI_COLOR_STAGE_B_PARAMETER_IDS,
     LUMETRI_COLOR_STAGE_C_PARAMETER_IDS,
 };
@@ -132,6 +139,13 @@ fn replace(effect: &EffectNode, parameter: &str, value: serde_json::Value) -> Ef
 fn with_named_key(effect: &EffectNode, key: &str, value: PropertyValue) -> EffectNode {
     let mut node = effect.clone();
     let descriptor = PropertyDescriptor::new(path(key), key, value);
+    node.define_property(descriptor);
+    node
+}
+
+fn with_canonical_key(effect: &EffectNode, key: &str, value: PropertyValue) -> EffectNode {
+    let mut node = effect.clone();
+    let descriptor = PropertyDescriptor::new(path(key), key, value).with_parameter_id(id(key));
     node.define_property(descriptor);
     node
 }
@@ -607,6 +621,13 @@ fn ref_full_identity(p: &LumetriColorParameters) -> bool {
         && p.vibrance == 0.0
         && p.creative_saturation == 100.0
         && p.tint_balance == 0.0
+        && !p.hsl_show_mask
+        && p.hsl_correction_temperature == 0.0
+        && p.hsl_correction_tint == 0.0
+        && p.hsl_correction_contrast == 0.0
+        && p.hsl_correction_sharpen == 0.0
+        && p.hsl_correction_saturation == 100.0
+        && p.vignette_amount == 0.0
 }
 
 /// Stage A plus Look mix plus faded film: the pre-sharpen intermediate.
@@ -727,8 +748,219 @@ fn ref_after_sharpen(
     ref_tint_balance(x, f64::from(p.tint_balance))
 }
 
-/// Full independent Stage A+B oracle for a 2D frame: eligibility, point
-/// pipeline, in-bounds eligible 3x3 sharpen window, and non-finite fallbacks.
+// ---------------------------------------------------------------------------
+// Independent f64 transcription of the Stage C HSL Secondary / Vignette contract
+// ---------------------------------------------------------------------------
+
+fn ref_hsl(rgb: [f64; 3]) -> (f64, f64, f64) {
+    let c = [
+        rgb[0].clamp(0.0, 1.0),
+        rgb[1].clamp(0.0, 1.0),
+        rgb[2].clamp(0.0, 1.0),
+    ];
+    let high = c[0].max(c[1]).max(c[2]);
+    let low = c[0].min(c[1]).min(c[2]);
+    let chroma = high - low;
+    let lightness = 0.5 * (high + low);
+    if chroma <= 0.0 {
+        return (0.0, 0.0, lightness);
+    }
+    let sextant = if high == c[0] {
+        (c[1] - c[2]) / chroma
+    } else if high == c[1] {
+        (c[2] - c[0]) / chroma + 2.0
+    } else {
+        (c[0] - c[1]) / chroma + 4.0
+    };
+    let hue = (sextant / 6.0).rem_euclid(1.0);
+    let range = 1.0 - (2.0 * lightness - 1.0).abs();
+    let saturation = if range > 0.0 { chroma / range } else { 0.0 };
+    (hue, saturation, lightness)
+}
+
+fn ref_hue_distance(a: f64, b: f64) -> f64 {
+    let difference = (a - b).rem_euclid(1.0);
+    if difference > 0.5 {
+        1.0 - difference
+    } else {
+        difference
+    }
+}
+
+fn ref_anchor_active(color: [f32; 4]) -> bool {
+    color[0].max(color[1]).max(color[2]) > 0.0
+}
+
+fn ref_key(sample: [f64; 3], anchor: [f32; 4]) -> f64 {
+    let (h_p, s_p, l_p) = ref_hsl(sample);
+    let (h_c, s_c, l_c) = ref_hsl([
+        f64::from(anchor[0]),
+        f64::from(anchor[1]),
+        f64::from(anchor[2]),
+    ]);
+    if s_c <= 1.0e-4 {
+        return 1.0 - ref_smoothstep(0.12, 0.30, (l_p - l_c).abs());
+    }
+    if s_p <= 1.0e-4 {
+        return 0.0;
+    }
+    let hue_key = 1.0 - ref_smoothstep(0.04, 0.10, ref_hue_distance(h_p, h_c));
+    let saturation_key = 1.0 - ref_smoothstep(0.12, 0.30, (s_p - s_c).abs());
+    let lightness_key = 1.0 - ref_smoothstep(0.12, 0.30, (l_p - l_c).abs());
+    hue_key * saturation_key * lightness_key
+}
+
+fn ref_key_mask(p: &LumetriColorParameters, rgb: [f64; 3]) -> f64 {
+    let set_active = ref_anchor_active(p.hsl_set_color);
+    let add_active = ref_anchor_active(p.hsl_add_color);
+    let remove_active = ref_anchor_active(p.hsl_remove_color);
+    let mut base = 0.0_f64;
+    let mut has_base = false;
+    if set_active {
+        base = ref_key(rgb, p.hsl_set_color);
+        has_base = true;
+    }
+    if add_active {
+        base = base.max(ref_key(rgb, p.hsl_add_color));
+        has_base = true;
+    }
+    if remove_active {
+        let remove = ref_key(rgb, p.hsl_remove_color);
+        return if has_base {
+            base * (1.0 - remove)
+        } else {
+            1.0 - remove
+        };
+    }
+    if has_base {
+        base
+    } else {
+        1.0
+    }
+}
+
+fn ref_correction_active(p: &LumetriColorParameters) -> bool {
+    p.hsl_correction_temperature != 0.0
+        || p.hsl_correction_tint != 0.0
+        || p.hsl_correction_contrast != 0.0
+        || p.hsl_correction_sharpen != 0.0
+        || p.hsl_correction_saturation != 100.0
+}
+
+fn ref_blur_radius(hsl_blur: f64) -> usize {
+    ((hsl_blur / 20.0).ceil() as i64).clamp(1, 50) as usize
+}
+
+fn ref_local_pre(
+    p: &LumetriColorParameters,
+    space: WorkingColorSpace,
+    rgb: [f64; 3],
+) -> Option<[f64; 3]> {
+    let luminance = space.luminance_coefficients().map(f64::from);
+    let mut q = rgb;
+    if p.hsl_correction_temperature != 0.0 || p.hsl_correction_tint != 0.0 {
+        let u = f64::from(p.hsl_correction_temperature) / 300.0;
+        let v = f64::from(p.hsl_correction_tint) / 300.0;
+        q = ref_bounded([
+            q[0] * 2.0_f64.powf(0.5 * u + 0.25 * v),
+            q[1] * 2.0_f64.powf(-0.5 * v),
+            q[2] * 2.0_f64.powf(-0.5 * u + 0.25 * v),
+        ])?;
+    }
+    if p.hsl_correction_contrast != 0.0 {
+        let y = q[0] * luminance[0] + q[1] * luminance[1] + q[2] * luminance[2];
+        if !ref_f32_bounded(y) {
+            return None;
+        }
+        if y > 0.0 {
+            let t = y / (y + 0.18);
+            let delta = (f64::from(p.hsl_correction_contrast) / 150.0) * (2.0 * t - 1.0);
+            let gain = 2.0_f64.powf(delta);
+            if !ref_f32_bounded(gain) {
+                return None;
+            }
+            q = ref_bounded([q[0] * gain, q[1] * gain, q[2] * gain])?;
+        }
+    }
+    Some(q)
+}
+
+fn ref_local_after(
+    p: &LumetriColorParameters,
+    space: WorkingColorSpace,
+    q: [f64; 3],
+    mean: [f64; 3],
+) -> Option<[f64; 3]> {
+    let luminance = space.luminance_coefficients().map(f64::from);
+    let mut c = q;
+    if p.hsl_correction_sharpen != 0.0 {
+        let k = f64::from(p.hsl_correction_sharpen) / 100.0;
+        c = ref_bounded([
+            q[0] + k * (q[0] - mean[0]),
+            q[1] + k * (q[1] - mean[1]),
+            q[2] + k * (q[2] - mean[2]),
+        ])?;
+    }
+    if p.hsl_correction_saturation != 100.0 {
+        let y = c[0] * luminance[0] + c[1] * luminance[1] + c[2] * luminance[2];
+        if !ref_f32_bounded(y) {
+            return None;
+        }
+        let scale = f64::from(p.hsl_correction_saturation) / 100.0;
+        c = ref_bounded([
+            y + (c[0] - y) * scale,
+            y + (c[1] - y) * scale,
+            y + (c[2] - y) * scale,
+        ])?;
+    }
+    Some(c)
+}
+
+fn ref_vignette(
+    p: &LumetriColorParameters,
+    rgb: [f64; 3],
+    column: usize,
+    row: usize,
+    width: usize,
+    height: usize,
+) -> Option<[f64; 3]> {
+    if p.vignette_amount == 0.0 {
+        return Some(rgb);
+    }
+    let u = ((column as f64 + 0.5) / width as f64) * 2.0 - 1.0;
+    let v = ((row as f64 + 0.5) / height as f64) * 2.0 - 1.0;
+    let radial = (u * u + v * v).sqrt() / 2.0_f64.sqrt();
+    let rectangular = u.abs().max(v.abs());
+    let q = f64::from(p.vignette_roundness) / 100.0;
+    let distance = 0.5 * ((1.0 - q) * rectangular + (1.0 + q) * radial);
+    let r0 = f64::from(p.vignette_midpoint) / 100.0;
+    let half = 0.5 * (f64::from(p.vignette_feather) / 100.0);
+    let feather = f64::from(p.vignette_feather);
+    let weight = if feather == 0.0 {
+        if distance >= r0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        ref_smoothstep(r0 - half, r0 + half, distance)
+    };
+    let multiplier = (1.0 - weight) + weight * 2.0_f64.powf(0.5 * f64::from(p.vignette_amount));
+    if !ref_f32_bounded(multiplier) {
+        return None;
+    }
+    ref_bounded([
+        rgb[0] * multiplier,
+        rgb[1] * multiplier,
+        rgb[2] * multiplier,
+    ])
+}
+
+/// Full independent Stage A+B+C oracle for a 2D frame: eligibility, point
+/// pipeline, in-bounds eligible 3x3 sharpen windows, HSL mask median/box
+/// refinement, local correction with its own 3x3 eligible mean, coordinate
+/// vignette and non-finite fallbacks. Every intermediate stage that the kernel
+/// checks for f32 finiteness is checked against the f32 range here as well.
 fn ref_frame_oracle(
     p: &LumetriColorParameters,
     space: WorkingColorSpace,
@@ -745,34 +977,48 @@ fn ref_frame_oracle(
         .iter()
         .map(|pixel| pixel.iter().all(|channel| channel.is_finite()) && pixel[3] > 0.0)
         .collect();
-    // Value contributed by each eligible pixel up to (and including) faded
-    // film. An eligible pixel whose earlier intermediate is non-finite
-    // contributes its original RGB, matching the kernel.
-    let mut contributions: Vec<Option<[f64; 3]>> = vec![None; input.len()];
-    let mut succeeded: Vec<bool> = vec![false; input.len()];
+    let index_of = |row: usize, column: usize| row * width + column;
+
+    // Stage A plus Look plus faded film. An eligible pixel whose earlier
+    // intermediate is non-finite contributes its original RGB (the bit-exact
+    // fallback it would publish).
+    let mut before_contrib: Vec<[f64; 3]> = vec![[0.0; 3]; input.len()];
+    let mut before_ok: Vec<bool> = vec![false; input.len()];
     for (index, pixel) in input.iter().enumerate() {
         if !eligible[index] {
             continue;
         }
-        let x0 = [pixel[0], pixel[1], pixel[2]];
-        match ref_before_sharpen(p, space, x0) {
+        let x0 = [
+            f64::from(pixel[0]),
+            f64::from(pixel[1]),
+            f64::from(pixel[2]),
+        ];
+        match ref_before_sharpen(p, space, [pixel[0], pixel[1], pixel[2]]) {
             Some(pre) if pre.iter().all(|value| ref_f32_bounded(*value)) => {
-                contributions[index] = Some(pre);
-                succeeded[index] = true;
+                before_contrib[index] = pre;
+                before_ok[index] = true;
             }
-            _ => contributions[index] = Some(x0.map(f64::from)),
+            _ => before_contrib[index] = x0,
         }
     }
-    let mut output = original.clone();
-    let sharpen_active = p.creative_sharpen != 0.0;
+
+    // Stage B result `pre` for every eligible pixel. `pre[index] = None` means
+    // the pixel failed closed in Stage A/B and keeps its original bits; its
+    // effective RGB for the Stage C spatial passes is the original RGB.
+    let mut pre: Vec<Option<[f64; 3]>> = vec![None; input.len()];
+    let mut effective_pre: Vec<[f64; 3]> = vec![[0.0; 3]; input.len()];
     for row in 0..height {
         for column in 0..width {
-            let index = row * width + column;
-            if !succeeded[index] {
+            let index = index_of(row, column);
+            if !eligible[index] {
                 continue;
             }
-            let pre = contributions[index].expect("successful pre-sharpen contribution");
-            let mean = if sharpen_active {
+            let x0 = [
+                f64::from(input[index][0]),
+                f64::from(input[index][1]),
+                f64::from(input[index][2]),
+            ];
+            let mean = if p.creative_sharpen != 0.0 {
                 let first_row = row.saturating_sub(1);
                 let last_row = (row + 1).min(height.saturating_sub(1));
                 let first_column = column.saturating_sub(1);
@@ -781,12 +1027,11 @@ fn ref_frame_oracle(
                 let mut count = 0usize;
                 for neighbour_row in first_row..=last_row {
                     for neighbour_column in first_column..=last_column {
-                        let neighbour_index = neighbour_row * width + neighbour_column;
+                        let neighbour_index = index_of(neighbour_row, neighbour_column);
                         if !eligible[neighbour_index] {
                             continue;
                         }
-                        let contribution = contributions[neighbour_index]
-                            .expect("eligible neighbour has a contribution");
+                        let contribution = before_contrib[neighbour_index];
                         sum[0] += contribution[0];
                         sum[1] += contribution[1];
                         sum[2] += contribution[2];
@@ -794,6 +1039,7 @@ fn ref_frame_oracle(
                     }
                 }
                 if count == 0 {
+                    effective_pre[index] = x0;
                     continue;
                 }
                 [
@@ -802,16 +1048,250 @@ fn ref_frame_oracle(
                     sum[2] / count as f64,
                 ]
             } else {
-                pre
+                before_contrib[index]
             };
-            if !mean.iter().all(|value| ref_f32_bounded(*value)) {
+            let result = if before_ok[index] {
+                ref_after_sharpen(p, space, before_contrib[index], mean)
+                    .filter(|rgb| rgb.iter().all(|value| ref_f32_bounded(*value)))
+            } else {
+                None
+            };
+            match result {
+                Some(value) => {
+                    pre[index] = Some(value);
+                    effective_pre[index] = value;
+                }
+                None => effective_pre[index] = x0,
+            }
+        }
+    }
+
+    // Stage C mask: raw key mask -> median denoise -> separable box blur ->
+    // invert. Only active when Show Mask or a non-neutral correction needs it.
+    let mask_needed = p.hsl_show_mask || ref_correction_active(p);
+    let mut effective_mask = vec![1.0_f64; input.len()];
+    if mask_needed {
+        let mut raw = vec![0.0_f64; input.len()];
+        for index in 0..input.len() {
+            if eligible[index] {
+                raw[index] = ref_key_mask(p, effective_pre[index]);
+            }
+        }
+        let denoised = if p.hsl_denoise != 0.0 {
+            let denoise = f64::from(p.hsl_denoise);
+            let mut out = vec![0.0_f64; input.len()];
+            for row in 0..height {
+                for column in 0..width {
+                    let index = index_of(row, column);
+                    if !eligible[index] {
+                        continue;
+                    }
+                    let first_row = row.saturating_sub(1);
+                    let last_row = (row + 1).min(height.saturating_sub(1));
+                    let first_column = column.saturating_sub(1);
+                    let last_column = (column + 1).min(width.saturating_sub(1));
+                    let mut values = Vec::with_capacity(9);
+                    for neighbour_row in first_row..=last_row {
+                        for neighbour_column in first_column..=last_column {
+                            let neighbour_index = index_of(neighbour_row, neighbour_column);
+                            if eligible[neighbour_index] {
+                                values.push(raw[neighbour_index]);
+                            }
+                        }
+                    }
+                    if values.is_empty() {
+                        out[index] = raw[index];
+                        continue;
+                    }
+                    values.sort_unstable_by(|left, right| left.total_cmp(right));
+                    let length = values.len();
+                    let median = if length % 2 == 1 {
+                        values[length / 2]
+                    } else {
+                        0.5 * (values[length / 2 - 1] + values[length / 2])
+                    };
+                    out[index] = raw[index] + (denoise / 100.0) * (median - raw[index]);
+                }
+            }
+            out
+        } else {
+            raw
+        };
+        let blurred = if p.hsl_blur > 0.0 {
+            let radius = ref_blur_radius(f64::from(p.hsl_blur));
+            let mut horizontal = vec![0.0_f64; input.len()];
+            for row in 0..height {
+                for column in 0..width {
+                    let index = index_of(row, column);
+                    if !eligible[index] {
+                        continue;
+                    }
+                    let first_column = column.saturating_sub(radius);
+                    let last_column = (column + radius).min(width - 1);
+                    let mut sum = 0.0_f64;
+                    let mut count = 0usize;
+                    for neighbour_column in first_column..=last_column {
+                        let neighbour_index = index_of(row, neighbour_column);
+                        if !eligible[neighbour_index] {
+                            continue;
+                        }
+                        sum += denoised[neighbour_index];
+                        count += 1;
+                    }
+                    horizontal[index] = if count == 0 {
+                        denoised[index]
+                    } else {
+                        sum / count as f64
+                    };
+                }
+            }
+            let mut out = vec![0.0_f64; input.len()];
+            for row in 0..height {
+                for column in 0..width {
+                    let index = index_of(row, column);
+                    if !eligible[index] {
+                        continue;
+                    }
+                    let first_row = row.saturating_sub(radius);
+                    let last_row = (row + radius).min(height - 1);
+                    let mut sum = 0.0_f64;
+                    let mut count = 0usize;
+                    for neighbour_row in first_row..=last_row {
+                        let neighbour_index = index_of(neighbour_row, column);
+                        if !eligible[neighbour_index] {
+                            continue;
+                        }
+                        sum += horizontal[neighbour_index];
+                        count += 1;
+                    }
+                    out[index] = if count == 0 {
+                        denoised[index]
+                    } else {
+                        (sum / count as f64).clamp(0.0, 1.0)
+                    };
+                }
+            }
+            out
+        } else {
+            denoised.into_iter().map(|value| value.clamp(0.0, 1.0)).collect()
+        };
+        for index in 0..input.len() {
+            if eligible[index] {
+                effective_mask[index] = if p.hsl_invert_mask {
+                    1.0 - blurred[index]
+                } else {
+                    blurred[index]
+                };
+            } else {
+                effective_mask[index] = 0.0;
+            }
+        }
+    }
+
+    let correction_active = ref_correction_active(p);
+    let mut output = original.clone();
+    for row in 0..height {
+        for column in 0..width {
+            let index = index_of(row, column);
+            let Some(pre_rgb) = pre[index] else {
+                // Ineligible or Stage A/B failed closed: original bits.
+                continue;
+            };
+            let mask = effective_mask[index];
+            if p.hsl_show_mask {
+                output[index] = [mask, mask, mask, original[index][3]];
                 continue;
             }
-            if let Some(rgb) = ref_after_sharpen(p, space, pre, mean)
-                .filter(|rgb| rgb.iter().all(|value| ref_f32_bounded(*value)))
-            {
-                output[index] = [rgb[0], rgb[1], rgb[2], original[index][3]];
+            let mut x = pre_rgb;
+            if correction_active && mask != 0.0 {
+                let q0 = match ref_local_pre(p, space, pre_rgb)
+                    .filter(|q| q.iter().all(|value| ref_f32_bounded(*value)))
+                {
+                    Some(q) => q,
+                    None => continue,
+                };
+                let corrected = if p.hsl_correction_sharpen != 0.0 {
+                    let first_row = row.saturating_sub(1);
+                    let last_row = (row + 1).min(height.saturating_sub(1));
+                    let first_column = column.saturating_sub(1);
+                    let last_column = (column + 1).min(width.saturating_sub(1));
+                    let mut sum = [0.0_f64; 3];
+                    let mut count = 0usize;
+                    for neighbour_row in first_row..=last_row {
+                        for neighbour_column in first_column..=last_column {
+                            let neighbour_index = index_of(neighbour_row, neighbour_column);
+                            if !eligible[neighbour_index] {
+                                continue;
+                            }
+                            let neighbour_effective = if pre[neighbour_index].is_some() {
+                                effective_pre[neighbour_index]
+                            } else {
+                                [
+                                    f64::from(input[neighbour_index][0]),
+                                    f64::from(input[neighbour_index][1]),
+                                    f64::from(input[neighbour_index][2]),
+                                ]
+                            };
+                            let neighbour_fallback = [
+                                f64::from(input[neighbour_index][0]),
+                                f64::from(input[neighbour_index][1]),
+                                f64::from(input[neighbour_index][2]),
+                            ];
+                            let neighbour_q = if pre[neighbour_index].is_some() {
+                                match ref_local_pre(p, space, neighbour_effective)
+                                    .filter(|q| q.iter().all(|value| ref_f32_bounded(*value)))
+                                {
+                                    Some(q) => q,
+                                    None => neighbour_fallback,
+                                }
+                            } else {
+                                neighbour_fallback
+                            };
+                            sum[0] += neighbour_q[0];
+                            sum[1] += neighbour_q[1];
+                            sum[2] += neighbour_q[2];
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        None
+                    } else {
+                        let mean = [
+                            sum[0] / count as f64,
+                            sum[1] / count as f64,
+                            sum[2] / count as f64,
+                        ];
+                        ref_local_after(p, space, q0, mean)
+                            .filter(|c| c.iter().all(|value| ref_f32_bounded(*value)))
+                    }
+                } else {
+                    ref_local_after(p, space, q0, q0)
+                        .filter(|c| c.iter().all(|value| ref_f32_bounded(*value)))
+                };
+                let Some(corrected) = corrected else {
+                    continue;
+                };
+                if mask == 1.0 {
+                    x = corrected;
+                } else {
+                    let mixed = [
+                        pre_rgb[0] + mask * (corrected[0] - pre_rgb[0]),
+                        pre_rgb[1] + mask * (corrected[1] - pre_rgb[1]),
+                        pre_rgb[2] + mask * (corrected[2] - pre_rgb[2]),
+                    ];
+                    if !mixed.iter().all(|value| ref_f32_bounded(*value)) {
+                        continue;
+                    }
+                    x = mixed;
+                }
             }
+            let Some(vignetted) = ref_vignette(p, x, column, row, width, height) else {
+                continue;
+            };
+            if !vignetted.iter().all(|value| ref_f32_bounded(*value)) {
+                continue;
+            }
+            output[index] = [vignetted[0], vignetted[1], vignetted[2], original[index][3]];
         }
     }
     output
@@ -874,7 +1354,7 @@ fn default_grouped_rows() -> Vec<(String, String, String)> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
+fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::LumetriColor);
     let ordered = default_grouped_rows();
     let labels = [
@@ -898,7 +1378,34 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
         ("vibrance", "自然饱和度"),
         ("creative_saturation", "调整·饱和度"),
         ("tint_balance", "色调平衡"),
+        ("hsl_set_color", "设置颜色"),
+        ("hsl_add_color", "添加颜色"),
+        ("hsl_remove_color", "移除颜色"),
+        ("hsl_show_mask", "显示蒙版"),
+        ("hsl_invert_mask", "反转蒙版"),
+        ("hsl_denoise", "降噪"),
+        ("hsl_blur", "模糊"),
+        ("hsl_correction_temperature", "更正·色温"),
+        ("hsl_correction_tint", "更正·色调"),
+        ("hsl_correction_contrast", "更正·对比度"),
+        ("hsl_correction_sharpen", "更正·锐化"),
+        ("hsl_correction_saturation", "更正·饱和度"),
+        ("vignette_amount", "数量"),
+        ("vignette_midpoint", "中点"),
+        ("vignette_roundness", "圆度"),
+        ("vignette_feather", "羽化"),
     ];
+    let expected_group = |index: usize| {
+        if index < 13 {
+            LUMETRI_COLOR_GROUP_BASIC
+        } else if index < 20 {
+            LUMETRI_COLOR_GROUP_CREATIVE
+        } else if index < 32 {
+            LUMETRI_COLOR_GROUP_HSL
+        } else {
+            LUMETRI_COLOR_GROUP_VIGNETTE
+        }
+    };
     assert_eq!(
         ordered,
         labels
@@ -908,26 +1415,21 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
                 (
                     parameter.to_string(),
                     label.to_string(),
-                    if index < 13 {
-                        LUMETRI_COLOR_GROUP_BASIC
-                    } else {
-                        LUMETRI_COLOR_GROUP_CREATIVE
-                    }
-                    .to_string(),
+                    expected_group(index).to_string(),
                 )
             })
             .collect::<Vec<_>>(),
-        "exactly twenty workbook-order rows: 13 under 基本校正 then 7 under 创意"
+        "exactly thirty-six workbook-order rows: 13 基本校正, 7 创意, 12 HSL 辅助, 4 晕影"
     );
-    assert_eq!(ordered.len(), 20);
-    assert_eq!(fresh.properties.iter().count(), 20);
+    assert_eq!(ordered.len(), 36);
+    assert_eq!(fresh.properties.iter().count(), 36);
     assert_eq!(
         instantiate_effect_node(EffectType::LumetriColor)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        20
+        36
     );
     assert_eq!(
         labels.iter().map(|(parameter, _)| *parameter).collect::<Vec<_>>(),
@@ -940,9 +1442,14 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
         "the first thirteen keys are the frozen Stage A prefix"
     );
     assert_eq!(
-        &LUMETRI_COLOR_PARAMETER_IDS[13..],
+        &LUMETRI_COLOR_PARAMETER_IDS[13..20],
         &LUMETRI_COLOR_STAGE_B_PARAMETER_IDS[..],
-        "the last seven keys are the Stage B Creative controls"
+        "the next seven keys are the frozen Stage B Creative prefix"
+    );
+    assert_eq!(
+        &LUMETRI_COLOR_PARAMETER_IDS[20..],
+        &LUMETRI_COLOR_STAGE_C_PARAMETER_IDS[..],
+        "the final sixteen keys are the Stage C HSL Secondary + Vignette controls"
     );
 
     // A new effect key with its own namespace/category and no legacy alias.
@@ -963,7 +1470,7 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
         "no short alias is registered"
     );
 
-    let float_rows: [(&str, f32, f64, f64, f64, ParameterUnit); 17] = [
+    let float_rows: [(&str, f32, f64, f64, f64, ParameterUnit); 28] = [
         (
             "basic_hdr_white",
             100.0,
@@ -1044,7 +1551,86 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
             0.1,
             ParameterUnit::Unitless,
         ),
+        ("hsl_denoise", 0.0, 0.0, 100.0, 0.1, ParameterUnit::Unitless),
+        ("hsl_blur", 0.0, 0.0, 1000.0, 0.1, ParameterUnit::Unitless),
+        (
+            "hsl_correction_temperature",
+            0.0,
+            -300.0,
+            300.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "hsl_correction_tint",
+            0.0,
+            -300.0,
+            300.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "hsl_correction_contrast",
+            0.0,
+            -150.0,
+            150.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "hsl_correction_sharpen",
+            0.0,
+            -100.0,
+            100.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "hsl_correction_saturation",
+            100.0,
+            0.0,
+            300.0,
+            0.1,
+            ParameterUnit::Percent,
+        ),
+        (
+            "vignette_amount",
+            0.0,
+            -5.0,
+            5.0,
+            0.01,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "vignette_midpoint",
+            50.0,
+            0.0,
+            100.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "vignette_roundness",
+            0.0,
+            -100.0,
+            100.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
+        (
+            "vignette_feather",
+            50.0,
+            0.0,
+            100.0,
+            0.1,
+            ParameterUnit::Unitless,
+        ),
     ];
+    assert_eq!(
+        float_rows.len(),
+        28,
+        "28 Float rows across the three stages"
+    );
     for (parameter, default, minimum, maximum, step, unit) in float_rows {
         let row = fresh
             .properties
@@ -1054,11 +1640,11 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
         let schema = &descriptor.schema;
         let label = labels.iter().find(|(key, _)| *key == parameter).unwrap().1;
         let index = labels.iter().position(|(key, _)| *key == parameter).unwrap();
-        let expected_group = if index < 13 { "基本校正" } else { "创意" };
+        let group = expected_group(index);
         assert_eq!(descriptor.display_name, label);
         assert_eq!(
             descriptor.ui_metadata.group_name.as_deref(),
-            Some(expected_group),
+            Some(group),
             "{parameter} group"
         );
         assert_eq!(
@@ -1089,54 +1675,94 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
         assert_eq!(numeric[0].step, Some(step), "{parameter} UI step");
     }
 
-    let hdr_row = fresh.properties.property(&path("high_dynamic_range")).expect("HDR row");
-    assert_eq!(hdr_row.descriptor.display_name, "高动态范围");
-    assert_eq!(
-        hdr_row.descriptor.ui_metadata.group_name.as_deref(),
-        Some("基本校正")
-    );
-    assert_eq!(
-        hdr_row.descriptor.schema.value_type,
-        PropertyValueType::Bool
-    );
-    assert_eq!(
-        hdr_row.descriptor.schema.default_value,
-        PropertyValue::Bool(false)
-    );
-    assert!(
-        !hdr_row.descriptor.schema.is_animatable,
-        "the HDR switch is a static Bool"
-    );
-    assert_eq!(hdr_row.descriptor.schema.unit, ParameterUnit::Unitless);
-    assert!(hdr_row.descriptor.schema.numeric.is_none());
-    assert!(hdr_row.descriptor.schema.enum_options.is_empty());
+    // Three non-animatable Bool rows: HDR plus Show Mask / Invert Mask.
+    for (parameter, label, group, default) in [
+        ("high_dynamic_range", "高动态范围", "基本校正", false),
+        ("hsl_show_mask", "显示蒙版", "HSL 辅助", false),
+        ("hsl_invert_mask", "反转蒙版", "HSL 辅助", false),
+    ] {
+        let row = fresh
+            .properties
+            .property(&path(parameter))
+            .unwrap_or_else(|| panic!("fresh Bool row {parameter}"));
+        assert_eq!(row.descriptor.display_name, label);
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some(group)
+        );
+        assert_eq!(row.descriptor.schema.value_type, PropertyValueType::Bool);
+        assert_eq!(
+            row.descriptor.schema.default_value,
+            PropertyValue::Bool(default)
+        );
+        assert!(
+            !row.descriptor.schema.is_animatable,
+            "{parameter} is a static Bool"
+        );
+        assert_eq!(row.descriptor.schema.unit, ParameterUnit::Unitless);
+        assert!(row.descriptor.schema.numeric.is_none());
+        assert!(row.descriptor.schema.enum_options.is_empty());
+    }
 
-    let wb_row = fresh.properties.property(&path("white_balance")).expect("white balance row");
-    assert_eq!(wb_row.descriptor.display_name, "白平衡");
-    assert_eq!(
-        wb_row.descriptor.ui_metadata.group_name.as_deref(),
-        Some("基本校正")
-    );
-    assert_eq!(
-        wb_row.descriptor.schema.value_type,
-        PropertyValueType::Color
-    );
-    assert_eq!(
-        wb_row.descriptor.schema.default_value,
-        color(
-            LUMETRI_COLOR_DEFAULT_GRAY,
-            LUMETRI_COLOR_DEFAULT_GRAY,
-            LUMETRI_COLOR_DEFAULT_GRAY,
-            1.0
-        )
-    );
-    assert!(
-        wb_row.descriptor.schema.is_animatable,
-        "Color rows are animatable"
-    );
-    assert_eq!(wb_row.descriptor.schema.unit, ParameterUnit::Unitless);
-    assert!(wb_row.descriptor.schema.numeric.is_none());
-    assert!(wb_row.descriptor.schema.enum_options.is_empty());
+    // Four animatable Color rows: white_balance plus the three HSL anchors.
+    for (parameter, label, group, default) in [
+        (
+            "white_balance",
+            "白平衡",
+            "基本校正",
+            color(
+                LUMETRI_COLOR_DEFAULT_GRAY,
+                LUMETRI_COLOR_DEFAULT_GRAY,
+                LUMETRI_COLOR_DEFAULT_GRAY,
+                1.0,
+            ),
+        ),
+        (
+            "hsl_set_color",
+            "设置颜色",
+            "HSL 辅助",
+            color(0.0, 0.0, 0.0, 1.0),
+        ),
+        (
+            "hsl_add_color",
+            "添加颜色",
+            "HSL 辅助",
+            color(0.0, 0.0, 0.0, 1.0),
+        ),
+        (
+            "hsl_remove_color",
+            "移除颜色",
+            "HSL 辅助",
+            color(0.0, 0.0, 0.0, 1.0),
+        ),
+    ] {
+        let row = fresh
+            .properties
+            .property(&path(parameter))
+            .unwrap_or_else(|| panic!("fresh Color row {parameter}"));
+        assert_eq!(row.descriptor.display_name, label);
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some(group)
+        );
+        assert_eq!(
+            row.descriptor.schema.parameter_id.as_str(),
+            id(parameter).as_str()
+        );
+        assert_eq!(
+            row.descriptor.schema.message_id,
+            format!("mondrian.effect.builtin.lumetri_color.{parameter}.label")
+        );
+        assert_eq!(row.descriptor.schema.value_type, PropertyValueType::Color);
+        assert_eq!(row.descriptor.schema.default_value, default);
+        assert!(
+            row.descriptor.schema.is_animatable,
+            "{parameter} Color rows are animatable"
+        );
+        assert_eq!(row.descriptor.schema.unit, ParameterUnit::Unitless);
+        assert!(row.descriptor.schema.numeric.is_none());
+        assert!(row.descriptor.schema.enum_options.is_empty());
+    }
 
     let look_row = fresh.properties.property(&path("look")).expect("Look menu row");
     assert_eq!(look_row.descriptor.display_name, "Look");
@@ -1220,14 +1846,8 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
         );
     }
 
-    // Stage C and the fourteen excluded rows never enter the fresh Stage A+B
-    // schema; there is no brightness alias.
-    for absent in LUMETRI_COLOR_STAGE_C_PARAMETER_IDS {
-        assert!(
-            fresh.properties.property(&path(absent)).is_none(),
-            "future Stage C key {absent} must not be in the fresh schema"
-        );
-    }
+    // The fourteen excluded rows never enter the fresh schema; there is no
+    // brightness alias and no holder for a future stage.
     for absent in [
         "input_lut",
         "basic_intensity",
@@ -1254,9 +1874,18 @@ fn fresh_schema_has_exactly_twenty_stage_ab_workbook_controls_in_order() {
     let groups = ordered.iter().map(|(_, _, group)| group.as_str()).collect::<BTreeSet<_>>();
     assert_eq!(
         groups,
-        BTreeSet::from(["基本校正", "创意"]),
-        "the two new COL-01 Stage A+B groups"
+        BTreeSet::from([
+            LUMETRI_COLOR_GROUP_BASIC,
+            LUMETRI_COLOR_GROUP_CREATIVE,
+            LUMETRI_COLOR_GROUP_HSL,
+            LUMETRI_COLOR_GROUP_VIGNETTE,
+        ]),
+        "the four COL-01 groups"
     );
+    assert_eq!(LUMETRI_COLOR_GROUP_HSL, "HSL 辅助");
+    assert_eq!(LUMETRI_COLOR_GROUP_VIGNETTE, "晕影");
+    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT, 50.0);
+    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER, 50.0);
 
     let definition = effect_definition(&EffectType::LumetriColor).expect("definition");
     assert_eq!(definition.key(), "builtin.lumetri_color");
@@ -1309,7 +1938,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             .properties
             .iter()
             .count(),
-        20
+        36
     );
 
     let colors = crate::effect_category_tree();
@@ -1407,7 +2036,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
 }
 
 #[test]
-fn excluded_fourteen_and_future_stage_c_rows_never_enter_the_schema() {
+fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
     let fresh = EffectNode::with_defaults(EffectType::LumetriColor);
     let stage_b = LUMETRI_COLOR_STAGE_B_PARAMETER_IDS;
     let stage_c = LUMETRI_COLOR_STAGE_C_PARAMETER_IDS;
@@ -1448,59 +2077,101 @@ fn excluded_fourteen_and_future_stage_c_rows_never_enter_the_schema() {
             "Stage B key {key} group"
         );
     }
-    for (kind, keys) in [("Stage C", &stage_c[..]), ("excluded", &excluded[..])] {
-        for key in keys {
-            assert!(
-                fresh.properties.property(&path(key)).is_none(),
-                "{kind} key {key} must not be in the Lumetri Color Stage A+B schema"
-            );
-        }
+    for (index, key) in stage_c.iter().enumerate() {
+        let row = fresh
+            .properties
+            .property(&path(key))
+            .unwrap_or_else(|| panic!("Stage C key {key} must be in the fresh schema"));
+        let expected_group = if index < 12 { "HSL 辅助" } else { "晕影" };
+        assert_eq!(
+            row.descriptor.ui_metadata.group_name.as_deref(),
+            Some(expected_group),
+            "Stage C key {key} group"
+        );
+    }
+    // Fourteen controls in the HSL Secondary row range (32..=43) plus the four
+    // Vignette rows (44..=47) are all schema members; nothing excluded is.
+    assert_eq!(stage_c[..12].len(), 12);
+    assert_eq!(stage_c[12..].len(), 4);
+    for key in excluded {
+        assert!(
+            fresh.properties.property(&path(key)).is_none(),
+            "excluded key {key} must not be in the Lumetri Color Stage A+B+C schema"
+        );
     }
     assert_eq!(
         fresh.properties.iter().count(),
-        20,
-        "no future Stage C or excluded row is smuggled into the Stage A+B schema"
+        36,
+        "every implemented Stage C row is present and no excluded row is smuggled in"
     );
     assert!(
         !fresh.properties.iter().any(|(_, property)| matches!(
             property.descriptor.schema.parameter_id.as_str().rsplit('.').next(),
-            Some(key)
-                if stage_c.contains(&key) || excluded.contains(&key)
+            Some(key) if excluded.contains(&key)
         )),
-        "stored parameter keys must be exactly the Stage A+B rows"
+        "stored parameter keys must never be one of the excluded rows"
     );
 
-    // Injected future/excluded keys are not accepted as extra bag members;
-    // both the prepared validation gate and the graph builder name them.
+    // Injected excluded/extra keys are not accepted as bag members; both the
+    // prepared validation gate and the graph builder name them.
     for key in [
-        "hsl_show_mask",
-        "vignette_amount",
         "input_lut",
         "brightness",
+        "hue_hue_selector",
+        "extra_after_stage_c",
     ] {
         let extra = with_named_key(&fresh, key, float(0.0));
-        let error =
-            validate_prepared(&extra).expect_err("extra future/excluded key must fail prepared");
+        let error = validate_prepared(&extra).expect_err("extra/excluded key must fail prepared");
         invalid(&error, key);
-        let error = build(&extra).expect_err("extra future/excluded key must fail graph build");
+        let error = build(&extra).expect_err("extra/excluded key must fail graph build");
         invalid(&error, key);
     }
-    // A Stage A prefix mixed with a future Stage C key fails closed naming both
-    // the unexpected key and the missing Stage B tail; it never falls back.
+    // A 13-key Stage A prefix mixed with one Stage C key is a non-canonical
+    // 14-key bag: it fails closed naming the Stage C control present and the
+    // missing Stage B/C keys; it never falls back or back-fills.
     let mut stage_a = fresh.clone();
-    for parameter in LUMETRI_COLOR_STAGE_B_PARAMETER_IDS {
+    for parameter in stage_b {
         assert!(
             stage_a.properties.remove_property(&path(parameter)).is_some(),
             "remove Stage B {parameter}"
         );
     }
+    for parameter in stage_c {
+        assert!(
+            stage_a.properties.remove_property(&path(parameter)).is_some(),
+            "remove Stage C {parameter}"
+        );
+    }
     assert_eq!(stage_a.properties.iter().count(), 13);
-    let mixed = with_named_key(&stage_a, "hsl_show_mask", PropertyValue::Bool(true));
-    let error = validate_prepared(&mixed).expect_err("mixed future key must fail prepared");
+    let mixed = with_canonical_key(&stage_a, "hsl_show_mask", PropertyValue::Bool(true));
+    let error = validate_prepared(&mixed).expect_err("mixed Stage A+C bag must fail prepared");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "look");
-    let error = build(&mixed).expect_err("mixed future key must fail graph build");
+    invalid(&error, "Stage-C");
+    let error = build(&mixed).expect_err("mixed Stage A+C bag must fail graph build");
     invalid(&error, "hsl_show_mask");
+    invalid(&error, "Stage-C");
+
+    // A complete Stage A+B bag plus one Stage C control is a 21-key partial
+    // bag: it must name the missing Stage C keys and the Stage C control that
+    // is present, never accept a 21..=35-key prefix.
+    let mut stage_b_bag = fresh.clone();
+    for parameter in stage_c {
+        assert!(
+            stage_b_bag.properties.remove_property(&path(parameter)).is_some(),
+            "remove Stage C {parameter}"
+        );
+    }
+    assert_eq!(stage_b_bag.properties.iter().count(), 20);
+    let partial = with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
+    let error = validate_prepared(&partial).expect_err("21-key partial bag must fail prepared");
+    invalid(&error, "hsl_show_mask");
+    invalid(&error, "hsl_add_color");
+    invalid(&error, "vignette_feather");
+    invalid(&error, "Stage-C");
+    let error = build(&partial).expect_err("21-key partial bag must fail graph build");
+    invalid(&error, "hsl_show_mask");
+    invalid(&error, "vignette_feather");
 }
 
 #[test]
@@ -1576,6 +2247,39 @@ fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
                 ("look_intensity", float(0.0)),
             ],
         ),
+        (
+            "hsl set/add/remove colours with neutral correction",
+            vec![
+                ("hsl_set_color", color(0.9, 0.2, 0.1, 1.0)),
+                ("hsl_add_color", color(0.1, 0.8, 0.2, 1.0)),
+                ("hsl_remove_color", color(0.2, 0.1, 0.9, 1.0)),
+                ("hsl_show_mask", PropertyValue::Bool(false)),
+            ],
+        ),
+        (
+            "hsl refine and invert while the mask has no consumer",
+            vec![
+                ("hsl_denoise", float(100.0)),
+                ("hsl_blur", float(1000.0)),
+                ("hsl_invert_mask", PropertyValue::Bool(true)),
+            ],
+        ),
+        (
+            "vignette midpoint roundness feather while amount is zero",
+            vec![
+                ("vignette_midpoint", float(0.0)),
+                ("vignette_roundness", float(100.0)),
+                ("vignette_feather", float(0.0)),
+            ],
+        ),
+        (
+            "hsl anchor alpha only",
+            vec![
+                ("hsl_set_color", color(0.0, 0.0, 0.0, 0.25)),
+                ("hsl_add_color", color(0.0, 0.0, 0.0, 1.0)),
+                ("hsl_remove_color", color(0.0, 0.0, 0.0, 0.0)),
+            ],
+        ),
     ];
     for (name, params) in inert_cases {
         let inert = fresh_node(&params);
@@ -1642,6 +2346,49 @@ fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
             vec![("creative_saturation", float(80.0))],
         ),
         ("tint_balance", vec![("tint_balance", float(40.0))]),
+        (
+            "hsl_show_mask alone",
+            vec![("hsl_show_mask", PropertyValue::Bool(true))],
+        ),
+        (
+            "hsl_correction_temperature",
+            vec![("hsl_correction_temperature", float(20.0))],
+        ),
+        (
+            "hsl_correction_tint",
+            vec![("hsl_correction_tint", float(-20.0))],
+        ),
+        (
+            "hsl_correction_contrast",
+            vec![("hsl_correction_contrast", float(20.0))],
+        ),
+        (
+            "hsl_correction_sharpen",
+            vec![("hsl_correction_sharpen", float(10.0))],
+        ),
+        (
+            "hsl_correction_saturation",
+            vec![("hsl_correction_saturation", float(80.0))],
+        ),
+        (
+            "hsl set colour with active correction",
+            vec![
+                ("hsl_set_color", color(0.9, 0.2, 0.1, 1.0)),
+                ("hsl_correction_contrast", float(20.0)),
+            ],
+        ),
+        (
+            "hsl invert mask with active correction",
+            vec![
+                ("hsl_invert_mask", PropertyValue::Bool(true)),
+                ("hsl_correction_contrast", float(20.0)),
+            ],
+        ),
+        ("vignette_amount", vec![("vignette_amount", float(0.5))]),
+        (
+            "vignette_amount negative",
+            vec![("vignette_amount", float(-0.5))],
+        ),
     ];
     for (name, params) in active_cases {
         let active = fresh_node(&params);
@@ -1695,6 +2442,52 @@ fn node_from_params(p: &LumetriColorParameters) -> EffectNode {
         ("vibrance", float(p.vibrance)),
         ("creative_saturation", float(p.creative_saturation)),
         ("tint_balance", float(p.tint_balance)),
+        (
+            "hsl_set_color",
+            color(
+                p.hsl_set_color[0],
+                p.hsl_set_color[1],
+                p.hsl_set_color[2],
+                p.hsl_set_color[3],
+            ),
+        ),
+        (
+            "hsl_add_color",
+            color(
+                p.hsl_add_color[0],
+                p.hsl_add_color[1],
+                p.hsl_add_color[2],
+                p.hsl_add_color[3],
+            ),
+        ),
+        (
+            "hsl_remove_color",
+            color(
+                p.hsl_remove_color[0],
+                p.hsl_remove_color[1],
+                p.hsl_remove_color[2],
+                p.hsl_remove_color[3],
+            ),
+        ),
+        ("hsl_show_mask", PropertyValue::Bool(p.hsl_show_mask)),
+        ("hsl_invert_mask", PropertyValue::Bool(p.hsl_invert_mask)),
+        ("hsl_denoise", float(p.hsl_denoise)),
+        ("hsl_blur", float(p.hsl_blur)),
+        (
+            "hsl_correction_temperature",
+            float(p.hsl_correction_temperature),
+        ),
+        ("hsl_correction_tint", float(p.hsl_correction_tint)),
+        ("hsl_correction_contrast", float(p.hsl_correction_contrast)),
+        ("hsl_correction_sharpen", float(p.hsl_correction_sharpen)),
+        (
+            "hsl_correction_saturation",
+            float(p.hsl_correction_saturation),
+        ),
+        ("vignette_amount", float(p.vignette_amount)),
+        ("vignette_midpoint", float(p.vignette_midpoint)),
+        ("vignette_roundness", float(p.vignette_roundness)),
+        ("vignette_feather", float(p.vignette_feather)),
     ])
 }
 
@@ -1745,6 +2538,22 @@ fn all_active_parameters() -> LumetriColorParameters {
         vibrance: 25.0,
         creative_saturation: 120.0,
         tint_balance: 15.0,
+        hsl_set_color: [0.8, 0.1, 0.1, 1.0],
+        hsl_add_color: [0.1, 0.8, 0.1, 1.0],
+        hsl_remove_color: [0.1, 0.1, 0.8, 1.0],
+        hsl_show_mask: false,
+        hsl_invert_mask: false,
+        hsl_denoise: 30.0,
+        hsl_blur: 40.0,
+        hsl_correction_temperature: 15.0,
+        hsl_correction_tint: -10.0,
+        hsl_correction_contrast: 20.0,
+        hsl_correction_sharpen: 25.0,
+        hsl_correction_saturation: 115.0,
+        vignette_amount: -1.25,
+        vignette_midpoint: 45.0,
+        vignette_roundness: 20.0,
+        vignette_feather: 35.0,
     }
 }
 
@@ -2577,7 +3386,7 @@ fn assert_bad_bag(effect: &EffectNode, expected: LumetriColorError, needle: &str
 }
 
 #[test]
-fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_controls() {
+fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six_controls() {
     let base = all_active_parameters();
     let base_grade = LumetriColorGrade::new(base, WS).expect("valid base grade");
     let base_node = node_from_params(&base);
@@ -2585,8 +3394,8 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
     let bytes = op_hash_bytes(&base_op);
     assert_eq!(
         bytes.len(),
-        95,
-        "tag + Bool byte + Look byte + 20 f32 words + 3 luminance f32 words"
+        177,
+        "tag + 3 Bool bytes + Look byte + 38 f32 words (28 Floats + 12 Color RGB) + 3 luminance words"
     );
     assert_eq!(bytes[0], 204);
     assert_eq!(
@@ -2624,6 +3433,32 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
     ] {
         expected.extend(value.to_bits().to_le_bytes());
     }
+    for color in [
+        base.hsl_set_color,
+        base.hsl_add_color,
+        base.hsl_remove_color,
+    ] {
+        for channel in &color[..3] {
+            expected.extend(channel.to_bits().to_le_bytes());
+        }
+    }
+    expected.push(u8::from(base.hsl_show_mask));
+    expected.push(u8::from(base.hsl_invert_mask));
+    for value in [
+        base.hsl_denoise,
+        base.hsl_blur,
+        base.hsl_correction_temperature,
+        base.hsl_correction_tint,
+        base.hsl_correction_contrast,
+        base.hsl_correction_sharpen,
+        base.hsl_correction_saturation,
+        base.vignette_amount,
+        base.vignette_midpoint,
+        base.vignette_roundness,
+        base.vignette_feather,
+    ] {
+        expected.extend(value.to_bits().to_le_bytes());
+    }
     for coefficient in base_grade.luminance_coefficients() {
         expected.extend(coefficient.to_bits().to_le_bytes());
     }
@@ -2632,7 +3467,7 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
     let grade_bytes = grade_hash_bytes(&base_grade);
     assert_eq!(
         grade_bytes.len(),
-        94,
+        176,
         "tag excluded from the grade state stream"
     );
     assert_eq!(
@@ -2646,10 +3481,10 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
         Some(base_grade)
     );
 
-    // Every one of the twenty controls changes the op hash, grade stream and
-    // active compiled signature. The three Color RGB channels are independently
-    // covered under the one white_balance control.
-    let variants: [(&str, ControlMutation); 22] = [
+    // Every one of the thirty-six controls changes the op hash, grade stream
+    // and active compiled signature. Each Color RGB channel is independently
+    // covered (four Colors x three channels); inert fields are still hashed.
+    let variants: [(&str, ControlMutation); 44] = [
         ("high_dynamic_range", |p| p.high_dynamic_range = false),
         ("basic_hdr_white", |p| p.basic_hdr_white = 350.0),
         ("white_balance.r", |p| p.white_balance[0] = 0.8),
@@ -2672,6 +3507,36 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
         ("vibrance", |p| p.vibrance = 10.0),
         ("creative_saturation", |p| p.creative_saturation = 90.0),
         ("tint_balance", |p| p.tint_balance = 30.0),
+        ("hsl_set_color.r", |p| p.hsl_set_color[0] = 0.7),
+        ("hsl_set_color.g", |p| p.hsl_set_color[1] = 0.2),
+        ("hsl_set_color.b", |p| p.hsl_set_color[2] = 0.2),
+        ("hsl_add_color.r", |p| p.hsl_add_color[0] = 0.2),
+        ("hsl_add_color.g", |p| p.hsl_add_color[1] = 0.7),
+        ("hsl_add_color.b", |p| p.hsl_add_color[2] = 0.2),
+        ("hsl_remove_color.r", |p| p.hsl_remove_color[0] = 0.2),
+        ("hsl_remove_color.g", |p| p.hsl_remove_color[1] = 0.2),
+        ("hsl_remove_color.b", |p| p.hsl_remove_color[2] = 0.7),
+        ("hsl_show_mask", |p| p.hsl_show_mask = true),
+        ("hsl_invert_mask", |p| p.hsl_invert_mask = true),
+        ("hsl_denoise", |p| p.hsl_denoise = 15.0),
+        ("hsl_blur", |p| p.hsl_blur = 60.0),
+        ("hsl_correction_temperature", |p| {
+            p.hsl_correction_temperature = 20.0
+        }),
+        ("hsl_correction_tint", |p| p.hsl_correction_tint = -5.0),
+        ("hsl_correction_contrast", |p| {
+            p.hsl_correction_contrast = 30.0
+        }),
+        ("hsl_correction_sharpen", |p| {
+            p.hsl_correction_sharpen = 35.0
+        }),
+        ("hsl_correction_saturation", |p| {
+            p.hsl_correction_saturation = 105.0
+        }),
+        ("vignette_amount", |p| p.vignette_amount = -0.5),
+        ("vignette_midpoint", |p| p.vignette_midpoint = 55.0),
+        ("vignette_roundness", |p| p.vignette_roundness = 10.0),
+        ("vignette_feather", |p| p.vignette_feather = 45.0),
     ];
     for (name, mutate) in variants {
         let mut variant = base;
@@ -2704,10 +3569,10 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
             "{name} must change the fingerprint"
         );
     }
-    // All 20 control IDs are covered by the sensitivity list above (the Color
-    // row contributes r/g/b and one count; all seventeen Floats, the Bool and
-    // the Look Enum are present as separate entries).
-    assert_eq!(variants.len(), 22);
+    // All 36 control IDs are covered by the sensitivity list above (each Color
+    // row contributes r/g/b and one count; all 28 Floats, 3 Bools and the Look
+    // Enum are present as separate entries).
+    assert_eq!(variants.len(), 44);
     let covered: BTreeSet<&str> =
         variants.iter().map(|(name, _)| name.split('.').next().unwrap()).collect();
     assert_eq!(
@@ -2744,6 +3609,9 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_twenty_con
     // signature and pixels.
     let mut alpha_variant = base;
     alpha_variant.white_balance[3] = 0.25;
+    alpha_variant.hsl_set_color[3] = 0.25;
+    alpha_variant.hsl_add_color[3] = 0.25;
+    alpha_variant.hsl_remove_color[3] = 0.25;
     let alpha_grade = LumetriColorGrade::new(alpha_variant, WS).expect("alpha variant grade");
     assert_eq!(
         grade_hash_bytes(&alpha_grade),
@@ -2821,6 +3689,12 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
         p.basic_saturation = 0.0;
         p.look_intensity = 0.0;
         p.creative_saturation = 0.0;
+        p.hsl_add_color = [0.0, 0.0, 0.0, 0.0];
+        p.hsl_remove_color = [0.0, 0.0, 0.0, 0.0];
+        p.hsl_set_color = [0.0, 0.0, 0.0, 0.0];
+        p.hsl_correction_saturation = 0.0;
+        p.vignette_midpoint = 0.0;
+        p.vignette_feather = 0.0;
     });
     let mut negative = positive;
     negative.white_balance = [-0.0, -0.0, -0.0, -0.0];
@@ -2840,6 +3714,20 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
     negative.vibrance = -0.0;
     negative.creative_saturation = -0.0;
     negative.tint_balance = -0.0;
+    negative.hsl_set_color = [-0.0; 4];
+    negative.hsl_add_color = [-0.0; 4];
+    negative.hsl_remove_color = [-0.0; 4];
+    negative.hsl_denoise = -0.0;
+    negative.hsl_blur = -0.0;
+    negative.hsl_correction_temperature = -0.0;
+    negative.hsl_correction_tint = -0.0;
+    negative.hsl_correction_contrast = -0.0;
+    negative.hsl_correction_sharpen = -0.0;
+    negative.hsl_correction_saturation = -0.0;
+    negative.vignette_amount = -0.0;
+    negative.vignette_midpoint = -0.0;
+    negative.vignette_roundness = -0.0;
+    negative.vignette_feather = -0.0;
     assert!(negative.temperature.is_sign_negative());
     assert!(negative.white_balance[0].is_sign_negative());
     assert!(!positive.temperature.is_sign_negative());
@@ -2908,6 +3796,62 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
             positive_grade.parameters().tint_balance.to_bits(),
             0.0_f32.to_bits(),
         ),
+        (
+            positive_grade.parameters().hsl_set_color[0].to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_add_color[3].to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_remove_color[2].to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_denoise.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_blur.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_correction_temperature.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_correction_tint.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_correction_contrast.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_correction_sharpen.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().hsl_correction_saturation.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().vignette_amount.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().vignette_midpoint.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().vignette_roundness.to_bits(),
+            0.0_f32.to_bits(),
+        ),
+        (
+            positive_grade.parameters().vignette_feather.to_bits(),
+            0.0_f32.to_bits(),
+        ),
     ] {
         assert_eq!(canonical, source);
     }
@@ -2941,6 +3885,17 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
         p.creative_sharpen = -0.0;
         p.vibrance = -0.0;
         p.tint_balance = -0.0;
+        p.hsl_set_color = [-0.0, -0.0, -0.0, 1.0];
+        p.hsl_add_color = [-0.0, -0.0, -0.0, 1.0];
+        p.hsl_remove_color = [-0.0, -0.0, -0.0, 1.0];
+        p.hsl_denoise = -0.0;
+        p.hsl_blur = -0.0;
+        p.hsl_correction_temperature = -0.0;
+        p.hsl_correction_tint = -0.0;
+        p.hsl_correction_contrast = -0.0;
+        p.hsl_correction_sharpen = -0.0;
+        p.vignette_amount = -0.0;
+        p.vignette_roundness = -0.0;
     });
     assert_eq!(neg_default, default_grade);
     assert!(neg_default.is_identity());
@@ -2990,12 +3945,40 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
         ("vibrance", 0.0, 20.0),
         ("creative_saturation", 100.0, 60.0),
         ("tint_balance", 0.0, 30.0),
+        ("hsl_denoise", 0.0, 40.0),
+        ("hsl_blur", 0.0, 30.0),
+        ("hsl_correction_temperature", 0.0, 20.0),
+        ("hsl_correction_contrast", 0.0, 30.0),
+        ("hsl_correction_sharpen", 0.0, 20.0),
+        ("hsl_correction_saturation", 100.0, 80.0),
+        ("vignette_amount", 0.0, -1.0),
+        ("vignette_midpoint", 50.0, 40.0),
+        ("vignette_roundness", 0.0, 20.0),
+        ("vignette_feather", 50.0, 30.0),
     ] {
         node.properties
             .set_keyframe(&path(parameter), Keyframe::linear(tt(0), float(begin)))
             .unwrap_or_else(|error| panic!("{parameter} start key: {error:?}"));
         node.properties
             .set_keyframe(&path(parameter), Keyframe::linear(tt(10), float(end)))
+            .unwrap_or_else(|error| panic!("{parameter} end key: {error:?}"));
+    }
+    for (parameter, end) in [
+        ("hsl_set_color", [0.9_f32, 0.2, 0.1, 1.0]),
+        ("hsl_add_color", [0.1, 0.8, 0.2, 1.0]),
+        ("hsl_remove_color", [0.2, 0.1, 0.9, 1.0]),
+    ] {
+        node.properties
+            .set_keyframe(
+                &path(parameter),
+                Keyframe::linear(tt(0), color(0.0, 0.0, 0.0, 1.0)),
+            )
+            .unwrap_or_else(|error| panic!("{parameter} start key: {error:?}"));
+        node.properties
+            .set_keyframe(
+                &path(parameter),
+                Keyframe::linear(tt(10), color(end[0], end[1], end[2], end[3])),
+            )
             .unwrap_or_else(|error| panic!("{parameter} end key: {error:?}"));
     }
     // The HDR switch is a static Bool: a keyframe is refused by the property
@@ -3019,6 +4002,17 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
             .is_err(),
         "look is non-animatable"
     );
+    for static_bool in ["hsl_show_mask", "hsl_invert_mask"] {
+        assert!(
+            node.properties
+                .set_keyframe(
+                    &path(static_bool),
+                    Keyframe::linear(tt(0), PropertyValue::Bool(true)),
+                )
+                .is_err(),
+            "{static_bool} is non-animatable"
+        );
+    }
 
     let at0 = node_grade_at(&node, tt(0));
     assert!(at0.is_identity(), "animated start is the default identity");
@@ -3042,6 +4036,27 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
     assert_eq!(p10.vibrance, 20.0);
     assert_eq!(p10.creative_saturation, 60.0);
     assert_eq!(p10.tint_balance, 30.0);
+    assert_eq!(p10.hsl_denoise, 40.0);
+    assert_eq!(p10.hsl_blur, 30.0);
+    assert_eq!(p10.hsl_correction_temperature, 20.0);
+    assert_eq!(p10.hsl_correction_contrast, 30.0);
+    assert_eq!(p10.hsl_correction_sharpen, 20.0);
+    assert_eq!(p10.hsl_correction_saturation, 80.0);
+    assert_eq!(p10.vignette_amount, -1.0);
+    assert_eq!(p10.vignette_midpoint, 40.0);
+    assert_eq!(p10.vignette_roundness, 20.0);
+    assert_eq!(p10.vignette_feather, 30.0);
+    for (channel, (actual, expected)) in
+        p10.hsl_set_color.iter().zip([0.9_f32, 0.2, 0.1, 1.0]).enumerate()
+    {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "hsl_set_color end channel {channel}: {:?}",
+            p10.hsl_set_color
+        );
+    }
+    assert!((p10.hsl_add_color[1] - 0.8).abs() <= 1.0e-6);
+    assert!((p10.hsl_remove_color[2] - 0.9).abs() <= 1.0e-6);
     for (channel, (actual, expected)) in p10.white_balance.iter().zip(end_wb).enumerate() {
         assert!(
             (actual - expected).abs() <= 1.0e-6,
@@ -3062,6 +4077,16 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
     assert_eq!(mid.parameters().vibrance, 10.0);
     assert_eq!(mid.parameters().creative_saturation, 80.0);
     assert_eq!(mid.parameters().tint_balance, 15.0);
+    assert_eq!(mid.parameters().hsl_denoise, 20.0);
+    assert_eq!(mid.parameters().hsl_blur, 15.0);
+    assert_eq!(mid.parameters().hsl_correction_temperature, 10.0);
+    assert_eq!(mid.parameters().hsl_correction_contrast, 15.0);
+    assert_eq!(mid.parameters().hsl_correction_sharpen, 10.0);
+    assert_eq!(mid.parameters().hsl_correction_saturation, 90.0);
+    assert_eq!(mid.parameters().vignette_amount, -0.5);
+    assert_eq!(mid.parameters().vignette_midpoint, 45.0);
+    assert_eq!(mid.parameters().vignette_roundness, 10.0);
+    assert_eq!(mid.parameters().vignette_feather, 40.0);
     assert!(
         mid.parameters().white_balance[0] > LUMETRI_COLOR_DEFAULT_GRAY
             && mid.parameters().white_balance[0] < end_wb[0]
@@ -3213,42 +4238,49 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     validate_prepared(&base).expect("base validates");
     assert!(lumetri_op(&build(&base).expect("base build")).is_some());
 
-    // A 19-key bag (one key missing from the complete Stage A+B schema) is not
-    // a legal prefix: the direct reader, prepared schema gate and graph build
-    // all fail closed naming the missing key and the Stage B tail. Nothing is
-    // defaulted or backfilled.
+    // A 35-key bag (one key missing from the complete Stage A+B+C schema) is
+    // not a legal prefix: the direct reader, prepared schema gate and graph
+    // build all fail closed naming the missing key. Nothing is defaulted or
+    // backfilled. A removed Stage B key names the Stage B tail, a removed
+    // Stage C key names the Stage C tail.
     for parameter in LUMETRI_COLOR_PARAMETER_IDS {
         let partial = remove(&base, parameter);
         let error = lumetri_color_grade_from_node(&partial, tt(0), WS)
-            .expect_err("19-key partial bag must fail direct reading");
+            .expect_err("35-key partial bag must fail direct reading");
         match &error {
             LumetriColorError::InvalidBag { reason } => {
                 assert!(
                     reason.contains(parameter),
                     "partial bag reason {reason:?} must name missing {parameter}"
                 );
-                assert!(
-                    reason.contains("Stage-B"),
-                    "partial bag reason {reason:?} must point at the Stage B tail"
-                );
+                if LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.contains(&parameter) {
+                    assert!(
+                        reason.contains("Stage-B"),
+                        "partial bag reason {reason:?} must point at the Stage B tail"
+                    );
+                }
+                if LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.contains(&parameter) {
+                    assert!(
+                        reason.contains("Stage-C"),
+                        "partial bag reason {reason:?} must point at the Stage C tail"
+                    );
+                }
             }
-            other => panic!("expected InvalidBag for 19-key partial, got {other:?}"),
+            other => panic!("expected InvalidBag for 35-key partial, got {other:?}"),
         }
-        let prepared = validate_prepared(&partial).expect_err("19-key partial must fail prepared");
+        let prepared = validate_prepared(&partial).expect_err("35-key partial must fail prepared");
         invalid(&prepared, parameter);
-        invalid(&prepared, "Stage-B");
-        let built = build(&partial).expect_err("19-key partial must fail graph build");
+        let built = build(&partial).expect_err("35-key partial must fail graph build");
         invalid(&built, parameter);
-        invalid(&built, "Stage-B");
     }
 
-    // Every non-canonical prefix length 1..=19 except the frozen 13-key Stage A
-    // bag fails closed. 14..=19 partial bags in particular always name the
-    // missing Stage B keys; the accepted 13-key prefix is covered by its own
-    // compatibility test.
+    // Every non-canonical prefix length 1..=35 except the frozen 13-key Stage A
+    // bag and the complete 20-key Stage A+B bag fails closed. 14..=19 partial
+    // bags always name the missing Stage B keys; 21..=35 partial bags always
+    // name the missing Stage C keys and any Stage C controls present.
     let fresh = fresh_node(&[]);
-    for count in 1..=19 {
-        if count == 13 {
+    for count in 1..=35 {
+        if count == 13 || count == 20 {
             continue;
         }
         let keep = &LUMETRI_COLOR_PARAMETER_IDS[..count];
@@ -3275,6 +4307,16 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 }
             }
         }
+        if count > 20 {
+            for missing_stage_c in &LUMETRI_COLOR_STAGE_C_PARAMETER_IDS {
+                if !keep.contains(missing_stage_c) {
+                    assert!(
+                        reason.contains(missing_stage_c),
+                        "prefix {count} must name missing Stage C key {missing_stage_c}"
+                    );
+                }
+            }
+        }
         let prepared = validate_prepared(&prefix).expect_err("prefix must fail prepared");
         invalid(&prepared, LUMETRI_COLOR_PARAMETER_IDS[count]);
         let built = build(&prefix).expect_err("prefix must fail graph build");
@@ -3283,7 +4325,55 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             invalid(&prepared, "Stage-B");
             invalid(&built, "Stage-B");
         }
+        if count > 20 {
+            invalid(&prepared, "Stage-C");
+            invalid(&built, "Stage-C");
+        }
     }
+    // The complete 20-key Stage A+B prefix is the frozen compatibility bag: it
+    // is accepted with the Stage C tail neutral (never written back).
+    let stage_b_bag = retain_parameters(&base, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
+    assert_eq!(stage_b_bag.properties.iter().count(), 20);
+    validate_prepared(&stage_b_bag).expect("Stage B prefix validates");
+    assert_eq!(
+        lumetri_color_dialect(&stage_b_bag),
+        Ok(LumetriColorDialect::StageB)
+    );
+    let stage_b_grade = node_grade(&stage_b_bag);
+    assert_eq!(stage_b_grade.parameters().look, base_params.look);
+    assert_eq!(
+        stage_b_grade.parameters().tint_balance,
+        base_params.tint_balance
+    );
+    assert!(!stage_b_grade.parameters().hsl_show_mask);
+    assert_eq!(
+        stage_b_grade.parameters().hsl_set_color,
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(stage_b_grade.parameters().hsl_denoise, 0.0);
+    assert_eq!(stage_b_grade.parameters().vignette_amount, 0.0);
+    assert_eq!(stage_b_grade.parameters().vignette_midpoint, 50.0);
+    // A 20-key bag plus one Stage C control is 21 keys and fails closed.
+    let stage_b_plus_one =
+        with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
+    let error = lumetri_color_grade_from_node(&stage_b_plus_one, tt(0), WS)
+        .expect_err("21-key partial bag must fail direct reading");
+    match &error {
+        LumetriColorError::InvalidBag { reason } => {
+            assert!(reason.contains("hsl_show_mask"), "{reason}");
+            assert!(reason.contains("hsl_add_color"), "{reason}");
+            assert!(reason.contains("vignette_feather"), "{reason}");
+            assert!(reason.contains("Stage-C"), "{reason}");
+        }
+        other => panic!("expected InvalidBag for 21-key partial, got {other:?}"),
+    }
+    let prepared = validate_prepared(&stage_b_plus_one).expect_err("21-key partial fails prepared");
+    invalid(&prepared, "hsl_add_color");
+    invalid(&prepared, "Stage-C");
+    invalid(&prepared, "hsl_show_mask");
+    let built = build(&stage_b_plus_one).expect_err("21-key partial fails graph build");
+    invalid(&built, "vignette_feather");
+
     // A 13-key bag that swaps one Stage A key for one Stage B key is mixed and
     // rejected even though the count matches the Stage A prefix.
     let mixed_swap = retain_parameters(
@@ -3330,7 +4420,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         lumetri_color_dialect(&stage_a),
         Ok(LumetriColorDialect::StageA)
     );
-    // A fresh 13-key Stage A bag is also a valid neutral Stage B-tail bag.
+    // A fresh 13-key Stage A bag is a valid neutral Stage B/C-tail bag.
     let neutral_stage_a = stage_a_bag_from(&fresh);
     validate_prepared(&neutral_stage_a).expect("neutral Stage A prefix validates");
     assert!(node_grade(&neutral_stage_a).is_identity());
@@ -3350,12 +4440,13 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     let error = build(&extra).expect_err("extra key must fail graph build");
     invalid(&error, "bogus");
     // A stale key added to a 13-key Stage A bag is also rejected as a mixed
-    // bag: it never falls back or back-fills a Stage B tail.
+    // bag: it never falls back or back-fills a Stage B/C tail.
     let stage_a_with_stale = with_named_key(&stage_a, "input_lut", float(0.0));
     let prepared =
         validate_prepared(&stage_a_with_stale).expect_err("Stage A + stale key must fail prepared");
     invalid(&prepared, "input_lut");
     invalid(&prepared, "look");
+    invalid(&prepared, "hsl_set_color");
 
     // Duplicate parameter identities fail the author-state gate and name the
     // duplicated parameter via the authored validation bridge.
@@ -3388,7 +4479,19 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         "vibrance",
         "creative_saturation",
         "tint_balance",
+        "hsl_denoise",
+        "hsl_blur",
+        "hsl_correction_temperature",
+        "hsl_correction_tint",
+        "hsl_correction_contrast",
+        "hsl_correction_sharpen",
+        "hsl_correction_saturation",
+        "vignette_amount",
+        "vignette_midpoint",
+        "vignette_roundness",
+        "vignette_feather",
     ];
+    assert_eq!(float_parameters.len(), 28);
     for parameter in float_parameters {
         let wrong = replace(&base, parameter, serde_json::json!({"Bool": true}));
         assert_bad_bag(
@@ -3398,24 +4501,29 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             &format!("wrong type {parameter}"),
         );
     }
-    let bool_wrong = replace(
-        &base,
-        "high_dynamic_range",
-        serde_json::json!({"Float": 1.0}),
-    );
-    assert_bad_bag(
-        &bool_wrong,
-        LumetriColorError::WrongType { parameter: "high_dynamic_range" },
-        "high_dynamic_range",
-        "wrong type high_dynamic_range",
-    );
-    let color_wrong = replace(&base, "white_balance", serde_json::json!({"Float": 0.5}));
-    assert_bad_bag(
-        &color_wrong,
-        LumetriColorError::WrongType { parameter: "white_balance" },
+    for parameter in ["high_dynamic_range", "hsl_show_mask", "hsl_invert_mask"] {
+        let bool_wrong = replace(&base, parameter, serde_json::json!({"Float": 1.0}));
+        assert_bad_bag(
+            &bool_wrong,
+            LumetriColorError::WrongType { parameter },
+            parameter,
+            &format!("wrong type {parameter}"),
+        );
+    }
+    for parameter in [
         "white_balance",
-        "wrong type white_balance",
-    );
+        "hsl_set_color",
+        "hsl_add_color",
+        "hsl_remove_color",
+    ] {
+        let color_wrong = replace(&base, parameter, serde_json::json!({"Float": 0.5}));
+        assert_bad_bag(
+            &color_wrong,
+            LumetriColorError::WrongType { parameter },
+            parameter,
+            &format!("wrong type {parameter}"),
+        );
+    }
     let look_wrong = replace(&base, "look", serde_json::json!({"Float": 1.0}));
     assert_bad_bag(
         &look_wrong,
@@ -3449,23 +4557,30 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             );
         }
     }
-    for channel in ["r", "g", "b", "a"] {
-        for raw in [1.0e39_f64, -1.0e39_f64] {
-            let mut value =
-                serde_json::json!({"Color": {"r": 0.9, "g": 0.85, "b": 0.75, "a": 1.0}});
-            value["Color"][channel] = serde_json::json!(raw);
-            let nonfinite = replace(&base, "white_balance", value);
-            assert_bad_bag(
-                &nonfinite,
-                LumetriColorError::NonFinite { parameter: "white_balance" },
-                "white_balance",
-                &format!("non-finite white_balance {channel}"),
-            );
+    for parameter in [
+        "white_balance",
+        "hsl_set_color",
+        "hsl_add_color",
+        "hsl_remove_color",
+    ] {
+        for channel in ["r", "g", "b", "a"] {
+            for raw in [1.0e39_f64, -1.0e39_f64] {
+                let mut value =
+                    serde_json::json!({"Color": {"r": 0.9, "g": 0.85, "b": 0.75, "a": 1.0}});
+                value["Color"][channel] = serde_json::json!(raw);
+                let nonfinite = replace(&base, parameter, value);
+                assert_bad_bag(
+                    &nonfinite,
+                    LumetriColorError::NonFinite { parameter },
+                    parameter,
+                    &format!("non-finite {parameter} {channel}"),
+                );
+            }
         }
     }
 
     // Out-of-range finite numbers fail closed with the parameter named.
-    let out_of_range: &[(&'static str, f64)] = &[
+    let out_of_range: Vec<(&'static str, f64)> = vec![
         ("basic_hdr_white", 99.9),
         ("basic_hdr_white", 1000.1),
         ("basic_hdr_white", 50.0),
@@ -3501,33 +4616,64 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         ("creative_saturation", 300.1),
         ("tint_balance", -150.1),
         ("tint_balance", 150.1),
+        ("hsl_denoise", -0.1),
+        ("hsl_denoise", 100.1),
+        ("hsl_blur", -0.1),
+        ("hsl_blur", 1000.1),
+        ("hsl_correction_temperature", -300.1),
+        ("hsl_correction_temperature", 300.1),
+        ("hsl_correction_tint", -300.1),
+        ("hsl_correction_tint", 300.1),
+        ("hsl_correction_contrast", -150.1),
+        ("hsl_correction_contrast", 150.1),
+        ("hsl_correction_sharpen", -100.1),
+        ("hsl_correction_sharpen", 100.1),
+        ("hsl_correction_saturation", -0.1),
+        ("hsl_correction_saturation", 300.1),
+        ("vignette_amount", -5.01),
+        ("vignette_amount", 5.01),
+        ("vignette_midpoint", -0.1),
+        ("vignette_midpoint", 100.1),
+        ("vignette_roundness", -100.1),
+        ("vignette_roundness", 100.1),
+        ("vignette_feather", -0.1),
+        ("vignette_feather", 100.1),
     ];
-    for &(parameter, raw) in out_of_range {
-        let out_of_range = replace(&base, parameter, serde_json::json!({"Float": raw}));
+    assert_eq!(out_of_range.len(), 57, "35 A/B + 22 C out-of-range probes");
+    for &(parameter, raw) in &out_of_range {
+        let out_of_range_value = replace(&base, parameter, serde_json::json!({"Float": raw}));
         assert_bad_bag(
-            &out_of_range,
+            &out_of_range_value,
             LumetriColorError::OutOfRange { parameter },
             parameter,
             &format!("out-of-range {parameter} {raw}"),
         );
     }
-    for channel in ["r", "g", "b", "a"] {
-        for raw in [-0.001_f64, 1.001] {
-            let mut value =
-                serde_json::json!({"Color": {"r": 0.9, "g": 0.85, "b": 0.75, "a": 1.0}});
-            value["Color"][channel] = serde_json::json!(raw);
-            let out_of_range = replace(&base, "white_balance", value);
-            assert_bad_bag(
-                &out_of_range,
-                LumetriColorError::OutOfRange { parameter: "white_balance" },
-                "white_balance",
-                &format!("out-of-range white_balance {channel} {raw}"),
-            );
+    for parameter in [
+        "white_balance",
+        "hsl_set_color",
+        "hsl_add_color",
+        "hsl_remove_color",
+    ] {
+        for channel in ["r", "g", "b", "a"] {
+            for raw in [-0.001_f64, 1.001] {
+                let mut value =
+                    serde_json::json!({"Color": {"r": 0.9, "g": 0.85, "b": 0.75, "a": 1.0}});
+                value["Color"][channel] = serde_json::json!(raw);
+                let out_of_range_value = replace(&base, parameter, value);
+                assert_bad_bag(
+                    &out_of_range_value,
+                    LumetriColorError::OutOfRange { parameter },
+                    parameter,
+                    &format!("out-of-range {parameter} {channel} {raw}"),
+                );
+            }
         }
     }
 
     // Invalid values fail even when the affected control would be inert in the
-    // identity: HDR specular while HDR is off, HDR white while HDR is off.
+    // identity: HDR specular while HDR is off, HDR white while HDR is off, and
+    // Stage C anchors/refine/midpoint fields while their stages are inert.
     for (node, parameter, reader_error) in [
         (
             replace(
@@ -3583,6 +4729,51 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             "look",
             LumetriColorError::InvalidOption { parameter: "look", value: "adobe_noir".to_owned() },
         ),
+        (
+            replace(
+                &fresh_node(&[]),
+                "hsl_blur",
+                serde_json::json!({"Float": 1000.1}),
+            ),
+            "hsl_blur",
+            LumetriColorError::OutOfRange { parameter: "hsl_blur" },
+        ),
+        (
+            replace(
+                &fresh_node(&[]),
+                "hsl_correction_contrast",
+                serde_json::json!({"Float": 150.1}),
+            ),
+            "hsl_correction_contrast",
+            LumetriColorError::OutOfRange { parameter: "hsl_correction_contrast" },
+        ),
+        (
+            replace(
+                &fresh_node(&[]),
+                "vignette_midpoint",
+                serde_json::json!({"Float": 100.1}),
+            ),
+            "vignette_midpoint",
+            LumetriColorError::OutOfRange { parameter: "vignette_midpoint" },
+        ),
+        (
+            replace(
+                &fresh_node(&[]),
+                "vignette_feather",
+                serde_json::json!({"Float": -0.1}),
+            ),
+            "vignette_feather",
+            LumetriColorError::OutOfRange { parameter: "vignette_feather" },
+        ),
+        (
+            replace(
+                &fresh_node(&[]),
+                "hsl_show_mask",
+                serde_json::json!({"Float": 1.0}),
+            ),
+            "hsl_show_mask",
+            LumetriColorError::WrongType { parameter: "hsl_show_mask" },
+        ),
     ] {
         assert_bad_bag(
             &node,
@@ -3591,6 +4782,28 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             &format!("inert invalid {parameter}"),
         );
     }
+    // Non-finite HSL anchor colours are rejected even though all anchors are
+    // inactive at the fresh default and no mask consumer is active.
+    let mut anchor_bad = serde_json::to_value(fresh_node(&[])).expect("serialize fresh");
+    {
+        let bag = anchor_bad["properties"]["properties"].as_object_mut().expect("property object");
+        bag.get_mut(&path("hsl_set_color"))
+            .expect("hsl_set_color path")
+            .as_object_mut()
+            .expect("hsl_set_color property")
+            .insert(
+                "static_value".into(),
+                serde_json::json!({"Color": {"r": 1.0e39, "g": 0.0, "b": 0.0, "a": 1.0}}),
+            );
+    }
+    let anchor_bad: EffectNode =
+        serde_json::from_value(anchor_bad).expect("deserialize anchor-bad node");
+    assert_bad_bag(
+        &anchor_bad,
+        LumetriColorError::NonFinite { parameter: "hsl_set_color" },
+        "hsl_set_color",
+        "non-finite inert hsl_set_color",
+    );
 
     // Several bad values fail on the first schema-order parameter.
     // Mutate both static values in one JSON document: a second serialization
@@ -3610,6 +4823,14 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             .as_object_mut()
             .expect("temperature property")
             .insert("static_value".into(), serde_json::json!({"Float": 999.0}));
+        bag.get_mut(&path("hsl_set_color"))
+            .expect("hsl_set_color path")
+            .as_object_mut()
+            .expect("hsl_set_color property")
+            .insert(
+                "static_value".into(),
+                serde_json::json!({"Color": {"r": 1.0e39, "g": 0.0, "b": 0.0, "a": 1.0}}),
+            );
     }
     let multi_bad: EffectNode =
         serde_json::from_value(multi_bad_json).expect("deserialize multi-bad node");
@@ -3641,13 +4862,15 @@ fn requirements_name_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only(
         2
     );
     assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
-    // The declared two-RGBA-f32 reserve is fixed for the op; the actual
-    // allocation is 1 RGBA-f32 equivalent on the spatial-sharpen path and zero
-    // on every point-only path (point-only 0, spatial <= the declared 2).
+    // The declared two-RGBA-f32 reserve is fixed for the op; the spatial path
+    // peaks at 2 RGBA-f32 equivalents (8 f32 planes) and every point-only path
+    // allocates none (point-only 0, spatial == the declared 2).
     assert!(grade.uses_spatial_sharpen());
+    assert!(grade.uses_spatial_pass());
     let point_grade = grade_with(|p| p.exposure = 0.5);
     let point_op = EffectRenderOp::LumetriColor { grade: point_grade };
     assert!(!point_grade.uses_spatial_sharpen());
+    assert!(!point_grade.uses_spatial_pass());
     assert_eq!(
         crate::adjustment::render_op_f32_scratch_frames(&point_op),
         2
@@ -3749,8 +4972,9 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     let original = mixed_frame(width, height);
 
     // CPU graph route == frame helper == full-frame oracle, bitwise. The
-    // all-active grade includes creative_sharpen, so it is a real 3x3 spatial
-    // pass and must not be compared with the 1x1 per-pixel entry.
+    // all-active grade includes creative_sharpen plus the Stage C median/box
+    // refine and local sharpen, so it is a real spatial pass and must not be
+    // compared with the 1x1 per-pixel entry.
     let graph_output = run_frame(&node, &original, width as u32, height as u32, tt(0));
     let mut reference = original.clone();
     assert!(lumetri_color_frame_f32(
@@ -3785,12 +5009,18 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
         graph_output,
         "repeated render must be bitwise deterministic"
     );
-    // With creative_sharpen at zero the same Stage B point controls are
-    // point-only: the graph == helper == per-pixel apply_pixel bitwise.
+    // With creative_sharpen and the Stage C spatial triggers at zero the same
+    // point controls are point-only: the graph == helper == per-pixel
+    // apply_pixel bitwise (anchors active, correction point-only).
     let mut point_params = params;
     point_params.creative_sharpen = 0.0;
+    point_params.hsl_denoise = 0.0;
+    point_params.hsl_blur = 0.0;
+    point_params.hsl_correction_sharpen = 0.0;
+    point_params.vignette_amount = 0.0;
     let point_grade = LumetriColorGrade::new(point_params, WS).expect("point-only grade");
     assert!(!point_grade.uses_spatial_sharpen());
+    assert!(!point_grade.uses_spatial_pass());
     let point_node = node_from_params(&point_params);
     let point_output = run_frame(&point_node, &original, width as u32, height as u32, tt(0));
     let mut point_reference = original.clone();
@@ -3948,8 +5178,9 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
         calls, 3,
         "entry + one scratch-fill 4096 chunk + cancelled second scratch chunk"
     );
-    // A non-cancelled spatial run equals the frame helper and polls six
-    // checkpoints: entry + two scratch chunks + two output chunks + final.
+    // A non-cancelled all-active spatial run equals the frame helper and polls
+    // 18 checkpoints: entry + eight two-chunk passes (B before, B pre, raw mask,
+    // median, blur h, blur v, q, output) + final.
     let mut controlled = large.clone();
     let mut calls = 0usize;
     apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &grade, &mut || {
@@ -3958,8 +5189,8 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     })
     .expect("non-cancelled controlled run");
     assert_eq!(
-        calls, 6,
-        "spatial: entry + two scratch chunks + two output chunks + final"
+        calls, 18,
+        "all-active spatial: entry + eight two-chunk passes + final"
     );
     let mut helper = large.clone();
     assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &grade));
@@ -4010,7 +5241,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     )
     .expect("non-cancelled dispatch run");
     assert!(supported);
-    assert_eq!(dispatched_calls, 6, "spatial dispatch checkpoint cadence");
+    assert_eq!(dispatched_calls, 18, "spatial dispatch checkpoint cadence");
     assert_eq!(
         dispatched_ok, helper,
         "dispatch route equals the helper bitwise"
@@ -4151,70 +5382,126 @@ fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
 }
 
 #[test]
-fn stage_a_thirteen_key_bags_stay_accepted_and_match_explicit_twenty_neutral_tail() {
+fn stage_a_and_stage_b_bags_stay_accepted_and_match_explicit_thirty_six_neutral_tail() {
     let fresh = fresh_node(&[]);
     let stage_a = stage_a_bag_from(&fresh);
+    let stage_b = retain_parameters(&fresh, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
     assert_eq!(stage_a.properties.iter().count(), 13);
+    assert_eq!(stage_b.properties.iter().count(), 20);
     assert_eq!(
         lumetri_color_dialect(&stage_a),
         Ok(LumetriColorDialect::StageA)
     );
     assert_eq!(
-        lumetri_color_dialect(&fresh),
+        lumetri_color_dialect(&stage_b),
         Ok(LumetriColorDialect::StageB)
     );
+    assert_eq!(
+        lumetri_color_dialect(&fresh),
+        Ok(LumetriColorDialect::StageC)
+    );
     validate_prepared(&stage_a).expect("neutral Stage A 13-key bag validates");
+    validate_prepared(&stage_b).expect("neutral Stage A+B 20-key bag validates");
 
-    // A Stage A bag equals an explicit 20-key bag whose seven-key Stage B tail
-    // is neutral: same grade, hash, signature, pixels and zero emitted ops.
+    // A Stage A bag equals an explicit 36-key bag whose Stage B and C tails are
+    // neutral, and a Stage A+B bag equals the explicit 36-key bag whose Stage C
+    // tail is neutral: same grade, hash, signature, pixels and zero emitted ops.
     let stage_a_grade = node_grade(&stage_a);
+    let stage_b_grade = node_grade(&stage_b);
     let fresh_grade = node_grade(&fresh);
     assert!(stage_a_grade.is_identity());
+    assert!(stage_b_grade.is_identity());
     assert_eq!(stage_a_grade, fresh_grade);
+    assert_eq!(stage_b_grade, fresh_grade);
     assert_eq!(stage_a_grade, LumetriColorGrade::default());
     assert_eq!(
         grade_hash_bytes(&stage_a_grade),
         grade_hash_bytes(&fresh_grade)
     );
+    assert_eq!(
+        grade_hash_bytes(&stage_b_grade),
+        grade_hash_bytes(&fresh_grade)
+    );
     assert_eq!(signature(&stage_a), signature(&fresh));
+    assert_eq!(signature(&stage_b), signature(&fresh));
     assert_eq!(
         lumetri_op_count(&build(&stage_a).expect("Stage A builds")),
+        0
+    );
+    assert_eq!(
+        lumetri_op_count(&build(&stage_b).expect("Stage B builds")),
         0
     );
     let pixels = mixed_frame(7, 5);
     assert_eq!(
         run_frame(&stage_a, &pixels, 7, 5, tt(0)),
         run_frame(&fresh, &pixels, 7, 5, tt(0)),
-        "neutral Stage A prefix is pixel-identical to explicit 20 defaults"
+        "neutral Stage A prefix is pixel-identical to explicit 36 defaults"
     );
-    // Reading a Stage A bag never writes the neutral Stage B tail back.
+    assert_eq!(
+        run_frame(&stage_b, &pixels, 7, 5, tt(0)),
+        run_frame(&fresh, &pixels, 7, 5, tt(0)),
+        "neutral Stage A+B prefix is pixel-identical to explicit 36 defaults"
+    );
+    // Reading a Stage A bag never writes the neutral Stage B/C tails back, and
+    // a Stage B bag never writes the Stage C tail back.
     assert_eq!(stage_a.properties.iter().count(), 13);
     assert!(stage_a.properties.property(&path("look")).is_none());
-    let wire = serde_json::to_vec(&stage_a).expect("serialize Stage A bag");
-    let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen Stage A bag");
-    assert_eq!(reopened, stage_a);
-    assert_eq!(reopened.properties.iter().count(), 13);
-    validate_prepared(&reopened).expect("reopened Stage A bag validates");
+    assert!(stage_a.properties.property(&path("hsl_set_color")).is_none());
+    assert_eq!(stage_b.properties.iter().count(), 20);
+    assert!(stage_b.properties.property(&path("look")).is_some());
+    assert!(stage_b.properties.property(&path("hsl_set_color")).is_none());
+    assert!(stage_b.properties.property(&path("vignette_feather")).is_none());
+    for (bag, count) in [(&stage_a, 13), (&stage_b, 20)] {
+        let wire = serde_json::to_vec(bag).expect("serialize old bag");
+        let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen old bag");
+        assert_eq!(&reopened, bag);
+        assert_eq!(reopened.properties.iter().count(), count);
+        validate_prepared(&reopened).expect("reopened old bag validates");
+    }
 
-    // Non-neutral Stage A controls in a 13-key bag equal the explicit 20-key
-    // bag with the neutral Stage B tail: bit-equal pixels and equal hash.
+    // Non-neutral Stage A controls in a 13-key bag equal the explicit 36-key
+    // bag with the neutral Stage B/C tails. Non-neutral Stage A+B controls in a
+    // 20-key bag equal the explicit 36-key bag with the neutral Stage C tail:
+    // bit-equal pixels and equal hash/signature.
     let active = fresh_node(&[
         ("contrast", float(40.0)),
         ("temperature", float(15.0)),
         ("exposure", float(0.5)),
         ("basic_saturation", float(80.0)),
     ]);
+    let active_b_source = fresh_node(&[
+        ("contrast", float(40.0)),
+        ("temperature", float(15.0)),
+        ("exposure", float(0.5)),
+        ("basic_saturation", float(80.0)),
+        ("creative_sharpen", float(30.0)),
+        ("vibrance", float(20.0)),
+        ("look", PropertyValue::Enum("warm_film".to_owned())),
+        ("look_intensity", float(70.0)),
+    ]);
     let active_a = stage_a_bag_from(&active);
+    let active_b = retain_parameters(&active_b_source, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
     assert_eq!(active_a.properties.iter().count(), 13);
+    assert_eq!(active_b.properties.iter().count(), 20);
     validate_prepared(&active_a).expect("active Stage A bag validates");
+    validate_prepared(&active_b).expect("active Stage A+B bag validates");
     assert_eq!(
         lumetri_color_dialect(&active_a),
         Ok(LumetriColorDialect::StageA)
     );
+    assert_eq!(
+        lumetri_color_dialect(&active_b),
+        Ok(LumetriColorDialect::StageB)
+    );
     let active_a_grade = node_grade(&active_a);
+    let active_b_grade = node_grade(&active_b);
     let active_grade = node_grade(&active);
+    let active_b_source_grade = node_grade(&active_b_source);
     assert!(!active_a_grade.is_identity());
+    assert!(!active_b_grade.is_identity());
     assert_eq!(active_a_grade, active_grade);
+    assert_eq!(active_b_grade, active_b_source_grade);
     assert_eq!(
         active_a_grade.parameters().look,
         LumetriColorLook::None,
@@ -4222,28 +5509,65 @@ fn stage_a_thirteen_key_bags_stay_accepted_and_match_explicit_twenty_neutral_tai
     );
     assert_eq!(active_a_grade.parameters().look_intensity, 100.0);
     assert_eq!(active_a_grade.parameters().creative_saturation, 100.0);
+    assert!(
+        !active_b_grade.parameters().hsl_show_mask,
+        "the omitted Stage C tail reads as the neutral defaults"
+    );
+    assert_eq!(
+        active_b_grade.parameters().hsl_set_color,
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(active_b_grade.parameters().hsl_denoise, 0.0);
+    assert_eq!(active_b_grade.parameters().hsl_correction_saturation, 100.0);
+    assert_eq!(active_b_grade.parameters().vignette_amount, 0.0);
+    assert_eq!(active_b_grade.parameters().vignette_midpoint, 50.0);
     assert_eq!(
         grade_hash_bytes(&active_a_grade),
         grade_hash_bytes(&active_grade)
     );
     assert_eq!(
         active_a_grade.semantic_fingerprint(),
-        active_grade.semantic_fingerprint()
+        active_grade.semantic_fingerprint(),
+        "Stage A bag fingerprint equals the 36-key neutral-tail fingerprint"
+    );
+    assert_eq!(
+        grade_hash_bytes(&active_b_grade),
+        grade_hash_bytes(&active_b_source_grade)
+    );
+    assert_eq!(
+        active_b_grade.semantic_fingerprint(),
+        active_b_source_grade.semantic_fingerprint(),
+        "Stage A+B bag fingerprint equals the 36-key neutral-tail fingerprint"
     );
     assert_eq!(signature(&active_a), signature(&active));
+    assert_eq!(signature(&active_b), signature(&active_b_source));
     assert_eq!(
         lumetri_op(&build(&active_a).expect("active Stage A builds")),
         Some(active_a_grade)
     );
+    assert_eq!(
+        lumetri_op(&build(&active_b).expect("active Stage A+B builds")),
+        Some(active_b_grade)
+    );
     let active_output = run_frame(&active_a, &pixels, 7, 5, tt(0));
+    let active_b_output = run_frame(&active_b, &pixels, 7, 5, tt(0));
     let explicit_output = run_frame(&active, &pixels, 7, 5, tt(0));
+    let explicit_b_output = run_frame(&active_b_source, &pixels, 7, 5, tt(0));
     assert_eq!(
         active_output.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
         explicit_output.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
-        "active Stage A prefix pixels are bit-equal to explicit 20-key tail-neutral pixels"
+        "active Stage A prefix pixels are bit-equal to explicit 36-key tail-neutral pixels"
+    );
+    assert_eq!(
+        active_b_output.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
+        explicit_b_output
+            .iter()
+            .map(|pixel| pixel.map(f32::to_bits))
+            .collect::<Vec<_>>(),
+        "active Stage A+B prefix pixels are bit-equal to explicit 36-key tail-neutral pixels"
     );
 
-    // Placement namespacing keeps the Stage A dialect and equality intact, and
+    // Placement namespacing keeps the Stage A/B dialects and equality intact, and
     // editing by the definition-stable id still reaches the grade.
     let mut placed = active_a.clone();
     placed.instantiate_for_clip("旧 Stage A".to_owned());
@@ -4259,6 +5583,62 @@ fn stage_a_thirteen_key_bags_stay_accepted_and_match_explicit_twenty_neutral_tai
         run_frame(&placed, &pixels, 7, 5, tt(0)),
         active_output,
         "placed Stage A prefix changes no pixels"
+    );
+    let mut placed_b = active_b.clone();
+    placed_b.instantiate_for_clip("旧 Stage A+B".to_owned());
+    validate_prepared(&placed_b).expect("placed Stage B bag validates");
+    assert_eq!(
+        lumetri_color_dialect(&placed_b),
+        Ok(LumetriColorDialect::StageB)
+    );
+    assert_eq!(placed_b.properties.iter().count(), 20);
+    assert_eq!(node_grade(&placed_b), active_b_grade);
+    assert_eq!(signature(&placed_b), signature(&active_b));
+    assert_eq!(
+        run_frame(&placed_b, &pixels, 7, 5, tt(0)),
+        active_b_output,
+        "placed Stage A+B prefix changes no pixels"
+    );
+
+    // A full 36-key active bag is StageC and edits by definition-stable id reach
+    // each new control; its placement keeps the same grade and pixels.
+    let mut full = active_b_source.clone();
+    for (parameter, value) in [
+        ("hsl_set_color", color(0.9, 0.2, 0.1, 1.0)),
+        ("hsl_show_mask", PropertyValue::Bool(false)),
+        ("vignette_amount", float(-0.75)),
+    ] {
+        full.set_static_value_by_parameter(&id(parameter), value)
+            .unwrap_or_else(|error| panic!("set {parameter}: {error:?}"));
+    }
+    validate_prepared(&full).expect("full Stage C bag validates");
+    assert_eq!(
+        lumetri_color_dialect(&full),
+        Ok(LumetriColorDialect::StageC)
+    );
+    let full_grade = node_grade(&full);
+    assert_eq!(full_grade.parameters().hsl_set_color, [0.9, 0.2, 0.1, 1.0]);
+    assert_eq!(full_grade.parameters().vignette_amount, -0.75);
+    assert!(!full_grade.is_identity());
+    let mut placed_full = full.clone();
+    placed_full.instantiate_for_clip("Stage C".to_owned());
+    validate_prepared(&placed_full).expect("placed Stage C bag validates");
+    assert_eq!(node_grade(&placed_full), full_grade);
+    assert_eq!(signature(&placed_full), signature(&full));
+    let full_output = run_frame(&full, &pixels, 7, 5, tt(0));
+    assert_eq!(
+        run_frame(&placed_full, &pixels, 7, 5, tt(0)),
+        full_output,
+        "placed Stage C bag changes no pixels"
+    );
+    assert_frame_matches_oracle(
+        full_grade.parameters(),
+        WS,
+        &pixels,
+        7,
+        5,
+        &full_output,
+        "full Stage C placement parity",
     );
 }
 
@@ -5307,4 +6687,1164 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
     );
 }
 
-// COL01_STAGE_A_TESTS_APPEND_HERE
+// ---------------------------------------------------------------------------
+// Stage C: HSL Secondary + Vignette
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stage_c_constants_pin_workbook_ranges_defaults_and_groups() {
+    assert_eq!(LUMETRI_COLOR_GROUP_HSL, "HSL 辅助");
+    assert_eq!(LUMETRI_COLOR_GROUP_VIGNETTE, "晕影");
+    assert_eq!(LUMETRI_COLOR_MIN_HSL_DENOISE, 0.0);
+    assert_eq!(LUMETRI_COLOR_MAX_HSL_DENOISE, 100.0);
+    assert_eq!(LUMETRI_COLOR_MIN_HSL_BLUR, 0.0);
+    assert_eq!(LUMETRI_COLOR_MAX_HSL_BLUR, 1000.0);
+    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT, -5.0);
+    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT, 5.0);
+    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT, 0.0);
+    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT, 100.0);
+    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT, 50.0);
+    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS, -100.0);
+    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS, 100.0);
+    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_FEATHER, 0.0);
+    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_FEATHER, 100.0);
+    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER, 50.0);
+    let defaults = LumetriColorParameters::documented_defaults();
+    assert_eq!(defaults.hsl_set_color, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(defaults.hsl_add_color, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(defaults.hsl_remove_color, [0.0, 0.0, 0.0, 1.0]);
+    assert!(!defaults.hsl_show_mask);
+    assert!(!defaults.hsl_invert_mask);
+    assert_eq!(defaults.hsl_denoise, 0.0);
+    assert_eq!(defaults.hsl_blur, 0.0);
+    assert_eq!(defaults.hsl_correction_temperature, 0.0);
+    assert_eq!(defaults.hsl_correction_tint, 0.0);
+    assert_eq!(defaults.hsl_correction_contrast, 0.0);
+    assert_eq!(defaults.hsl_correction_sharpen, 0.0);
+    assert_eq!(defaults.hsl_correction_saturation, 100.0);
+    assert_eq!(defaults.vignette_amount, 0.0);
+    assert_eq!(defaults.vignette_midpoint, 50.0);
+    assert_eq!(defaults.vignette_roundness, 0.0);
+    assert_eq!(defaults.vignette_feather, 50.0);
+}
+
+#[test]
+fn stage_c_hsl_key_anchors_set_add_remove_show_invert_and_hue_wrap_match_the_oracle() {
+    let pixels = [
+        [1.0_f32, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+        [0.75, 0.75, 0.75, 0.5],
+        [1.0, 0.05, 0.0, 1.0],
+        [1.0, 0.0, 0.2, 1.0],
+        [0.6, 0.2, 0.1, 0.000_001],
+        [0.9, 0.9, 0.2, 1.0],
+        [1.5, -0.2, 0.1, 1.0],
+    ];
+    let cases: [(&str, ControlMutation); 11] = [
+        ("show mask with no active anchors", |p| {
+            p.hsl_show_mask = true
+        }),
+        ("set red", |p| {
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("add green", |p| {
+            p.hsl_add_color = [0.0, 1.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("set red plus add green", |p| {
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_add_color = [0.0, 1.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("remove blue only", |p| {
+            p.hsl_remove_color = [0.0, 0.0, 1.0, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("set red plus remove blue", |p| {
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_remove_color = [0.0, 0.0, 1.0, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("set red inverted", |p| {
+            p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+            p.hsl_invert_mask = true;
+        }),
+        ("gray anchor uses lightness only", |p| {
+            p.hsl_set_color = [0.5, 0.5, 0.5, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("add green plus remove red", |p| {
+            p.hsl_add_color = [0.0, 1.0, 0.0, 1.0];
+            p.hsl_remove_color = [1.0, 0.0, 0.0, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("set and add and remove all active", |p| {
+            p.hsl_set_color = [0.9, 0.2, 0.1, 1.0];
+            p.hsl_add_color = [0.1, 0.8, 0.2, 1.0];
+            p.hsl_remove_color = [0.2, 0.1, 0.9, 1.0];
+            p.hsl_show_mask = true;
+        }),
+        ("anchor alpha stored but ignored", |p| {
+            p.hsl_set_color = [0.9, 0.2, 0.1, 0.25];
+            p.hsl_add_color = [0.1, 0.8, 0.2, 0.5];
+            p.hsl_remove_color = [0.2, 0.1, 0.9, 0.75];
+            p.hsl_show_mask = true;
+        }),
+    ];
+    for (name, mutate) in cases {
+        let grade = grade_with(mutate);
+        for pixel in pixels {
+            let actual = grade.apply_pixel(pixel);
+            assert_eq!(
+                actual[3].to_bits(),
+                pixel[3].to_bits(),
+                "{name}: alpha preserved"
+            );
+            assert_pixels_match_oracle(
+                grade.parameters(),
+                WS,
+                &[pixel],
+                &[actual],
+                &format!("{name} {pixel:?}"),
+            );
+        }
+    }
+
+    // Exact pure-colour key anchors: set red selects pure red only; pure neutral
+    // pixels are not selected by a chromatic anchor; defaults select all.
+    let set_red = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+    });
+    assert_eq!(
+        bits4(set_red.apply_pixel([1.0, 0.0, 0.0, 0.25])),
+        bits4([1.0, 1.0, 1.0, 0.25])
+    );
+    assert_eq!(
+        bits4(set_red.apply_pixel([0.0, 1.0, 0.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        bits4(set_red.apply_pixel([0.0, 0.0, 1.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        bits4(set_red.apply_pixel([0.5, 0.5, 0.5, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    let show_all = grade_with(|p| p.hsl_show_mask = true);
+    for pixel in pixels {
+        let actual = show_all.apply_pixel(pixel);
+        assert_eq!(
+            bits3([actual[0], actual[1], actual[2]]),
+            [1.0_f32.to_bits(); 3]
+        );
+        assert_eq!(actual[3].to_bits(), pixel[3].to_bits());
+    }
+    let set_add = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_add_color = [0.0, 1.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+    });
+    assert_eq!(
+        bits4(set_add.apply_pixel([1.0, 0.0, 0.0, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    assert_eq!(
+        bits4(set_add.apply_pixel([0.0, 1.0, 0.0, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    assert_eq!(
+        bits4(set_add.apply_pixel([0.0, 0.0, 1.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        bits4(set_add.apply_pixel([0.5, 0.5, 0.5, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    let remove_blue = grade_with(|p| {
+        p.hsl_remove_color = [0.0, 0.0, 1.0, 1.0];
+        p.hsl_show_mask = true;
+    });
+    assert_eq!(
+        bits4(remove_blue.apply_pixel([0.0, 0.0, 1.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        bits4(remove_blue.apply_pixel([1.0, 0.0, 0.0, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    assert_eq!(
+        bits4(remove_blue.apply_pixel([0.0, 1.0, 0.0, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    assert_eq!(
+        bits4(remove_blue.apply_pixel([0.5, 0.5, 0.5, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    let invert_red = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_invert_mask = true;
+    });
+    assert_eq!(
+        bits4(invert_red.apply_pixel([1.0, 0.0, 0.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        bits4(invert_red.apply_pixel([0.0, 1.0, 0.0, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    let gray_anchor = grade_with(|p| {
+        p.hsl_set_color = [0.5, 0.5, 0.5, 1.0];
+        p.hsl_show_mask = true;
+    });
+    assert_eq!(
+        bits4(gray_anchor.apply_pixel([0.5, 0.5, 0.5, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+    assert_eq!(
+        bits4(gray_anchor.apply_pixel([1.0, 1.0, 1.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        bits4(gray_anchor.apply_pixel([0.0, 0.0, 0.0, 1.0])),
+        bits4([0.0, 0.0, 0.0, 1.0])
+    );
+    // A neutral anchor keys by lightness only, so a saturated green with the
+    // same lightness as the anchor (0.5) still matches.
+    assert_eq!(
+        bits4(gray_anchor.apply_pixel([0.0, 1.0, 0.0, 1.0])),
+        bits4([1.0, 1.0, 1.0, 1.0])
+    );
+}
+
+#[test]
+fn stage_c_refine_median_box_blur_show_mask_and_invert_match_the_oracle() {
+    let frame = vec![
+        [0.9_f32, 0.85, 0.2, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.35, 0.35, 0.35, 1.0],
+        [0.8, 0.1, 0.05, 1.0],
+        [0.35, 0.35, 0.35, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.85, 0.2, 0.1, 1.0],
+    ];
+    fn base_mask(p: &mut LumetriColorParameters) {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+    }
+    let cases: [(&str, ControlMutation); 9] = [
+        ("show mask raw", base_mask),
+        ("show mask inverted", |p| {
+            base_mask(p);
+            p.hsl_invert_mask = true;
+        }),
+        ("denoise 100", |p| {
+            base_mask(p);
+            p.hsl_denoise = 100.0;
+        }),
+        ("denoise 35", |p| {
+            base_mask(p);
+            p.hsl_denoise = 35.0;
+        }),
+        ("blur 20 (radius 1)", |p| {
+            base_mask(p);
+            p.hsl_blur = 20.0;
+        }),
+        ("blur 20.1 (radius 2)", |p| {
+            base_mask(p);
+            p.hsl_blur = 20.1;
+        }),
+        ("blur 1000 (radius 50)", |p| {
+            base_mask(p);
+            p.hsl_blur = 1000.0;
+        }),
+        ("denoise 100 + blur 40 + invert", |p| {
+            base_mask(p);
+            p.hsl_denoise = 100.0;
+            p.hsl_blur = 40.0;
+            p.hsl_invert_mask = true;
+        }),
+        ("set+add+remove with denoise 50 + blur 60", |p| {
+            p.hsl_set_color = [0.9, 0.2, 0.1, 1.0];
+            p.hsl_add_color = [0.1, 0.8, 0.2, 1.0];
+            p.hsl_remove_color = [0.2, 0.1, 0.9, 1.0];
+            p.hsl_show_mask = true;
+            p.hsl_denoise = 50.0;
+            p.hsl_blur = 60.0;
+        }),
+    ];
+    for (name, mutate) in cases {
+        let grade = grade_with(mutate);
+        let actual = run_frame(&node_from_params(grade.parameters()), &frame, 7, 1, tt(0));
+        assert_frame_matches_oracle(
+            grade.parameters(),
+            WS,
+            &frame,
+            7,
+            1,
+            &actual,
+            &format!("refine: {name}"),
+        );
+    }
+
+    // Median denoise removes an isolated centre spike: raw [0,1,0] -> median 0,
+    // so denoise=100 turns the red centre from white mask to black mask while
+    // the unchanged raw show mask keeps it 1.
+    let salt = vec![
+        [0.35_f32, 0.35, 0.35, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.35, 0.35, 0.35, 1.0],
+    ];
+    let raw_show = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+    });
+    let denoised = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_denoise = 100.0;
+    });
+    let raw_out = run_frame(&node_from_params(raw_show.parameters()), &salt, 3, 1, tt(0));
+    assert_eq!(raw_out[1][0], 1.0, "raw isolated red sample masks as 1");
+    let den_out = run_frame(&node_from_params(denoised.parameters()), &salt, 3, 1, tt(0));
+    assert_eq!(
+        den_out[1][0], 0.0,
+        "median denoise removes the isolated spike"
+    );
+    assert_frame_matches_oracle(
+        denoised.parameters(),
+        WS,
+        &salt,
+        3,
+        1,
+        &den_out,
+        "salt-and-pepper median",
+    );
+
+    // Box-blur radius mapping on a one-row frame with one red sample at index 0:
+    // blur 20 -> r=1 spreads to indices 0..=1; blur 20.1 -> r=2 spreads to
+    // indices 0..=2. All other samples are neutral and mask 0.
+    let mut spread = vec![[0.3_f32, 0.3, 0.3, 1.0]; 7];
+    spread[0] = [1.0, 0.0, 0.0, 1.0];
+    let blur1 = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_blur = 20.0;
+    });
+    let out1 = run_frame(&node_from_params(blur1.parameters()), &spread, 7, 1, tt(0));
+    assert!(
+        (out1[0][0] - 0.5).abs() <= 1.0e-6,
+        "r=1 index0 mean of [1,0]"
+    );
+    assert!(
+        (out1[1][0] - (1.0 / 3.0)).abs() <= 1.0e-6,
+        "r=1 index1 mean of [1,0,0]"
+    );
+    assert_eq!(out1[2][0], 0.0, "r=1 does not reach index 2");
+    let blur2 = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_blur = 20.1;
+    });
+    let out2 = run_frame(&node_from_params(blur2.parameters()), &spread, 7, 1, tt(0));
+    assert!(
+        (out2[0][0] - (1.0 / 3.0)).abs() <= 1.0e-6,
+        "r=2 index0 mean of [1,0,0]"
+    );
+    assert!(
+        (out2[1][0] - 0.25).abs() <= 1.0e-6,
+        "r=2 index1 mean of [1,0,0,0]"
+    );
+    assert!(
+        (out2[2][0] - 0.2).abs() <= 1.0e-6,
+        "r=2 index2 mean of [1,0,0,0,0]"
+    );
+    assert_eq!(out2[3][0], 0.0, "r=2 does not reach index 3");
+    assert_frame_matches_oracle(
+        blur2.parameters(),
+        WS,
+        &spread,
+        7,
+        1,
+        &out2,
+        "blur radius 2",
+    );
+
+    // Ineligible neighbours (alpha 0) never enter the box mean; the eligible
+    // centre's window has only itself and stays at its own mask 1, while the
+    // hidden red centre is returned bit-for-bit.
+    let mixed = vec![
+        [1.0_f32, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 1.0],
+    ];
+    let eligible_only = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_blur = 100.0;
+    });
+    let eligible_out = run_frame(
+        &node_from_params(eligible_only.parameters()),
+        &mixed,
+        3,
+        1,
+        tt(0),
+    );
+    assert_eq!(
+        eligible_out[0][0], 1.0,
+        "left eligible centre keeps its own mask"
+    );
+    assert_eq!(
+        eligible_out[1].map(f32::to_bits),
+        mixed[1].map(f32::to_bits)
+    );
+    assert_eq!(
+        eligible_out[2][0], 1.0,
+        "right eligible centre keeps its own mask"
+    );
+    assert_frame_matches_oracle(
+        eligible_only.parameters(),
+        WS,
+        &mixed,
+        3,
+        1,
+        &eligible_out,
+        "blur eligibility fallback",
+    );
+
+    // Show Mask is terminal: adding a heavy local correction, local sharpen and
+    // vignette changes none of the gray-mask bytes.
+    let show_only = grade_with(base_mask);
+    let show_with_rest = grade_with(|p| {
+        base_mask(p);
+        p.hsl_correction_temperature = 200.0;
+        p.hsl_correction_contrast = 140.0;
+        p.hsl_correction_sharpen = 80.0;
+        p.hsl_correction_saturation = 0.0;
+        p.vignette_amount = -4.0;
+        p.vignette_midpoint = 20.0;
+        p.vignette_feather = 10.0;
+    });
+    let only = run_frame(
+        &node_from_params(show_only.parameters()),
+        &frame,
+        7,
+        1,
+        tt(0),
+    );
+    let with_rest = run_frame(
+        &node_from_params(show_with_rest.parameters()),
+        &frame,
+        7,
+        1,
+        tt(0),
+    );
+    assert_eq!(
+        only.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
+        with_rest.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
+        "Show Mask terminates before correction and vignette"
+    );
+    for pixel in &only {
+        assert_eq!(pixel[0].to_bits(), pixel[1].to_bits());
+        assert_eq!(pixel[1].to_bits(), pixel[2].to_bits());
+    }
+    assert_frame_matches_oracle(
+        show_with_rest.parameters(),
+        WS,
+        &frame,
+        7,
+        1,
+        &with_rest,
+        "show mask terminal",
+    );
+}
+
+#[test]
+fn stage_c_correction_controls_match_shared_primitives_fixed_order_and_mask_mix() {
+    // With no active anchor (default mask = 1) and no other control active, each
+    // scalar HSL correction control uses exactly the shared Stage A primitive.
+    let pairs: [(&str, ControlMutation, ControlMutation); 4] = [
+        (
+            "temperature",
+            |p| p.temperature = 100.0,
+            |p| p.hsl_correction_temperature = 100.0,
+        ),
+        (
+            "tint",
+            |p| p.tint = -80.0,
+            |p| p.hsl_correction_tint = -80.0,
+        ),
+        (
+            "contrast",
+            |p| p.contrast = 90.0,
+            |p| p.hsl_correction_contrast = 90.0,
+        ),
+        (
+            "saturation",
+            |p| p.basic_saturation = 50.0,
+            |p| p.hsl_correction_saturation = 50.0,
+        ),
+    ];
+    for (name, a_mut, c_mut) in pairs {
+        let stage_a = grade_with(a_mut);
+        let stage_c = grade_with(c_mut);
+        for rgb in [
+            [0.6_f32, 0.3, 0.1],
+            [0.18, 0.18, 0.18],
+            [0.9, 0.2, 0.4],
+            [0.05, 0.08, 0.12],
+        ] {
+            let a = stage_a.apply_pixel([rgb[0], rgb[1], rgb[2], 1.0]);
+            let c = stage_c.apply_pixel([rgb[0], rgb[1], rgb[2], 1.0]);
+            assert_eq!(
+                bits3([a[0], a[1], a[2]]),
+                bits3([c[0], c[1], c[2]]),
+                "{name}: HSL correction must equal the shared Stage A primitive"
+            );
+            assert_pixels_match_oracle(
+                stage_c.parameters(),
+                WS,
+                &[[rgb[0], rgb[1], rgb[2], 1.0]],
+                &[c],
+                &format!("{name} oracle"),
+            );
+        }
+    }
+
+    // Selection mixes corrected `c` with `pre`: m=1 publishes c, m=0 publishes
+    // the exact pre bytes (including when Stage A/B already changed the pixel).
+    let exposure_only = grade_with(|p| p.exposure = 1.0);
+    let green = [0.0_f32, 0.5, 0.0, 1.0];
+    let green_pre = exposure_only.apply_pixel(green);
+    assert_eq!(
+        bits3([green_pre[0], green_pre[1], green_pre[2]]),
+        bits3([0.0, 1.0, 0.0])
+    );
+    let masked = grade_with(|p| {
+        p.exposure = 1.0;
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_correction_contrast = 120.0;
+    });
+    let green_out = masked.apply_pixel(green);
+    assert_eq!(
+        bits4(green_out),
+        bits4(green_pre),
+        "m=0 must publish exact pre bytes, not x0 and not c"
+    );
+    let red = [0.6_f32, 0.2, 0.1, 1.0];
+    let red_out = masked.apply_pixel(red);
+    assert_pixels_match_oracle(
+        masked.parameters(),
+        WS,
+        &[red],
+        &[red_out],
+        "m=1 correction on red",
+    );
+    assert_ne!(
+        bits3([red_out[0], red_out[1], red_out[2]]),
+        bits3([1.2, 0.4, 0.2])
+    );
+
+    // The mask is computed from pre, never from the locally corrected pixel:
+    // desaturating a selected red and an unselected green in one frame leaves
+    // the green untouched (m=0) and turns the red grey.
+    let frame = vec![[1.0_f32, 0.0, 0.0, 1.0], [0.1, 0.8, 0.2, 1.0]];
+    let selection = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_correction_saturation = 0.0;
+    });
+    let output = run_frame(
+        &node_from_params(selection.parameters()),
+        &frame,
+        2,
+        1,
+        tt(0),
+    );
+    assert_frame_matches_oracle(
+        selection.parameters(),
+        WS,
+        &frame,
+        2,
+        1,
+        &output,
+        "mask from pre selects red only",
+    );
+    assert_eq!(
+        bits4(output[1]),
+        bits4(frame[1]),
+        "the unselected green pixel is exact pre"
+    );
+    assert!(
+        output[0][0] < frame[0][0],
+        "selected pure red is desaturated"
+    );
+    assert_eq!(output[0][0].to_bits(), output[0][1].to_bits());
+    assert_eq!(output[0][1].to_bits(), output[0][2].to_bits());
+
+    // Local sharpen is the 3x3 eligible-neighbour unsharp of q_j: a 3x1 bright
+    // centre with sharpen +100 becomes 1.2, edges 0.2 + (0.2-0.5) = -0.1; -100
+    // softens the centre to 0.4 and raises the edges to 0.5 (two-value edge
+    // window mean is 0.5).
+    let sharpen_frame = vec![
+        [0.2_f32, 0.2, 0.2, 1.0],
+        [0.8, 0.8, 0.8, 1.0],
+        [0.2, 0.2, 0.2, 1.0],
+    ];
+    let positive = grade_with(|p| p.hsl_correction_sharpen = 100.0);
+    let negative = grade_with(|p| p.hsl_correction_sharpen = -100.0);
+    assert!(positive.uses_spatial_pass());
+    assert!(negative.uses_spatial_pass());
+    let positive_out = run_frame(
+        &node_from_params(positive.parameters()),
+        &sharpen_frame,
+        3,
+        1,
+        tt(0),
+    );
+    let negative_out = run_frame(
+        &node_from_params(negative.parameters()),
+        &sharpen_frame,
+        3,
+        1,
+        tt(0),
+    );
+    assert_frame_matches_oracle(
+        positive.parameters(),
+        WS,
+        &sharpen_frame,
+        3,
+        1,
+        &positive_out,
+        "local sharpen positive",
+    );
+    assert_frame_matches_oracle(
+        negative.parameters(),
+        WS,
+        &sharpen_frame,
+        3,
+        1,
+        &negative_out,
+        "local sharpen negative",
+    );
+    assert_close(positive_out[1][0], 1.2, "positive local sharpen centre");
+    assert_close(positive_out[0][0], -0.1, "positive local sharpen edge");
+    assert_close(negative_out[1][0], 0.4, "negative local sharpen centre");
+    assert_close(negative_out[0][0], 0.5, "negative local sharpen edge");
+    // 1x1: mean == q, so local sharpen is the identity on apply_pixel.
+    let point = positive.apply_pixel([0.4, 0.4, 0.4, 1.0]);
+    assert_eq!(
+        bits3([point[0], point[1], point[2]]),
+        bits3([0.4, 0.4, 0.4])
+    );
+
+    // Default anchors with local sharpen and a fixed selection: mask 1 gives the
+    // full corrected c; mask 0 keeps pre exactly.
+    let sharp_red = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_correction_sharpen = 100.0;
+    });
+    let red_green = vec![
+        [0.8_f32, 0.1, 0.05, 1.0],
+        [0.1, 0.8, 0.2, 1.0],
+        [0.8, 0.1, 0.05, 1.0],
+    ];
+    let mixed_out = run_frame(
+        &node_from_params(sharp_red.parameters()),
+        &red_green,
+        3,
+        1,
+        tt(0),
+    );
+    assert_frame_matches_oracle(
+        sharp_red.parameters(),
+        WS,
+        &red_green,
+        3,
+        1,
+        &mixed_out,
+        "selected local sharpen mix",
+    );
+    assert_eq!(
+        bits4(mixed_out[1]),
+        bits4(red_green[1]),
+        "the green m=0 centre keeps pre exactly even under local sharpen"
+    );
+}
+
+#[test]
+fn stage_c_vignette_amount_midpoint_roundness_feather_and_last_order_match_the_oracle() {
+    let width = 7usize;
+    let height = 3usize;
+    let frame: Vec<[f32; 4]> = (0..width * height)
+        .map(|index| {
+            let alpha = if index % 5 == 0 { 0.5 } else { 1.0 };
+            [0.4, 0.3, 0.2, alpha]
+        })
+        .collect();
+    let cases: [(&str, ControlMutation); 11] = [
+        ("amount -5", |p| p.vignette_amount = -5.0),
+        ("amount +5", |p| p.vignette_amount = 5.0),
+        ("midpoint 0", |p| {
+            p.vignette_amount = -2.0;
+            p.vignette_midpoint = 0.0;
+        }),
+        ("midpoint 100", |p| {
+            p.vignette_amount = -2.0;
+            p.vignette_midpoint = 100.0;
+        }),
+        ("roundness -100", |p| {
+            p.vignette_amount = -2.0;
+            p.vignette_midpoint = 60.0;
+            p.vignette_feather = 0.0;
+            p.vignette_roundness = -100.0;
+        }),
+        ("roundness +100", |p| {
+            p.vignette_amount = -2.0;
+            p.vignette_midpoint = 60.0;
+            p.vignette_feather = 0.0;
+            p.vignette_roundness = 100.0;
+        }),
+        ("feather 0 hard edge", |p| {
+            p.vignette_amount = -2.0;
+            p.vignette_midpoint = 60.0;
+            p.vignette_feather = 0.0;
+        }),
+        ("feather 100 soft", |p| {
+            p.vignette_amount = -2.0;
+            p.vignette_midpoint = 60.0;
+            p.vignette_feather = 100.0;
+        }),
+        ("amount 0.01 midpoint 50 feather 50", |p| {
+            p.vignette_amount = 0.01
+        }),
+        ("amount -0.01 midpoint 100 roundness 100", |p| {
+            p.vignette_amount = -0.01;
+            p.vignette_midpoint = 100.0;
+            p.vignette_roundness = 100.0;
+        }),
+        ("vignette with local correction and sharpen", |p| {
+            p.vignette_amount = 1.5;
+            p.vignette_midpoint = 45.0;
+            p.vignette_roundness = -20.0;
+            p.vignette_feather = 30.0;
+            p.hsl_correction_contrast = 100.0;
+            p.hsl_correction_sharpen = 50.0;
+        }),
+    ];
+    for (name, mutate) in cases {
+        let grade = grade_with(mutate);
+        let actual = run_frame(
+            &node_from_params(grade.parameters()),
+            &frame,
+            width as u32,
+            height as u32,
+            tt(0),
+        );
+        assert_frame_matches_oracle(
+            grade.parameters(),
+            WS,
+            &frame,
+            width,
+            height,
+            &actual,
+            &format!("vignette: {name}"),
+        );
+    }
+
+    // Hard-edged 3x3 corner: amount 1, midpoint 50, feather 0 -> corner multiplier
+    // exp2(0.5) and the centre (d = 0) is exactly unchanged.
+    let hard = grade_with(|p| {
+        p.vignette_amount = 1.0;
+        p.vignette_feather = 0.0;
+    });
+    let uniform3x3 = vec![[0.4_f32, 0.3, 0.2, 1.0]; 9];
+    let hard_out = run_frame(
+        &node_from_params(hard.parameters()),
+        &uniform3x3,
+        3,
+        3,
+        tt(0),
+    );
+    assert_close(
+        hard_out[0][0],
+        0.4 * 2.0_f64.powf(0.5),
+        "hard corner multiplier",
+    );
+    assert_eq!(bits4(hard_out[4]), bits4(uniform3x3[4]), "centre untouched");
+
+    // 1x1 frame sits at d = 0: default midpoint 50 / feather 50 leaves the pixel
+    // unchanged even though the grade is non-identity and emits an op.
+    let center_grade = grade_with(|p| p.vignette_amount = 2.0);
+    assert!(!center_grade.is_identity());
+    assert_eq!(
+        bits4(center_grade.apply_pixel([0.4, 0.3, 0.2, 0.5])),
+        bits4([0.4, 0.3, 0.2, 0.5]),
+        "1x1 centre is outside the default midpoint"
+    );
+    // Midpoint 0 makes d = 0 >= r0 so the 1x1 pixel is fully vignetted.
+    let edge_grade = grade_with(|p| {
+        p.vignette_amount = 2.0;
+        p.vignette_midpoint = 0.0;
+        p.vignette_feather = 0.0;
+    });
+    let edge_out = edge_grade.apply_pixel([0.4, 0.3, 0.2, 0.5]);
+    assert_close(
+        edge_out[0],
+        0.4 * 2.0_f64.powf(1.0),
+        "midpoint 0 full vignette",
+    );
+    assert_eq!(edge_out[3].to_bits(), 0.5_f32.to_bits());
+
+    // Roundness sign at a row-edge pixel of a 7x1 frame (u = 6/7*2-1 = 0.857,
+    // v = 0): r_r = 0.857, r_c = 0.606. With midpoint 70, feather 0, amount -2,
+    // roundness -100 uses r_r >= 0.7 (full) while +100 uses r_c < 0.7 (none).
+    let rectangular = grade_with(|p| {
+        p.vignette_amount = -2.0;
+        p.vignette_midpoint = 70.0;
+        p.vignette_feather = 0.0;
+        p.vignette_roundness = -100.0;
+    });
+    let circular = grade_with(|p| {
+        p.vignette_amount = -2.0;
+        p.vignette_midpoint = 70.0;
+        p.vignette_feather = 0.0;
+        p.vignette_roundness = 100.0;
+    });
+    let row = vec![[0.5_f32, 0.5, 0.5, 1.0]; 7];
+    let rect_out = run_frame(
+        &node_from_params(rectangular.parameters()),
+        &row,
+        7,
+        1,
+        tt(0),
+    );
+    let circ_out = run_frame(&node_from_params(circular.parameters()), &row, 7, 1, tt(0));
+    assert_close(rect_out[6][0], 0.25, "roundness -100 reaches the row edge");
+    assert_close(
+        circ_out[6][0],
+        0.5,
+        "roundness +100 keeps the row edge outside",
+    );
+    assert_eq!(bits4(rect_out[3]), bits4(row[3]), "row centre untouched");
+
+    // Feather softens the boundary: same pixel (roundness 0, midpoint 60, amount
+    // -2, d = 0.606) is fully vignetted at feather 0 and partially at feather 100.
+    let feather0 = grade_with(|p| {
+        p.vignette_amount = -2.0;
+        p.vignette_midpoint = 60.0;
+        p.vignette_feather = 0.0;
+    });
+    let feather100 = grade_with(|p| {
+        p.vignette_amount = -2.0;
+        p.vignette_midpoint = 60.0;
+        p.vignette_feather = 100.0;
+    });
+    let f0 = run_frame(&node_from_params(feather0.parameters()), &row, 7, 1, tt(0));
+    let f100 = run_frame(
+        &node_from_params(feather100.parameters()),
+        &row,
+        7,
+        1,
+        tt(0),
+    );
+    assert!(f0[6][0] < f100[6][0] && f100[6][0] < 0.5);
+    assert_frame_matches_oracle(
+        feather100.parameters(),
+        WS,
+        &row,
+        7,
+        1,
+        &f100,
+        "feather 100 soft edge",
+    );
+
+    // Pipeline order: vignette is last, after the local correction. Compare the
+    // design output with the reversed (vignette-first) alternative for a 3x1
+    // frame at the left edge, where the multiplier is exp2(0.5) ~= 1.414.
+    let ordered = grade_with(|p| {
+        p.hsl_correction_contrast = 120.0;
+        p.vignette_amount = 1.0;
+        p.vignette_midpoint = 50.0;
+        p.vignette_feather = 0.0;
+    });
+    let order_frame = vec![[0.4_f32, 0.3, 0.2, 1.0]; 3];
+    let actual = run_frame(
+        &node_from_params(ordered.parameters()),
+        &order_frame,
+        3,
+        1,
+        tt(0),
+    );
+    assert_frame_matches_oracle(
+        ordered.parameters(),
+        WS,
+        &order_frame,
+        3,
+        1,
+        &actual,
+        "correction then vignette",
+    );
+    let x0 = [0.4_f64, 0.3, 0.2];
+    let vignetted_first = ref_vignette(ordered.parameters(), x0, 0, 0, 3, 1).expect("vignette");
+    let reversed_pre =
+        ref_local_pre(ordered.parameters(), WS, vignetted_first).expect("reversed local pre");
+    let reversed = ref_local_after(ordered.parameters(), WS, reversed_pre, reversed_pre)
+        .expect("reversed local after");
+    assert!(
+        (f64::from(actual[0][0]) - reversed[0]).abs() > 1.0e-4,
+        "vignette-before-correction alternative would give {reversed:?}, design order gave {:?}",
+        actual[0]
+    );
+}
+
+#[test]
+fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_closed() {
+    let params = parameters_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_add_color = [0.0, 1.0, 0.0, 1.0];
+        p.hsl_remove_color = [0.0, 0.0, 1.0, 1.0];
+        p.hsl_denoise = 60.0;
+        p.hsl_blur = 35.0;
+        p.hsl_correction_contrast = 80.0;
+        p.hsl_correction_sharpen = 40.0;
+        p.hsl_correction_saturation = 80.0;
+        p.vignette_amount = -1.25;
+        p.vignette_midpoint = 40.0;
+        p.vignette_feather = 30.0;
+    });
+    let grade = LumetriColorGrade::new(params, WS).expect("Stage C active grade");
+    assert!(grade.uses_spatial_pass());
+    let frame = vec![
+        [0.8_f32, 0.2, 0.1, 1.0],
+        [0.5, 0.6, 0.2, 0.000_001],
+        [0.8, 0.2, 0.1, 0.0],
+        [0.7, 0.4, 0.2, 0.5],
+        [f32::NAN, 0.2, 0.3, 1.0],
+        [0.2, f32::INFINITY, 0.3, 1.0],
+        [0.2, 0.3, f32::NEG_INFINITY, 1.0],
+        [0.8, 0.2, 0.1, f32::NAN],
+    ];
+    let op = EffectRenderOp::LumetriColor { grade };
+    let mut output = frame.clone();
+    let supported = crate::adjustment::apply_render_op_f32_controlled(
+        &mut output,
+        4,
+        2,
+        ImageSampling::UNIT_SQUARE,
+        &op,
+        0,
+        &mut || Ok::<(), &'static str>(()),
+    )
+    .expect("raw Stage C edge run");
+    assert!(supported);
+    for index in [2usize, 4, 5, 6, 7] {
+        assert_eq!(
+            output[index].map(f32::to_bits),
+            frame[index].map(f32::to_bits),
+            "ineligible/non-finite pixel {index} must be returned bit-for-bit"
+        );
+    }
+    for index in [0usize, 1, 3] {
+        assert_eq!(output[index][3].to_bits(), frame[index][3].to_bits());
+    }
+    let expected = ref_frame_oracle(&params, WS, &frame, 4, 2);
+    for index in [0usize, 1, 3] {
+        for channel in 0..3 {
+            assert_close(
+                output[index][channel],
+                expected[index][channel],
+                &format!("Stage C eligible edge pixel {index} channel {channel}"),
+            );
+        }
+    }
+    assert_ne!(
+        output[0].map(f32::to_bits),
+        frame[0].map(f32::to_bits),
+        "eligible pixel 0 is processed"
+    );
+    assert_ne!(
+        output[1].map(f32::to_bits),
+        frame[1].map(f32::to_bits),
+        "tiny positive alpha pixel 1 is eligible and processed"
+    );
+
+    // A Show Mask grade with median + blur over a frame containing hidden
+    // (alpha 0 / non-finite) pixels never lets those samples seed the refine.
+    let show_params = parameters_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_denoise = 100.0;
+        p.hsl_blur = 20.0;
+    });
+    let show_grade = LumetriColorGrade::new(show_params, WS).expect("show mask spatial grade");
+    let show_frame = vec![
+        [1.0_f32, 0.0, 0.0, 1.0],
+        [0.3, 0.3, 0.3, 1.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [f32::NAN, 0.2, 0.3, 1.0],
+        [0.8, 0.1, 0.05, 0.5],
+        [0.3, 0.3, 0.3, 1.0],
+    ];
+    let show_op = EffectRenderOp::LumetriColor { grade: show_grade };
+    let mut show_out = show_frame.clone();
+    let supported = crate::adjustment::apply_render_op_f32_controlled(
+        &mut show_out,
+        6,
+        1,
+        ImageSampling::UNIT_SQUARE,
+        &show_op,
+        0,
+        &mut || Ok::<(), &'static str>(()),
+    )
+    .expect("show mask edge run");
+    assert!(supported);
+    let show_expected = ref_frame_oracle(&show_params, WS, &show_frame, 6, 1);
+    for index in [0usize, 1, 4, 5] {
+        for channel in 0..3 {
+            assert_close(
+                show_out[index][channel],
+                show_expected[index][channel],
+                &format!("show mask eligible pixel {index} channel {channel}"),
+            );
+        }
+    }
+    for index in [2usize, 3] {
+        assert_eq!(
+            show_out[index].map(f32::to_bits),
+            show_frame[index].map(f32::to_bits)
+        );
+    }
+
+    // Vignette overflow: amount 5 at a 3x1 edge has multiplier exp2(2.5) ~= 5.66;
+    // a finite huge pixel overflows and restores its original bits (alpha kept),
+    // while the centre (d = 0) remains exact.
+    let vignette = grade_with(|p| {
+        p.vignette_amount = 5.0;
+        p.vignette_feather = 0.0;
+    });
+    let huge = [3.0e38_f32, 2.0e38, 1.0e38, 1.0];
+    let huge_half_alpha = [3.0e38_f32, 2.0e38, 1.0e38, 0.5];
+    let normal = [0.3_f32, 0.2, 0.1, 1.0];
+    let mut overflow_frame = vec![huge, normal, huge_half_alpha];
+    assert!(lumetri_color_frame_f32(
+        &mut overflow_frame,
+        3,
+        1,
+        &vignette
+    ));
+    assert_eq!(bits4(overflow_frame[0]), bits4(huge));
+    assert_eq!(bits4(overflow_frame[1]), bits4(normal));
+    assert_eq!(bits4(overflow_frame[2]), bits4(huge_half_alpha));
+    let overflow_expected = ref_frame_oracle(
+        vignette.parameters(),
+        WS,
+        &[huge, normal, huge_half_alpha],
+        3,
+        1,
+    );
+    assert_eq!(overflow_expected[0][0], f64::from(huge[0]));
+    assert_eq!(overflow_expected[1][0], f64::from(normal[0]));
+    assert_eq!(overflow_expected[2][3], 0.5);
+
+    // Local-correction contrast overflow on the same huge pixel also falls back
+    // to the original bits rather than publishing an infinity.
+    let contrast = grade_with(|p| p.hsl_correction_contrast = 150.0);
+    let mut contrast_frame = vec![huge, normal];
+    assert!(lumetri_color_frame_f32(
+        &mut contrast_frame,
+        2,
+        1,
+        &contrast
+    ));
+    assert_eq!(bits4(contrast_frame[0]), bits4(huge));
+    assert!(contrast_frame[1].iter().all(|value| value.is_finite()));
+
+    // Spatial checkpoint cadence: Show Mask + denoise + blur over 5000 pixels
+    // runs the pre fill plus raw mask, median, blur h, blur v and show output
+    // passes = entry + 6 two-chunk passes + final = 14 polls. Point-only Stage C
+    // correction (anchors active, no refine/sharpen) keeps the 4-poll cadence.
+    let show_spatial = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_show_mask = true;
+        p.hsl_denoise = 50.0;
+        p.hsl_blur = 40.0;
+    });
+    assert!(show_spatial.uses_spatial_pass());
+    let large = vec![[0.8_f32, 0.2, 0.1, 1.0]; 5_000];
+    let mut controlled = large.clone();
+    let mut calls = 0usize;
+    apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &show_spatial, &mut || {
+        calls += 1;
+        Ok::<(), &'static str>(())
+    })
+    .expect("show-mask controlled run");
+    assert_eq!(
+        calls, 14,
+        "entry + B0 fill + raw + median + blur h + blur v + show output chunks + final"
+    );
+    let mut helper = large.clone();
+    assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &show_spatial));
+    assert_eq!(controlled, helper);
+    // Cancelling at the third poll aborts during the B0 fill's second chunk.
+    let mut cancelled = large.clone();
+    let mut cancel_calls = 0usize;
+    let result = apply_lumetri_color_rgba_f32_controlled(
+        &mut cancelled,
+        100,
+        50,
+        &show_spatial,
+        &mut || {
+            cancel_calls += 1;
+            if cancel_calls >= 3 {
+                Err("cancel C")
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        result,
+        Err(LumetriColorExecutionError::Checkpoint("cancel C"))
+    );
+    assert_eq!(cancel_calls, 3);
+
+    let point_c = grade_with(|p| {
+        p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
+        p.hsl_correction_contrast = 20.0;
+    });
+    assert!(!point_c.uses_spatial_pass());
+    let mut point_buffer = large.clone();
+    let mut point_calls = 0usize;
+    apply_lumetri_color_rgba_f32_controlled(&mut point_buffer, 100, 50, &point_c, &mut || {
+        point_calls += 1;
+        Ok::<(), &'static str>(())
+    })
+    .expect("point-only C controlled run");
+    assert_eq!(
+        point_calls, 4,
+        "point-only C keeps entry + 2 chunks + final"
+    );
+
+    // Non-finite RGB through the scalar entry stays bit-exact even with Stage C
+    // active; a finite extended pixel is processed without clamping.
+    for rgb in [
+        [f32::NAN, 0.2, 0.3],
+        [0.2, f32::INFINITY, 0.3],
+        [0.2, 0.3, f32::NEG_INFINITY],
+    ] {
+        assert_eq!(
+            bits3(grade.apply_rgb(rgb)),
+            bits3(rgb),
+            "Stage C non-finite RGB"
+        );
+    }
+    let extended = [2.0_f32, -0.1, 0.5, 1.0];
+    let extended_out = grade.apply_pixel(extended);
+    assert_eq!(extended_out[3].to_bits(), 1.0_f32.to_bits());
+}
