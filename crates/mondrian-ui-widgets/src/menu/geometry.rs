@@ -86,12 +86,7 @@ pub(crate) fn preferred_trigger_width(
 ) -> f32 {
     use crate::text_metrics::measure_single_line;
     let metrics = MenuMetrics::current();
-    let theme = mondrian_ui_theme::current_theme();
-    let size = match trigger_style {
-        DropdownTriggerStyle::Filled => theme.typography.body.font_size,
-        DropdownTriggerStyle::MenuBar => theme.typography.button.font_size,
-    };
-    let label_width = measure_single_line(label, size).0.ceil();
+    let label_width = measure_single_line(label, metrics.measure_font_size).0.ceil();
     match trigger_style {
         DropdownTriggerStyle::Filled => {
             let content_width = label_width + metrics.trigger_padding_x * 2.0 + metrics.arrow_space;
@@ -161,7 +156,7 @@ pub(crate) fn menu_rect(
     let popup_max = metrics.popup_max_height.min(avail_height);
     let viewport_capped = (popup_max / item_height).floor().max(1.0) as usize;
     let count = visible_item_count(items.len(), max_visible_items).min(viewport_capped);
-    let visible_height = count as f32 * item_height;
+    let visible_height = content_height(&items[..count], item_height);
     let width = bounds.width.max(preferred_menu_width(
         items,
         trigger_label,
@@ -177,24 +172,56 @@ pub(crate) fn menu_rect(
     )
 }
 
+// Every popup uses these spans for painting, hit testing and keyboard scrolling.
+pub(crate) fn row_spans(
+    items: &[MenuItem],
+    item_height: f32,
+) -> impl Iterator<Item = (f32, f32)> + '_ {
+    let divider = mondrian_ui_theme::current_theme().spacing.md.min(item_height);
+    items.iter().scan(0.0, move |top, item| {
+        let height = if item.is_separator() {
+            divider
+        } else {
+            item_height
+        };
+        let span = (*top, height);
+        *top += height;
+        Some(span)
+    })
+}
+
+pub(crate) fn item_rects(
+    menu_rect: Rect,
+    items: &[MenuItem],
+    item_height: f32,
+    scroll_offset: f32,
+) -> impl Iterator<Item = Rect> + '_ {
+    let padding = MenuMetrics::current().popup_padding;
+    row_spans(items, item_height).map(move |(top, height)| {
+        Rect::new(
+            menu_rect.x + padding,
+            menu_rect.y + padding + top - scroll_offset,
+            (menu_rect.width - padding * 2.0).max(1.0),
+            height,
+        )
+    })
+}
+
 pub(crate) fn item_rect(
     menu_rect: Rect,
+    items: &[MenuItem],
     index: usize,
     item_height: f32,
     scroll_offset: f32,
 ) -> Rect {
-    let metrics = MenuMetrics::current();
-    Rect::new(
-        menu_rect.x + metrics.popup_padding,
-        menu_rect.y + metrics.popup_padding + index as f32 * item_height - scroll_offset,
-        (menu_rect.width - metrics.popup_padding * 2.0).max(1.0),
-        item_height,
-    )
+    item_rects(menu_rect, items, item_height, scroll_offset)
+        .nth(index)
+        .unwrap_or(Rect::ZERO)
 }
 
 pub(crate) fn item_at(
     menu_rect: Rect,
-    items_len: usize,
+    items: &[MenuItem],
     item_height: f32,
     scroll_offset: f32,
     position: Point,
@@ -202,19 +229,7 @@ pub(crate) fn item_at(
     if !menu_rect.contains(position) {
         return None;
     }
-    let relative_y =
-        position.y - (menu_rect.y + MenuMetrics::current().popup_padding) + scroll_offset;
-    if relative_y < 0.0 {
-        return None;
-    }
-    let index = (relative_y / item_height).floor() as usize;
-    if index < items_len
-        && item_rect(menu_rect, index, item_height, scroll_offset).contains(position)
-    {
-        Some(index)
-    } else {
-        None
-    }
+    item_rects(menu_rect, items, item_height, scroll_offset).position(|row| row.contains(position))
 }
 
 // ── Scroll helpers ───────────────────────────────────────────────────────────────
@@ -223,17 +238,12 @@ pub(crate) fn visible_item_count(total_items: usize, max_visible_items: usize) -
     total_items.min(max_visible_items.max(1))
 }
 
-pub(crate) fn visible_content_height(visible_items: usize, item_height: f32) -> f32 {
-    visible_items as f32 * item_height
+pub(crate) fn content_height(items: &[MenuItem], item_height: f32) -> f32 {
+    row_spans(items, item_height).map(|(_, height)| height).sum()
 }
 
-pub(crate) fn content_height(total_items: usize, item_height: f32) -> f32 {
-    total_items as f32 * item_height
-}
-
-pub(crate) fn max_scroll_y(total_items: usize, visible_items: usize, item_height: f32) -> f32 {
-    (content_height(total_items, item_height) - visible_content_height(visible_items, item_height))
-        .max(0.0)
+pub(crate) fn max_scroll_y(items: &[MenuItem], viewport: f32, item_height: f32) -> f32 {
+    (content_height(items, item_height) - viewport).max(0.0)
 }
 
 pub(crate) fn clamp_scroll_offset(scroll_offset: f32, max_y: f32) -> f32 {
@@ -244,25 +254,27 @@ pub(crate) fn clamp_scroll_offset(scroll_offset: f32, max_y: f32) -> f32 {
 pub(crate) fn scroll_to_visible(
     hovered_index: Option<usize>,
     scroll_offset: f32,
-    visible_items: usize,
-    total_items: usize,
+    viewport: f32,
+    items: &[MenuItem],
     item_height: f32,
 ) -> f32 {
     let Some(index) = hovered_index else {
         return scroll_offset;
     };
-    let row_top = index as f32 * item_height;
-    let row_bottom = row_top + item_height;
+    let Some((row_top, height)) = row_spans(items, item_height).nth(index) else {
+        return scroll_offset;
+    };
+    let row_bottom = row_top + height;
     let view_top = scroll_offset;
-    let view_bottom = scroll_offset + visible_items as f32 * item_height;
+    let view_bottom = scroll_offset + viewport;
     let new = if row_top < view_top {
         row_top
     } else if row_bottom > view_bottom {
-        row_bottom - visible_items as f32 * item_height
+        row_bottom - viewport
     } else {
         return scroll_offset;
     };
-    clamp_scroll_offset(new, max_scroll_y(total_items, visible_items, item_height))
+    clamp_scroll_offset(new, max_scroll_y(items, viewport, item_height))
 }
 
 // ── Submenu ─────────────────────────────────────────────────────────────────────────
@@ -277,7 +289,7 @@ pub(crate) fn submenu_rect(
 ) -> Rect {
     let metrics = MenuMetrics::current();
     let count = children.len().min(max_visible_items);
-    let height = count as f32 * item_height + metrics.popup_padding * 2.0;
+    let height = content_height(&children[..count], item_height) + metrics.popup_padding * 2.0;
     let longest = children
         .iter()
         .filter(|c| !c.is_separator())

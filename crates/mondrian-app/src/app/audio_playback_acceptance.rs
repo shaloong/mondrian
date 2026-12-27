@@ -1178,7 +1178,9 @@ mod tests {
             super::super::playback_acceptance::PreviewProcessMemoryEvidenceCollector::default();
         #[cfg(target_os = "macos")]
         let memory_backend = ProcessMemoryProbeBackend::MacOsLibprocProcessTree;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let memory_backend = ProcessMemoryProbeBackend::LinuxProcfsProcessTree;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let memory_backend = ProcessMemoryProbeBackend::WindowsToolhelpProcessTree;
         let memory_sample = || {
             ProcessMemoryProbeResult::observed(

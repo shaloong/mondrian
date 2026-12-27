@@ -209,7 +209,14 @@ impl AppState {
             // ── 项目操作 ──────────────────────────────────────────────────
             Action::OpenProject(path) => self.open_project_from_action(path),
             Action::SaveProject => {
-                self.request_project_save().map_err(mondrian_core::MondrianError::Other)?;
+                self.request_project_save().map_err(|error| {
+                    self.note_save_failure(
+                        false,
+                        false,
+                        super::ProjectPersistenceFailureCategory::RequestRejected,
+                    );
+                    mondrian_core::MondrianError::Other(error)
+                })?;
                 self.set_status_hint(AppMessage::new("status-saving"), false);
                 Ok(())
             }
@@ -341,6 +348,12 @@ impl AppState {
     }
 
     fn save_project_as_failure(&mut self, err: anyhow::Error) -> MondrianError {
+        // A rejected Save As never acquired destination authority. Reopen the picker.
+        self.note_save_failure(
+            false,
+            true,
+            super::ProjectPersistenceFailureCategory::RequestRejected,
+        );
         let reason = err.to_string();
         self.set_status_hint(
             AppMessage::new("status-save-as-failed")
@@ -483,7 +496,6 @@ impl AppState {
             );
             MondrianError::WorkflowStepFailed { step_id: "relink_asset".to_string(), reason }
         })?;
-        self.set_status_hint(AppMessage::new("status-relink-analyzing"), false);
         Ok(())
     }
 
@@ -1344,6 +1356,7 @@ impl AppState {
             AssetProductAction::ImportFiles(payload) => self
                 .import_media_into_folder_from_action(payload.paths, payload.folder_id.as_deref()),
             AssetProductAction::Relink(payload) => self.relink_asset_from_ui(payload),
+            AssetProductAction::DecideRelink(decision) => self.decide_relink(decision),
             AssetProductAction::SetInterpretation(payload) => {
                 self.set_asset_interpretation_from_ui(payload)
             }
@@ -1888,14 +1901,31 @@ impl AppState {
             ProjectProductAction::UpdateColorEnvironment(payload) => {
                 self.update_project_color_environment(payload.color_environment)
             }
+            ProjectProductAction::RetryAutosave => self.retry_autosave(),
+            ProjectProductAction::UpdateSettings(payload) => {
+                self.update_project_settings(payload.color_environment, payload.proxy_enabled)
+            }
         }
     }
 
     fn dispatch_sequence_product_action(&mut self, action: SequenceProductAction) -> Result<()> {
         match action {
             SequenceProductAction::New => {
-                let next = self.export_sequences_snapshot().len() + 1;
+                let next = self.sequences().len() + 1;
                 self.new_sequence(&format!("Sequence {next}")).map(|_| ())
+            }
+            SequenceProductAction::CreateNamed(payload) => {
+                let name = payload.name.trim();
+                if name.is_empty() {
+                    return Err(MondrianError::WorkflowStepFailed {
+                        step_id: "create_named".into(),
+                        reason: "序列名称不能为空".into(),
+                    });
+                }
+                match payload.duplicate_of {
+                    Some(id) => self.duplicate_sequence(id, name).map(|_| ()),
+                    None => self.new_sequence(name).map(|_| ()),
+                }
             }
             SequenceProductAction::ReturnToParent => require_action_executed(
                 self.return_to_parent_sequence()?,
@@ -4865,19 +4895,108 @@ mod tests {
     }
 
     #[test]
+    fn relink_difference_cancel_and_stale_confirmation_preserve_binding() {
+        use crate::app::ui_actions::{asset_decide_relink_action, AssetRelinkDecision};
+        let folder = tempfile::tempdir().expect("test folder");
+        let original = folder.path().join("clip.wav");
+        let replacement = folder.path().join("alternate.wav");
+        write_minimal_wav(&original);
+        write_minimal_wav(&replacement);
+        let library = AssetLibrary::open(folder.path().join("library")).expect("library");
+        let asset_id = commit_probed_test_media(&library, &original);
+        let original_revision = library.database_revision().unwrap();
+        let (mut state, _, _) = state_with_two_video_tracks();
+        state.test_set_asset_library(Some(library));
+        state.seek(12).expect("bind still");
+        let original_ticket =
+            state.pending_playback_frame_demand_identity().expect("original picture");
+        let mut previous_decision = None;
+        for accept in [false, true] {
+            state
+                .dispatch_action(assets_relink_asset_action(AssetsRelinkAssetPayload {
+                    asset_id,
+                    path: replacement.clone(),
+                }))
+                .expect("admit");
+            assert_eq!(
+                state.status_hint().map(|(message, _)| message.id),
+                Some("status-relink-analyzing")
+            );
+            if accept {
+                state.set_status_hint(crate::app::AppMessage::new("status-saving"), false);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while state.pending_relink_decision().is_none() {
+                state.poll_media_asset_mutations();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let decision = state.pending_relink_decision().expect("review");
+            assert_eq!(
+                state.status_hint().map(|(message, _)| message.id),
+                accept.then_some("status-saving")
+            );
+            let before = state.media_asset_mutation_diagnostics();
+            assert_eq!((before.outstanding, before.transport_occupied), (1, 0));
+            assert_eq!(
+                state.asset_library().unwrap().database_revision().unwrap(),
+                original_revision
+            );
+            if let Some(stale) = previous_decision {
+                assert!(state.dispatch_action(asset_decide_relink_action(stale)).is_err());
+                assert_eq!(state.pending_relink_decision(), Some(decision));
+                std::fs::write(&replacement, b"changed after review").unwrap();
+            }
+            previous_decision = Some(AssetRelinkDecision { accept: true, ..decision });
+            state
+                .dispatch_action(asset_decide_relink_action(AssetRelinkDecision {
+                    accept,
+                    ..decision
+                }))
+                .expect("decide");
+            assert_eq!(
+                state.asset_library().unwrap().database_revision().unwrap(),
+                original_revision
+            );
+            assert_eq!(state.media_asset_mutation_diagnostics().outstanding, 0);
+            assert!(state.pending_relink_decision().is_none());
+            assert!(state.media_asset_mutations.last_committed_relink.is_none());
+            assert_eq!(
+                state.pending_playback_frame_demand_identity(),
+                Some(original_ticket)
+            );
+            if !accept {
+                assert!(state.status_hint().is_none());
+            }
+        }
+        let diagnostics = state.media_asset_mutation_diagnostics();
+        assert_eq!((diagnostics.cancellations, diagnostics.failures), (1, 1));
+    }
+
+    #[test]
     fn dispatch_assets_relink_asset_updates_library_path_and_publishes_reload() {
-        let mut state = AppState::new();
+        let (mut state, _, _) = state_with_two_video_tracks();
         let library_root = unique_temp_path("assets-relink-action-library");
         let media_root = unique_temp_path("assets-relink-action-media");
         std::fs::create_dir_all(&media_root).expect("media root");
         let original_path = media_root.join("original.wav");
-        let replacement_path = media_root.join("replacement.wav");
+        std::fs::create_dir_all(media_root.join("moved")).expect("moved folder");
+        let replacement_path = media_root.join("moved").join("original.wav");
         write_minimal_wav(&original_path);
         write_minimal_wav(&replacement_path);
 
         let library = AssetLibrary::open(library_root.clone()).expect("library");
         let asset_id = commit_probed_test_media(&library, &original_path);
         state.test_set_asset_library(Some(library));
+        state.seek(12).expect("bind still");
+        let old = state
+            .playback_frame_presentation_ticket(mondrian_playback::FramePresentationQuality::Ready)
+            .expect("initial ticket");
+        state
+            .complete_frame_presentation(old, std::time::Instant::now())
+            .expect("settle picture");
+        assert!(state.pending_playback_frame_demand_identity().is_none());
+        let before = state.playback_diagnostic_snapshot();
         let events = state.event_bus.subscribe();
 
         state
@@ -4887,6 +5006,17 @@ mod tests {
             }))
             .expect("relink asset");
         poll_media_asset_mutations_until_idle(&mut state);
+        assert!(state.media_asset_mutations.last_committed_relink.is_some());
+        let renewed = state
+            .pending_playback_frame_demand_identity()
+            .expect("relink needs a fresh picture");
+        assert_ne!(renewed, old.identity());
+        assert_eq!(state.playback_diagnostic_snapshot(), before);
+        assert!(state.complete_frame_presentation(old, std::time::Instant::now()).is_none());
+        assert_eq!(
+            state.pending_playback_frame_demand_identity(),
+            Some(renewed)
+        );
 
         let asset = state
             .asset_library()

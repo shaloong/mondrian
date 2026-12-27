@@ -2,6 +2,7 @@
 //!
 //! 支持 Normal / Hovered / Pressed 三态 + 点击派发 Action。
 
+#[cfg(test)]
 use mondrian_core::Color;
 use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
@@ -12,7 +13,7 @@ use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_theme::{Theme, ThemePreset};
 use std::cell::Cell;
 
-use crate::paint::{centered_text_origin_y, color_with_alpha, mix_color, paint_focus_ring};
+use crate::paint::{centered_text_origin_y, mix_color, paint_focus_ring};
 use crate::text_metrics::{centered_text_x, measure_single_line};
 use crate::vector_icon::VectorIcon;
 
@@ -43,6 +44,7 @@ pub struct Button {
     inspection_identity: crate::control_inspection::ControlInspectionIdentity,
     label: String,
     leading_icon: Option<VectorIcon>,
+    icon_at_end: bool,
     bounds: Rect,
     state: ButtonState,
     enabled: bool,
@@ -100,6 +102,7 @@ impl Button {
             inspection_identity: crate::control_inspection::ControlInspectionIdentity::default(),
             label: label.into(),
             leading_icon: None,
+            icon_at_end: false,
             bounds: Rect::ZERO,
             state: ButtonState::Normal,
             enabled: true,
@@ -125,7 +128,15 @@ impl Button {
 
     /// Paint a vector icon before the label.
     pub fn with_leading_icon(mut self, icon: VectorIcon) -> Self {
+        self.icon_at_end = false;
         self.leading_icon = Some(icon);
+        self
+    }
+
+    /// Place the disclosure glyph at the end of a full-width label button.
+    pub fn with_trailing_icon(mut self, icon: VectorIcon) -> Self {
+        self.leading_icon = Some(icon);
+        self.icon_at_end = true;
         self
     }
 
@@ -355,18 +366,20 @@ impl Widget for Button {
         let tokens = &ctx.theme.colors;
         let font_size = visual.font_size;
 
-        let bg = if !self.enabled {
-            tokens.muted
-        } else if self.style == ButtonStyle::Minimal {
-            if self.active {
-                color_with_alpha(tokens.foreground, 0.09)
+        let bg = if self.style == ButtonStyle::Minimal {
+            if self.enabled && self.state == ButtonState::Pressed {
+                tokens.surface_2
             } else {
-                match self.state {
-                    ButtonState::Normal => Color::TRANSPARENT,
-                    ButtonState::Hovered => color_with_alpha(tokens.foreground, 0.06),
-                    ButtonState::Pressed => color_with_alpha(tokens.foreground, 0.04),
-                }
+                crate::paint::tool_colors(
+                    tokens,
+                    self.enabled,
+                    self.state == ButtonState::Hovered,
+                    self.active,
+                )
+                .0
             }
+        } else if !self.enabled {
+            tokens.muted
         } else if self.style == ButtonStyle::Primary {
             let amount = match self.state {
                 ButtonState::Normal => 0.0,
@@ -403,17 +416,47 @@ impl Widget for Button {
         }
         self.paint_focus_indicator(ctx);
 
-        let content = self.bounds.inset(visual.padding_x, 0.0);
+        // A flex row may give compact text actions less than their ideal width.
+        // Release internal padding before clipping a short label such as Solo.
+        let padding =
+            if self.style == ButtonStyle::Minimal && !self.text_left && self.leading_icon.is_none()
+            {
+                ctx.theme.spacing.xs
+            } else {
+                visual.padding_x
+            };
+        let content = self.bounds.inset(padding, 0.0);
         let icon_size = visual.icon_size.min(content.height).max(1.0);
         let icon_color = if !self.enabled {
-            tokens.muted_foreground
+            tokens.text_disabled
         } else if self.style == ButtonStyle::Primary {
             tokens.primary_foreground
         } else {
             tokens.foreground
         };
 
-        if let Some(icon) = &self.leading_icon {
+        if let Some(icon) = &self.leading_icon
+            && self.icon_at_end
+        {
+            let size = icon_size.min(content.width.max(0.0));
+            let x = content.x + content.width - size;
+            let icon_rect = Rect::new(x, content.y + (content.height - size) * 0.5, size, size);
+            icon.paint(ctx, icon_rect, tokens.muted_foreground);
+            let text_rect = Rect::new(
+                content.x,
+                content.y,
+                (x - visual.icon_gap - content.x).max(0.0),
+                content.height,
+            );
+            paint_button_label(
+                ctx,
+                &self.label,
+                text_rect,
+                text_rect.x,
+                font_size,
+                icon_color,
+            );
+        } else if let Some(icon) = &self.leading_icon {
             let (label_width, _) = measure_single_line(&self.label, font_size);
             let gap = if self.label.is_empty() {
                 0.0

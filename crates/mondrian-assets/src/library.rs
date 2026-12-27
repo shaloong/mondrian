@@ -264,6 +264,11 @@ impl AssetMediaProbeCandidate {
         &self.path
     }
 
+    /// Classify the candidate using the same rules as import and relink commit.
+    pub fn kind(&self) -> Result<AssetKind> {
+        detect_asset_kind(&self.media_info, &self.path)
+    }
+
     /// Exact file revision whose probe facts are carried.
     pub const fn source_fingerprint(&self) -> MediaFileFingerprint {
         self.source_fingerprint

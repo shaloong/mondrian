@@ -96,14 +96,8 @@ pub(crate) enum NativeVisualGuiWorkPurpose {
     Observe,
     /// The real editor explicitly requested a nonrealtime refresh.
     EditorRefresh,
-}
-impl NativeVisualGuiWorkPurpose {
-    fn state(self) -> EffectProcessorGuiState {
-        match self {
-            Self::Observe => EffectProcessorGuiState::Open,
-            Self::EditorRefresh => EffectProcessorGuiState::QuestionWork,
-        }
-    }
+    /// A settled redraw may carry an unclaimed refresh, never issue one.
+    StillPoll,
 }
 
 #[derive(Debug)]
@@ -113,6 +107,7 @@ struct GuiState {
     active_panel: bool,
     registered_sections: usize,
     current_work: Option<PreviewProcessorFeedbackScope>,
+    refresh_pending: bool,
     question: Weak<QuestionCell>,
     action_binding: Option<Arc<ActionBinding>>,
 }
@@ -193,6 +188,7 @@ impl PreviewNativeGuiController {
                     active_panel: false,
                     registered_sections: 0,
                     current_work: None,
+                    refresh_pending: false,
                     question: Weak::new(),
                     action_binding: None,
                 }),
@@ -253,6 +249,17 @@ impl PreviewNativeGuiController {
         {
             return None;
         }
+        // Still work can be replaced in the queue, or pruned on dependency
+        // discovery before the processor runs. Keep the editor's one refresh
+        // only across redraws of the same live view and transport epoch.
+        state.refresh_pending = match purpose {
+            NativeVisualGuiWorkPurpose::EditorRefresh => true,
+            NativeVisualGuiWorkPurpose::Observe => false,
+            NativeVisualGuiWorkPurpose::StillPoll => {
+                state.refresh_pending
+                    && state.current_work.is_some_and(|previous| previous.epoch == scope.epoch)
+            }
+        };
         if state.current_work != Some(scope) {
             if let Some(question) = state.question.upgrade() {
                 question.dismiss();
@@ -264,7 +271,7 @@ impl PreviewNativeGuiController {
             lifetime: Arc::downgrade(&self.lifetime),
             view: state.view.clone(),
             scope,
-            purpose,
+            refresh_eligible: state.refresh_pending,
         })
     }
 
@@ -394,7 +401,7 @@ pub(crate) struct PreviewNativeGuiWork {
     lifetime: Weak<GuiLifetime>,
     view: NativeVisualAuthorView,
     scope: PreviewProcessorFeedbackScope,
-    purpose: NativeVisualGuiWorkPurpose,
+    refresh_eligible: bool,
 }
 impl PreviewNativeGuiWork {
     fn is_current(&self) -> bool {
@@ -424,6 +431,7 @@ impl PreviewNativeGuiWork {
         )?;
         Some(Arc::new(PreviewNativeQuestionService {
             work: self,
+            editor_refresh: std::sync::OnceLock::new(),
             publication: Box::new(publication),
             action_publication: Arc::new(action_publication),
             cell: Mutex::new(None),
@@ -590,6 +598,7 @@ impl NativeVisualQuestionPresentation {
 
 struct PreviewNativeQuestionService {
     work: PreviewNativeGuiWork,
+    editor_refresh: std::sync::OnceLock<bool>,
     publication: Box<Publication>,
     action_publication: Arc<ActionPublication>,
     cell: Mutex<Option<Arc<QuestionCell>>>,
@@ -603,6 +612,23 @@ impl std::fmt::Debug for PreviewNativeQuestionService {
             .finish_non_exhaustive()
     }
 }
+impl PreviewNativeQuestionService {
+    // Claim at the first matching processor query, not on queue submission.
+    // Repeated state and reply samples must agree for this same service.
+    fn editor_refresh(&self) -> bool {
+        self.work.refresh_eligible
+            && *self.editor_refresh.get_or_init(|| {
+                self.work.lifetime.upgrade().is_some_and(|lifetime| {
+                    lifetime.state.lock().is_ok_and(|mut state| {
+                        gui_present(&state)
+                            && state.view == self.work.view
+                            && state.current_work == Some(self.work.scope)
+                            && std::mem::take(&mut state.refresh_pending)
+                    })
+                })
+            })
+    }
+}
 impl EffectProcessorQuestionService for PreviewNativeQuestionService {
     fn maximum_storage_bytes(&self) -> usize {
         self.capacity_bytes
@@ -612,10 +638,12 @@ impl EffectProcessorQuestionService for PreviewNativeQuestionService {
         preparation: EffectFloatProcessorPreparation,
         _revision: u64,
     ) -> EffectProcessorGuiState {
-        if self.work.admits(preparation) {
-            self.work.purpose.state()
-        } else {
+        if !self.work.admits(preparation) {
             EffectProcessorGuiState::Closed
+        } else if self.editor_refresh() {
+            EffectProcessorGuiState::QuestionWork
+        } else {
+            EffectProcessorGuiState::Open
         }
     }
     fn gui_presence(
@@ -660,9 +688,7 @@ impl EffectProcessorQuestionService for PreviewNativeQuestionService {
         Some(Arc::downgrade(&presence))
     }
     fn question(&self, view: EffectProcessorQuestionView<'_>) -> EffectProcessorQuestionState {
-        if !self.work.admits(view.preparation)
-            || self.work.purpose == NativeVisualGuiWorkPurpose::Observe
-        {
+        if !self.work.admits(view.preparation) || !self.editor_refresh() {
             return EffectProcessorQuestionState::Unavailable;
         }
         let Ok(mut slot) = self.cell.lock() else {
@@ -923,6 +949,10 @@ pub(crate) struct PreviewNativeGuiWorkBatch {
     works: Vec<PreviewNativeGuiWork>,
 }
 impl PreviewNativeGuiWorkBatch {
+    pub(crate) fn carries_editor_refresh(&self) -> bool {
+        self.works.iter().any(|work| work.refresh_eligible)
+    }
+
     pub(crate) fn service(
         self,
         result_slots: usize,
@@ -1301,6 +1331,80 @@ pub(crate) mod question_contract_tests {
             !fixture.session.history().can_undo(),
             "read-only UI replies do not author edits"
         );
+    }
+
+    #[test]
+    fn queued_editor_refresh_survives_polling_and_dependency_replanning_only_once() {
+        use NativeVisualGuiWorkPurpose::{EditorRefresh, StillPoll};
+        let fixture = fixture();
+        let planning = NativeVisualGuiPlanningIdentity {
+            session: fixture.session.session_id(),
+            author_generation: fixture.session.author_generation().get(),
+            sequence: fixture.presentation.author_view().sequence_id(),
+        };
+        let bind = |scope, purpose| {
+            fixture
+                .controller
+                .bind_work(planning, scope, purpose)
+                .expect("actual editor")
+                .service(2, |_| false, |_| false)
+                .expect("bounded service")
+        };
+        let mut scope = fixture.presentation.scope();
+        scope.generation += 1;
+        let pruned = bind(scope, EditorRefresh);
+        let replaced = bind(scope, StillPoll);
+        scope.generation += 1;
+        let current = bind(scope, StillPoll);
+        let duplicate = bind(scope, StillPoll);
+        assert_eq!(
+            pruned.gui_state(fixture.preparation, 7),
+            EffectProcessorGuiState::Closed
+        );
+        assert_eq!(
+            replaced.gui_state(fixture.preparation, 7),
+            EffectProcessorGuiState::Closed
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                current.gui_state(fixture.preparation, 7),
+                EffectProcessorGuiState::QuestionWork
+            );
+        }
+        assert_eq!(
+            duplicate.gui_state(fixture.preparation, 7),
+            EffectProcessorGuiState::Open
+        );
+        assert_eq!(
+            bind(scope, StillPoll).gui_state(fixture.preparation, 7),
+            EffectProcessorGuiState::Open
+        );
+    }
+
+    #[test]
+    fn pending_editor_refresh_never_transfers_to_playback_a_new_epoch_or_a_reopened_panel() {
+        use NativeVisualGuiWorkPurpose::{EditorRefresh, Observe, StillPoll};
+        let fixture = fixture();
+        let planning = NativeVisualGuiPlanningIdentity {
+            session: fixture.session.session_id(),
+            author_generation: fixture.session.author_generation().get(),
+            sequence: fixture.presentation.author_view().sequence_id(),
+        };
+        let bind = |scope, purpose| {
+            fixture.controller.bind_work(planning, scope, purpose).expect("current work")
+        };
+        let mut scope = fixture.presentation.scope();
+        scope.generation += 1;
+        bind(scope, EditorRefresh);
+        assert!(!bind(scope, Observe).refresh_eligible);
+        assert!(!bind(scope, StillPoll).refresh_eligible);
+        bind(scope, EditorRefresh);
+        scope.epoch = self::fixture().presentation.scope().epoch;
+        assert!(!bind(scope, StillPoll).refresh_eligible);
+        bind(scope, EditorRefresh);
+        fixture.controller.set_panel_active(false);
+        fixture.controller.set_panel_active(true);
+        assert!(!bind(scope, StillPoll).refresh_eligible);
     }
 
     #[test]

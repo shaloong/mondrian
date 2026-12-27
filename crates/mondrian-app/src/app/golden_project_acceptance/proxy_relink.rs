@@ -459,7 +459,9 @@ fn wait_for_proxy_completion(
         }
         ensure!(
             Instant::now() < deadline,
-            "timed out waiting for proxy generation for asset {asset_id}"
+            "timed out waiting for proxy generation for asset {asset_id}; pressure={:?}, proxy={:?}",
+            state.execution_resource_decision().pressure,
+            state.proxy_generation_diagnostics()
         );
         std::thread::sleep(Duration::from_millis(10));
     }

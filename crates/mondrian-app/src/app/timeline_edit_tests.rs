@@ -633,6 +633,7 @@ fn delete_sequence_rejects_nested_references() {
         )
         .expect("add nested");
 
+    assert!(!state.can_delete_sequence(child_id));
     let err = state.delete_sequence(child_id).expect_err("nested delete rejected");
     assert!(format!("{err}").contains("嵌套引用"));
 }

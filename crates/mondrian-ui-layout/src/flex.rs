@@ -99,7 +99,7 @@ impl FlexLayout {
             children.iter().map(|child| child.measure(child_constraint)).collect();
         let gap = self.gap * children.len().saturating_sub(1) as f32;
         if is_row {
-            let sizes = allocate_main_sizes(&measured, flex_grows, width, gap, true);
+            let sizes = allocate_main_sizes(children, &measured, flex_grows, width, gap, true);
             for ((child, size), measured) in children.iter().zip(sizes).zip(&mut measured) {
                 if size != width {
                     *measured = child.measure(LayoutConstraint {
@@ -184,7 +184,9 @@ impl FlexLayout {
         // ── Step 2: Main axis allocation ──
         let main_size = if is_row { inner.width } else { inner.height };
         let total_gap = self.gap * (n as f32 - 1.0).max(0.0);
-        let main_sizes = allocate_main_sizes(&measured, flex_grows, main_size, total_gap, is_row);
+        let main_sizes = allocate_main_sizes(
+            children, &measured, flex_grows, main_size, total_gap, is_row,
+        );
         // Stretch already fixes the cross-axis size. Re-measuring those
         // subtrees cannot change the rectangles allocated below.
         if is_row && self.align_items != AlignItems::Stretch {
@@ -203,9 +205,17 @@ impl FlexLayout {
         let cross_size = if is_row { inner.height } else { inner.width };
         let cross_sizes: Vec<f32> = measured
             .iter()
-            .map(|m| match self.align_items {
-                AlignItems::Stretch => cross_size,
-                _ => (if is_row { m.height } else { m.width }).min(cross_size),
+            .zip(children)
+            .map(|(m, child)| {
+                let size = match self.align_items {
+                    AlignItems::Stretch => cross_size,
+                    _ => (if is_row { m.height } else { m.width }).min(cross_size),
+                };
+                if is_row {
+                    size
+                } else {
+                    size.min(child.max_layout_width())
+                }
             })
             .collect();
 
@@ -262,6 +272,7 @@ impl FlexLayout {
 }
 
 fn allocate_main_sizes(
+    children: &[&dyn Widget],
     measured: &[Size],
     grows: &[f32],
     available: f32,
@@ -270,7 +281,14 @@ fn allocate_main_sizes(
 ) -> Vec<f32> {
     let mut preferred: Vec<f32> = measured
         .iter()
-        .map(|size| if is_row { size.width } else { size.height })
+        .zip(children)
+        .map(|(size, child)| {
+            if is_row {
+                size.width.min(child.max_layout_width())
+            } else {
+                size.height
+            }
+        })
         .collect();
     let total: f32 = preferred.iter().sum();
     let available = if available.is_finite() && available < f32::MAX {
@@ -278,8 +296,46 @@ fn allocate_main_sizes(
     } else {
         total + gap
     };
-    let remaining = (available - total - gap).max(0.0);
-    let total_grow: f32 = grows.iter().sum();
+    let mut remaining = (available - total - gap).max(0.0);
+    let mut total_grow: f32 = preferred
+        .iter()
+        .zip(grows)
+        .zip(children)
+        .filter(|((size, _), child)| !is_row || **size < child.max_layout_width())
+        .map(|((_, grow), _)| grow.max(0.0))
+        .sum();
+    // Freeze saturated fields, then give the rest of their share to flexible
+    // siblings. Without this step an adjacent unit or link button drifts away.
+    while remaining > 0.0 && total_grow > 0.0 {
+        let unit = remaining / total_grow;
+        let mut unused = 0.0;
+        let mut open = 0.0;
+        for ((size, grow), child) in preferred.iter_mut().zip(grows).zip(children) {
+            if *grow <= 0.0 {
+                continue;
+            }
+            let cap = if is_row {
+                child.max_layout_width()
+            } else {
+                f32::INFINITY
+            };
+            if *size >= cap {
+                continue;
+            }
+            let next = *size + unit * grow;
+            *size = next.min(cap);
+            if next >= cap {
+                unused += next - cap;
+            } else {
+                open += grow;
+            }
+        }
+        remaining = unused;
+        total_grow = open;
+    }
+    if available >= total + gap {
+        return preferred;
+    }
     let flexible_basis: f32 = preferred
         .iter()
         .zip(grows)
@@ -288,17 +344,12 @@ fn allocate_main_sizes(
         .sum();
     let deficit = (total + gap - available).max(0.0).min(flexible_basis);
     for (size, grow) in preferred.iter_mut().zip(grows) {
-        let growth = if total_grow > 0.0 {
-            remaining * grow / total_grow
-        } else {
-            0.0
-        };
         let shrink = if *grow > 0.0 && flexible_basis > 0.0 {
             deficit * *size / flexible_basis
         } else {
             0.0
         };
-        *size = (*size + growth - shrink).max(0.0);
+        *size = (*size - shrink).max(0.0);
     }
     preferred
 }
@@ -649,5 +700,44 @@ mod tests {
             rects[0].height, 30.0,
             "flex_grow=0 should use preferred height only"
         );
+    }
+    #[test]
+    fn capped_inputs_stay_adjacent_and_redistribute_extra_width() {
+        struct Field(WidgetId, f32);
+        impl Widget for Field {
+            fn id(&self) -> WidgetId {
+                self.0
+            }
+            fn measure(&self, c: LayoutConstraint) -> Size {
+                c.constrain(Size::new(80.0, 32.0))
+            }
+            fn max_layout_width(&self) -> f32 {
+                self.1
+            }
+            fn layout(&mut self, _: Rect) {}
+            fn event(&mut self, _: &UiEvent, _: &mut EventContext) -> EventResult {
+                EventResult::Ignored
+            }
+            fn paint(&self, _: &mut PaintContext) {}
+        }
+        let fields = [
+            Field(WidgetId::new(), 80.0),
+            Field(WidgetId::new(), 120.0),
+            Field(WidgetId::new(), f32::INFINITY),
+        ];
+        let controls: [&dyn Widget; 3] = [&fields[0], &fields[1], &fields[2]];
+        let layout = FlexLayout { gap: 4.0, ..FlexLayout::row() };
+        let wide = layout.compute(Rect::new(0.0, 0.0, 600.0, 32.0), &controls);
+        assert_eq!(wide[0].width, 80.0);
+        assert_eq!(wide[1].width, 120.0);
+        assert_eq!((wide[2].x, wide[2].width), (208.0, 392.0));
+        let narrow = layout.compute(Rect::new(0.0, 0.0, 128.0, 32.0), &controls);
+        assert!(narrow.iter().all(|field| field.width == 40.0));
+        let stacked = FlexLayout {
+            align_items: AlignItems::Stretch,
+            ..FlexLayout::column()
+        }
+        .compute(Rect::new(0.0, 0.0, 600.0, 120.0), &controls);
+        assert_eq!(stacked[1].width, 120.0);
     }
 }

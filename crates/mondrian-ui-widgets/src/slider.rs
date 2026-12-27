@@ -501,7 +501,9 @@ impl Widget for Slider {
         let track = self.track_rect();
         if self.vertical && self.range() > 0.0 {
             let style = &ctx.theme.typography.metadata;
-            let right = track.x - spacing.icon_size;
+            // Anchor the ticks to the track, leaving room for negative values
+            // even when a narrow strip only has a few points to spare.
+            let right = track.x - spacing.sm - spacing.border_standard;
             let mut next_y = self.bounds.y;
             for &(value, label) in self.scale_marks {
                 let ratio = (self.model.max() - value) / self.range();
@@ -513,17 +515,30 @@ impl Widget for Slider {
                     - spacing.xs
                     - crate::text_metrics::measure_single_line(label, style.font_size).0;
                 if y >= next_y && x >= self.bounds.x {
+                    let unity = value == 0.0 && self.enabled;
                     ctx.encoder.draw_text(
                         label,
                         style.font_size,
                         Point::new(x, y - style.line_height * 0.5),
-                        tokens.muted_foreground,
+                        if unity {
+                            tokens.foreground
+                        } else {
+                            tokens.muted_foreground
+                        },
                     );
                     ctx.encoder.draw_line(
                         Point::new(right, y),
-                        Point::new(right + spacing.sm, y),
-                        spacing.border_standard,
-                        tokens.text_tertiary,
+                        Point::new(right + spacing.xs, y),
+                        if unity {
+                            spacing.border_emphasis
+                        } else {
+                            spacing.border_standard
+                        },
+                        if unity {
+                            tokens.foreground
+                        } else {
+                            tokens.text_tertiary
+                        },
                     );
                     next_y = y + style.line_height;
                 }
@@ -582,6 +597,15 @@ impl Widget for Slider {
             );
         } else {
             ctx.encoder.draw_rect(thumb_rect, fill_color, thumb_rect.height * 0.5);
+        }
+    }
+
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        use mondrian_ui_core::widget::TouchDrag;
+        if self.vertical {
+            TouchDrag::Vertical
+        } else {
+            TouchDrag::Horizontal
         }
     }
 
@@ -681,6 +705,28 @@ impl Slider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_mixer_keeps_negative_gain_marks() {
+        let mut slider = Slider::new(0.0, -60.0, 12.0).vertical().with_scale_marks(&[
+            (0.0, "0"),
+            (-12.0, "−12"),
+            (-24.0, "−24"),
+            (-48.0, "−48"),
+        ]);
+        let bounds = Rect::new(10.0, 20.0, 70.0, 180.0);
+        slider.layout(bounds);
+        let theme = ThemePreset::Dark.build();
+        let mut encoder = crate::test_utils::RecordingEncoder::default();
+        slider.paint(&mut PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: bounds,
+        });
+        assert_eq!(encoder.texts.len(), 4);
+        assert!(encoder.texts.iter().all(|text| bounds.contains(text.position)));
+    }
 
     #[test]
     fn vertical_track_and_thumb_match_pointer_values() {

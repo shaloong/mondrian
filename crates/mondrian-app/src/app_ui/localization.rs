@@ -755,7 +755,6 @@ mod tests {
             "startup-open-project",
             "startup-recoverable-projects",
             "startup-recent-projects",
-            "startup-no-recent-projects",
         ] {
             assert!(
                 chinese.requested.get_message(id).is_some(),
@@ -775,7 +774,6 @@ mod tests {
         for id in [
             "new-project-title",
             "new-project-untitled",
-            "new-project-description",
             "new-project-name",
             "new-project-name-placeholder",
             "new-project-frame-size",
@@ -810,7 +808,9 @@ mod tests {
         let english = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
         for id in [
             "project-settings-title",
-            "project-settings-description",
+            "project-settings-heading",
+            "project-settings-proxy",
+            "asset-project-proxy-settings",
             "project-settings-builtin-detail",
             "project-settings-aces-detail",
             "project-settings-custom-detail",

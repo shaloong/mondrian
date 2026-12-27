@@ -5,6 +5,29 @@ use mondrian_ui_core::types::{Point, Rect};
 use mondrian_ui_core::widget::PaintContext;
 use mondrian_ui_theme::spacing::ShadowToken;
 
+/// Keep active tools distinguishable from a transient hover in either theme.
+pub(crate) fn tool_colors(
+    colors: &mondrian_ui_theme::colors::ColorTokens,
+    enabled: bool,
+    hovered: bool,
+    active: bool,
+) -> (Color, Color) {
+    if !enabled {
+        (Color::TRANSPARENT, colors.text_disabled)
+    } else if active {
+        let fill = if hovered {
+            colors.border_strong
+        } else {
+            colors.surface_2
+        };
+        (fill, colors.foreground)
+    } else if hovered {
+        (colors.accent, colors.foreground)
+    } else {
+        (Color::TRANSPARENT, colors.text_secondary)
+    }
+}
+
 const CHECKERBOARD_MAX_CELL: f32 = 7.0;
 const FOCUS_RING_INSET: f32 = -2.0;
 const FOCUS_RING_RADIUS_OUTSET: f32 = 2.0;
@@ -215,6 +238,23 @@ mod tests {
     use super::*;
     use glam::Vec2;
     use mondrian_ui_core::widget::DrawCommandEncoder;
+    #[test]
+    fn tool_states_remain_distinct_and_disabled_ignores_pointer_state() {
+        use mondrian_ui_theme::ThemePreset;
+        for preset in [ThemePreset::Dark, ThemePreset::Light] {
+            let colors = preset.build().colors;
+            let idle = tool_colors(&colors, true, false, false);
+            let hover = tool_colors(&colors, true, true, false);
+            let selected = tool_colors(&colors, true, false, true);
+            assert_ne!(idle, hover);
+            assert_ne!(hover, selected);
+            assert_ne!(selected, tool_colors(&colors, true, true, true));
+            assert_eq!(
+                tool_colors(&colors, false, true, true),
+                tool_colors(&colors, false, false, false)
+            );
+        }
+    }
 
     struct RecordingEncoder {
         triangles_in_rect: Vec<(usize, Rect, f32)>,

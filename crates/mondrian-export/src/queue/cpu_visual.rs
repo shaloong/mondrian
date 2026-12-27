@@ -20,10 +20,9 @@ pub(super) fn render_prepared_visual_node_into(
 
     let frame_contract = context.delivery_pixels.frame;
     if let SequenceRenderTarget::Deliverable(canvas) = &mut target {
-        let required_len = frame_contract.canvas_len(width, height);
-        if canvas.len() != required_len {
-            canvas.resize(required_len, 0);
-        }
+        frame_contract
+            .prepare_canvas(canvas, width, height)
+            .map_err(|error| error.to_string())?;
     }
 
     let render_plan = node.evaluation().plan();
@@ -655,6 +654,7 @@ fn finish_cpu_visual_output(
             &boundary,
             context.delivery_pixels,
             context.cancellation,
+            output_target,
         ) {
             Ok(attempt) => Some(attempt),
             Err(ExportGpuOutputExecutionError::Canceled) => {
@@ -719,7 +719,7 @@ fn finish_cpu_visual_output(
                         }
                         let flat: &[f32] = bytemuck::cast_slice(&encoded.data);
                         context.delivery_pixels
-                            .pack_float(flat, alpha)
+                            .pack_float(flat, alpha, output_target)
                             .map_err(|error| format!("export CPU float output cannot enter the declared FFmpeg pipe: {error}"))?
                     }
                     Err(float_err) => {

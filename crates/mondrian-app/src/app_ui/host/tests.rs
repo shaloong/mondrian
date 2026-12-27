@@ -926,6 +926,7 @@ fn scopes_panel_requires_canonical_program_without_changing_playback_quality() {
 }
 
 mod openfx;
+mod project_delivery;
 
 #[test]
 fn settled_gpu_model_projection_keeps_the_admitted_picture_without_republishing() {
@@ -1129,7 +1130,6 @@ fn current_visible_gpu_output_reaches_its_owner_before_expiry_preflight() {
         let mut state = workspace_app_state_with_timed_solid();
         state.active_sequence_mut_uncommitted().expect("Sequence").video_tracks[0].clips[0]
             .is_disabled = false;
-        state.play().expect("prime playback");
         let host = AppUiHost::new_with_preferences_path(
             state,
             AppUiPreferences::default(),
@@ -1149,6 +1149,9 @@ fn current_visible_gpu_output_reaches_its_owner_before_expiry_preflight() {
         }
         let active_count = submissions.active_count();
         let mut staged = crate::app::preview_execution::PreviewGpuFrameStaging::default();
+        // Start the real first-frame deadline after UI and submission setup.
+        // The expired successor below is driven explicitly by the test clock.
+        host.app_state.borrow_mut().play().expect("prime playback");
         let PreviewGpuFrameState::Ready(frame) = host.gpu_preview_frame_for_current_state() else {
             panic!("generated solid has a real GPU plan");
         };
@@ -1718,6 +1721,22 @@ fn transparent_canvas_completes_its_bound_window_demand() {
     ));
     assert!(host.app_state.borrow().pending_playback_frame_demand_identity().is_none());
     assert!(!host.preview_service.has_retained_gpu_output());
+
+    host.preview_dirty.set(false);
+    for _ in 0..3 {
+        assert!(matches!(
+            host.admit_window_preview_state(None, ViewerPreviewState::Transparent),
+            FramePresentationDisposition::NoDemand
+        ));
+        assert!(matches!(
+            &*host.window_preview_state.borrow(),
+            ViewerPreviewState::Transparent
+        ));
+        assert!(
+            !host.preview_dirty.get(),
+            "a gap must settle without a redraw loop"
+        );
+    }
 }
 
 #[test]
@@ -2313,7 +2332,15 @@ fn startup_new_project_action_switches_to_workspace_mode() {
         .expect("created Project Session")
         .runtime_root()
         .to_path_buf();
+    host.startup.set_recent_projects(Vec::new());
     host.app_state.borrow_mut().close_project().expect("close created Project");
+    host.refresh_if_dirty(Rect::new(0.0, 0.0, 800.0, 480.0));
+    assert_eq!(host.mode(), AppUiMode::Startup);
+    assert_eq!(
+        host.startup.recent_project_count(),
+        1,
+        "re-read recent file facts on return"
+    );
     drop(host);
 
     let _ = std::fs::remove_file(project_file);
@@ -2489,13 +2516,12 @@ fn loading_feedback_does_not_stop_transport_or_request_preview_refresh() {
 
 #[test]
 fn widget_loading_cannot_block_an_exact_ready_gpu_candidate() {
-    let mut state = workspace_app_state_with_timed_solid();
-    state.play().expect("start priming");
     let mut host = AppUiHost::new_with_preferences_path(
-        state,
+        workspace_app_state_with_timed_solid(),
         AppUiPreferences::default(),
         temp_preferences_path("loading-ready-candidate"),
     );
+    host.app_state.borrow_mut().play().expect("start priming");
     host.playback_feedback = ViewerPlaybackFeedback::Loading;
     assert!(
         matches!(
@@ -5161,6 +5187,42 @@ fn assert_inspector_group_pointer_transform(
     }
 }
 
+fn edit_command_target(
+    menu_bounds: Rect,
+    trigger: Point,
+    command: mondrian_ui_core::widget::EditCommand,
+) -> (Point, String) {
+    let rows = crate::app_ui::menu_bar::default_menu_items()
+        .into_iter()
+        .find(|(label, _)| *label == "编辑")
+        .expect("semantic Edit model")
+        .1;
+    let theme = current_theme();
+    let spacing = &theme.spacing;
+    let mut y =
+        menu_bounds.y + menu_bounds.height + spacing.menu_popup_gap + spacing.menu_popup_padding;
+    for row in rows {
+        if matches!(
+            &row.command,
+            mondrian_ui_widgets::menu::MenuItemCommand::Focused(actual) if *actual == command
+        ) {
+            return (
+                Point::new(
+                    trigger.x + spacing.menu_row_padding_x,
+                    y + spacing.menu_item_height * 0.5,
+                ),
+                row.label,
+            );
+        }
+        y += if row.is_separator() {
+            spacing.md.min(spacing.menu_item_height)
+        } else {
+            spacing.menu_item_height
+        };
+    }
+    panic!("missing focused edit command {command:?}");
+}
+
 fn assert_root_curve_menu_operation(operation: RootCurveMenuOperation) {
     use mondrian_core::automation::{Keyframe, PropertyMutation};
     use mondrian_core::{PropertyHost, TimeScale};
@@ -5296,18 +5358,9 @@ fn assert_root_curve_menu_operation(operation: RootCurveMenuOperation) {
         None
     };
     assert_eq!(router.focused(), Some(curve_id));
-    let theme = current_theme();
-    let spacing = &theme.spacing;
-    let cut_point = Point::new(
-        menu_point.x + spacing.menu_row_padding_x,
-        menu_bounds.y
-            + menu_bounds.height
-            + spacing.menu_popup_gap
-            + spacing.menu_popup_padding
-            + spacing.menu_item_height * 3.5,
-    );
-    let copy_point = Point::new(cut_point.x, cut_point.y + spacing.menu_item_height);
-    drop(theme);
+    use mondrian_ui_core::widget::EditCommand;
+    let (cut_point, _) = edit_command_target(menu_bounds, menu_point, EditCommand::Cut);
+    let (copy_point, _) = edit_command_target(menu_bounds, menu_point, EditCommand::Copy);
     let click = |position| {
         [
             UiEvent::MouseDown {
@@ -8346,6 +8399,51 @@ fn host_persists_toggle_panel_hidden_custom_layout() {
 }
 
 #[test]
+fn host_export_paste_changes_submit_availability_before_blur() {
+    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+    use mondrian_ui_core::{KeyCode, WidgetId};
+
+    fn destination(widget: &dyn Widget) -> Option<WidgetId> {
+        if widget.as_any().is_some_and(|w| w.is::<mondrian_ui_widgets::TextInput>()) {
+            return Some(widget.id());
+        }
+        (0..widget.child_count()).find_map(|i| destination(widget.child(i)?))
+    }
+
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(Sequence::new("Review")));
+    let mut host = AppUiHost::new(state);
+    let bounds = Rect::new(0.0, 0.0, 960.0, 540.0);
+    let pending = PendingUiActions::default();
+    pending.push(crate::app_ui::panels::DetailPage::Overview.action());
+    let platform = NumericTextClipboardPlatform::default();
+    platform.clipboard_copy("Review.mp4").expect("copy path");
+    host.drain_pending_actions(&pending, bounds, &platform);
+    TreeWalker::layout(host.active_root_mut(), bounds);
+    let root = host.active_root_mut();
+    let scope = root.keyboard_focus_scope().expect("export modal");
+    let mut router = mondrian_ui_events::EventRouter::with_platform(root.id(), Box::new(platform));
+    let mut tree = WidgetTreeView::new(root);
+    let modal = tree.get(scope).expect("dialog");
+    let path = destination(modal).expect("destination");
+    let submit = modal.child(modal.child_count() - 1).expect("submit").id();
+    let dispatch = |action| panic!("premature export action {action:?}");
+    assert!(router.focus_widget(&mut tree, path, &dispatch));
+    let primary = crate::app_ui::test_utils::primary_text_modifiers();
+    for (key, modifiers, disabled) in [
+        (KeyCode::V, primary, false),
+        (KeyCode::A, primary, false),
+        (KeyCode::Backspace, Modifiers::none(), true),
+    ] {
+        router.route(UiEvent::KeyDown { key, modifiers }, &mut tree, &dispatch);
+        assert_eq!(router.focused(), Some(path));
+        let button = tree.get(submit).expect("same submit").accessibility().expect("button");
+        assert_eq!(button.state.disabled, disabled);
+    }
+}
+
+#[test]
 fn host_export_does_not_persist_a_workspace_change() {
     let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
     let path = temp_preferences_path("workspace-focus-preferences");
@@ -8613,6 +8711,57 @@ fn poll_host_until_relink_memory_pressure(
 }
 
 #[test]
+fn host_background_poll_renews_consumed_still_on_pressure_change_and_recovery() {
+    use crate::app::execution_resource_coordination::ExecutionResourcePressure;
+
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let probe = HostRelinkMemoryProbe::default();
+    let mut state = workspace_app_state_with_timed_solid();
+    state.active_sequence_mut_uncommitted().expect("Sequence").video_tracks[0].clips[0]
+        .is_disabled = false;
+    state.test_start_execution_memory_probe(probe.clone()).expect("memory probe");
+    state.seek(4).expect("bind still");
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        temp_preferences_path("still-pressure-recovery"),
+    );
+    poll_host_until_relink_memory_pressure(&mut host, ExecutionResourcePressure::Nominal);
+    let before = host.app_state().playback_diagnostic_snapshot();
+    let mut sizes = Vec::new();
+    for (pressure, name) in [
+        (ExecutionResourcePressure::Nominal, "original"),
+        (ExecutionResourcePressure::Critical, "limited"),
+        (ExecutionResourcePressure::Nominal, "recovered"),
+    ] {
+        probe.critical.store(
+            pressure == ExecutionResourcePressure::Critical,
+            Ordering::Release,
+        );
+        poll_host_until_relink_memory_pressure(&mut host, pressure);
+        assert_eq!(
+            host.viewer_gpu_preparation(Instant::now()),
+            Some(ViewerGpuPreparation::Current)
+        );
+        let PreviewGpuFrameState::Ready(frame) = host.gpu_preview_frame_for_current_state() else {
+            panic!("expected a renderable still at {pressure:?}");
+        };
+        sizes.push(frame.width);
+        let presentation = ViewerExternalTexturePresentation::full_frame(frame.width, frame.height)
+            .expect("presentation");
+        assert!(matches!(
+            host.set_external_viewer_frame(&frame, name, presentation),
+            FramePresentationDisposition::Presented(_)
+        ));
+        host.poll_background_tasks(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        assert!(host.app_state().pending_playback_frame_demand_identity().is_none());
+        assert_eq!(host.app_state().playback_diagnostic_snapshot(), before);
+    }
+    assert!(sizes[1] < sizes[0]);
+    assert_eq!(sizes[2], sizes[0]);
+}
+
+#[test]
 fn host_background_poll_commits_prepared_asset_relink() {
     assert_host_asset_relink_completion(false);
 }
@@ -8685,6 +8834,10 @@ fn assert_host_asset_relink_completion(hold_for_critical_pressure: bool) {
 
     let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
     if hold_for_critical_pressure {
+        assert_eq!(
+            host.app_state().status_hint().map(|(message, _)| message.id),
+            Some("status-relink-waiting")
+        );
         let queued = host.app_state().media_asset_mutation_diagnostics();
         assert_eq!(queued.queued, 1);
         assert_eq!(queued.running, 0);
@@ -8722,8 +8875,24 @@ fn assert_host_asset_relink_completion(hold_for_critical_pressure: bool) {
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut terminal_poll_requested_refresh = false;
+    let mut reviewed = false;
     while host.app_state().media_asset_mutation_diagnostics().outstanding > 0 {
         let outcome = host.poll_background_tasks(bounds);
+        if host.app_state().pending_relink_decision().is_some() {
+            assert!(!reviewed);
+            let original =
+                host.app_state().asset_library().unwrap().get_asset(asset_id).unwrap().unwrap();
+            assert_eq!(
+                original.file_path().unwrap().canonicalize().unwrap(),
+                original_path.canonicalize().unwrap()
+            );
+            let pending = PendingUiActions::default();
+            pending.push(crate::app_ui::project_prompt::action(
+                crate::app_ui::project_prompt::CONFIRM,
+            ));
+            host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+            reviewed = true;
+        }
         if host.app_state().media_asset_mutation_diagnostics().outstanding == 0 {
             terminal_poll_requested_refresh = outcome.repaint_required;
             break;
@@ -8738,6 +8907,7 @@ fn assert_host_asset_relink_completion(hold_for_critical_pressure: bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
 
+    assert!(reviewed);
     assert!(terminal_poll_requested_refresh);
     assert_eq!(
         host.app_state().execution_resource_decision().pressure,
@@ -11304,20 +11474,7 @@ fn numeric_text_edit_menu(
             EventResult::Handled
         );
     }
-    let rows = crate::app_ui::menu_bar::default_menu_items()
-        .into_iter()
-        .find(|(label, _)| *label == "编辑")
-        .expect("semantic Edit model")
-        .1;
-    let index = rows
-        .iter()
-        .position(|row| {
-            matches!(
-                &row.command,
-                mondrian_ui_widgets::menu::MenuItemCommand::Focused(actual) if *actual == command
-            )
-        })
-        .expect("exact focused edit command row");
+    let (row_point, label) = edit_command_target(menu_bounds, trigger, command);
     {
         let tree = WidgetTreeView::new(host.active_root_mut());
         let menu = tree.get(menu_id).expect("open actual Edit menu");
@@ -11328,7 +11485,7 @@ fn numeric_text_edit_menu(
         let mut matching = Vec::new();
         menu.visit_accessibility_nodes(&mut |node| {
             if node.role == AccessibilityRole::MenuItem
-                && node.name.as_deref() == Some(rows[index].label.as_str())
+                && node.name.as_deref() == Some(label.as_str())
             {
                 matching.push(node.state.disabled);
             }
@@ -11339,17 +11496,6 @@ fn numeric_text_edit_menu(
             "actual numeric text command availability: {command:?}"
         );
     }
-    let theme = current_theme();
-    let spacing = &theme.spacing;
-    let row_point = Point::new(
-        trigger.x + spacing.menu_row_padding_x,
-        menu_bounds.y
-            + menu_bounds.height
-            + spacing.menu_popup_gap
-            + spacing.menu_popup_padding
-            + spacing.menu_item_height * (index as f32 + 0.5),
-    );
-    drop(theme);
     for event in click(row_point) {
         assert_eq!(
             numeric_text_menu_event(host, router, context, event),

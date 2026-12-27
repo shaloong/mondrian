@@ -57,6 +57,7 @@ pub mod preferences_store;
 pub mod preview;
 pub(crate) mod preview_scale;
 mod product_logging;
+mod project_prompt;
 pub mod project_settings_dialog;
 pub mod recovery_dialog;
 pub mod rendering;

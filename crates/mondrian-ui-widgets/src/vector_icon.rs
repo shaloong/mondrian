@@ -337,7 +337,8 @@ impl VectorIcon {
     /// Paint the icon into a square or rectangular viewport using one theme color.
     pub fn paint(&self, ctx: &mut PaintContext, bounds: Rect, color: Color) {
         let fitted = fit_view_box(self.view_box, bounds);
-        if let Some((key, raster)) = self.raster_icon_for_bounds(fitted) {
+        // Size the texture in physical pixels while keeping placement in logical points.
+        if let Some((key, raster)) = self.raster_icon_for_bounds(fitted, ctx.pixels_per_point) {
             ctx.encoder.draw_raster_image(
                 &key,
                 fitted,
@@ -376,10 +377,19 @@ impl VectorIcon {
         self.meshes.iter().map(|mesh| mesh.triangles.len()).sum()
     }
 
-    fn raster_icon_for_bounds(&self, bounds: Rect) -> Option<(String, RasterIcon)> {
+    fn raster_icon_for_bounds(
+        &self,
+        bounds: Rect,
+        pixels_per_point: f32,
+    ) -> Option<(String, RasterIcon)> {
         let source = self.raster_source.as_ref()?;
-        let target_width = raster_target_edge(bounds.width);
-        let target_height = raster_target_edge(bounds.height);
+        let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            pixels_per_point
+        } else {
+            1.0
+        };
+        let target_width = raster_target_edge(bounds.width * scale);
+        let target_height = raster_target_edge(bounds.height * scale);
         if target_width > MAX_RASTER_ICON_SIZE || target_height > MAX_RASTER_ICON_SIZE {
             return None;
         }
@@ -413,8 +423,8 @@ impl VectorIcon {
     }
 }
 
-fn raster_target_edge(logical_edge: f32) -> u32 {
-    logical_edge.ceil().max(1.0) as u32
+fn raster_target_edge(pixel_edge: f32) -> u32 {
+    pixel_edge.ceil().max(1.0) as u32
 }
 
 fn raster_supersample_scale(target_width: u32, target_height: u32) -> u32 {
@@ -832,10 +842,10 @@ mod tests {
             second.raster_source.as_ref().map(|source| source.identity)
         );
         let (first_draw_key, _) = first
-            .raster_icon_for_bounds(Rect::new(0.0, 0.0, 24.0, 24.0))
+            .raster_icon_for_bounds(Rect::new(0.0, 0.0, 24.0, 24.0), 1.0)
             .expect("first raster");
         let (second_draw_key, _) = second
-            .raster_icon_for_bounds(Rect::new(0.0, 0.0, 24.0, 24.0))
+            .raster_icon_for_bounds(Rect::new(0.0, 0.0, 24.0, 24.0), 1.0)
             .expect("second raster");
         assert_ne!(first_draw_key, second_draw_key);
     }
@@ -1044,6 +1054,26 @@ mod tests {
     }
 
     #[test]
+    fn moving_between_displays_changes_icon_pixels_but_not_layout() {
+        let icon = VectorIcon::from_svg_str(
+            r#"<svg viewBox="0 0 24 24"><path d="M4 4L20 4L12 20Z" fill="black"/></svg>"#,
+        )
+        .expect("icon");
+        let mut recorder = PaintRecorder::default();
+        let mut ctx = paint_ctx(&mut recorder);
+        let bounds = Rect::new(7.25, 3.5, 14.0, 14.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 1.0] {
+            ctx.pixels_per_point = scale;
+            icon.paint(&mut ctx, bounds, Color::from_hex(0xFFFFFF));
+        }
+        assert_eq!(recorder.raster_bounds, vec![bounds; 6]);
+        assert_eq!(
+            recorder.raster_sizes,
+            vec![(14, 14), (18, 18), (21, 21), (25, 25), (28, 28), (14, 14)]
+        );
+    }
+
+    #[test]
     fn fractional_svg_icon_bounds_are_preserved_while_raster_size_is_ceiled() {
         let icon = VectorIcon::from_svg_str(
             r#"<svg viewBox="0 0 24 24"><path d="M4 4L20 4L12 20Z" fill="black"/></svg>"#,
@@ -1152,10 +1182,10 @@ mod tests {
         .expect("icon");
 
         let (_, small) = icon
-            .raster_icon_for_bounds(Rect::new(0.2, 0.3, 15.7, 16.1))
+            .raster_icon_for_bounds(Rect::new(0.2, 0.3, 15.7, 16.1), 1.0)
             .expect("small raster");
         let (_, large) = icon
-            .raster_icon_for_bounds(Rect::new(0.0, 0.0, 32.0, 32.0))
+            .raster_icon_for_bounds(Rect::new(0.0, 0.0, 32.0, 32.0), 1.0)
             .expect("large raster");
 
         assert_eq!((small.width, small.height), (16, 17));

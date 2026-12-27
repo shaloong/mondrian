@@ -32,6 +32,12 @@ pub enum ExportFrameContract {
 /// Failure to materialize or inspect an exact export pipe frame.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExportFramePackingError {
+    /// The encoder frame cannot fit in the currently available address space or memory.
+    #[error("Not enough memory for an export frame ({bytes} bytes). Free memory and retry.")]
+    InsufficientMemory {
+        /// Required size of the packed frame.
+        bytes: usize,
+    },
     /// An interleaved input did not contain a complete number of RGBA pixels.
     #[error("export RGBA component count {components} is not divisible by four")]
     InvalidRgbaComponentCount {
@@ -132,6 +138,18 @@ impl ExportFrameContract {
         width as usize * height as usize * self.bytes_per_pixel()
     }
 
+    pub(crate) fn prepare_canvas(
+        self,
+        canvas: &mut Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), ExportFramePackingError> {
+        let bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(self.bytes_per_pixel());
+        resize_frame(canvas, bytes)
+    }
+
     /// Whether serialization requires the renderer's encoded-float output
     /// boundary rather than an RGBA8 boundary.
     pub const fn requires_float_output_boundary(self) -> bool {
@@ -185,30 +203,42 @@ impl ExportFrameContract {
     /// UNORM contracts validate finite input, clamp to `[0, 1]`, and quantize
     /// once. Float master contracts validate finite input but never clamp.
     pub fn pack_rgba_f32(self, rgba: &[f32]) -> Result<Vec<u8>, ExportFramePackingError> {
+        self.pack_rgba_f32_into(rgba, Vec::new())
+    }
+
+    pub(crate) fn pack_rgba_f32_into(
+        self,
+        rgba: &[f32],
+        mut out: Vec<u8>,
+    ) -> Result<Vec<u8>, ExportFramePackingError> {
         validate_rgba_component_count(rgba.len())?;
         validate_finite(rgba)?;
         match self {
-            Self::EncodedRgba8Unorm => Ok(rgba
-                .iter()
-                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect()),
+            Self::EncodedRgba8Unorm => {
+                resize_frame(&mut out, rgba.len())?;
+                for (byte, value) in out.iter_mut().zip(rgba) {
+                    *byte = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+                Ok(out)
+            }
             Self::EncodedRgba16Unorm => {
-                let mut out = Vec::with_capacity(rgba.len() * 2);
-                for channel in rgba {
-                    let value = quantize_unorm16(*channel);
-                    out.extend_from_slice(&value.to_le_bytes());
+                resize_frame(&mut out, rgba.len() * 2)?;
+                for (sample, channel) in out.chunks_exact_mut(2).zip(rgba) {
+                    sample.copy_from_slice(&quantize_unorm16(*channel).to_le_bytes());
                 }
                 Ok(out)
             }
             Self::FloatMasterRgba16 => {
                 validate_float_alpha(rgba)?;
-                let mut out = Vec::with_capacity(rgba.len() * 2);
+                resize_frame(&mut out, rgba.len() * 2)?;
                 let max = f16::MAX.to_f32();
-                for (component_index, channel) in rgba.iter().copied().enumerate() {
+                for (component_index, (sample, &channel)) in
+                    out.chunks_exact_mut(2).zip(rgba).enumerate()
+                {
                     if channel.abs() > max {
                         return Err(ExportFramePackingError::Float16OutOfRange { component_index });
                     }
-                    out.extend_from_slice(&f16::from_f32(channel).to_le_bytes());
+                    sample.copy_from_slice(&f16::from_f32(channel).to_le_bytes());
                 }
                 Ok(out)
             }
@@ -252,6 +282,19 @@ impl ExportFrameContract {
         height: u32,
         padded_bytes_per_row: u32,
     ) -> Result<Vec<u8>, ExportFramePackingError> {
+        self.pack_rgba32float_readback_into(mapped, width, height, padded_bytes_per_row, Vec::new())
+    }
+
+    // The supervised encoder returns ownership of the previous frame. Reuse
+    // that storage for the next readback, including when the row pitch differs.
+    pub(crate) fn pack_rgba32float_readback_into(
+        self,
+        mapped: &[u8],
+        width: u32,
+        height: u32,
+        padded_bytes_per_row: u32,
+        mut out: Vec<u8>,
+    ) -> Result<Vec<u8>, ExportFramePackingError> {
         if self != Self::EncodedRgba16Unorm || width == 0 || height == 0 {
             return Err(ExportFramePackingError::InvalidRgba32FloatReadback);
         }
@@ -274,7 +317,7 @@ impl ExportFrameContract {
         let output_len = output_row_len
             .checked_mul(height as usize)
             .ok_or(ExportFramePackingError::InvalidRgba32FloatReadback)?;
-        let mut out = vec![0; output_len];
+        resize_frame(&mut out, output_len)?;
         for (row_index, (source, destination)) in mapped
             .chunks_exact(stride)
             .zip(out.chunks_exact_mut(output_row_len))
@@ -483,6 +526,15 @@ fn validate_opaque_alpha<T: PartialEq + Copy>(
     Ok(())
 }
 
+fn resize_frame(out: &mut Vec<u8>, bytes: usize) -> Result<(), ExportFramePackingError> {
+    if bytes > out.capacity() {
+        out.try_reserve_exact(bytes - out.len())
+            .map_err(|_| ExportFramePackingError::InsufficientMemory { bytes })?;
+    }
+    out.resize(bytes, 0);
+    Ok(())
+}
+
 const GBR: &[usize] = &[1, 2, 0];
 const GBRA: &[usize] = &[1, 2, 0, 3];
 
@@ -606,6 +658,43 @@ mod tests {
             assert_eq!(contract.is_float_master(), float_master);
             assert_eq!(contract.clamps_to_normalized_range(), clamps);
         }
+    }
+
+    #[test]
+    fn encoder_canvas_is_reused_for_padded_readbacks_and_cpu_fallback() {
+        let contract = ExportFrameContract::EncodedRgba16Unorm;
+        let mut canvas = vec![0xff; 64];
+        let allocation = canvas.as_ptr();
+        let rgba = [0.0f32, 0.125, 1.0, 1.0, 0.25, 0.5, 0.75, 1.0];
+        let mut mapped = Vec::new();
+        for pixel in rgba.chunks_exact(4) {
+            mapped.extend(pixel.iter().flat_map(|v| v.to_le_bytes()));
+            mapped.extend([0xff; 8]);
+        }
+        let expected = contract.pack_rgba_f32(&rgba).expect("reference");
+        for _ in 0..3 {
+            canvas = contract
+                .pack_rgba32float_readback_into(&mapped, 1, 2, 24, canvas)
+                .expect("readback");
+            assert_eq!(canvas.as_ptr(), allocation);
+            assert_eq!(canvas, expected);
+            canvas.fill(0xff);
+            canvas = contract.pack_rgba_f32_into(&rgba, canvas).expect("CPU");
+            assert_eq!(canvas.as_ptr(), allocation);
+            assert_eq!(canvas, expected);
+        }
+    }
+
+    #[test]
+    fn unallocatable_export_canvas_returns_a_recoverable_error() {
+        let mut canvas = vec![42; 8];
+        let result =
+            ExportFrameContract::EncodedRgba16Unorm.prepare_canvas(&mut canvas, u32::MAX, u32::MAX);
+        assert_eq!(
+            result,
+            Err(ExportFramePackingError::InsufficientMemory { bytes: usize::MAX })
+        );
+        assert_eq!(canvas, [42; 8]);
     }
 
     #[test]

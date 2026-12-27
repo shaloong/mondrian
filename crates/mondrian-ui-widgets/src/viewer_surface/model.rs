@@ -202,6 +202,7 @@ pub(super) fn dropdown_rect(
     let row_count = dropdown_options_len(dropdown) as f32;
     let width: f32 = match dropdown {
         ViewerDropdown::Zoom => 92.0,
+        ViewerDropdown::PreviewQuality if preview_quality_label.chars().count() > 3 => 116.0,
         ViewerDropdown::PreviewQuality => 74.0,
     };
     let metrics = ViewerMetrics::current();

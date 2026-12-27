@@ -1088,18 +1088,22 @@ impl AppUiHost {
         next: ViewerPreviewState,
     ) -> FramePresentationDisposition {
         if ticket.is_none()
-            && matches!(
-                (&*self.window_preview_state.borrow(), &next),
-                (
-                    ViewerPreviewState::Ready(ViewerFrameContent::Raster(visible)),
-                    ViewerPreviewState::Ready(ViewerFrameContent::Raster(current))
-                ) if visible.key == current.key
-            )
             && self.app_state.borrow().pending_playback_frame_demand_identity().is_none()
         {
-            // Preview resolved the raster already in the Ready slot. Reading
-            // it again cannot consume the still ticket or publish new pixels.
-            return FramePresentationDisposition::NoDemand;
+            // Reprojecting the same visible still consumes no ticket. Sending
+            // it through the already completed demand would mark it stale
+            // and request another identical redraw, including in empty gaps.
+            let unchanged = match (&*self.window_preview_state.borrow(), &next) {
+                (ViewerPreviewState::Transparent, ViewerPreviewState::Transparent) => true,
+                (
+                    ViewerPreviewState::Ready(ViewerFrameContent::Raster(visible)),
+                    ViewerPreviewState::Ready(ViewerFrameContent::Raster(current)),
+                ) => visible.key == current.key,
+                _ => false,
+            };
+            if unchanged {
+                return FramePresentationDisposition::NoDemand;
+            }
         }
         let clear_external_gpu = !window_preview_state_retains_external_gpu(&next);
         let disposition = self.app_state.borrow_mut().finalize_frame_presentation(
@@ -1520,6 +1524,10 @@ impl AppUiHost {
         // Select its active root first and refresh/layout once, rather than
         // rebuilding Workspace again through a second mode-sync path.
         self.mode = next_mode;
+        if mode_changed && next_mode == AppUiMode::Startup {
+            // A save in place changes the file facts without changing its path.
+            self.sync_startup_recent_projects();
+        }
         self.normalize_asset_folder_selection();
         self.asset_thumbnails
             .set_color_context(self.app_state.borrow().thumbnail_color_context().ok());
@@ -1605,13 +1613,14 @@ impl AppUiHost {
         let state = self.app_state.borrow();
         let diagnostics = self.preview_service.diagnostics();
         format!(
-            "mode={:?}; inspector={}; viewer_geometry={:?}; viewer_state={:?}; demand={:?}; playing={}; gui_presence={:?}; render_requests={}; gpu_requests={}; gpu_loading={}; gpu_unavailable={}; last_gpu_loading={:?}; unavailability={:?}; visual_failed={}; callbacks={:?}; generation={}",
+            "mode={:?}; inspector={}; viewer_geometry={:?}; viewer_state={:?}; demand={:?}; playing={}; runtime_scale={:?}; gui_presence={:?}; render_requests={}; gpu_requests={}; gpu_loading={}; gpu_unavailable={}; last_gpu_loading={:?}; unavailability={:?}; visual_failed={}; callbacks={:?}; generation={}",
             self.mode,
             self.root.is_panel_active(PanelKind::Inspector),
             self.viewer_presentation_geometry(pixels_per_point),
             self.window_preview_state.borrow(),
             state.pending_playback_frame_demand_identity(),
             state.is_playing(),
+            state.playback_preview_resolution_scale(),
             self.root.native_visual_gui_registry().validation_presence(),
             diagnostics.render_requests,
             diagnostics.gpu_preview_candidate_requests,
@@ -1637,12 +1646,20 @@ impl AppUiHost {
             self.waveform_service
                 .set_library(self.app_state.borrow().asset_library_handle());
         }
-        apply_execution_resource_policy(
+        let resize_still = apply_execution_resource_policy(
             &self.app_state.borrow(),
             &self.asset_thumbnails,
             &self.waveform_service,
             self.preview_service.as_ref(),
         );
+        // A new resource floor can invalidate an already displayed picture
+        // without changing the playhead. Preserve any unconsumed demand.
+        if resize_still
+            && self.mode == AppUiMode::Workspace
+            && let Err(error) = self.renew_still_frame_demand_after_output_retirement()
+        {
+            tracing::warn!(%error, "could not renew the resized still picture");
+        }
         let project_path_before_persistence =
             self.app_state.borrow().current_project_path().map(std::path::Path::to_path_buf);
         let native_persistence_changed = self.poll_openfx_state_command();
@@ -1731,6 +1748,11 @@ impl AppUiHost {
             )
         };
         let export_queue_changed = self.app_state.borrow_mut().poll_export_queue();
+        if export_queue_changed && self.mode == AppUiMode::Workspace {
+            // Queue progress must keep moving even during a path edit. An encoder
+            // tick does not invalidate the timeline, Inspector or preview frame.
+            self.root.refresh_export_queue(&self.app_state.borrow());
+        }
         let portable_package_changed = self.app_state.borrow_mut().poll_portable_project_export();
         let thumbnails_changed = self.asset_thumbnails.poll_finished();
         let audio_devices_changed = self.audio_device_catalog.poll_finished();
@@ -1739,10 +1761,11 @@ impl AppUiHost {
                 .set_audio_output_device_catalog(self.audio_device_catalog.state().clone());
         }
         self.synchronize_preview_raster_requirement();
-        let preview_outcome = pump_playback_preview(
+        let mut preview_outcome = pump_playback_preview(
             &mut self.app_state.borrow_mut(),
             self.preview_service.as_ref(),
         );
+        preview_outcome.visible_change |= resize_still && self.mode == AppUiMode::Workspace;
         if self.root.needs_title_font_catalog() {
             self.preview_service.request_title_font_catalog();
         }
@@ -1750,6 +1773,8 @@ impl AppUiHost {
             self.root.set_title_font_catalog(self.preview_service.title_font_catalog());
         let cache_preferences_changed = self.refresh_cache_preferences(false);
         let native_question_changed = self.poll_native_visual_questions();
+        let relink_changed = self.mode == AppUiMode::Workspace
+            && self.root.sync_relink_review(&self.app_state.borrow());
         let waveform_changed = self.waveform_service.poll_finished();
         let audio_notice_changed =
             self.root.refresh_audio_playback_notice(&self.app_state.borrow());
@@ -1761,6 +1786,7 @@ impl AppUiHost {
             self.preview_dirty.set(true);
         }
         let full_model_changed = title_catalog_changed
+            || relink_changed
             || resource_inspection_changed
             || extension_changed
             || publication.is_some()
@@ -1775,13 +1801,13 @@ impl AppUiHost {
             || media_asset_mutations_changed
             || proxy_generation_changed
             || visual_tracking_changed
-            || export_queue_changed
             || portable_package_changed
             || thumbnails_changed
             || waveform_changed;
         let mut outcome =
             AppUiBackgroundTaskPollOutcome::from_changes(full_model_changed, preview_outcome);
-        outcome.repaint_required |= audio_devices_changed
+        outcome.repaint_required |= export_queue_changed
+            || audio_devices_changed
             || audio_notice_changed
             || native_question_changed
             || cache_preferences_changed;
@@ -2322,6 +2348,21 @@ impl AppUiHost {
                 continue;
             }
 
+            let action = match action {
+                Action::Custom { namespace, name, .. }
+                    if namespace == APP_SHELL_NAMESPACE
+                        && super::project_prompt::is_command(&name) =>
+                {
+                    needs_layout = true;
+                    let Some(resolved) =
+                        self.root.project_prompt_action(&name, &self.app_state.borrow())
+                    else {
+                        continue;
+                    };
+                    resolved
+                }
+                action => action,
+            };
             let workspace_before = self.root.workspace_preset();
             let cache_page_before = self.root.cache_preferences_open();
             let current_project_path =
@@ -3342,12 +3383,13 @@ fn close_auxiliary_services_until(
     }
 }
 
+// Report a settled Viewer whose existing presentation no longer matches the new scale.
 fn apply_execution_resource_policy(
     state: &AppState,
     thumbnails: &AssetThumbnailAdapter,
     waveforms: &AudioWaveformService,
     preview: &WindowPreviewAdapter,
-) {
+) -> bool {
     let thumbnail = thumbnails.diagnostics();
     let waveform = waveforms.diagnostics();
     let decision = state.coordinate_execution_resource_decision(ExternalExecutionResourceDemand {
@@ -3411,6 +3453,10 @@ fn apply_execution_resource_policy(
         decision.waveform.dispatch_enabled,
         decision.waveform.cache_budget_bytes,
     );
+    let resize_still = preview.resource_change_resizes_still(&decision.preview)
+        && !state.is_playing()
+        && !state.project_lifecycle_blocks_actions()
+        && state.pending_playback_frame_demand_identity().is_none();
     preview.apply_resource_decision(&decision.preview);
     if let Err(error) = mondrian_ui_widgets::vector_icon::configure_vector_icon_raster_cache(
         decision.ui.vector_icon_cache_entries,
@@ -3418,6 +3464,7 @@ fn apply_execution_resource_policy(
     ) {
         tracing::warn!(%error, "failed to apply bounded vector-icon raster policy");
     }
+    resize_still
 }
 
 fn action_prefers_transport_refresh_without_preview(action: &Action) -> bool {

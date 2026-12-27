@@ -1637,14 +1637,20 @@ local panel deliberately has no generic broadcaster-default toggle: an approved
 profile must arrive through deployment/profile management, while the external
 Product Action already provides the typed product Seam.
 
-The delivery form presents preset, input range, destination and queue controls
-before detailed encoding settings. Professional metadata controls are shown
-when required by the selected delivery profile. The destination text widget
-commits through the draft adapter on Enter; the file dialog is an independent
-action. Admission errors retain their typed, localized App message. Queue color
-diagnostics project color-path checks and GPU scheduling checks independently
-from the same strict report, while its complete qualification verdict and
-broadcast QC remain authoritative.
+The delivery form presents sequence, range, preset and destination. Settings
+contain the encoding and professional metadata controls. Enter or focus loss
+commits a destination edit through the draft adapter. The file picker remains
+an independent action. A queue rejection for an existing target reveals the
+one-shot replacement control for that project session and path. An admission
+conflict never grants replacement authority.
+
+Admission opens a queue page in the same dialog. The queue observer updates
+the status bar, notifications and export controls independently of full
+editor refresh, including during text composition. Progress changes preserve
+the current input and row actions. Job details expose the full path, error
+and broadcast QC. The diagnostics page separates color-path checks from GPU
+scheduling checks based on the same strict report. Its complete qualification
+verdict and broadcast QC remain authoritative.
 
 The export panel obtains delivery readiness from
 `mondrian_export::resolve_export_delivery`, the same pure Interface enforced by

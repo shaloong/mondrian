@@ -1542,18 +1542,23 @@ impl Widget for SequenceSettingsDialog {
                     content.width,
                     LABEL_FONT_SIZE * 1.5,
                 ));
-                self.resolution_width_input.layout(Rect::new(
-                    content.x,
-                    field_y(FORMAT_ROW_2_Y),
-                    half,
-                    FIELD_HEIGHT,
-                ));
-                self.resolution_height_input.layout(Rect::new(
-                    right_x,
-                    field_y(FORMAT_ROW_2_Y),
-                    half,
-                    FIELD_HEIGHT,
-                ));
+                let dimension_width = half
+                    .min(self.resolution_width_input.max_layout_width())
+                    .min(self.resolution_height_input.max_layout_width());
+                for (index, field) in [
+                    &mut self.resolution_width_input,
+                    &mut self.resolution_height_input,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    field.layout(Rect::new(
+                        content.x + index as f32 * (dimension_width + ROW_GAP),
+                        field_y(FORMAT_ROW_2_Y),
+                        dimension_width,
+                        FIELD_HEIGHT,
+                    ));
+                }
                 self.frame_rate_dropdown.layout(Rect::new(
                     content.x,
                     field_y(FORMAT_ROW_3_Y),
@@ -2014,6 +2019,12 @@ mod tests {
         let mut dialog = SequenceSettingsDialog::with_locale(draft, AppUiLocale::EnUs);
         for height in [540.0, 600.0, 720.0, 900.0] {
             dialog.layout(Rect::new(0.0, 0.0, 960.0, height));
+            let width = dialog.resolution_width_input.accessibility_bounds().expect("width");
+            let height_field =
+                dialog.resolution_height_input.accessibility_bounds().expect("height");
+            assert_eq!(width.width, height_field.width);
+            assert_eq!(height_field.x - width.x - width.width, ROW_GAP);
+            assert!(width.width <= 200.0);
             let audio = dialog.audio_display_format_dropdown.accessibility_bounds().expect("audio");
             let apply = dialog.apply_button.accessibility_bounds().expect("apply");
             assert!(

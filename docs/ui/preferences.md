@@ -26,10 +26,15 @@ Shortcut preferences should present commands first and shortcuts second:
 
 - searchable command list
 - collapsible categories
-- keycap display
-- click-to-rebind
+- right-aligned keycaps with a stable inset from the scrollbar
+- click or tap a row to rebind and tap it again to cancel
 - conflict resolution
-- per-command actions in hover/overflow menu
+- reset and disable in a menu to the left of the binding, also available by right click or long press
+
+The default timeline bindings include Ctrl+T to add a title, Ctrl+L to link
+clips, Ctrl+Shift+L to unlink them, and Ctrl+Shift+X to clear In and Out.
+Timeline menu hints use the same active bindings as the router. Space
+controls playback locally in the timeline and viewer so text fields retain it.
 
 ## Button Groups
 

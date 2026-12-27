@@ -10,6 +10,8 @@ use mondrian_ui_widgets::{DialogSurface, FlexChild, FlexContainer, ScrollView};
 
 pub struct ReviewSurface {
     id: WidgetId,
+    embedded: bool,
+    pub(super) center_header: bool,
     pub(super) surface: DialogSurface,
     bounds: Rect,
     header: FlexContainer,
@@ -32,6 +34,8 @@ impl ReviewSurface {
     pub(super) fn new() -> Self {
         Self {
             id: WidgetId::new(),
+            embedded: false,
+            center_header: false,
             surface: DialogSurface::new(Size::new(340.0, 280.0), Size::new(720.0, 520.0))
                 .with_content_padding(18.0),
             bounds: Rect::ZERO,
@@ -42,13 +46,28 @@ impl ReviewSurface {
         }
     }
 
-    pub(super) fn set(&mut self, header: Vec<FlexChild>, items: Vec<FlexChild>, footer: FlexChild) {
-        self.header = FlexContainer::column(header).with_gap(10.0);
-        self.list = ScrollView::new(Some(Box::new(FlexContainer::column(items).with_gap(8.0))));
-        self.footer = FlexContainer::column(vec![footer]);
+    pub(super) fn embedded() -> Self {
+        Self { embedded: true, ..Self::new() }
+    }
+
+    pub(super) fn replace_list(&mut self, items: Vec<FlexChild>) {
+        self.list = ScrollView::new(Some(Box::new(FlexContainer::column(items).with_gap(6.0))));
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
         }
+    }
+
+    pub(super) fn set(&mut self, header: Vec<FlexChild>, items: Vec<FlexChild>, footer: FlexChild) {
+        let align = if self.center_header {
+            mondrian_ui_layout::AlignItems::Center
+        } else {
+            mondrian_ui_layout::AlignItems::Start
+        };
+        self.header = FlexContainer::column(header)
+            .with_gap(mondrian_ui_theme::current_theme().spacing.md)
+            .with_align_items(align);
+        self.footer = FlexContainer::column(vec![footer]);
+        self.replace_list(items);
     }
 }
 
@@ -63,7 +82,11 @@ impl Widget for ReviewSurface {
         self.bounds = bounds;
         // ScrollView can request the entire available height. Reserve the
         // controls first so review and cancellation stay inside the card.
-        let r = self.surface.content_rect(self.surface.card_rect(bounds));
+        let r = if self.embedded {
+            bounds
+        } else {
+            self.surface.content_rect(self.surface.card_rect(bounds))
+        };
         let constraint = LayoutConstraint {
             min: Size::new(0.0, 0.0),
             max: Size::new(r.width, r.height),
@@ -72,18 +95,23 @@ impl Widget for ReviewSurface {
         let head = self.header.measure(constraint).height.min((r.height - footer).max(0.0));
         let middle = (r.height - head - footer).max(0.0);
         let gap = mondrian_ui_theme::current_theme().spacing.md.min(middle / 3.0);
-        self.header.layout(Rect::new(r.x, r.y, r.width, head));
+        let offset = if self.center_header {
+            middle * 0.5
+        } else {
+            0.0
+        };
+        self.header.layout(Rect::new(r.x, r.y + offset, r.width, head));
         self.list.layout(Rect::new(
             r.x,
-            r.y + head + gap,
+            r.y + offset + head + gap,
             r.width,
-            (middle - gap * 3.0).max(0.0),
+            (middle - offset - gap * if self.embedded { 2.0 } else { 3.0 }).max(0.0),
         ));
         self.footer_top = r.y + r.height - footer;
         self.footer.layout(Rect::new(r.x, self.footer_top, r.width, footer));
     }
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
-        if matches!(event, UiEvent::KeyDown { key: KeyCode::Escape, .. }) {
+        if !self.embedded && matches!(event, UiEvent::KeyDown { key: KeyCode::Escape, .. }) {
             (ctx.dispatch)(app_shell_close_modal_action());
             return EventResult::Handled;
         }
@@ -97,9 +125,11 @@ impl Widget for ReviewSurface {
         EventResult::Ignored
     }
     fn paint(&self, ctx: &mut PaintContext) {
-        let card = self.surface.card_rect(self.bounds);
-        self.surface.paint(self.bounds, card, ctx);
-        self.surface.paint_action_divider(card, self.footer_top, ctx);
+        if !self.embedded {
+            let card = self.surface.card_rect(self.bounds);
+            self.surface.paint(self.bounds, card, ctx);
+            self.surface.paint_action_divider(card, self.footer_top, ctx);
+        }
         self.header.paint(ctx);
         self.list.paint(ctx);
         self.footer.paint(ctx);

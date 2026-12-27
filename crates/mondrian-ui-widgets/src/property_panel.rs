@@ -30,17 +30,10 @@ struct PropertyPanelVisualTokens {
     header_without_subtitle_height: f32,
     preferred_width: f32,
     empty_state_height: f32,
-    empty_inset_x: f32,
-    empty_text_width_gutter: f32,
     empty_max_width: f32,
-    empty_top_fraction: f32,
-    empty_min_top_gap: f32,
-    embedded_empty_top: f32,
     empty_icon_size: f32,
     empty_icon_text_gap: f32,
-    empty_title_height: f32,
     empty_description_gap: f32,
-    empty_description_min_height: f32,
     empty_icon_alpha: f32,
     section_header_height: f32,
     section_header_title_y_offset: f32,
@@ -63,7 +56,7 @@ impl PropertyPanelVisualTokens {
             subtitle_font_size: typography.metadata.font_size,
             row_label_font_size: typography.small.font_size,
             section_title_font_size: typography.body.font_size,
-            empty_title_font_size: (typography.small.font_size + typography.body.font_size) * 0.5,
+            empty_title_font_size: typography.body.font_size,
             empty_description_font_size: typography.small.font_size,
             header_title_y_offset: spacing.panel_inner_margin.1,
             header_title_height: (typography.small.line_height + spacing.border_emphasis).max(1.0),
@@ -76,30 +69,17 @@ impl PropertyPanelVisualTokens {
                 + spacing.md
                 + spacing.border_emphasis)
                 .max(1.0),
-            empty_inset_x: spacing.sm,
-            empty_text_width_gutter: spacing.interact_height + spacing.sm + spacing.border_emphasis,
             empty_max_width: (spacing.tooltip_max_width
                 - spacing.xl
                 - spacing.md
                 - spacing.border_emphasis)
                 .max(1.0),
-            empty_top_fraction: 0.24,
-            empty_min_top_gap: (typography.small.line_height + spacing.border_emphasis).max(0.0),
-            embedded_empty_top: (spacing.property_row_height * 3.0
-                + spacing.sm
-                + spacing.border_emphasis)
-                .max(0.0),
             empty_icon_size: spacing.interact_height.max(1.0),
-            empty_icon_text_gap: (spacing.interact_height
-                + spacing.md
-                + spacing.border_emphasis * 2.0)
-                .max(0.0),
-            empty_title_height: (typography.small.line_height + spacing.border_emphasis).max(1.0),
-            empty_description_gap: (spacing.property_row_height - spacing.border_emphasis).max(0.0),
-            empty_description_min_height: typography.small.line_height.max(1.0),
+            empty_icon_text_gap: spacing.md,
+            empty_description_gap: spacing.sm.max(0.0),
             empty_icon_alpha: 0.80,
-            section_header_height: (typography.body.line_height + spacing.sm).max(1.0),
-            section_header_title_y_offset: spacing.sm * 0.5,
+            section_header_height: (typography.body.line_height + spacing.sm * 2.0).max(1.0),
+            section_header_title_y_offset: spacing.sm,
             section_header_title_height: typography.body.line_height.max(1.0),
             section_bounds_inset_x: spacing.sm,
             section_divider_height: spacing.border_standard.max(0.0),
@@ -112,7 +92,7 @@ impl PropertyPanelVisualTokens {
 
 impl Default for PropertyPanelVisualTokens {
     fn default() -> Self {
-        Self::from_theme(&ThemePreset::Dark.build())
+        Self::from_theme(&mondrian_ui_theme::current_theme())
     }
 }
 
@@ -162,6 +142,7 @@ impl Default for PropertyPanelOptions {
 enum PropertyRowHeight {
     Default,
     Fixed(f32),
+    Remaining(f32),
     Content,
 }
 
@@ -254,6 +235,13 @@ impl PropertyRow {
         self
     }
 
+    /// Reserve at least `minimum` points and stretch to the panel's bottom edge.
+    /// Use for a final row such as a scrollable mixer bank.
+    pub fn with_remaining_height(mut self, minimum: f32) -> Self {
+        self.height = PropertyRowHeight::Remaining(minimum.max(1.0));
+        self
+    }
+
     /// Fit the row to its control's measured height at the available lane width.
     ///
     /// The theme's default row height remains the minimum. Wrapped text and
@@ -276,7 +264,7 @@ impl PropertyRow {
     fn height(&self, fallback: f32, control_constraint: LayoutConstraint) -> f32 {
         match self.height {
             PropertyRowHeight::Default => fallback,
-            PropertyRowHeight::Fixed(height) => height,
+            PropertyRowHeight::Fixed(height) | PropertyRowHeight::Remaining(height) => height,
             PropertyRowHeight::Content => {
                 self.control.measure(control_constraint).height.max(fallback)
             }
@@ -284,13 +272,22 @@ impl PropertyRow {
         .max(1.0)
     }
 
-    fn measure_control(&self, form: &FormLayout, bounds: Rect, fallback: f32) -> (f32, Size) {
+    fn measure_control(
+        &self,
+        form: &FormLayout,
+        bounds: Rect,
+        fallback: f32,
+        remaining: f32,
+    ) -> (f32, Size) {
         let limit = match self.height {
             PropertyRowHeight::Default => fallback,
             PropertyRowHeight::Fixed(height) => height,
+            PropertyRowHeight::Remaining(minimum) => remaining.max(minimum),
             PropertyRowHeight::Content => f32::MAX,
         };
-        let measured = self.control.measure(form.control_constraint(bounds, limit));
+        let mut constraint = form.control_constraint(bounds, limit);
+        constraint.max.width = constraint.max.width.min(self.control.max_layout_width());
+        let measured = self.control.measure(constraint);
         let height = match self.height {
             PropertyRowHeight::Content => measured.height.max(fallback),
             _ => limit,
@@ -376,17 +373,27 @@ impl PropertyPanelEmptyState {
         let visual = PropertyPanelVisualTokens::default();
         Self {
             title: Label::new(title.into())
-                .secondary()
                 .with_font_size(visual.empty_title_font_size)
                 .with_padding(0.0, 0.0),
             description: Label::new(description.into())
-                .tertiary()
+                .secondary()
                 .with_font_size(visual.empty_description_font_size)
                 .with_padding(0.0, 0.0)
                 .wrapped(),
             icon: None,
             icon_bounds: Rect::ZERO,
         }
+    }
+
+    fn measure_content(&self, width: f32, visual: &PropertyPanelVisualTokens) -> (Size, Size, f32) {
+        let constraint = LayoutConstraint {
+            min: Size::ZERO,
+            max: Size::new(width.clamp(1.0, visual.empty_max_width), f32::MAX),
+        };
+        let title = self.title.measure(constraint);
+        let description = self.description.measure(constraint);
+        let height = title.height + visual.empty_description_gap + description.height;
+        (title, description, height)
     }
 
     fn with_icon(mut self, icon: VectorIcon) -> Self {
@@ -400,6 +407,7 @@ pub struct PropertyPanel {
     id: WidgetId,
     title: Label,
     subtitle: Option<Label>,
+    paint_background: bool,
     show_header_text: bool,
     empty_state: Option<PropertyPanelEmptyState>,
     sections: Vec<PropertySection>,
@@ -424,6 +432,7 @@ impl PropertyPanel {
                 .with_font_size(visual.title_font_size)
                 .with_padding(0.0, 0.0),
             subtitle: None,
+            paint_background: true,
             show_header_text: true,
             empty_state: None,
             sections: Vec::new(),
@@ -461,6 +470,14 @@ impl PropertyPanel {
     /// Use compact embedded chrome when the host panel already supplies title text.
     pub fn with_embedded_panel_chrome(mut self) -> Self {
         self.show_header_text = false;
+        self
+    }
+
+    /// Use the enclosing dialog's fill and padding for a continuous form surface.
+    pub fn on_dialog_surface(mut self) -> Self {
+        self.show_header_text = false;
+        self.paint_background = false;
+        self.options.margin = mondrian_ui_theme::current_theme().spacing.xs;
         self
     }
 
@@ -589,39 +606,35 @@ impl PropertyPanel {
         }
 
         if let Some(empty_state) = &mut self.empty_state {
-            let max_width =
-                (content.width - visual.empty_text_width_gutter).clamp(1.0, visual.empty_max_width);
-            let available_height = (content.height - header_height).max(0.0);
-            let top = if self.show_header_text {
-                content.y
-                    + header_height
-                    + (available_height * visual.empty_top_fraction).max(visual.empty_min_top_gap)
-            } else {
-                content.y + visual.embedded_empty_top
-            };
-            let description_size = empty_state.description.measure(LayoutConstraint {
-                min: Size::ZERO,
-                max: Size::new(max_width, f32::MAX),
-            });
-            let x = content.x + visual.empty_inset_x;
-            empty_state.icon_bounds = if empty_state.icon.is_some() {
-                Rect::new(x, top, visual.empty_icon_size, visual.empty_icon_size)
+            let (title, description, text_height) =
+                empty_state.measure_content(content.width, &visual);
+            let available = (content.height - header_height).max(0.0);
+            let icon_height = visual.empty_icon_size + visual.empty_icon_text_gap;
+            let show_icon = empty_state.icon.is_some()
+                && content.width >= visual.empty_icon_size
+                && text_height + icon_height <= available;
+            let block_height = text_height + if show_icon { icon_height } else { 0.0 };
+            let center = content.x + content.width * 0.5;
+            let mut top = content.y + header_height + (available - block_height).max(0.0) * 0.5;
+            empty_state.icon_bounds = if show_icon {
+                let size = visual.empty_icon_size;
+                let rect = Rect::new(center - size * 0.5, top, size, size);
+                top += icon_height;
+                rect
             } else {
                 Rect::ZERO
             };
-            let text_top = if empty_state.icon.is_some() {
-                top + visual.empty_icon_text_gap
-            } else {
-                top
-            };
-            empty_state
-                .title
-                .layout(Rect::new(x, text_top, max_width, visual.empty_title_height));
+            empty_state.title.layout(Rect::new(
+                center - title.width * 0.5,
+                top,
+                title.width,
+                title.height,
+            ));
             empty_state.description.layout(Rect::new(
-                x,
-                text_top + visual.empty_description_gap,
-                max_width,
-                description_size.height.max(visual.empty_description_min_height),
+                center - description.width * 0.5,
+                top + title.height + visual.empty_description_gap,
+                description.width,
+                description.height,
             ));
             return;
         }
@@ -656,8 +669,12 @@ impl PropertyPanel {
                 let (row_h, control_height) = if reuse {
                     (row.bounds.height - top, row.control_bounds.height)
                 } else {
-                    let (height, measured) =
-                        row.measure_control(&form_layout, content, self.options.row_height);
+                    let (height, measured) = row.measure_control(
+                        &form_layout,
+                        content,
+                        self.options.row_height,
+                        content.y + content.height - y - top,
+                    );
                     (height, measured.height)
                 };
                 let mut rects = form_layout.row_rects(
@@ -671,6 +688,7 @@ impl PropertyPanel {
                     rects.label = Rect::new(content.x, y, content.width, form_options.label_height);
                 }
                 row.bounds = Rect::new(content.x, y, content.width, row_h + top);
+                rects.control.width = rects.control.width.min(row.control.max_layout_width());
                 row.control_bounds = rects.control;
                 let indent = row.label_indent.min(rects.label.width);
                 let label_bounds = Rect::new(
@@ -709,10 +727,15 @@ impl Widget for PropertyPanel {
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
         let visual = PropertyPanelVisualTokens::default();
-        if self.empty_state.is_some() {
+        if let Some(empty_state) = &self.empty_state {
+            let width =
+                constraint.max.width.min(visual.preferred_width) - self.options.margin * 2.0;
+            let (_, _, height) = empty_state.measure_content(width, &visual);
             let preferred = Size::new(
                 visual.preferred_width,
-                self.options.margin * 2.0 + self.header_height() + visual.empty_state_height,
+                self.options.margin * 2.0
+                    + self.header_height()
+                    + visual.empty_state_height.max(height),
             );
             return constraint.constrain(preferred);
         }
@@ -740,10 +763,9 @@ impl Widget for PropertyPanel {
             .flat_map(|section| section.rows.iter())
             .map(|row| {
                 let (form, top) = row.form_layout(form_options, content, self.min_control_width);
-                top + row.height(
-                    self.options.row_height,
-                    form.control_constraint(content, f32::MAX),
-                )
+                let mut constraint = form.control_constraint(content, f32::MAX);
+                constraint.max.width = constraint.max.width.min(row.control.max_layout_width());
+                top + row.height(self.options.row_height, constraint)
             })
             .sum();
         let section_headers =
@@ -794,8 +816,9 @@ impl Widget for PropertyPanel {
     fn paint(&self, ctx: &mut PaintContext) {
         let colors = &ctx.theme.colors;
         let visual = PropertyPanelVisualTokens::from_theme(ctx.theme);
-        let panel_fill = colors.card;
-        ctx.encoder.draw_rect(self.bounds, panel_fill, visual.panel_radius);
+        if self.paint_background {
+            ctx.encoder.draw_rect(self.bounds, colors.card, visual.panel_radius);
+        }
         if self.show_header_text {
             self.title.paint(ctx);
             if let Some(subtitle) = &self.subtitle {
@@ -803,7 +826,9 @@ impl Widget for PropertyPanel {
             }
         }
         if let Some(empty_state) = &self.empty_state {
-            if let Some(icon) = &empty_state.icon {
+            if let Some(icon) = &empty_state.icon
+                && empty_state.icon_bounds.width > 0.0
+            {
                 let color = color_with_alpha(colors.text_tertiary, visual.empty_icon_alpha);
                 icon.paint(ctx, empty_state.icon_bounds, color);
             }
@@ -1145,13 +1170,11 @@ mod tests {
         assert_eq!(visual.header_without_subtitle_height, 25.0);
         assert_eq!(visual.preferred_width, 300.0);
         assert_eq!(visual.empty_state_height, 111.0);
-        assert_eq!(visual.empty_text_width_gutter, 42.0);
         assert_eq!(visual.empty_max_width, 235.0);
-        assert_eq!(visual.embedded_empty_top, 104.0);
         assert_eq!(visual.empty_icon_size, 34.0);
-        assert_eq!(visual.empty_icon_text_gap, 52.0);
-        assert_eq!(visual.empty_description_gap, 29.0);
-        assert_eq!(visual.section_header_height, 26.0);
+        assert_eq!(visual.empty_icon_text_gap, 12.0);
+        assert_eq!(visual.empty_description_gap, 5.0);
+        assert_eq!(visual.section_header_height, 31.0);
         assert!(
             visual.section_header_title_y_offset + visual.section_header_title_height
                 <= visual.section_header_height
@@ -1178,8 +1201,38 @@ mod tests {
         assert_eq!(visual.empty_max_width, 1.0);
         assert_eq!(visual.empty_icon_size, 1.0);
         assert_eq!(visual.header_without_subtitle_height, 1.0);
-        assert_eq!(visual.section_header_height, theme.spacing.sm);
-        assert_eq!(visual.empty_description_gap, 0.0);
+        assert_eq!(visual.section_header_height, theme.spacing.sm * 2.0);
+        assert_eq!(visual.empty_description_gap, theme.spacing.sm);
+    }
+
+    #[test]
+    fn remaining_row_fits_viewport_and_preserves_its_scroll_minimum() {
+        let mut panel = PropertyPanel::new("Mixer").with_embedded_panel_chrome().with_section(
+            PropertySection::new("")
+                .with_row(PropertyRow::new("", Box::new(Label::new("Toolbar"))))
+                .with_row(
+                    PropertyRow::new(
+                        "",
+                        Box::new(
+                            crate::ScrollView::new(Some(Box::new(Label::new("Strips"))))
+                                .with_axes(crate::ScrollAxes::Horizontal),
+                        ),
+                    )
+                    .with_label_width(0.0)
+                    .with_remaining_height(180.0),
+                ),
+        );
+        let min = panel.measure(LayoutConstraint::LOOSE).height;
+        for height in [min + 120.0, min, min - 30.0, min + 60.0] {
+            panel.layout(Rect::new(0.0, 44.0, 400.0, height));
+            let row = &panel.sections[0].rows[1];
+            assert_eq!(row.bounds.height, 180.0 + (height - min).max(0.0));
+            assert_eq!(row.control_bounds.height, row.bounds.height);
+            assert_eq!(
+                row.bounds.y + row.bounds.height,
+                44.0 + height.max(min) - panel.options.margin
+            );
+        }
     }
 
     #[test]

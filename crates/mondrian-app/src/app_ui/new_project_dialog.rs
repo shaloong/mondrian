@@ -347,13 +347,13 @@ fn preview_cache_checkbox_for(
 const CARD_MIN_WIDTH: f32 = 320.0;
 const CARD_WIDTH: f32 = 520.0;
 const CARD_MIN_HEIGHT: f32 = 320.0;
-const CARD_HEIGHT: f32 = 432.0;
+const CARD_HEIGHT: f32 = 402.0;
 const CONTENT_PADDING: f32 = 20.0;
 const FIELD_HEIGHT: f32 = 36.0;
 const DROPDOWN_HEIGHT: f32 = 28.0;
 const ROW_GAP: f32 = 12.0;
-const CHECKBOX_ROW_Y: f32 = 288.0;
-const ERROR_ROW_Y: f32 = 320.0;
+const CHECKBOX_ROW_Y: f32 = 258.0;
+const ERROR_ROW_Y: f32 = 290.0;
 const BUTTON_WIDTH: f32 = 108.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 8.0;
@@ -363,8 +363,7 @@ const LABEL_FONT_SIZE: f32 = 12.0;
 const FIELD_LABEL_HEIGHT: f32 = LABEL_FONT_SIZE * 1.5;
 const LABEL_CONTROL_GAP: f32 = 4.0;
 const TITLE_BASELINE_Y: f32 = 0.0;
-const DESCRIPTION_BASELINE_Y: f32 = 28.0;
-const NAME_LABEL_Y: f32 = 70.0;
+const NAME_LABEL_Y: f32 = 40.0;
 
 pub struct NewProjectDialog {
     id: WidgetId,
@@ -374,7 +373,6 @@ pub struct NewProjectDialog {
     bounds: Rect,
     card: Rect,
     title_label: Label,
-    description_label: Label,
     name_label: Label,
     frame_size_label: Label,
     frame_rate_label_widget: Label,
@@ -405,14 +403,6 @@ impl NewProjectDialog {
             .popover_foreground()
             .with_font_size(TITLE_FONT_SIZE)
             .with_padding(0.0, 0.0);
-        let description_label = Label::new(text(
-            "new-project-description",
-            "选择项目制作设置并初始化时间线。",
-        ))
-        .muted()
-        .with_font_size(LABEL_FONT_SIZE)
-        .with_padding(0.0, 0.0)
-        .wrapped();
         let name_label = Label::new(text("new-project-name", "名称"))
             .muted()
             .with_font_size(LABEL_FONT_SIZE)
@@ -465,7 +455,6 @@ impl NewProjectDialog {
             bounds: Rect::ZERO,
             card: Rect::ZERO,
             title_label,
-            description_label,
             name_label,
             frame_size_label,
             frame_rate_label_widget,
@@ -561,12 +550,6 @@ impl Widget for NewProjectDialog {
             content.y + TITLE_BASELINE_Y,
             content.width,
             LABEL_FONT_SIZE * 2.0,
-        ));
-        self.description_label.layout(Rect::new(
-            content.x,
-            content.y + DESCRIPTION_BASELINE_Y,
-            content.width,
-            LABEL_FONT_SIZE * 3.0,
         ));
         self.name_label.layout(Rect::new(
             content.x,
@@ -731,7 +714,6 @@ impl Widget for NewProjectDialog {
         );
 
         self.title_label.paint(ctx);
-        self.description_label.paint(ctx);
         self.name_label.paint(ctx);
         self.name_input.paint(ctx);
         self.frame_size_label.paint(ctx);
@@ -754,28 +736,27 @@ impl Widget for NewProjectDialog {
     }
 
     fn child_count(&self) -> usize {
-        17
+        16
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
         match index {
             0 => Some(&self.title_label),
-            1 => Some(&self.description_label),
-            2 => Some(&self.name_label),
-            3 => Some(&self.frame_size_label),
-            4 => Some(&self.frame_rate_label_widget),
-            5 => Some(&self.audio_label),
-            6 => Some(&self.name_input),
-            7 => Some(&self.resolution_dropdown),
-            8 => Some(&self.frame_rate_dropdown),
-            9 => Some(&self.audio_sample_rate_dropdown),
-            10 => Some(&self.color_label),
-            11 => Some(&self.color_engine_dropdown),
-            12 => Some(&self.error_label),
-            13 => Some(&self.proxy_checkbox),
-            14 => Some(&self.preview_cache_checkbox),
-            15 => Some(&self.cancel_button),
-            16 => Some(&self.create_button),
+            1 => Some(&self.name_label),
+            2 => Some(&self.frame_size_label),
+            3 => Some(&self.frame_rate_label_widget),
+            4 => Some(&self.audio_label),
+            5 => Some(&self.name_input),
+            6 => Some(&self.resolution_dropdown),
+            7 => Some(&self.frame_rate_dropdown),
+            8 => Some(&self.audio_sample_rate_dropdown),
+            9 => Some(&self.color_label),
+            10 => Some(&self.color_engine_dropdown),
+            11 => Some(&self.error_label),
+            12 => Some(&self.proxy_checkbox),
+            13 => Some(&self.preview_cache_checkbox),
+            14 => Some(&self.cancel_button),
+            15 => Some(&self.create_button),
             _ => None,
         }
     }
@@ -783,22 +764,21 @@ impl Widget for NewProjectDialog {
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
         match index {
             0 => Some(&mut self.title_label),
-            1 => Some(&mut self.description_label),
-            2 => Some(&mut self.name_label),
-            3 => Some(&mut self.frame_size_label),
-            4 => Some(&mut self.frame_rate_label_widget),
-            5 => Some(&mut self.audio_label),
-            6 => Some(&mut self.name_input),
-            7 => Some(&mut self.resolution_dropdown),
-            8 => Some(&mut self.frame_rate_dropdown),
-            9 => Some(&mut self.audio_sample_rate_dropdown),
-            10 => Some(&mut self.color_label),
-            11 => Some(&mut self.color_engine_dropdown),
-            12 => Some(&mut self.error_label),
-            13 => Some(&mut self.proxy_checkbox),
-            14 => Some(&mut self.preview_cache_checkbox),
-            15 => Some(&mut self.cancel_button),
-            16 => Some(&mut self.create_button),
+            1 => Some(&mut self.name_label),
+            2 => Some(&mut self.frame_size_label),
+            3 => Some(&mut self.frame_rate_label_widget),
+            4 => Some(&mut self.audio_label),
+            5 => Some(&mut self.name_input),
+            6 => Some(&mut self.resolution_dropdown),
+            7 => Some(&mut self.frame_rate_dropdown),
+            8 => Some(&mut self.audio_sample_rate_dropdown),
+            9 => Some(&mut self.color_label),
+            10 => Some(&mut self.color_engine_dropdown),
+            11 => Some(&mut self.error_label),
+            12 => Some(&mut self.proxy_checkbox),
+            13 => Some(&mut self.preview_cache_checkbox),
+            14 => Some(&mut self.cancel_button),
+            15 => Some(&mut self.create_button),
             _ => None,
         }
     }

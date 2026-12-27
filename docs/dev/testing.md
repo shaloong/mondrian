@@ -51,6 +51,13 @@ Keep reports you need outside that directory. Direct cargo test, a killed
 launcher and explicit external paths do not have this cleanup guarantee.
 Run python scripts/test_scratch.py to check isolation and exit propagation.
 
+On Linux the launcher also applies the [graphics loader policy](../architecture/linux-graphics-process.md)
+to test children. It leaves the parent environment unchanged and reports a
+conflicting setting before launching Cargo. When invoking Cargo or a libtest
+binary directly on Linux, set `VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1`
+before starting the process. Parallel GPU tests can otherwise crash in driver
+discovery while another graphics owner is being destroyed.
+
 Ignored performance smoke tests write JSONL output when their env vars are set.
 
 Run `python3 scripts/arch_metrics.py --json` from a Git checkout to inspect

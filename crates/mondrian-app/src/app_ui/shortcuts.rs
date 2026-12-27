@@ -715,6 +715,26 @@ mod tests {
                 Modifiers::shift(),
                 Action::RippleDeleteSelection,
             ),
+            (
+                KeyCode::T,
+                Modifiers::ctrl(),
+                crate::app::ui_actions::timeline_create_basic_title_action(),
+            ),
+            (
+                KeyCode::L,
+                Modifiers::ctrl(),
+                crate::app::ui_actions::timeline_link_selected_clips_action(),
+            ),
+            (
+                KeyCode::L,
+                Modifiers { shift: true, ..Modifiers::ctrl() },
+                crate::app::ui_actions::timeline_unlink_selected_clips_action(),
+            ),
+            (
+                KeyCode::X,
+                Modifiers { shift: true, ..Modifiers::ctrl() },
+                crate::app::ui_actions::timeline_clear_in_out_points_action(),
+            ),
             (KeyCode::K, Modifiers::ctrl(), Action::SplitClipAtPlayhead),
             (KeyCode::I, Modifiers::none(), Action::MarkInAtPlayhead),
             (KeyCode::J, Modifiers::none(), Action::ShuttleReverse),

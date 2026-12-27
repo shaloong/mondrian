@@ -5713,6 +5713,34 @@ fn headless_output_uses_the_same_runtime_registration_and_current_lifecycle() {
 }
 
 #[test]
+fn committed_relink_retires_the_registered_still_without_a_seek() {
+    let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+    let mut state = state_with_solid_color_clip(Color::from_hex(0x244C7A));
+    let PreviewGpuFrameState::Ready(frame) = execute_gpu_preview_for_test_app(&runtime, &state)
+    else {
+        panic!("expected a ready frame before relink");
+    };
+    runtime.register_gpu_output(frame.output_key.clone(), ());
+    assert!(matches!(
+        execute_gpu_preview_for_test_app(&runtime, &state),
+        PreviewGpuFrameState::Current(_)
+    ));
+    let previous = runtime.execution.borrow().generation();
+    state.media_asset_mutations.last_committed_relink = Some(1);
+    let PreviewGpuFrameState::Ready(replacement) =
+        execute_gpu_preview_for_test_app(&runtime, &state)
+    else {
+        panic!("a committed replacement must resolve the unchanged playhead again");
+    };
+    assert_ne!(previous, runtime.execution.borrow().generation());
+    runtime.register_gpu_output(replacement.output_key.clone(), ());
+    assert!(matches!(
+        execute_gpu_preview_for_test_app(&runtime, &state),
+        PreviewGpuFrameState::Current(_)
+    ));
+}
+
+#[test]
 fn speculative_unavailability_preserves_the_registered_current_gpu_output() {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TestHeadlessOutput;
@@ -22648,6 +22676,58 @@ fn obsolete_queue_publication_releases_its_completed_input_evaluation() {
     );
     assert!(resident, "retirement must not clear Frame Store");
     assert_eq!(pending.expect("frame1 demand preserved").target_frame, 1);
+}
+
+#[test]
+fn admitted_editor_refresh_keeps_its_still_raster_until_the_matching_reply() {
+    use crate::app::execution_resource_coordination::ExecutionResourcePressure;
+    use crate::app::preview_processor_feedback::{
+        PreviewProcessorFeedbackScope, PreviewProcessorWorkKey,
+    };
+    use mondrian_playback::PreviewResolutionScale;
+
+    let mut state = state_with_solid_color_clip(Color::from_hex(0x244C7A));
+    pin_standard_execution_resources(&mut state);
+    let sequence = state.active_sequence_mut_uncommitted().expect("Sequence");
+    sequence.settings.resolution = Resolution { width: 320, height: 180 };
+    sequence.settings.preview.resolution_scale = 0.5;
+    let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let PreviewGpuFrameState::Ready(_) = execute_gpu_preview_for_test_app(&runtime, &state) else {
+        panic!("still must resolve");
+    };
+    let scope = PreviewProcessorFeedbackScope {
+        key: Some(PreviewProcessorWorkKey::Visual(
+            VisualExecutionTaskKey::from_complete_semantic_fingerprint([23; 32]),
+        )),
+        generation: runtime.execution.borrow().generation(),
+        epoch: snapshot.transport().epoch(),
+    };
+    runtime.bind_current_processor_feedback_scope(scope);
+    runtime.admit_editor_refresh(scope, &snapshot);
+    state.observe_execution_resource_pressure(ExecutionResourcePressure::Critical);
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let sequence = state.active_sequence().expect("Sequence");
+    assert_eq!(
+        snapshot.transport().runtime_scale(),
+        PreviewResolutionScale::Quarter
+    );
+    runtime.finish_editor_refresh(PreviewProcessorFeedbackScope {
+        generation: scope.generation + 1,
+        ..scope
+    });
+    assert_eq!(runtime.execution_dimensions(&snapshot, sequence), (160, 90));
+    runtime.complete_editor_refresh(scope);
+    assert_eq!(runtime.execution_dimensions(&snapshot, sequence), (40, 23));
+    runtime.editor_refresh_scale.set(Some(EditorRefreshScale {
+        scope,
+        scale: PreviewResolutionScale::Full,
+        question_observed: true,
+    }));
+    runtime.complete_editor_refresh(scope);
+    assert_eq!(runtime.execution_dimensions(&snapshot, sequence), (160, 90));
+    runtime.retire_processor_feedback_view();
+    assert_eq!(runtime.execution_dimensions(&snapshot, sequence), (40, 23));
 }
 
 #[test]

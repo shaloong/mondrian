@@ -401,6 +401,10 @@ impl AppUiStartupScreen {
         (ctx.dispatch)(action);
     }
 
+    fn first_launch(&self) -> bool {
+        self.recent_projects.is_empty() && self.recovery_projects.is_empty()
+    }
+
     fn compact_header(&self) -> bool {
         self.recent_projects.len() > 3 || !self.recovery_projects.is_empty()
     }
@@ -410,11 +414,7 @@ impl AppUiStartupScreen {
         let dense = self.compact_header();
         self.new_project_rect.y
             + self.new_project_rect.height
-            + if dense {
-                spacing.lg
-            } else {
-                spacing.xxl + spacing.md
-            }
+            + if dense { spacing.lg } else { spacing.xl }
     }
 
     fn button_color(&self, hit: StartupHit, primary: bool, ctx: &PaintContext) -> Color {
@@ -484,7 +484,11 @@ impl Widget for AppUiStartupScreen {
         // Preserve all five recent targets when the list is full.
         let dense = self.compact_header();
         let action_y = self.right_rect.y
-            + if dense {
+            + if self.first_launch() {
+                (self.right_rect.height + spacing.dock_header_height + spacing.md
+                    - spacing.inspector_transform_row_height)
+                    * 0.5
+            } else if dense {
                 spacing.dock_header_height
             } else {
                 CONTENT_PAD_Y + spacing.dock_header_height + spacing.md
@@ -602,7 +606,9 @@ impl Widget for AppUiStartupScreen {
         ctx.pop_clip();
 
         let content_x = self.right_rect.x + CONTENT_PAD_X;
-        let content_y = if self.compact_header() {
+        let content_y = if self.first_launch() {
+            self.new_project_rect.y - spacing.dock_header_height - spacing.md
+        } else if self.compact_header() {
             self.right_rect.y + spacing.md
         } else {
             self.right_rect.y + CONTENT_PAD_Y
@@ -633,27 +639,29 @@ impl Widget for AppUiStartupScreen {
         );
 
         let mut section_y = self.section_top();
-        let line_y = (self.new_project_rect.y + self.new_project_rect.height + section_y) * 0.5;
-        ctx.encoder.draw_rect(
-            Rect::new(content_x, line_y, content_width, spacing.border_standard),
-            colors.border,
-            spacing.radius_none,
-        );
+        if !self.first_launch() {
+            let line_y = (self.new_project_rect.y + self.new_project_rect.height + section_y) * 0.5;
+            ctx.encoder.draw_rect(
+                Rect::new(content_x, line_y, content_width, spacing.border_standard),
+                colors.border,
+                spacing.radius_none,
+            );
+        }
         if !self.recovery_projects.is_empty() {
             ctx.encoder.draw_text(
                 &self.text("startup-recoverable-projects"),
-                typography.large.font_size,
+                typography.body.font_size,
                 Point::new(content_x, section_y),
                 colors.popover_foreground,
             );
             for (index, rect) in self.recovery_rects.iter().enumerate() {
                 let hit = StartupHit::RecoveryProject(index);
                 let fill = if self.pressed == Some(hit) {
-                    colors.muted
+                    colors.surface_2
                 } else if self.hover == Some(hit) {
-                    colors.card.lerp(colors.foreground, 0.06)
+                    colors.accent
                 } else {
-                    colors.card
+                    colors.muted
                 };
                 ctx.encoder.draw_rect(*rect, fill, spacing.radius_md);
                 if let Some(project) = self.recovery_projects.get(index) {
@@ -685,36 +693,22 @@ impl Widget for AppUiStartupScreen {
                 .unwrap_or(section_y + 24.0);
         }
 
-        let recent_y = section_y;
-        ctx.encoder.draw_text(
-            &self.text("startup-recent-projects"),
-            typography.large.font_size,
-            Point::new(content_x, recent_y),
-            colors.popover_foreground,
-        );
-        if self.recent_projects.is_empty() {
-            let recent_rect = Rect::new(
-                content_x,
-                recent_y + SECTION_LABEL_TO_ROW_GAP,
-                content_width,
-                RECENT_ROW_HEIGHT,
-            );
-            ctx.encoder.draw_rect(recent_rect, colors.card, spacing.radius_md);
+        if !self.recent_projects.is_empty() {
+            let recent_y = section_y;
             ctx.encoder.draw_text(
-                &self.text("startup-no-recent-projects"),
+                &self.text("startup-recent-projects"),
                 typography.body.font_size,
-                Point::new(recent_rect.x + 14.0, recent_rect.y + 20.0),
-                colors.muted_foreground,
+                Point::new(content_x, recent_y),
+                colors.popover_foreground,
             );
-        } else {
             for (index, rect) in self.recent_rects.iter().enumerate() {
                 let hit = StartupHit::RecentProject(index);
                 let fill = if self.pressed == Some(hit) {
-                    colors.muted
+                    colors.surface_2
                 } else if self.hover == Some(hit) {
-                    colors.card.lerp(colors.foreground, 0.06)
+                    colors.accent
                 } else {
-                    colors.card
+                    Color::TRANSPARENT
                 };
                 ctx.encoder.draw_rect(*rect, fill, spacing.radius_md);
                 if let Some(project) = self.recent_projects.get(index) {
@@ -1292,19 +1286,16 @@ mod tests {
 
         screen.paint(&mut ctx);
 
-        for label in [
-            "Get started",
-            "New project",
-            "Open project",
-            "Recent projects",
-            "No recent projects",
-        ] {
+        for label in ["Get started", "New project", "Open project"] {
             assert!(
                 encoder.texts.iter().any(|text| text == label),
                 "missing startup label: {label}"
             );
         }
-        assert!(!encoder.texts.iter().any(|text| text == "开始工作"));
+        assert!(!encoder.texts.iter().any(|text| matches!(
+            text.as_str(),
+            "开始工作" | "Recent projects" | "No recent projects"
+        )));
 
         screen.set_recent_projects(vec![StartupRecentProject {
             project_file: PathBuf::from("E:/projects/travel.mdp"),
@@ -1326,6 +1317,7 @@ mod tests {
             clip_rect: Rect::new(0.0, 0.0, STARTUP_WINDOW_WIDTH, STARTUP_WINDOW_HEIGHT),
         };
         screen.paint(&mut rows_ctx);
+        assert!(rows_encoder.texts.iter().any(|text| text == "Recent projects"));
         assert!(rows_encoder.texts.iter().any(|text| text == "旅行片"));
         assert!(!rows_encoder.texts.iter().any(|text| text == "No recent projects"));
     }

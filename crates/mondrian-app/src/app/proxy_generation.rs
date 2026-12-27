@@ -62,6 +62,9 @@ pub(crate) enum ProxyGenerationPresentation {
     #[default]
     Idle,
     Queued,
+    WaitingForResources {
+        can_prioritize: bool,
+    },
     Running,
     Yielding,
     Failed(String),
@@ -69,7 +72,10 @@ pub(crate) enum ProxyGenerationPresentation {
 
 impl ProxyGenerationPresentation {
     pub(crate) fn is_active(&self) -> bool {
-        matches!(self, Self::Queued | Self::Running | Self::Yielding)
+        matches!(
+            self,
+            Self::Queued | Self::WaitingForResources { .. } | Self::Running | Self::Yielding
+        )
     }
 }
 

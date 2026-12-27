@@ -13,9 +13,6 @@ use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_widgets::menu::{Dropdown, DropdownTriggerStyle, MenuItem, MenuItemKind};
 
 use crate::app::product_action::SequenceTargetPayload;
-use crate::app::ui_actions::app_shell_install_openfx_bundle_dialog_action;
-use crate::app::ui_actions::app_shell_install_openfx_generator_dialog_action;
-use crate::app::ui_actions::app_shell_install_openfx_retimer_dialog_action;
 use crate::app::ui_actions::{sequence_return_to_parent_action, sequence_switch_active_action};
 use crate::app::AppState;
 use crate::app_ui::action_availability::app_state_action_enabled;
@@ -30,11 +27,10 @@ use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 pub const MENU_BAR_HEIGHT: f32 = 24.0;
 
 const MENU_BAR_TRIGGER_GAP: f32 = 2.0;
-const MENU_BAR_LABEL_IDS: [&str; 6] = [
+const MENU_BAR_LABEL_IDS: [&str; 5] = [
     "menu-file",
     "menu-edit",
     "menu-view",
-    "menu-graphics",
     "menu-window",
     "menu-help",
 ];
@@ -61,34 +57,34 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
             vec![
                 command_menu_item("file.new_project"),
                 command_menu_item("file.open_project"),
-                MenuItem::separator(),
                 command_menu_item("file.save_project"),
                 command_menu_item("file.save_project_as"),
                 MenuItem::separator(),
-                MenuItem::submenu(
-                    "导入",
-                    vec![
-                        command_menu_item("file.import_media"),
-                        MenuItem::inert("文件夹...").with_message_id("menu-import-folder"),
-                    ],
-                )
-                .with_message_id("menu-import"),
-                MenuItem::submenu(
-                    "导出",
-                    vec![
-                        command_menu_item("panel.export").with_message_id("menu-export-settings"),
-                        MenuItem::separator(),
-                        command_menu_item("file.export_portable_package"),
-                        command_menu_item("file.cancel_portable_package_export"),
-                    ],
-                )
-                .with_message_id("menu-export"),
+                command_menu_item("file.import_media").with_message_id("menu-import-media"),
+                command_menu_item("panel.export").with_message_id("menu-export-settings"),
+                {
+                    let cancel = command_menu_item("file.cancel_portable_package_export");
+                    if state.is_some_and(|state| {
+                        cancel
+                            .action()
+                            .is_some_and(|action| app_state_action_enabled(action, state))
+                    }) {
+                        cancel
+                    } else {
+                        command_menu_item("file.export_portable_package")
+                    }
+                },
                 MenuItem::separator(),
                 command_menu_item("file.project_settings"),
-                MenuItem::submenu("序列", sequence_navigation_items(state))
-                    .with_message_id("menu-sequences"),
-                command_menu_item("file.sequence_settings"),
-                command_menu_item("file.musical_time"),
+                {
+                    let mut sequence = vec![
+                        command_menu_item("file.sequence_settings"),
+                        command_menu_item("file.musical_time"),
+                        MenuItem::separator(),
+                    ];
+                    sequence.extend(sequence_navigation_items(state));
+                    MenuItem::submenu("序列", sequence).with_message_id("menu-sequences")
+                },
                 MenuItem::separator(),
                 command_menu_item("file.close_project"),
             ],
@@ -113,37 +109,7 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
             ],
         ),
         // ── View ────────────────────────────────────────────────────────
-        (
-            "视图",
-            vec![
-                command_menu_item("viewer.capture_gallery_still"),
-                MenuItem::separator(),
-                command_menu_item("view.toggle_fullscreen"),
-            ],
-        ),
-        // ── Graphics ────────────────────────────────────────────────────
-        (
-            "图形",
-            vec![
-                command_menu_item("timeline.create_basic_title"),
-                MenuItem::separator(),
-                MenuItem::new(
-                    "安装 OpenFX Filter…",
-                    app_shell_install_openfx_bundle_dialog_action(),
-                )
-                .with_message_id("menu-install-openfx-filter"),
-                MenuItem::new(
-                    "安装 OpenFX 生成器效果…",
-                    app_shell_install_openfx_generator_dialog_action(),
-                )
-                .with_message_id("menu-install-openfx-generator"),
-                MenuItem::new(
-                    "安装 OpenFX 时间重映射效果…",
-                    app_shell_install_openfx_retimer_dialog_action(),
-                )
-                .with_message_id("menu-install-openfx-retimer"),
-            ],
-        ),
+        ("视图", vec![command_menu_item("view.toggle_fullscreen")]),
         // ── Window ──────────────────────────────────────────────────────
         (
             "窗口",
@@ -188,7 +154,6 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
                     Action::TogglePanel(PanelKind::NodeGraph),
                 )
                 .with_message_id("panel-node-graph"),
-                command_menu_item("panel.export").with_message_id("panel-export"),
                 MenuItem::separator(),
                 MenuItem::submenu(
                     "工作区",
@@ -208,7 +173,17 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
 }
 
 fn sequence_navigation_items(state: Option<&AppState>) -> Vec<MenuItem> {
+    use super::project_prompt as prompt;
     let mut items = vec![
+        MenuItem::new("新建序列…", prompt::action(prompt::NEW))
+            .with_message_id("sequence-new-menu"),
+        MenuItem::new("复制序列", prompt::action(prompt::DUPLICATE))
+            .with_message_id("sequence-duplicate-menu"),
+        MenuItem::new("重命名序列…", prompt::action(prompt::RENAME))
+            .with_message_id("sequence-rename-menu"),
+        MenuItem::new("删除序列…", prompt::action(prompt::DELETE))
+            .with_message_id("sequence-delete-menu"),
+        MenuItem::separator(),
         MenuItem::new("返回父序列", sequence_return_to_parent_action())
             .with_message_id("menu-return-parent-sequence"),
     ];
@@ -274,17 +249,20 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
     for ((_, rows), menu) in items.iter_mut().zip(MENU_BAR_LABEL_IDS) {
         let slot = match menu {
             "menu-edit" => {
-                rows.push(extensions::script_editor_item());
-                rows.push(extensions::macro_recording_item());
+                rows.push(
+                    MenuItem::submenu(
+                        "自动化",
+                        vec![
+                            extensions::script_editor_item(),
+                            extensions::macro_recording_item(),
+                        ],
+                    )
+                    .with_message_id("menu-automation"),
+                );
                 Slot::Edit
             }
             "menu-view" => Slot::View,
             "menu-window" => Slot::Window,
-            "menu-help" => {
-                rows.push(extensions::manager_item());
-                rows.extend(extensions::reload_item());
-                continue;
-            }
             _ => continue,
         };
         extensions::append(rows, slot, state, AppUiLocale::ZhCn);
@@ -733,21 +711,26 @@ mod tests {
         menu.set_locale(AppUiLocale::EnUs);
         assert_eq!(
             menu.menus.iter().map(Dropdown::label).collect::<Vec<_>>(),
-            ["File", "Edit", "View", "Graphics", "Window", "Help"]
+            ["File", "Edit", "View", "Window", "Help"]
         );
         assert_eq!(menu.menus[0].items()[0].label, "New Project...");
-        let MenuItemKind::Submenu { children } = &menu.menus[0].items()[6].kind else {
-            panic!("expected Import submenu");
+        let file = menu.menus[0].items();
+        assert!(file.iter().any(|item| item.label == "Import Media…" && item.has_command()));
+        assert!(file.iter().any(|item| item.label == "Export…" && item.has_command()));
+        let sequence = file
+            .iter()
+            .find(|item| item.message_id.as_deref() == Some("menu-sequences"))
+            .expect("sequence");
+        let MenuItemKind::Submenu { children } = &sequence.kind else {
+            panic!("expected sequence submenu");
         };
-        assert_eq!(menu.menus[0].items()[6].label, "Import");
-        assert_eq!(children[0].label, "Media...");
-        assert_eq!(children[1].label, "Folder...");
-        assert_eq!(menu.menus[4].items()[0].label, "Assets");
+        assert!(children[0].label.starts_with("Sequence Settings"));
+        assert_eq!(menu.menus[3].items()[0].label, "Assets");
         assert_eq!(
             menu.menus.iter().map(Widget::id).collect::<Vec<_>>(),
             identities
         );
-        assert!(menu.trigger_index_at(trigger_point(&menu, 5)).is_some());
+        assert!(menu.trigger_index_at(trigger_point(&menu, 4)).is_some());
 
         menu.refresh_for_app_state_with_shortcut_overrides(&AppState::new(), &[]);
         assert_eq!(menu.menus[0].label(), "File");
@@ -761,9 +744,7 @@ mod tests {
         let numerator = frame.checked_mul(time_base.num).expect("test time fits i64");
         mondrian_core::TimelineTime::new(numerator, time_base.den).expect("valid test time")
     }
-    use crate::app::ui_actions::{
-        timeline_create_basic_title_action, APP_SHELL_ABOUT, APP_SHELL_NAMESPACE,
-    };
+    use crate::app::ui_actions::{APP_SHELL_ABOUT, APP_SHELL_NAMESPACE};
     use crate::app::SelectedClipRef;
     use crate::app_ui::test_utils::{
         event_ctx, expected_shortcut, DummyFocus, DummyShortcut, DummyTooltip,
@@ -909,19 +890,76 @@ mod tests {
     }
 
     #[test]
+    fn nested_selection_prompt_commits_once_and_blocks_referenced_deletion() {
+        use crate::app_ui::project_prompt as prompt;
+        use crate::app_ui::shell::AppUiAppRoot;
+        let mut state = state_with_selected_clip();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        let generation = state.project_author_generation();
+        let parent = state.active_sequence_id().expect("parent");
+        assert!(root.project_prompt_action(prompt::NEST, &state).is_none());
+        let action = root.project_prompt_action(prompt::CONFIRM, &state).expect("nest selection");
+        state.dispatch_action(action).expect("nest");
+        assert_eq!(state.project_author_generation(), generation + 1);
+        let child = state.sequences().iter().find(|s| s.id != parent).expect("child").id;
+        state.open_nested_sequence(child).expect("enter nested");
+        let items = default_menu_items_for_app_state(&state);
+        assert!(!submenu_item(&items, "文件", "序列", "删除序列…").enabled);
+        assert!(state.return_to_parent_sequence().expect("return"));
+        assert_eq!(state.active_sequence_id(), Some(parent));
+        assert!(state.undo_timeline().expect("undo"));
+        assert_eq!(state.sequences().len(), 1);
+    }
+
+    #[test]
+    fn sequence_menu_actions_use_current_targets_and_do_not_author_canceled_edits() {
+        use crate::app_ui::project_prompt as prompt;
+        use crate::app_ui::shell::AppUiAppRoot;
+        let mut state = state_with_selected_clip();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        let original = state.active_sequence_id().expect("original");
+        let items = default_menu_items_for_app_state(&state);
+        assert!(!submenu_item(&items, "文件", "序列", "删除序列…").enabled);
+        assert_eq!(
+            submenu_item(&items, "文件", "序列", "新建序列…").action(),
+            Some(&prompt::action(prompt::NEW))
+        );
+        assert!(root.project_prompt_action(prompt::NEW, &state).is_none());
+        let action = root.project_prompt_action(prompt::CONFIRM, &state).expect("create");
+        state.dispatch_action(action).expect("create sequence");
+        let created = state.active_sequence_id().expect("created");
+        assert_ne!(created, original);
+        let action = root.project_prompt_action(prompt::DUPLICATE, &state).expect("copy");
+        state.dispatch_action(action).expect("copy sequence");
+        assert_ne!(state.active_sequence_id(), Some(created));
+        assert_eq!(state.sequences().len(), 3);
+        root.project_prompt_action(prompt::DELETE, &state);
+        state.switch_active_sequence(created).expect("switch");
+        assert!(root.project_prompt_action(prompt::CONFIRM, &state).is_none());
+        assert_eq!(state.sequences().len(), 3);
+        root.project_prompt_action(prompt::DELETE, &state);
+        let action = root.project_prompt_action(prompt::CONFIRM, &state).expect("delete");
+        state.dispatch_action(action).expect("remove");
+        assert!(state.sequence_by_id(created).is_none());
+        assert!(state.undo_timeline().expect("undo delete"));
+        assert!(state.sequence_by_id(created).is_some());
+    }
+
+    #[test]
     fn default_menu_bar_exposes_primary_menu_groups() {
         let menu = MenuBar::default();
         let menu_items = default_menu_items();
 
-        assert_eq!(menu.child_count(), 6);
+        assert_eq!(menu.child_count(), 5);
         assert_eq!(
             menu_items.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            vec!["文件", "编辑", "视图", "图形", "窗口", "帮助"]
+            vec!["文件", "编辑", "视图", "窗口", "帮助"]
         );
-        assert_eq!(
-            menu_item(&menu_items, "图形", "基础标题").action(),
-            Some(&timeline_create_basic_title_action())
-        );
+        let items = default_menu_items_for_app_state(&AppState::new());
+        assert!(!items
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .any(|item| item.action() == Some(&super::super::extensions::manager_action())));
     }
 
     #[test]
@@ -932,9 +970,10 @@ mod tests {
             .find_map(|(label, items)| (*label == "窗口").then_some(items))
             .expect("window menu");
 
-        assert!(window_items.iter().any(
-            |item| item.action() == Some(&crate::app_ui::panels::DetailPage::Overview.action())
-        ));
+        assert_eq!(
+            menu_item(&menu_items, "文件", "导出设置...").action(),
+            Some(&crate::app_ui::panels::DetailPage::Overview.action())
+        );
         for panel in PanelKind::ALL {
             assert!(
                 window_items
@@ -1041,7 +1080,7 @@ mod tests {
             submenu_item(&menu_items, "窗口", "工作区", "基础").checked,
             Some(false)
         );
-        assert_eq!(menu_item(&menu_items, "窗口", "导出设置...").checked, None);
+        assert_eq!(menu_item(&menu_items, "文件", "导出设置...").checked, None);
     }
 
     #[test]
@@ -1109,12 +1148,24 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_menu_rows_are_inert_instead_of_noop_actions() {
-        let menu_items = default_menu_items();
-        let item = menu_item_deep(&menu_items, "文件", "文件夹...");
-        assert!(!item.enabled);
-        assert!(item.action().is_none());
-        assert!(!item.has_command());
+    fn browsing_menus_omit_inert_and_maintenance_commands() {
+        let items = default_menu_items_for_app_state(&AppState::new());
+        let labels: Vec<_> = items
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|row| row.label.as_str()))
+            .collect();
+        for absent in [
+            "文件夹...",
+            "捕获 Gallery Still",
+            "Reload Extensions",
+            "取消项目打包",
+        ] {
+            assert!(!labels.contains(&absent));
+        }
+        assert_eq!(
+            labels.iter().filter(|label| **label == "导出设置...").count(),
+            1
+        );
     }
 
     #[test]
@@ -1171,6 +1222,7 @@ mod tests {
             ("编辑", "取消选择", "Esc"),
             ("编辑", "删除所选", "Delete"),
             ("视图", "切换全屏", "F11"),
+            ("文件", "导出设置...", "Ctrl+Alt+X"),
         ] {
             let expected = expected_shortcut(shortcut);
             assert_eq!(
@@ -1187,7 +1239,6 @@ mod tests {
             ("素材", "Ctrl+Alt+A"),
             ("效果", "Ctrl+Alt+E"),
             ("节点图", "Ctrl+Alt+G"),
-            ("导出设置...", "Ctrl+Alt+X"),
         ] {
             let expected = expected_shortcut(shortcut);
             assert_eq!(
@@ -1295,7 +1346,6 @@ mod tests {
         assert!(!menu_item(&menu_items, "文件", "保存").enabled);
         assert!(!menu_item(&menu_items, "文件", "另存为...").enabled);
         assert!(!menu_item_deep(&menu_items, "文件", "打包项目...").enabled);
-        assert!(!menu_item_deep(&menu_items, "文件", "取消项目打包").enabled);
         assert!(!menu_item(&menu_items, "文件", "关闭项目").enabled);
         assert!(!menu_item(&menu_items, "编辑", "撤销").enabled);
         assert!(!menu_item(&menu_items, "编辑", "重做").enabled);
@@ -1319,7 +1369,6 @@ mod tests {
         assert!(menu_item(&menu_items, "文件", "保存").enabled);
         assert!(menu_item(&menu_items, "文件", "另存为...").enabled);
         assert!(menu_item_deep(&menu_items, "文件", "打包项目...").enabled);
-        assert!(!menu_item_deep(&menu_items, "文件", "取消项目打包").enabled);
         assert!(menu_item(&menu_items, "文件", "关闭项目").enabled);
     }
 

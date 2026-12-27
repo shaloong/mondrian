@@ -4,7 +4,22 @@ use crate::app::product_action::TimelineSelectionEdit;
 use crate::app::AppMessage;
 use mondrian_core::automation::{ParameterInvalidValuePolicy, ParameterNumericContract};
 use mondrian_export::queue::{ExportFailure, ExportFailureReason};
+use mondrian_media::VideoColorDiagnosticIssueAggregate;
 use mondrian_ui_widgets::CurvePointTarget;
+
+#[cfg(windows)]
+#[test]
+fn export_display_paths_expand_only_drive_and_share_prefixes_for_reading() {
+    for (original, expected) in [
+        (r"\\?\D:\项目\剪辑.mp4", r"D:\项目\剪辑.mp4"),
+        (r"\\?\UNC\studio\cut\Master.mp4", r"\\studio\cut\Master.mp4"),
+        (r"\\?\Volume{abc}\Review.mp4", r"\\?\Volume{abc}\Review.mp4"),
+        (r"\\studio\cut\Review.mp4", r"\\studio\cut\Review.mp4"),
+        (r"review.mp4", r"review.mp4"),
+    ] {
+        assert_eq!(export_display_path(Path::new(original)), expected);
+    }
+}
 
 fn numeric_target(model: &InspectorCurveModel, index: usize) -> CurvePointTarget {
     model.keys[index].keyframe_id.map_or(
@@ -2134,7 +2149,24 @@ fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_
         let overview = export_dialog_text(&mut panel);
         assert!(overview.contains("Deliverable"));
         assert!(overview.contains(&localizer.text("export-open-details")));
-        assert!(overview.contains(&localizer.text("export-replace-existing-once")));
+        let replacement = localizer.text("export-replace-existing-once");
+        assert!(!overview.contains(&replacement));
+        let mut conflict = model.clone();
+        conflict.can_replace_output = true;
+        let mut blocked =
+            DetailDialog::new(DetailPage::Overview, &conflict, &localizer).expect("rejected path");
+        assert!(export_dialog_text(&mut blocked).contains(&replacement));
+        assert!(!overview.contains(&localizer.text("export-queue-title")));
+        if locale == AppUiLocale::EnUs {
+            let labels: Vec<_> = model
+                .presets
+                .iter()
+                .map(|preset| preset.label.replace(['\u{2068}', '\u{2069}'], ""))
+                .collect();
+            for expected in ["HEVC Main 10 · Match sequence", "PNG 16-bit sequence"] {
+                assert!(labels.iter().any(|label| label == expected), "{labels:?}");
+            }
+        }
         let mut no_path = model.clone();
         no_path.output_path.clear();
         no_path.can_replace_output = false;
@@ -2190,13 +2222,86 @@ fn export_overview_keeps_the_action_visible_and_discloses_technical_controls_on_
 }
 
 #[test]
-fn export_queue_keeps_diagnostics_in_the_job_dialog() {
+fn export_path_enables_the_first_click_without_committing_every_keystroke() {
+    fn input_id(widget: &dyn Widget) -> Option<WidgetId> {
+        if widget.as_any().is_some_and(|w| w.is::<TextInput>()) {
+            return Some(widget.id());
+        }
+        (0..widget.child_count()).find_map(|i| input_id(widget.child(i)?))
+    }
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let localizer = chinese_localizer();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(Sequence::new("Review")));
+    state.set_status_hint(
+        AppMessage::new("status-export-failed").with_text("reason", "old job"),
+        true,
+    );
+    let model = ExportPanelModel::from_app_state_with_localizer(&state, &localizer);
+    assert!(!model.form_error());
+    let dialog = DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("draft");
+    let mut panel = crate::app_ui::modal::ShellModal::PanelDetails(Box::new(dialog));
+    panel.layout(Rect::new(0.0, 0.0, 750.0, 550.0));
+    let path = input_id(&panel).expect("destination");
+    let mut router = EventRouter::new(panel.id());
+    let actions = RefCell::new(Vec::new());
+    let dispatch = |action| actions.borrow_mut().push(action);
+    assert!(router.focus_widget(&mut WidgetTreeView::new(&mut panel), path, &dispatch));
+    for (event, disabled) in [
+        (UiEvent::TextInput(" ".into()), true),
+        (UiEvent::ImePreedit("film".into()), true),
+        (UiEvent::ImeCommit("电影".into()), false),
+        (
+            UiEvent::KeyDown { key: KeyCode::Escape, modifiers: Modifiers::none() },
+            true,
+        ),
+    ] {
+        router.route(event, &mut WidgetTreeView::new(&mut panel), &dispatch);
+        let submit = panel.child(2).expect("submit").accessibility().expect("button");
+        assert_eq!(
+            submit.state.disabled,
+            disabled,
+            "focus: {:?}",
+            router.focused()
+        );
+    }
+    assert!(router.focus_widget(&mut WidgetTreeView::new(&mut panel), path, &dispatch));
+    router.route(
+        UiEvent::TextInput("Review.mp4".into()),
+        &mut WidgetTreeView::new(&mut panel),
+        &dispatch,
+    );
+    assert!(!panel.child(2).expect("submit").accessibility().expect("button").state.disabled);
+    assert!(actions.borrow().is_empty());
+    let rect = panel.child(2).expect("submit").accessibility_bounds().expect("bounds");
+    let position = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    let button = MouseButton::Left;
+    let modifiers = Modifiers::none();
+    for event in [
+        UiEvent::MouseDown { position, button, modifiers },
+        UiEvent::MouseUp { position, button, modifiers },
+    ] {
+        router.route(event, &mut WidgetTreeView::new(&mut panel), &dispatch);
+    }
+    assert_eq!(
+        *actions.borrow(),
+        vec![
+            export_edit_draft_action(ExportDraftEdit::OutputPath("Review.mp4".into())),
+            crate::app::ui_actions::export_enqueue_draft_action(),
+        ]
+    );
+}
+
+#[test]
+fn export_queue_preserves_live_editors_and_discloses_diagnostics_separately() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let localizer = chinese_localizer();
     let mut state = AppState::new();
     state.test_set_sequence(Some(Sequence::new("Sequence")));
     let mut model = ExportPanelModel::from_app_state_with_localizer(&state, &localizer);
     let id = JobId::new();
+    let empty = model.clone();
+    let mut queue = DetailDialog::new(DetailPage::Overview, &empty, &localizer).expect("draft");
     model.queue_count = 1;
     model.jobs.push(ExportJobModel {
         id,
@@ -2208,32 +2313,104 @@ fn export_queue_keeps_diagnostics_in_the_job_dialog() {
         progress_percent: 56,
         can_cancel: true,
         can_retry: false,
-        is_completed: false,
+        state: JobStatus::Running { phase: ExportProgressPhase::Rendering },
     });
     let mut overview =
         DetailDialog::new(DetailPage::Overview, &model, &localizer).expect("overview");
     let mut dialog = DetailDialog::new(DetailPage::Job(id), &model, &localizer).expect("job");
     let summary = export_dialog_text(&mut overview);
-    let form_id = |view: &DetailDialog| view.child(1).expect("scroll").child(0).expect("form").id();
+    assert!(queue.refresh(&empty, &model, &localizer));
+    let form_id = |view: &DetailDialog| {
+        view.child(view.child_count() - 2).expect("scroll").child(0).expect("form").id()
+    };
+    let queue_id = form_id(&queue);
+    let initial = export_dialog_text(&mut queue);
+    assert!(
+        initial.contains("review.mp4") && initial.contains("56%"),
+        "{initial}"
+    );
+    assert!(!initial.contains(&localizer.text("export-open-details")));
+    assert!(!summary.contains("review.mp4"));
     let original = form_id(&overview);
     let mut progressed = model.clone();
     progressed.jobs[0].progress_percent = 73;
     assert!(overview.refresh(&model, &progressed, &localizer));
     assert_eq!(form_id(&overview), original);
-    assert!(export_dialog_text(&mut overview).contains("73%"));
+    let link = export_dialog_text(&mut overview);
+    assert!(
+        link.contains(&localizer.format_text("export-queue-progress", "percent", "73")),
+        "{link}"
+    );
+    assert!(queue.refresh_queue(&model.jobs, &progressed, &localizer));
+    assert_eq!(form_id(&queue), queue_id);
+    let current = export_dialog_text(&mut queue);
+    assert!(
+        current.contains("73%") && !current.contains("56%"),
+        "{current}"
+    );
     let details = export_dialog_text(&mut dialog);
-    for value in [
-        "Color diagnostics",
-        "Broadcast QC",
-        "deliverables/review.mp4",
-    ] {
+    for value in ["Broadcast QC", "deliverables/review.mp4"] {
         assert!(!summary.contains(value), "{summary}");
+        assert!(!current.contains(value), "{current}");
         assert!(details.contains(value), "{details}");
     }
+    assert!(!details.contains("Color diagnostics"));
+    let mut technical =
+        DetailDialog::new(DetailPage::Diagnostics(id), &model, &localizer).expect("technical");
+    assert!(export_dialog_text(&mut technical).contains("Color diagnostics"));
+    let mut failed = model.clone();
+    failed.jobs[0].state = JobStatus::Failed(ExportFailure {
+        reason: ExportFailureReason::ExecutionFailed,
+        detail: "Disk full".into(),
+    });
+    failed.jobs[0].status = "Disk full".into();
+    failed.jobs[0].can_retry = true;
+    failed.jobs[0].can_cancel = false;
+    assert!(queue.refresh(&progressed, &failed, &localizer));
+    let failure = export_dialog_text(&mut queue);
+    assert!(failure.contains(&localizer.text("export-retry")));
+    assert!(!failure.contains(&localizer.text("export-retry-as")));
+    fn find_retry_control<'a>(widget: &'a dyn Widget, name: &str) -> Option<&'a dyn Widget> {
+        if widget.accessibility().is_some_and(|node| node.name.as_deref() == Some(name)) {
+            return Some(widget);
+        }
+        (0..widget.child_count()).find_map(|i| find_retry_control(widget.child(i)?, name))
+    }
+    for locale in [AppUiLocale::ZhCn, AppUiLocale::EnUs] {
+        let catalog = Localizer::new(locale).expect("catalog");
+        let mut list = DetailDialog::new(DetailPage::Queue, &failed, &catalog).expect("queue");
+        for width in [320.0, 540.0, 1280.0] {
+            list.layout(Rect::new(0.0, 0.0, width, 540.0));
+            let retry = find_retry_control(&list, &catalog.text("export-retry")).expect("retry");
+            let bounds = retry.accessibility_bounds().expect("retry bounds");
+            assert!(
+                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                "{bounds:?}"
+            );
+            assert!(
+                bounds.width + 1.0 >= retry.measure(LayoutConstraint::LOOSE).width,
+                "{locale:?} at {width}: {bounds:?}"
+            );
+        }
+    }
+    assert!(dialog.refresh(&model, &failed, &localizer));
+    assert!(export_dialog_text(&mut dialog).contains(&localizer.text("export-retry-as")));
+    let mut waiting = model.clone();
+    waiting.jobs[0].state = JobStatus::Pending;
+    waiting.jobs[0].status = localizer.text("export-job-pending");
+    waiting.jobs[0].progress_percent = 0;
+    assert!(queue.refresh(&failed, &waiting, &localizer));
+    let pending = export_dialog_text(&mut queue);
+    assert!(
+        pending.contains(&localizer.text("export-job-pending")) && !pending.contains("0%"),
+        "{pending}"
+    );
     let mut cleared = model.clone();
     cleared.jobs.clear();
     cleared.queue_count = 0;
     assert!(!dialog.refresh(&model, &cleared, &localizer));
+    assert!(queue.refresh(&waiting, &cleared, &localizer));
+    assert!(export_dialog_text(&mut queue).contains(&localizer.text("export-open-details")));
 }
 
 #[test]
@@ -2617,6 +2794,29 @@ fn export_color_target_mode_change_preserves_only_legal_endpoints() {
 }
 
 #[test]
+fn export_summary_offers_an_alpha_route_without_changing_the_preset() {
+    let english = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+    let chinese = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+    let mut preset = ExportPreset::prores_4444_alpha();
+    let alpha = export_compact_summary(&preset, &english);
+    assert!(alpha.contains("ProRes 4444"));
+    assert_eq!(alpha.contains("16-bit PNG"), !cfg!(target_os = "macos"));
+    assert_eq!(
+        export_compact_summary(&preset, &chinese).contains("16 位 PNG"),
+        !cfg!(target_os = "macos")
+    );
+    assert_eq!(preset, ExportPreset::prores_4444_alpha());
+    preset.alpha_mode = ExportAlphaMode::FlattenBlack;
+    assert_eq!(
+        export_compact_summary(&preset, &english).contains("422 HQ"),
+        !cfg!(target_os = "macos")
+    );
+    assert!(
+        !export_compact_summary(&ExportPreset::hevc_main10_aac(), &english).contains("unavailable")
+    );
+}
+
+#[test]
 fn export_panel_submits_an_explicit_log_target_without_mutating_the_sequence() {
     let mut state = AppState::new();
     let sequence = Sequence::new("Log Deliverable");
@@ -2823,21 +3023,44 @@ fn export_panel_formats_structured_queue_status_and_diagnostics() {
     let color_diagnostics = export_job_color_diagnostics_label(diagnostics, &localizer)
         .expect("encoding color diagnostics")
         .replace(['\u{2068}', '\u{2069}'], "");
-    assert!(color_diagnostics.contains("metadata 1 / overrides 1 / policy 0 / data 0 / rejected 0"));
-    assert!(color_diagnostics.contains("assets 2 / issues warn 2 missing-cicp 1 decoder 1"));
-    assert!(color_diagnostics.contains("Color path checks: Warning"));
-    assert!(color_diagnostics.contains("GPU scheduling checks: Failed"));
+    assert_eq!(
+        color_diagnostics.lines().collect::<Vec<_>>(),
+        [
+            "Color checks · Warning",
+            "Frames checked · 1",
+            "Review source color metadata",
+            "Some GPU color stages were unavailable",
+        ]
+    );
     let chinese = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
     let chinese_diagnostics = export_job_color_diagnostics_label(diagnostics, &chinese)
         .expect("Chinese diagnostic summary");
-    assert!(chinese_diagnostics.contains("色彩路径核查："));
-    assert!(chinese_diagnostics.contains("失败"));
-    assert!(chinese_diagnostics.contains("asset_color_diagnostics_warning"));
+    assert!(chinese_diagnostics.contains("色彩检查"));
+    assert!(chinese_diagnostics.contains("请核对素材的色彩元数据"));
+    assert!(chinese_diagnostics.contains("部分 GPU 色彩处理不可用"));
+    assert!(!chinese_diagnostics.contains("asset_color_diagnostics_warning"));
 
-    assert!(color_diagnostics.contains("Warning: asset_color_diagnostics_warning"));
-    assert!(color_diagnostics.contains("export_gpu_color_stage_blocked"));
-    assert!(color_diagnostics.contains("actions inspect_asset_color_warning_evidence"));
-    assert!(color_diagnostics.contains("GPU blockers shader 0, resource 0, wrapper 0, pipeline 1"));
+    let report = diagnostics.health_report("qualification").expect("technical evidence");
+    assert_eq!(report.summary.detected_metadata, 1);
+    assert_eq!(report.summary.override_count, 1);
+    assert_eq!(report.summary.asset_issue_summary.missing_cicp_tags, 1);
+    assert_eq!(report.summary.asset_issue_summary.decoder_unavailable, 1);
+    assert_eq!(
+        report.summary.gpu_blocker_breakdown.render_pipeline_not_prepared,
+        1
+    );
+    assert!(report
+        .root_causes
+        .iter()
+        .any(|root| root.code == "asset_color_diagnostics_warning"));
+    assert!(report
+        .root_causes
+        .iter()
+        .any(|root| root.code == "export_gpu_color_stage_blocked"));
+    assert!(report
+        .actions
+        .iter()
+        .any(|action| action.code == "inspect_asset_color_warning_evidence"));
 
     let mut transferred = ExportJobColorDiagnostics::default();
     transferred.record_frame_diagnostics(
@@ -2858,13 +3081,27 @@ fn export_panel_formats_structured_queue_status_and_diagnostics() {
     let transferred_label = export_job_color_diagnostics_label(transferred, &localizer)
         .expect("transfer-only diagnostics")
         .replace(['\u{2068}', '\u{2069}'], "");
-    assert!(transferred_label.contains("Color path checks: Passed"));
-    assert!(transferred_label.contains("GPU scheduling checks: Failed"));
-    assert!(transferred_label.contains("export_transfer_stage_present"));
     assert_eq!(
-        transferred.health_report("qualification").unwrap().verdict,
+        transferred_label.lines().collect::<Vec<_>>(),
+        [
+            "Color checks · Passed",
+            "Frames checked · 1",
+            "GPU processing used data transfers"
+        ]
+    );
+    let report = transferred.health_report("qualification").expect("strict technical evidence");
+    assert_eq!(
+        report.verdict,
         mondrian_export::ExportColorHealthVerdict::Fail
     );
+    assert!(report
+        .root_causes
+        .iter()
+        .any(|root| root.code == "export_transfer_stage_present"));
+    transferred.gpu_output_cpu_fallbacks = 1;
+    let fallback = export_job_color_diagnostics_label(transferred, &chinese).expect("fallback");
+    assert!(fallback.contains("部分帧已改由 CPU 处理"));
+    assert!(!fallback.contains("GPU 处理包含数据传输"));
 
     let broadcast_qc = export_job_broadcast_qc_label(
         Some(&mondrian_broadcast::BroadcastQcReport {
@@ -3312,10 +3549,11 @@ fn assets_panel_context_menu_uses_shell_and_asset_actions() {
     // Verify submenu children
     match &items[2].kind {
         MenuItemKind::Submenu { children } => {
-            assert_eq!(children.len(), 3);
+            assert_eq!(children.len(), 4);
             assert_assets_action(children[0].action(), ASSET_CREATE_GENERATED);
             assert_assets_action(children[1].action(), ASSET_CREATE_GENERATED);
             assert_assets_action(children[2].action(), ASSET_CREATE_FOLDER);
+            assert_shell_action(children[3].action(), crate::app_ui::project_prompt::NEW);
         }
         _ => panic!("expected 新建 submenu"),
     }
@@ -3784,6 +4022,18 @@ fn assets_panel_generation_phase_and_failure_are_distinct_from_artifact_readines
     };
     for (generation, label, retry, tone) in [
         (
+            ProxyGenerationPresentation::WaitingForResources { can_prioritize: true },
+            "代理等待资源",
+            false,
+            AssetGridBadgeTone::Accent,
+        ),
+        (
+            ProxyGenerationPresentation::WaitingForResources { can_prioritize: false },
+            "代理等待资源",
+            false,
+            AssetGridBadgeTone::Accent,
+        ),
+        (
             ProxyGenerationPresentation::Queued,
             "代理排队中",
             false,
@@ -3826,6 +4076,13 @@ fn assets_panel_generation_phase_and_failure_are_distinct_from_artifact_readines
         assert_eq!(badge_labels(&item), ["视频", label]);
         assert_eq!(item.badges[1].tone, tone);
         assert_eq!(retry_possible(&item), retry);
+        assert_eq!(
+            item.context_menu_items.iter().any(|entry| entry.label == "优先生成代理"),
+            matches!(
+                generation,
+                ProxyGenerationPresentation::WaitingForResources { can_prioritize: true }
+            )
+        );
         if let ProxyGenerationPresentation::Failed(detail) = generation {
             assert_eq!(item.detail.as_deref(), Some(detail.as_str()));
         }
@@ -3840,7 +4097,8 @@ fn assets_panel_generation_phase_and_failure_are_distinct_from_artifact_readines
         None,
         None,
     );
-    assert_eq!(badge_labels(&suspended), ["视频", "项目已关闭代理"]);
+    assert_eq!(badge_labels(&suspended), ["视频"]);
+    assert_eq!(suspended.detail.as_deref(), Some("项目已关闭代理"));
     assert!(!retry_possible(&suspended));
     assert!(suspended
         .context_menu_items
@@ -3855,10 +4113,19 @@ fn assets_panel_generation_phase_and_failure_are_distinct_from_artifact_readines
         None,
         None,
     );
-    assert!(inactive
-        .context_menu_items
-        .iter()
-        .any(|entry| entry.label == "启用代理模式" && !entry.enabled));
+    for source in [&inactive, &suspended] {
+        let settings = source
+            .context_menu_items
+            .iter()
+            .find(|entry| entry.label == "项目代理设置…")
+            .expect("project policy");
+        assert!(settings.enabled);
+        assert_eq!(
+            settings.action(),
+            Some(&crate::app::ui_actions::app_shell_project_settings_action())
+        );
+        assert!(!source.context_menu_items.iter().any(|entry| entry.label == "启用代理模式"));
+    }
     let item = asset_grid_item_from_asset(
         asset,
         Some(&ready),
@@ -4670,7 +4937,7 @@ fn timeline_model_maps_asset_drop_payload_to_stable_track_id() {
 
 #[test]
 fn timeline_panel_context_menu_add_track_emits_typed_timeline_actions() {
-    for kind in [TrackAddKind::Video, TrackAddKind::Audio] {
+    for kind in [None, Some(TrackAddKind::Video), Some(TrackAddKind::Audio)] {
         let model = demo_timeline_model();
         let actions = RefCell::new(Vec::<Action>::new());
         let dispatch = |action| actions.borrow_mut().push(action);
@@ -4702,6 +4969,28 @@ fn timeline_panel_context_menu_add_track_emits_typed_timeline_actions() {
         assert_eq!(result, EventResult::Handled);
         assert!(panel.overlay_hit_test(Point::new(900.0, 900.0)));
         actions.borrow_mut().clear();
+        assert_eq!(
+            panel.event(
+                &UiEvent::KeyDown { key: KeyCode::Down, modifiers: Modifiers::none() },
+                &mut ctx
+            ),
+            EventResult::Handled
+        );
+        // The timeline background offers title creation before the track submenu.
+        let Some(kind) = kind else {
+            assert_eq!(
+                panel.event(
+                    &UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                    &mut ctx
+                ),
+                EventResult::Handled
+            );
+            assert_eq!(
+                actions.borrow().as_slice(),
+                &[crate::app::ui_actions::timeline_create_basic_title_action()]
+            );
+            continue;
+        };
         assert_eq!(
             panel.event(
                 &UiEvent::KeyDown { key: KeyCode::Down, modifiers: Modifiers::none() },
@@ -5318,23 +5607,42 @@ fn timeline_edit_command_mapping_emits_selection_trim_and_enable_actions() {
         timeline_edit_command_action(&model, TimelineEditCommand::TogglePlayback),
         Some(Action::TogglePlay)
     );
+    let shortcuts = shortcuts::active_shortcuts(&[]);
     let expected_copy = crate::app_ui::test_utils::expected_shortcut("Ctrl+C");
     assert_eq!(
-        timeline_edit_command_shortcut_label(TimelineEditCommand::CopySelection).as_deref(),
+        timeline_edit_command_shortcut_label(TimelineEditCommand::CopySelection, &shortcuts)
+            .as_deref(),
         Some(expected_copy.as_str())
     );
     let expected_duplicate = crate::app_ui::test_utils::expected_shortcut("Ctrl+D");
     assert_eq!(
-        timeline_edit_command_shortcut_label(TimelineEditCommand::DuplicateSelection).as_deref(),
+        timeline_edit_command_shortcut_label(TimelineEditCommand::DuplicateSelection, &shortcuts)
+            .as_deref(),
         Some(expected_duplicate.as_str())
     );
     assert_eq!(
-        timeline_edit_command_shortcut_label(TimelineEditCommand::TrimSelectionInToPlayhead),
+        timeline_edit_command_shortcut_label(
+            TimelineEditCommand::TrimSelectionInToPlayhead,
+            &shortcuts
+        ),
         None
     );
     assert_eq!(
-        timeline_edit_command_shortcut_label(TimelineEditCommand::TogglePlayback).as_deref(),
+        timeline_edit_command_shortcut_label(TimelineEditCommand::TogglePlayback, &shortcuts)
+            .as_deref(),
         Some("Space")
+    );
+    let customized = shortcuts::active_shortcuts(&[AppUiShortcutOverride {
+        id: "timeline.link_selection".into(),
+        binding: None,
+    }]);
+    assert_eq!(
+        timeline_edit_command_shortcut_label(TimelineEditCommand::LinkSelection, &customized),
+        None
+    );
+    assert_eq!(
+        timeline_edit_command_shortcut_label(TimelineEditCommand::LinkSelection, &shortcuts),
+        Some(crate::app_ui::test_utils::expected_shortcut("Ctrl+L"))
     );
 
     let trim_action =
@@ -6132,6 +6440,28 @@ fn app_state_models_label_full_resolution_viewer_preview_scale() {
 
     assert_eq!(models.viewer.preview_quality_label, "1/1");
     assert_eq!(models.viewer.preview_resolution_scale, 1.0);
+    assert_eq!(models.viewer.reduced_preview_quality_label, None);
+}
+
+#[test]
+fn app_state_models_report_playback_reduction_without_changing_the_sequence() {
+    use crate::app::execution_resource_coordination::ExecutionResourcePressure;
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("edit");
+    sequence.settings.preview.resolution_scale = 0.125;
+    state.test_set_sequence(Some(sequence));
+    state.observe_execution_resource_pressure(ExecutionResourcePressure::Critical);
+    let viewer = ViewerPanelModel::from_app_state(&state);
+    assert_eq!(viewer.preview_quality_label, "1/8");
+    assert_eq!(
+        viewer.reduced_preview_quality_label.as_deref(),
+        Some("1/32")
+    );
+    assert_eq!(viewer.preview_resolution_scale, 0.125);
+    assert_eq!(
+        state.active_sequence().expect("sequence").settings.preview.resolution_scale,
+        0.125
+    );
 }
 
 #[test]

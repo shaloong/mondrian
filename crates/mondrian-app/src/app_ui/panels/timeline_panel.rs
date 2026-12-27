@@ -503,6 +503,13 @@ fn interpolation_preset_for_keyframe<T>(
 
 pub(super) fn timeline_panel(model: &TimelinePanelModel, localizer: &Localizer) -> TimelineView {
     let action_model = std::rc::Rc::new(model.clone());
+    let shortcuts = shortcuts::active_shortcuts(&model.shortcut_overrides);
+    let title_action = crate::app::ui_actions::timeline_create_basic_title_action();
+    let title_hint = shortcuts::label_for_action(&title_action, &shortcuts);
+    let mut title_item = MenuItem::new(localizer.text("timeline-menu-create-title"), title_action);
+    if let Some(hint) = title_hint {
+        title_item = title_item.with_shortcut(hint);
+    }
     let frame_rate = model.timeline_display.frame_rate();
     let in_out_time_base = Rational::new(frame_rate.den, frame_rate.num);
     let timeline = TimelineView::new(model.tracks.clone())
@@ -573,6 +580,7 @@ pub(super) fn timeline_panel(model: &TimelinePanelModel, localizer: &Localizer) 
                 }
             }
         })
+        .with_title_creation_item(title_item)
         .on_track_add(|kind| {
             let kind = match kind {
                 mondrian_ui_widgets::TimelineTrackKind::Video => TrackAddKind::Video,
@@ -598,7 +606,9 @@ pub(super) fn timeline_panel(model: &TimelinePanelModel, localizer: &Localizer) 
             let action_model = action_model.clone();
             move |command| action_model.edit_command_available(command)
         })
-        .on_edit_command_shortcut(timeline_edit_command_shortcut_label)
+        .on_edit_command_shortcut(move |command| {
+            timeline_edit_command_shortcut_label(command, &shortcuts)
+        })
         .with_chrome_labels(mondrian_ui_widgets::TimelineChromeLabels {
             snapping: localizer.text("timeline-tool-snapping"),
             new_track: localizer.text("timeline-menu-new-track"),
@@ -832,14 +842,17 @@ pub(super) fn timeline_edit_command_action(
     }
 }
 
-pub(super) fn timeline_edit_command_shortcut_label(command: TimelineEditCommand) -> Option<String> {
+pub(super) fn timeline_edit_command_shortcut_label(
+    command: TimelineEditCommand,
+    shortcuts: &[shortcuts::AppUiShortcut],
+) -> Option<String> {
     let action = match command {
         TimelineEditCommand::OpenNestedSequence(_)
-        | TimelineEditCommand::LinkSelection
-        | TimelineEditCommand::UnlinkSelection
         | TimelineEditCommand::LiftInOutRange
         | TimelineEditCommand::ExtractInOutRange => return None,
-        TimelineEditCommand::ClearInOutPoints => return None,
+        TimelineEditCommand::LinkSelection => timeline_link_selected_clips_action(),
+        TimelineEditCommand::UnlinkSelection => timeline_unlink_selected_clips_action(),
+        TimelineEditCommand::ClearInOutPoints => timeline_clear_in_out_points_action(),
         TimelineEditCommand::TogglePlayback => return Some("Space".to_owned()),
         TimelineEditCommand::Undo => Action::Undo,
         TimelineEditCommand::Redo => Action::Redo,
@@ -870,5 +883,5 @@ pub(super) fn timeline_edit_command_shortcut_label(command: TimelineEditCommand)
         TimelineEditCommand::MarkInAtPlayhead => Action::MarkInAtPlayhead,
         TimelineEditCommand::MarkOutAtPlayhead => Action::MarkOutAtPlayhead,
     };
-    shortcut_label_for_action(&action)
+    shortcuts::label_for_action(&action, shortcuts)
 }
