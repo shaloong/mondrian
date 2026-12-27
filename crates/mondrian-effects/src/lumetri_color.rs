@@ -1,5 +1,5 @@
-//! COL-01 Lumetri Color Stage A (`builtin.lumetri_color`): clean-room CPU
-//! Float32 Basic Correction + HDR point kernel.
+//! COL-01 Lumetri Color Stage A+B (`builtin.lumetri_color`): clean-room CPU
+//! Float32 Basic Correction + HDR + Creative kernel.
 //!
 //! This is a new built-in effect, not a third dialect of
 //! `builtin.basic_correction`, `builtin.color_wheel`, `builtin.white_balance`,
@@ -8,11 +8,12 @@
 //! new `builtin.lumetri_color` key and the new `EffectRenderOp::LumetriColor`
 //! operation (hash/shape tag `204`, next free `205`).
 //!
-//! # Workbook scope (Stage A only)
+//! # Workbook scope (Stage A+B)
 //!
 //! The workbook lists 50 rows for Adobe's Lumetri Color panel. This stage
-//! implements **13 of those 50 rows** in exact workbook order, under one new
-//! group `基本校正` (Basic Correction):
+//! implements **20 of those 50 rows** in exact workbook order: the thirteen
+//! Stage A Basic Correction rows under `基本校正` (Basic Correction) followed
+//! by the seven Stage B Creative rows under `创意` (Creative):
 //!
 //! | # | key | type | default | hard range | step | unit |
 //! |---:|---|---|---:|---|---:|---|
@@ -29,21 +30,30 @@
 //! | 13 | `whites` | Float | `0` | `-150..=150` | `0.1` | — |
 //! | 14 | `blacks` | Float | `0` | `-150..=150` | `0.1` | — |
 //! | 15 | `hdr_specular` | Float | `0` | `-150..=150` | `0.1` | — |
+//! | 16 | `look` | Enum | `none` | 8 clean-room profiles | — | — |
+//! | 18 | `look_intensity` | Float | `100` | `0..=200` | `0.1` | Percent |
+//! | 19 | `faded_film` | Float | `0` | `0..=150` | `0.1` | — |
+//! | 20 | `creative_sharpen` | Float | `0` | `-100..=100` | `0.1` | — |
+//! | 21 | `vibrance` | Float | `0` | `-100..=100` | `0.1` | — |
+//! | 22 | `creative_saturation` | Float | `100` | `0..=300` | `0.1` | Percent |
+//! | 23 | `tint_balance` | Float | `0` | `-150..=150` | `0.1` | — |
 //!
-//! The Bool is non-animatable; all eleven Floats and the single Color row are
-//! animatable. `high_dynamic_range` is the only Bool and there is no Enum
-//! option in Stage A. The workbook has no Brightness row: row 10 is the single
-//! `contrast` control, with "Light" only a group caption.
+//! The Bool and the Enum are non-animatable; all seventeen Floats and the
+//! single Color row are animatable. The workbook has no Brightness row: row 10
+//! is the single `contrast` control, with "Light" only a group caption. The
+//! Look menu is the Mondrian clean-room eight-profile set (`none`, `warm_film`,
+//! `cool_film`, `faded_matte`, `high_contrast`, `bleach_bypass`, `monochrome`,
+//! `teal_orange`), not the host's 1..69 Adobe Look directory.
 //!
 //! The other workbook rows are deliberately **not** represented by schema,
-//! placeholder or inert keys. Stage B (Creative, 7 rows) and Stage C
-//! (HSL Secondary + Vignette, 16 rows) remain future stages; the 14 excluded
-//! rows (Input LUT, Auto Tone intensity, Look colour space, HDR Range, five
-//! curve selectors, Face Detection, Wheels HDR White, SpeedGrade custom layer,
-//! Legacy Tone And Saturation, Auto Color Active) stay excluded and never enter
-//! this effect's schema. The honest ceiling is therefore **36/50** once all
-//! three stages land; this Stage A delivers **13/50 effective controls**. It
-//! is a P1 partial implementation and does not claim 50/50.
+//! placeholder or inert keys. Stage C (HSL Secondary + Vignette, 16 rows)
+//! remains a future stage; the 14 excluded rows (Input LUT, Auto Tone
+//! intensity, Look colour space, HDR Range, five curve selectors, Face
+//! Detection, Wheels HDR White, SpeedGrade custom layer, Legacy Tone And
+//! Saturation, Auto Color Active) stay excluded and never enter this effect's
+//! schema. The honest ceiling is therefore **36/50** once all three stages
+//! land; Stage A+B delivers **20/50 effective controls**. It is a P1 partial
+//! implementation and does not claim 50/50.
 //!
 //! # Clean-room contract
 //!
@@ -51,8 +61,9 @@
 //! product contract (`[I]`), not an Adobe/Premiere/After Effects/Resolve
 //! pixel-parity claim. HDR here is a simplified scalar luminance domain on
 //! working-space RGB; it is not PQ/HLG, display management, camera log decode
-//! or host HDR mode equivalence. There is no LUT, Look, curve, colour wheel,
-//! qualifier, vignette, temporal read or frame analysis in this stage.
+//! or host HDR mode equivalence. The eight Look profiles are original Mondrian
+//! constants, not Adobe stock Looks or LUTs. There is no LUT, curve, colour
+//! wheel, qualifier, vignette, temporal read or frame analysis in this stage.
 //!
 //! ## Shared rules
 //!
@@ -71,6 +82,12 @@
 //!   never clamped, defaulted or back-filled: missing, extra, duplicate,
 //!   wrong-type, non-finite or out-of-range state fails closed naming the
 //!   parameter.
+//! - Stage B spatial sharpen uses the in-bounds 3x3 window (no repeat edge) in
+//!   fixed row-major order and only aggregates eligible neighbours (centre
+//!   included). A neighbour whose earlier intermediate is non-finite
+//!   contributes its original RGB (the bit-exact fallback it would publish);
+//!   if the centre's earlier intermediate is non-finite the centre returns its
+//!   original. No non-finite intermediate ever enters a mean.
 //!
 //! ## Pipeline (fixed order)
 //!
@@ -100,23 +117,58 @@
 //!    `Y = dot(x, L); x = Y + (x-Y)*(basic_saturation/100)`. A saturation of
 //!    `0` produces working-space luminance gray; `100` is exact skip; `300` is
 //!    a 3x chroma scale.
+//! 6. **Look** (Stage B): when `look != none` and `look_intensity != 0`, grade
+//!    a copy through the selected clean-room profile's authored constants in
+//!    this order: temperature/tint gains, exposure, SDR contrast tone gain
+//!    (`t = Y/(Y+0.18)` when `Y > 0`), faded film, vibrance + saturation, tint
+//!    balance. Mix `x = x + k*(graded - x)` with `k = look_intensity/100`
+//!    (`0` identity, `100` full, `200` linear two-times extrapolation, never
+//!    clamped). `look == none` or `k == 0` is an exact skip. See the profile
+//!    table in [`LumetriColorLook::profile`].
+//! 7. **Faded film**: when `faded_film != 0`, `f = faded_film/150`,
+//!    `a = 0.40f`, `b = 0.12f`; `x = x*(1-a) + b`; then `Y = dot(x,L)` and
+//!    `x = Y + (x-Y)*(1 - 0.25f)`. At `150`, black lifts to `0.12` and white
+//!    is compressed to `0.72`; default `0` is an exact skip.
+//! 8. **Creative sharpen** (spatial): when `creative_sharpen != 0`,
+//!    `k = creative_sharpen/100`; `mean` is the equal-weight mean of the
+//!    in-bounds eligible 3x3 window values after step 7, and
+//!    `x = x + k*(x - mean)`. Positive values sharpen, negative values soften;
+//!    radius is fixed at 1 px. A 1x1 frame has `mean == x` (identity).
+//! 9. **Vibrance + creative saturation**: when `vibrance != 0` or
+//!    `creative_saturation != 100`, with
+//!    `hsv_sat(x) = ((max-min)/max(max,1e-6)).clamp(0,1)`,
+//!    `w = (1-hsv_sat(x))^2`, `mult = (1 + (vibrance/100)*w) *
+//!    (creative_saturation/100)`, `Y = dot(x,L)` and
+//!    `x = Y + (x-Y)*mult`. Defaults are an exact skip; saturation `0` makes
+//!    working-space luminance gray, `100` is neutral and `300` is 3x chroma.
+//! 10. **Tint balance**: when `tint_balance != 0`, `u = tint_balance/150`,
+//!     `r *= exp2(0.25u)`, `b *= exp2(0.25u)`, `g *= exp2(-0.5u)`. Positive is
+//!     magenta, negative is green; default `0` is an exact skip.
 //!
 //! `is_identity()` is true exactly when all effective controls are neutral:
 //! default reference RGB (`G0`) with temperature/tint `0`, exposure `0`,
 //! basic saturation `100`, all five tone controls `0`, and either HDR off or
-//! `hdr_specular == 0`. The HDR switch and `basic_hdr_white` alone (with
-//! neutral tone controls and specular `0`) are inert, so changing them alone
-//! neither emits an operation nor changes pixels.
+//! `hdr_specular == 0`; and Stage B is neutral when `(look == none ||
+//! look_intensity == 0)`, `faded_film == 0`, `creative_sharpen == 0`,
+//! `vibrance == 0`, `creative_saturation == 100` and `tint_balance == 0`. The
+//! HDR switch and `basic_hdr_white` alone (with neutral tone controls and
+//! specular `0`), `look none` with any intensity, and a non-none `look` with
+//! intensity `0` are inert, so changing them alone neither emits an operation
+//! nor changes pixels.
 //!
 //! # Operation properties
 //!
 //! CPU Float32 only, deterministic, stateless, `CURRENT_FRAME`, FullFrame,
 //! `GeneralDag`, hash/shape tag `204`, cost `12`, reserved upper bound of two
-//! RGBA-f32 scratch frames for the future spatial Stage B/C passes (Stage A
-//! allocates none). There is no GPU point kind, WGSL kernel or spatial pass:
-//! GPU lowering reaches the typed `UnsupportedOperation { op: "lumetri_color" }`
-//! refusal and RGBA8 execution fails with `requires_float32`.
+//! RGBA-f32 scratch frames. The Stage A and Stage B point-only paths allocate
+//! no scratch; the Stage B spatial sharpen path allocates one RGBA-f32
+//! equivalent (four f32 planes: pre-sharpen RGB plus a 0/1/-1 eligibility and
+//! success flag), within the declared two-frame ceiling. There is no GPU point
+//! kind, WGSL kernel or separate spatial pass: GPU lowering reaches the typed
+//! `UnsupportedOperation { op: "lumetri_color" }` refusal and RGBA8 execution
+//! fails with `requires_float32`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -142,12 +194,80 @@ pub const LUMETRI_COLOR_STAGE_A_PARAMETER_IDS: [&str; 13] = [
     "hdr_specular",
 ];
 
-/// The currently implemented parameter set. Stage A is the complete schema:
-/// Stage B and Stage C rows remain future stages and are not accepted keys.
-pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 13] = LUMETRI_COLOR_STAGE_A_PARAMETER_IDS;
+/// The seven Stage B Creative workbook controls in schema, workbook and hash
+/// order.
+pub const LUMETRI_COLOR_STAGE_B_PARAMETER_IDS: [&str; 7] = [
+    "look",
+    "look_intensity",
+    "faded_film",
+    "creative_sharpen",
+    "vibrance",
+    "creative_saturation",
+    "tint_balance",
+];
 
-/// The single new Stage A parameter group literal.
+/// The sixteen future Stage C HSL Secondary + Vignette controls in workbook
+/// order. They are intentionally **not** part of the current schema, reader or
+/// hash; the constant documents the honest remaining stage and its order.
+pub const LUMETRI_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
+    "hsl_set_color",
+    "hsl_add_color",
+    "hsl_remove_color",
+    "hsl_show_mask",
+    "hsl_invert_mask",
+    "hsl_denoise",
+    "hsl_blur",
+    "hsl_correction_temperature",
+    "hsl_correction_tint",
+    "hsl_correction_contrast",
+    "hsl_correction_sharpen",
+    "hsl_correction_saturation",
+    "vignette_amount",
+    "vignette_midpoint",
+    "vignette_roundness",
+    "vignette_feather",
+];
+
+/// The currently implemented parameter set: Stage A followed by Stage B.
+pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 20] = [
+    "high_dynamic_range",
+    "basic_hdr_white",
+    "white_balance",
+    "temperature",
+    "tint",
+    "basic_saturation",
+    "exposure",
+    "contrast",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "hdr_specular",
+    "look",
+    "look_intensity",
+    "faded_film",
+    "creative_sharpen",
+    "vibrance",
+    "creative_saturation",
+    "tint_balance",
+];
+
+/// The Stage A parameter group literal.
 pub const LUMETRI_COLOR_GROUP_BASIC: &str = "基本校正";
+/// The Stage B parameter group literal.
+pub const LUMETRI_COLOR_GROUP_CREATIVE: &str = "创意";
+
+/// The eight clean-room Look option keys in menu and hash order.
+pub const LUMETRI_COLOR_LOOK_KEYS: [&str; 8] = [
+    "none",
+    "warm_film",
+    "cool_film",
+    "faded_matte",
+    "high_contrast",
+    "bleach_bypass",
+    "monochrome",
+    "teal_orange",
+];
 
 /// `192/255`: the default reference gray and the white-balance neutral sample.
 pub const LUMETRI_COLOR_DEFAULT_GRAY: f32 = 192.0 / 255.0;
@@ -179,16 +299,221 @@ pub const LUMETRI_COLOR_MIN_TONE: f32 = -150.0;
 /// Inclusive upper bound of contrast, highlights, shadows, whites, blacks and
 /// HDR specular.
 pub const LUMETRI_COLOR_MAX_TONE: f32 = 150.0;
+/// Workbook default Look intensity (`100` = full look).
+pub const LUMETRI_COLOR_DEFAULT_LOOK_INTENSITY: f32 = 100.0;
+/// Inclusive lower bound of Look intensity.
+pub const LUMETRI_COLOR_MIN_LOOK_INTENSITY: f32 = 0.0;
+/// Inclusive upper bound of Look intensity.
+pub const LUMETRI_COLOR_MAX_LOOK_INTENSITY: f32 = 200.0;
+/// Inclusive lower bound of faded film.
+pub const LUMETRI_COLOR_MIN_FADED_FILM: f32 = 0.0;
+/// Inclusive upper bound of faded film.
+pub const LUMETRI_COLOR_MAX_FADED_FILM: f32 = 150.0;
+/// Inclusive lower bound of creative sharpen.
+pub const LUMETRI_COLOR_MIN_CREATIVE_SHARPEN: f32 = -100.0;
+/// Inclusive upper bound of creative sharpen.
+pub const LUMETRI_COLOR_MAX_CREATIVE_SHARPEN: f32 = 100.0;
+/// Inclusive lower bound of vibrance.
+pub const LUMETRI_COLOR_MIN_VIBRANCE: f32 = -100.0;
+/// Inclusive upper bound of vibrance.
+pub const LUMETRI_COLOR_MAX_VIBRANCE: f32 = 100.0;
+/// Workbook default creative saturation (`100` = neutral).
+pub const LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION: f32 = 100.0;
+/// Inclusive lower bound of creative saturation.
+pub const LUMETRI_COLOR_MIN_CREATIVE_SATURATION: f32 = 0.0;
+/// Inclusive upper bound of creative saturation.
+pub const LUMETRI_COLOR_MAX_CREATIVE_SATURATION: f32 = 300.0;
+/// Inclusive lower bound of tint balance.
+pub const LUMETRI_COLOR_MIN_TINT_BALANCE: f32 = -150.0;
+/// Inclusive upper bound of tint balance.
+pub const LUMETRI_COLOR_MAX_TINT_BALANCE: f32 = 150.0;
 
 /// Fixed incremental scalar cost of the multi-stage grade.
 pub const LUMETRI_COLOR_ESTIMATED_COST: u32 = 12;
-/// Reserved upper bound of frame-sized scratch owned by the operation. Stage A
-/// is point-only and allocates none; the ceiling covers the later spatial
-/// Stage B/C passes.
+/// Reserved upper bound of frame-sized scratch owned by the operation. The
+/// point-only paths allocate none; the Stage B spatial sharpen path allocates
+/// one RGBA-f32 equivalent, within this two-frame ceiling.
 pub const LUMETRI_COLOR_MAX_SCRATCH_FRAMES: usize = 2;
 
 /// Semantic fingerprint domain separator.
 pub const LUMETRI_COLOR_FINGERPRINT_DOMAIN: &[u8] = b"mondrian.lumetri-color.v1";
+
+/// One clean-room Look menu profile. Every field is a Mondrian-authored
+/// constant applied through the disclosed Stage B primitives; these are not
+/// Adobe stock Looks, LUTs, 3D LUTs or Resolve creative presets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LumetriColorLookProfile {
+    /// Exposure stops inside the look grade.
+    pub exposure: f32,
+    /// Relative temperature inside the look grade.
+    pub temperature: f32,
+    /// Relative tint inside the look grade.
+    pub tint: f32,
+    /// SDR contrast amount inside the look grade.
+    pub contrast: f32,
+    /// Vibrance inside the look grade.
+    pub vibrance: f32,
+    /// Saturation percent inside the look grade.
+    pub saturation: f32,
+    /// Faded-film amount inside the look grade.
+    pub faded_film: f32,
+    /// Tint balance inside the look grade.
+    pub tint_balance: f32,
+}
+
+/// The eight clean-room Look profiles in menu, hash and enum-index order.
+///
+/// These constants are the disclosed Mondrian contract `[I]` from the COL-01
+/// design table. They are deliberately not Adobe's 1..69 Look directory.
+pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
+    LumetriColorLookProfile {
+        exposure: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+        contrast: 0.0,
+        vibrance: 0.0,
+        saturation: 100.0,
+        faded_film: 0.0,
+        tint_balance: 0.0,
+    },
+    LumetriColorLookProfile {
+        exposure: 0.10,
+        temperature: 30.0,
+        tint: 6.0,
+        contrast: 15.0,
+        vibrance: 8.0,
+        saturation: 106.0,
+        faded_film: 10.0,
+        tint_balance: 6.0,
+    },
+    LumetriColorLookProfile {
+        exposure: 0.05,
+        temperature: -30.0,
+        tint: -4.0,
+        contrast: 10.0,
+        vibrance: 0.0,
+        saturation: 96.0,
+        faded_film: 8.0,
+        tint_balance: -6.0,
+    },
+    LumetriColorLookProfile {
+        exposure: -0.05,
+        temperature: 8.0,
+        tint: 0.0,
+        contrast: -22.0,
+        vibrance: -8.0,
+        saturation: 84.0,
+        faded_film: 45.0,
+        tint_balance: 0.0,
+    },
+    LumetriColorLookProfile {
+        exposure: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+        contrast: 45.0,
+        vibrance: 6.0,
+        saturation: 108.0,
+        faded_film: 0.0,
+        tint_balance: 0.0,
+    },
+    LumetriColorLookProfile {
+        exposure: 0.05,
+        temperature: -4.0,
+        tint: 0.0,
+        contrast: 32.0,
+        vibrance: -5.0,
+        saturation: 38.0,
+        faded_film: 6.0,
+        tint_balance: 0.0,
+    },
+    LumetriColorLookProfile {
+        exposure: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+        contrast: 15.0,
+        vibrance: 0.0,
+        saturation: 0.0,
+        faded_film: 10.0,
+        tint_balance: 0.0,
+    },
+    LumetriColorLookProfile {
+        exposure: 0.0,
+        temperature: 10.0,
+        tint: -6.0,
+        contrast: 12.0,
+        vibrance: 12.0,
+        saturation: 108.0,
+        faded_film: 6.0,
+        tint_balance: -5.0,
+    },
+];
+
+/// The eight clean-room Look menu options in key, menu and hash order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LumetriColorLook {
+    /// No look profile (`none`).
+    #[default]
+    None,
+    /// Warm film look (`warm_film`).
+    WarmFilm,
+    /// Cool film look (`cool_film`).
+    CoolFilm,
+    /// Faded matte look (`faded_matte`).
+    FadedMatte,
+    /// High contrast look (`high_contrast`).
+    HighContrast,
+    /// Bleach bypass look (`bleach_bypass`).
+    BleachBypass,
+    /// Monochrome look (`monochrome`).
+    Monochrome,
+    /// Teal and orange look (`teal_orange`).
+    TealOrange,
+}
+
+impl LumetriColorLook {
+    /// The authored enum key, identical to the FTL option suffix.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        LUMETRI_COLOR_LOOK_KEYS[self.index() as usize]
+    }
+
+    /// Stable 0..=7 enum index used in the hash stream.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::WarmFilm => 1,
+            Self::CoolFilm => 2,
+            Self::FadedMatte => 3,
+            Self::HighContrast => 4,
+            Self::BleachBypass => 5,
+            Self::Monochrome => 6,
+            Self::TealOrange => 7,
+        }
+    }
+
+    /// Parses one authored option key; any other string is unknown.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "none" => Some(Self::None),
+            "warm_film" => Some(Self::WarmFilm),
+            "cool_film" => Some(Self::CoolFilm),
+            "faded_matte" => Some(Self::FadedMatte),
+            "high_contrast" => Some(Self::HighContrast),
+            "bleach_bypass" => Some(Self::BleachBypass),
+            "monochrome" => Some(Self::Monochrome),
+            "teal_orange" => Some(Self::TealOrange),
+            _ => None,
+        }
+    }
+
+    /// The disclosed profile constants for this option.
+    #[must_use]
+    pub const fn profile(self) -> LumetriColorLookProfile {
+        LUMETRI_COLOR_LOOK_PROFILES[self.index() as usize]
+    }
+}
 
 /// Lower clamp of every white-balance reference channel (`1/255`).
 const MIN_WHITE_BALANCE_SAMPLE: f32 = 1.0 / 255.0;
@@ -223,12 +548,151 @@ fn pixel_is_eligible(pixel: &[f32; 4]) -> bool {
     pixel.iter().all(|channel| channel.is_finite()) && pixel[3] > 0.0
 }
 
-/// Author/compile-time failure of a Lumetri Color Stage A grade.
+/// Faded-film primitive shared by the direct Stage B control and every Look
+/// profile. `fade == 0` is an exact skip. Returns `None` on overflow.
+fn faded_film_value(rgb: [f32; 3], fade: f32, luminance: [f32; 3]) -> Option<[f32; 3]> {
+    if fade == 0.0 {
+        return Some(rgb);
+    }
+    let f = fade / 150.0;
+    let a = 0.40 * f;
+    let b = 0.12 * f;
+    let lift = [
+        rgb[0] * (1.0 - a) + b,
+        rgb[1] * (1.0 - a) + b,
+        rgb[2] * (1.0 - a) + b,
+    ];
+    if !all_finite(lift) {
+        return None;
+    }
+    let y = dot(lift, luminance);
+    if !y.is_finite() {
+        return None;
+    }
+    let scale = 1.0 - 0.25 * f;
+    let out = [
+        y + (lift[0] - y) * scale,
+        y + (lift[1] - y) * scale,
+        y + (lift[2] - y) * scale,
+    ];
+    all_finite(out).then_some(out)
+}
+
+/// Vibrance + saturation primitive shared by the direct Stage B controls and
+/// every Look profile. `vibrance == 0 && saturation == 100` is an exact skip.
+fn vibrance_saturation_value(
+    rgb: [f32; 3],
+    vibrance: f32,
+    saturation: f32,
+    luminance: [f32; 3],
+) -> Option<[f32; 3]> {
+    if vibrance == 0.0 && saturation == 100.0 {
+        return Some(rgb);
+    }
+    let maximum = rgb[0].max(rgb[1]).max(rgb[2]);
+    let minimum = rgb[0].min(rgb[1]).min(rgb[2]);
+    let hsv_saturation = ((maximum - minimum) / maximum.max(1.0e-6)).clamp(0.0, 1.0);
+    let muted = 1.0 - hsv_saturation;
+    let weight = muted * muted;
+    let mult = (1.0 + (vibrance / 100.0) * weight) * (saturation / 100.0);
+    if !mult.is_finite() {
+        return None;
+    }
+    let y = dot(rgb, luminance);
+    if !y.is_finite() {
+        return None;
+    }
+    let out = [
+        y + (rgb[0] - y) * mult,
+        y + (rgb[1] - y) * mult,
+        y + (rgb[2] - y) * mult,
+    ];
+    all_finite(out).then_some(out)
+}
+
+/// Green/magenta tint-balance primitive. `tint == 0` is an exact skip.
+fn tint_balance_value(rgb: [f32; 3], tint: f32) -> Option<[f32; 3]> {
+    if tint == 0.0 {
+        return Some(rgb);
+    }
+    let u = tint / 150.0;
+    let red_gain = exp2(0.25 * u);
+    let green_gain = exp2(-0.5 * u);
+    let blue_gain = exp2(0.25 * u);
+    let out = [rgb[0] * red_gain, rgb[1] * green_gain, rgb[2] * blue_gain];
+    all_finite(out).then_some(out)
+}
+
+/// One clean-room Look grade (`look_graded`) over the disclosed primitives in
+/// fixed order: temperature/tint gains -> exposure -> SDR contrast tone gain ->
+/// faded film -> vibrance + saturation -> tint balance. This helper does not
+/// include the `look_intensity` mix; the caller performs that.
+fn look_graded_value(
+    rgb: [f32; 3],
+    profile: LumetriColorLookProfile,
+    luminance: [f32; 3],
+) -> Option<[f32; 3]> {
+    let mut x = rgb;
+    if profile.temperature != 0.0 || profile.tint != 0.0 {
+        let u = profile.temperature / 300.0;
+        let v = profile.tint / 300.0;
+        let red_gain = exp2(0.5 * u + 0.25 * v);
+        let green_gain = exp2(-0.5 * v);
+        let blue_gain = exp2(-0.5 * u + 0.25 * v);
+        x = [x[0] * red_gain, x[1] * green_gain, x[2] * blue_gain];
+        if !all_finite(x) {
+            return None;
+        }
+    }
+    if profile.exposure != 0.0 {
+        let scale = exp2(profile.exposure);
+        x = [x[0] * scale, x[1] * scale, x[2] * scale];
+        if !all_finite(x) {
+            return None;
+        }
+    }
+    if profile.contrast != 0.0 {
+        let y = dot(x, luminance);
+        if !y.is_finite() {
+            return None;
+        }
+        if y > 0.0 {
+            let t = y / (y + LUMETRI_COLOR_PIVOT);
+            if !t.is_finite() {
+                return None;
+            }
+            let delta = (profile.contrast / 150.0) * (2.0 * t - 1.0);
+            if !delta.is_finite() {
+                return None;
+            }
+            let gain = exp2(delta);
+            if !gain.is_finite() {
+                return None;
+            }
+            x = [x[0] * gain, x[1] * gain, x[2] * gain];
+            if !all_finite(x) {
+                return None;
+            }
+        }
+    }
+    x = faded_film_value(x, profile.faded_film, luminance)?;
+    x = vibrance_saturation_value(x, profile.vibrance, profile.saturation, luminance)?;
+    tint_balance_value(x, profile.tint_balance)
+}
+
+/// Author/compile-time failure of a Lumetri Color Stage A+B grade.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LumetriColorError {
     /// Lumetri Color controls were requested for a different effect type.
     #[error("Lumetri Color controls may only be evaluated on builtin.lumetri_color")]
     WrongEffectType,
+    /// The stored bag is not exactly the 13-key Stage A prefix or the complete
+    /// 20-key Stage A+B prefix (missing, extra, stale or duplicate keys).
+    #[error("invalid Lumetri Color bag: {reason}")]
+    InvalidBag {
+        /// Human-readable structural diagnostic naming the affected keys.
+        reason: String,
+    },
     /// The bag is missing a canonical Stage A key.
     #[error("Lumetri Color bag is missing parameter `{parameter}`")]
     MissingParameter {
@@ -253,6 +717,24 @@ pub enum LumetriColorError {
         /// Parameter identifier.
         parameter: &'static str,
     },
+    /// The `look` enum carried a key outside the clean-room eight-option menu.
+    #[error("Lumetri Color parameter `{parameter}` has invalid option `{value}`")]
+    InvalidOption {
+        /// Parameter identifier.
+        parameter: &'static str,
+        /// The rejected stored enum key.
+        value: String,
+    },
+}
+
+/// The two accepted stored bag prefixes for the current Stage A+B schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LumetriColorDialect {
+    /// Exactly the thirteen Stage A keys; the Stage B tail is neutral and must
+    /// not be written back to the stored bag.
+    StageA,
+    /// The complete twenty-key Stage A+B bag.
+    StageB,
 }
 
 /// Failure to execute the Lumetri Color CPU kernel. `E` is the caller's
@@ -296,7 +778,7 @@ impl<E: std::error::Error + 'static> std::error::Error for LumetriColorExecution
     }
 }
 
-/// Canonical thirteen-control Stage A parameter set in workbook order.
+/// Canonical twenty-control Stage A+B parameter set in workbook order.
 ///
 /// `white_balance` stores its Color RGBA channels; RGB is the reference neutral
 /// sample, while the stored alpha is validated but ignored by pixels and hash.
@@ -328,6 +810,20 @@ pub struct LumetriColorParameters {
     pub blacks: f32,
     /// Workbook row 15: HDR specular `-150..=150`.
     pub hdr_specular: f32,
+    /// Workbook row 16: clean-room Look menu (`none` default, eight profiles).
+    pub look: LumetriColorLook,
+    /// Workbook row 18: Look intensity `0..=200` percent.
+    pub look_intensity: f32,
+    /// Workbook row 19: faded film `0..=150`.
+    pub faded_film: f32,
+    /// Workbook row 20: creative sharpen `-100..=100` (3x3 unsharp).
+    pub creative_sharpen: f32,
+    /// Workbook row 21: vibrance `-100..=100`.
+    pub vibrance: f32,
+    /// Workbook row 22: creative saturation `0..=300` percent.
+    pub creative_saturation: f32,
+    /// Workbook row 23: tint balance `-150..=150`.
+    pub tint_balance: f32,
 }
 
 impl LumetriColorParameters {
@@ -353,6 +849,13 @@ impl LumetriColorParameters {
             whites: 0.0,
             blacks: 0.0,
             hdr_specular: 0.0,
+            look: LumetriColorLook::None,
+            look_intensity: LUMETRI_COLOR_DEFAULT_LOOK_INTENSITY,
+            faded_film: 0.0,
+            creative_sharpen: 0.0,
+            vibrance: 0.0,
+            creative_saturation: LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION,
+            tint_balance: 0.0,
         }
     }
 }
@@ -430,6 +933,42 @@ fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), Lumetr
             LUMETRI_COLOR_MAX_TONE,
         )?;
     }
+    check_float(
+        "look_intensity",
+        parameters.look_intensity,
+        LUMETRI_COLOR_MIN_LOOK_INTENSITY,
+        LUMETRI_COLOR_MAX_LOOK_INTENSITY,
+    )?;
+    check_float(
+        "faded_film",
+        parameters.faded_film,
+        LUMETRI_COLOR_MIN_FADED_FILM,
+        LUMETRI_COLOR_MAX_FADED_FILM,
+    )?;
+    check_float(
+        "creative_sharpen",
+        parameters.creative_sharpen,
+        LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
+        LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+    )?;
+    check_float(
+        "vibrance",
+        parameters.vibrance,
+        LUMETRI_COLOR_MIN_VIBRANCE,
+        LUMETRI_COLOR_MAX_VIBRANCE,
+    )?;
+    check_float(
+        "creative_saturation",
+        parameters.creative_saturation,
+        LUMETRI_COLOR_MIN_CREATIVE_SATURATION,
+        LUMETRI_COLOR_MAX_CREATIVE_SATURATION,
+    )?;
+    check_float(
+        "tint_balance",
+        parameters.tint_balance,
+        LUMETRI_COLOR_MIN_TINT_BALANCE,
+        LUMETRI_COLOR_MAX_TINT_BALANCE,
+    )?;
     Ok(())
 }
 
@@ -448,11 +987,17 @@ fn canonicalize(parameters: &mut LumetriColorParameters) {
     parameters.whites = canonical_zero(parameters.whites);
     parameters.blacks = canonical_zero(parameters.blacks);
     parameters.hdr_specular = canonical_zero(parameters.hdr_specular);
+    parameters.look_intensity = canonical_zero(parameters.look_intensity);
+    parameters.faded_film = canonical_zero(parameters.faded_film);
+    parameters.creative_sharpen = canonical_zero(parameters.creative_sharpen);
+    parameters.vibrance = canonical_zero(parameters.vibrance);
+    parameters.creative_saturation = canonical_zero(parameters.creative_saturation);
+    parameters.tint_balance = canonical_zero(parameters.tint_balance);
 }
 
-/// A validated, canonical Lumetri Color Stage A grade.
+/// A validated, canonical Lumetri Color Stage A+B grade.
 ///
-/// Holds the thirteen canonical controls, the working colour space and its
+/// Holds the twenty canonical controls, the working colour space and its
 /// precomputed luminance coefficients. It has no temporal state, frame
 /// analysis or derived pixel buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -463,12 +1008,13 @@ pub struct LumetriColorGrade {
 }
 
 impl LumetriColorGrade {
-    /// Validates all thirteen controls in schema order, canonicalises negative
+    /// Validates all twenty controls in schema order, canonicalises negative
     /// zero and compiles the working-space luminance coefficients.
     ///
     /// Every control is validated even when the grade is otherwise the
-    /// identity (for example `hdr_specular` while HDR is off, or
-    /// `basic_hdr_white` while HDR is off). Nothing is clamped or defaulted.
+    /// identity (for example `hdr_specular` while HDR is off,
+    /// `basic_hdr_white` while HDR is off, or `look_intensity` while
+    /// `look == none`). Nothing is clamped or defaulted.
     ///
     /// # Errors
     ///
@@ -513,11 +1059,14 @@ impl LumetriColorGrade {
         LUMETRI_COLOR_ESTIMATED_COST
     }
 
-    /// Whether the grade is the documented Stage A identity.
+    /// Whether the grade is the documented Stage A+B identity.
     ///
     /// The HDR switch and `basic_hdr_white` are inert while all tone controls
     /// and `hdr_specular` are neutral; `white_balance` alpha is ignored; all
-    /// other controls must be at their exact documented defaults.
+    /// other controls must be at their exact documented defaults. Stage B is
+    /// inert when `look == none` or `look_intensity == 0`, with faded film,
+    /// creative sharpen, vibrance and tint balance at zero and creative
+    /// saturation at 100.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         let p = &self.parameters;
@@ -534,16 +1083,30 @@ impl LumetriColorGrade {
             && p.whites == 0.0
             && p.blacks == 0.0
             && (!p.high_dynamic_range || p.hdr_specular == 0.0)
+            && (p.look == LumetriColorLook::None || p.look_intensity == 0.0)
+            && p.faded_film == 0.0
+            && p.creative_sharpen == 0.0
+            && p.vibrance == 0.0
+            && p.creative_saturation == LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION
+            && p.tint_balance == 0.0
     }
 
-    /// Hashes every canonical Stage A control in schema order, then the three
+    /// Whether the stage B spatial sharpen path runs for this grade: the 3x3
+    /// eligible-neighbour pass allocates one RGBA-f32 scratch equivalent only
+    /// when `creative_sharpen != 0`; point-only grades allocate none.
+    #[must_use]
+    pub fn uses_spatial_sharpen(&self) -> bool {
+        self.parameters.creative_sharpen != 0.0
+    }
+
+    /// Hashes every canonical Stage A+B control in schema order, then the three
     /// working-space luminance coefficients.
     ///
-    /// The Bool is one byte `0/1`; every Float is its four-byte bit pattern;
-    /// the Color contributes exactly its RGB channel bits (alpha is excluded);
-    /// the luminance coefficients follow as three `f32` bit patterns. The
-    /// outer render-op hash writes tag `204` before this stream. Derived values
-    /// are not hashed.
+    /// The Bool is one byte `0/1`; the Look enum is one byte `0..=7`; every
+    /// Float is its four-byte bit pattern; the Color contributes exactly its
+    /// RGB channel bits (alpha is excluded); the luminance coefficients follow
+    /// as three `f32` bit patterns. The outer render-op hash writes tag `204`
+    /// before this stream. Derived values are not hashed.
     pub fn hash_state(&self, state: &mut impl Hasher) {
         let p = &self.parameters;
         u8::from(p.high_dynamic_range).hash(state);
@@ -562,6 +1125,17 @@ impl LumetriColorGrade {
             p.whites,
             p.blacks,
             p.hdr_specular,
+        ] {
+            canonical_zero(value).to_bits().hash(state);
+        }
+        p.look.index().hash(state);
+        for value in [
+            p.look_intensity,
+            p.faded_film,
+            p.creative_sharpen,
+            p.vibrance,
+            p.creative_saturation,
+            p.tint_balance,
         ] {
             canonical_zero(value).to_bits().hash(state);
         }
@@ -594,6 +1168,17 @@ impl LumetriColorGrade {
             p.whites,
             p.blacks,
             p.hdr_specular,
+        ] {
+            hasher.update(canonical_zero(value).to_bits().to_le_bytes());
+        }
+        hasher.update([p.look.index()]);
+        for value in [
+            p.look_intensity,
+            p.faded_film,
+            p.creative_sharpen,
+            p.vibrance,
+            p.creative_saturation,
+            p.tint_balance,
         ] {
             hasher.update(canonical_zero(value).to_bits().to_le_bytes());
         }
@@ -709,65 +1294,123 @@ impl LumetriColorGrade {
         all_finite(out).then_some(out)
     }
 
-    /// Applies this grade to one working-space RGB triple.
-    ///
-    /// The identity, every non-finite triple and every triple whose stage
-    /// intermediate overflows returns the input bits unchanged. Alpha is not
-    /// part of this entry point; see [`Self::apply_pixel`] and
-    /// [`lumetri_color_frame_f32`] for the straight-alpha eligibility gate.
-    #[must_use]
-    pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
-        if self.is_identity() || !all_finite(rgb) {
-            return rgb;
-        }
+    /// Stage A point pipeline: reference white balance -> temperature/tint ->
+    /// exposure -> basic tone/HDR -> basic saturation. Returns `None` when any
+    /// intermediate is non-finite.
+    fn apply_basic_pipeline(&self, rgb: [f32; 3]) -> Option<[f32; 3]> {
         let p = &self.parameters;
         let mut x = rgb;
 
         if !self.white_balance_is_default() {
             x = self.apply_white_balance(x);
             if !all_finite(x) {
-                return rgb;
+                return None;
             }
         }
         if p.temperature != 0.0 || p.tint != 0.0 {
             x = self.apply_temperature_tint(x);
             if !all_finite(x) {
-                return rgb;
+                return None;
             }
         }
         if p.exposure != 0.0 {
             let scale = exp2(p.exposure);
             x = [x[0] * scale, x[1] * scale, x[2] * scale];
             if !all_finite(x) {
-                return rgb;
+                return None;
             }
         }
         if self.tone_is_active() {
-            let Some(tone) = self.apply_basic_tone(x) else {
-                return rgb;
-            };
+            let tone = self.apply_basic_tone(x)?;
             x = tone;
             if !all_finite(x) {
-                return rgb;
+                return None;
             }
         }
         if p.basic_saturation != LUMETRI_COLOR_DEFAULT_SATURATION {
-            let Some(saturated) = self.apply_basic_saturation(x) else {
-                return rgb;
-            };
+            let saturated = self.apply_basic_saturation(x)?;
             x = saturated;
             if !all_finite(x) {
-                return rgb;
+                return None;
             }
         }
-        x
+        Some(x)
     }
 
-    /// Applies this grade to one straight-alpha RGBA pixel.
+    /// Stage A plus the look mix and faded film: everything the spatial
+    /// creative-sharpen stage needs from its pixel and its neighbours.
+    fn apply_before_sharpen(&self, rgb: [f32; 3]) -> Option<[f32; 3]> {
+        let p = &self.parameters;
+        let mut x = self.apply_basic_pipeline(rgb)?;
+        if p.look != LumetriColorLook::None && p.look_intensity != 0.0 {
+            let graded = look_graded_value(x, p.look.profile(), self.luminance)?;
+            let k = p.look_intensity / 100.0;
+            x = [
+                x[0] + k * (graded[0] - x[0]),
+                x[1] + k * (graded[1] - x[1]),
+                x[2] + k * (graded[2] - x[2]),
+            ];
+            if !all_finite(x) {
+                return None;
+            }
+        }
+        faded_film_value(x, p.faded_film, self.luminance)
+    }
+
+    /// Creative sharpen against a supplied 3x3 eligible-neighbour mean, then
+    /// vibrance + creative saturation and tint balance. Returns `None` when any
+    /// intermediate is non-finite (the caller restores the original pixel).
+    fn apply_after_sharpen(&self, pre: [f32; 3], mean: [f32; 3]) -> Option<[f32; 3]> {
+        let p = &self.parameters;
+        let mut x = pre;
+        if p.creative_sharpen != 0.0 {
+            let k = p.creative_sharpen / 100.0;
+            x = [
+                pre[0] + k * (pre[0] - mean[0]),
+                pre[1] + k * (pre[1] - mean[1]),
+                pre[2] + k * (pre[2] - mean[2]),
+            ];
+            if !all_finite(x) {
+                return None;
+            }
+        }
+        x = vibrance_saturation_value(x, p.vibrance, p.creative_saturation, self.luminance)?;
+        tint_balance_value(x, p.tint_balance)
+    }
+
+    /// Applies this grade to one working-space RGB triple, treating it as a
+    /// 1x1 frame.
+    ///
+    /// The identity, every non-finite triple and every triple whose stage
+    /// intermediate overflows returns the input bits unchanged. A 1x1 frame has
+    /// no neighbours, so `creative_sharpen` has `mean == x` and is the
+    /// identity on this entry point; use [`Self::apply_frame`],
+    /// [`lumetri_color_frame_f32`] or the controlled helper for the real 3x3
+    /// spatial pass. Alpha is not part of this entry point; see
+    /// [`Self::apply_pixel`] for the straight-alpha eligibility gate.
+    #[must_use]
+    pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
+        if self.is_identity() || !all_finite(rgb) {
+            return rgb;
+        }
+        let Some(pre) = self.apply_before_sharpen(rgb) else {
+            return rgb;
+        };
+        match self.apply_after_sharpen(pre, pre) {
+            Some(out) if all_finite(out) => out,
+            _ => rgb,
+        }
+    }
+
+    /// Applies this grade to one straight-alpha RGBA pixel as a 1x1 frame.
     ///
     /// A pixel participates iff `alpha > 0` and all four channels are finite;
     /// every other pixel is returned bit-for-bit unchanged. Alpha is never
-    /// written and no implicit clamp is applied.
+    /// written and no implicit clamp is applied. As with [`Self::apply_rgb`],
+    /// the 3x3 creative sharpen has no neighbours on a 1x1 frame and is the
+    /// identity there; multi-pixel frames run the real spatial pass through
+    /// [`Self::apply_frame`], [`lumetri_color_frame_f32`] or the controlled
+    /// helper.
     #[must_use]
     pub fn apply_pixel(&self, pixel: [f32; 4]) -> [f32; 4] {
         if !pixel_is_eligible(&pixel) {
@@ -793,13 +1436,13 @@ impl LumetriColorGrade {
 }
 
 impl Default for LumetriColorGrade {
-    /// The documented Stage A defaults compiled for the default working space.
+    /// The documented Stage A+B defaults compiled for the default working space.
     fn default() -> Self {
         Self::new(
             LumetriColorParameters::default(),
             WorkingColorSpace::LinearRec709,
         )
-        .expect("the documented Lumetri Color Stage A defaults are in range")
+        .expect("the documented Lumetri Color Stage A+B defaults are in range")
     }
 }
 
@@ -810,18 +1453,111 @@ fn lumetri_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
         .expect("builtin Lumetri Color parameter identity")
 }
 
-/// Evaluates a Lumetri Color node at `time` and validates all thirteen Stage A
-/// controls for `working_color_space`.
+/// Classifies the stored bag of a Lumetri Color node as the exact 13-key Stage
+/// A prefix, the complete 20-key Stage A+B bag, or a fail-closed diagnostic.
 ///
-/// Every definition-stable parameter ID is read at the exact authored time; a
-/// missing key, wrong value type, non-finite number or value outside its
-/// inclusive hard range fails closed with the first failing parameter named.
-/// No value is defaulted, clamped or migrated from another effect.
+/// The classification is definition-stable and placement-independent. A 13-key
+/// Stage A bag is accepted as-is with its Stage B tail neutral; it is never
+/// rewritten or back-filled. Any 14..=19-key partial bag, mixed/stale/extra
+/// key, duplicate identity or missing Stage A key is rejected; the diagnostic
+/// lists all missing keys (so partial bags name the missing Stage B keys), any
+/// unexpected keys and any Stage B controls present.
 ///
 /// # Errors
 ///
-/// Returns [`LumetriColorError::WrongEffectType`] for another effect and the
-/// parameter-named reader/validation error for any malformed bag or value.
+/// Returns a human-readable diagnostic for non-`builtin.lumetri_color` effects
+/// and for every non-canonical bag; prepared/graph validation maps it to
+/// `InvalidAuthorState`.
+pub fn lumetri_color_dialect(effect: &EffectNode) -> Result<LumetriColorDialect, String> {
+    if effect.effect_type != EffectType::LumetriColor {
+        return Err(format!(
+            "effect `{}` is not a builtin.lumetri_color instance",
+            effect.effect_type.key()
+        ));
+    }
+    let stored = effect
+        .properties
+        .iter()
+        .map(|(_, property)| property.descriptor.parameter_id())
+        .collect::<Vec<&mondrian_core::ParameterId>>();
+    let mut unique = HashSet::with_capacity(stored.len());
+    for parameter_id in &stored {
+        if !unique.insert(*parameter_id) {
+            return Err(format!(
+                "duplicate builtin.lumetri_color parameter identity `{}`",
+                parameter_id.as_str()
+            ));
+        }
+    }
+    let stage_a_ids = LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.map(lumetri_color_parameter_id);
+    let stage_b_ids = LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.map(lumetri_color_parameter_id);
+    let missing_a = stage_a_ids
+        .iter()
+        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let missing_b = stage_b_ids
+        .iter()
+        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut present_b = stored
+        .iter()
+        .filter(|stored_id| stage_b_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut unexpected = stored
+        .iter()
+        .filter(|stored_id| {
+            !stage_a_ids.iter().any(|stage_a| stage_a.as_str() == stored_id.as_str())
+                && !stage_b_ids.iter().any(|stage_b| stage_b.as_str() == stored_id.as_str())
+        })
+        .map(|id| id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut missing = missing_a.iter().chain(missing_b.iter()).cloned().collect::<Vec<_>>();
+    missing.sort_unstable();
+    unexpected.sort_unstable();
+    present_b.sort_unstable();
+    let has_all_a = missing_a.is_empty();
+    let complete_bag_a = has_all_a
+        && stored
+            .iter()
+            .all(|id| stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str()));
+    let complete_bag_b = has_all_a && missing_b.is_empty() && unexpected.is_empty();
+    if complete_bag_b {
+        return Ok(LumetriColorDialect::StageB);
+    }
+    if complete_bag_a {
+        return Ok(LumetriColorDialect::StageA);
+    }
+    Err(format!(
+        "Lumetri Color bag must carry exactly the 13 Stage-A controls or the complete 20-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}{}",
+        if present_b.is_empty() {
+            String::new()
+        } else {
+            format!("; Stage-B controls present: {present_b:?}")
+        }
+    ))
+}
+
+/// Evaluates a Lumetri Color node at `time` and validates all accepted controls
+/// for `working_color_space`.
+///
+/// A 13-key Stage A bag reads its thirteen controls and leaves the seven Stage
+/// B fields at their documented neutral defaults. A complete 20-key Stage A+B
+/// bag also reads the Look menu, intensity, faded film, creative sharpen,
+/// vibrance, creative saturation and tint balance. Every stored control is read
+/// at the exact authored time and validated in schema order: missing, extra,
+/// duplicate, wrong-type, non-finite, out-of-range and unknown Look keys fail
+/// closed with the parameter named. No value is defaulted into the bag,
+/// clamped or migrated from another effect.
+///
+/// # Errors
+///
+/// Returns [`LumetriColorError::WrongEffectType`] for another effect,
+/// [`LumetriColorError::InvalidBag`] for a non-canonical stored key set,
+/// [`LumetriColorError::InvalidOption`] for an unknown Look key and the
+/// parameter-named reader/validation error for any malformed value.
 pub fn lumetri_color_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
@@ -830,6 +1566,8 @@ pub fn lumetri_color_grade_from_node(
     if effect.effect_type != EffectType::LumetriColor {
         return Err(LumetriColorError::WrongEffectType);
     }
+    let dialect =
+        lumetri_color_dialect(effect).map_err(|reason| LumetriColorError::InvalidBag { reason })?;
     let value = |parameter: &'static str| -> Result<PropertyValue, LumetriColorError> {
         effect
             .evaluate_parameter(&lumetri_color_parameter_id(parameter), time)
@@ -865,7 +1603,7 @@ pub fn lumetri_color_grade_from_node(
     let whites = number("whites")?;
     let blacks = number("blacks")?;
     let hdr_specular = number("hdr_specular")?;
-    let parameters = LumetriColorParameters {
+    let mut parameters = LumetriColorParameters {
         high_dynamic_range,
         basic_hdr_white,
         white_balance,
@@ -879,13 +1617,28 @@ pub fn lumetri_color_grade_from_node(
         whites,
         blacks,
         hdr_specular,
+        ..LumetriColorParameters::documented_defaults()
     };
+    if dialect == LumetriColorDialect::StageB {
+        parameters.look = match value("look")? {
+            PropertyValue::Enum(key) => LumetriColorLook::from_key(&key)
+                .ok_or(LumetriColorError::InvalidOption { parameter: "look", value: key })?,
+            _ => return Err(LumetriColorError::WrongType { parameter: "look" }),
+        };
+        parameters.look_intensity = number("look_intensity")?;
+        parameters.faded_film = number("faded_film")?;
+        parameters.creative_sharpen = number("creative_sharpen")?;
+        parameters.vibrance = number("vibrance")?;
+        parameters.creative_saturation = number("creative_saturation")?;
+        parameters.tint_balance = number("tint_balance")?;
+    }
     LumetriColorGrade::new(parameters, working_color_space)
 }
 
 /// Keeps Lumetri Color authoring errors parameter-named when the generic
-/// property-schema gate rejects an out-of-range, non-finite or wrong-type
-/// value first. Valid bags return `None` and keep the generic schema message.
+/// property-schema gate rejects an out-of-range, non-finite, wrong-type or
+/// invalid-option value first. Valid Stage A or Stage A+B bags return `None`
+/// and keep the generic schema message.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::LumetriColor {
         return None;
@@ -899,11 +1652,13 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
 /// straight working-space RGBA Float32 pixels.
 ///
 /// This is an independent reference entry; the production CPU path uses the
-/// same [`LumetriColorGrade::apply_pixel`] through the controlled helper. It
-/// returns `true` when the dimensions are non-zero and match the pixel buffer
-/// exactly (including for the exact identity, which writes nothing); zero
-/// dimensions, a width/height overflow or a buffer-length mismatch return
-/// `false` without writing anything.
+/// same controlled helper. Point-only grades run the scalar per-pixel pipeline;
+/// a non-zero `creative_sharpen` runs the 3x3 eligible-neighbour unsharp pass
+/// with one RGBA-f32-equivalent scratch buffer. The helper returns `true` when
+/// the dimensions are non-zero and match the pixel buffer exactly (including
+/// for the exact identity, which writes nothing); zero dimensions, a
+/// width/height overflow or a buffer-length mismatch return `false` without
+/// writing anything.
 pub fn lumetri_color_frame_f32(
     pixels: &mut [[f32; 4]],
     width: usize,
@@ -919,21 +1674,32 @@ pub fn lumetri_color_frame_f32(
     if pixels.len() != pixel_count {
         return false;
     }
-    for pixel in pixels.iter_mut() {
-        *pixel = grade.apply_pixel(*pixel);
-    }
-    true
+    apply_lumetri_color_rgba_f32_controlled(pixels, width, height, grade, &mut || {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .is_ok()
 }
 
 /// Applies one validated Lumetri Color grade in place to a straight RGBA f32
 /// frame with cooperative cancellation checkpoints.
 ///
-/// The checkpoint is polled at entry, once per 4096-pixel output chunk and
-/// once at the end. `width * height` must fit in `usize`, and `pixels` must
-/// hold at least `width * height` pixels; extras beyond that count are not read
-/// or written. On a checkpoint failure the caller's buffer may already contain
-/// a processed prefix; callers own the private working buffer and must not
-/// publish it.
+/// The checkpoint cadence is fixed and deterministic:
+///
+/// - point-only grades (including every Stage A-only grade, every Stage B
+///   point-only grade and any grade with `creative_sharpen == 0`): polled at
+///   entry, once before each 4096-pixel output chunk and once at the end; the
+///   kernel allocates no scratch.
+/// - grades with a non-zero `creative_sharpen`: polled at entry, once before
+///   each 4096-pixel chunk of the pre-sharpen scratch-fill pass, once before
+///   each 4096-pixel chunk of the output pass and once at the end. That path
+///   allocates one RGBA-f32-equivalent scratch vector (pre-sharpen RGB plus a
+///   0/1/-1 ineligible/success/failure flag), within the declared two-frame
+///   ceiling.
+///
+/// `width * height` must fit in `usize`, and `pixels` must hold at least
+/// `width * height` pixels; extras beyond that count are not read or written.
+/// On a checkpoint failure the caller's buffer may already contain a processed
+/// prefix; callers own the private working buffer and must not publish it.
 ///
 /// # Errors
 ///
@@ -959,10 +1725,95 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
             actual: pixels.len(),
         });
     }
-    for chunk in pixels[..pixel_count].chunks_mut(CHECKPOINT_PIXELS) {
+    let frame = &mut pixels[..pixel_count];
+    if !grade.uses_spatial_sharpen() {
+        for chunk in frame.chunks_mut(CHECKPOINT_PIXELS) {
+            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            for pixel in chunk {
+                *pixel = grade.apply_pixel(*pixel);
+            }
+        }
         checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
-        for pixel in chunk {
-            *pixel = grade.apply_pixel(*pixel);
+        return Ok(());
+    }
+
+    // Stage B spatial path. Pass 1 evaluates every eligible pixel up to (but
+    // not including) creative sharpen into row-major scratch. The fourth
+    // channel is a flag: 0 = ineligible (hidden RGB never enters a mean),
+    // 1 = eligible with a finite pre-sharpen intermediate, -1 = eligible whose
+    // earlier intermediate was non-finite (its original RGB contributes, and
+    // the pixel itself stays original).
+    let mut scratch = vec![[0.0_f32; 4]; pixel_count];
+    for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
+        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+        let start = chunk_index * CHECKPOINT_PIXELS;
+        for (offset, pixel) in chunk.iter().enumerate() {
+            let index = start + offset;
+            let x0 = [pixel[0], pixel[1], pixel[2]];
+            if !pixel_is_eligible(pixel) {
+                scratch[index] = [0.0, 0.0, 0.0, 0.0];
+                continue;
+            }
+            match grade.apply_before_sharpen(x0) {
+                Some(pre) if all_finite(pre) => {
+                    scratch[index] = [pre[0], pre[1], pre[2], 1.0];
+                }
+                _ => scratch[index] = [x0[0], x0[1], x0[2], -1.0],
+            }
+        }
+    }
+
+    // Pass 2: in-bounds 3x3 equal-weight eligible mean in fixed row-major
+    // order, then sharpen + vibrance/saturation + tint balance. A pixel whose
+    // earlier intermediate, mean or later intermediate is non-finite keeps its
+    // original bits.
+    for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
+        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+        let start = chunk_index * CHECKPOINT_PIXELS;
+        for (offset, pixel) in chunk.iter_mut().enumerate() {
+            let index = start + offset;
+            let center = scratch[index];
+            if center[3] != 1.0 {
+                continue;
+            }
+            let row = index / width;
+            let column = index % width;
+            let first_row = row.saturating_sub(1);
+            let last_row = (row + 1).min(height - 1);
+            let first_column = column.saturating_sub(1);
+            let last_column = (column + 1).min(width - 1);
+            let mut sum = [0.0_f32; 3];
+            let mut count = 0_u32;
+            for neighbour_row in first_row..=last_row {
+                for neighbour_column in first_column..=last_column {
+                    let neighbour = scratch[neighbour_row * width + neighbour_column];
+                    if neighbour[3] == 0.0 {
+                        continue;
+                    }
+                    sum[0] += neighbour[0];
+                    sum[1] += neighbour[1];
+                    sum[2] += neighbour[2];
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let mean = [
+                sum[0] / count as f32,
+                sum[1] / count as f32,
+                sum[2] / count as f32,
+            ];
+            let pre = [center[0], center[1], center[2]];
+            match grade.apply_after_sharpen(pre, mean) {
+                Some(out) if all_finite(out) => {
+                    let alpha = pixel[3];
+                    *pixel = [out[0], out[1], out[2], alpha];
+                }
+                _ => {
+                    // Keep the original pixel bits; pass 1 did not modify frame.
+                }
+            }
         }
     }
     checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
@@ -975,6 +1826,7 @@ mod tests {
     use crate::{EffectNodeExt, EffectRenderOp};
 
     const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
+    type ParameterMutation = fn(&mut LumetriColorParameters);
 
     fn bits3(rgb: [f32; 3]) -> [u32; 3] {
         [rgb[0].to_bits(), rgb[1].to_bits(), rgb[2].to_bits()]
@@ -1009,6 +1861,13 @@ mod tests {
             whites: 15.0,
             blacks: -12.0,
             hdr_specular: 40.0,
+            look: LumetriColorLook::WarmFilm,
+            look_intensity: 120.0,
+            faded_film: 20.0,
+            creative_sharpen: 40.0,
+            vibrance: 25.0,
+            creative_saturation: 120.0,
+            tint_balance: 15.0,
         }
     }
 
@@ -1037,6 +1896,13 @@ mod tests {
         assert_eq!(defaults.whites, 0.0);
         assert_eq!(defaults.blacks, 0.0);
         assert_eq!(defaults.hdr_specular, 0.0);
+        assert_eq!(defaults.look, LumetriColorLook::None);
+        assert_eq!(defaults.look_intensity, 100.0);
+        assert_eq!(defaults.faded_film, 0.0);
+        assert_eq!(defaults.creative_sharpen, 0.0);
+        assert_eq!(defaults.vibrance, 0.0);
+        assert_eq!(defaults.creative_saturation, 100.0);
+        assert_eq!(defaults.tint_balance, 0.0);
         let default_grade = LumetriColorGrade::default();
         assert_eq!(default_grade.parameters(), &defaults);
         assert_eq!(default_grade.working_color_space(), WS);
@@ -1049,17 +1915,25 @@ mod tests {
         assert_eq!(LUMETRI_COLOR_ESTIMATED_COST, 12);
         assert_eq!(LUMETRI_COLOR_MAX_SCRATCH_FRAMES, 2);
         assert_eq!(LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
+        assert_eq!(LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
+        assert_eq!(LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
+        assert_eq!(LUMETRI_COLOR_PARAMETER_IDS.len(), 20);
         assert_eq!(
-            LUMETRI_COLOR_PARAMETER_IDS,
-            LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
+            &LUMETRI_COLOR_PARAMETER_IDS[..13],
+            &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
+        );
+        assert_eq!(
+            &LUMETRI_COLOR_PARAMETER_IDS[13..],
+            &LUMETRI_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(LUMETRI_COLOR_DEFAULT_GRAY, 192.0 / 255.0);
         assert_eq!(LUMETRI_COLOR_PIVOT, 0.18);
+        assert!(!default_grade.uses_spatial_sharpen());
     }
 
     #[test]
     fn identity_truth_table_ignores_only_documented_inert_bits() {
-        let inert: [fn(&mut LumetriColorParameters); 7] = [
+        let inert: [fn(&mut LumetriColorParameters); 10] = [
             |p| p.high_dynamic_range = true,
             |p| p.basic_hdr_white = 1000.0,
             |p| {
@@ -1073,12 +1947,21 @@ mod tests {
                 p.basic_hdr_white = 100.0;
                 p.hdr_specular = 0.0;
             },
+            |p| {
+                p.look = LumetriColorLook::TealOrange;
+                p.look_intensity = 0.0;
+            },
+            |p| p.look_intensity = 200.0,
+            |p| {
+                p.look = LumetriColorLook::Monochrome;
+                p.look_intensity = -0.0;
+            },
         ];
         for mutate in inert {
             let grade = grade(mutate);
             assert!(grade.is_identity(), "inert bit must stay identity");
         }
-        let active: [fn(&mut LumetriColorParameters); 12] = [
+        let active: [fn(&mut LumetriColorParameters); 20] = [
             |p| p.white_balance[0] = 0.9,
             |p| p.temperature = 0.1,
             |p| p.tint = -0.1,
@@ -1097,6 +1980,20 @@ mod tests {
                 p.high_dynamic_range = true;
                 p.contrast = 0.1;
             },
+            |p| p.look = LumetriColorLook::WarmFilm,
+            |p| {
+                p.look = LumetriColorLook::TealOrange;
+                p.look_intensity = 50.0;
+            },
+            |p| p.faded_film = 0.1,
+            |p| p.creative_sharpen = 0.1,
+            |p| p.vibrance = 0.1,
+            |p| p.creative_saturation = 99.9,
+            |p| p.tint_balance = 0.1,
+            |p| {
+                p.look = LumetriColorLook::Monochrome;
+                p.look_intensity = 10.0;
+            },
         ];
         for mutate in active {
             assert!(
@@ -1111,6 +2008,16 @@ mod tests {
             p.contrast = 10.0;
         });
         assert!(!LumetriColorGrade::new(white_with_tone, WS).unwrap().is_identity());
+        // A look chosen with zero intensity is inert; the same non-none look
+        // with the default intensity is not; and a non-default intensity with
+        // look none is inert.
+        assert!(!grade(|p| p.look = LumetriColorLook::WarmFilm).is_identity());
+        assert!(grade(|p| {
+            p.look = LumetriColorLook::WarmFilm;
+            p.look_intensity = 0.0;
+        })
+        .is_identity());
+        assert!(grade(|p| p.look_intensity = 200.0).is_identity());
     }
 
     #[test]
@@ -1173,6 +2080,91 @@ mod tests {
         );
         assert_eq!(endpoint.basic_hdr_white, 1000.0);
         assert_eq!(endpoint.exposure, 7.0);
+
+        // Stage B validation follows the same schema-order, fail-closed
+        // contract: non-finite before range within each control, in schema
+        // order across controls, with inclusive endpoints accepted.
+        let stage_b_nonfinite: [(&'static str, ParameterMutation); 6] = [
+            ("look_intensity", |p| p.look_intensity = f32::NAN),
+            ("faded_film", |p| p.faded_film = f32::INFINITY),
+            ("creative_sharpen", |p| {
+                p.creative_sharpen = f32::NEG_INFINITY
+            }),
+            ("vibrance", |p| p.vibrance = f32::NAN),
+            ("creative_saturation", |p| {
+                p.creative_saturation = f32::INFINITY
+            }),
+            ("tint_balance", |p| p.tint_balance = f32::NAN),
+        ];
+        for (parameter, mutate) in stage_b_nonfinite {
+            assert_eq!(
+                LumetriColorGrade::new(parameters_with(mutate), WS),
+                Err(LumetriColorError::NonFinite { parameter })
+            );
+        }
+        let stage_b_out_of_range: [(&'static str, ParameterMutation); 12] = [
+            ("look_intensity", |p| p.look_intensity = -0.1),
+            ("look_intensity", |p| p.look_intensity = 200.1),
+            ("faded_film", |p| p.faded_film = -0.1),
+            ("faded_film", |p| p.faded_film = 150.1),
+            ("creative_sharpen", |p| p.creative_sharpen = -100.1),
+            ("creative_sharpen", |p| p.creative_sharpen = 100.1),
+            ("vibrance", |p| p.vibrance = -100.1),
+            ("vibrance", |p| p.vibrance = 100.1),
+            ("creative_saturation", |p| p.creative_saturation = -0.1),
+            ("creative_saturation", |p| p.creative_saturation = 300.1),
+            ("tint_balance", |p| p.tint_balance = -150.1),
+            ("tint_balance", |p| p.tint_balance = 150.1),
+        ];
+        for (parameter, mutate) in stage_b_out_of_range {
+            assert_eq!(
+                LumetriColorGrade::new(parameters_with(mutate), WS),
+                Err(LumetriColorError::OutOfRange { parameter })
+            );
+        }
+        // A later Stage A error wins over any Stage B error; within Stage B,
+        // earlier controls win over later ones.
+        let stage_a_first = parameters_with(|p| {
+            p.look_intensity = f32::NAN;
+            p.contrast = 150.1;
+        });
+        assert_eq!(
+            LumetriColorGrade::new(stage_a_first, WS),
+            Err(LumetriColorError::OutOfRange { parameter: "contrast" })
+        );
+        let stage_b_order = parameters_with(|p| {
+            p.look_intensity = f32::NAN;
+            p.faded_film = f32::NAN;
+        });
+        assert_eq!(
+            LumetriColorGrade::new(stage_b_order, WS),
+            Err(LumetriColorError::NonFinite { parameter: "look_intensity" })
+        );
+        let stage_b_order_late = parameters_with(|p| {
+            p.creative_sharpen = f32::INFINITY;
+            p.creative_saturation = -1.0;
+        });
+        assert_eq!(
+            LumetriColorGrade::new(stage_b_order_late, WS),
+            Err(LumetriColorError::NonFinite { parameter: "creative_sharpen" })
+        );
+        let stage_b_endpoint = parameters_with(|endpoint| {
+            endpoint.look = LumetriColorLook::TealOrange;
+            endpoint.look_intensity = LUMETRI_COLOR_MAX_LOOK_INTENSITY;
+            endpoint.faded_film = LUMETRI_COLOR_MAX_FADED_FILM;
+            endpoint.creative_sharpen = LUMETRI_COLOR_MIN_CREATIVE_SHARPEN;
+            endpoint.vibrance = LUMETRI_COLOR_MIN_VIBRANCE;
+            endpoint.creative_saturation = LUMETRI_COLOR_MAX_CREATIVE_SATURATION;
+            endpoint.tint_balance = LUMETRI_COLOR_MIN_TINT_BALANCE;
+        });
+        let endpoint_grade = LumetriColorGrade::new(stage_b_endpoint, WS)
+            .expect("all Stage B inclusive endpoints must validate");
+        assert_eq!(endpoint_grade.parameters().look_intensity, 200.0);
+        assert_eq!(endpoint_grade.parameters().faded_film, 150.0);
+        assert_eq!(endpoint_grade.parameters().creative_sharpen, -100.0);
+        assert_eq!(endpoint_grade.parameters().vibrance, -100.0);
+        assert_eq!(endpoint_grade.parameters().creative_saturation, 300.0);
+        assert_eq!(endpoint_grade.parameters().tint_balance, -150.0);
     }
 
     #[test]
@@ -1281,17 +2273,41 @@ mod tests {
     #[test]
     fn frame_helper_and_controlled_kernel_validate_extents_poll_checkpoints_and_match() {
         let active = LumetriColorGrade::new(active_parameters(), WS).expect("active grade");
+        let point_only = grade(|p| p.creative_sharpen = 0.0);
+        assert!(active.uses_spatial_sharpen());
+        assert!(!point_only.uses_spatial_sharpen());
         let pixels = vec![
             [0.8_f32, 0.2, 0.1, 1.0],
             [0.2, 0.4, 0.6, 0.0],
             [2.0, -0.1, 0.5, 0.25],
             [0.3, 0.1, 0.9, 0.5],
         ];
+        // A point-only grade (including every Stage A-only grade) still equals
+        // the per-pixel entry on a multi-pixel frame and allocates no scratch.
+        let mut point_frame = pixels.clone();
+        assert!(lumetri_color_frame_f32(&mut point_frame, 2, 2, &point_only));
+        for (source, actual) in pixels.iter().zip(point_frame.iter()) {
+            assert_eq!(bits4(*actual), bits4(point_only.apply_pixel(*source)));
+        }
+        // The spatial sharpen grade equals the controlled kernel and preserves
+        // every alpha bit. It does not equal the 1x1 per-pixel entry because
+        // its neighbours matter.
         let mut frame = pixels.clone();
         assert!(lumetri_color_frame_f32(&mut frame, 2, 2, &active));
+        let mut controlled_frame = pixels.clone();
+        apply_lumetri_color_rgba_f32_controlled(&mut controlled_frame, 2, 2, &active, &mut || {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("spatial controlled run");
+        assert_eq!(frame, controlled_frame);
         for (source, actual) in pixels.iter().zip(frame.iter()) {
-            assert_eq!(bits4(*actual), bits4(active.apply_pixel(*source)));
+            assert_eq!(actual[3].to_bits(), source[3].to_bits());
         }
+        assert_ne!(
+            bits4(frame[0]),
+            bits4(active.apply_pixel(pixels[0])),
+            "the 3x3 pass must use a multi-pixel neighbourhood on an eligible corner"
+        );
         let mut untouched = pixels.clone();
         let before = untouched.clone();
         assert!(!lumetri_color_frame_f32(&mut untouched, 0, 2, &active));
@@ -1305,10 +2321,24 @@ mod tests {
         ));
         assert_eq!(untouched, before);
 
-        // apply_frame is the one-row convenience wrapper.
+        // apply_frame is the one-row convenience wrapper: for a point-only
+        // grade it matches the 2x2 pixelwise result; for the spatial grade it
+        // runs the real 1-row 3x3 window (four columns, no vertical neighbours).
         let mut row = pixels.clone();
-        active.apply_frame(&mut row);
-        assert_eq!(row, frame);
+        point_only.apply_frame(&mut row);
+        assert_eq!(row, point_frame);
+        let mut spatial_row = pixels.clone();
+        active.apply_frame(&mut spatial_row);
+        let mut spatial_row_expected = pixels.clone();
+        apply_lumetri_color_rgba_f32_controlled(
+            &mut spatial_row_expected,
+            4,
+            1,
+            &active,
+            &mut || Ok::<(), std::convert::Infallible>(()),
+        )
+        .expect("1-row spatial controlled run");
+        assert_eq!(spatial_row, spatial_row_expected);
 
         let mut small = vec![[0.1_f32, 0.2, 0.3, 1.0]; 3];
         let mut infallible = || Ok::<(), std::convert::Infallible>(());
@@ -1351,7 +2381,8 @@ mod tests {
             "entry cancellation must happen before any write"
         );
 
-        // A chunk-boundary cancellation after the first 4096-pixel chunk.
+        // A chunk-boundary cancellation in the spatial path's scratch-fill
+        // pass: entry + first point chunk + cancelled second point chunk.
         let large = vec![[0.8_f32, 0.2, 0.1, 1.0]; 5_000];
         let mut cancelled = large.clone();
         let mut calls = 0usize;
@@ -1369,7 +2400,8 @@ mod tests {
             Err(LumetriColorExecutionError::Checkpoint("chunk cancel"))
         );
         assert_eq!(calls, 3);
-        // A non-cancelled run equals the frame helper and polls four times.
+        // A non-cancelled spatial run polls entry + two point chunks + two
+        // output chunks + final = six times and equals the frame helper.
         let mut controlled = large.clone();
         let mut calls = 0usize;
         apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &active, &mut || {
@@ -1377,10 +2409,40 @@ mod tests {
             Ok::<(), &'static str>(())
         })
         .expect("non-cancelled run");
-        assert_eq!(calls, 4, "entry + two 4096 chunks + final checkpoint");
+        assert_eq!(
+            calls, 6,
+            "spatial: entry + 2 scratch chunks + 2 output chunks + final"
+        );
         let mut helper = large.clone();
         assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &active));
         assert_eq!(controlled, helper);
+        // The point-only path keeps the Stage A cadence (four polls) and has no
+        // second spatial pass.
+        let mut point_controlled = large.clone();
+        let mut point_calls = 0usize;
+        apply_lumetri_color_rgba_f32_controlled(
+            &mut point_controlled,
+            100,
+            50,
+            &point_only,
+            &mut || {
+                point_calls += 1;
+                Ok::<(), &'static str>(())
+            },
+        )
+        .expect("point-only controlled run");
+        assert_eq!(
+            point_calls, 4,
+            "point-only: entry + two 4096 chunks + final"
+        );
+        let mut point_helper = large.clone();
+        assert!(lumetri_color_frame_f32(
+            &mut point_helper,
+            100,
+            50,
+            &point_only
+        ));
+        assert_eq!(point_controlled, point_helper);
     }
 
     #[test]
@@ -1408,12 +2470,16 @@ mod tests {
         let bytes = state_bytes(&base);
         assert_eq!(
             bytes.len(),
-            69,
-            "bool + 14 f32 words + 3 luminance words; no tag"
+            94,
+            "bool + look byte + 20 f32 words + 3 luminance words; no tag"
         );
         assert_eq!(
             bytes[0], 1,
             "Bool is one byte 1; the op writes tag 204 before this stream"
+        );
+        assert_eq!(
+            bytes[57], 1,
+            "Look WarmFilm is enum index 1 after the thirteen Stage A controls; the op writes tag 204 before this stream"
         );
         let mut op_hasher = Recording::default();
         EffectRenderOp::LumetriColor { grade: base }.hash_signature(&mut op_hasher);
@@ -1437,9 +2503,9 @@ mod tests {
             base.semantic_fingerprint()
         );
 
-        // Changing any one of the thirteen controls changes the hash state and
+        // Changing any one of the twenty controls changes the hash state and
         // the fingerprint (white_balance is exercised through RGB, alpha is not).
-        let variants: [fn(&mut LumetriColorParameters); 15] = [
+        let variants: [fn(&mut LumetriColorParameters); 22] = [
             |p| p.high_dynamic_range = false,
             |p| p.basic_hdr_white = 350.0,
             |p| p.white_balance[0] = 0.8,
@@ -1455,6 +2521,13 @@ mod tests {
             |p| p.whites = 25.0,
             |p| p.blacks = 0.0,
             |p| p.hdr_specular = 70.0,
+            |p| p.look = LumetriColorLook::TealOrange,
+            |p| p.look_intensity = 50.0,
+            |p| p.faded_film = 30.0,
+            |p| p.creative_sharpen = 60.0,
+            |p| p.vibrance = 10.0,
+            |p| p.creative_saturation = 90.0,
+            |p| p.tint_balance = 30.0,
         ];
         for mutate in variants {
             let mut parameters = base_parameters;
@@ -1471,6 +2544,39 @@ mod tests {
                 "control change must alter the fingerprint"
             );
         }
+        // Every one of the eight Look option keys yields a distinct hash stream
+        // and fingerprint against the others (not just against the base).
+        let mut look_streams = Vec::new();
+        let mut look_fingerprints = Vec::new();
+        for look in [
+            LumetriColorLook::None,
+            LumetriColorLook::WarmFilm,
+            LumetriColorLook::CoolFilm,
+            LumetriColorLook::FadedMatte,
+            LumetriColorLook::HighContrast,
+            LumetriColorLook::BleachBypass,
+            LumetriColorLook::Monochrome,
+            LumetriColorLook::TealOrange,
+        ] {
+            let mut parameters = base_parameters;
+            parameters.look = look;
+            let look_grade = LumetriColorGrade::new(parameters, WS).expect("valid look");
+            let stream = state_bytes(&look_grade);
+            let fingerprint = look_grade.semantic_fingerprint();
+            assert!(
+                !look_streams.contains(&stream),
+                "look {} must have a distinct hash stream",
+                look.key()
+            );
+            assert!(
+                !look_fingerprints.contains(&fingerprint),
+                "look {} must have a distinct fingerprint",
+                look.key()
+            );
+            look_streams.push(stream);
+            look_fingerprints.push(fingerprint);
+        }
+        assert_eq!(look_streams.len(), 8);
         assert_eq!(base.semantic_fingerprint().len(), 32);
         assert_eq!(base.semantic_fingerprint(), base.semantic_fingerprint());
 
@@ -1478,10 +2584,20 @@ mod tests {
         let positive = parameters_with(|p| {
             p.white_balance = [0.0; 4];
             p.temperature = 0.0;
+            p.look_intensity = 0.0;
+            p.creative_saturation = 0.0;
         });
         let mut negative = positive;
         negative.white_balance = [-0.0; 4];
         negative.temperature = -0.0;
+        negative.look_intensity = -0.0;
+        negative.faded_film = -0.0;
+        negative.creative_sharpen = -0.0;
+        negative.vibrance = -0.0;
+        negative.creative_saturation = -0.0;
+        negative.tint_balance = -0.0;
+        assert!(negative.look_intensity.is_sign_negative());
+        assert!(negative.tint_balance.is_sign_negative());
         let positive_grade = LumetriColorGrade::new(positive, WS).expect("positive zero");
         let negative_grade = LumetriColorGrade::new(negative, WS).expect("negative zero");
         assert_eq!(positive_grade, negative_grade);
@@ -1490,6 +2606,16 @@ mod tests {
             positive_grade.semantic_fingerprint(),
             negative_grade.semantic_fingerprint()
         );
+        for value in [
+            positive_grade.parameters().look_intensity,
+            positive_grade.parameters().faded_film,
+            positive_grade.parameters().creative_sharpen,
+            positive_grade.parameters().vibrance,
+            positive_grade.parameters().creative_saturation,
+            positive_grade.parameters().tint_balance,
+        ] {
+            assert_eq!(value.to_bits(), 0.0_f32.to_bits());
+        }
     }
 
     #[test]
@@ -1513,6 +2639,171 @@ mod tests {
         assert_eq!(
             authored_validation_reason(&EffectNode::with_defaults(EffectType::BasicCorrection)),
             None
+        );
+    }
+
+    #[test]
+    fn look_profile_table_pins_eight_clean_room_profiles_and_enum_keys() {
+        let expected = [
+            ("none", 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0),
+            ("warm_film", 0.10, 30.0, 6.0, 15.0, 8.0, 106.0, 10.0, 6.0),
+            ("cool_film", 0.05, -30.0, -4.0, 10.0, 0.0, 96.0, 8.0, -6.0),
+            ("faded_matte", -0.05, 8.0, 0.0, -22.0, -8.0, 84.0, 45.0, 0.0),
+            ("high_contrast", 0.0, 0.0, 0.0, 45.0, 6.0, 108.0, 0.0, 0.0),
+            ("bleach_bypass", 0.05, -4.0, 0.0, 32.0, -5.0, 38.0, 6.0, 0.0),
+            ("monochrome", 0.0, 0.0, 0.0, 15.0, 0.0, 0.0, 10.0, 0.0),
+            ("teal_orange", 0.0, 10.0, -6.0, 12.0, 12.0, 108.0, 6.0, -5.0),
+        ];
+        assert_eq!(LUMETRI_COLOR_LOOK_KEYS.len(), 8);
+        for (
+            index,
+            (key, exposure, temperature, tint, contrast, vibrance, saturation, faded, balance),
+        ) in expected.into_iter().enumerate()
+        {
+            let look = LumetriColorLook::from_key(key).expect("known look key");
+            assert_eq!(look.key(), key);
+            assert_eq!(look.index() as usize, index);
+            assert_eq!(LUMETRI_COLOR_LOOK_KEYS[index], key);
+            assert_eq!(
+                LumetriColorLook::from_key(LUMETRI_COLOR_LOOK_KEYS[index]),
+                Some(look)
+            );
+            let profile = look.profile();
+            assert_eq!(profile, LUMETRI_COLOR_LOOK_PROFILES[index], "{key}");
+            assert_eq!(profile.exposure, exposure, "{key} exposure");
+            assert_eq!(profile.temperature, temperature, "{key} temperature");
+            assert_eq!(profile.tint, tint, "{key} tint");
+            assert_eq!(profile.contrast, contrast, "{key} contrast");
+            assert_eq!(profile.vibrance, vibrance, "{key} vibrance");
+            assert_eq!(profile.saturation, saturation, "{key} saturation");
+            assert_eq!(profile.faded_film, faded, "{key} faded film");
+            assert_eq!(profile.tint_balance, balance, "{key} tint balance");
+        }
+        for unknown in ["", "none ", "WarmFilm", "adobe_noir", "SL", "fuji"] {
+            assert_eq!(
+                LumetriColorLook::from_key(unknown),
+                None,
+                "unknown look key {unknown:?} must fail closed"
+            );
+        }
+        assert_eq!(LumetriColorLook::default(), LumetriColorLook::None);
+        assert!(LumetriColorLook::None.profile().saturation == 100.0);
+        assert!(LumetriColorLook::None.profile().exposure == 0.0);
+        assert!(LumetriColorLook::None.profile().faded_film == 0.0);
+    }
+
+    #[test]
+    fn stage_b_spatial_sharpen_uses_eligible_in_bounds_window_and_restores_overflow() {
+        let sharpen_positive = grade(|p| p.creative_sharpen = 50.0);
+        let sharpen_negative = grade(|p| p.creative_sharpen = -50.0);
+        assert!(sharpen_positive.uses_spatial_sharpen());
+        assert!(!grade(|p| p.creative_sharpen = 0.0).uses_spatial_sharpen());
+
+        // 3x1 bright centre: equal-weight in-bounds window; positive sharpens
+        // (centre 0.8 -> 1.0, edges 0.2 -> 0.05), negative softens (centre 0.6).
+        let source = vec![
+            [0.2_f32, 0.2, 0.2, 1.0],
+            [0.8, 0.8, 0.8, 1.0],
+            [0.2, 0.2, 0.2, 1.0],
+        ];
+        let mut positive = source.clone();
+        assert!(lumetri_color_frame_f32(
+            &mut positive,
+            3,
+            1,
+            &sharpen_positive
+        ));
+        let centre_mean = (0.2_f32 + 0.8 + 0.2) / 3.0;
+        assert!((positive[1][0] - (0.8_f32 + 0.5 * (0.8 - centre_mean))).abs() <= 1.0e-6);
+        let edge_mean = (0.2_f32 + 0.8) / 2.0;
+        assert!((positive[0][0] - (0.2_f32 + 0.5 * (0.2 - edge_mean))).abs() <= 1.0e-6);
+        assert_eq!(positive[0][0], positive[2][0]);
+        assert!(
+            positive[1][0] > 0.8,
+            "positive sharpen raises the bright centre"
+        );
+        let mut negative = source.clone();
+        assert!(lumetri_color_frame_f32(
+            &mut negative,
+            3,
+            1,
+            &sharpen_negative
+        ));
+        assert!(
+            negative[1][0] < 0.8,
+            "negative sharpen lowers the bright centre"
+        );
+        for pixel in &negative {
+            assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+        }
+
+        // Neighbour eligibility: an ineligible bright right neighbour is not
+        // included in the mean; an isolated eligible centre falls back to its
+        // own value (mean == x), so sharpen is the identity there.
+        let mixed = vec![
+            [0.8_f32, 0.8, 0.8, 1.0],
+            [0.4, 0.4, 0.4, 1.0],
+            [0.8, 0.8, 0.8, 0.0],
+        ];
+        let mut eligible = mixed.clone();
+        assert!(lumetri_color_frame_f32(
+            &mut eligible,
+            3,
+            1,
+            &sharpen_positive
+        ));
+        // Centre mean = (0.8 + 0.4)/2, not (0.8 + 0.4 + 0.8)/3.
+        let expected = 0.4_f32 + 0.5 * (0.4 - (0.4_f32 + 0.8) / 2.0);
+        assert!((eligible[1][0] - expected).abs() <= 1.0e-6);
+        assert_eq!(bits4(eligible[2]), bits4(mixed[2]), "ineligible pixel bits");
+        assert!(
+            (eligible[1][0] - (0.4_f32 + 0.5 * (0.4 - (0.4_f32 + 0.8 + 0.8) / 3.0))).abs() > 1.0e-3,
+            "including the hidden neighbour would give a different mean"
+        );
+        let isolated = vec![
+            [0.8_f32, 0.2, 0.1, 0.0],
+            [0.4, 0.4, 0.4, 1.0],
+            [0.8, 0.2, 0.1, f32::NAN],
+        ];
+        let mut isolated_out = isolated.clone();
+        assert!(lumetri_color_frame_f32(
+            &mut isolated_out,
+            3,
+            1,
+            &sharpen_positive
+        ));
+        assert_eq!(bits4(isolated_out[1]), bits4(isolated[1]));
+        assert_eq!(bits4(isolated_out[0]), bits4(isolated[0]));
+        assert_eq!(bits4(isolated_out[2]), bits4(isolated[2]));
+
+        // A finite huge neighbour whose earlier look-extrapolation overflows
+        // contributes its original RGB (not an infinity/NaN) to the mean; the
+        // failed centre stays bit-exact original and other pixels stay finite.
+        let overflow_grade = grade(|p| {
+            p.look = LumetriColorLook::WarmFilm;
+            p.look_intensity = 200.0;
+            p.creative_sharpen = 50.0;
+        });
+        let huge = [3.0e38_f32, 2.0e38, 1.0e38];
+        let frame = vec![
+            [huge[0], huge[1], huge[2], 1.0],
+            [0.4, 0.4, 0.4, 1.0],
+            [0.3, 0.3, 0.3, 1.0],
+        ];
+        let mut overflow_out = frame.clone();
+        assert!(lumetri_color_frame_f32(
+            &mut overflow_out,
+            3,
+            1,
+            &overflow_grade
+        ));
+        assert_eq!(bits4(overflow_out[0]), bits4(frame[0]));
+        assert!(overflow_out[1].iter().all(|value| value.is_finite()));
+        assert!(overflow_out[2].iter().all(|value| value.is_finite()));
+        assert!(
+            overflow_out[1][0] < 0.0,
+            "the huge fallback neighbour must pull the sharpened centre negative: {:?}",
+            overflow_out[1]
         );
     }
 }

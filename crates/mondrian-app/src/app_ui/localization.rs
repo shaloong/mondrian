@@ -720,6 +720,7 @@ impl Localizer {
             || address.starts_with("builtin.grain.")
             || address.starts_with("builtin.qualifier.")
             || address.starts_with("builtin.color_wheel.")
+            || address.starts_with("builtin.lumetri_color.")
             || address.starts_with("mondrian.effect.circle_ellipse.")
             || address.starts_with("mondrian.effect.simple_wire_removal.")
             || address.starts_with("mondrian.effect.vegas.")
@@ -1127,6 +1128,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "油漆桶" => Some("parameter-group-paint-bucket"),
         "色彩压缩" => Some("parameter-group-color-compressor"),
         "基本校正" => Some("parameter-group-lumetri-basic"),
+        "创意" => Some("parameter-group-lumetri-creative"),
         _ => None,
     }
 }
@@ -4539,8 +4541,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5506,
-                "{locale} raw catalog ids after COL-01 Stage A"
+                5522,
+                "{locale} raw catalog ids after COL-01 Stage B"
             );
         }
     }
@@ -4662,8 +4664,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5506,
-                "{locale} raw catalog ids after COL-01 Stage A"
+                5522,
+                "{locale} raw catalog ids after COL-01 Stage B"
             );
             assert_eq!(
                 keys.iter()
@@ -5064,8 +5066,8 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
 }
 
 #[test]
-fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labels_in_both_locales()
-{
+fn col01_lumetri_color_localization_covers_title_groups_twenty_labels_and_look_options_in_both_locales(
+) {
     use std::collections::BTreeSet;
 
     let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -5077,8 +5079,8 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
         .expect("Lumetri Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        13,
-        "fresh Lumetri Color carries exactly the thirteen Stage A workbook controls"
+        20,
+        "fresh Lumetri Color carries exactly the twenty Stage A+B workbook controls"
     );
     assert_eq!(effect_type.key(), "builtin.lumetri_color");
     assert_eq!(effect_type.display_name(), "综合调色");
@@ -5099,8 +5101,8 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
     assert!(zh.requested.get_message("effect-lumetri-color").is_some());
     assert!(en.requested.get_message("effect-lumetri-color").is_some());
 
-    // The single new 基本校正 group maps to its FTL id and localizes in both
-    // locales. There is no 创意 / HSL 辅助 / 晕影 group in Stage A.
+    // The 基本校正 and 创意 groups map to their FTL ids and localize in both
+    // locales. There is no HSL 辅助 / 晕影 group yet.
     assert_eq!(
         builtin_parameter_group_message_id("基本校正"),
         Some("parameter-group-lumetri-basic")
@@ -5125,15 +5127,33 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
         ),
         "Basic Correction"
     );
-    for absent in ["创意", "HSL 辅助", "晕影"] {
+    assert_eq!(
+        builtin_parameter_group_message_id("创意"),
+        Some("parameter-group-lumetri-creative")
+    );
+    assert_eq!(zh.text("parameter-group-lumetri-creative"), "创意");
+    assert_eq!(en.text("parameter-group-lumetri-creative"), "Creative");
+    assert!(
+        pseudo.requested.get_message("parameter-group-lumetri-creative").is_some(),
+        "missing Pseudo Creative group heading"
+    );
+    assert_eq!(
+        zh.parameter_group_text("mondrian.effect.builtin.lumetri_color.look.label", "创意"),
+        "创意"
+    );
+    assert_eq!(
+        en.parameter_group_text("mondrian.effect.builtin.lumetri_color.look.label", "创意"),
+        "Creative"
+    );
+    for absent in ["HSL 辅助", "晕影"] {
         assert_eq!(
             builtin_parameter_group_message_id(absent),
             None,
-            "Stage B/C group {absent} must not be registered yet"
+            "Stage C group {absent} must not be registered yet"
         );
     }
 
-    // Thirteen workbook-order labels with the definition's message id, copy,
+    // Twenty workbook-order labels with the definition's message id, copy,
     // default and animation flag.
     let labels: [(
         &str,
@@ -5141,7 +5161,7 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 13] = [
+    ); 20] = [
         (
             "high_dynamic_range",
             "高动态范围",
@@ -5238,14 +5258,66 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
             mondrian_core::automation::PropertyValue::Float(0.0),
             true,
         ),
+        (
+            "look",
+            "Look",
+            "Look",
+            mondrian_core::automation::PropertyValue::Enum("none".to_owned()),
+            false,
+        ),
+        (
+            "look_intensity",
+            "创意·强度",
+            "Creative · Intensity",
+            mondrian_core::automation::PropertyValue::Float(100.0),
+            true,
+        ),
+        (
+            "faded_film",
+            "淡化胶片",
+            "Faded Film",
+            mondrian_core::automation::PropertyValue::Float(0.0),
+            true,
+        ),
+        (
+            "creative_sharpen",
+            "调整·锐化",
+            "Adjustments · Sharpen",
+            mondrian_core::automation::PropertyValue::Float(0.0),
+            true,
+        ),
+        (
+            "vibrance",
+            "自然饱和度",
+            "Vibrance",
+            mondrian_core::automation::PropertyValue::Float(0.0),
+            true,
+        ),
+        (
+            "creative_saturation",
+            "调整·饱和度",
+            "Adjustments · Saturation",
+            mondrian_core::automation::PropertyValue::Float(100.0),
+            true,
+        ),
+        (
+            "tint_balance",
+            "色调平衡",
+            "Tint Balance",
+            mondrian_core::automation::PropertyValue::Float(0.0),
+            true,
+        ),
     ];
-    assert_eq!(labels.len(), 13);
+    assert_eq!(labels.len(), 20);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
-        mondrian_effects::LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.to_vec()
+        mondrian_effects::LUMETRI_COLOR_PARAMETER_IDS.to_vec()
     );
     let mut label_keys = BTreeSet::new();
-    for (parameter, zh_label, en_label, default, animatable) in labels {
+    for (index, (parameter, zh_label, en_label, default, animatable)) in
+        labels.into_iter().enumerate()
+    {
+        let expected_group = if index < 13 { "基本校正" } else { "创意" };
         let address = format!("mondrian.effect.builtin.lumetri_color.{parameter}.label");
         assert_eq!(
             zh.parameter_text(&address, "missing"),
@@ -5273,8 +5345,8 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
             .expect("fresh Lumetri Color row");
         assert_eq!(
             row.descriptor.ui_metadata.group_name.as_deref(),
-            Some("基本校正"),
-            "{parameter} uses the new 基本校正 group"
+            Some(expected_group),
+            "{parameter} uses its workbook group"
         );
         assert_eq!(
             row.descriptor.schema.message_id, address,
@@ -5293,16 +5365,109 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 13, "thirteen new label ids");
+    assert_eq!(label_keys.len(), 20, "twenty label ids");
 
-    // Stage A has no option messages; Stage B/C are not present yet.
-    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+    // The eight clean-room Look options: stable key order, message ids, FTL
+    // copy and Pseudo coverage in both locales.
+    let look_row = effect
+        .properties
+        .property(&effect_type.property_path("look"))
+        .expect("fresh Look row");
+    let look_schema = &look_row.descriptor.schema;
+    assert_eq!(
+        look_schema.value_type,
+        mondrian_core::automation::PropertyValueType::Enum
+    );
+    assert_eq!(
+        look_schema.default_value,
+        mondrian_core::automation::PropertyValue::Enum("none".to_owned())
+    );
+    assert!(!look_schema.is_animatable, "look is static");
+    let look_keys = [
+        "none",
+        "warm_film",
+        "cool_film",
+        "faded_matte",
+        "high_contrast",
+        "bleach_bypass",
+        "monochrome",
+        "teal_orange",
+    ];
+    let look_zh = [
+        "无",
+        "暖调胶片",
+        "冷调胶片",
+        "褪色哑光",
+        "高对比",
+        "漂白旁路",
+        "单色",
+        "青橙",
+    ];
+    let look_en = [
+        "None",
+        "Warm Film",
+        "Cool Film",
+        "Faded Matte",
+        "High Contrast",
+        "Bleach Bypass",
+        "Monochrome",
+        "Teal & Orange",
+    ];
+    assert_eq!(
+        look_schema
+            .enum_options
+            .iter()
+            .map(|option| option.key.as_str())
+            .collect::<Vec<_>>(),
+        look_keys.to_vec(),
+        "look keys in menu order"
+    );
+    assert_eq!(
+        look_schema.enum_options.len(),
+        8,
+        "eight clean-room look options"
+    );
+    let mut option_keys = BTreeSet::new();
+    for ((option, zh_label), en_label) in look_schema.enum_options.iter().zip(look_zh).zip(look_en)
+    {
+        let address = format!("builtin.lumetri_color.look.{}", option.key);
+        assert_eq!(option.message_id, address, "look option message id");
+        assert_eq!(option.display_name, zh_label, "{address} display name");
+        assert_eq!(
+            zh.parameter_text(&option.message_id, "missing"),
+            zh_label,
+            "{address} zh"
+        );
+        assert_eq!(
+            en.parameter_text(&option.message_id, "missing"),
+            en_label,
+            "{address} en"
+        );
+        let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
         assert!(
-            !catalog.contains("parameter-builtin-lumetri-color-"),
-            "{locale} must not carry Stage A option copy (none exists)"
+            message.starts_with("parameter-builtin-lumetri-color-look-"),
+            "unexpected look option message id {message}"
+        );
+        assert!(
+            pseudo.requested.get_message(&message).is_some(),
+            "missing Pseudo {message}"
+        );
+        option_keys.insert(message);
+    }
+    assert_eq!(option_keys.len(), 8, "eight look option message ids");
+
+    // No Stage C option or group copy, no short Lumetri alias, no stale legacy
+    // look-message family beyond the eight clean-room keys.
+    for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+        let look_id_count = catalog
+            .lines()
+            .filter(|line| line.starts_with("parameter-builtin-lumetri-color-look-"))
+            .count();
+        assert_eq!(
+            look_id_count, 8,
+            "{locale} must carry exactly eight look option ids"
         );
         for forbidden in [
-            "parameter-group-lumetri-creative",
             "parameter-group-lumetri-hsl",
             "parameter-group-lumetri-vignette",
             "effect-lumetri",
@@ -5312,15 +5477,31 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
                 "{locale} must not carry future/alias copy {forbidden}"
             );
         }
+        for forbidden_prefix in [
+            "parameter-builtin-lumetri-color-hsl-",
+            "parameter-builtin-lumetri-color-vignette-",
+        ] {
+            assert!(
+                !catalog.lines().any(|line| line.starts_with(forbidden_prefix)),
+                "{locale} must not carry Stage C option copy {forbidden_prefix}"
+            );
+        }
     }
 
-    // Both catalogs carry the 15 new COL-01 keys (title + group + 13 labels),
+    // Both catalogs carry the 31 COL-01 Stage A+B keys (title + 2 groups + 20
+    // labels + 8 look options),
     // keep earlier copy untouched, are LF-only/BOM-free with identical key sets
     // and a single final LF.
     let mut new_keys = label_keys;
+    new_keys.extend(option_keys);
     new_keys.insert("effect-lumetri-color".to_owned());
     new_keys.insert("parameter-group-lumetri-basic".to_owned());
-    assert_eq!(new_keys.len(), 15, "title + group + 13 labels");
+    new_keys.insert("parameter-group-lumetri-creative".to_owned());
+    assert_eq!(
+        new_keys.len(),
+        31,
+        "title + 2 groups + 20 labels + 8 options"
+    );
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
@@ -5344,8 +5525,8 @@ fn col01_lumetri_color_localization_covers_title_group_and_thirteen_stage_a_labe
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5506,
-            "{locale} raw catalog ids after COL-01 Stage A"
+            5522,
+            "{locale} raw catalog ids after COL-01 Stage B"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
@@ -5936,8 +6117,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5506,
-            "{locale} raw catalog ids after COL-01 Stage A"
+            5522,
+            "{locale} raw catalog ids after COL-01 Stage B"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");

@@ -2906,11 +2906,11 @@ impl EffectRenderOp {
                 grade.hash_state(state);
             }
             EffectRenderOp::LumetriColor { grade } => {
-                // COL-01 Stage A takes hash tag 204, the next free pair after
-                // COL-09's 203. The tag byte is followed by the thirteen
-                // canonical Stage A controls in schema order (Bool, Float and
-                // Color RGB bits) and the three working-space luminance
-                // coefficients; derived values are not hashed.
+                // COL-01 Stage A+B takes hash tag 204, the next free pair after
+                // COL-09's 203. The tag byte is followed by the twenty
+                // canonical controls in schema order (Bool byte, Look byte,
+                // Float and Color RGB bits) and the three working-space
+                // luminance coefficients; derived values are not hashed.
                 204u8.hash(state);
                 grade.hash_state(state);
             }
@@ -6702,13 +6702,14 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             );
         }
         EffectType::LumetriColor => {
-            // COL-01 Stage A: a new effect with one current schema and no
-            // legacy, inert or placeholder rows. Thirteen workbook controls in
-            // workbook order under the new 基本校正 group: one non-animatable
-            // HDR Bool, eleven animatable Floats, and one animatable Color
-            // reference sample. Stage B (Creative) and Stage C (HSL Secondary
-            // + Vignette) remain future stages; the fourteen excluded workbook
-            // rows never enter this schema.
+            // COL-01 Stage A+B: a new effect with one current schema and no
+            // legacy, inert or placeholder rows. Twenty workbook controls in
+            // workbook order: thirteen Stage A Basic Correction/HDR rows under
+            // 基本校正, then seven Stage B Creative rows under 创意 (one
+            // non-animatable Look Enum, six animatable Floats, and the animatable
+            // look_intensity). Stage C (HSL Secondary + Vignette) remains a
+            // future stage; the fourteen excluded workbook rows never enter
+            // this schema.
             const GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_BASIC;
             let defaults = crate::LumetriColorParameters::documented_defaults();
             define_builtin_property(
@@ -6836,6 +6837,115 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     &effect_type,
                     parameter,
                     GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(f64::from(minimum)),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
+            const CREATIVE_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_CREATIVE;
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "look",
+                CREATIVE_GROUP,
+                "Look",
+                "none",
+                vec![
+                    ParameterEnumOption::new("none", "无", "builtin.lumetri_color.look.none"),
+                    ParameterEnumOption::new(
+                        "warm_film",
+                        "暖调胶片",
+                        "builtin.lumetri_color.look.warm_film",
+                    ),
+                    ParameterEnumOption::new(
+                        "cool_film",
+                        "冷调胶片",
+                        "builtin.lumetri_color.look.cool_film",
+                    ),
+                    ParameterEnumOption::new(
+                        "faded_matte",
+                        "褪色哑光",
+                        "builtin.lumetri_color.look.faded_matte",
+                    ),
+                    ParameterEnumOption::new(
+                        "high_contrast",
+                        "高对比",
+                        "builtin.lumetri_color.look.high_contrast",
+                    ),
+                    ParameterEnumOption::new(
+                        "bleach_bypass",
+                        "漂白旁路",
+                        "builtin.lumetri_color.look.bleach_bypass",
+                    ),
+                    ParameterEnumOption::new(
+                        "monochrome",
+                        "单色",
+                        "builtin.lumetri_color.look.monochrome",
+                    ),
+                    ParameterEnumOption::new(
+                        "teal_orange",
+                        "青橙",
+                        "builtin.lumetri_color.look.teal_orange",
+                    ),
+                ],
+            );
+            for (parameter, label, default, minimum, maximum, step) in [
+                (
+                    "look_intensity",
+                    "创意·强度",
+                    defaults.look_intensity,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_LOOK_INTENSITY,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_LOOK_INTENSITY,
+                    0.1,
+                ),
+                (
+                    "faded_film",
+                    "淡化胶片",
+                    defaults.faded_film,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_FADED_FILM,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_FADED_FILM,
+                    0.1,
+                ),
+                (
+                    "creative_sharpen",
+                    "调整·锐化",
+                    defaults.creative_sharpen,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+                    0.1,
+                ),
+                (
+                    "vibrance",
+                    "自然饱和度",
+                    defaults.vibrance,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_VIBRANCE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_VIBRANCE,
+                    0.1,
+                ),
+                (
+                    "creative_saturation",
+                    "调整·饱和度",
+                    defaults.creative_saturation,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SATURATION,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SATURATION,
+                    0.1,
+                ),
+                (
+                    "tint_balance",
+                    "色调平衡",
+                    defaults.tint_balance,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TINT_BALANCE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TINT_BALANCE,
+                    0.1,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    CREATIVE_GROUP,
                     label,
                     PropertyValue::Float(default),
                     Some(f64::from(minimum)),
@@ -23671,7 +23781,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         // are plain numbers and the Bool/Color rows carry no unit.
         (EffectType::LumetriColor, "basic_hdr_white") => ParameterUnit::Nits,
         (EffectType::LumetriColor, "exposure") => ParameterUnit::Stops,
-        (EffectType::LumetriColor, "basic_saturation") => ParameterUnit::Percent,
+        (
+            EffectType::LumetriColor,
+            "basic_saturation" | "look_intensity" | "creative_saturation",
+        ) => ParameterUnit::Percent,
         (EffectType::LumetriColor, _) => ParameterUnit::Unitless,
         _ => ParameterUnit::Unitless,
     }
@@ -26036,9 +26149,10 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
-            // COL-01 Stage A: the exact identity emits no op. Every active
-            // Stage A grade is one CPU Float32 FullFrame point op; there is no
-            // legacy dialect, fallback, GPU lowering or spatial pass.
+            // COL-01 Stage A+B: the exact identity emits no op. Every active
+            // grade is one CPU Float32 FullFrame op (Stage B's creative sharpen
+            // runs inside that op as a 3x3 eligible-neighbour pass); there is no
+            // legacy dialect, fallback or GPU lowering.
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::LumetriColor { grade });
             }

@@ -1946,6 +1946,73 @@ pub(crate) fn validate_effect_schema_in_project(
         }
         return Ok(());
     }
+    if effect.effect_type == crate::EffectType::LumetriColor {
+        // COL-01 Lumetri Color accepts exactly two stored prefixes: the 13-key
+        // Stage A bag (Stage B tail neutral, never back-filled) or the complete
+        // 20-key Stage A+B bag. `lumetri_color_dialect` names missing Stage B
+        // keys for 14..=19 partial bags, unexpected/stale keys and duplicates.
+        let dialect = crate::lumetri_color::lumetri_color_dialect(effect).map_err(|reason| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            }
+        })?;
+        let accepted: &[&str] = match dialect {
+            crate::lumetri_color::LumetriColorDialect::StageA => {
+                &crate::lumetri_color::LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
+            }
+            crate::lumetri_color::LumetriColorDialect::StageB => {
+                &crate::lumetri_color::LUMETRI_COLOR_PARAMETER_IDS
+            }
+        };
+        for parameter in accepted {
+            let parameter_id = effect
+                .effect_type
+                .parameter_id(parameter)
+                .expect("builtin Lumetri Color parameter identity");
+            let Some(actual_schema) = actual.get(&parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("missing parameter schema `{parameter_id}`"),
+                });
+            };
+            let Some(expected_schema) = expected.get(&parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "bound definition has no schema for parameter `{parameter_id}`"
+                    ),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "parameter schema `{parameter_id}` differs from the bound definition"
+                    ),
+                });
+            }
+        }
+        // Typed value validation shares the exact reader the builder and the
+        // direct grade entry use; Color channels, the Look option and inert
+        // controls all fail closed. Valid Stage A and Stage A+B bags pass
+        // unchanged.
+        crate::lumetri_color::lumetri_color_grade_from_node(
+            effect,
+            mondrian_core::TimelineTime::ZERO,
+            WorkingColorSpace::LinearRec709,
+        )
+        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: error.to_string(),
+        })?;
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         // Name what is missing or unexpected so a partial or extended bag is
         // actionable and reports the failing parameter, not just a count.
@@ -1988,23 +2055,6 @@ pub(crate) fn validate_effect_schema_in_project(
                 ),
             });
         }
-    }
-    // COL-01 Lumetri Color validates its typed values through the same
-    // definition-stable reader the builder uses. The generic checks above
-    // prove the exact 13-key Stage A bag and descriptor identity; Color
-    // channels carry no numeric contract in the bag, and inert controls must
-    // still fail closed. Valid Stage A bags pass unchanged.
-    if effect.effect_type == crate::EffectType::LumetriColor {
-        crate::lumetri_color::lumetri_color_grade_from_node(
-            effect,
-            mondrian_core::TimelineTime::ZERO,
-            WorkingColorSpace::LinearRec709,
-        )
-        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-            effect_key: effect.effect_type.key(),
-            effect_id: effect.id,
-            reason: error.to_string(),
-        })?;
     }
     Ok(())
 }

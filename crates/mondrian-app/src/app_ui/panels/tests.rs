@@ -18787,7 +18787,7 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
 }
 
 #[test]
-fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action() {
+fn inspector_exposes_lumetri_color_twenty_rows_one_enum_one_picker_and_add_node_action() {
     use mondrian_timeline::GradeScope;
 
     let mut state = AppState::new();
@@ -18811,41 +18811,78 @@ fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action(
     assert_eq!(models.inspector.effects.len(), 1);
     let effect = &models.inspector.effects[0];
     assert_eq!(effect.label, "综合调色");
+    let fresh_labels = [
+        "高动态范围",
+        "基本校正·HDR 白色",
+        "白平衡",
+        "颜色·色温",
+        "颜色·色调",
+        "颜色·饱和度",
+        "曝光度",
+        "亮度·对比度",
+        "高光",
+        "阴影",
+        "白色",
+        "黑色",
+        "HDR 高光",
+        "Look",
+        "创意·强度",
+        "淡化胶片",
+        "调整·锐化",
+        "自然饱和度",
+        "调整·饱和度",
+        "色调平衡",
+    ];
     assert_eq!(
         effect
             .properties
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        [
-            "高动态范围",
-            "基本校正·HDR 白色",
-            "白平衡",
-            "颜色·色温",
-            "颜色·色调",
-            "颜色·饱和度",
-            "曝光度",
-            "亮度·对比度",
-            "高光",
-            "阴影",
-            "白色",
-            "黑色",
-            "HDR 高光",
-        ],
-        "fresh Lumetri Color shows exactly the thirteen Stage A workbook rows in order"
+        fresh_labels,
+        "fresh Lumetri Color shows exactly the twenty Stage A+B workbook rows in order"
     );
-    assert!(effect
-        .properties
-        .iter()
-        .all(|property| property.group_label.as_deref() == Some("基本校正")));
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.group_label.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("基本校正"),
+            Some("创意"),
+            Some("创意"),
+            Some("创意"),
+            Some("创意"),
+            Some("创意"),
+            Some("创意"),
+            Some("创意"),
+        ],
+        "13 Basic Correction rows then 7 Creative rows"
+    );
     assert_eq!(
         effect
             .properties
             .iter()
             .map(|property| property.is_animatable)
             .collect::<Vec<_>>(),
-        [false, true, true, true, true, true, true, true, true, true, true, true, true],
-        "the HDR switch is non-animatable; the eleven Floats and the Color row are animatable"
+        [
+            false, true, true, true, true, true, true, true, true, true, true, true, true, false,
+            true, true, true, true, true, true,
+        ],
+        "the HDR switch and Look Enum are non-animatable; the 17 Floats and Color row are animatable"
     );
     assert_eq!(
         effect
@@ -18872,12 +18909,40 @@ fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action(
             PropertyValue::Float(0.0),
             PropertyValue::Float(0.0),
             PropertyValue::Float(0.0),
+            PropertyValue::Enum("none".to_owned()),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(0.0),
         ],
         "workbook defaults in schema order"
     );
+    let look_property = &effect.properties[13];
+    assert_eq!(look_property.label, "Look");
+    assert_eq!(look_property.schema.value_type, PropertyValueType::Enum);
+    assert_eq!(
+        look_property.enum_labels,
+        std::collections::BTreeMap::from([
+            ("none".to_owned(), "无".to_owned()),
+            ("warm_film".to_owned(), "暖调胶片".to_owned()),
+            ("cool_film".to_owned(), "冷调胶片".to_owned()),
+            ("faded_matte".to_owned(), "褪色哑光".to_owned()),
+            ("high_contrast".to_owned(), "高对比".to_owned()),
+            ("bleach_bypass".to_owned(), "漂白旁路".to_owned()),
+            ("monochrome".to_owned(), "单色".to_owned()),
+            ("teal_orange".to_owned(), "青橙".to_owned()),
+        ]),
+        "the Look Enum localizes all eight clean-room option labels"
+    );
     assert!(
-        effect.properties.iter().all(|property| property.enum_labels.is_empty()),
-        "Stage A has no enum menus or option labels"
+        effect
+            .properties
+            .iter()
+            .enumerate()
+            .all(|(index, property)| index == 13 || property.enum_labels.is_empty()),
+        "the Look menu is the only enum row; no Stage C or legacy menus exist"
     );
     let color_rows: Vec<_> = effect
         .properties
@@ -18907,23 +18972,18 @@ fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action(
                 | "自定义图层"
                 | "旧版色调和饱和度"
                 | "自动颜色激活..."
-                | "创意"
                 | "HSL 辅助"
                 | "晕影"
                 | "亮度"
         )),
-        "excluded, future-stage and absent Brightness rows must not appear"
+        "excluded, future Stage C and absent Brightness rows must not appear"
     );
     for parameter in [
-        "look",
-        "look_intensity",
-        "faded_film",
-        "creative_sharpen",
-        "vibrance",
-        "creative_saturation",
-        "tint_balance",
         "hsl_show_mask",
+        "hsl_set_color",
+        "hsl_denoise",
         "vignette_amount",
+        "vignette_feather",
     ] {
         assert!(
             !effect.properties.iter().any(|property| property
@@ -18931,7 +18991,7 @@ fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action(
                 .parameter_id
                 .as_str()
                 .ends_with(&format!(".{parameter}"))),
-            "future Stage B/C row {parameter} must not be shown"
+            "future Stage C row {parameter} must not be shown"
         );
     }
 
@@ -18964,6 +19024,32 @@ fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action(
             b: 192.0 / 255.0,
             a: 1.0,
         })
+    );
+
+    // The Look Enum round-trips through the same typed Inspector property
+    // action and undo.
+    let look_picker = &undone.inspector.effects[0].properties[13];
+    assert_eq!(look_picker.value, PropertyValue::Enum("none".to_owned()));
+    let look_action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        look_picker.address.clone(),
+        PropertyValue::Enum("teal_orange".to_owned()),
+    )
+    .expect("typed Look Enum edit action");
+    state.dispatch_action(look_action).expect("edit Look enum");
+    let after_look = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after_look.inspector.effects[0].properties[13].value,
+        PropertyValue::Enum("teal_orange".to_owned())
+    );
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo Look enum edit");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[13].value,
+        PropertyValue::Enum("none".to_owned())
     );
 
     // The shared widget layer renders the lone Color row with one ColorPicker
@@ -19022,4 +19108,189 @@ fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action(
         1,
         "one add-node action for the new effect"
     );
+
+    // Saved 13-key Stage A bag (older project): Inspector shows exactly the
+    // stored Basic Correction rows and synthesizes no Creative rows/menus.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
+            .expect("fresh Lumetri Color")
+            .properties;
+        for parameter in mondrian_effects::LUMETRI_COLOR_STAGE_B_PARAMETER_IDS {
+            assert!(
+                properties
+                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .is_some(),
+                "remove stored Stage B row {parameter}"
+            );
+        }
+        assert_eq!(properties.iter().count(), 13);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        assert_eq!(
+            mondrian_effects::lumetri_color_dialect(stored),
+            Ok(mondrian_effects::LumetriColorDialect::StageA)
+        );
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(
+            effect.properties.len(),
+            13,
+            "Stage A bag shows only its 13 stored rows"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels[..13].to_vec()
+        );
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.group_label.as_deref() == Some("基本校正")));
+        assert!(
+            effect.properties.iter().all(|property| property.enum_labels.is_empty()),
+            "Stage A stored-only rows synthesize no Look menu"
+        );
+        assert!(effect.properties.iter().all(|property| property.label != "Look"));
+    }
+
+    // A stale pre-design legacy key (输入 LUT is one of the 14 excluded rows)
+    // never gains a legacy editor and never synthesizes Stage B rows: Inspector
+    // shows only the 14 stored rows and the dialect gate classifies it as a
+    // malformed/non-canonical bag.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
+            .expect("fresh Lumetri Color")
+            .properties;
+        for parameter in mondrian_effects::LUMETRI_COLOR_STAGE_B_PARAMETER_IDS {
+            assert!(
+                properties
+                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .is_some(),
+                "remove stored Stage B row {parameter}"
+            );
+        }
+        let stale = mondrian_core::automation::PropertyDescriptor::new(
+            EffectType::LumetriColor.property_path("input_lut"),
+            "输入 LUT",
+            PropertyValue::Float(0.0),
+        );
+        properties.upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(stale));
+        assert_eq!(properties.iter().count(), 14);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        let dialect = mondrian_effects::lumetri_color_dialect(stored);
+        assert!(
+            dialect.is_err(),
+            "stale excluded key must fail the dialect gate"
+        );
+        let reason = dialect.expect_err("stale bag diagnostic");
+        assert!(reason.contains("input_lut"), "{reason}");
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.properties.len(), 14);
+        let mut expected_stale_labels = fresh_labels[..13].to_vec();
+        expected_stale_labels.push("输入 LUT");
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            expected_stale_labels
+        );
+        assert!(
+            effect
+                .properties
+                .iter()
+                .all(|property| property.group_label.as_deref() != Some("创意")),
+            "stale bag synthesizes no Creative group rows"
+        );
+        assert!(effect.properties.iter().all(|property| property.enum_labels.is_empty()));
+        assert!(effect.properties.iter().all(|property| property.label != "Look"));
+    }
+
+    // Malformed 14-key partial Stage B bag (Stage A + Look only): Inspector
+    // shows only the 14 stored rows in workbook order, localizes the stored
+    // Look menu, and never synthesizes the six missing Creative controls.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
+            .expect("fresh Lumetri Color")
+            .properties;
+        for parameter in &mondrian_effects::LUMETRI_COLOR_PARAMETER_IDS[14..] {
+            assert!(
+                properties
+                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .is_some(),
+                "remove stored Stage B row {parameter}"
+            );
+        }
+        assert_eq!(properties.iter().count(), 14);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        let reason = mondrian_effects::lumetri_color_dialect(stored)
+            .expect_err("14-key partial bag must fail the dialect gate");
+        assert!(reason.contains("look_intensity"), "{reason}");
+        assert!(reason.contains("Stage-B"), "{reason}");
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(
+            effect.properties.len(),
+            14,
+            "malformed partial shows stored rows only"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels[..14].to_vec()
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            {
+                let mut groups = vec![Some("基本校正"); 13];
+                groups.push(Some("创意"));
+                groups
+            }
+        );
+        assert_eq!(
+            effect.properties[13].enum_labels,
+            std::collections::BTreeMap::from([
+                ("none".to_owned(), "无".to_owned()),
+                ("warm_film".to_owned(), "暖调胶片".to_owned()),
+                ("cool_film".to_owned(), "冷调胶片".to_owned()),
+                ("faded_matte".to_owned(), "褪色哑光".to_owned()),
+                ("high_contrast".to_owned(), "高对比".to_owned()),
+                ("bleach_bypass".to_owned(), "漂白旁路".to_owned()),
+                ("monochrome".to_owned(), "单色".to_owned()),
+                ("teal_orange".to_owned(), "青橙".to_owned()),
+            ])
+        );
+        for missing in &fresh_labels[14..] {
+            assert!(
+                effect.properties.iter().all(|property| property.label.as_str() != *missing),
+                "malformed partial must not synthesize missing row {missing}"
+            );
+        }
+    }
 }

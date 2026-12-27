@@ -1681,9 +1681,10 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // Stage B secondary pass (8 bytes/pixel) and conservatively charges one
         // RGBA-f32 scratch frame (16 bytes/pixel). Stage A allocates none.
         EffectRenderOp::ThreeWayColor { .. } => 1,
-        // COL-01 reserves up to two RGBA-f32 frame equivalents for the future
-        // spatial Stage B/C passes (sharpen, mask refine, box blur). Stage A
-        // is a scalar per-pixel pipeline and allocates none of that budget.
+        // COL-01 reserves up to two RGBA-f32 frame equivalents for its spatial
+        // Stage B sharpen and future Stage C passes (mask refine, box blur).
+        // Point-only Stage A/B grades allocate none; creative sharpen allocates
+        // one RGBA-f32 equivalent, within this declared ceiling.
         EffectRenderOp::LumetriColor { .. } => 2,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
