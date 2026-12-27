@@ -364,6 +364,8 @@ pub enum EffectType {
     ColorCompressor,
     /// Clean-room Gamut Mapping: decode, tone map, gamut map, OOTF and encode.
     GamutMapping,
+    /// Clean-room Lumetri Color Stage A: Basic Correction + HDR scalar domain.
+    LumetriColor,
 }
 
 impl EffectType {
@@ -521,6 +523,7 @@ impl EffectType {
             Self::SimpleWireRemoval => "builtin.simple_wire_removal".to_string(),
             Self::ColorCompressor => "builtin.color_compressor".to_string(),
             Self::GamutMapping => "builtin.gamut_mapping".to_string(),
+            Self::LumetriColor => "builtin.lumetri_color".to_string(),
             Self::VrRotateSphere => "builtin.vr_rotate_sphere".to_string(),
             Self::VrSphereToPlane => "builtin.vr_sphere_to_plane".to_string(),
             Self::VrProject2D => "builtin.vr_project_2d".to_string(),
@@ -717,6 +720,7 @@ impl EffectType {
             "builtin.simple_wire_removal" => Self::SimpleWireRemoval,
             "builtin.color_compressor" => Self::ColorCompressor,
             "builtin.gamut_mapping" => Self::GamutMapping,
+            "builtin.lumetri_color" => Self::LumetriColor,
             "builtin.vr_rotate_sphere" => Self::VrRotateSphere,
             "builtin.vr_sphere_to_plane" => Self::VrSphereToPlane,
             "builtin.vr_project_2d" => Self::VrProject2D,
@@ -913,6 +917,7 @@ impl EffectType {
             Self::SimpleWireRemoval => "简易祛线",
             Self::ColorCompressor => "色彩压缩",
             Self::GamutMapping => "色域映射",
+            Self::LumetriColor => "综合调色",
             Self::VrRotateSphere => "VR 旋转球面",
             Self::VrSphereToPlane => "VR 球面到平面",
             Self::VrProject2D => "VR 平面到球面",
@@ -1087,6 +1092,7 @@ impl EffectType {
             Self::SimpleWireRemoval => vec!["抠像"],
             Self::ColorCompressor => vec!["颜色", "调色"],
             Self::GamutMapping => vec!["颜色", "调色"],
+            Self::LumetriColor => vec!["颜色", "调色"],
             Self::Median => vec!["颜色", "模糊与锐化"],
             Self::SelectiveColor => vec!["颜色", "调色"],
             Self::RoughenEdges => vec!["风格化"],
@@ -1301,6 +1307,7 @@ impl EffectType {
             Self::SimpleWireRemoval => "simple_wire_removal".to_string(),
             Self::ColorCompressor => "color_compressor".to_string(),
             Self::GamutMapping => "gamut_mapping".to_string(),
+            Self::LumetriColor => "lumetri_color".to_string(),
             Self::VrRotateSphere => "vr_rotate_sphere".to_string(),
             Self::VrSphereToPlane => "vr_sphere_to_plane".to_string(),
             Self::VrProject2D => "vr_project_2d".to_string(),
@@ -1869,6 +1876,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::SimpleWireRemoval => Ok(()),
             Self::ColorCompressor => Ok(()),
             Self::GamutMapping => Ok(()),
+            Self::LumetriColor => Ok(()),
             Self::VrRotateSphere => Ok(()),
             Self::VrSphereToPlane => Ok(()),
             Self::VrProject2D => Ok(()),

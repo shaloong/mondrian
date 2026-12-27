@@ -571,8 +571,8 @@ fn b01_schema_counts_tags_cost_scratch_requirements_and_single_frame_refusals() 
         .filter(|effect| !matches!(effect, EffectType::External(_)))
         .count();
     assert_eq!(
-        builtins, 190,
-        "COL-14 Stage B adds no EffectType; CMT-07 adds the 190th"
+        builtins, 191,
+        "COL-14 Stage B adds no EffectType; CMT-07 adds the 190th; COL-01 the 191st"
     );
     let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
     assert_eq!(fresh.properties.iter().count(), 17);

@@ -3042,6 +3042,9 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         // KEY-14's 202. It adds no fused point kind and no spatial pass; legacy
         // `Primaries` keeps its shape tag 12 and GPU lowering.
         EffectRenderOp::ThreeWayColor { .. } => 203,
+        // COL-01 Lumetri Color Stage A takes the next free shape tag after
+        // COL-09's 203. It adds no fused point kind and no spatial pass.
+        EffectRenderOp::LumetriColor { .. } => 204,
         EffectRenderOp::Grain { .. } => 6,
         EffectRenderOp::TemporalFrameBlend { .. } => 7,
         EffectRenderOp::Lut3D { .. } => 8,
@@ -5929,6 +5932,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ColorCompressor { .. }
             | crate::EffectRenderOp::GamutMapping { .. }
             | crate::EffectRenderOp::ThreeWayColor { .. }
+            | crate::EffectRenderOp::LumetriColor { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }
             | crate::EffectRenderOp::HueSaturation { .. }

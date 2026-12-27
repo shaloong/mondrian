@@ -1894,6 +1894,20 @@ pub enum EffectRenderOp {
         /// compilation fails closed when a reachable Custom node is unbound.
         processor: Option<CustomEffectProcessorBinding>,
     },
+    /// COL-01 Lumetri Color Stage A: a validated clean-room CPU Float32
+    /// Basic Correction + HDR scalar-domain grade on straight working RGB.
+    ///
+    /// This is a new effect (`builtin.lumetri_color`) with no legacy op or
+    /// dialect, no GPU lowering, no point kind and no spatial pass. It takes
+    /// hash/shape tag 204 (next free 205), cost 12, the reserved upper bound of
+    /// two RGBA-f32 scratch frames for the future spatial stages, and
+    /// CPU_F32-only, FullFrame, GeneralDag, deterministic CURRENT_FRAME
+    /// requirements.
+    LumetriColor {
+        /// Validated thirteen-control Stage A grade compiled for one working
+        /// colour space.
+        grade: crate::LumetriColorGrade,
+    },
 }
 
 impl std::fmt::Debug for EffectRenderOp {
@@ -1956,6 +1970,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::GamutMapping { grade } => {
                 formatter.debug_struct("GamutMapping").field("grade", grade).finish()
+            }
+            Self::LumetriColor { grade } => {
+                formatter.debug_struct("LumetriColor").field("grade", grade).finish()
             }
             Self::ColorCurves { curves } => {
                 formatter.debug_struct("ColorCurves").field("curves", curves).finish()
@@ -2886,6 +2903,15 @@ impl EffectRenderOp {
                 // canonical control values in schema order and the working
                 // space; derived coefficients and matrices are not hashed.
                 201u8.hash(state);
+                grade.hash_state(state);
+            }
+            EffectRenderOp::LumetriColor { grade } => {
+                // COL-01 Stage A takes hash tag 204, the next free pair after
+                // COL-09's 203. The tag byte is followed by the thirteen
+                // canonical Stage A controls in schema order (Bool, Float and
+                // Color RGB bits) and the three working-space luminance
+                // coefficients; derived values are not hashed.
+                204u8.hash(state);
                 grade.hash_state(state);
             }
             EffectRenderOp::ColorCurves { curves } => {
@@ -4176,6 +4202,7 @@ impl EffectRenderOp {
             EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
             EffectRenderOp::GamutMapping { grade } => grade.estimated_cost(),
             EffectRenderOp::ThreeWayColor { grade } => grade.estimated_cost(),
+            EffectRenderOp::LumetriColor { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -4902,7 +4929,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 190] {
+fn builtin_effect_types() -> [EffectType; 191] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -5094,6 +5121,7 @@ fn builtin_effect_types() -> [EffectType; 190] {
         EffectType::SimpleWireRemoval,
         EffectType::ColorCompressor,
         EffectType::GamutMapping,
+        EffectType::LumetriColor,
     ]
 }
 
@@ -6672,6 +6700,149 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(f64::from(crate::GAMUT_MAPPING_MAX_NORMALIZED)),
                 Some(1.0),
             );
+        }
+        EffectType::LumetriColor => {
+            // COL-01 Stage A: a new effect with one current schema and no
+            // legacy, inert or placeholder rows. Thirteen workbook controls in
+            // workbook order under the new 基本校正 group: one non-animatable
+            // HDR Bool, eleven animatable Floats, and one animatable Color
+            // reference sample. Stage B (Creative) and Stage C (HSL Secondary
+            // + Vignette) remain future stages; the fourteen excluded workbook
+            // rows never enter this schema.
+            const GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_BASIC;
+            let defaults = crate::LumetriColorParameters::documented_defaults();
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "high_dynamic_range",
+                GROUP,
+                "高动态范围",
+                PropertyValue::Bool(defaults.high_dynamic_range),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "basic_hdr_white",
+                GROUP,
+                "基本校正·HDR 白色",
+                PropertyValue::Float(defaults.basic_hdr_white),
+                Some(f64::from(crate::lumetri_color::LUMETRI_COLOR_MIN_HDR_WHITE)),
+                Some(f64::from(crate::lumetri_color::LUMETRI_COLOR_MAX_HDR_WHITE)),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "white_balance",
+                GROUP,
+                "白平衡",
+                PropertyValue::Color(Color {
+                    r: defaults.white_balance[0],
+                    g: defaults.white_balance[1],
+                    b: defaults.white_balance[2],
+                    a: defaults.white_balance[3],
+                }),
+                None,
+                None,
+                None,
+            );
+            for (parameter, label, default, minimum, maximum, step) in [
+                (
+                    "temperature",
+                    "颜色·色温",
+                    defaults.temperature,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                    0.1,
+                ),
+                (
+                    "tint",
+                    "颜色·色调",
+                    defaults.tint,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                    0.1,
+                ),
+                (
+                    "basic_saturation",
+                    "颜色·饱和度",
+                    defaults.basic_saturation,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_SATURATION,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_SATURATION,
+                    0.1,
+                ),
+                (
+                    "exposure",
+                    "曝光度",
+                    defaults.exposure,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_EXPOSURE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_EXPOSURE,
+                    0.01,
+                ),
+                (
+                    "contrast",
+                    "亮度·对比度",
+                    defaults.contrast,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                    0.1,
+                ),
+                (
+                    "highlights",
+                    "高光",
+                    defaults.highlights,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                    0.1,
+                ),
+                (
+                    "shadows",
+                    "阴影",
+                    defaults.shadows,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                    0.1,
+                ),
+                (
+                    "whites",
+                    "白色",
+                    defaults.whites,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                    0.1,
+                ),
+                (
+                    "blacks",
+                    "黑色",
+                    defaults.blacks,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                    0.1,
+                ),
+                (
+                    "hdr_specular",
+                    "HDR 高光",
+                    defaults.hdr_specular,
+                    crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                    crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                    0.1,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(f64::from(minimum)),
+                    Some(f64::from(maximum)),
+                    Some(step),
+                );
+            }
         }
         EffectType::Qualifier => {
             // KEY-14 Stage A/B: fresh nodes are the additive HSL Keyer v2 bag.
@@ -22120,6 +22291,12 @@ fn define_builtin_property(
     if matches!(effect_type, EffectType::Qualifier) && parameter == "matte_preview" {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
+    if matches!(effect_type, EffectType::LumetriColor) && parameter == "high_dynamic_range" {
+        // COL-01 Stage A: the HDR switch is a Bool and a non-animatable static
+        // toggle, matching the workbook "all Float/Color rows animate; Bool and
+        // Enum rows do not" contract.
+        descriptor = descriptor.with_animatable(false);
+    }
     if *effect_type == EffectType::Stabilizer {
         descriptor = descriptor.with_animatable(false);
     }
@@ -23489,6 +23666,13 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Shape, "rotation") => ParameterUnit::Degrees,
         (EffectType::LumaKey, "threshold_levels" | "tolerance_levels") => ParameterUnit::Unitless,
         (EffectType::LumaKey, "edge_thin" | "edge_feather") => ParameterUnit::Pixels,
+        // COL-01 Stage A: the HDR white point carries nits, exposure carries
+        // stops and basic saturation is a percentage; the remaining Floats
+        // are plain numbers and the Bool/Color rows carry no unit.
+        (EffectType::LumetriColor, "basic_hdr_white") => ParameterUnit::Nits,
+        (EffectType::LumetriColor, "exposure") => ParameterUnit::Stops,
+        (EffectType::LumetriColor, "basic_saturation") => ParameterUnit::Percent,
+        (EffectType::LumetriColor, _) => ParameterUnit::Unitless,
         _ => ParameterUnit::Unitless,
     }
 }
@@ -24930,6 +25114,17 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_linear
         },
+        EffectType::LumetriColor => EffectExecutionContract {
+            // COL-01 Stage A is CPU Float32 only: no GPU pass, admission or
+            // U8/temporal path exists. Deterministic, stateless, CURRENT_FRAME
+            // and frame lifetime come from cpu_linear; the full multi-stage
+            // pipeline is FullFrame and its reserved spatial headroom makes
+            // the authored topology a GeneralDag.
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
     }
 }
 
@@ -25827,6 +26022,25 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             // CPU point op; there is no fallback or legacy path.
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::GamutMapping { grade });
+            }
+            Ok(())
+        })),
+        EffectType::LumetriColor => Some(Arc::new(move |effect, context, graph| {
+            let grade = crate::lumetri_color::lumetri_color_grade_from_node(
+                effect,
+                context.time,
+                context.working_color_space,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            // COL-01 Stage A: the exact identity emits no op. Every active
+            // Stage A grade is one CPU Float32 FullFrame point op; there is no
+            // legacy dialect, fallback, GPU lowering or spatial pass.
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::LumetriColor { grade });
             }
             Ok(())
         })),
@@ -37006,6 +37220,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::SimpleWireRemoval => "简易祛线",
         EffectType::ColorCompressor => "色彩压缩",
         EffectType::GamutMapping => "色域映射",
+        EffectType::LumetriColor => "综合调色",
         EffectType::External(_) => "外部效果",
     }
 }
@@ -38469,6 +38684,7 @@ mod tests {
             EffectType::SimpleWireRemoval,
             EffectType::ColorCompressor,
             EffectType::GamutMapping,
+            EffectType::LumetriColor,
         ]
         .into_iter()
         .map(|effect_type| effect_type.key())

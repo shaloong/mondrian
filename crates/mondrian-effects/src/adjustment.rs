@@ -227,6 +227,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::LumetriColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "lumetri_color",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ColorCurves { curves } => {
             apply_point_grade_rgba8(working, |rgb| curves.apply(rgb));
         }
@@ -1675,6 +1681,10 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // Stage B secondary pass (8 bytes/pixel) and conservatively charges one
         // RGBA-f32 scratch frame (16 bytes/pixel). Stage A allocates none.
         EffectRenderOp::ThreeWayColor { .. } => 1,
+        // COL-01 reserves up to two RGBA-f32 frame equivalents for the future
+        // spatial Stage B/C passes (sharpen, mask refine, box blur). Stage A
+        // is a scalar per-pixel pipeline and allocates none of that budget.
+        EffectRenderOp::LumetriColor { .. } => 2,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
         // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
@@ -2448,6 +2458,34 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                     ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
                 }
                 crate::ThreeWayColorExecutionError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::LumetriColor { grade } => {
+            // COL-01 Stage A is FullFrame: a partial region is unreachable in a
+            // planned graph and fails closed without touching the buffer.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::apply_lumetri_color_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.frame_width as usize,
+                region.frame_height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::LumetriColorExecutionError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::LumetriColorExecutionError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::LumetriColorExecutionError::FrameTooSmall { expected, actual } => {
                     ControlledRenderOpF32Error::Frame(
                         crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
                     )
@@ -3988,7 +4026,8 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::Custom { .. }
         | EffectRenderOp::LumaKeyMatte { .. }
         | EffectRenderOp::QualifierKeyer { .. }
-        | EffectRenderOp::ThreeWayColor { .. } => Ok(false),
+        | EffectRenderOp::ThreeWayColor { .. }
+        | EffectRenderOp::LumetriColor { .. } => Ok(false),
     }
 }
 

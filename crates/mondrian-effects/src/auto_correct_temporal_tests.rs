@@ -258,8 +258,8 @@ fn a01_schema_counts_and_tags_add_only_op_tag_193_to_the_frozen_universe() {
         .filter(|effect| !matches!(effect, EffectType::External(_)))
         .count();
     assert_eq!(
-        builtins, 190,
-        "COL-18 adds no EffectType; COL-23 adds the 189th, CMT-07 the 190th"
+        builtins, 191,
+        "COL-18 adds no EffectType; COL-23 adds the 189th, CMT-07 the 190th, COL-01 the 191st"
     );
     assert_eq!(
         EffectNode::with_defaults(EffectType::AutoCorrect).properties.iter().count(),

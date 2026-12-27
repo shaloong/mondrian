@@ -5874,6 +5874,22 @@ parameter-builtin-gamut-mapping-gamut-mapping-method-none = 无
 parameter-builtin-gamut-mapping-gamut-mapping-method-saturation-compression = 饱和度压缩
 parameter-builtin-gamut-mapping-gamut-mapping-method-clip = 裁切
 
+effect-lumetri-color = 综合调色
+parameter-group-lumetri-basic = 基本校正
+parameter-mondrian-effect-builtin-lumetri-color-high-dynamic-range-label = 高动态范围
+parameter-mondrian-effect-builtin-lumetri-color-basic-hdr-white-label = 基本校正·HDR 白色
+parameter-mondrian-effect-builtin-lumetri-color-white-balance-label = 白平衡
+parameter-mondrian-effect-builtin-lumetri-color-temperature-label = 颜色·色温
+parameter-mondrian-effect-builtin-lumetri-color-tint-label = 颜色·色调
+parameter-mondrian-effect-builtin-lumetri-color-basic-saturation-label = 颜色·饱和度
+parameter-mondrian-effect-builtin-lumetri-color-exposure-label = 曝光度
+parameter-mondrian-effect-builtin-lumetri-color-contrast-label = 亮度·对比度
+parameter-mondrian-effect-builtin-lumetri-color-highlights-label = 高光
+parameter-mondrian-effect-builtin-lumetri-color-shadows-label = 阴影
+parameter-mondrian-effect-builtin-lumetri-color-whites-label = 白色
+parameter-mondrian-effect-builtin-lumetri-color-blacks-label = 黑色
+parameter-mondrian-effect-builtin-lumetri-color-hdr-specular-label = HDR 高光
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 瞬时平滑（秒）

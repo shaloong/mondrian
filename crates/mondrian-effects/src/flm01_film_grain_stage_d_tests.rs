@@ -965,8 +965,8 @@ fn stage_d_schema_is_the_fresh_51_row_contract_in_exact_order() {
             .into_iter()
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .count(),
-        190,
-        "Stage D adds no EffectType"
+        191,
+        "Stage D adds no EffectType; COL-01 later brings the universe to 191"
     );
 }
 
@@ -2627,19 +2627,21 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
             crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "film_grain", .. }
         ));
     }
-    // The existing global ceiling is untouched: 203 is the maximum consumed
-    // pair, 204 is next free, and FilmGrain's 197 stays below it. No new
-    // EffectType is added by Stage D.
+    // The global ceiling moved once after Stage D: COL-09 owns 203 and COL-01
+    // now owns 204, so 205 is next free; FilmGrain's 197 stays below both. No
+    // new EffectType was added by Stage D (COL-01 later adds the 191st).
     let builtins = effect_library_types()
         .into_iter()
         .filter(|effect_type| effect_type.key().starts_with("builtin."))
         .collect::<Vec<_>>();
-    assert_eq!(builtins.len(), 190);
+    assert_eq!(builtins.len(), 191);
     assert_eq!(
         builtins.iter().filter(|kind| *kind == &EffectType::Grain).count(),
         1
     );
-    for consumed in [1u8, 5, 6, 194, 195, 196, 198, 199, 200, 201, 202, 203, 204] {
+    for consumed in [
+        1u8, 5, 6, 194, 195, 196, 198, 199, 200, 201, 202, 203, 204, 205,
+    ] {
         assert_ne!(
             hash_tag(&EffectRenderOp::FilmGrain { grade: FilmGrainGrade::default() }),
             consumed

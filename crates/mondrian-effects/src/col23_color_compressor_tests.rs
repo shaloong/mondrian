@@ -468,8 +468,8 @@ fn registration_counters_tags_cost_scratch_and_requirements_are_the_reserved_fre
         .collect::<BTreeSet<_>>();
     assert_eq!(
         builtins.len(),
-        190,
-        "COL-23 adds the 189th builtin effect; CMT-07 the 190th"
+        191,
+        "COL-23 adds the 189th builtin effect; CMT-07 the 190th, COL-01 the 191st"
     );
     assert!(builtins.contains("builtin.color_compressor"));
     assert!(builtins.contains("builtin.gamut_compression"));
@@ -478,8 +478,8 @@ fn registration_counters_tags_cost_scratch_and_requirements_are_the_reserved_fre
             .into_iter()
             .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
             .count(),
-        190,
-        "EffectType universe is 190 builtins"
+        191,
+        "EffectType universe is 191 builtins"
     );
     let colors = crate::effect_category_tree();
     let color = colors.iter().find(|node| node.name == "颜色").expect("颜色 category root");

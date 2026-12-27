@@ -4618,6 +4618,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         crate::EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         crate::EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
+        crate::EffectRenderOp::LumetriColor { .. } => "lumetri_color",
         crate::EffectRenderOp::Invert { .. } => "invert",
         crate::EffectRenderOp::BoxBlur { .. } => "box_blur",
         crate::EffectRenderOp::HueSaturation { .. } => "hue_saturation",

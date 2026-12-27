@@ -5946,6 +5946,22 @@ parameter-builtin-gamut-mapping-gamut-mapping-method-none = None
 parameter-builtin-gamut-mapping-gamut-mapping-method-saturation-compression = Saturation Compression
 parameter-builtin-gamut-mapping-gamut-mapping-method-clip = Clip
 
+effect-lumetri-color = Lumetri Color
+parameter-group-lumetri-basic = Basic Correction
+parameter-mondrian-effect-builtin-lumetri-color-high-dynamic-range-label = High Dynamic Range
+parameter-mondrian-effect-builtin-lumetri-color-basic-hdr-white-label = Basic Correction · HDR White
+parameter-mondrian-effect-builtin-lumetri-color-white-balance-label = White Balance
+parameter-mondrian-effect-builtin-lumetri-color-temperature-label = Color · Temperature
+parameter-mondrian-effect-builtin-lumetri-color-tint-label = Color · Tint
+parameter-mondrian-effect-builtin-lumetri-color-basic-saturation-label = Color · Saturation
+parameter-mondrian-effect-builtin-lumetri-color-exposure-label = Exposure
+parameter-mondrian-effect-builtin-lumetri-color-contrast-label = Light · Contrast
+parameter-mondrian-effect-builtin-lumetri-color-highlights-label = Highlights
+parameter-mondrian-effect-builtin-lumetri-color-shadows-label = Shadows
+parameter-mondrian-effect-builtin-lumetri-color-whites-label = Whites
+parameter-mondrian-effect-builtin-lumetri-color-blacks-label = Blacks
+parameter-mondrian-effect-builtin-lumetri-color-hdr-specular-label = HDR Specular
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (seconds)

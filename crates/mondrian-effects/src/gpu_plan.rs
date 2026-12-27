@@ -1178,6 +1178,10 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // `EffectGpuPointOp::GamutMapping` variant and no spatial pass.
         // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
+        // COL-01 Lumetri Color is CPU-only: there is no
+        // `EffectGpuPointOp::LumetriColor` variant and no spatial pass.
+        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        EffectRenderOp::LumetriColor { .. } => "lumetri_color",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
         EffectRenderOp::ChromaKey { .. } => "chroma_key",

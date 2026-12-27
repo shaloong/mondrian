@@ -1743,8 +1743,8 @@ fn universe_counts_and_effect_key_round_trip_are_unchanged() {
         .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
         .count();
     assert_eq!(
-        builtin_count, 190,
-        "COL-23 adds the 189th builtin effect; CMT-07 the 190th"
+        builtin_count, 191,
+        "COL-23 adds the 189th builtin effect; CMT-07 the 190th, COL-01 the 191st"
     );
     assert_eq!(
         EffectType::ChromaticAberration.key(),

@@ -68,6 +68,7 @@ pub mod glass;
 pub mod light_rays;
 pub mod lighting_effects;
 pub mod liquify;
+pub mod lumetri_color;
 pub mod paint;
 mod rgba_mips;
 pub mod shadow_highlight;
@@ -969,6 +970,18 @@ pub use linear_color_key::{
     linear_color_key_frame_f32, KeyOperation, LinearColorKeyError, LinearColorKeyGrade,
     MatchColours, LINEAR_COLOR_KEY_MAX_PERCENT,
 };
+pub use lumetri_color::{
+    apply_lumetri_color_rgba_f32_controlled, lumetri_color_frame_f32,
+    lumetri_color_grade_from_node, LumetriColorError, LumetriColorExecutionError,
+    LumetriColorGrade, LumetriColorParameters, LUMETRI_COLOR_DEFAULT_GRAY,
+    LUMETRI_COLOR_DEFAULT_HDR_WHITE, LUMETRI_COLOR_DEFAULT_SATURATION,
+    LUMETRI_COLOR_ESTIMATED_COST, LUMETRI_COLOR_FINGERPRINT_DOMAIN, LUMETRI_COLOR_GROUP_BASIC,
+    LUMETRI_COLOR_MAX_EXPOSURE, LUMETRI_COLOR_MAX_HDR_WHITE, LUMETRI_COLOR_MAX_SATURATION,
+    LUMETRI_COLOR_MAX_SCRATCH_FRAMES, LUMETRI_COLOR_MAX_TEMPERATURE, LUMETRI_COLOR_MAX_TONE,
+    LUMETRI_COLOR_MIN_EXPOSURE, LUMETRI_COLOR_MIN_HDR_WHITE, LUMETRI_COLOR_MIN_SATURATION,
+    LUMETRI_COLOR_MIN_TEMPERATURE, LUMETRI_COLOR_MIN_TONE, LUMETRI_COLOR_PARAMETER_IDS,
+    LUMETRI_COLOR_PIVOT, LUMETRI_COLOR_STAGE_A_PARAMETER_IDS,
+};
 pub use lut::{
     Lut3D, Lut3DOptions, LutInputRange, LutInterpolation, LutLibrary, LutLibraryEntry,
     LutPreparationCache, LutPreparationCacheConfig, LutPreparationCacheDiagnostics,
@@ -1523,3 +1536,6 @@ mod col23_color_compressor_tests;
 
 #[cfg(test)]
 mod cmt07_gamut_mapping_tests;
+
+#[cfg(test)]
+mod col01_lumetri_color_tests;

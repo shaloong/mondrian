@@ -580,6 +580,9 @@ pub(crate) fn validate_effect_schema_in_project(
         } else if effect.effect_type == crate::EffectType::GamutMapping {
             crate::gamut_mapping_effect::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::LumetriColor {
+            crate::lumetri_color::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -1968,15 +1971,15 @@ pub(crate) fn validate_effect_schema_in_project(
             ),
         });
     }
-    for (parameter_id, expected_schema) in expected {
-        let Some(actual_schema) = actual.get(&parameter_id) else {
+    for (parameter_id, expected_schema) in &expected {
+        let Some(actual_schema) = actual.get(parameter_id) else {
             return Err(EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
                 reason: format!("missing parameter schema `{parameter_id}`"),
             });
         };
-        if *actual_schema != expected_schema {
+        if *actual_schema != *expected_schema {
             return Err(EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
@@ -1985,6 +1988,23 @@ pub(crate) fn validate_effect_schema_in_project(
                 ),
             });
         }
+    }
+    // COL-01 Lumetri Color validates its typed values through the same
+    // definition-stable reader the builder uses. The generic checks above
+    // prove the exact 13-key Stage A bag and descriptor identity; Color
+    // channels carry no numeric contract in the bag, and inert controls must
+    // still fail closed. Valid Stage A bags pass unchanged.
+    if effect.effect_type == crate::EffectType::LumetriColor {
+        crate::lumetri_color::lumetri_color_grade_from_node(
+            effect,
+            mondrian_core::TimelineTime::ZERO,
+            WorkingColorSpace::LinearRec709,
+        )
+        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: error.to_string(),
+        })?;
     }
     Ok(())
 }

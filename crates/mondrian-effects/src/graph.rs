@@ -4258,6 +4258,15 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
+        // COL-01 Lumetri Color Stage A is CPU Float32 only, deterministic,
+        // stateless and current-frame with no GPU admission, point kind or
+        // spatial pass. The multi-stage primary pipeline requires the complete
+        // frame ROI (FullFrame); reserved spatial headroom carries no halo.
+        EffectRenderOp::LumetriColor { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         // COL-09 Stage A Three-Way Color is CPU Float32 only, deterministic,
         // stateless and current-frame. The full-frame scalar pipeline reserves
         // the Stage B two-mask-plane budget but has no spatial pass, point kind

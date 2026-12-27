@@ -2478,13 +2478,14 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
     }
     assert_eq!(u8_buffer, vec![37_u8; 4]);
 
-    // The definition/universe counts keep the additive promise: 190 effects,
-    // no new EffectType, no new point kind or spatial pass.
+    // The definition/universe counts keep the additive promise: 191 effects
+    // (COL-01 later adds the 191st), no new EffectType here,
+    // no new point kind or spatial pass.
     let builtin_effects = effect_library_types()
         .into_iter()
         .filter(|effect_type| effect_type.key().starts_with("builtin."))
         .collect::<Vec<_>>();
-    assert_eq!(builtin_effects.len(), 190);
+    assert_eq!(builtin_effects.len(), 191);
     assert_eq!(
         builtin_effects.iter().filter(|kind| *kind == &EffectType::ColorWheel).count(),
         1

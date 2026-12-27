@@ -18785,3 +18785,241 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
     legacy.properties = legacy_color_wheel_properties();
     assert!(!color_wheel_uses_three_way_dialect(&legacy));
 }
+
+#[test]
+fn inspector_exposes_lumetri_color_thirteen_rows_one_picker_and_add_node_action() {
+    use mondrian_timeline::GradeScope;
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("lumetri-color-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::LumetriColor },
+        ))
+        .expect("add Lumetri Color");
+
+    let mut models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 1);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.label, "综合调色");
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "高动态范围",
+            "基本校正·HDR 白色",
+            "白平衡",
+            "颜色·色温",
+            "颜色·色调",
+            "颜色·饱和度",
+            "曝光度",
+            "亮度·对比度",
+            "高光",
+            "阴影",
+            "白色",
+            "黑色",
+            "HDR 高光",
+        ],
+        "fresh Lumetri Color shows exactly the thirteen Stage A workbook rows in order"
+    );
+    assert!(effect
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("基本校正")));
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.is_animatable)
+            .collect::<Vec<_>>(),
+        [false, true, true, true, true, true, true, true, true, true, true, true, true],
+        "the HDR switch is non-animatable; the eleven Floats and the Color row are animatable"
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.value.clone())
+            .collect::<Vec<_>>(),
+        [
+            PropertyValue::Bool(false),
+            PropertyValue::Float(100.0),
+            PropertyValue::Color(Color {
+                r: 192.0 / 255.0,
+                g: 192.0 / 255.0,
+                b: 192.0 / 255.0,
+                a: 1.0,
+            }),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+        ],
+        "workbook defaults in schema order"
+    );
+    assert!(
+        effect.properties.iter().all(|property| property.enum_labels.is_empty()),
+        "Stage A has no enum menus or option labels"
+    );
+    let color_rows: Vec<_> = effect
+        .properties
+        .iter()
+        .enumerate()
+        .filter(|(_, property)| matches!(property.value, PropertyValue::Color(_)))
+        .collect();
+    assert_eq!(
+        color_rows.len(),
+        1,
+        "exactly one Color picker row (white_balance)"
+    );
+    assert_eq!(
+        color_rows[0].0, 2,
+        "white_balance is workbook row 5 at schema index 2"
+    );
+    assert_eq!(color_rows[0].1.label, "白平衡");
+    assert!(
+        !effect.properties.iter().any(|property| matches!(
+            property.label.as_str(),
+            "输入 LUT"
+                | "基本校正·强度"
+                | "色彩空间"
+                | "HDR 范围"
+                | "人脸检测"
+                | "色轮·HDR 白色"
+                | "自定义图层"
+                | "旧版色调和饱和度"
+                | "自动颜色激活..."
+                | "创意"
+                | "HSL 辅助"
+                | "晕影"
+                | "亮度"
+        )),
+        "excluded, future-stage and absent Brightness rows must not appear"
+    );
+    for parameter in [
+        "look",
+        "look_intensity",
+        "faded_film",
+        "creative_sharpen",
+        "vibrance",
+        "creative_saturation",
+        "tint_balance",
+        "hsl_show_mask",
+        "vignette_amount",
+    ] {
+        assert!(
+            !effect.properties.iter().any(|property| property
+                .schema
+                .parameter_id
+                .as_str()
+                .ends_with(&format!(".{parameter}"))),
+            "future Stage B/C row {parameter} must not be shown"
+        );
+    }
+
+    // A Color edit round-trips through the Inspector action and undo.
+    let effect_id = effect.effect_id;
+    let picker = &effect.properties[2];
+    let edited = Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 };
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        picker.address.clone(),
+        PropertyValue::Color(edited),
+    )
+    .expect("typed Color picker edit action");
+    state.dispatch_action(action).expect("edit white balance picker");
+    let after = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after.inspector.effects[0].properties[2].value,
+        PropertyValue::Color(edited)
+    );
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo Color picker edit");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[2].value,
+        PropertyValue::Color(Color {
+            r: 192.0 / 255.0,
+            g: 192.0 / 255.0,
+            b: 192.0 / 255.0,
+            a: 1.0,
+        })
+    );
+
+    // The shared widget layer renders the lone Color row with one ColorPicker
+    // (the existing ColorPickerTrigger + Eyedropper route). Compare against a
+    // baseline that removes only the effect rows, so unrelated inspector
+    // pickers (if any) do not affect the count.
+    let localizer = chinese_localizer();
+    let mut baseline_model = undone.inspector.clone();
+    baseline_model.effects.clear();
+    let mut baseline_panel = inspector_panel(&baseline_model, &localizer);
+    baseline_panel.layout(Rect::new(0.0, 0.0, 380.0, 3000.0));
+    let baseline_nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&baseline_panel);
+    let baseline_color_pickers = baseline_nodes
+        .iter()
+        .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::ColorPicker)
+        .count();
+    let mut panel = inspector_panel(&undone.inspector, &localizer);
+    panel.layout(Rect::new(0.0, 0.0, 380.0, 3000.0));
+    let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::ColorPicker)
+            .count(),
+        baseline_color_pickers + 1,
+        "one additional ColorPicker affordance for the single Color row"
+    );
+
+    // The add-node allowlist reaches the new effect from the grade hierarchy;
+    // its label is the localized 综合调色 and there is exactly one entry.
+    state
+        .dispatch_action(
+            ProductAction::Grade(GradeProductAction::CreateDefinition(
+                GradeCreateDefinitionPayload {
+                    name: "Lumetri Color Grade".to_owned(),
+                    assign_to: Some(GradeScope::Clip(clip_id)),
+                },
+            ))
+            .into_external_action(),
+        )
+        .expect("create clip grade");
+    models = AppUiPanelModels::from_app_state(&state);
+    let add_labels = models
+        .inspector
+        .grade
+        .add_node_actions
+        .iter()
+        .map(|action| action.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        add_labels.contains(&"综合调色"),
+        "add-node allowlist must expose 综合调色: {add_labels:?}"
+    );
+    assert_eq!(
+        add_labels.iter().filter(|label| **label == "综合调色").count(),
+        1,
+        "one add-node action for the new effect"
+    );
+}
