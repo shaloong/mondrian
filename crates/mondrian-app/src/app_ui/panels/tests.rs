@@ -7181,7 +7181,7 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
 }
 
 #[test]
-fn inspector_shows_film_grain_stage_abc_rows_hides_inert_legacy_and_keeps_legacy_rows() {
+fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legacy_rows() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("film-grain-inspector");
     let tb = sequence.time_base();
@@ -7244,10 +7244,26 @@ fn inspector_shows_film_grain_stage_abc_rows_hides_inert_legacy_and_keeps_legacy
         "蒙版模式",
         "如果蒙版大小不同",
     ];
+    let stage_d_labels = [
+        "预设",
+        "查看模式",
+        "中心",
+        "宽度",
+        "高度",
+        "显示方框",
+        "方框颜色",
+    ];
     let stage_abc_labels =
         stage_ab_labels.iter().copied().chain(stage_c_labels).collect::<Vec<_>>();
+    let stage_abcd_labels = stage_ab_labels
+        .iter()
+        .copied()
+        .chain(stage_c_labels)
+        .chain(stage_d_labels)
+        .collect::<Vec<_>>();
 
-    // Fresh additive v2: 42 Stage-A/B/C rows under the existing 颗粒 group; the
+    // Fresh additive v2: 49 Stage-A/B/C/D rows; `preset` stays under the
+    // existing 颗粒 group and the six viewer-only rows use 颗粒预览区域. The
     // legacy amount/size rows are stored but hidden as inert.
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
@@ -7258,12 +7274,19 @@ fn inspector_shows_film_grain_stage_abc_rows_hides_inert_legacy_and_keeps_legacy
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        stage_abc_labels
+        stage_abcd_labels
     );
-    assert!(fresh
-        .properties
-        .iter()
-        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    for (index, property) in fresh.properties.iter().enumerate() {
+        assert_eq!(
+            property.group_label.as_deref(),
+            Some(if index < 43 {
+                "颗粒"
+            } else {
+                "颗粒预览区域"
+            }),
+            "fresh Grain row {index} group"
+        );
+    }
     assert!(
         !fresh
             .properties
@@ -7299,7 +7322,7 @@ fn inspector_shows_film_grain_stage_abc_rows_hides_inert_legacy_and_keeps_legacy
         Some("颗粒"),
         "tint colour stays under the same group"
     );
-    assert_eq!(fresh.properties.len(), 42);
+    assert_eq!(fresh.properties.len(), 49);
     assert_eq!(fresh.properties[31].label, "数量");
     assert_eq!(fresh.properties[31].value, PropertyValue::Float(0.0));
     assert_eq!(fresh.properties[32].label, "结合匹配和蒙版使用");
@@ -7361,11 +7384,120 @@ fn inspector_shows_film_grain_stage_abc_rows_hides_inert_legacy_and_keeps_legacy
     assert_eq!(fresh.properties[41].enum_labels["center"], "居中");
     assert_eq!(fresh.properties[41].enum_labels["stretch"], "拉伸以适合");
 
-    // Reopen the stored node and strip only the 11 Stage C keys: the bag is the
-    // preserved 33-property Stage-A/B shape. The Inspector shows exactly its 31
-    // stored Stage-A/B rows and never synthesizes Stage C rows or resurrects
+    // Stage D rows: `preset` under 颗粒, the six viewer-only controls under
+    // 颗粒预览区域, with the authored defaults and localized enum captions.
+    assert_eq!(fresh.properties[42].label, "预设");
+    assert_eq!(
+        fresh.properties[42].value,
+        PropertyValue::Enum("none".to_owned())
+    );
+    assert_eq!(fresh.properties[42].group_label.as_deref(), Some("颗粒"));
+    assert_eq!(fresh.properties[42].enum_labels.len(), 14);
+    assert_eq!(fresh.properties[42].enum_labels["none"], "无");
+    assert_eq!(
+        fresh.properties[42].enum_labels["eastman_color_neg_ii_100t_5247"],
+        "Eastman Color Neg II 100T (5247)"
+    );
+    assert_eq!(
+        fresh.properties[42].enum_labels["kodak_vision_500t_5279"],
+        "Kodak Vision 500T (5279)"
+    );
+    assert_eq!(fresh.properties[43].label, "查看模式");
+    assert_eq!(
+        fresh.properties[43].value,
+        PropertyValue::Enum("final".to_owned())
+    );
+    assert_eq!(
+        fresh.properties[43].group_label.as_deref(),
+        Some("颗粒预览区域")
+    );
+    assert_eq!(fresh.properties[43].enum_labels.len(), 2);
+    assert_eq!(fresh.properties[43].enum_labels["final"], "最终输出");
+    assert_eq!(fresh.properties[43].enum_labels["preview"], "预览");
+    assert_eq!(fresh.properties[44].label, "中心");
+    assert_eq!(
+        fresh.properties[44].value,
+        PropertyValue::Vec2(glam::Vec2::new(128.0, 128.0))
+    );
+    assert_eq!(fresh.properties[45].label, "宽度");
+    assert_eq!(fresh.properties[45].value, PropertyValue::Float(200.0));
+    assert_eq!(fresh.properties[46].label, "高度");
+    assert_eq!(fresh.properties[46].value, PropertyValue::Float(200.0));
+    assert_eq!(fresh.properties[47].label, "显示方框");
+    assert_eq!(fresh.properties[47].value, PropertyValue::Bool(true));
+    assert_eq!(fresh.properties[48].label, "方框颜色");
+    assert_eq!(
+        fresh.properties[48].value,
+        PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    );
+    for (index, property) in fresh.properties.iter().enumerate().skip(43) {
+        assert_eq!(
+            property.group_label.as_deref(),
+            Some("颗粒预览区域"),
+            "Stage D preview row {index}"
+        );
+    }
+
+    // Reopen the stored node and strip only the 7 Stage D keys: the bag is the
+    // preserved 44-property Stage-C shape. The Inspector shows exactly its 42
+    // stored Stage-A/B/C rows and never synthesizes Stage D rows or resurrects
     // the inert legacy amount/size rows.
     let effect_id = fresh.effect_id;
+    {
+        let clip = state
+            .active_sequence_mut_uncommitted()
+            .expect("active Sequence")
+            .find_clip_mut(clip_id)
+            .expect("Clip");
+        let effect = clip
+            .effects
+            .iter_mut()
+            .find(|effect| effect.id == effect_id)
+            .expect("Grain effect");
+        for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+            let expected = EffectType::Grain.parameter_id(parameter).expect("Stage D parameter id");
+            let stored_path = effect
+                .properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+                .map(|(path, _)| path.to_owned())
+                .unwrap_or_else(|| panic!("stored Stage D path for {parameter}"));
+            assert!(
+                stored_path.ends_with(&format!(".{parameter}")),
+                "placed clip path {stored_path} is namespaced and ends in the parameter"
+            );
+            assert!(
+                effect.properties.remove_property(&stored_path).is_some(),
+                "remove stored Stage D {parameter}"
+            );
+        }
+    }
+    let stage_c_models = AppUiPanelModels::from_app_state(&state);
+    let stage_c = &stage_c_models.inspector.effects[0];
+    assert_eq!(
+        stage_c
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        stage_abc_labels
+    );
+    assert!(stage_c
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert!(
+        !stage_c
+            .properties
+            .iter()
+            .any(|property| stage_d_labels.contains(&property.label.as_str())),
+        "a preserved Stage-C bag must not synthesize Stage D rows"
+    );
+
+    // Strip the 11 Stage C keys too: the bag is now the preserved 33-property
+    // Stage-A/B shape. The Inspector shows exactly its 31 stored Stage-A/B rows
+    // and never synthesizes Stage C/D rows or resurrects the inert legacy
+    // amount/size rows.
     {
         let clip = state
             .active_sequence_mut_uncommitted()
@@ -7514,12 +7646,72 @@ fn inspector_shows_film_grain_stage_abc_rows_hides_inert_legacy_and_keeps_legacy
         .iter()
         .map(|property| property.label.as_str())
         .collect::<Vec<_>>();
-    let mut expected_malformed = stage_abc_labels.clone();
+    let mut expected_malformed = stage_abcd_labels.clone();
     expected_malformed.retain(|label| *label != "柔和度");
     assert_eq!(labels, expected_malformed);
     assert!(
         !labels.contains(&"颗粒强度") && !labels.contains(&"颗粒尺寸"),
         "malformed v2 must not reveal the legacy amount/size rows"
+    );
+
+    // A malformed Stage-C bag (the 44-row shape missing one Stage C key and
+    // carrying no Stage D row) is still v2: the Inspector shows its stored rows
+    // only and neither resurrects legacy rows nor synthesizes Stage D rows.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
+        ))
+        .expect("add third Grain");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 3);
+    let third_id = models.inspector.effects[2].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let third = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == third_id)
+        .expect("third Grain");
+    for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS
+        .into_iter()
+        .chain(["blend_amount"])
+    {
+        let expected = EffectType::Grain.parameter_id(parameter).expect("malformed Stage C id");
+        let stored_path = third
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .unwrap_or_else(|| panic!("stored path for {parameter}"));
+        assert!(
+            third.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    let malformed_c = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed_c.inspector.effects[2];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    let mut expected_stage_c_malformed = stage_abc_labels.clone();
+    expected_stage_c_malformed.retain(|label| *label != "数量");
+    assert_eq!(labels, expected_stage_c_malformed);
+    assert!(rows
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert!(
+        !labels.iter().any(|label| stage_d_labels.contains(label)),
+        "malformed Stage C must not synthesize Stage D rows"
+    );
+    assert!(
+        !labels.contains(&"颗粒强度") && !labels.contains(&"颗粒尺寸"),
+        "malformed Stage C must not reveal legacy amount/size rows"
     );
 }
 

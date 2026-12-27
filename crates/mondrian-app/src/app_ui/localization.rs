@@ -1118,6 +1118,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "降噪采样" => Some("parameter-group-denoise-calibration"),
         "降噪混合" => Some("parameter-group-denoise-blend"),
         "降噪预览区域" => Some("parameter-group-denoise-preview"),
+        "颗粒预览区域" => Some("parameter-group-grain-preview"),
         "立体 3D" => Some("parameter-group-anaglyph-stereo"),
         "色调均化" => Some("parameter-group-equalize"),
         "自动校正" => Some("parameter-group-auto-correct"),
@@ -3936,7 +3937,7 @@ mod tests {
     }
 
     #[test]
-    fn flm01_film_grain_localization_covers_stage_abc_labels_options_and_legacy_copy() {
+    fn flm01_film_grain_localization_covers_stage_abcd_labels_options_and_legacy_copy() {
         use std::collections::BTreeSet;
 
         use mondrian_core::automation::PropertyValue;
@@ -3950,8 +3951,8 @@ mod tests {
             .expect("Grain definition");
         assert_eq!(
             effect.properties.iter().count(),
-            44,
-            "fresh Grain carries the legacy amount/size rows plus the 31 Stage-A/B and 11 Stage C controls"
+            51,
+            "fresh Grain carries the legacy amount/size rows plus the 31 Stage-A/B, 11 Stage C and 7 Stage D controls"
         );
 
         // The legacy amount/size copy and the existing 颗粒/Grain group heading
@@ -4077,7 +4078,70 @@ mod tests {
                 "{parameter} display name"
             );
         }
-        assert_eq!(label_keys.len(), 42, "42 v2 label ids");
+        // Stage D: seven labels. `preset` stays under the existing 颗粒 group;
+        // the six viewer-only rows use the new 颗粒预览区域 group.
+        let stage_d_labels = [
+            ("preset", "预设", "Preset", "颗粒"),
+            ("view", "查看模式", "Viewing Mode", "颗粒预览区域"),
+            ("preview_center", "中心", "Center", "颗粒预览区域"),
+            ("preview_width", "宽度", "Width", "颗粒预览区域"),
+            ("preview_height", "高度", "Height", "颗粒预览区域"),
+            ("preview_border", "显示方框", "Show Box", "颗粒预览区域"),
+            (
+                "preview_border_color",
+                "方框颜色",
+                "Box Color",
+                "颗粒预览区域",
+            ),
+        ];
+        assert_eq!(stage_d_labels.len(), 7);
+        for (parameter, zh_label, en_label, group) in stage_d_labels {
+            assert!(
+                mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS.contains(&parameter),
+                "{parameter} is a declared Stage D id"
+            );
+            let address = format!("mondrian.effect.builtin.grain.{parameter}.label");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            label_keys.insert(message);
+            let row = effect
+                .properties
+                .property(&effect_type.property_path(parameter))
+                .unwrap_or_else(|| panic!("fresh Stage D row {parameter}"));
+            assert_eq!(
+                row.descriptor.ui_metadata.group_name.as_deref(),
+                Some(group),
+                "{parameter} Stage D group"
+            );
+            assert_eq!(
+                row.descriptor.schema.message_id, address,
+                "{parameter} schema message id"
+            );
+            assert_eq!(
+                row.descriptor.display_name, zh_label,
+                "{parameter} display name"
+            );
+        }
+        assert_eq!(label_keys.len(), 49, "42 Stage-A/B/C + 7 Stage D label ids");
+        assert_eq!(
+            builtin_parameter_group_message_id("颗粒预览区域"),
+            Some("parameter-group-grain-preview")
+        );
+        assert_eq!(zh.text("parameter-group-grain-preview"), "颗粒预览区域");
+        assert_eq!(en.text("parameter-group-grain-preview"), "Preview Region");
 
         // Five blend-mode options resolve through the new `builtin.grain.`
         // allowlist; the existing legacy label addresses keep their copy.
@@ -4193,14 +4257,130 @@ mod tests {
             "five blend options + sixteen Stage C option ids"
         );
 
-        // Both catalogs carry the 63 Stage A/B/C FLM-01 keys (42 labels +
-        // 21 options; the group already existed) and keep all legacy Grain copy.
+        // Stage D: fourteen clean-room preset option captions and two viewing
+        // mode option captions. The stock labels exactly match the .grain
+        // header titles in both catalogs; only `none` is localized.
+        let stage_d_preset_options = [
+            ("none", "无", "None"),
+            (
+                "eastman_exr_50d_5245",
+                "Eastman EXR 50D (5245)",
+                "Eastman EXR 50D (5245)",
+            ),
+            (
+                "eastman_color_neg_ii_100t_5247",
+                "Eastman Color Neg II 100T (5247)",
+                "Eastman Color Neg II 100T (5247)",
+            ),
+            (
+                "eastman_exr_100t_5248",
+                "Eastman EXR 100T (5248)",
+                "Eastman EXR 100T (5248)",
+            ),
+            (
+                "eastman_color_neg_100t_5254",
+                "Eastman Color Neg 100T (5254)",
+                "Eastman Color Neg 100T (5254)",
+            ),
+            (
+                "kodak_vision_200t_5274",
+                "Kodak Vision 200T (5274)",
+                "Kodak Vision 200T (5274)",
+            ),
+            (
+                "kodak_vision_250d_5246",
+                "Kodak Vision 250D (5246)",
+                "Kodak Vision 250D (5246)",
+            ),
+            (
+                "kodak_vision_320t_5277",
+                "Kodak Vision 320T (5277)",
+                "Kodak Vision 320T (5277)",
+            ),
+            (
+                "eastman_color_high_speed_neg_400t_5294",
+                "Eastman Color High Speed Neg 400T (5294)",
+                "Eastman Color High Speed Neg 400T (5294)",
+            ),
+            (
+                "kodak_vision_500t_5279",
+                "Kodak Vision 500T (5279)",
+                "Kodak Vision 500T (5279)",
+            ),
+            (
+                "kodak_expression_500t_5284",
+                "Kodak Expression 500T (5284)",
+                "Kodak Expression 500T (5284)",
+            ),
+            (
+                "eastman_exr_500t_5296",
+                "Eastman EXR 500T (5296)",
+                "Eastman EXR 500T (5296)",
+            ),
+            (
+                "kodak_vision_800t_5289",
+                "Kodak Vision 800T (5289)",
+                "Kodak Vision 800T (5289)",
+            ),
+            ("kodak_sfx_200t", "Kodak SFX 200T", "Kodak SFX 200T"),
+        ];
+        assert_eq!(stage_d_preset_options.len(), 14);
+        for (key, zh_label, en_label) in stage_d_preset_options {
+            let address = format!("builtin.grain.preset.{key}");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            option_keys.insert(message);
+        }
+        for (key, zh_label, en_label) in [
+            ("final", "最终输出", "Final Output"),
+            ("preview", "预览", "Preview"),
+        ] {
+            let address = format!("builtin.grain.view.{key}");
+            assert_eq!(
+                zh.parameter_text(&address, "missing"),
+                zh_label,
+                "{address} zh"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "missing"),
+                en_label,
+                "{address} en"
+            );
+            let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
+            assert!(
+                pseudo.requested.get_message(&message).is_some(),
+                "missing Pseudo {message}"
+            );
+            option_keys.insert(message);
+        }
+        assert_eq!(
+            option_keys.len(),
+            37,
+            "five blend + sixteen Stage C + fourteen preset + two view option ids"
+        );
+
+        // Both catalogs carry the 87 Stage A/B/C/D FLM-01 keys (49 labels +
+        // 37 options + the new 颗粒预览区域 group) and keep all legacy Grain copy.
         let mut new_keys = label_keys;
         new_keys.extend(option_keys);
+        new_keys.insert("parameter-group-grain-preview".to_owned());
         assert_eq!(
             new_keys.len(),
-            63,
-            "42 labels + 5 blend options + 16 Stage C options"
+            87,
+            "49 labels + 5 blend + 16 Stage C + 16 Stage D options + 1 preview group"
         );
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
             assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
@@ -4342,10 +4522,164 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5460,
-                "{locale} raw catalog ids after COL-09 Stage B"
+                5484,
+                "{locale} raw catalog ids after FLM-01 Stage D"
             );
         }
+    }
+
+    #[test]
+    fn flm01_film_grain_stage_d_menu_schema_and_catalog_counts_match() {
+        use std::collections::BTreeSet;
+
+        use mondrian_core::automation::PropertyValue;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let effect_type = mondrian_effects::EffectType::Grain;
+        let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
+            .expect("Grain definition");
+        let row = |parameter: &str| {
+            effect
+                .properties
+                .property(&effect_type.property_path(parameter))
+                .unwrap_or_else(|| panic!("fresh Stage D row {parameter}"))
+        };
+
+        let preset_keys = [
+            "none",
+            "eastman_exr_50d_5245",
+            "eastman_color_neg_ii_100t_5247",
+            "eastman_exr_100t_5248",
+            "eastman_color_neg_100t_5254",
+            "kodak_vision_200t_5274",
+            "kodak_vision_250d_5246",
+            "kodak_vision_320t_5277",
+            "eastman_color_high_speed_neg_400t_5294",
+            "kodak_vision_500t_5279",
+            "kodak_expression_500t_5284",
+            "eastman_exr_500t_5296",
+            "kodak_vision_800t_5289",
+            "kodak_sfx_200t",
+        ];
+        let preset_zh = [
+            "无",
+            "Eastman EXR 50D (5245)",
+            "Eastman Color Neg II 100T (5247)",
+            "Eastman EXR 100T (5248)",
+            "Eastman Color Neg 100T (5254)",
+            "Kodak Vision 200T (5274)",
+            "Kodak Vision 250D (5246)",
+            "Kodak Vision 320T (5277)",
+            "Eastman Color High Speed Neg 400T (5294)",
+            "Kodak Vision 500T (5279)",
+            "Kodak Expression 500T (5284)",
+            "Eastman EXR 500T (5296)",
+            "Kodak Vision 800T (5289)",
+            "Kodak SFX 200T",
+        ];
+        let preset_en = [
+            "None",
+            "Eastman EXR 50D (5245)",
+            "Eastman Color Neg II 100T (5247)",
+            "Eastman EXR 100T (5248)",
+            "Eastman Color Neg 100T (5254)",
+            "Kodak Vision 200T (5274)",
+            "Kodak Vision 250D (5246)",
+            "Kodak Vision 320T (5277)",
+            "Eastman Color High Speed Neg 400T (5294)",
+            "Kodak Vision 500T (5279)",
+            "Kodak Expression 500T (5284)",
+            "Eastman EXR 500T (5296)",
+            "Kodak Vision 800T (5289)",
+            "Kodak SFX 200T",
+        ];
+        let preset_row = row("preset");
+        let schema = &preset_row.descriptor.schema;
+        assert_eq!(schema.value_type, mondrian_core::PropertyValueType::Enum);
+        assert_eq!(schema.default_value, PropertyValue::Enum("none".to_owned()));
+        assert!(!schema.is_animatable, "preset is a static menu");
+        assert_eq!(schema.enum_options.len(), 14, "none + thirteen stocks");
+        assert_eq!(
+            schema.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
+            preset_keys
+        );
+        for ((option, zh_label), en_label) in
+            schema.enum_options.iter().zip(preset_zh).zip(preset_en)
+        {
+            let address = format!("builtin.grain.preset.{}", option.key);
+            assert_eq!(option.message_id, address);
+            assert_eq!(zh.parameter_text(&option.message_id, "missing"), zh_label);
+            assert_eq!(en.parameter_text(&option.message_id, "missing"), en_label);
+        }
+
+        let view_row = row("view");
+        let view = &view_row.descriptor.schema;
+        assert_eq!(view.value_type, mondrian_core::PropertyValueType::Enum);
+        assert_eq!(view.default_value, PropertyValue::Enum("final".to_owned()));
+        assert!(!view.is_animatable);
+        assert_eq!(
+            view.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
+            ["final", "preview"],
+            "no matte or samples view option in this stage"
+        );
+        for (option, (zh_label, en_label)) in view
+            .enum_options
+            .iter()
+            .zip([("最终输出", "Final Output"), ("预览", "Preview")])
+        {
+            let address = format!("builtin.grain.view.{}", option.key);
+            assert_eq!(option.message_id, address);
+            assert_eq!(zh.parameter_text(&option.message_id, "missing"), zh_label);
+            assert_eq!(en.parameter_text(&option.message_id, "missing"), en_label);
+        }
+
+        let mut catalog_key_sets = Vec::new();
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                keys.len(),
+                5484,
+                "{locale} raw catalog ids after FLM-01 Stage D"
+            );
+            assert_eq!(
+                keys.iter()
+                    .filter(|key| key.starts_with("parameter-builtin-grain-preset-"))
+                    .count(),
+                14,
+                "{locale} must carry the 14 preset option captions"
+            );
+            assert_eq!(
+                keys.iter()
+                    .filter(|key| key.starts_with("parameter-builtin-grain-view-"))
+                    .count(),
+                2,
+                "{locale} must carry the two viewing mode captions"
+            );
+            for label in [
+                "parameter-mondrian-effect-builtin-grain-preset-label",
+                "parameter-mondrian-effect-builtin-grain-view-label",
+                "parameter-mondrian-effect-builtin-grain-preview-center-label",
+                "parameter-mondrian-effect-builtin-grain-preview-width-label",
+                "parameter-mondrian-effect-builtin-grain-preview-height-label",
+                "parameter-mondrian-effect-builtin-grain-preview-border-label",
+                "parameter-mondrian-effect-builtin-grain-preview-border-color-label",
+                "parameter-group-grain-preview",
+            ] {
+                assert!(keys.contains(label), "{locale} missing {label}");
+            }
+            catalog_key_sets.push(keys);
+        }
+        assert_eq!(
+            catalog_key_sets[0], catalog_key_sets[1],
+            "catalog key sets must match"
+        );
     }
 }
 
@@ -5277,8 +5611,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5460,
-            "{locale} raw catalog ids after COL-09 Stage B"
+            5484,
+            "{locale} raw catalog ids after FLM-01 Stage D"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");

@@ -1,4 +1,4 @@
-//! FLM-01 Film Grain Stage A+B+C additive v2 dialect: schema, frozen legacy,
+//! FLM-01 Film Grain Stage A+B+C+D additive v2 dialect: schema, frozen legacy,
 //! structural dialect selection, validation, hashing, CPU graph execution,
 //! placement, RGB channel balance, routing and golden vectors.
 //!
@@ -7,10 +7,13 @@
 //! blend equations, a triangular tone basis, channel strength/size fields,
 //! saturation/tint, a compiled animation fade and the Stage-B per-channel RGB
 //! tonal-balance block. Stage C matte/mask schema/legacy compatibility and its
-//! graph and pixel contracts are exercised in `flm01_film_grain_stage_c_tests`.
-//! This is not an Adobe/Resolve pixel-parity claim: Stage A+B+C covers 42 of
-//! the 46 workbook rows and remains P1 partial (preset, preview-region UI and
-//! true Match Grain source matching are still absent).
+//! graph and pixel contracts are exercised in `flm01_film_grain_stage_c_tests`;
+//! the Stage D preset menu and viewer-only preview-region contracts live in
+//! `flm01_film_grain_stage_d_tests`. This is not an Adobe/Resolve pixel-parity
+//! claim: Stage D implements all 46 workbook rows (43 output-affecting rows +
+//! 3 viewer-only preview rows), the preset is clean-room and the kernel is
+//! CPU-only. FLM-01 remains P1 partial because true Match Grain source matching
+//! is still uncovered.
 
 use std::hash::Hasher;
 
@@ -19,31 +22,34 @@ use crate::{
     compile_clip_effect_graph, compile_reference_effect_graph,
     compiled_effect_graph_supports_rgba_f32, effect_definition, film_grain_dialect,
     film_grain_frame_f32, film_grain_grade_from_node, film_grain_stage_c_from_node,
-    grain_uses_film_grain_dialect, instantiate_effect_node, lower_effect_graph_to_gpu_plan,
-    EffectColorDomain, EffectDeterminism, EffectExecutionModes, EffectFloatFrameView,
-    EffectFrameContext, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId,
-    EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend, EffectProjectGeometry,
-    EffectRenderGraph, EffectRenderOp, EffectRenderPlan, EffectRoiPropagation,
-    EffectTemporalInputExtent, EffectType, EffectValueFormat, EffectWorkingPrecision,
-    FilmGrainBlendMode, FilmGrainDialect, FilmGrainError, FilmGrainGrade, FilmGrainMatteChannel,
-    FilmGrainMatteCombination, FilmGrainMatteSize, FilmGrainParameters, FilmGrainStageC,
-    GrainColorMatchMode, LutPreparationCache, PreparedEffectProgram,
-    FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY, FILM_GRAIN_DEFAULT_ANIMATION_SPEED,
-    FILM_GRAIN_DEFAULT_ASPECT_RATIO, FILM_GRAIN_DEFAULT_BLEND_AMOUNT,
-    FILM_GRAIN_DEFAULT_CHANNEL_BALANCE, FILM_GRAIN_DEFAULT_CHANNEL_SIZE,
-    FILM_GRAIN_DEFAULT_CHANNEL_STRENGTH, FILM_GRAIN_DEFAULT_GRAIN_SIZE,
-    FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MATCH_COLOR,
+    film_grain_stage_d_from_node, grain_uses_film_grain_dialect, instantiate_effect_node,
+    lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectDeterminism, EffectExecutionModes,
+    EffectFloatFrameView, EffectFrameContext, EffectFrameExtent, EffectGraphBuildError,
+    EffectGraphNodeId, EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend,
+    EffectProjectGeometry, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
+    EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
+    EffectWorkingPrecision, FilmGrainBlendMode, FilmGrainDialect, FilmGrainError, FilmGrainGrade,
+    FilmGrainMatteChannel, FilmGrainMatteCombination, FilmGrainMatteSize, FilmGrainParameters,
+    FilmGrainStageC, FilmGrainStageD, GrainColorMatchMode, LutPreparationCache,
+    PreparedEffectProgram, FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY,
+    FILM_GRAIN_DEFAULT_ANIMATION_SPEED, FILM_GRAIN_DEFAULT_ASPECT_RATIO,
+    FILM_GRAIN_DEFAULT_BLEND_AMOUNT, FILM_GRAIN_DEFAULT_CHANNEL_BALANCE,
+    FILM_GRAIN_DEFAULT_CHANNEL_SIZE, FILM_GRAIN_DEFAULT_CHANNEL_STRENGTH,
+    FILM_GRAIN_DEFAULT_GRAIN_SIZE, FILM_GRAIN_DEFAULT_INTENSITY, FILM_GRAIN_DEFAULT_MATCH_COLOR,
     FILM_GRAIN_DEFAULT_MATCH_SOFTNESS, FILM_GRAIN_DEFAULT_MATCH_TOLERANCE,
-    FILM_GRAIN_DEFAULT_MATTE_BLUR, FILM_GRAIN_DEFAULT_MIDPOINT, FILM_GRAIN_DEFAULT_RANDOM_SEED,
+    FILM_GRAIN_DEFAULT_MATTE_BLUR, FILM_GRAIN_DEFAULT_MIDPOINT, FILM_GRAIN_DEFAULT_PREVIEW_HEIGHT,
+    FILM_GRAIN_DEFAULT_PREVIEW_WIDTH, FILM_GRAIN_DEFAULT_RANDOM_SEED,
     FILM_GRAIN_DEFAULT_SATURATION, FILM_GRAIN_DEFAULT_SOFTNESS, FILM_GRAIN_DEFAULT_TINT_AMOUNT,
     FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT, FILM_GRAIN_LEGACY_PARAMETER_IDS,
     FILM_GRAIN_MAX_ANIMATION_SMOOTHLY, FILM_GRAIN_MAX_ANIMATION_SPEED, FILM_GRAIN_MAX_ASPECT_RATIO,
     FILM_GRAIN_MAX_BLEND_AMOUNT, FILM_GRAIN_MAX_CHANNEL_BALANCE, FILM_GRAIN_MAX_CHANNEL_SIZE,
     FILM_GRAIN_MAX_CHANNEL_STRENGTH, FILM_GRAIN_MAX_GRAIN_SIZE, FILM_GRAIN_MAX_INTENSITY,
     FILM_GRAIN_MAX_MATCH_COLOR, FILM_GRAIN_MAX_MATCH_NORMALIZED, FILM_GRAIN_MAX_MATTE_BLUR,
-    FILM_GRAIN_MAX_MIDPOINT, FILM_GRAIN_MAX_RANDOM_SEED, FILM_GRAIN_MAX_SATURATION,
-    FILM_GRAIN_MAX_SOFTNESS, FILM_GRAIN_MAX_TINT_AMOUNT, FILM_GRAIN_MAX_TINT_COLOR,
-    FILM_GRAIN_MAX_TONE_WEIGHT, FILM_GRAIN_STAGE_C_PARAMETER_IDS, FILM_GRAIN_V2_PARAMETER_IDS,
+    FILM_GRAIN_MAX_MIDPOINT, FILM_GRAIN_MAX_PREVIEW_SIZE, FILM_GRAIN_MAX_RANDOM_SEED,
+    FILM_GRAIN_MAX_SATURATION, FILM_GRAIN_MAX_SOFTNESS, FILM_GRAIN_MAX_TINT_AMOUNT,
+    FILM_GRAIN_MAX_TINT_COLOR, FILM_GRAIN_MAX_TONE_WEIGHT, FILM_GRAIN_MIN_PREVIEW_SIZE,
+    FILM_GRAIN_STAGE_C_PARAMETER_IDS, FILM_GRAIN_STAGE_D_PARAMETER_IDS,
+    FILM_GRAIN_V2_PARAMETER_IDS,
 };
 use mondrian_core::{
     Color, ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType,
@@ -95,8 +101,34 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-/// Builds an explicit 33-property Stage-A/B bag: fresh Stage C keys are stripped
-/// so the bag has no Stage C key and must remain valid without matte nodes.
+/// Removes the seven Stage D descriptors from a fresh bag, producing the
+/// preserved 44-property Stage-C shape.
+fn stage_c_node(params: &[(&str, PropertyValue)]) -> EffectNode {
+    remove_stage_d(&fresh_node(params))
+}
+
+fn remove_stage_d(effect: &EffectNode) -> EffectNode {
+    let mut value = serde_json::to_value(effect).expect("serialize Grain");
+    let bag = value["properties"]["properties"].as_object_mut().expect("property map");
+    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+        let expected = id(parameter);
+        let stored_path = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path)
+            .unwrap_or_else(|| panic!("stored Stage D path for {parameter}"));
+        assert!(
+            bag.remove(stored_path).is_some(),
+            "remove stored Stage D {parameter}"
+        );
+    }
+    serde_json::from_value(value).expect("deserialize Stage-C bag")
+}
+
+/// Builds an explicit 33-property Stage-A/B bag: fresh Stage C and Stage D keys
+/// are stripped so the bag has no Stage C key and must remain valid without
+/// matte nodes.
 fn stage_ab_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     stage_ab_with_c_keys(params, &[])
 }
@@ -104,7 +136,7 @@ fn stage_ab_node(params: &[(&str, PropertyValue)]) -> EffectNode {
 /// Builds a 33-property Stage-A/B bag plus only the listed Stage C keys. This is
 /// useful for proving that any Stage C key selects the complete 44-property shape.
 fn stage_ab_with_c_keys(params: &[(&str, PropertyValue)], keep_stage_c: &[&str]) -> EffectNode {
-    let mut effect = fresh_node(params);
+    let mut effect = stage_c_node(params);
     for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
         if !keep_stage_c.contains(&parameter) {
             effect = remove(&effect, parameter);
@@ -414,7 +446,7 @@ fn default_parameters() -> FilmGrainParameters {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
+fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
     let ordered = default_grouped_schema();
     let mut expected_order = vec![
@@ -472,31 +504,43 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
     for (parameter, label) in labels {
         expected_order.push((parameter.to_owned(), label.to_owned(), "颗粒".to_owned()));
     }
+    for (parameter, label, group) in [
+        ("preset", "预设", "颗粒"),
+        ("view", "查看模式", "颗粒预览区域"),
+        ("preview_center", "中心", "颗粒预览区域"),
+        ("preview_width", "宽度", "颗粒预览区域"),
+        ("preview_height", "高度", "颗粒预览区域"),
+        ("preview_border", "显示方框", "颗粒预览区域"),
+        ("preview_border_color", "方框颜色", "颗粒预览区域"),
+    ] {
+        expected_order.push((parameter.to_owned(), label.to_owned(), group.to_owned()));
+    }
     assert_eq!(
         ordered, expected_order,
-        "legacy rows first, then 31 Stage-A/B rows, then 11 Stage C rows"
+        "legacy rows first, then 31 Stage-A/B rows, then 11 Stage C rows, then 7 Stage D rows"
     );
-    assert_eq!(ordered.len(), 44);
-    assert_eq!(fresh.properties.iter().count(), 44);
+    assert_eq!(ordered.len(), 51);
+    assert_eq!(fresh.properties.iter().count(), 51);
     assert_eq!(
         instantiate_effect_node(EffectType::Grain)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        44
+        51
     );
 
-    // No placeholder keys for the deferred preset/preview surfaces or for the
-    // rejected Stage C synonyms. The chosen Stage C keys use the RES-01 matte
-    // naming block above.
+    // No synonym/placeholder keys for the Stage D or Stage C controls: the
+    // chosen keys are `preset` and the `preview_*` rows only.
     for absent in [
-        "preset",
         "center",
         "width",
         "height",
         "center_x",
         "center_y",
+        "custom_preset",
+        "show_box",
+        "box_color",
         "combine",
         "blur_matte",
         "match_color_using",
@@ -506,7 +550,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
     ] {
         assert!(
             fresh.properties.property(&path(absent)).is_none(),
-            "Stage A/B/C must not add placeholder or synonym key {absent}"
+            "Stage A/B/C/D must not add placeholder or synonym key {absent}"
         );
     }
     // The new Size key is distinct from the legacy `size` ID.
@@ -766,8 +810,20 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
             0.0,
             FILM_GRAIN_MAX_MATCH_NORMALIZED,
         ),
+        (
+            "preview_width",
+            FILM_GRAIN_DEFAULT_PREVIEW_WIDTH,
+            f64::from(FILM_GRAIN_MIN_PREVIEW_SIZE),
+            FILM_GRAIN_MAX_PREVIEW_SIZE,
+        ),
+        (
+            "preview_height",
+            FILM_GRAIN_DEFAULT_PREVIEW_HEIGHT,
+            f64::from(FILM_GRAIN_MIN_PREVIEW_SIZE),
+            FILM_GRAIN_MAX_PREVIEW_SIZE,
+        ),
     ];
-    assert_eq!(scalar_rows.len(), 32);
+    assert_eq!(scalar_rows.len(), 34);
     for (parameter, default, minimum, maximum) in scalar_rows {
         let schema = row(parameter);
         assert_eq!(schema.value_type, PropertyValueType::Float, "{parameter}");
@@ -786,6 +842,8 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
     assert_eq!(row("matte_blur").unit, ParameterUnit::Pixels);
     assert_eq!(row("match_tolerance").unit, ParameterUnit::Normalized);
     assert_eq!(row("match_softness").unit, ParameterUnit::Normalized);
+    assert_eq!(row("preview_width").unit, ParameterUnit::Pixels);
+    assert_eq!(row("preview_height").unit, ParameterUnit::Pixels);
 
     // monochrome is the Bool checkbox (workbook writes 0-1).
     let monochrome = row("monochrome");
@@ -1012,6 +1070,107 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
         );
     }
 
+    // Stage D: the 14-option clean-room preset menu (under 颗粒), the final/
+    // preview viewing mode and the five viewer-only preview-region rows under
+    // the new 颗粒预览区域 group.
+    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+        assert_eq!(
+            row(parameter).message_id,
+            format!("mondrian.effect.builtin.grain.{parameter}.label")
+        );
+        assert_eq!(
+            fresh
+                .properties
+                .property(&path(parameter))
+                .expect("Stage D row")
+                .descriptor
+                .ui_metadata
+                .group_name
+                .as_deref(),
+            Some(if parameter == "preset" {
+                "颗粒"
+            } else {
+                "颗粒预览区域"
+            }),
+            "{parameter} Stage D group"
+        );
+    }
+    let preset = row("preset");
+    assert_eq!(preset.value_type, PropertyValueType::Enum);
+    assert_eq!(preset.default_value, menu("none"));
+    assert!(!preset.is_animatable);
+    assert!(preset.numeric.is_none());
+    assert_eq!(preset.unit, ParameterUnit::Unitless);
+    assert_eq!(
+        preset.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
+        [
+            "none",
+            "eastman_exr_50d_5245",
+            "eastman_color_neg_ii_100t_5247",
+            "eastman_exr_100t_5248",
+            "eastman_color_neg_100t_5254",
+            "kodak_vision_200t_5274",
+            "kodak_vision_250d_5246",
+            "kodak_vision_320t_5277",
+            "eastman_color_high_speed_neg_400t_5294",
+            "kodak_vision_500t_5279",
+            "kodak_expression_500t_5284",
+            "eastman_exr_500t_5296",
+            "kodak_vision_800t_5289",
+            "kodak_sfx_200t",
+        ],
+        "none + thirteen clean-room stock keys, no separator/custom option"
+    );
+    for option in &preset.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("builtin.grain.preset.{}", option.key)
+        );
+    }
+    let view = row("view");
+    assert_eq!(view.value_type, PropertyValueType::Enum);
+    assert_eq!(view.default_value, menu("final"));
+    assert!(!view.is_animatable);
+    assert!(view.numeric.is_none());
+    assert_eq!(
+        view.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
+        ["final", "preview"]
+    );
+    for option in &view.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("builtin.grain.view.{}", option.key)
+        );
+    }
+    let center = row("preview_center");
+    assert_eq!(center.value_type, PropertyValueType::Vec2);
+    assert_eq!(
+        center.default_value,
+        PropertyValue::Vec2(glam::Vec2::new(128.0, 128.0))
+    );
+    assert_eq!(center.unit, ParameterUnit::Pixels);
+    assert!(center.is_animatable);
+    let preview_border = row("preview_border");
+    assert_eq!(preview_border.value_type, PropertyValueType::Bool);
+    assert_eq!(preview_border.default_value, boolean(true));
+    assert!(preview_border.numeric.is_none());
+    assert_eq!(preview_border.unit, ParameterUnit::Unitless);
+    let border_color = row("preview_border_color");
+    assert_eq!(border_color.value_type, PropertyValueType::Color);
+    assert_eq!(
+        border_color.default_value,
+        PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    );
+    let border_numeric = border_color.numeric.as_ref().expect("border colour numeric contract");
+    assert_eq!(border_numeric.len(), 4);
+    for contract in border_numeric {
+        assert_eq!(contract.hard_range.min, 0.0);
+        assert_eq!(contract.hard_range.max, 1.0);
+    }
+    assert!(border_color.is_animatable);
+    assert_eq!(row("preview_width").unit, ParameterUnit::Pixels);
+    assert_eq!(row("preview_height").unit, ParameterUnit::Pixels);
+
     // Frozen legacy schema is exactly the original two descriptors; no v2 IDs.
     let legacy = crate::effect::legacy_grain_properties();
     assert_eq!(legacy.iter().count(), 2);
@@ -1025,7 +1184,10 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_42_stage_abc_rows_in_order() {
                 .descriptor
         );
     }
-    for parameter in FILM_GRAIN_V2_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+    for parameter in FILM_GRAIN_V2_PARAMETER_IDS
+        .into_iter()
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
     {
         assert!(
             legacy.property(&path(parameter)).is_none(),
@@ -1270,7 +1432,7 @@ fn legacy_expected_pixels(
 fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     let fresh = fresh_node(&[]);
     assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageC));
+    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageD));
     assert_eq!(
         film_grain_grade_from_node(&fresh, tt(0), None),
         Ok(Some(FilmGrainGrade::default()))
@@ -1279,6 +1441,11 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
         film_grain_stage_c_from_node(&fresh, tt(0)),
         Ok(Some(FilmGrainStageC::default())),
         "fresh defaults carry the inert all-black matte controls"
+    );
+    assert_eq!(
+        film_grain_stage_d_from_node(&fresh, tt(0)),
+        Ok(Some(FilmGrainStageD::default())),
+        "fresh defaults carry preset none and view final"
     );
     let graph = build(&fresh).expect("default fresh Grain compiles");
     assert_eq!(film_grain_op(&graph), Some(FilmGrainGrade::default()));
@@ -1337,9 +1504,29 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     assert_ne!(actual, pixels, "the fresh default is non-identity");
 
-    // Preserved Stage-A/B compatibility: stripping the 11 Stage C keys leaves
-    // exactly the old 33-property bag, still valid, with the identical graph,
-    // signature and pixels as the fresh Stage-C default.
+    // Preserved Stage-C compatibility: stripping only the 7 Stage D keys leaves
+    // the 44-property bag, still valid, with the identical graph, signature and
+    // pixels as the fresh Stage-D default.
+    let stage_c = stage_c_node(&[]);
+    assert!(grain_uses_film_grain_dialect(&stage_c));
+    assert_eq!(film_grain_dialect(&stage_c), Ok(FilmGrainDialect::StageC));
+    assert_eq!(film_grain_stage_d_from_node(&stage_c, tt(0)), Ok(None));
+    assert_eq!(
+        film_grain_grade_from_node(&stage_c, tt(0), None),
+        Ok(Some(FilmGrainGrade::default()))
+    );
+    assert_eq!(stage_c.properties.iter().count(), 44);
+    let stage_c_graph = build(&stage_c).expect("preserved Stage-C bag compiles");
+    assert_eq!(stage_c_graph.nodes.len(), 2);
+    assert_eq!(signature(&stage_c), signature(&fresh));
+    assert_eq!(run_frame(&stage_c, &pixels, width, height, tt(0)), actual);
+    let definition = effect_definition(&EffectType::Grain).expect("definition");
+    crate::prepared::validate_effect_schema_in_project(&stage_c, &definition, None)
+        .expect("44-property Stage-C bag remains valid");
+
+    // Preserved Stage-A/B compatibility: stripping the 11 Stage C keys (and the
+    // 7 Stage D keys) leaves exactly the old 33-property bag, still valid, with
+    // the identical graph, signature and pixels as the fresh Stage-D default.
     let stage_ab = stage_ab_node(&[]);
     assert!(grain_uses_film_grain_dialect(&stage_ab));
     assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
@@ -1353,19 +1540,19 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     assert_eq!(stage_ab_graph.nodes.len(), 2);
     assert_eq!(signature(&stage_ab), signature(&fresh));
     assert_eq!(run_frame(&stage_ab, &pixels, width, height, tt(0)), actual);
-    let definition = effect_definition(&EffectType::Grain).expect("definition");
     crate::prepared::validate_effect_schema_in_project(&stage_ab, &definition, None)
         .expect("33-property Stage-A/B bag remains valid");
 
-    // The fresh bag serializes all 44 rows; reopening reproduces op, signature
+    // The fresh bag serializes all 51 rows; reopening reproduces op, signature
     // and pixels. The legacy amount/size are carried but inert in v2.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 44);
+    assert_eq!(bag.len(), 51);
     for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS
         .into_iter()
         .chain(FILM_GRAIN_V2_PARAMETER_IDS)
         .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
     {
         assert!(
             bag.contains_key(&path(parameter)),
@@ -1374,8 +1561,8 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh v2 node");
-    assert_eq!(reopened.properties.iter().count(), 44);
-    assert_eq!(film_grain_dialect(&reopened), Ok(FilmGrainDialect::StageC));
+    assert_eq!(reopened.properties.iter().count(), 51);
+    assert_eq!(film_grain_dialect(&reopened), Ok(FilmGrainDialect::StageD));
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(run_frame(&reopened, &pixels, width, height, tt(0)), actual);
@@ -1490,6 +1677,29 @@ fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
             Err(FilmGrainError::MissingParameter { parameter })
         );
     }
+    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+        let partial = remove(&fresh, parameter);
+        assert!(
+            grain_uses_film_grain_dialect(&partial),
+            "missing Stage D {parameter} stays v2 for the Inspector"
+        );
+        assert_eq!(
+            film_grain_dialect(&partial),
+            Err(FilmGrainError::MissingParameter { parameter }),
+            "missing Stage D {parameter}"
+        );
+        let error = build(&partial).expect_err("partial Stage D bag must fail");
+        invalid(&error, "film grain");
+        invalid(&error, parameter);
+        assert!(
+            film_grain_grade_from_node(&partial, tt(0), None).is_err(),
+            "grade for missing Stage D {parameter} must fail"
+        );
+        assert_eq!(
+            film_grain_stage_d_from_node(&partial, tt(0)),
+            Err(FilmGrainError::MissingParameter { parameter })
+        );
+    }
     // Both legacy rows are mandatory in the fresh v2 bag (inert but stored).
     for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS {
         let partial = remove(&fresh, parameter);
@@ -1514,7 +1724,7 @@ fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
         );
         let error = build(&effect).expect_err("extra key must fail");
         invalid(&error, "legacy amount/size subset");
-        invalid(&error, "fresh 44-property v2 bag");
+        invalid(&error, "fresh 51-property v2 bag");
     }
 
     // Preserved Stage-A/B bags (exactly legacy + 31, no Stage C key) remain
@@ -1561,6 +1771,41 @@ fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
     );
     let error = build(&legacy_with_stage_c).expect_err("legacy + Stage C key must fail closed");
     invalid(&error, "intensity");
+
+    // Any Stage D key selects the fresh 51-property shape, even when the
+    // preserved 44-property Stage-C, 33-property Stage-A/B or legacy bag only
+    // carries `preset`; the first missing canonical descriptor is named.
+    let stage_c = stage_c_node(&[]);
+    let stage_c_with_preset = with_fresh_property(&stage_c, &fresh, "preset");
+    assert!(grain_uses_film_grain_dialect(&stage_c_with_preset));
+    assert_eq!(
+        film_grain_dialect(&stage_c_with_preset),
+        Err(FilmGrainError::MissingParameter { parameter: "view" })
+    );
+    invalid(
+        &build(&stage_c_with_preset).expect_err("44 + Stage D subset must fail"),
+        "view",
+    );
+    let stage_ab_with_preset = with_fresh_property(&stage_ab, &fresh, "preset");
+    assert!(grain_uses_film_grain_dialect(&stage_ab_with_preset));
+    assert_eq!(
+        film_grain_dialect(&stage_ab_with_preset),
+        Err(FilmGrainError::MissingParameter { parameter: "blend_amount" })
+    );
+    invalid(
+        &build(&stage_ab_with_preset).expect_err("33 + Stage D subset must fail"),
+        "blend_amount",
+    );
+    let legacy_with_preset = with_fresh_property(&legacy_for_mix, &fresh, "preset");
+    assert!(grain_uses_film_grain_dialect(&legacy_with_preset));
+    assert_eq!(
+        film_grain_dialect(&legacy_with_preset),
+        Err(FilmGrainError::MissingParameter { parameter: "intensity" })
+    );
+    invalid(
+        &build(&legacy_with_preset).expect_err("legacy + Stage D key must fail"),
+        "intensity",
+    );
 
     // Legacy subsets (amount-only, size-only, both, empty) stay legacy; adding
     // any v2 key to such a bag selects v2 and then fails as incomplete.
@@ -2828,7 +3073,7 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
         "clip placement must namespace authoring paths"
     );
     assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageC));
+    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageD));
     let definition = effect_definition(&EffectType::Grain).expect("definition");
     crate::prepared::validate_effect_schema_in_project(&fresh, &definition, None)
         .expect("placed fresh node validates");

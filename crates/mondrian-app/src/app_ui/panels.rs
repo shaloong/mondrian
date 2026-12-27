@@ -3382,13 +3382,14 @@ impl InspectorPanelModel {
                                 effect,
                             );
                         // FLM-01 additive v2 on the legacy Grain builtin: the
-                        // fresh 44-property bag hides the inert legacy
-                        // `amount`/`size` rows behind the 42 Stage-A/B/C
-                        // controls; the legacy bag keeps only `amount`/`size`,
-                        // a preserved Stage-A/B bag shows its 31 stored rows
-                        // without synthesized Stage C rows, and a malformed bag
-                        // carrying any v2 key stays v2 (never shown as editable
-                        // legacy rows).
+                        // fresh 51-property bag hides the inert legacy
+                        // `amount`/`size` rows behind the 31 Stage-A/B, 11
+                        // Stage C and 7 Stage D controls; the legacy bag keeps
+                        // only `amount`/`size`, preserved Stage-C (44) and
+                        // Stage-A/B (33) bags show only their stored rows
+                        // without synthesized later-stage rows, and a malformed
+                        // bag carrying any v2 key stays v2 (never shown as
+                        // editable legacy rows).
                         let film_grain_controlled = effect.effect_type == EffectType::Grain
                             && mondrian_effects::grain_uses_film_grain_dialect(effect);
                         // COL-14 additive v2 Stage A/B on the legacy Highlight
@@ -3491,16 +3492,18 @@ impl InspectorPanelModel {
                                     let parameter = property.descriptor.parameter_id();
                                     let name =
                                         parameter.as_str().rsplit('.').next().unwrap_or_default();
-                                    let belongs = match name {
-                                        "amount" | "size" => !film_grain_controlled,
-                                        _ => {
-                                            !(mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS
-                                                .contains(&name)
-                                                || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS
-                                                    .contains(&name))
-                                                || film_grain_controlled
-                                        }
-                                    };
+                            let belongs = match name {
+                                "amount" | "size" => !film_grain_controlled,
+                                _ => {
+                                    !(mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS
+                                        .contains(&name)
+                                        || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS
+                                            .contains(&name)
+                                        || mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS
+                                            .contains(&name))
+                                        || film_grain_controlled
+                                }
+                            };
                                     if !belongs {
                                         return false;
                                     }

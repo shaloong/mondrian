@@ -1,4 +1,4 @@
-//! FLM-01 Film Grain Stage A+B+C additive v2 dialect on `builtin.grain`.
+//! FLM-01 Film Grain Stage A+B+C+D additive v2 dialect on `builtin.grain`.
 //!
 //! Fresh `builtin.grain` nodes carry the frozen legacy `amount` and `size`
 //! rows plus the 31 Stage-A/B controls of the workbook's Add Grain layout:
@@ -20,17 +20,36 @@
 //! a matte-white restore toward the original, not a global opacity). A zero
 //! `blend_amount` and an identity grain both emit no matte nodes at all.
 //!
-//! Additive-v2 landing rule: a fresh bag carries all 44 descriptors (legacy
-//! `amount`/`size`, the 31 Stage-A/B keys and the 11 Stage C keys). Any Stage C
-//! key selects the Stage-C shape, which requires exactly those 44 properties.
-//! A bag carrying only the 33 legacy + Stage-A/B descriptors is the preserved
-//! Stage-A/B shape and remains valid at its old defaults (no matte nodes). The
-//! preserved legacy dialect is any saved subset of the frozen `amount`/`size`
-//! pair with no v2 key. Partial, mixed, extra, wrong-type, non-finite,
-//! out-of-range and unknown-option bags fail closed as `InvalidAuthorState`;
-//! nothing is defaulted, clamped or auto-upgraded. The legacy `amount` and
-//! `size` are inert in every v2 dialect: they never enter the grade, hash, op
-//! or pixels.
+//! Stage D appends the seven preset and viewer-preview descriptors after
+//! `matte_size`: `preset`, `view`, `preview_center`, `preview_width`,
+//! `preview_height`, `preview_border` and `preview_border_color`.
+//!
+//! * `preset` is a real 14-option menu: `none` plus thirteen Mondrian
+//!   clean-room film-stock profiles named after the shipped `.grain` headers.
+//!   It is **not** Adobe preset data or a host pixel-parity claim: the profile
+//!   table only scales the existing grain kernel (`intensity_gain`,
+//!   per-channel `strength_gain`, `size_gain`, `pattern_salt`). `none` is the
+//!   exact neutral fast path, so Stage-C pixels and hash bytes are unchanged.
+//! * `view` (`final` default, `preview`), `preview_center`, `preview_width`,
+//!   `preview_height`, `preview_border` and `preview_border_color` are the
+//!   viewer-only preview-region controls. In `final` they are validated and
+//!   then ignored (no node, no hash, no pixels); only `view = preview` emits
+//!   the existing generic `PreviewWindow` graph node after any Stage C
+//!   `MatteMix`, which is the same observation path as Denoise/RES-01. The
+//!   region never changes Final Output pixels and adds no history read.
+//!
+//! Additive-v2 landing rule: a fresh bag carries all 51 descriptors (legacy
+//! `amount`/`size`, the 31 Stage-A/B keys, the 11 Stage C keys and the 7 Stage
+//! D keys). Any Stage D key selects the Stage-D shape, which requires exactly
+//! those 51 properties. A bag carrying only legacy + Stage-A/B + Stage C (no
+//! Stage D key) is the preserved 44-property Stage-C shape; a bag carrying
+//! only the 33 legacy + Stage-A/B descriptors is the preserved Stage-A/B shape
+//! and remains valid at its old defaults (no matte nodes). The preserved legacy
+//! dialect is any saved subset of the frozen `amount`/`size` pair with no v2
+//! key. Partial, mixed, extra, wrong-type, non-finite, out-of-range and
+//! unknown-option bags fail closed as `InvalidAuthorState`; nothing is
+//! defaulted, clamped or auto-upgraded. The legacy `amount` and `size` are
+//! inert in every v2 dialect: they never enter the grade, hash, op or pixels.
 //!
 //! Legacy bags keep [`crate::adjustment`]'s old `Grain { amount }` op (hash 5,
 //! shape 6), its raw RGBA8/CPU/GPU pixels and the legacy point kind 4. Fresh
@@ -70,11 +89,13 @@
 //! the matte path. No new render op, hash/shape tag, temporal op, GPU lane or
 //! renderer/WGSL change is introduced.
 //!
-//! Deferred and deliberately absent: the numeric preset menu (no grounded
-//! stock assets), and preview-region Center/Width/Height (editor UI only).
-//! FLM-01 remains P1 partial: Stage A+B+C covers 42 of the 46 workbook rows
-//! (42 of the 43 output-affecting rows); true Match Grain source matching is
-//! still outside those controls.
+//! FLM-01 remains **P1 partial**: Stage D reaches **46/46 workbook rows
+//! implemented = 43/43 output-affecting rows + 3/3 viewer-only preview rows**
+//! (if "effective" counts output rows only: 43/46 effective, 43/43 output
+//! rows). True Match Grain source matching is outside the 46 rows and still
+//! uncovered: it needs a new analysis/source primitive (see the design).
+//! The preset is clean-room and `FilmGrain` remains CPU Float32 only; there is
+//! no AE/Resolve pixel-parity or GPU claim.
 
 use std::hash::{Hash, Hasher};
 
@@ -150,6 +171,20 @@ pub const FILM_GRAIN_STAGE_C_PARAMETER_IDS: [&str; 11] = [
     "matte_size",
 ];
 
+/// The seven Stage D preset and viewer-preview stored property IDs, in schema
+/// order: the preset menu, the viewing mode and the five preview-region
+/// controls. All seven are validated per frame; the five region values are
+/// semantically inert unless `view = preview`.
+pub const FILM_GRAIN_STAGE_D_PARAMETER_IDS: [&str; 7] = [
+    "preset",
+    "view",
+    "preview_center",
+    "preview_width",
+    "preview_height",
+    "preview_border",
+    "preview_border_color",
+];
+
 /// Fixed Mondrian grain depth: `delta_c = 0.04 * intensity * gain_c * W * g_c`.
 pub const FILM_GRAIN_DEPTH: f32 = 0.04;
 /// Fixed fallback frame rate when no `EffectFrameContext` is available.
@@ -195,6 +230,24 @@ pub const FILM_GRAIN_DEFAULT_MATCH_COLOR: [f32; 3] = [0.5, 0.5, 0.5];
 pub const FILM_GRAIN_DEFAULT_MATCH_TOLERANCE: f32 = 0.1;
 /// Default `match_softness` in `[0, 1]`.
 pub const FILM_GRAIN_DEFAULT_MATCH_SOFTNESS: f32 = 0.1;
+/// Default `preset`: neutral `none` keeps the Stage-C kernel exactly.
+pub const FILM_GRAIN_DEFAULT_PRESET: FilmGrainPreset = FilmGrainPreset::None;
+/// Default `view`: `final` renders the full frame and ignores the region.
+pub const FILM_GRAIN_DEFAULT_VIEW: FilmGrainView = FilmGrainView::Final;
+/// Default preview-window centre in source pixels.
+pub const FILM_GRAIN_DEFAULT_PREVIEW_CENTER: [f32; 2] = [128.0, 128.0];
+/// Default preview-window width in source pixels.
+pub const FILM_GRAIN_DEFAULT_PREVIEW_WIDTH: f32 = 200.0;
+/// Default preview-window height in source pixels.
+pub const FILM_GRAIN_DEFAULT_PREVIEW_HEIGHT: f32 = 200.0;
+/// Default `preview_border`: draw the inward one-pixel box outline.
+pub const FILM_GRAIN_DEFAULT_PREVIEW_BORDER: bool = true;
+/// Default preview-border colour: opaque white.
+pub const FILM_GRAIN_DEFAULT_PREVIEW_BORDER_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// Inclusive lower bound of `preview_width`/`preview_height` in source pixels.
+pub const FILM_GRAIN_MIN_PREVIEW_SIZE: f32 = 50.0;
+/// Inclusive upper bound of `preview_width`/`preview_height` in source pixels.
+pub const FILM_GRAIN_MAX_PREVIEW_SIZE: f32 = 1024.0;
 
 /// Upper bound of `intensity`.
 pub const FILM_GRAIN_MAX_INTENSITY: f32 = 100.0;
@@ -453,6 +506,229 @@ impl FilmGrainMatteSize {
     }
 }
 
+/// The 14 selectable Film Grain preset menu entries: neutral `none` plus the
+/// thirteen Mondrian clean-room film-stock profiles. The stock keys/labels
+/// mirror the shipped `.grain` header titles for product discovery only; no
+/// Adobe preset table is loaded or copied, and there is no host-data parity
+/// claim. The order is Mondrian's documented order and is persisted by
+/// semantic key, never by a numeric host menu code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilmGrainPreset {
+    /// Neutral preset: exact Stage-C neutral fast path.
+    None,
+    /// Eastman EXR 50D (5245) profile.
+    EastmanExr50d5245,
+    /// Eastman Color Neg II 100T (5247) profile.
+    EastmanColorNegIi100t5247,
+    /// Eastman EXR 100T (5248) profile.
+    EastmanExr100t5248,
+    /// Eastman Color Neg 100T (5254) profile.
+    EastmanColorNeg100t5254,
+    /// Kodak Vision 200T (5274) profile.
+    KodakVision200t5274,
+    /// Kodak Vision 250D (5246) profile.
+    KodakVision250d5246,
+    /// Kodak Vision 320T (5277) profile.
+    KodakVision320t5277,
+    /// Eastman Color High Speed Neg 400T (5294) profile.
+    EastmanColorHighSpeedNeg400t5294,
+    /// Kodak Vision 500T (5279) profile.
+    KodakVision500t5279,
+    /// Kodak Expression 500T (5284) profile.
+    KodakExpression500t5284,
+    /// Eastman EXR 500T (5296) profile.
+    EastmanExr500t5296,
+    /// Kodak Vision 800T (5289) profile.
+    KodakVision800t5289,
+    /// Kodak SFX 200T profile.
+    KodakSfx200t,
+}
+
+impl FilmGrainPreset {
+    /// Mondrian default (`none`): the exact Stage-C grain grade.
+    pub const DEFAULT: Self = Self::None;
+
+    /// Every selectable menu entry in Mondrian display order.
+    pub const ALL: [Self; 14] = [
+        Self::None,
+        Self::EastmanExr50d5245,
+        Self::EastmanColorNegIi100t5247,
+        Self::EastmanExr100t5248,
+        Self::EastmanColorNeg100t5254,
+        Self::KodakVision200t5274,
+        Self::KodakVision250d5246,
+        Self::KodakVision320t5277,
+        Self::EastmanColorHighSpeedNeg400t5294,
+        Self::KodakVision500t5279,
+        Self::KodakExpression500t5284,
+        Self::EastmanExr500t5296,
+        Self::KodakVision800t5289,
+        Self::KodakSfx200t,
+    ];
+
+    /// Stable persisted menu key (semantic stock key, never a numeric code).
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::EastmanExr50d5245 => "eastman_exr_50d_5245",
+            Self::EastmanColorNegIi100t5247 => "eastman_color_neg_ii_100t_5247",
+            Self::EastmanExr100t5248 => "eastman_exr_100t_5248",
+            Self::EastmanColorNeg100t5254 => "eastman_color_neg_100t_5254",
+            Self::KodakVision200t5274 => "kodak_vision_200t_5274",
+            Self::KodakVision250d5246 => "kodak_vision_250d_5246",
+            Self::KodakVision320t5277 => "kodak_vision_320t_5277",
+            Self::EastmanColorHighSpeedNeg400t5294 => "eastman_color_high_speed_neg_400t_5294",
+            Self::KodakVision500t5279 => "kodak_vision_500t_5279",
+            Self::KodakExpression500t5284 => "kodak_expression_500t_5284",
+            Self::EastmanExr500t5296 => "eastman_exr_500t_5296",
+            Self::KodakVision800t5289 => "kodak_vision_800t_5289",
+            Self::KodakSfx200t => "kodak_sfx_200t",
+        }
+    }
+
+    /// Schema-owned fallback caption (localized copy lives in FTL).
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::None => "无",
+            Self::EastmanExr50d5245 => "Eastman EXR 50D (5245)",
+            Self::EastmanColorNegIi100t5247 => "Eastman Color Neg II 100T (5247)",
+            Self::EastmanExr100t5248 => "Eastman EXR 100T (5248)",
+            Self::EastmanColorNeg100t5254 => "Eastman Color Neg 100T (5254)",
+            Self::KodakVision200t5274 => "Kodak Vision 200T (5274)",
+            Self::KodakVision250d5246 => "Kodak Vision 250D (5246)",
+            Self::KodakVision320t5277 => "Kodak Vision 320T (5277)",
+            Self::EastmanColorHighSpeedNeg400t5294 => "Eastman Color High Speed Neg 400T (5294)",
+            Self::KodakVision500t5279 => "Kodak Vision 500T (5279)",
+            Self::KodakExpression500t5284 => "Kodak Expression 500T (5284)",
+            Self::EastmanExr500t5296 => "Eastman EXR 500T (5296)",
+            Self::KodakVision800t5289 => "Kodak Vision 800T (5289)",
+            Self::KodakSfx200t => "Kodak SFX 200T",
+        }
+    }
+
+    /// Compact stable tag used by the profile salt and the preset hash bytes.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::EastmanExr50d5245 => 1,
+            Self::EastmanColorNegIi100t5247 => 2,
+            Self::EastmanExr100t5248 => 3,
+            Self::EastmanColorNeg100t5254 => 4,
+            Self::KodakVision200t5274 => 5,
+            Self::KodakVision250d5246 => 6,
+            Self::KodakVision320t5277 => 7,
+            Self::EastmanColorHighSpeedNeg400t5294 => 8,
+            Self::KodakVision500t5279 => 9,
+            Self::KodakExpression500t5284 => 10,
+            Self::EastmanExr500t5296 => 11,
+            Self::KodakVision800t5289 => 12,
+            Self::KodakSfx200t => 13,
+        }
+    }
+
+    /// Resolves a stored menu key. Unknown keys never default.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.as_key() == key)
+    }
+
+    /// The Mondrian clean-room grain profile for this preset.
+    ///
+    /// `none` is exactly neutral: unit gains and a zero pattern salt, so the
+    /// kernel's neutral fast path reproduces Stage-C pixels bit-for-bit. Every
+    /// stock scales the existing lattice kernel only: `intensity_gain` and the
+    /// per-channel `strength_gain` scale amplitudes, `size_gain` scales the
+    /// lattice cell size, and `pattern_salt` (`index * 0x9E37_79B9`) shifts the
+    /// hash lattice pattern. These are Mondrian-authored profile values, not
+    /// Adobe `.grain` data and not a host-parity claim.
+    #[must_use]
+    pub const fn profile(self) -> FilmGrainPresetProfile {
+        let (intensity_gain, strength_gain, size_gain) = match self {
+            Self::None => (1.0, [1.0, 1.0, 1.0], 1.0),
+            Self::EastmanExr50d5245 => (0.72, [0.70, 0.81, 1.49], 1.46),
+            Self::EastmanColorNegIi100t5247 => (1.28, [0.76, 0.98, 1.26], 1.47),
+            Self::EastmanExr100t5248 => (0.93, [1.19, 0.54, 1.27], 1.44),
+            Self::EastmanColorNeg100t5254 => (0.55, [1.24, 0.54, 1.23], 2.39),
+            Self::KodakVision200t5274 => (0.84, [0.67, 0.87, 1.47], 1.52),
+            Self::KodakVision250d5246 => (0.92, [1.27, 0.82, 0.91], 1.43),
+            Self::KodakVision320t5277 => (1.00, [0.79, 0.76, 1.45], 1.57),
+            Self::EastmanColorHighSpeedNeg400t5294 => (0.98, [0.81, 0.84, 1.35], 1.45),
+            Self::KodakVision500t5279 => (1.41, [0.91, 0.66, 1.44], 1.54),
+            Self::KodakExpression500t5284 => (1.11, [0.62, 0.87, 1.51], 1.67),
+            Self::EastmanExr500t5296 => (1.53, [0.85, 0.89, 1.27], 1.43),
+            Self::KodakVision800t5289 => (1.42, [0.85, 0.81, 1.34], 1.59),
+            Self::KodakSfx200t => (1.14, [1.03, 0.71, 1.26], 1.42),
+        };
+        FilmGrainPresetProfile {
+            intensity_gain,
+            strength_gain,
+            size_gain,
+            pattern_salt: (self.as_u8() as u32).wrapping_mul(0x9E37_79B9),
+        }
+    }
+}
+
+/// One Mondrian clean-room grain-stock profile multiplied into the existing
+/// lattice kernel. Values are authored for Mondrian; they are not Adobe
+/// `.grain` tables and make no host-parity claim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmGrainPresetProfile {
+    /// Multiplier on the authored `intensity`.
+    pub intensity_gain: f32,
+    /// Per-channel multiplier on the authored RGB strengths (ignored under monochrome).
+    pub strength_gain: [f32; 3],
+    /// Multiplier on the lattice cell base `(1 + grain_size)`.
+    pub size_gain: f32,
+    /// Additive salt applied to the R/G/B (or shared luma) lattice salt.
+    pub pattern_salt: u32,
+}
+
+/// The two Film Grain viewing modes. `final` renders the full-frame result and
+/// ignores every preview-region value; `preview` observes the authored
+/// source-pixel rectangle over the processed output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilmGrainView {
+    /// Full-frame final output (the default); preview controls are inert.
+    Final,
+    /// Viewer comparison window over the final processed picture.
+    Preview,
+}
+
+impl FilmGrainView {
+    /// Mondrian default (`final`): Stage-C output is unchanged.
+    pub const DEFAULT: Self = Self::Final;
+
+    /// Every menu entry in Mondrian display order.
+    pub const ALL: [Self; 2] = [Self::Final, Self::Preview];
+
+    /// Stable persisted menu key.
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Final => "final",
+            Self::Preview => "preview",
+        }
+    }
+
+    /// Schema-owned fallback caption (localized copy lives in FTL).
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::Final => "最终输出",
+            Self::Preview => "预览",
+        }
+    }
+
+    /// Resolves a stored menu key. Unknown keys never default.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.as_key() == key)
+    }
+}
+
 /// The 31 authored Stage-A/B controls exactly as declared by the workbook.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilmGrainParameters {
@@ -623,7 +899,46 @@ impl FilmGrainStageC {
     }
 }
 
-/// Legacy/Stage-A/B/Stage-C structural classification of a `builtin.grain` bag.
+/// The seven validated Stage D preset and viewer-preview controls for one
+/// frame.
+///
+/// These values never enter [`FilmGrainGrade`] or its hash. The builder uses
+/// `preset` to scale the grade it was compiled with; `view` and the compiled
+/// preview window only add the existing `PreviewWindow` comparison node when
+/// `view = preview`. In `view = final` the centre/size/border values are
+/// validated (fail closed) and then ignored, so Final Output identity and
+/// pixels do not depend on them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmGrainStageD {
+    /// Selected clean-room preset (`none` keeps the Stage-C grade).
+    pub preset: FilmGrainPreset,
+    /// `final` ignores the region; `preview` emits the comparison node.
+    pub view: FilmGrainView,
+    /// Preview rectangle centre in source pixels.
+    pub center: [f32; 2],
+    /// Preview rectangle width in source pixels, `50..=1024`.
+    pub width: f32,
+    /// Preview rectangle height in source pixels, `50..=1024`.
+    pub height: f32,
+    /// Validated RGBA border when `preview_border` is true, else `[0; 4]`.
+    pub border: [f32; 4],
+}
+
+impl Default for FilmGrainStageD {
+    fn default() -> Self {
+        Self {
+            preset: FILM_GRAIN_DEFAULT_PRESET,
+            view: FILM_GRAIN_DEFAULT_VIEW,
+            center: FILM_GRAIN_DEFAULT_PREVIEW_CENTER,
+            width: FILM_GRAIN_DEFAULT_PREVIEW_WIDTH,
+            height: FILM_GRAIN_DEFAULT_PREVIEW_HEIGHT,
+            border: FILM_GRAIN_DEFAULT_PREVIEW_BORDER_COLOR,
+        }
+    }
+}
+
+/// Legacy/Stage-A/B/Stage-C/Stage-D structural classification of a
+/// `builtin.grain` bag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilmGrainDialect {
     /// The frozen `amount`/`size` subset: old `Grain { amount }` op.
@@ -631,9 +946,12 @@ pub enum FilmGrainDialect {
     /// The preserved complete 33-property legacy + Stage-A/B bag: the additive
     /// `FilmGrain` op with no matte nodes.
     StageAb,
-    /// The complete 44-property fresh bag: the additive `FilmGrain` op plus
-    /// optional Stage C matte/mask graph nodes.
+    /// The preserved complete 44-property Stage-C bag: the additive `FilmGrain`
+    /// op plus optional Stage C matte/mask graph nodes.
     StageC,
+    /// The complete 51-property fresh bag: Stage C plus the Stage D preset and
+    /// viewer-preview controls.
+    StageD,
 }
 
 /// Why Film Grain v2 controls or a frame could not be accepted.
@@ -677,10 +995,10 @@ pub enum FilmGrainError {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored bag is not a legacy subset, the complete Stage-A/B bag or the
-    /// complete fresh Stage-C bag.
+    /// The stored bag is not a legacy subset, the complete Stage-A/B bag, the
+    /// complete Stage-C bag or the complete fresh Stage-D bag.
     #[error(
-        "Film Grain bag must be a legacy amount/size subset, the complete 33-property Stage-A/B bag, or the complete fresh 44-property v2 bag"
+        "Film Grain bag must be a legacy amount/size subset, the complete 33-property Stage-A/B bag, the complete 44-property Stage-C bag, or the complete fresh 51-property v2 bag"
     )]
     MixedDialect,
     /// Film Grain controls were requested for a different effect type.
@@ -726,11 +1044,13 @@ fn validate_parameter(
 /// A validated, canonical Film Grain Stage-A/B grade compiled for one frame.
 ///
 /// Besides the canonical 31 parameters (with the rounded seed), it stores only
-/// the compiled per-frame sample indices `k`/`k+1` and the interpolation weight
-/// `w`; no raw time, RNG state or temporal history is retained.
+/// the selected preset, the compiled per-frame sample indices `k`/`k+1` and the
+/// interpolation weight `w`; no raw time, RNG state or temporal history is
+/// retained.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilmGrainGrade {
     parameters: FilmGrainParameters,
+    preset: FilmGrainPreset,
     seed: u32,
     sample_index: i64,
     next_sample_index: i64,
@@ -738,7 +1058,8 @@ pub struct FilmGrainGrade {
 }
 
 impl FilmGrainGrade {
-    /// Validates and compiles one Film Grain Stage-A/B grade for `frame_coordinate`.
+    /// Validates and compiles one Film Grain Stage-A/B grade for `frame_coordinate`
+    /// with the neutral `none` preset (the Stage-C grade exactly).
     ///
     /// Validation is fixed-order over the 31 parameters: finiteness first, then
     /// the inclusive hard range. `random_seed` is validated in `[0, 10000]` and
@@ -755,6 +1076,28 @@ impl FilmGrainGrade {
     /// [`FilmGrainError::NonFiniteFrameCoordinate`] naming the failing input.
     pub fn new(
         parameters: FilmGrainParameters,
+        frame_coordinate: f64,
+    ) -> Result<Self, FilmGrainError> {
+        Self::new_with_preset(parameters, FilmGrainPreset::None, frame_coordinate)
+    }
+
+    /// Validates and compiles one Film Grain Stage-A/B grade for
+    /// `frame_coordinate` with an explicit clean-room preset profile.
+    ///
+    /// The preset only tags the validated grade with the selected profile;
+    /// the 31 authored controls are never overwritten. `none` is stored as
+    /// [`FilmGrainPreset::None`] and leaves every kernel and hash byte
+    /// identical to [`Self::new`]. Any non-`none` preset adds its profile
+    /// fields to the hash and scales the kernel through `intensity_gain`,
+    /// `strength_gain`, `size_gain` and `pattern_salt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilmGrainError::NonFinite`], [`FilmGrainError::OutOfRange`] or
+    /// [`FilmGrainError::NonFiniteFrameCoordinate`] naming the failing input.
+    pub fn new_with_preset(
+        parameters: FilmGrainParameters,
+        preset: FilmGrainPreset,
         frame_coordinate: f64,
     ) -> Result<Self, FilmGrainError> {
         let intensity = validate_parameter(
@@ -1003,6 +1346,7 @@ impl FilmGrainGrade {
                 animation_smoothly,
                 random_seed: seed as f32,
             },
+            preset,
             seed,
             sample_index,
             next_sample_index,
@@ -1014,6 +1358,12 @@ impl FilmGrainGrade {
     #[must_use]
     pub const fn parameters(&self) -> &FilmGrainParameters {
         &self.parameters
+    }
+
+    /// The selected clean-room stock preset (`none` for a Stage-C grade).
+    #[must_use]
+    pub const fn preset(&self) -> FilmGrainPreset {
+        self.preset
     }
 
     /// The quantized integer random seed in `[0, 10000]`.
@@ -1050,6 +1400,9 @@ impl FilmGrainGrade {
     /// weights zero). A zero animation speed, zero tint amount and an invisible
     /// tint still render because they only shape an otherwise active
     /// perturbation; `monochrome` ignores channel balance and RGB strengths.
+    /// Every clean-room preset profile has positive gains, so the preset never
+    /// turns an otherwise active grade into the identity (and `none` is the
+    /// neutral default).
     #[must_use]
     pub fn is_identity(&self) -> bool {
         let p = &self.parameters;
@@ -1096,6 +1449,12 @@ impl FilmGrainGrade {
     /// bag changes neither this hash nor any pixel. Every v2 control is hashed
     /// even when its mechanism is inactive (for example RGB strengths under
     /// monochrome), so changing any v2 parameter always produces a new key.
+    ///
+    /// A non-`none` Stage-D preset additionally writes a `0x01` marker, the
+    /// preset byte and all five profile fields (intensity gain, three strength
+    /// gains, size gain and pattern salt) so tuning the profile table also
+    /// invalidates cached results. `none` writes nothing at all, keeping the
+    /// Stage-C hash bytes and cache keys bit-identical.
     pub fn hash_controls(&self, state: &mut impl Hasher) {
         let p = &self.parameters;
         p.intensity.to_bits().hash(state);
@@ -1134,6 +1493,17 @@ impl FilmGrainGrade {
         self.sample_index.hash(state);
         self.next_sample_index.hash(state);
         self.blend_weight.to_bits().hash(state);
+        if self.preset != FilmGrainPreset::None {
+            0x01_u8.hash(state);
+            self.preset.as_u8().hash(state);
+            let profile = self.preset.profile();
+            profile.intensity_gain.to_bits().hash(state);
+            for gain in profile.strength_gain {
+                gain.to_bits().hash(state);
+            }
+            profile.size_gain.to_bits().hash(state);
+            profile.pattern_salt.hash(state);
+        }
     }
 }
 
@@ -1163,10 +1533,10 @@ fn has_grain_parameter(effect: &EffectNode, parameter: &str) -> bool {
 }
 
 /// Structural presentation predicate: true when a Grain bag stores at least
-/// one of the 42 v2-exclusive keys (Stage A/B or Stage C), even when the rest
-/// of the bag is malformed. Legacy bags store none of them. Definition-stable
-/// identity keeps the answer unchanged after clip placement namespaces the
-/// authoring paths.
+/// one of the 49 v2-exclusive keys (Stage A/B, Stage C or Stage D), even when
+/// the rest of the bag is malformed. Legacy bags store none of them.
+/// Definition-stable identity keeps the answer unchanged after clip placement
+/// namespaces the authoring paths.
 #[must_use]
 pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
     if effect.effect_type != EffectType::Grain {
@@ -1175,6 +1545,7 @@ pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
     FILM_GRAIN_V2_PARAMETER_IDS
         .iter()
         .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS.iter())
+        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS.iter())
         .any(|parameter| has_grain_parameter(effect, parameter))
 }
 
@@ -1183,10 +1554,12 @@ pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
 /// The legacy dialect is any saved subset of `amount`/`size` with no v2 key
 /// and no other key. A Stage-A/B-only v2 key selects the preserved complete
 /// 33-property shape (both legacy rows plus all 31 Stage-A/B keys). Any Stage C
-/// key selects the fresh Stage-C shape, which must carry exactly all 44
-/// canonical descriptors (legacy + 31 Stage-A/B + 11 Stage C). Partial, mixed,
-/// duplicate and extra-key bags fail closed; nothing is defaulted, inferred or
-/// silently migrated here.
+/// key (with no Stage D key) selects the preserved Stage-C shape, which must
+/// carry exactly all 44 canonical descriptors (legacy + 31 Stage-A/B + 11
+/// Stage C). Any Stage D key selects the fresh Stage-D shape, which must carry
+/// exactly all 51 descriptors (legacy + 31 Stage-A/B + 11 Stage C + 7 Stage
+/// D). Partial, mixed, duplicate and extra-key bags fail closed; nothing is
+/// defaulted, inferred or silently migrated here.
 ///
 /// # Errors
 ///
@@ -1213,8 +1586,9 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
         stored.contains(&&expected)
     };
     let has_stage_c = FILM_GRAIN_STAGE_C_PARAMETER_IDS.iter().any(|parameter| has(parameter));
+    let has_stage_d = FILM_GRAIN_STAGE_D_PARAMETER_IDS.iter().any(|parameter| has(parameter));
     let has_stage_ab = FILM_GRAIN_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    if !has_stage_ab && !has_stage_c {
+    if !has_stage_ab && !has_stage_c && !has_stage_d {
         let only_legacy = stored.iter().all(|parameter_id| {
             FILM_GRAIN_LEGACY_PARAMETER_IDS
                 .iter()
@@ -1225,11 +1599,14 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
         }
         return Ok(FilmGrainDialect::Legacy);
     }
-    let stage_c = has_stage_c;
+    let stage_c = has_stage_c || has_stage_d;
     let mut required = FILM_GRAIN_LEGACY_PARAMETER_IDS.to_vec();
     required.extend(FILM_GRAIN_V2_PARAMETER_IDS);
     if stage_c {
         required.extend(FILM_GRAIN_STAGE_C_PARAMETER_IDS);
+    }
+    if has_stage_d {
+        required.extend(FILM_GRAIN_STAGE_D_PARAMETER_IDS);
     }
     for parameter in &required {
         if !has(parameter) {
@@ -1239,7 +1616,9 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
     if stored.len() != required.len() {
         return Err(FilmGrainError::MixedDialect);
     }
-    Ok(if stage_c {
+    Ok(if has_stage_d {
+        FilmGrainDialect::StageD
+    } else if stage_c {
         FilmGrainDialect::StageC
     } else {
         FilmGrainDialect::StageAb
@@ -1249,13 +1628,16 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
 /// Evaluates a Grain node at `time`.
 ///
 /// Returns `Ok(None)` for the frozen legacy dialect (the caller keeps the old
-/// `amount` path, reading only `amount`). A Stage-A/B or Stage-C node returns
-/// the validated canonical grade compiled for the resolved frame coordinate;
-/// the legacy `amount` and `size` are never read in those dialects. Every
-/// Stage-A/B property is evaluated at the exact authored time and validated,
-/// so animated values are checked per frame. A Stage-C node also validates the
-/// 11 matte/mask controls (their nodes are appended by the builder, not folded
-/// into the grade). Any failure is a typed error naming the parameter; the
+/// `amount` path, reading only `amount`). A Stage-A/B, Stage-C or Stage-D node
+/// returns the validated canonical grade compiled for the resolved frame
+/// coordinate; the legacy `amount` and `size` are never read in those
+/// dialects. Every Stage-A/B property is evaluated at the exact authored time
+/// and validated, so animated values are checked per frame. A Stage-C node
+/// also validates the 11 matte/mask controls (their nodes are appended by the
+/// builder, not folded into the grade); a Stage-D node additionally validates
+/// the preset and the six viewer-preview controls in schema order. A
+/// non-`none` preset is compiled into the grade without overwriting the 31
+/// authored controls. Any failure is a typed error naming the parameter; the
 /// caller must fail closed as `InvalidAuthorState` and never fall back to
 /// legacy.
 ///
@@ -1267,8 +1649,8 @@ pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmG
 /// # Errors
 ///
 /// Propagates the structural/dialect and per-parameter validation errors from
-/// [`film_grain_dialect`], the value readers, [`FilmGrainGrade::new`] and
-/// [`film_grain_stage_c_from_node`].
+/// [`film_grain_dialect`], the value readers, [`FilmGrainGrade::new_with_preset`],
+/// [`film_grain_stage_c_from_node`] and [`film_grain_stage_d_from_node`].
 pub fn film_grain_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
@@ -1299,6 +1681,15 @@ pub fn film_grain_grade_from_node(
         PropertyValue::Enum(key) => FilmGrainBlendMode::from_key(&key)
             .ok_or(FilmGrainError::UnknownOption { parameter: "blend_mode", key })?,
         _ => return Err(FilmGrainError::WrongType { parameter: "blend_mode" }),
+    };
+    let preset = if dialect == FilmGrainDialect::StageD {
+        match value("preset")? {
+            PropertyValue::Enum(key) => FilmGrainPreset::from_key(&key)
+                .ok_or(FilmGrainError::UnknownOption { parameter: "preset", key })?,
+            _ => return Err(FilmGrainError::WrongType { parameter: "preset" }),
+        }
+    } else {
+        FilmGrainPreset::None
     };
     let parameters = FilmGrainParameters {
         intensity: number("intensity")?,
@@ -1336,9 +1727,12 @@ pub fn film_grain_grade_from_node(
     let frame_coordinate = frame_context
         .map(|frames| frames.frame_coordinate(time))
         .unwrap_or_else(|| time.to_f64() * FILM_GRAIN_FALLBACK_FRAME_RATE);
-    let grade = FilmGrainGrade::new(parameters, frame_coordinate)?;
-    if dialect == FilmGrainDialect::StageC {
+    let grade = FilmGrainGrade::new_with_preset(parameters, preset, frame_coordinate)?;
+    if matches!(dialect, FilmGrainDialect::StageC | FilmGrainDialect::StageD) {
         parse_stage_c(effect, time)?;
+    }
+    if dialect == FilmGrainDialect::StageD {
+        parse_stage_d(effect, time)?;
     }
     Ok(Some(grade))
 }
@@ -1346,12 +1740,13 @@ pub fn film_grain_grade_from_node(
 /// Validates and compiles the eleven Stage C matte/mask controls for `time`.
 ///
 /// Returns `Ok(None)` for the frozen legacy dialect and the preserved
-/// Stage-A/B dialect (which never reads a Stage C key). A Stage-C node returns
-/// the canonical controls in schema order with the same finiteness, hard-range
-/// and menu-key validation as the grade. `matte_source` must be a valid static
-/// [`PropertyValue::VisualSource`] (bound or explicitly `Unbound`); a wrong
-/// value type is [`FilmGrainError::WrongType`] and an invalid stored source
-/// binding is [`FilmGrainError::InvalidVisualSource`].
+/// Stage-A/B dialect (which never reads a Stage C key). A Stage-C or Stage-D
+/// node returns the canonical controls in schema order with the same
+/// finiteness, hard-range and menu-key validation as the grade.
+/// `matte_source` must be a valid static [`PropertyValue::VisualSource`] (bound
+/// or explicitly `Unbound`); a wrong value type is
+/// [`FilmGrainError::WrongType`] and an invalid stored source binding is
+/// [`FilmGrainError::InvalidVisualSource`].
 ///
 /// # Errors
 ///
@@ -1362,16 +1757,53 @@ pub fn film_grain_stage_c_from_node(
     effect: &EffectNode,
     time: TimelineTime,
 ) -> Result<Option<FilmGrainStageC>, FilmGrainError> {
-    if film_grain_dialect(effect)? != FilmGrainDialect::StageC {
+    if !matches!(
+        film_grain_dialect(effect)?,
+        FilmGrainDialect::StageC | FilmGrainDialect::StageD
+    ) {
         return Ok(None);
     }
     parse_stage_c(effect, time).map(Some)
+}
+
+/// Validates and compiles the seven Stage D preset and viewer-preview controls
+/// for `time`.
+///
+/// Returns `Ok(None)` for the frozen legacy dialect and the preserved
+/// Stage-A/B and Stage-C dialects (which never read a Stage D key). A Stage-D
+/// node returns the canonical controls in schema order: the `preset` and
+/// `view` menu keys, a finite `preview_center` vector, `preview_width` and
+/// `preview_height` in the inclusive `50..=1024` range, and the validated
+/// RGBA `preview_border_color`. `border` is that colour when `preview_border`
+/// is true and `[0.0; 4]` otherwise; all seven controls are still validated
+/// when `preview_border` is false or `view = final`.
+///
+/// # Errors
+///
+/// Propagates structural errors from [`film_grain_dialect`] and parameter-named
+/// value errors. Every Stage D control fails closed; nothing is defaulted,
+/// clamped or migrated.
+pub fn film_grain_stage_d_from_node(
+    effect: &EffectNode,
+    time: TimelineTime,
+) -> Result<Option<FilmGrainStageD>, FilmGrainError> {
+    if film_grain_dialect(effect)? != FilmGrainDialect::StageD {
+        return Ok(None);
+    }
+    parse_stage_d(effect, time).map(Some)
 }
 
 /// Validates one stored RGBA color using the hard 0..1 contract and returns its
 /// RGB channels. Every component (including the ignored alpha) must be finite
 /// and within range.
 fn validated_color_rgb(parameter: &'static str, color: Color) -> Result<[f32; 3], FilmGrainError> {
+    let [r, g, b, _] = validated_color_rgba(parameter, color)?;
+    Ok([r, g, b])
+}
+
+/// Validates one stored RGBA color using the hard 0..1 contract and returns all
+/// four channels. Every component must be finite and within range.
+fn validated_color_rgba(parameter: &'static str, color: Color) -> Result<[f32; 4], FilmGrainError> {
     if !color.r.is_finite() || !color.g.is_finite() || !color.b.is_finite() || !color.a.is_finite()
     {
         return Err(FilmGrainError::NonFinite { parameter });
@@ -1383,7 +1815,7 @@ fn validated_color_rgb(parameter: &'static str, color: Color) -> Result<[f32; 3]
     {
         return Err(FilmGrainError::OutOfRange { parameter });
     }
-    Ok([color.r, color.g, color.b])
+    Ok([color.r, color.g, color.b, color.a])
 }
 
 /// Parses and validates the 11 Stage C controls of an already-classified
@@ -1480,6 +1912,70 @@ fn parse_stage_c(
     })
 }
 
+/// Parses and validates the seven Stage D controls of an already-classified
+/// Stage-D bag, in schema order.
+fn parse_stage_d(
+    effect: &EffectNode,
+    time: TimelineTime,
+) -> Result<FilmGrainStageD, FilmGrainError> {
+    let value = |parameter: &'static str| -> Result<PropertyValue, FilmGrainError> {
+        effect
+            .evaluate_parameter(&grain_parameter_id(parameter), time)
+            .ok_or(FilmGrainError::MissingParameter { parameter })
+    };
+    let number = |parameter: &'static str| match value(parameter)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(FilmGrainError::WrongType { parameter }),
+    };
+    let boolean = |parameter: &'static str| match value(parameter)? {
+        PropertyValue::Bool(flag) => Ok(flag),
+        _ => Err(FilmGrainError::WrongType { parameter }),
+    };
+    let enum_key = |parameter: &'static str| match value(parameter)? {
+        PropertyValue::Enum(key) => Ok(key),
+        _ => Err(FilmGrainError::WrongType { parameter }),
+    };
+    let preset_key = enum_key("preset")?;
+    let preset = FilmGrainPreset::from_key(&preset_key)
+        .ok_or(FilmGrainError::UnknownOption { parameter: "preset", key: preset_key })?;
+    let view_key = enum_key("view")?;
+    let view = FilmGrainView::from_key(&view_key)
+        .ok_or(FilmGrainError::UnknownOption { parameter: "view", key: view_key })?;
+    let center = match value("preview_center")? {
+        PropertyValue::Vec2(center) => {
+            let center = center.to_array();
+            if !center.iter().all(|component| component.is_finite()) {
+                return Err(FilmGrainError::NonFinite { parameter: "preview_center" });
+            }
+            center.map(canonical_zero)
+        }
+        _ => return Err(FilmGrainError::WrongType { parameter: "preview_center" }),
+    };
+    let width = validate_parameter(
+        "preview_width",
+        number("preview_width")?,
+        FILM_GRAIN_MIN_PREVIEW_SIZE,
+        FILM_GRAIN_MAX_PREVIEW_SIZE,
+    )?;
+    let height = validate_parameter(
+        "preview_height",
+        number("preview_height")?,
+        FILM_GRAIN_MIN_PREVIEW_SIZE,
+        FILM_GRAIN_MAX_PREVIEW_SIZE,
+    )?;
+    let preview_border = boolean("preview_border")?;
+    let border_color = match value("preview_border_color")? {
+        PropertyValue::Color(color) => validated_color_rgba("preview_border_color", color)?,
+        _ => return Err(FilmGrainError::WrongType { parameter: "preview_border_color" }),
+    };
+    let border = if preview_border {
+        border_color
+    } else {
+        [0.0; 4]
+    };
+    Ok(FilmGrainStageD { preset, view, center, width, height, border })
+}
+
 /// Keeps Film Grain v2 authoring errors parameter-named when the generic
 /// property-schema gate rejects a tampered or reopened node first. Legacy bags
 /// return `None` here and keep the generic legacy validation message.
@@ -1492,15 +1988,20 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
         .map(|error| error.to_string())
 }
 
-/// Primitive temporal input extent declared for a Stage C Grain instance.
+/// Primitive temporal input extent declared for a Stage C or Stage D Grain
+/// instance.
 ///
-/// Only a Stage-C bag with a potentially positive mix and a bound, retimed
-/// visual-source matte reads an auxiliary history sample. The finite extent is
-/// the exact authored retime offset; every other Stage C (and every legacy or
-/// Stage-A/B) instance stays current-frame. The grain kernel never reads
-/// primary history.
+/// Only a Stage-C/Stage-D bag with a potentially positive mix and a bound,
+/// retimed visual-source matte reads an auxiliary history sample. The finite
+/// extent is the exact authored retime offset; every other Stage-C/Stage-D
+/// (and every legacy or Stage-A/B) instance stays current-frame. The Stage D
+/// `view = preview` node is a current-frame comparison and adds no temporal
+/// read; the grain kernel never reads primary history.
 pub(crate) fn author_time_extent(effect: &EffectNode) -> crate::EffectTemporalInputExtent {
-    if !matches!(film_grain_dialect(effect), Ok(FilmGrainDialect::StageC)) {
+    if !matches!(
+        film_grain_dialect(effect),
+        Ok(FilmGrainDialect::StageC | FilmGrainDialect::StageD)
+    ) {
         return crate::EffectTemporalInputExtent::CURRENT_FRAME;
     }
     let amount = grain_parameter_id("blend_amount");
@@ -1626,22 +2127,33 @@ pub(crate) fn append_film_grain_matte(
     Ok(Some(feathered))
 }
 
-/// Per-channel lattice scales for one compiled grade: `(sx, sy)` for each
-/// coloured field, or the shared luma field when monochrome (all three entries
-/// are identical).
+/// Per-channel lattice scales and effective salts for one compiled grade:
+/// `(sx, sy)` for each coloured field, or the shared luma field when monochrome
+/// (all three scale entries are identical). `salt` already includes the preset
+/// `pattern_salt`; for `none` it is exactly the base R/G/B or luminance salt.
 struct FilmGrainLattice {
     scale_x: [f32; 3],
     scale_y: [f32; 3],
+    salt: [u32; 3],
     monochrome: bool,
 }
 
 impl FilmGrainLattice {
-    /// `base = 1 + grain_size`; `a = 0.25 + 0.75 * aspect_ratio`;
+    /// `base = (1 + grain_size) * size_gain`; `a = 0.25 + 0.75 * aspect_ratio`;
     /// `f_c = monochrome ? 1 : 0.5 + 0.5 * ch_size[c]`;
-    /// `sx_c = base * a * f_c`; `sy_c = base * f_c / a`.
+    /// `sx_c = base * a * f_c`; `sy_c = base * f_c / a`;
+    /// `salt_eff[c] = base_salt[c].wrapping_add(pattern_salt)`.
+    /// `none` takes the exact neutral fast path: `size_gain == 1` is not
+    /// multiplied and `pattern_salt == 0` is not added.
     fn for_grade(grade: &FilmGrainGrade) -> Self {
         let p = &grade.parameters;
-        let base = 1.0 + p.grain_size;
+        let preset = grade.preset;
+        let profile = preset.profile();
+        let base = if preset == FilmGrainPreset::None {
+            1.0 + p.grain_size
+        } else {
+            (1.0 + p.grain_size) * profile.size_gain
+        };
         let aspect = 0.25 + 0.75 * p.aspect_ratio;
         let channel_sizes = if p.monochrome {
             [1.0_f32; 3]
@@ -1659,7 +2171,17 @@ impl FilmGrainLattice {
             scale_x[channel] = base * aspect * factor;
             scale_y[channel] = base * factor / aspect;
         }
-        Self { scale_x, scale_y, monochrome: p.monochrome }
+        let base_salts = if p.monochrome {
+            [NOISE_SALT_LUMINANCE; 3]
+        } else {
+            [NOISE_SALT_RED, NOISE_SALT_GREEN, NOISE_SALT_BLUE]
+        };
+        let salt = if preset == FilmGrainPreset::None {
+            base_salts
+        } else {
+            base_salts.map(|salt| salt.wrapping_add(profile.pattern_salt))
+        };
+        Self { scale_x, scale_y, salt, monochrome: p.monochrome }
     }
 }
 
@@ -1741,7 +2263,7 @@ fn channel_fields(grade: &FilmGrainGrade, lattice: &FilmGrainLattice, x: f32, y:
             grade,
             lattice.scale_x[0],
             lattice.scale_y[0],
-            NOISE_SALT_LUMINANCE,
+            lattice.salt[0],
             x,
             y,
         );
@@ -1752,7 +2274,7 @@ fn channel_fields(grade: &FilmGrainGrade, lattice: &FilmGrainLattice, x: f32, y:
                 grade,
                 lattice.scale_x[0],
                 lattice.scale_y[0],
-                NOISE_SALT_RED,
+                lattice.salt[0],
                 x,
                 y,
             ),
@@ -1760,7 +2282,7 @@ fn channel_fields(grade: &FilmGrainGrade, lattice: &FilmGrainLattice, x: f32, y:
                 grade,
                 lattice.scale_x[1],
                 lattice.scale_y[1],
-                NOISE_SALT_GREEN,
+                lattice.salt[1],
                 x,
                 y,
             ),
@@ -1768,7 +2290,7 @@ fn channel_fields(grade: &FilmGrainGrade, lattice: &FilmGrainLattice, x: f32, y:
                 grade,
                 lattice.scale_x[2],
                 lattice.scale_y[2],
-                NOISE_SALT_BLUE,
+                lattice.salt[2],
                 x,
                 y,
             ),
@@ -1849,7 +2371,8 @@ fn channel_tone_weights(parameters: &FilmGrainParameters, luma: f32) -> [f32; 3]
     weights
 }
 
-/// Applies one Stage-A/B pixel exactly as the disclosed formulas specify.
+/// Applies one Stage-A/B pixel exactly as the disclosed formulas specify,
+/// scaled by the Stage D clean-room stock profile when a preset is active.
 ///
 /// Pixels with any non-finite RGB/A component or non-positive alpha are
 /// returned bit-untouched. Otherwise the straight RGB values are perturbed
@@ -1890,6 +2413,15 @@ fn apply_grain_pixel(
         parameters.green_strength,
         parameters.blue_strength,
     ];
+    let preset = grade.preset;
+    let profile = preset.profile();
+    // Neutral fast path: `none` does not multiply by 1.0, so every Stage-C
+    // operation and its rounding order is reproduced bit-for-bit.
+    let intensity = if preset == FilmGrainPreset::None {
+        parameters.intensity
+    } else {
+        parameters.intensity * profile.intensity_gain
+    };
     let mut output = [0.0_f32; 3];
     for channel in 0..3 {
         let n = fields[channel];
@@ -1910,10 +2442,12 @@ fn apply_grain_pixel(
         let g = chroma + tint_amount * tint * field_luma;
         let gain = if parameters.monochrome {
             1.0
-        } else {
+        } else if preset == FilmGrainPreset::None {
             strengths[channel]
+        } else {
+            strengths[channel] * profile.strength_gain[channel]
         };
-        let delta = FILM_GRAIN_DEPTH * parameters.intensity * gain * weights[channel] * g;
+        let delta = FILM_GRAIN_DEPTH * intensity * gain * weights[channel] * g;
         let source = pixel[channel];
         // Blend weights use the clamped source component only.
         let s = source.clamp(0.0, 1.0);

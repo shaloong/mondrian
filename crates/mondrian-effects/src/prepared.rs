@@ -1587,12 +1587,15 @@ pub(crate) fn validate_effect_schema_in_project(
     if effect.effect_type == crate::EffectType::Grain {
         // FLM-01 additive v2 on the legacy builtin: a bag with only Stage-A/B
         // keys must carry exactly the preserved 33-descriptor shape (legacy
-        // amount/size plus the 31 Stage-A/B keys). Any Stage C key selects the
-        // fresh Stage-C shape, which must carry exactly all 44 descriptors
-        // (legacy + 31 Stage-A/B + 11 Stage C). The legacy dialect is any saved
-        // subset of amount/size validated against the frozen two-descriptor
-        // contract. Partial, mixed, duplicate and extra bags fail closed; old
-        // bags are never backfilled and the legacy amount/size are inert in v2.
+        // amount/size plus the 31 Stage-A/B keys). Any Stage C key with no
+        // Stage D key selects the preserved Stage-C shape, which must carry
+        // exactly all 44 descriptors (legacy + 31 Stage-A/B + 11 Stage C). Any
+        // Stage D key selects the fresh Stage-D shape, which must carry exactly
+        // all 51 descriptors (legacy + 31 Stage-A/B + 11 Stage C + 7 Stage D).
+        // The legacy dialect is any saved subset of amount/size validated
+        // against the frozen two-descriptor contract. Partial, mixed,
+        // duplicate and extra bags fail closed; old bags are never backfilled
+        // and the legacy amount/size are inert in v2.
         let dialect = crate::film_grain::film_grain_dialect(effect).map_err(|error| {
             EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -1601,11 +1604,18 @@ pub(crate) fn validate_effect_schema_in_project(
             }
         })?;
         if dialect != crate::FilmGrainDialect::Legacy {
-            let stage_c = dialect == crate::FilmGrainDialect::StageC;
+            let stage_c = matches!(
+                dialect,
+                crate::FilmGrainDialect::StageC | crate::FilmGrainDialect::StageD
+            );
+            let stage_d = dialect == crate::FilmGrainDialect::StageD;
             let mut required = crate::FILM_GRAIN_LEGACY_PARAMETER_IDS.to_vec();
             required.extend(crate::FILM_GRAIN_V2_PARAMETER_IDS);
             if stage_c {
                 required.extend(crate::FILM_GRAIN_STAGE_C_PARAMETER_IDS);
+            }
+            if stage_d {
+                required.extend(crate::FILM_GRAIN_STAGE_D_PARAMETER_IDS);
             }
             let allowed_expected = required
                 .iter()
@@ -1625,7 +1635,9 @@ pub(crate) fn validate_effect_schema_in_project(
                 .map(|parameter_id| parameter_id.as_str())
                 .collect::<Vec<_>>();
             if !missing.is_empty() || !unexpected.is_empty() {
-                let dialect_name = if stage_c {
+                let dialect_name = if stage_d {
+                    "Film Grain Stage-D v2"
+                } else if stage_c {
                     "Film Grain Stage-C v2"
                 } else {
                     "Film Grain Stage-A/B v2"
@@ -1668,6 +1680,15 @@ pub(crate) fn validate_effect_schema_in_project(
                 reason: error.to_string(),
             })?;
             crate::film_grain::film_grain_stage_c_from_node(
+                effect,
+                mondrian_core::TimelineTime::ZERO,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            crate::film_grain::film_grain_stage_d_from_node(
                 effect,
                 mondrian_core::TimelineTime::ZERO,
             )
@@ -2027,14 +2048,17 @@ fn specialize_builtin_definition(
             ..contract
         },
         crate::EffectType::Grain => {
-            // Stage C bags build a matte/mask DAG around the unchanged CPU-only
-            // FilmGrain op, so they alone opt into GeneralDag. A retimed bound
-            // mask source raises the declared temporal input to its exact
-            // authored offset when the amount can activate the matte; legacy
-            // and preserved Stage-A/B bags keep the static Grain contract.
+            // Stage C and Stage D bags build a matte/mask DAG and/or the
+            // existing PreviewWindow observation node around the unchanged
+            // CPU-only FilmGrain op, so they alone opt into GeneralDag. A
+            // retimed bound mask source raises the declared temporal input to
+            // its exact authored offset when the amount can activate the
+            // matte; the Stage D preview window is current-frame only and adds
+            // no temporal read. Legacy and preserved Stage-A/B bags keep the
+            // static Grain contract.
             if !matches!(
                 crate::film_grain::film_grain_dialect(effect),
-                Ok(crate::FilmGrainDialect::StageC)
+                Ok(crate::FilmGrainDialect::StageC | crate::FilmGrainDialect::StageD)
             ) {
                 return definition;
             }

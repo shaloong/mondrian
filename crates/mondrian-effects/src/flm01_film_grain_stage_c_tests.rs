@@ -80,13 +80,16 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-/// Removes the eleven Stage C descriptors while preserving the exact stored
-/// authoring paths (including namespaced placed-clip paths), producing the
-/// preserved 33-property Stage-A/B bag for compatibility checks.
+/// Removes the seven Stage D and eleven Stage C descriptors while preserving
+/// the exact stored authoring paths (including namespaced placed-clip paths),
+/// producing the preserved 33-property Stage-A/B bag for compatibility checks.
 fn strip_stage_c(effect: &EffectNode) -> EffectNode {
     let mut value = serde_json::to_value(effect).expect("serialize Grain");
     let bag = value["properties"]["properties"].as_object_mut().expect("property map");
-    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
+    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS
+        .into_iter()
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+    {
         let expected = id(parameter);
         let stored_path = effect
             .properties

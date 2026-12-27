@@ -7320,11 +7320,14 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
             // first and inert; the 31 Stage-A/B controls follow in workbook
             // order under the existing 颗粒 group, including the nine RGB
             // tonal-balance weights between midpoint and the animation rows.
-            // The 11 Stage C matte/mask controls are appended after random_seed.
-            // A fresh bag carries all 44 descriptors; legacy bags are never
-            // backfilled and preserved 33-property Stage-A/B bags stay valid.
+            // The 11 Stage C matte/mask controls are appended after random_seed
+            // and the 7 Stage D preset/viewer-preview controls after
+            // matte_size. A fresh bag carries all 51 descriptors; legacy bags
+            // are never backfilled and preserved 33-property Stage-A/B and
+            // 44-property Stage-C bags stay valid.
             properties = legacy_grain_properties();
             const GROUP: &str = "颗粒";
+            const PREVIEW_GROUP: &str = "颗粒预览区域";
             let defaults = crate::FilmGrainParameters::default();
             for (parameter, label, default, maximum, step) in [
                 (
@@ -7816,6 +7819,117 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                         )
                     })
                     .collect(),
+            );
+            // FLM-01 Stage D: the clean-room preset menu stays under the
+            // existing 颗粒 group; the six viewer-preview controls live in
+            // their own 颗粒预览区域 group. The preset is a real stored menu
+            // whose profile scales the kernel; the preview values are validated
+            // in every Viewing Mode and only add the generic PreviewWindow
+            // observation node when view = preview (default final ignores them).
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "preset",
+                GROUP,
+                "预设",
+                crate::FilmGrainPreset::DEFAULT.as_key(),
+                crate::FilmGrainPreset::ALL
+                    .into_iter()
+                    .map(|preset| {
+                        let key = preset.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            preset.caption(),
+                            format!("builtin.grain.preset.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "view",
+                PREVIEW_GROUP,
+                "查看模式",
+                crate::FilmGrainView::DEFAULT.as_key(),
+                crate::FilmGrainView::ALL
+                    .into_iter()
+                    .map(|view| {
+                        let key = view.as_key();
+                        ParameterEnumOption::new(
+                            key,
+                            view.caption(),
+                            format!("builtin.grain.view.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "preview_center",
+                PREVIEW_GROUP,
+                "中心",
+                PropertyValue::Vec2(glam::Vec2::new(
+                    crate::FILM_GRAIN_DEFAULT_PREVIEW_CENTER[0],
+                    crate::FILM_GRAIN_DEFAULT_PREVIEW_CENTER[1],
+                )),
+                None,
+                None,
+                None,
+            );
+            for (parameter, label, default) in [
+                (
+                    "preview_width",
+                    "宽度",
+                    crate::FILM_GRAIN_DEFAULT_PREVIEW_WIDTH,
+                ),
+                (
+                    "preview_height",
+                    "高度",
+                    crate::FILM_GRAIN_DEFAULT_PREVIEW_HEIGHT,
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    PREVIEW_GROUP,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(f64::from(crate::FILM_GRAIN_MIN_PREVIEW_SIZE)),
+                    Some(f64::from(crate::FILM_GRAIN_MAX_PREVIEW_SIZE)),
+                    Some(1.0),
+                );
+            }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "preview_border",
+                PREVIEW_GROUP,
+                "显示方框",
+                PropertyValue::Bool(crate::FILM_GRAIN_DEFAULT_PREVIEW_BORDER),
+                None,
+                None,
+                None,
+            );
+            // Like tint_color/match_color, the stored value is RGBA; all four
+            // channels are hard-bounded 0..=1 and validated by the builder.
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "preview_border_color",
+                PREVIEW_GROUP,
+                "方框颜色",
+                PropertyValue::Color(Color {
+                    r: crate::FILM_GRAIN_DEFAULT_PREVIEW_BORDER_COLOR[0],
+                    g: crate::FILM_GRAIN_DEFAULT_PREVIEW_BORDER_COLOR[1],
+                    b: crate::FILM_GRAIN_DEFAULT_PREVIEW_BORDER_COLOR[2],
+                    a: crate::FILM_GRAIN_DEFAULT_PREVIEW_BORDER_COLOR[3],
+                }),
+                Some(0.0),
+                Some(1.0),
+                Some(0.01),
             );
         }
         EffectType::ChromaKey => {
@@ -23131,6 +23245,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Normalized,
         (EffectType::Grain, "blend_amount") => ParameterUnit::Percent,
         (EffectType::Grain, "matte_blur") => ParameterUnit::Pixels,
+        (EffectType::Grain, "preview_center" | "preview_width" | "preview_height") => {
+            ParameterUnit::Pixels
+        }
         (EffectType::Grain, "match_tolerance" | "match_softness") => ParameterUnit::Normalized,
         (EffectType::KeyCleaner, "other_edge_radius") => ParameterUnit::Pixels,
         (EffectType::KeyCleaner, "reduce_chatter") => ParameterUnit::Normalized,
@@ -26283,10 +26400,44 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                         // unless the exact validated grade is the identity.
                         // Never fall back to the legacy amount path; the old
                         // amount/size are inert here.
+                        let original = graph.current_output();
+                        let stage_d =
+                            crate::film_grain::film_grain_stage_d_from_node(effect, context.time)
+                                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            })?;
+                        // Stage D's viewer-only comparison window is compiled
+                        // before the identity early return: a preview box with a
+                        // non-zero border alpha is still a real observation of
+                        // original vs original even when grain is off.
+                        let preview =
+                            match stage_d {
+                                Some(stage) if stage.view == crate::FilmGrainView::Preview => {
+                                    let window = crate::EffectPreviewWindow::new(
+                                        stage.center,
+                                        [stage.width, stage.height],
+                                        stage.border,
+                                    )
+                                    .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                                        effect_key: effect.effect_type.key(),
+                                        effect_id: effect.id,
+                                        reason: "invalid Film Grain preview window".to_owned(),
+                                    })?;
+                                    Some((window, stage.border))
+                                }
+                                _ => None,
+                            };
                         if grade.is_identity() {
+                            if let Some((window, border)) = preview
+                                && border[3] > 0.0
+                            {
+                                let node = graph.add_preview_window(original, original, window);
+                                graph.set_current_output(node);
+                            }
                             return Ok(());
                         }
-                        let original = graph.current_output();
                         graph.append_unary(EffectRenderOp::FilmGrain { grade });
                         let graded = graph.current_output();
                         // Stage C appends the matte/mask branch around the
@@ -26313,6 +26464,17 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                                 matte.mix_amount(),
                             );
                             graph.set_current_output(mixed);
+                        }
+                        // Stage D viewer-only preview compares the entering
+                        // picture with the final processed output after any
+                        // MatteMix. `view = final` never compiles a window, so
+                        // its preview values stay semantically inert.
+                        if let Some((window, border)) = preview
+                            && (graph.current_output() != original || border[3] > 0.0)
+                        {
+                            let node =
+                                graph.add_preview_window(original, graph.current_output(), window);
+                            graph.set_current_output(node);
                         }
                         Ok(())
                     }
