@@ -51,8 +51,27 @@ impl EffectPreviewWindow {
         sampling: ImageSampling,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
+        self.apply_region(
+            original,
+            processed,
+            [i64::from(region.x()), i64::from(region.y())],
+            region.width() as usize,
+            sampling,
+            checkpoint,
+        )
+    }
+
+    /// Apply on a tightly packed raster whose top-left pixel sits at `origin`.
+    pub(crate) fn apply_region<E>(
+        self,
+        original: &mut [[f32; 4]],
+        processed: &[[f32; 4]],
+        origin: [i64; 2],
+        width: usize,
+        sampling: ImageSampling,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         let [outer, inner, border] = self.gpu_controls(sampling);
-        let width = region.width() as usize;
         if width == 0 {
             return checkpoint();
         }
@@ -60,9 +79,9 @@ impl EffectPreviewWindow {
             original.chunks_mut(width).zip(processed.chunks(width)).enumerate()
         {
             checkpoint()?;
-            let y = region.y() as f32 + row as f32;
+            let y = origin[1] as f32 + row as f32;
             for (column, (original, processed)) in original.iter_mut().zip(processed).enumerate() {
-                let x = region.x() as f32 + column as f32;
+                let x = origin[0] as f32 + column as f32;
                 let weight = rectangle_coverage(outer, x, y);
                 if weight == 0.0 {
                     continue;

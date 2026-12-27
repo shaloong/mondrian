@@ -194,6 +194,7 @@ pub(super) fn run(
                 .render(
                     AudioPcmRenderRequest {
                         transport_activity: None,
+                        loop_position: None,
                         start_sample: i64::try_from(start).unwrap(),
                         frame_count: frames,
                         sample_rate: config.sample_rate,

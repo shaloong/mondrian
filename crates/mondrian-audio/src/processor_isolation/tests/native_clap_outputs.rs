@@ -28,14 +28,40 @@ fn render(layout: AudioChannelLayout) -> crate::AudioRenderContract {
     }
 }
 #[test]
+fn note_only_geometry_rejects_native_pcm_and_rack_latency() {
+    use super::super::clap_discovery::validate_audio_geometry;
+    use super::super::ClapMainAudioInput;
+    use crate::AudioProcessorAuxiliaryInputContract;
+
+    let render = render(AudioChannelLayout::Stereo);
+    let inputs = AudioProcessorAuxiliaryInputContract::default();
+    let no_outputs = AudioProcessorAuxiliaryOutputContract::default();
+    validate_audio_geometry(ClapMainAudioInput::Absent, &inputs, None, &no_outputs, 0).unwrap();
+    assert!(
+        validate_audio_geometry(ClapMainAudioInput::Present, &inputs, None, &no_outputs, 0)
+            .is_err()
+    );
+    assert!(validate_audio_geometry(
+        ClapMainAudioInput::Absent,
+        &inputs,
+        None,
+        &outputs(render.channel_layout),
+        0
+    )
+    .is_err());
+    assert!(
+        validate_audio_geometry(ClapMainAudioInput::Absent, &inputs, None, &no_outputs, 1).is_err()
+    );
+}
+
+#[test]
 fn clap_output_contract_preserves_native_order_and_rejects_ambiguous_identity_layout_and_bound() {
-    let valid = outputs(AudioChannelLayout::Mono);
-    super::super::clap_discovery::validate_audio_outputs(1, &valid, AudioChannelLayout::Mono)
-        .unwrap();
+    let mut valid = outputs(AudioChannelLayout::Mono);
+    valid.buses[1].channel_layout = AudioChannelLayout::Stereo;
+    super::super::clap_discovery::validate_audio_outputs(1, &valid).unwrap();
     let mut reversed = valid.clone();
     reversed.buses.reverse();
-    super::super::clap_discovery::validate_audio_outputs(1, &reversed, AudioChannelLayout::Mono)
-        .unwrap();
+    super::super::clap_discovery::validate_audio_outputs(1, &reversed).unwrap();
     assert_ne!(
         valid, reversed,
         "native binding order is part of the contract"
@@ -50,23 +76,14 @@ fn clap_output_contract_preserves_native_order_and_rejects_ambiguous_identity_la
         let mut bad = valid.clone();
         bad.buses[0].bus_key = key.into();
         assert!(
-            super::super::clap_discovery::validate_audio_outputs(1, &bad, AudioChannelLayout::Mono)
-                .is_err(),
+            super::super::clap_discovery::validate_audio_outputs(1, &bad).is_err(),
             "{key}"
         );
     }
-    assert!(super::super::clap_discovery::validate_audio_outputs(
-        u32::MAX,
-        &valid,
-        AudioChannelLayout::Mono
-    )
-    .is_err());
-    assert!(super::super::clap_discovery::validate_audio_outputs(
-        1,
-        &valid,
-        AudioChannelLayout::Stereo
-    )
-    .is_err());
+    assert!(super::super::clap_discovery::validate_audio_outputs(u32::MAX, &valid).is_err());
+    let mut unsupported = valid.clone();
+    unsupported.buses[0].channel_layout = AudioChannelLayout::discrete(3).unwrap();
+    assert!(super::super::clap_discovery::validate_audio_outputs(1, &unsupported).is_err());
     let bounded = AudioProcessorAuxiliaryOutputContract {
         buses: (2..33)
             .map(|id| AudioProcessorAuxiliaryOutputBusContract {
@@ -75,19 +92,13 @@ fn clap_output_contract_preserves_native_order_and_rejects_ambiguous_identity_la
             })
             .collect(),
     };
-    super::super::clap_discovery::validate_audio_outputs(1, &bounded, AudioChannelLayout::Mono)
-        .unwrap();
+    super::super::clap_discovery::validate_audio_outputs(1, &bounded).unwrap();
     let mut excess = bounded;
     excess.buses.push(AudioProcessorAuxiliaryOutputBusContract {
         bus_key: "clap.audio-output.33".into(),
         channel_layout: AudioChannelLayout::Mono,
     });
-    assert!(super::super::clap_discovery::validate_audio_outputs(
-        1,
-        &excess,
-        AudioChannelLayout::Mono
-    )
-    .is_err());
+    assert!(super::super::clap_discovery::validate_audio_outputs(1, &excess).is_err());
 }
 #[test]
 fn clap_output_actual_abi_scan_accepts_direction_local_ids_and_refuses_invalid_output_shapes() {
@@ -104,7 +115,7 @@ fn clap_output_actual_abi_scan_accepts_direction_local_ids_and_refuses_invalid_o
         false,
     )
     .unwrap();
-    assert_eq!(probe.main_audio_output_id, 0);
+    assert_eq!(probe.main_audio_output_id, Some(0));
     let inputs = super::super::protocol::auxiliary_from_wire(probe.auxiliary_buses);
     let outputs = super::super::protocol::outputs_from_wire(probe.auxiliary_outputs);
     assert_eq!(
@@ -218,14 +229,17 @@ fn clap_output_audio_storage_accounts_actual_pcm_descriptors_keys_and_unrouted_p
                         channel_layout: layout,
                     })
                     .collect(),
-            };
-            let reserved = clap_audio_storage_reservation(render, main, &inputs, &outputs).unwrap();
+            }
+            .clone();
+            let reserved =
+                clap_audio_storage_reservation(render, main, true, &inputs, &outputs).unwrap();
             let actual = clap_actual_audio_storage(
                 &input,
                 &output,
                 input.capacity() + output.capacity(),
                 &ip,
                 &op,
+                &inputs,
                 &outputs,
             )
             .unwrap();
@@ -247,6 +261,7 @@ fn clap_output_audio_storage_accounts_actual_pcm_descriptors_keys_and_unrouted_p
                         input.capacity() + output.capacity(),
                         &ip,
                         &op,
+                        &inputs,
                         &oversized
                     )
                     .unwrap()
@@ -262,6 +277,7 @@ fn clap_output_audio_storage_accounts_actual_pcm_descriptors_keys_and_unrouted_p
                     input.capacity() + output.capacity(),
                     &ip,
                     &op,
+                    &inputs,
                     &outputs
                 )
                 .unwrap()
@@ -278,9 +294,10 @@ fn clap_output_metadata_is_revalidated_after_configuration_without_reinterpretin
     };
     let audio = ClapAudioPortMetadata {
         main_audio_input: ClapMainAudioInput::Absent,
+        main_input_name: None,
         contract: AudioProcessorAuxiliaryInputContract::default(),
         names: Vec::new(),
-        main_audio_output_id: 1,
+        main_audio_output_id: Some(1),
         outputs: outputs(AudioChannelLayout::Mono),
     };
     let processing = processing_result_for_notes(
@@ -296,13 +313,14 @@ fn clap_output_metadata_is_revalidated_after_configuration_without_reinterpretin
     for revision in 0..4 {
         let mut changed = ClapAudioPortMetadata {
             main_audio_input: audio.main_audio_input,
+            main_input_name: None,
             contract: audio.contract.clone(),
             names: Vec::new(),
             main_audio_output_id: audio.main_audio_output_id,
             outputs: audio.outputs.clone(),
         };
         match revision {
-            0 => changed.main_audio_output_id = 7,
+            0 => changed.main_audio_output_id = Some(7),
             1 => changed.outputs.buses.reverse(),
             2 => {
                 changed.outputs.buses.pop();
@@ -321,32 +339,41 @@ fn native_output_seed_keeps_concrete_identity_and_vst3_refuses_unverified_output
     let output_contract = outputs(AudioChannelLayout::Mono);
     let payload = ClapPayload {
         main_audio_input: ClapMainAudioInput::Absent,
-        main_audio_output_id: 1,
+        main_audio_output_id: Some(1),
         auxiliary_outputs: super::super::protocol::outputs_to_wire(&output_contract),
         library_path: PathBuf::from("explicit-test-library"),
         plugin_id: "owned".into(),
         binary_sha256: [7; 32],
+        audio_port_config: None,
         state: Some(vec![1]),
         parameters: Vec::new(),
         parameter_ids: Vec::new(),
+        generated_outputs: Vec::new(),
     };
     let rebound =
         payload_with_configuration_seed(&serde_json::to_vec(&payload).unwrap(), &[2, 3]).unwrap();
+    use super::super::clap_worker::payload_matches_configuration;
+    assert!(payload_matches_configuration(&rebound, &[2, 3]));
+    assert!(!payload_matches_configuration(&rebound, &[2, 4]));
+    assert!(!payload_matches_configuration(&rebound, &[2]));
+    assert!(!payload_matches_configuration(&rebound, &[2, 3, 0]));
     let actual: ClapPayload = serde_json::from_slice(&rebound).unwrap();
-    assert_eq!(actual.main_audio_output_id, 1);
+    assert_eq!(actual.main_audio_output_id, Some(1));
     assert_eq!(
         super::super::protocol::outputs_from_wire(actual.auxiliary_outputs),
         output_contract
     );
     assert_eq!(actual.state, Some(vec![2, 3]));
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         native_lane: None,
         payload: Vec::new(),
         plugin_execution_contract: AudioProcessorExecutionContract::stateless(),
         auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
         auxiliary_outputs: output_contract,
         note_input_contract: crate::AudioProcessorNoteInputContract::default(),
+        parameter_event_capacity: 0,
         parameter_ids: Vec::new(),
         render_contract: render(AudioChannelLayout::Mono),
     };
@@ -380,7 +407,8 @@ fn clap_output_process_validates_every_port_before_publication_and_reads_complet
         let inputs = super::super::protocol::auxiliary_from_wire(probe.auxiliary_buses);
         let outputs = super::super::protocol::outputs_from_wire(probe.auxiliary_outputs);
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             native_lane: clap_native_worker_lane_profile().unwrap(),
             payload: Vec::new(),
             plugin_execution_contract: AudioProcessorExecutionContract::new(
@@ -395,6 +423,7 @@ fn clap_output_process_validates_every_port_before_publication_and_reads_complet
             auxiliary_inputs: inputs.clone(),
             auxiliary_outputs: outputs.clone(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: render,
         };
@@ -440,12 +469,12 @@ fn clap_output_process_validates_every_port_before_publication_and_reads_complet
     }
 }
 
-#[cfg(windows)]
 mod installed {
     use super::super::super::native_worker_processing::with_processing_scope;
     use super::super::super::protocol::{
         CommandKind, SharedBlockLayout, SharedNoteEvent, WorkerCommand,
     };
+    use super::super::super::supervisor::RetainedWorkerExits;
     use super::super::super::worker::WorkerProcessContext;
     use super::*;
     use crate::{
@@ -465,10 +494,10 @@ mod installed {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ID: &str = "org.mondrian.fixture.note-gate.zero-input.three-outputs";
-    fn dll() -> PathBuf {
+    fn fixture() -> PathBuf {
         let path = PathBuf::from(
             std::env::var_os("MONDRIAN_THREE_OUTPUT_NOTE_GATE_DLL")
-                .expect("explicit separately produced three-output fixture DLL"),
+                .expect("explicit separately produced three-output fixture library"),
         );
         let expected = std::env::var("MONDRIAN_THREE_OUTPUT_NOTE_GATE_DLL_SHA256")
             .expect("explicit retained fixture SHA256");
@@ -501,25 +530,35 @@ mod installed {
             .expect("same actual readonly native get_value")
     }
     fn direct(render: crate::AudioRenderContract) -> Box<ClapWorker> {
-        let path = dll();
-        // SAFETY: the external gate pins this explicitly selected owned DLL.
+        let path = fixture();
+        // SAFETY: the external gate pins this explicitly selected owned library.
         let entry = unsafe { PluginEntry::load(&path) }.unwrap();
         let state = state();
-        let offer = super::super::super::clap_note_input_contract::probe_loaded_processing_v6(
+        let offer = super::super::super::clap_note_input_contract::probe_loaded_processing(
             &entry,
             ID,
             fingerprint_clap_binary(&path).unwrap(),
             Some(&state),
             render,
+            super::super::super::clap_note_input_contract::NoteProcessingDirections::Input,
+            None,
         )
         .unwrap();
         assert_eq!(offer.main_audio_input(), ClapMainAudioInput::Absent);
-        assert_eq!(offer.main_audio_output_id(), 1);
+        assert_eq!(offer.main_audio_output_id(), Some(1));
         assert_eq!(offer.auxiliary_outputs(), outputs(AudioChannelLayout::Mono));
         let observed = offer.parameters().iter().find(|p| p.id == 29).unwrap();
         assert!(observed.read_only && !observed.automatable);
+        let (parameter_ids, native_parameter_ids): (Vec<_>, Vec<_>) = offer
+            .parameters()
+            .iter()
+            .filter(|parameter| !parameter.read_only)
+            .map(|parameter| (parameter.parameter_id().unwrap(), parameter.id))
+            .unzip();
+        assert_eq!(native_parameter_ids, [17, 19]);
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             native_lane: clap_native_worker_lane_profile().unwrap(),
             payload: Vec::new(),
             plugin_execution_contract: AudioProcessorExecutionContract::new(
@@ -534,24 +573,25 @@ mod installed {
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
             auxiliary_outputs: offer.auxiliary_outputs(),
             note_input_contract: offer.notes.contract.clone(),
-            parameter_ids: vec![
-                mondrian_core::ParameterId::new_static("clap.param.17"),
-                mondrian_core::ParameterId::new_static("clap.param.19"),
-            ],
+            parameter_event_capacity: render.max_block_frames * 2,
+            parameter_ids,
             render_contract: render,
         };
-        let native_main =
-            std::rc::Rc::new(vst3_host::window::WindowsEditorMainThread::initialize().unwrap());
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let native_main = initialize_native_main().unwrap();
         prepare_loaded_on_main(
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             native_main,
             request,
             entry,
             std::ffi::CString::new(ID).unwrap().as_c_str(),
             Some(&state),
+            None,
             offer.main_audio_input(),
             offer.main_audio_output_id(),
             offer.parameters(),
-            &[17, 18, 20],
+            &native_parameter_ids,
+            &offer.generated_outputs,
         )
         .unwrap()
     }
@@ -576,7 +616,7 @@ mod installed {
             ids.len(),
         )
         .unwrap()
-        .with_auxiliary_outputs(outputs.buses.len())
+        .with_auxiliary_outputs(render.max_block_frames, outputs.channel_count())
         .unwrap()
         .with_notes(notes.limits.input_events, notes.limits.output_ends)
         .unwrap();
@@ -602,7 +642,7 @@ mod installed {
             profile,
             shared,
             WorkerProcessContext {
-                musical_time_reference: None,
+                prepared_musical_timeline: None,
                 layout,
                 auxiliary_inputs: &inputs,
                 auxiliary_outputs: &outputs,
@@ -615,15 +655,14 @@ mod installed {
                     dsp.scheduling_entry().is_none(),
                     "Offline has no RT scheduling lease"
                 );
-                dsp.submit(command)?;
-                dsp.complete(main)
+                dsp.process(command, Some((main, std::time::Instant::now())))
             },
         )
         .unwrap();
         assert!(completion.scheduling_exit.is_none());
         // The original Context rejects any refused Note output before returning
         // this exact count. The scope has joined DSP and finished main here.
-        assert_eq!(completion.value.note_end_count, Some(0));
+        assert_eq!(completion.value.0.note_end_count, Some(0));
         let bytes = frames * render.channel_count() * size_of::<f32>();
         let main = bytemuck::cast_slice::<u8, f32>(
             &shared[layout.main_offset..layout.main_offset + bytes],
@@ -638,7 +677,7 @@ mod installed {
     }
 
     #[test]
-    #[ignore = "requires pinned actual three-output owned DLL; scoped DSP then same-object main-role get_value control"]
+    #[ignore = "requires pinned three-output fixture; scoped DSP then same-object main-role get_value"]
     fn installed_three_output_clap_same_native_object_counts_one_sdk_process_per_block_and_resets()
     {
         for partitions in [&[14usize][..], &[3, 2, 4, 5][..], &[1usize; 14][..]] {
@@ -653,13 +692,16 @@ mod installed {
                     let before = counter(&mut worker);
                     let input = if start == 0 {
                         vec![SharedNoteEvent {
+                            ump_group: 0,
+                            onset_semitones: 0.0,
+                            modulation_lane: 0,
                             sample_offset: 0,
                             native_id: 71,
                             port_index: 0,
                             channel: 0,
                             key: 60,
                             kind: 1,
-                            velocity: 0.0,
+                            value: 0.0,
                         }]
                     } else {
                         Vec::new()
@@ -680,7 +722,7 @@ mod installed {
                 );
             }
             drop(worker);
-            dll();
+            fixture();
         }
     }
     struct NoMedia(Arc<AtomicUsize>);
@@ -785,6 +827,11 @@ mod installed {
                 key: 60,
                 on_velocity: 0.0,
                 off_velocity: 0.0,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
         let output = sequence.audio_program.outputs[0].id;
@@ -833,18 +880,18 @@ mod installed {
         reopened
     }
     #[test]
-    #[ignore = "requires current retained normal Product helper and pinned three-output owned DLL; canonical Runtime/DAG PCM"]
+    #[ignore = "requires current normal Product and pinned three-output fixture; canonical Runtime/DAG PCM"]
     fn installed_three_output_clap_canonical_routes_each_port_fanout_and_state_reentry_without_media(
     ) {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, WaitForSingleObject,
-        };
         let helper = PathBuf::from(std::env::var_os("MONDRIAN_CLAP_TEST_HELPER").unwrap());
         assert!(helper.is_absolute() && helper.is_file());
-        let catalog =
-            Arc::new(DiscoveredClapAudioProcessorSpecResolver::discover(helper, [dll()]).unwrap());
-        let processors = super::super::super::IsolatedAudioProcessorResolver::new(catalog.clone());
+        let catalog = Arc::new(
+            DiscoveredClapAudioProcessorSpecResolver::discover(helper, [fixture()]).unwrap(),
+        );
+        let exits = RetainedWorkerExits::default();
+        let mut processors =
+            super::super::super::IsolatedAudioProcessorResolver::new(catalog.clone());
+        processors.retained_create_test_hook = Some(exits.hook());
         for rate in [44_100, 48_000] {
             for case in 0..4 {
                 for partitions in [&[14usize][..], &[3, 2, 4, 5][..]] {
@@ -880,15 +927,6 @@ mod installed {
                     let cold = runtime.observe_native_owner_object(owner(&runtime)).unwrap();
                     let pid = cold.process_id().get();
                     assert_ne!(pid, std::process::id());
-                    // SAFETY: the authenticated same Runtime object supplies PID;
-                    // retain synchronize/query rights only through its exact Drop.
-                    let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-                    assert!(!raw.is_null());
-                    let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-                    assert_eq!(
-                        unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
-                        258
-                    );
                     let expected = match case {
                         0 => 1.0_f32 / 64.0,
                         1 => -1.0 / 128.0,
@@ -932,21 +970,9 @@ mod installed {
                     runtime
                         .validate_native_author_source_closed(&ExecutionCancellationToken::new())
                         .unwrap();
-                    let alive = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
-                    assert_eq!(alive, 258);
                     drop(runtime);
-                    let settled = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
-                    let mut exit = 0;
-                    let queried =
-                        unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit) };
-                    println!(
-                        "{}",
-                        serde_json::json!({"case":"canonical-three-output-owned-runtime","route_case":case,"rate":rate,"partitions":partitions,"epochs":2,"media_resolves":resolves.load(Ordering::SeqCst),"runtime_process_callback_count_observed":false,"direct_counter_control_is_separate":true,"unconnected_native_outputs_still_prepared":true,"grant_is_explicit_unbounded":true,"native_pid":pid,"same_native_object_across_epochs":true,"alive_before_drop":alive,"post_drop_wait_status":settled,"exit_query_succeeded":queried!=0,"exit_code":exit,"third_party_multiout_or_rt_qualified":false})
-                    );
-                    assert_eq!(settled, 0);
-                    assert_ne!(queried, 0);
-                    assert_eq!(exit, 0);
-                    dll();
+                    exits.take(pid).assert_exit_zero();
+                    fixture();
                 }
             }
         }

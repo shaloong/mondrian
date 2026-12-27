@@ -18,7 +18,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 #[cfg(not(test))]
 #[allow(unused)]
@@ -50,7 +50,6 @@ pub struct HostWrapper<H: HostHandlers> {
     shared: <H as HostHandlers>::Shared<'static>,
 
     // Init stuff
-    init_guard: Once,
     init_started: AtomicBool,
     plugin_ptr: OnceLock<NonNull<clap_plugin>>,
 
@@ -110,7 +109,7 @@ impl<H: HostHandlers> HostWrapper<H> {
     {
         let result = Self::from_raw(host).and_then(|h| {
             Self::handle_panic(h, |h| {
-                h.ensure_initializing_called();
+                h.notify_initializing();
                 handler(h)
             })
         });
@@ -217,7 +216,6 @@ impl<H: HostHandlers> HostWrapper<H> {
             audio_processor: UnsafeOptionCell::new(),
             main_thread: OnceCell::new(),
             shared: shared(&()),
-            init_guard: Once::new(),
             init_started: AtomicBool::new(false),
             plugin_ptr: OnceLock::new(),
             destroy_lock: Arc::new(DestroyLock::new()),
@@ -246,7 +244,7 @@ impl<H: HostHandlers> HostWrapper<H> {
     /// This must only be called on the main thread. User must ensure the provided instance pointer
     /// is valid.
     pub(crate) unsafe fn instantiated(&self) {
-        self.ensure_initializing_called();
+        self.notify_initializing();
         let instance = *self.plugin_ptr.get().unwrap();
 
         self.main_thread
@@ -339,25 +337,26 @@ impl<H: HostHandlers> HostWrapper<H> {
             .ok_or(HostWrapperError::NullHostData)
     }
 
-    fn ensure_initializing_called(&self) {
-        // This can only happen if the plugin tried to call a host method before init().
+    fn notify_initializing(&self) {
+        if self.init_started.load(Ordering::Relaxed) {
+            return;
+        }
+        // A call made before create_plugin has returned has no instance to notify.
         let Some(ptr) = self.plugin_ptr.get().copied() else {
             return;
         };
-
-        self.init_guard.call_once_force(|_| {
-            let result =
-                self.init_started
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
-
-            // The comparison succeeded, and false was indeed the bool's value
-            if result == Ok(false) {
-                // SAFETY: The pointer is guaranteed to be valid by the caller of created()
-                let handle =
-                    unsafe { InitializingPluginHandle::new(self.destroy_lock.clone(), ptr) };
-                self.shared().initializing(handle);
-            }
-        })
+        // Claim the notification without waiting for it to complete. The
+        // handler can query a plugin extension that calls back into this host.
+        if self
+            .init_started
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: The caller of created() guarantees this instance pointer
+            // is valid for the lifetime protected by the destruction lock.
+            let handle = unsafe { InitializingPluginHandle::new(self.destroy_lock.clone(), ptr) };
+            self.shared().initializing(handle);
+        }
     }
 }
 

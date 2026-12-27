@@ -1,4 +1,4 @@
-//! One finite, terminal, direct-root same-object native author frontier.
+//! One finite, terminal, same-object native author frontier.
 //!
 //! This is an owned continuation of the original parameter handoff. It carries
 //! no borrowed Runtime or author guard and creates no registry or native command.
@@ -20,7 +20,7 @@ pub struct PreparedNativeAudioTerminalBatch {
     old_serial: NonZeroU64,
     proposals: Vec<NativeAudioAuthorProposal>,
     destination: mondrian_core::AudioOwnerInstallationVerifier,
-    local: LocalReplacement,
+    locals: Vec<LocalReplacement>,
     resources: crate::AudioParameterPlanResourceCommit,
     unresolved_factory_owners: usize,
     installed_serial: Option<NonZeroU64>,
@@ -40,7 +40,9 @@ impl PreparedNativeAudioTerminalBatch {
         let serial = self.installed_serial?;
         let member =
             self.proposals.iter().find(|member| member.same_retained_proposal(proposal))?;
-        self.local
+        self.locals
+            .iter()
+            .find(|local| local.current.session_id == member.target().local_session)?
             .bindings
             .selected_record(member)
             .map(|record| record.editor_target(serial))
@@ -71,13 +73,13 @@ impl AudioProgramRuntime {
         proposals: &[NativeAudioAuthorProposal],
     ) -> Result<(crate::AudioSessionCursorIdentity, NonZeroU64), NativeAudioParameterHandoffError>
     {
-        if proposals.is_empty()
-            || proposals.len() > self.session.native_observation_sources()
-            || self
-                .sources
-                .entries
-                .values()
-                .any(|source| matches!(source, RuntimeSource::Nested(_)))
+        let Some(first) = proposals.first() else {
+            return Err(AudioNativeOwnerError::OwnerUnavailable.into());
+        };
+        if proposals.len()
+            > self
+                .native_observation_sources()
+                .map_err(NativeAudioAuthorAdmissionError::from)?
             || self.native_reprepare.attempt.is_some()
             || self.native_author_scope.is_some()
         {
@@ -88,18 +90,21 @@ impl AudioProgramRuntime {
         for (index, proposal) in proposals.iter().enumerate() {
             let target = proposal.target();
             if !proposal.terminal()
-                || proposal.sequence() != self.sequence_id
+                || proposal.sequence() != first.sequence()
                 || target.root_plan != root.prepared_plan_id
                 || target.root_session != root.session_id
-                || target.local_plan != root.prepared_plan_id
-                || target.local_session != root.session_id
                 || target.installed_generation != serial
                 || target.insertion == mondrian_core::NativeAudioEditorInsertion::Scope
-                || proposals[..index].iter().any(|prior| prior.target() == target)
+                || proposals[..index].iter().any(|prior| locator(prior) == locator(proposal))
             {
                 return Err(AudioNativeOwnerError::OwnerUnavailable.into());
             }
-            self.session.retain_native_author_proposal(proposal, root, serial)?;
+            self.find_resource_session(crate::AudioSessionCursorIdentity {
+                prepared_plan_id: target.local_plan,
+                session_id: target.local_session,
+            })
+            .ok_or(AudioNativeOwnerError::OwnerUnavailable)?
+            .retain_native_author_proposal(proposal, root, serial)?;
             // Position alone cannot prove preserved execution (e.g. multiple
             // materializations). This is the actual original Runtime policy.
             if self.native_author_state_entry_required(proposal)? {
@@ -109,7 +114,7 @@ impl AudioProgramRuntime {
         Ok((root, serial))
     }
 
-    /// Prepare one complete, finite terminal frontier on the same direct Root.
+    /// Prepare one complete, finite terminal frontier on the same live Runtime tree.
     ///
     /// Public member facts are never permission: every item must share its actual
     /// private Hosted outstanding record. Omitted/unpolled peers retain all prior
@@ -128,9 +133,13 @@ impl AudioProgramRuntime {
             return Err(NativeAudioAuthorAdmissionError::Cancelled.into());
         }
         let (old_root, old_serial) = self.terminal_author_batch_identity(proposals)?;
-        if programs.len() != 1
-            || programs[0].sequence != self.sequence_id
-            || programs[0].program.output_id() != self.session.resource_plan().program().output_id()
+        if programs.is_empty()
+            || programs.iter().enumerate().any(|(index, program)| {
+                program.sequence != proposals[0].sequence()
+                    || programs[..index]
+                        .iter()
+                        .any(|prior| prior.program.output_id() == program.program.output_id())
+            })
         {
             return Err(NativeAudioParameterHandoffError::ProgramMismatch);
         }
@@ -167,10 +176,8 @@ impl AudioProgramRuntime {
             .try_reserve_exact(proposals.len())
             .map_err(|_| AudioRuntimeBuildError::ResourceAdmissionAllocation)?;
         locators.extend(proposals.iter().map(locator));
-        let requested_logical = self
-            .session
-            .resource_plan()
-            .requested_terminal_author_logical_bytes(&programs[0].program, &locators)?;
+        let requested_logical =
+            self.requested_terminal_tree_logical_bytes(programs, &members, &locators)?;
         self.check_resource_ceiling(
             AudioRuntimeResourceCategory::PreparedLogicalBytes,
             add(
@@ -178,100 +185,42 @@ impl AudioProgramRuntime {
                 requested_logical,
             )?,
         )?;
-        self.session.preflight_terminal_author_sources(
-            ParameterNativeBindingContext {
-                current_root: old_root,
-                current_local: old_root,
-                next_root: old_root,
-                next_local: old_root,
-                installed_serial: old_serial,
-                proposal: &members[0],
-                cancellation,
-            },
-            &members,
-        )?;
-        let mut local = LocalReplacement {
-            current: old_root,
-            plan: Some(self.session.prepare_terminal_author_parameter_plan(
-                Arc::clone(&programs[0].program),
-                &locators,
-            )?),
-            bindings: self.session.allocate_parameter_native_bindings(),
-            footprint: self.resource_footprint,
+        let mut locals = Vec::new();
+        let mut context = ParameterBindingTreeContext {
+            old_root,
+            next_root: old_root,
+            serial: old_serial,
+            proposal: &members[0],
+            cancellation,
         };
-        let mut extra = Vec::new();
-        let mut unresolved = 0usize;
-        extra.push(members.host_allocation().map_err(AudioRuntimeBuildError::from)?);
-        extra.push(locators.host_allocation().map_err(AudioRuntimeBuildError::from)?);
-        extra.push(
-            local
-                .bindings
-                .resource_owner()
-                .host_allocation()
-                .map_err(AudioRuntimeBuildError::from)?,
-        );
-        // Only the owned commit escapes the borrowed overlap-admission views.
-        let resources = {
-            let plan = local.plan.as_ref().ok_or(AudioNativeOwnerError::OwnerUnavailable)?;
-            for actual in std::iter::once(self.session.resource_plan())
-                .chain(std::iter::once(plan.next_plan().as_ref()))
-            {
-                actual.visit_native_host_owned_storage(&mut |owner| {
-                    if let Some(allocation) = owner.complete_allocation() {
-                        extra.push(allocation);
-                    } else {
-                        unresolved = unresolved.checked_add(1).ok_or(
-                            crate::AudioProcessorFactoryStorageError::Owner(
-                                crate::NativeHostLedgerError::ExtentOverflow,
-                            ),
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
-            let (events, lanes) = plan.resource_buffers();
-            let replacements = [AudioParameterPlanResourceReplacement::new(
-                &self.session,
-                plan.next_plan(),
-                events,
-                lanes,
-            )];
-            let resources = self
-                .admit_parameter_plan_overlap(&replacements, &extra)?
-                .into_commit(self, &replacements)?;
-            drop(extra);
-            resources
-        };
+        self.prepare_terminal_locals(programs, &members, &locators, &context, &mut locals)?;
+        let extra = [
+            members.host_allocation().map_err(AudioRuntimeBuildError::from)?,
+            locators.host_allocation().map_err(AudioRuntimeBuildError::from)?,
+        ];
+        let (resources, unresolved) = self.admit_native_author_plan_resources(&locals, &extra)?;
         drop(locators);
         let (old_logical, new_logical) = resources.logical_role_weights();
         if new_logical > requested_logical {
             return Err(AudioRuntimeBuildError::InvalidResourceReplacement.into());
         }
         let mut cursor = 0;
-        let footprint =
-            self.prepare_parameter_footprints(std::slice::from_mut(&mut local), &mut cursor)?;
-        if cursor != 1 || footprint != resources.footprint() {
+        let footprint = self.prepare_parameter_footprints(&mut locals, &mut cursor)?;
+        if cursor != locals.len() || footprint != resources.footprint() {
             return Err(AudioRuntimeBuildError::InvalidResourceReplacement.into());
         }
-        let next = local.next_identity();
-        let context = ParameterNativeBindingContext {
-            current_root: old_root,
-            current_local: old_root,
-            next_root: next,
-            next_local: next,
-            installed_serial: old_serial,
-            proposal: &members[0],
-            cancellation,
-        };
-        self.session
-            .prepare_terminal_author_bindings(&mut local.bindings, context, &members)?;
-        self.session
-            .validate_terminal_author_bindings(&local.bindings, context, &members)?;
-        self.session.validate_terminal_parameter_plan_swap(
-            local.plan.as_ref().ok_or(AudioNativeOwnerError::OwnerUnavailable)?,
-            &members,
-            &local.bindings,
+        context.next_root = locals[0].next_identity();
+        let mut cursor = 0;
+        self.visit_terminal_bindings(
+            &mut locals,
+            &mut cursor,
+            &context,
+            &mut |session, local, context| {
+                session.prepare_terminal_author_bindings(&mut local.bindings, context, &members)?;
+                Ok(())
+            },
         )?;
+        self.validate_terminal_tree(&mut locals, &context, &members)?;
         let logical_fee =
             self.prepare_native_plan_logical_fee(old_logical, new_logical, footprint)?;
         let mut prepared = PreparedNativeAudioTerminalBatch {
@@ -279,7 +228,7 @@ impl AudioProgramRuntime {
             old_serial,
             proposals: members,
             destination,
-            local,
+            locals,
             resources,
             unresolved_factory_owners: unresolved,
             installed_serial: None,
@@ -289,6 +238,150 @@ impl AudioProgramRuntime {
         };
         prepared.logical_fee.enroll()?;
         Ok(prepared)
+    }
+
+    fn terminal_replacement_program<'a>(
+        &self,
+        programs: &'a [NativeAudioAuthorProgram],
+        members: &[NativeAudioAuthorProposal],
+    ) -> Result<Option<&'a Arc<crate::CompiledAudioProgram>>, NativeAudioParameterHandoffError>
+    {
+        if self.sequence_id != members[0].sequence() {
+            return Ok(None);
+        }
+        let current = self.session.resource_plan().program();
+        let next = &programs
+            .iter()
+            .find(|program| program.program.output_id() == current.output_id())
+            .ok_or(NativeAudioParameterHandoffError::ProgramMismatch)?
+            .program;
+        let identity = self.session.native_owner_identity();
+        // A selected delivery needs an installation receipt even when the
+        // canonical edit is a no-op. Other copies only swap changed plans.
+        Ok((current != next.as_ref()
+            || members.iter().any(|p| p.target().local_session == identity.session_id))
+        .then_some(next))
+    }
+
+    fn requested_terminal_tree_logical_bytes(
+        &self,
+        programs: &[NativeAudioAuthorProgram],
+        members: &[NativeAudioAuthorProposal],
+        locators: &[NativeAudioEditorLocator],
+    ) -> Result<usize, NativeAudioParameterHandoffError> {
+        let mut bytes = match self.terminal_replacement_program(programs, members)? {
+            Some(program) => self
+                .session
+                .resource_plan()
+                .requested_terminal_author_logical_bytes(program, locators)?,
+            None => 0,
+        };
+        for source in self.sources.entries.values() {
+            if let RuntimeSource::Nested(nested) = source {
+                bytes = add(
+                    bytes,
+                    nested
+                        .runtime
+                        .requested_terminal_tree_logical_bytes(programs, members, locators)?,
+                )?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn prepare_terminal_locals(
+        &mut self,
+        programs: &[NativeAudioAuthorProgram],
+        members: &[NativeAudioAuthorProposal],
+        locators: &[NativeAudioEditorLocator],
+        tree: &ParameterBindingTreeContext<'_>,
+        locals: &mut Vec<LocalReplacement>,
+    ) -> Result<(), NativeAudioParameterHandoffError> {
+        if self.native_reprepare.attempt.is_some() || self.native_author_scope.is_some() {
+            return Err(AudioNativeOwnerError::OwnerUnavailable.into());
+        }
+        let current = self.session.native_owner_identity();
+        self.session.preflight_terminal_author_sources(
+            terminal_local_context(tree, current, current),
+            members,
+        )?;
+        let plan = self
+            .terminal_replacement_program(programs, members)?
+            .map(|program| {
+                self.session
+                    .prepare_terminal_author_parameter_plan(Arc::clone(program), locators)
+            })
+            .transpose()?;
+        locals.push(LocalReplacement {
+            current,
+            plan,
+            bindings: self.session.allocate_parameter_native_bindings(),
+            footprint: self.resource_footprint,
+        });
+        for source in self.sources.entries.values_mut() {
+            if let RuntimeSource::Nested(nested) = source {
+                nested
+                    .runtime
+                    .prepare_terminal_locals(programs, members, locators, tree, locals)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_terminal_bindings(
+        &mut self,
+        locals: &mut [LocalReplacement],
+        cursor: &mut usize,
+        tree: &ParameterBindingTreeContext<'_>,
+        visit: &mut impl FnMut(
+            &mut AudioRenderSession,
+            &mut LocalReplacement,
+            ParameterNativeBindingContext<'_>,
+        ) -> Result<(), NativeAudioParameterHandoffError>,
+    ) -> Result<(), NativeAudioParameterHandoffError> {
+        let local = locals.get_mut(*cursor).ok_or(AudioNativeOwnerError::OwnerUnavailable)?;
+        if local.current != self.session.native_owner_identity()
+            || self.native_reprepare.attempt.is_some()
+            || self.native_author_scope.is_some()
+        {
+            return Err(AudioNativeOwnerError::OwnerUnavailable.into());
+        }
+        let context = terminal_local_context(tree, local.current, local.next_identity());
+        visit(&mut self.session, local, context)?;
+        *cursor += 1;
+        for source in self.sources.entries.values_mut() {
+            if let RuntimeSource::Nested(nested) = source {
+                nested.runtime.visit_terminal_bindings(locals, cursor, tree, visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_terminal_tree(
+        &mut self,
+        locals: &mut [LocalReplacement],
+        tree: &ParameterBindingTreeContext<'_>,
+        members: &[NativeAudioAuthorProposal],
+    ) -> Result<(), NativeAudioParameterHandoffError> {
+        let mut cursor = 0;
+        self.visit_terminal_bindings(locals, &mut cursor, tree, &mut |session, local, context| {
+            session.validate_terminal_author_bindings(&local.bindings, context, members)?;
+            if let Some(plan) = &local.plan {
+                session.validate_terminal_parameter_plan_swap(plan, members, &local.bindings)?;
+            }
+            Ok(())
+        })?;
+        if cursor != locals.len()
+            || members.iter().any(|member| {
+                !locals
+                    .iter()
+                    .find(|local| local.current.session_id == member.target().local_session)
+                    .is_some_and(|local| local.bindings.selected_record(member).is_some())
+            })
+        {
+            return Err(AudioNativeOwnerError::OwnerUnavailable.into());
+        }
+        Ok(())
     }
 
     /// Publish exactly one already prepared terminal frontier using the original
@@ -336,37 +429,20 @@ impl AudioProgramRuntime {
         if root != prepared.old_root
             || serial != prepared.old_serial
             || prepared.resources.current_root() != root
-            || prepared.local.current != root
+            || prepared.locals[0].current != root
         {
             return Err(AudioNativeOwnerError::OwnerUnavailable.into());
         }
-        let next = prepared.local.next_identity();
-        let context = ParameterNativeBindingContext {
-            current_root: root,
-            current_local: root,
-            next_root: next,
-            next_local: next,
-            installed_serial: serial,
+        let context = ParameterBindingTreeContext {
+            old_root: root,
+            next_root: prepared.locals[0].next_identity(),
+            serial,
             proposal: &prepared.proposals[0],
             cancellation,
         };
-        self.session.validate_terminal_author_bindings(
-            &prepared.local.bindings,
-            context,
-            &prepared.proposals,
-        )?;
-        self.session.validate_terminal_parameter_plan_swap(
-            prepared.local.plan.as_ref().ok_or(AudioNativeOwnerError::OwnerUnavailable)?,
-            &prepared.proposals,
-            &prepared.local.bindings,
-        )?;
-        for member in &prepared.proposals {
-            if prepared.local.bindings.selected_record(member).is_none() {
-                return Err(AudioNativeOwnerError::OwnerUnavailable.into());
-            }
-        }
+        self.validate_terminal_tree(&mut prepared.locals, &context, &prepared.proposals)?;
         let footprint = prepared.resources.footprint();
-        if prepared.local.footprint != footprint {
+        if prepared.locals[0].footprint != footprint {
             return Err(AudioRuntimeBuildError::InvalidResourceReplacement.into());
         }
         let fee_retirement =
@@ -383,12 +459,12 @@ impl AudioProgramRuntime {
         }
         let commit = authorization.begin_commit(&prepared.destination)?;
         let mut cursor = 0;
-        self.swap_parameter_plans(std::slice::from_mut(&mut prepared.local), &mut cursor);
+        self.swap_parameter_plans(&mut prepared.locals, &mut cursor);
         prepared.logical_fee.retire(fee_retirement);
         prepared.retired_verifier = self.native_installation.verifier.replace(next_verifier);
         let generation = commit.generation();
-        self.session
-            .publish_parameter_native_bindings(&prepared.local.bindings, generation);
+        let mut cursor = 0;
+        self.publish_parameter_bindings(&prepared.locals, &mut cursor, generation);
         let claim = commit.commit();
         prepared.retired_claim = self.native_installation.claim.replace(claim.clone());
         prepared.installed_serial = Some(generation);
@@ -401,6 +477,22 @@ impl AudioProgramRuntime {
             },
             guard,
         ))
+    }
+}
+
+fn terminal_local_context<'a>(
+    tree: &ParameterBindingTreeContext<'a>,
+    current: crate::AudioSessionCursorIdentity,
+    next: crate::AudioSessionCursorIdentity,
+) -> ParameterNativeBindingContext<'a> {
+    ParameterNativeBindingContext {
+        current_root: tree.old_root,
+        current_local: current,
+        next_root: tree.next_root,
+        next_local: next,
+        installed_serial: tree.serial,
+        proposal: tree.proposal,
+        cancellation: tree.cancellation,
     }
 }
 

@@ -271,6 +271,10 @@ pub enum RealtimeAudioChannelSemantics {
     /// Windows WASAPI initialized the stream with the exact mask derived from
     /// the contract's named [`AudioChannelLayout`].
     WindowsWasapiSpeakerMask,
+    /// ALSA verified the named positions on the configured playback stream.
+    LinuxAlsaSpeakerMap,
+    /// The selected AUHAL confirmed a destination-to-source map for its named outputs.
+    MacCoreAudioSpeakerMap,
 }
 
 /// Buffer extent advertised by the selected CPAL configuration range.
@@ -289,7 +293,8 @@ pub struct RealtimeAudioCandidateCounts {
     pub enumerated: u32,
     /// Ranges with the exact requested channel count.
     pub matching_channels: u32,
-    /// Channel-compatible ranges containing the exact requested sample rate.
+    /// Channel-compatible ranges containing the selected device rate
+    /// (the requested rate when negotiation fails).
     pub matching_sample_rate: u32,
     /// Rate-compatible ranges whose scalar format Mondrian can execute.
     pub executable: u32,
@@ -460,6 +465,10 @@ pub(crate) enum PreparedRealtimeAudioOutputBackend {
         config: cpal::StreamConfig,
         sample_format: cpal::SampleFormat,
     },
+    #[cfg(target_os = "linux")]
+    LinuxAlsaNamed { pcm_name: String },
+    #[cfg(target_os = "macos")]
+    MacCoreAudioNamed { uid: String },
     #[cfg(target_os = "windows")]
     WindowsWasapiNamed {
         endpoint_id: String,
@@ -554,18 +563,28 @@ pub(crate) fn prepare_realtime_audio_output(
                     error.to_string(),
                 )
             })?;
-            host.device_by_id(&parsed).ok_or_else(|| {
-                RealtimeAudioOutputOpenFailure::before_selection(
-                    RealtimeAudioOutputOpenFailureCode::RequestedDeviceUnavailable,
-                    sample_rate,
-                    channel_layout,
-                    RealtimeAudioCandidateCounts::default(),
-                    format!(
-                        "requested audio output device {} is unavailable",
-                        device_id.as_str()
-                    ),
-                )
-            })?
+            // A host can return a default endpoint that it omits from the
+            // enumerated list used for ID lookup. Only the exact same host
+            // and device ID can satisfy a pinned selection in that case.
+            host.device_by_id(&parsed)
+                .or_else(|| {
+                    default
+                        .as_ref()
+                        .filter(|device| device.id().is_ok_and(|id| id == parsed))
+                        .cloned()
+                })
+                .ok_or_else(|| {
+                    RealtimeAudioOutputOpenFailure::before_selection(
+                        RealtimeAudioOutputOpenFailureCode::RequestedDeviceUnavailable,
+                        sample_rate,
+                        channel_layout,
+                        RealtimeAudioCandidateCounts::default(),
+                        format!(
+                            "requested audio output device {} is unavailable",
+                            device_id.as_str()
+                        ),
+                    )
+                })?
         }
     };
     let was_system_default = default.as_ref().is_some_and(|default| default == &device);
@@ -578,7 +597,7 @@ pub(crate) fn prepare_realtime_audio_output(
             error.to_string(),
         )
     })?;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     let backend_device_id = cpal_device_id.id().to_owned();
     let device_id = RealtimeAudioOutputDeviceId::from_cpal(cpal_device_id).map_err(|error| {
         RealtimeAudioOutputOpenFailure::before_selection(
@@ -625,8 +644,48 @@ pub(crate) fn prepare_realtime_audio_output(
                 detail,
             )
         })?;
-    let selected =
-        select_audio_output_candidate(sample_rate, channel_layout, channel_semantics, &candidates)?;
+    let negotiate =
+        || negotiate_output_rate(sample_rate, channel_layout, channel_semantics, &candidates);
+    #[cfg(not(target_os = "macos"))]
+    let (selected, stream_rate) = negotiate()?;
+    #[cfg(target_os = "macos")]
+    let (selected, stream_rate) = if channel_semantics
+        == RealtimeAudioChannelSemantics::MacCoreAudioSpeakerMap
+    {
+        // Keep the device at its current rate. The Program converter owns resampling.
+        let failure = |code, detail| {
+            RealtimeAudioOutputOpenFailure::before_selection(
+                code,
+                sample_rate,
+                channel_layout,
+                RealtimeAudioCandidateCounts::default(),
+                detail,
+            )
+        };
+        let rate = device
+            .default_output_config()
+            .map_err(|error| {
+                failure(
+                    RealtimeAudioOutputOpenFailureCode::ConfigurationEnumerationFailed,
+                    error.to_string(),
+                )
+            })?
+            .sample_rate();
+        if rate != sample_rate
+            && (!(8_000..=192_000).contains(&rate) || !(8_000..=192_000).contains(&sample_rate))
+        {
+            return Err(failure(
+                RealtimeAudioOutputOpenFailureCode::SampleRateUnsupported,
+                format!("unsupported CoreAudio output conversion {sample_rate} → {rate} Hz"),
+            ));
+        }
+        let mut selected =
+            select_audio_output_candidate(rate, channel_layout, channel_semantics, &candidates)?;
+        selected.contract.sample_rate = sample_rate;
+        (selected, rate)
+    } else {
+        negotiate()?
+    };
     let range = ranges.get(selected.index).ok_or_else(|| {
         RealtimeAudioOutputOpenFailure::before_selection(
             RealtimeAudioOutputOpenFailureCode::ConfigurationEnumerationFailed,
@@ -636,13 +695,13 @@ pub(crate) fn prepare_realtime_audio_output(
             "selected CPAL output candidate disappeared before stream configuration",
         )
     })?;
-    let supported = range.try_with_sample_rate(sample_rate).ok_or_else(|| {
+    let supported = range.try_with_sample_rate(stream_rate).ok_or_else(|| {
         RealtimeAudioOutputOpenFailure::before_selection(
             RealtimeAudioOutputOpenFailureCode::SampleRateUnsupported,
             sample_rate,
             channel_layout,
             selected.contract.candidates,
-            "selected CPAL range no longer contains the requested sample rate",
+            "selected CPAL range no longer contains the negotiated stream rate",
         )
     })?;
     #[cfg(target_os = "macos")]
@@ -650,7 +709,7 @@ pub(crate) fn prepare_realtime_audio_output(
     #[cfg(not(target_os = "macos"))]
     let config = supported.config();
     #[cfg(target_os = "macos")]
-    let fixed_buffer_frames = preferred_macos_buffer_frames(sample_rate, *range.buffer_size());
+    let fixed_buffer_frames = preferred_macos_buffer_frames(stream_rate, *range.buffer_size());
     #[cfg(target_os = "macos")]
     if let Some(frames) = fixed_buffer_frames {
         config.buffer_size = cpal::BufferSize::Fixed(frames);
@@ -658,6 +717,14 @@ pub(crate) fn prepare_realtime_audio_output(
     #[cfg(not(target_os = "macos"))]
     let fixed_buffer_frames = None;
     let backend = match channel_semantics {
+        #[cfg(target_os = "macos")]
+        RealtimeAudioChannelSemantics::MacCoreAudioSpeakerMap => {
+            PreparedRealtimeAudioOutputBackend::MacCoreAudioNamed { uid: backend_device_id }
+        }
+        #[cfg(target_os = "linux")]
+        RealtimeAudioChannelSemantics::LinuxAlsaSpeakerMap => {
+            PreparedRealtimeAudioOutputBackend::LinuxAlsaNamed { pcm_name: backend_device_id }
+        }
         #[cfg(target_os = "windows")]
         RealtimeAudioChannelSemantics::WindowsWasapiSpeakerMask => {
             let channel_mask = windows_speaker_mask(channel_layout).ok_or_else(|| {
@@ -715,7 +782,7 @@ pub(crate) fn prepare_realtime_audio_output(
             exclusive_fallback_reason,
             stream_container_bits: None,
             stream_valid_bits: None,
-            stream_sample_rate: selected.contract.sample_rate,
+            stream_sample_rate: stream_rate,
             buffer_frames: fixed_buffer_frames,
             period_100ns: None,
             was_system_default,
@@ -724,6 +791,47 @@ pub(crate) fn prepare_realtime_audio_output(
             contract: selected.contract,
         },
     })
+}
+
+pub(crate) fn output_sample_rate_candidates(requested: u32) -> Vec<u32> {
+    const STANDARD_RATES: [u32; 11] = [
+        8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+    ];
+    let mut rates = STANDARD_RATES.to_vec();
+    if !rates.contains(&requested) {
+        rates.push(requested);
+    }
+    rates.sort_unstable_by_key(|rate| (rate.abs_diff(requested), *rate));
+    rates
+}
+
+// Conversion is owned by the output queue producer. Never retime the graph,
+// negotiate a different layout, or select a different endpoint to make it fit.
+fn negotiate_output_rate(
+    program_rate: u32,
+    layout: AudioChannelLayout,
+    semantics: RealtimeAudioChannelSemantics,
+    candidates: &[AudioOutputCandidate],
+) -> Result<(SelectedAudioOutputCandidate, u32), RealtimeAudioOutputOpenFailure> {
+    let select = |rate| select_audio_output_candidate(rate, layout, semantics, candidates);
+    let rejection = match select(program_rate) {
+        Ok(selected) => return Ok((selected, program_rate)),
+        Err(error) => error,
+    };
+    if rejection.code != RealtimeAudioOutputOpenFailureCode::SampleRateUnsupported
+        || !(8_000..=192_000).contains(&program_rate)
+    {
+        return Err(rejection);
+    }
+    // Use the same nearest-first rates as exclusive WASAPI. Preserve the
+    // original refusal if no executable range exists for this channel map.
+    for rate in output_sample_rate_candidates(program_rate).into_iter().skip(1) {
+        if let Ok(mut selected) = select(rate) {
+            selected.contract.sample_rate = program_rate;
+            return Ok((selected, rate));
+        }
+    }
+    Err(rejection)
 }
 
 fn select_audio_output_candidate(
@@ -753,6 +861,7 @@ fn select_audio_output_candidate(
         if matches!(
             channel_semantics,
             RealtimeAudioChannelSemantics::WindowsWasapiSpeakerMask
+                | RealtimeAudioChannelSemantics::MacCoreAudioSpeakerMap
         ) && sample_format != RealtimeAudioSampleFormat::F32
         {
             continue;
@@ -837,7 +946,29 @@ fn named_speaker_semantics(
     Ok(RealtimeAudioChannelSemantics::WindowsWasapiSpeakerMask)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn named_speaker_semantics(
+    _channel_layout: AudioChannelLayout,
+    host_id: cpal::HostId,
+) -> Result<RealtimeAudioChannelSemantics, &'static str> {
+    if host_id != cpal::HostId::Alsa {
+        return Err("named speaker output requires the Linux ALSA Adapter");
+    }
+    Ok(RealtimeAudioChannelSemantics::LinuxAlsaSpeakerMap)
+}
+
+#[cfg(target_os = "macos")]
+fn named_speaker_semantics(
+    _channel_layout: AudioChannelLayout,
+    host_id: cpal::HostId,
+) -> Result<RealtimeAudioChannelSemantics, &'static str> {
+    if host_id != cpal::HostId::CoreAudio {
+        return Err("named speaker output requires a CoreAudio endpoint");
+    }
+    Ok(RealtimeAudioChannelSemantics::MacCoreAudioSpeakerMap)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn named_speaker_semantics(
     _channel_layout: AudioChannelLayout,
     _host_id: cpal::HostId,
@@ -955,6 +1086,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an unlisted default output supporting 48 kHz stereo"]
+    fn unlisted_default_reopens_only_by_its_exact_id() {
+        use RealtimeAudioOutputDeviceSelection::{Specific, SystemDefault};
+        let prepare = |selection| {
+            prepare_realtime_audio_output(&selection, 48_000, AudioChannelLayout::Stereo)
+        };
+        let id = prepare(SystemDefault).unwrap().evidence.device_id;
+        let parsed = id.to_cpal().unwrap();
+        assert!(cpal::default_host().device_by_id(&parsed).is_none());
+        let selection = Specific { device_id: id.clone() };
+        let pinned = prepare(selection.clone()).unwrap().evidence;
+        assert_eq!(pinned.device_id, id);
+        assert_eq!(pinned.selection, selection);
+        let missing = cpal::DeviceId::new(parsed.host(), "mondrian-missing-output");
+        let failure = prepare(Specific {
+            device_id: RealtimeAudioOutputDeviceId::from_cpal(missing).unwrap(),
+        })
+        .err()
+        .expect("a missing endpoint must not bind to the default");
+        assert_eq!(
+            failure.code,
+            RealtimeAudioOutputOpenFailureCode::RequestedDeviceUnavailable
+        );
+    }
+
+    #[test]
     fn stable_device_identity_roundtrips_without_requiring_local_hardware() {
         let id = RealtimeAudioOutputDeviceId::new("wasapi:{device-guid}")
             .expect("well-formed opaque identity");
@@ -1050,6 +1207,64 @@ mod tests {
                 matching_sample_rate: 2,
                 executable: 2,
             }
+        );
+    }
+
+    #[test]
+    fn output_rate_negotiation_preserves_program_time_and_layout() {
+        use RealtimeAudioSampleFormat::{F32, I16};
+        let candidates = [
+            candidate(0, 2, 96_000, 96_000, Some(F32)),
+            candidate(1, 1, 48_000, 48_000, Some(F32)),
+            candidate(2, 2, 44_100, 44_100, Some(I16)),
+            candidate(3, 2, 44_100, 44_100, Some(F32)),
+            candidate(4, 2, 48_000, 48_000, Some(I16)),
+        ];
+        let select = |rate, ranges: &[AudioOutputCandidate]| {
+            negotiate_output_rate(
+                rate,
+                AudioChannelLayout::Stereo,
+                RealtimeAudioChannelSemantics::StereoConvention,
+                ranges,
+            )
+        };
+        let (exact, rate) = select(48_000, &candidates).unwrap();
+        assert_eq!((exact.index, rate), (4, 48_000));
+        for (program, ranges, expected, index) in [
+            (48_000, &candidates[..4], 44_100, 3),
+            (44_100, &candidates[4..], 48_000, 4),
+        ] {
+            let (selected, device_rate) = select(program, ranges).unwrap();
+            assert_eq!((selected.index, device_rate), (index, expected));
+            assert_eq!(selected.contract.sample_rate, program);
+            assert_eq!(selected.contract.channel_layout, AudioChannelLayout::Stereo);
+            assert_eq!(
+                selected.contract.sample_format,
+                candidates[index].sample_format.unwrap()
+            );
+            assert_eq!(
+                selected.contract.candidates.enumerated as usize,
+                ranges.len()
+            );
+        }
+        for (ranges, code) in [
+            (
+                &candidates[1..2],
+                RealtimeAudioOutputOpenFailureCode::ChannelCountUnsupported,
+            ),
+            (
+                &candidates[..0],
+                RealtimeAudioOutputOpenFailureCode::ChannelCountUnsupported,
+            ),
+        ] {
+            assert_eq!(select(48_000, ranges).unwrap_err().code, code);
+        }
+        let unsupported = [candidate(0, 2, 44_100, 44_100, None)];
+        let failure = select(48_000, &unsupported).unwrap_err();
+        assert_eq!(failure.requested_sample_rate, 48_000);
+        assert_eq!(
+            failure.code,
+            RealtimeAudioOutputOpenFailureCode::SampleRateUnsupported
         );
     }
 

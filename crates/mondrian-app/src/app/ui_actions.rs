@@ -48,11 +48,12 @@ pub use super::product_action::{
     TimelineSetInOutPointPayload, TimelineTrimClipsPayload, TimelineTrimPayloadEdge, TrackAddKind,
     TrackAddPayload, TrackAuthorControl, TrackEditPolicyControl, TrackMovePayload,
     TrackSetAuthorControlPayload, TrackSetEditPolicyPayload,
-    VideoTransitionCreateCrossDissolvePayload, VideoTransitionHandlePolicy,
-    VideoTransitionSetRangePayload, VideoTransitionTargetPayload,
-    ViewerSetPreviewResolutionScalePayload, VisualEffectAddToClipPayload,
-    VisualEffectEditNumericCurvePayload, VisualEffectParameterTargetPayload,
-    VisualEffectReorderPayload, VisualEffectSetEnabledPayload,
+    VideoTransitionCreateCrossDissolvePayload, VideoTransitionCreateRegisteredPayload,
+    VideoTransitionHandlePolicy, VideoTransitionParameterTargetPayload,
+    VideoTransitionSetParameterValuePayload, VideoTransitionSetRangePayload,
+    VideoTransitionTargetPayload, ViewerSetPreviewResolutionScalePayload,
+    VisualEffectAddToClipPayload, VisualEffectEditNumericCurvePayload,
+    VisualEffectParameterTargetPayload, VisualEffectReorderPayload, VisualEffectSetEnabledPayload,
     VisualEffectSetParameterValuePayload, VisualEffectTargetPayload, VisualMaskAddToClipPayload,
     VisualMaskReorderPayload, VisualMaskSetEnabledPayload, VisualMaskSetLockedPayload,
     VisualMaskSetParameterValuePayload, VisualMaskSetShapeAnimationEnabledPayload,
@@ -64,7 +65,7 @@ pub use super::product_action::{
     AUDIO_EDIT_PROCESSOR_RACK, AUDIO_NAMESPACE, CLIP_EDIT_NUMERIC_CURVE, CLIP_NAMESPACE,
     CLIP_SET_BLEND_MODE, CLIP_SET_ENABLED, CLIP_SET_SOLID_COLOR, CLIP_WRITE_PARAMETER_VALUES,
     EXPORT_CANCEL, EXPORT_CLEAR_TERMINAL_HISTORY, EXPORT_EDIT_DRAFT, EXPORT_ENQUEUE,
-    EXPORT_NAMESPACE, PROJECT_CREATE_WITH_SETTINGS, PROJECT_NAMESPACE,
+    EXPORT_NAMESPACE, EXPORT_RETRY, PROJECT_CREATE_WITH_SETTINGS, PROJECT_NAMESPACE,
     PROJECT_RECOVER_FROM_AUTOSAVE, PROJECT_UPDATE_COLOR_ENVIRONMENT,
     PROJECT_UPDATE_NEW_SEQUENCE_DEFAULTS, SEQUENCE_DELETE, SEQUENCE_DUPLICATE, SEQUENCE_NAMESPACE,
     SEQUENCE_NEW, SEQUENCE_OPEN_NESTED, SEQUENCE_RETURN_TO_PARENT, SEQUENCE_SET_ACTIVE_DEFAULT,
@@ -73,10 +74,12 @@ pub use super::product_action::{
     TIMELINE_INSERT_ASSET, TIMELINE_MOVE_CLIP, TIMELINE_NAMESPACE, TIMELINE_PLACE_ASSET,
     TIMELINE_PRECOMPOSE_SELECTION, TIMELINE_SEEK, TIMELINE_SELECT_CLIP, TIMELINE_SET_IN_OUT_POINT,
     TIMELINE_TRIM_CLIPS, TRACK_ADD, TRACK_MOVE, TRACK_NAMESPACE, TRACK_SET_AUTHOR_CONTROL,
-    TRACK_SET_EDIT_POLICY, VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE, VIDEO_TRANSITION_NAMESPACE,
-    VIDEO_TRANSITION_REMOVE, VIDEO_TRANSITION_SELECT, VIDEO_TRANSITION_SET_RANGE, VIEWER_NAMESPACE,
-    VISUAL_EFFECT_ADD_TO_CLIP, VISUAL_EFFECT_EDIT_NUMERIC_CURVE, VISUAL_EFFECT_NAMESPACE,
-    VISUAL_EFFECT_REMOVE, VISUAL_EFFECT_REORDER, VISUAL_EFFECT_SELECT, VISUAL_EFFECT_SET_ENABLED,
+    TRACK_SET_EDIT_POLICY, VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE,
+    VIDEO_TRANSITION_CREATE_REGISTERED, VIDEO_TRANSITION_NAMESPACE, VIDEO_TRANSITION_REMOVE,
+    VIDEO_TRANSITION_SELECT, VIDEO_TRANSITION_SET_PARAMETER_VALUE, VIDEO_TRANSITION_SET_RANGE,
+    VIDEO_TRANSITION_TOGGLE_CURRENT_KEY, VIEWER_NAMESPACE, VISUAL_EFFECT_ADD_TO_CLIP,
+    VISUAL_EFFECT_EDIT_NUMERIC_CURVE, VISUAL_EFFECT_NAMESPACE, VISUAL_EFFECT_REMOVE,
+    VISUAL_EFFECT_REORDER, VISUAL_EFFECT_SELECT, VISUAL_EFFECT_SET_ENABLED,
     VISUAL_EFFECT_SET_PARAMETER_VALUE, VISUAL_EFFECT_TOGGLE_CURRENT_KEY, VISUAL_MASK_ADD_TO_CLIP,
     VISUAL_MASK_CANCEL_TRACKING, VISUAL_MASK_NAMESPACE, VISUAL_MASK_RECOMPUTE_TRACKING,
     VISUAL_MASK_REMOVE, VISUAL_MASK_REORDER, VISUAL_MASK_SELECT, VISUAL_MASK_SET_ENABLED,
@@ -118,8 +121,6 @@ pub const APP_SHELL_CANCEL_NEW_PROJECT_DIALOG: &str = "cancel_new_project_dialog
 pub const APP_SHELL_OPEN_PROJECT_DIALOG: &str = "open_project_dialog";
 /// App-shell request to open one project from the app UI recent list.
 pub const APP_SHELL_OPEN_RECENT_PROJECT: &str = "open_recent_project";
-/// App-shell request to recover a project from a startup autosave candidate.
-pub const APP_SHELL_RECOVER_PROJECT: &str = "recover_project";
 /// App-shell request to inspect one recovery candidate before admission.
 pub const APP_SHELL_RECOVERY_DIALOG: &str = "recovery_dialog";
 /// App-shell request to confirm the currently inspected recovery candidate.
@@ -178,6 +179,13 @@ pub enum MusicalTimeDraftUpdate {
     Tempo(String),
     Origin(String),
     Signature(String),
+    ChangeTime(String),
+    ChangeTempo(String),
+    ChangeSignature(String),
+    SelectMusicalChange(usize),
+    NewOrDiscardMusicalChange,
+    SaveMusicalChange,
+    RemoveMusicalChange,
 }
 /// App-shell request to update one app UI sequence-settings draft field.
 pub const APP_SHELL_SEQUENCE_SETTINGS_DRAFT_CHANGED: &str = "sequence_settings_draft_changed";
@@ -187,10 +195,13 @@ pub const APP_SHELL_CONFIRM_SEQUENCE_SETTINGS: &str = "confirm_sequence_settings
 pub const APP_SHELL_SEQUENCE_SETTINGS_TAB_CHANGED: &str = "sequence_settings_tab_changed";
 /// App-shell request to switch the active app UI preferences tab.
 pub const APP_SHELL_PREFERENCES_TAB_CHANGED: &str = "preferences_tab_changed";
+pub(crate) const APP_SHELL_PREVIEW_CACHE_PREFERENCES: &str = "preview_cache_preferences";
 /// App-shell request to switch the active app UI theme preset.
 pub const APP_SHELL_PREFERENCES_THEME_CHANGED: &str = "preferences_theme_changed";
 /// App-shell request to switch the machine-local UI language.
 pub const APP_SHELL_PREFERENCES_LOCALE_CHANGED: &str = "preferences_locale_changed";
+/// App-shell request to choose linked Inspector scale edits.
+pub const APP_SHELL_INSPECTOR_SCALE_LINK_CHANGED: &str = "inspector_scale_link_changed";
 /// App-shell request to switch the waveform display mode.
 pub const APP_SHELL_PREFERENCES_WAVEFORM_DISPLAY_CHANGED: &str =
     "preferences_waveform_display_changed";
@@ -202,6 +213,8 @@ pub const APP_SHELL_SCOPES_SETTINGS_CHANGED: &str = "scopes_settings_changed";
 /// App-shell request to switch the runtime audio output-device intent.
 pub const APP_SHELL_PREFERENCES_AUDIO_OUTPUT_DEVICE_CHANGED: &str =
     "preferences_audio_output_device_changed";
+pub(crate) const APP_SHELL_PREFERENCES_AUDIO_OUTPUT_LAYOUT_CHANGED: &str =
+    "preferences_audio_output_layout_changed";
 /// App-shell request to apply one validated machine-local display policy.
 pub const APP_SHELL_PREFERENCES_DISPLAY_MANAGEMENT_CHANGED: &str =
     "preferences_display_management_changed";
@@ -245,9 +258,18 @@ pub const APP_SHELL_RELOCATE_PANEL: &str = "relocate_panel";
 pub enum PreferencesTabPayload {
     General,
     Media,
+    Cache,
     Display,
     Shortcuts,
     Developer,
+}
+
+/// Explicit preference or maintenance intent for the machine-local Preview cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PreviewCachePreferencesAction {
+    Change(super::preview_cache_policy::PreviewCachePolicyChange),
+    BrowseDirectory,
+    Clear,
 }
 
 /// Shell request to copy system info text to the native clipboard.
@@ -512,6 +534,9 @@ pub struct ExportOutputDialogPayload {
     pub default_file_name: String,
     /// Preferred container extension without a leading dot.
     pub extension: String,
+    /// If present the chosen route retries this exact attempt instead of editing the draft.
+    #[serde(default)]
+    pub retry_job_id: Option<JobId>,
 }
 
 /// One mutation to the shell-local new-project draft.
@@ -711,6 +736,42 @@ pub fn video_transition_create_cross_dissolve_action(
         .into_external_action()
 }
 
+/// Build an action that creates an installed Sequence-owned Transition.
+pub fn video_transition_create_registered_action(
+    payload: VideoTransitionCreateRegisteredPayload,
+) -> Action {
+    ProductAction::VideoTransition(VideoTransitionProductAction::CreateRegistered(payload))
+        .into_external_action()
+}
+
+/// Build a stable-address original Transition parameter edit.
+pub fn video_transition_set_parameter_value_action(
+    payload: VideoTransitionSetParameterValuePayload,
+) -> Action {
+    ProductAction::VideoTransition(VideoTransitionProductAction::SetParameterValue(Box::new(
+        payload,
+    )))
+    .into_external_action()
+}
+
+/// Build an exact Sequence-time numeric curve author action.
+pub fn video_transition_edit_numeric_curve_action(
+    payload: crate::app::product_action::VideoTransitionEditNumericCurvePayload,
+) -> Action {
+    ProductAction::VideoTransition(VideoTransitionProductAction::EditNumericCurve(Box::new(
+        payload,
+    )))
+    .into_external_action()
+}
+
+/// Build a key toggle in the Transition's original Sequence clock.
+pub fn video_transition_toggle_current_key_action(
+    payload: VideoTransitionParameterTargetPayload,
+) -> Action {
+    ProductAction::VideoTransition(VideoTransitionProductAction::ToggleCurrentKey(payload))
+        .into_external_action()
+}
+
 /// Build an action that creates a generated Basic Title.
 pub fn timeline_create_basic_title_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateBasicTitle).into_external_action()
@@ -766,6 +827,22 @@ pub fn timeline_trim_selected_clips_to_playhead_action(edge: TimelineTrimPayload
 pub fn timeline_roll_selected_cut_to_playhead_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::EditSelection(
         TimelineSelectionEdit::RollCutToPlayhead,
+    ))
+    .into_external_action()
+}
+
+/// Build a source-window slip for the current Clip selection.
+pub fn timeline_slip_selected_clips_action(delta_frames: i64) -> Action {
+    ProductAction::Timeline(TimelineProductAction::EditSelection(
+        TimelineSelectionEdit::SlipClipsByFrames { delta_frames },
+    ))
+    .into_external_action()
+}
+
+/// Build a neighbour-constrained Slide for the current Clip selection.
+pub fn timeline_slide_selected_clips_action(delta_frames: i64) -> Action {
+    ProductAction::Timeline(TimelineProductAction::EditSelection(
+        TimelineSelectionEdit::SlideClipsByFrames { delta_frames },
     ))
     .into_external_action()
 }
@@ -1270,7 +1347,15 @@ pub fn export_cancel_action(job_id: JobId) -> Action {
     ProductAction::Export(ExportProductAction::Cancel(job_id)).into_external_action()
 }
 
-/// Build an action that clears retained terminal export evidence.
+/// Retry one retained immutable attempt.
+pub fn export_retry_action(job_id: JobId, output_path: Option<PathBuf>) -> Action {
+    super::product_action::ProductAction::Export(super::product_action::ExportProductAction::Retry(
+        super::product_action::ExportRetryPayload { job_id, output_path },
+    ))
+    .into_external_action()
+}
+
+/// Clear retained terminal export history.
 pub fn export_clear_terminal_history_action() -> Action {
     ProductAction::Export(ExportProductAction::ClearTerminalHistory).into_external_action()
 }
@@ -1443,11 +1528,6 @@ pub fn app_shell_open_recent_project_action(payload: AppShellOpenRecentProjectPa
     custom_app_shell_action_with_payload(APP_SHELL_OPEN_RECENT_PROJECT, payload)
 }
 
-/// Build an app-shell request for recovering one startup autosave candidate.
-pub fn app_shell_recover_project_action(payload: ProjectRecoverFromAutosavePayload) -> Action {
-    custom_app_shell_action_with_payload(APP_SHELL_RECOVER_PROJECT, payload)
-}
-
 /// Build an app-shell request for inspecting one startup recovery candidate.
 pub fn app_shell_recovery_dialog_action(payload: ProjectRecoverFromAutosavePayload) -> Action {
     custom_app_shell_action_with_payload(APP_SHELL_RECOVERY_DIALOG, payload)
@@ -1456,6 +1536,16 @@ pub fn app_shell_recovery_dialog_action(payload: ProjectRecoverFromAutosavePaylo
 /// Build an app-shell request for confirming the inspected recovery candidate.
 pub fn app_shell_confirm_recovery_dialog_action() -> Action {
     custom_app_shell_action(APP_SHELL_CONFIRM_RECOVERY_DIALOG)
+}
+
+/// Install Retimer effects with host-owned source-frame controls.
+pub fn app_shell_install_openfx_retimer_dialog_action() -> Action {
+    custom_app_shell_action_with_payload(
+        APP_SHELL_INSTALL_OPENFX_BUNDLE_DIALOG,
+        OpenFxInstallDialogPayload {
+            context: crate::openfx_host::OpenFxContext::Retimer,
+        },
+    )
 }
 
 /// Build an app-shell request for importing media files.
@@ -1637,6 +1727,12 @@ pub fn app_shell_preferences_tab_changed_action(payload: PreferencesTabPayload) 
     custom_app_shell_action_with_payload(APP_SHELL_PREFERENCES_TAB_CHANGED, payload)
 }
 
+pub(crate) fn app_shell_preview_cache_preferences_action(
+    payload: PreviewCachePreferencesAction,
+) -> Action {
+    custom_app_shell_action_with_payload(APP_SHELL_PREVIEW_CACHE_PREFERENCES, payload)
+}
+
 /// Build an app-shell request for switching the app UI theme preference.
 pub fn app_shell_preferences_theme_changed_action(preference: ThemePreference) -> Action {
     custom_app_shell_action_with_payload(
@@ -1651,6 +1747,11 @@ pub fn app_shell_preferences_locale_changed_action(preference: AppUiLocalePrefer
         APP_SHELL_PREFERENCES_LOCALE_CHANGED,
         PreferencesLocalePayload { preference },
     )
+}
+
+/// Store the machine-local scale interaction mode.
+pub fn app_shell_inspector_scale_link_changed_action(linked: bool) -> Action {
+    custom_app_shell_action_with_payload(APP_SHELL_INSPECTOR_SCALE_LINK_CHANGED, linked)
 }
 
 /// Build an app-shell request for switching the waveform display mode.
@@ -1687,6 +1788,12 @@ pub fn app_shell_preferences_audio_output_device_changed_action(
         APP_SHELL_PREFERENCES_AUDIO_OUTPUT_DEVICE_CHANGED,
         PreferencesAudioOutputDevicePayload { selection },
     )
+}
+
+pub(crate) fn app_shell_preferences_audio_output_layout_changed_action(
+    layout: mondrian_core::AudioChannelLayout,
+) -> Action {
+    custom_app_shell_action_with_payload(APP_SHELL_PREFERENCES_AUDIO_OUTPUT_LAYOUT_CHANGED, layout)
 }
 
 /// Build an action that applies and persists a complete display policy.

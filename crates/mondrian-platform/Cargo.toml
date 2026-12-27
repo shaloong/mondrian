@@ -30,6 +30,7 @@ objc2-core-foundation   = { version = "0.3.2", default-features = false, feature
 objc2-core-graphics     = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDirectDisplay", "CGDisplayConfiguration"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+arboard                 = { workspace = true, features = ["wayland-data-control"] }
 libc                    = "0.2"
 libloading              = "0.8"
 wayland-client          = { version = "0.31.14", features = ["dlopen"] }

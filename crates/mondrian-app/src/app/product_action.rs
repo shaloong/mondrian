@@ -32,7 +32,7 @@ use mondrian_timeline::{
     clip::Clip,
     sequence::{Sequence, SequenceSettings},
     AudioAutomationEditRequest, AudioChannelStripEditRequest, AudioComponentEditRequest,
-    AudioProcessorRackEditRequest, AudioRoutingEditRequest, DynamicHdrAuthorEdit,
+    AudioProcessorRackEditRequest, AudioRoutingEditRequest, DynamicHdrAuthorEdit, EffectImageInput,
     EffectRelativePlacement, GradeScope, RangeEditKind, TrackRelativePlacement,
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,8 @@ pub const TIMELINE_SELECT_CLIP: &str = "select_clip";
 pub const TIMELINE_MOVE_CLIP: &str = "move_clip";
 /// External action name for trimming one or more Timeline Clips.
 pub const TIMELINE_TRIM_CLIPS: &str = "trim_clips";
+/// Commit one stable-operand timeline precision gesture.
+pub const TIMELINE_PRECISION_EDIT: &str = "precision_edit";
 /// External action name for seeking the active Timeline.
 pub const TIMELINE_SEEK: &str = "seek";
 /// External action name for setting one exact active-Sequence In/Out point.
@@ -92,6 +94,17 @@ pub const VIDEO_TRANSITION_NAMESPACE: &str = "ui.video_transition";
 pub const VIDEO_TRANSITION_SELECT: &str = "select";
 /// External action name for creating a product-default Cross Dissolve.
 pub const VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE: &str = "create_cross_dissolve";
+/// External action name for creating a registered Sequence-owned Transition.
+pub const VIDEO_TRANSITION_CREATE_REGISTERED: &str = "create_registered";
+/// External action name for editing one original Transition parameter.
+pub const VIDEO_TRANSITION_SET_PARAMETER_VALUE: &str = "set_parameter_value";
+pub const VIDEO_TRANSITION_PRESS_BUTTON: &str = "press_button";
+/// External action name for toggling a key in the owning Sequence clock.
+pub const VIDEO_TRANSITION_TOGGLE_CURRENT_KEY: &str = "toggle_current_key";
+/// Exact numeric keys in Sequence time.
+pub const VIDEO_TRANSITION_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
+/// Focused key clipboard operation on a real Transition parameter.
+pub const VIDEO_TRANSITION_CURVE_CLIPBOARD: &str = "curve_clipboard";
 /// External action name for changing one visual Transition's exact author range.
 pub const VIDEO_TRANSITION_SET_RANGE: &str = "set_range";
 /// External action name for removing one visual Transition.
@@ -102,6 +115,8 @@ pub const VIEWER_NAMESPACE: &str = "ui.viewer";
 
 /// External action name for changing the active Sequence preview scale.
 pub const VIEWER_SET_PREVIEW_RESOLUTION_SCALE: &str = "set_preview_resolution_scale";
+pub const VIEWER_OPEN_SOURCE: &str = "open_source";
+pub const VIEWER_CONTROL_SOURCE: &str = "control_source";
 /// External custom-action namespace for Clip authoring operations.
 pub const CLIP_NAMESPACE: &str = "ui.clip";
 
@@ -117,8 +132,13 @@ pub const CLIP_SET_RATE: &str = "set_rate";
 pub const CLIP_HOLD_FRAME: &str = "hold_frame";
 /// External action name for atomically writing stable-address Clip parameters.
 pub const CLIP_WRITE_PARAMETER_VALUES: &str = "write_parameter_values";
+/// One transaction across multiple clips on the active sequence.
+pub const CLIP_WRITE_PARAMETER_BATCH: &str = "write_parameter_batch";
+pub(crate) const MAX_ATOMIC_PARAMETER_WRITES: usize = 32;
 /// External action name for editing one numeric Clip curve by stable identity.
 pub const CLIP_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
+/// Toggle one complete intrinsic property key at current author time.
+pub const CLIP_TOGGLE_CURRENT_KEY: &str = "toggle_current_key";
 /// Clipboard command for one exact Clip-contained curve.
 pub const CLIP_CURVE_CLIPBOARD: &str = "curve_clipboard";
 
@@ -167,6 +187,7 @@ pub const EXPORT_ENQUEUE: &str = "enqueue";
 pub const EXPORT_ENQUEUE_DRAFT: &str = "enqueue_draft";
 /// External action name for requesting cancellation of one Export attempt.
 pub const EXPORT_CANCEL: &str = "cancel";
+pub const EXPORT_RETRY: &str = "retry";
 /// External action name for clearing bounded terminal Export evidence.
 pub const EXPORT_CLEAR_TERMINAL_HISTORY: &str = "clear_terminal_history";
 
@@ -181,8 +202,14 @@ pub const VISUAL_EFFECT_INSTALL_OPENFX_BUNDLE: &str = "install_openfx_bundle";
 pub const VISUAL_EFFECT_SELECT: &str = "select";
 /// External action name for changing one visual Effect enabled state.
 pub const VISUAL_EFFECT_SET_ENABLED: &str = "set_enabled";
+/// External action name for analyzing the Clip's original media for a Stabilizer.
 pub const VISUAL_EFFECT_ANALYZE_STABILIZATION: &str = "analyze_stabilization";
+/// External action name for cancelling a Stabilizer analysis.
 pub const VISUAL_EFFECT_CANCEL_STABILIZATION: &str = "cancel_stabilization";
+/// Trigger one declared effect button.
+pub const VISUAL_EFFECT_PRESS_BUTTON: &str = "press_button";
+/// External action name for replacing one visual Effect's named image inputs.
+pub const VISUAL_EFFECT_SET_IMAGE_INPUTS: &str = "set_image_inputs";
 /// External action name for removing one visual Effect instance.
 pub const VISUAL_EFFECT_REMOVE: &str = "remove";
 /// External action name for moving one visual Effect relative to another instance.
@@ -288,6 +315,7 @@ pub const ASSET_RENAME: &str = "rename";
 pub const ASSET_RENAME_FOLDER: &str = "rename_folder";
 /// External action name for changing one Asset's proxy preference.
 pub const ASSET_SET_PROXY_MODE: &str = "set_proxy_mode";
+pub const ASSET_RETRY_PROXY: &str = "retry_proxy";
 /// External action name for retiring Assets and deleting Library folders atomically.
 pub const ASSET_REMOVE_ENTRIES: &str = "remove_entries";
 /// External action name for moving Assets and folders atomically.
@@ -356,6 +384,8 @@ pub enum AssetProductAction {
     RenameFolder(AssetRenameFolderPayload),
     /// Change one video Asset's proxy preference.
     SetProxyMode(AssetSetProxyModePayload),
+    /// Explicitly retry generation for an existing proxy-mode video Asset.
+    RetryProxy(AssetTargetPayload),
     /// Atomically retire visible Asset memberships and delete Library folders.
     RemoveEntries(Box<AssetLibrarySelectionPayload>),
     /// Atomically move Asset memberships and folders to one destination.
@@ -409,6 +439,8 @@ pub enum ExportProductAction {
     EnqueueDraft,
     /// Request cancellation for one retained Export attempt.
     Cancel(JobId),
+    /// Retry a reversible terminal attempt with its immutable input.
+    Retry(ExportRetryPayload),
     /// Remove all retained terminal Export evidence.
     ClearTerminalHistory,
 }
@@ -428,6 +460,10 @@ pub enum VisualEffectProductAction {
     AnalyzeStabilization(VisualEffectTargetPayload),
     /// Cancel the matching running analysis, including queued publication.
     CancelStabilization(VisualEffectTargetPayload),
+    /// Run a button on the currently presented instance.
+    PressButton(VisualEffectPressButtonPayload),
+    /// Replace the named image connections owned by one Clip effect.
+    SetImageInputs(VisualEffectSetImageInputsPayload),
     /// Remove one Effect instance from its Clip.
     Remove(VisualEffectTargetPayload),
     /// Move one Effect relative to another stable instance identity.
@@ -466,7 +502,7 @@ pub enum GalleryProductAction {
     ApplyShotMatch(Box<GalleryApplyShotMatchPayload>),
 }
 
-/// Closed authoring operations owned by one Timeline Clip.
+/// Closed authoring operations on Timeline Clips.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipProductAction {
     /// Change whether one Clip participates in picture or sound execution.
@@ -481,8 +517,12 @@ pub enum ClipProductAction {
     HoldFrame(ClipHoldFramePayload),
     /// Atomically write one or more persistent Clip-owned parameters.
     WriteParameterValues(Box<ClipWriteParameterValuesPayload>),
+    /// One duplicate-free group per clip. All writes share the same sequence time.
+    WriteParameterBatch(Vec<ClipWriteParameterValuesPayload>),
     /// Insert, edit, or remove one complete numeric key by stable identity.
     EditNumericCurve(Box<ClipEditNumericCurvePayload>),
+    /// Toggle one complete scalar or vector intrinsic key at the current author time.
+    ToggleCurrentKey(ClipParameterTargetPayload),
     /// Copy or paste keys using the explicit focused curve target.
     CurveClipboard(Box<ClipCurveClipboardPayload>),
 }
@@ -492,6 +532,51 @@ pub enum ClipProductAction {
 pub enum ViewerProductAction {
     /// Change the active Sequence's authored preview resolution scale.
     SetPreviewResolutionScale(ViewerSetPreviewResolutionScalePayload),
+    /// Open a transient source monitor for a file Asset.
+    OpenSource(AssetTargetPayload),
+    /// Control the exact currently displayed source session.
+    ControlSource(ViewerSourceControlPayload),
+}
+
+/// Inspection commands addressed to a particular derived source graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerSourceCommand {
+    ReturnProgram,
+    TogglePlayback,
+    Insert,
+    Overwrite,
+    Seek {
+        frame: i64,
+    },
+    Scrub {
+        gesture: mondrian_core::AuthoringGestureId,
+        phase: ViewerSourceScrubPhase,
+    },
+    StepBack,
+    StepForward,
+    JumpStart,
+    JumpEnd,
+    MarkIn,
+    MarkOut,
+    ClearMarks,
+}
+
+/// Input interaction boundaries for a transient frame seek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerSourceScrubPhase {
+    Begin { frame: i64 },
+    Update { frame: i64 },
+    Finish { frame: i64 },
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerSourceControlPayload {
+    pub source_id: SequenceId,
+    pub command: ViewerSourceCommand,
 }
 
 /// Closed Sequence audio authoring operations.
@@ -548,6 +633,8 @@ pub enum TimelineProductAction {
     MoveClip(TimelineMoveClipPayload),
     /// Trim one or more Clip edges through one App-owned edit transaction.
     TrimClips(TimelineTrimClipsPayload),
+    /// Apply one explicit Roll, Slip, or Slide gesture.
+    PrecisionEdit(TimelinePrecisionEditPayload),
     /// Seek the active Timeline through the transport Interface.
     Seek(TimelineSeekPayload),
     /// Set one exact In/Out point in the active Sequence author domain.
@@ -589,8 +676,18 @@ pub enum TimelineSelectionEdit {
         /// Selected edge; Out is interpreted as the playhead's exclusive frame.
         edge: TimelineTrimPayloadEdge,
     },
-    /// Roll the cut adjacent to the sole selected Clip to the playhead.
+    /// Roll the cut adjacent to the primary selected Clip and its linked endpoints.
     RollCutToPlayhead,
+    /// Shift selected source windows by a signed number of Sequence frame durations.
+    SlipClipsByFrames {
+        /// Signed displacement on the active Sequence's frame grid.
+        delta_frames: i64,
+    },
+    /// Slide the selected adjacent placements with their outer cut edges.
+    SlideClipsByFrames {
+        /// Signed displacement on the active Sequence's frame grid.
+        delta_frames: i64,
+    },
     /// Change whether every selected Clip participates in execution.
     SetClipsEnabled {
         /// Requested enabled state for the complete selection.
@@ -612,12 +709,24 @@ pub enum TrackProductAction {
 }
 
 /// Closed operations owned by Sequence-local visual Transitions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum VideoTransitionProductAction {
     /// Select one existing Transition in the App selection scope.
     Select(VideoTransitionTargetPayload),
     /// Create the product-default Cross Dissolve on an adjacent Clip pair.
     CreateCrossDissolve(VideoTransitionCreateCrossDissolvePayload),
+    /// Create one registered Transition with explicit Sequence-local geometry.
+    CreateRegistered(VideoTransitionCreateRegisteredPayload),
+    /// Write a complete/sparse value or restore the original parameter default.
+    SetParameterValue(Box<VideoTransitionSetParameterValuePayload>),
+    /// Request a button pulse on the presented native Transition.
+    PressButton(VideoTransitionPressButtonPayload),
+    /// Toggle one parameter key at the exact Sequence time.
+    ToggleCurrentKey(VideoTransitionParameterTargetPayload),
+    /// Edit stable keys without a Clip or render-span clamp.
+    EditNumericCurve(Box<VideoTransitionEditNumericCurvePayload>),
+    /// Reuse the sole app clipboard without a fabricated Clip owner.
+    CurveClipboard(Box<VideoTransitionCurveClipboardPayload>),
     /// Change one Transition's exact Sequence-local author range.
     SetRange(VideoTransitionSetRangePayload),
     /// Remove one Transition through a single author transaction.
@@ -702,6 +811,9 @@ impl ProductAction {
                     TIMELINE_TRIM_CLIPS => {
                         TimelineProductAction::TrimClips(decode_payload(namespace, name, payload)?)
                     }
+                    TIMELINE_PRECISION_EDIT => TimelineProductAction::PrecisionEdit(
+                        decode_payload(namespace, name, payload)?,
+                    ),
                     TIMELINE_SEEK => {
                         TimelineProductAction::Seek(decode_payload(namespace, name, payload)?)
                     }
@@ -779,6 +891,36 @@ impl ProductAction {
                 ))),
                 VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE => Ok(Some(Self::VideoTransition(
                     VideoTransitionProductAction::CreateCrossDissolve(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VIDEO_TRANSITION_CREATE_REGISTERED => Ok(Some(Self::VideoTransition(
+                    VideoTransitionProductAction::CreateRegistered(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VIDEO_TRANSITION_SET_PARAMETER_VALUE => Ok(Some(Self::VideoTransition(
+                    VideoTransitionProductAction::SetParameterValue(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VIDEO_TRANSITION_PRESS_BUTTON => Ok(Some(Self::VideoTransition(
+                    VideoTransitionProductAction::PressButton(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VIDEO_TRANSITION_CURVE_CLIPBOARD => Ok(Some(Self::VideoTransition(
+                    VideoTransitionProductAction::CurveClipboard(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VIDEO_TRANSITION_EDIT_NUMERIC_CURVE => Ok(Some(Self::VideoTransition(
+                    VideoTransitionProductAction::EditNumericCurve(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VIDEO_TRANSITION_TOGGLE_CURRENT_KEY => Ok(Some(Self::VideoTransition(
+                    VideoTransitionProductAction::ToggleCurrentKey(decode_payload(
                         namespace, name, payload,
                     )?),
                 ))),
@@ -921,6 +1063,9 @@ impl ProductAction {
                 ASSET_SET_PROXY_MODE => Ok(Some(Self::Asset(AssetProductAction::SetProxyMode(
                     decode_payload(namespace, name, payload)?,
                 )))),
+                ASSET_RETRY_PROXY => Ok(Some(Self::Asset(AssetProductAction::RetryProxy(
+                    decode_payload(namespace, name, payload)?,
+                )))),
                 ASSET_REMOVE_ENTRIES => Ok(Some(Self::Asset(AssetProductAction::RemoveEntries(
                     Box::new(decode_payload(namespace, name, payload)?),
                 )))),
@@ -930,6 +1075,12 @@ impl ProductAction {
                 _ => Ok(None),
             },
             VIEWER_NAMESPACE => match name.as_str() {
+                VIEWER_OPEN_SOURCE => Ok(Some(Self::Viewer(ViewerProductAction::OpenSource(
+                    decode_payload(namespace, name, payload)?,
+                )))),
+                VIEWER_CONTROL_SOURCE => Ok(Some(Self::Viewer(
+                    ViewerProductAction::ControlSource(decode_payload(namespace, name, payload)?),
+                ))),
                 VIEWER_SET_PREVIEW_RESOLUTION_SCALE => Ok(Some(Self::Viewer(
                     ViewerProductAction::SetPreviewResolutionScale(decode_payload(
                         namespace, name, payload,
@@ -953,6 +1104,11 @@ impl ProductAction {
                 CLIP_HOLD_FRAME => Ok(Some(Self::Clip(ClipProductAction::HoldFrame(
                     decode_payload(namespace, name, payload)?,
                 )))),
+                CLIP_WRITE_PARAMETER_BATCH => {
+                    Ok(Some(Self::Clip(ClipProductAction::WriteParameterBatch(
+                        decode_payload(namespace, name, payload)?,
+                    ))))
+                }
                 CLIP_WRITE_PARAMETER_VALUES => {
                     Ok(Some(Self::Clip(ClipProductAction::WriteParameterValues(
                         Box::new(decode_payload(namespace, name, payload)?),
@@ -961,6 +1117,9 @@ impl ProductAction {
                 CLIP_CURVE_CLIPBOARD => Ok(Some(Self::Clip(ClipProductAction::CurveClipboard(
                     Box::new(decode_payload(namespace, name, payload)?),
                 )))),
+                CLIP_TOGGLE_CURRENT_KEY => Ok(Some(Self::Clip(
+                    ClipProductAction::ToggleCurrentKey(decode_payload(namespace, name, payload)?),
+                ))),
                 CLIP_EDIT_NUMERIC_CURVE => {
                     Ok(Some(Self::Clip(ClipProductAction::EditNumericCurve(
                         Box::new(decode_payload(namespace, name, payload)?),
@@ -1047,6 +1206,9 @@ impl ProductAction {
                         target.job_id,
                     ))))
                 }
+                EXPORT_RETRY => Ok(Some(Self::Export(ExportProductAction::Retry(
+                    decode_payload(namespace, name, payload)?,
+                )))),
                 EXPORT_CLEAR_TERMINAL_HISTORY => {
                     decode_payload::<()>(namespace, name, payload)?;
                     Ok(Some(Self::Export(
@@ -1079,6 +1241,16 @@ impl ProductAction {
                 ))),
                 VISUAL_EFFECT_CANCEL_STABILIZATION => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::CancelStabilization(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_PRESS_BUTTON => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::PressButton(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_SET_IMAGE_INPUTS => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::SetImageInputs(decode_payload(
                         namespace, name, payload,
                     )?),
                 ))),
@@ -1335,6 +1507,11 @@ impl ProductAction {
                 ASSET_SET_PROXY_MODE,
                 serde_json::json!(payload),
             ),
+            Self::Asset(AssetProductAction::RetryProxy(payload)) => (
+                ASSET_NAMESPACE,
+                ASSET_RETRY_PROXY,
+                serde_json::json!(payload),
+            ),
             Self::Asset(AssetProductAction::RemoveEntries(payload)) => (
                 ASSET_NAMESPACE,
                 ASSET_REMOVE_ENTRIES,
@@ -1361,6 +1538,11 @@ impl ProductAction {
             Self::Timeline(TimelineProductAction::TrimClips(payload)) => (
                 TIMELINE_NAMESPACE,
                 TIMELINE_TRIM_CLIPS,
+                serde_json::json!(payload),
+            ),
+            Self::Timeline(TimelineProductAction::PrecisionEdit(payload)) => (
+                TIMELINE_NAMESPACE,
+                TIMELINE_PRECISION_EDIT,
                 serde_json::json!(payload),
             ),
             Self::Timeline(TimelineProductAction::Seek(payload)) => (
@@ -1459,6 +1641,36 @@ impl ProductAction {
                 VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE,
                 serde_json::json!(payload),
             ),
+            Self::VideoTransition(VideoTransitionProductAction::CreateRegistered(payload)) => (
+                VIDEO_TRANSITION_NAMESPACE,
+                VIDEO_TRANSITION_CREATE_REGISTERED,
+                serde_json::json!(payload),
+            ),
+            Self::VideoTransition(VideoTransitionProductAction::SetParameterValue(payload)) => (
+                VIDEO_TRANSITION_NAMESPACE,
+                VIDEO_TRANSITION_SET_PARAMETER_VALUE,
+                serde_json::json!(payload),
+            ),
+            Self::VideoTransition(VideoTransitionProductAction::PressButton(payload)) => (
+                VIDEO_TRANSITION_NAMESPACE,
+                VIDEO_TRANSITION_PRESS_BUTTON,
+                serde_json::json!(payload),
+            ),
+            Self::VideoTransition(VideoTransitionProductAction::CurveClipboard(payload)) => (
+                VIDEO_TRANSITION_NAMESPACE,
+                VIDEO_TRANSITION_CURVE_CLIPBOARD,
+                serde_json::json!(payload),
+            ),
+            Self::VideoTransition(VideoTransitionProductAction::EditNumericCurve(payload)) => (
+                VIDEO_TRANSITION_NAMESPACE,
+                VIDEO_TRANSITION_EDIT_NUMERIC_CURVE,
+                serde_json::json!(payload),
+            ),
+            Self::VideoTransition(VideoTransitionProductAction::ToggleCurrentKey(payload)) => (
+                VIDEO_TRANSITION_NAMESPACE,
+                VIDEO_TRANSITION_TOGGLE_CURRENT_KEY,
+                serde_json::json!(payload),
+            ),
             Self::VideoTransition(VideoTransitionProductAction::SetRange(payload)) => (
                 VIDEO_TRANSITION_NAMESPACE,
                 VIDEO_TRANSITION_SET_RANGE,
@@ -1519,6 +1731,16 @@ impl ProductAction {
                 AUDIO_EDIT_ROUTING,
                 serde_json::json!(request),
             ),
+            Self::Viewer(ViewerProductAction::OpenSource(payload)) => (
+                VIEWER_NAMESPACE,
+                VIEWER_OPEN_SOURCE,
+                serde_json::json!(payload),
+            ),
+            Self::Viewer(ViewerProductAction::ControlSource(payload)) => (
+                VIEWER_NAMESPACE,
+                VIEWER_CONTROL_SOURCE,
+                serde_json::json!(payload),
+            ),
             Self::Viewer(ViewerProductAction::SetPreviewResolutionScale(payload)) => (
                 VIEWER_NAMESPACE,
                 VIEWER_SET_PREVIEW_RESOLUTION_SCALE,
@@ -1543,6 +1765,11 @@ impl ProductAction {
             Self::Clip(ClipProductAction::HoldFrame(payload)) => {
                 (CLIP_NAMESPACE, CLIP_HOLD_FRAME, serde_json::json!(payload))
             }
+            Self::Clip(ClipProductAction::WriteParameterBatch(batch)) => (
+                CLIP_NAMESPACE,
+                CLIP_WRITE_PARAMETER_BATCH,
+                serde_json::json!(batch),
+            ),
             Self::Clip(ClipProductAction::WriteParameterValues(payload)) => (
                 CLIP_NAMESPACE,
                 CLIP_WRITE_PARAMETER_VALUES,
@@ -1551,6 +1778,11 @@ impl ProductAction {
             Self::Clip(ClipProductAction::CurveClipboard(payload)) => (
                 CLIP_NAMESPACE,
                 CLIP_CURVE_CLIPBOARD,
+                serde_json::json!(payload),
+            ),
+            Self::Clip(ClipProductAction::ToggleCurrentKey(payload)) => (
+                CLIP_NAMESPACE,
+                CLIP_TOGGLE_CURRENT_KEY,
                 serde_json::json!(payload),
             ),
             Self::Clip(ClipProductAction::EditNumericCurve(payload)) => (
@@ -1637,6 +1869,9 @@ impl ProductAction {
                 EXPORT_CANCEL,
                 serde_json::json!(ExportCancelWirePayload { job_id }),
             ),
+            Self::Export(ExportProductAction::Retry(payload)) => {
+                (EXPORT_NAMESPACE, EXPORT_RETRY, serde_json::json!(payload))
+            }
             Self::Export(ExportProductAction::ClearTerminalHistory) => (
                 EXPORT_NAMESPACE,
                 EXPORT_CLEAR_TERMINAL_HISTORY,
@@ -1670,6 +1905,16 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::CancelStabilization(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_CANCEL_STABILIZATION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::PressButton(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_PRESS_BUTTON,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::SetImageInputs(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_SET_IMAGE_INPUTS,
                 serde_json::json!(payload),
             ),
             Self::VisualEffect(VisualEffectProductAction::Remove(payload)) => (
@@ -2010,6 +2255,10 @@ pub struct AudioProcessorInsertClapPayload {
     pub address: mondrian_timeline::AudioProcessorRackAddress,
     /// CLAP identity discovered from the selected binary.
     pub plugin_id: String,
+    /// Explicit preset from the selected binary, or automatic negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_port_configuration:
+        Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
     /// Stable position inside the Rack.
     pub placement: mondrian_timeline::AudioProcessorRackPlacement,
 }
@@ -2160,6 +2409,72 @@ pub enum TimelineTrimPayloadEdge {
     Out,
 }
 
+/// Authoring identity captured by an interactive Timeline projection.
+/// A replacement project or intervening author transaction invalidates the gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineEditScope {
+    /// Owning open authoring lifetime.
+    pub session_id: mondrian_editor_state::AuthoringSessionId,
+    /// Sequence addressed by the interaction.
+    pub sequence_id: SequenceId,
+    /// Author generation at capture.
+    pub author_generation: u64,
+}
+
+impl TimelineEditScope {
+    pub(crate) fn capture(state: &super::AppState) -> Option<Self> {
+        Some(Self {
+            session_id: state.authoring_session_id()?,
+            sequence_id: state.active_sequence_id()?,
+            author_generation: state.project_author_generation(),
+        })
+    }
+
+    pub(crate) fn current(self, state: &super::AppState) -> bool {
+        !state.project_lifecycle_blocks_actions() && Self::capture(state) == Some(self)
+    }
+}
+
+/// Explicitly scoped precision edit; time coordinates retain their input grid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePrecisionEditPayload {
+    /// Authoring projection that supplied the stable operands.
+    pub scope: TimelineEditScope,
+    /// Captured edit and requested coordinate.
+    pub edit: TimelinePrecisionEdit,
+}
+
+/// Pointer-captured operands for the same canonical precision edit operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimelinePrecisionEdit {
+    /// Roll the fixed edge to an absolute position.
+    Roll {
+        /// Clip owning the captured edge.
+        clip_id: ClipId,
+        /// Captured In or Out edge, held constant for the full gesture.
+        edge: TimelineTrimPayloadEdge,
+        /// Requested cut position.
+        position: FramePosition,
+    },
+    /// Shift source windows without moving placements.
+    Slip {
+        /// Captured Clip identities.
+        clip_ids: Vec<ClipId>,
+        /// Signed displacement with the original frame grid.
+        delta: FramePosition,
+    },
+    /// Move placements together with their adjacent cut edges.
+    Slide {
+        /// Captured Clip identities.
+        clip_ids: Vec<ClipId>,
+        /// Signed displacement with the original frame grid.
+        delta: FramePosition,
+    },
+}
+
 /// Trim one or more Clip edges to one explicitly gridded position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2289,6 +2604,8 @@ enum TimelineSelectionEditWirePayload {
     UnlinkClips(EmptyProductActionPayload),
     TrimClipsToPlayhead(TimelineSelectionTrimWirePayload),
     RollCutToPlayhead(EmptyProductActionPayload),
+    SlipClipsByFrames(TimelineSelectionDeltaWirePayload),
+    SlideClipsByFrames(TimelineSelectionDeltaWirePayload),
     SetClipsEnabled(TimelineSelectionEnabledWirePayload),
 }
 
@@ -2300,6 +2617,12 @@ struct EmptyProductActionPayload {}
 #[serde(deny_unknown_fields)]
 struct TimelineSelectionTrimWirePayload {
     edge: TimelineTrimPayloadEdge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineSelectionDeltaWirePayload {
+    delta_frames: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2317,6 +2640,12 @@ impl From<TimelineSelectionEditWirePayload> for TimelineSelectionEdit {
                 Self::TrimClipsToPlayhead { edge: payload.edge }
             }
             TimelineSelectionEditWirePayload::RollCutToPlayhead(_) => Self::RollCutToPlayhead,
+            TimelineSelectionEditWirePayload::SlipClipsByFrames(payload) => {
+                Self::SlipClipsByFrames { delta_frames: payload.delta_frames }
+            }
+            TimelineSelectionEditWirePayload::SlideClipsByFrames(payload) => {
+                Self::SlideClipsByFrames { delta_frames: payload.delta_frames }
+            }
             TimelineSelectionEditWirePayload::SetClipsEnabled(payload) => {
                 Self::SetClipsEnabled { enabled: payload.enabled }
             }
@@ -2334,6 +2663,12 @@ impl From<TimelineSelectionEdit> for TimelineSelectionEditWirePayload {
             }
             TimelineSelectionEdit::RollCutToPlayhead => {
                 Self::RollCutToPlayhead(EmptyProductActionPayload {})
+            }
+            TimelineSelectionEdit::SlipClipsByFrames { delta_frames } => {
+                Self::SlipClipsByFrames(TimelineSelectionDeltaWirePayload { delta_frames })
+            }
+            TimelineSelectionEdit::SlideClipsByFrames { delta_frames } => {
+                Self::SlideClipsByFrames(TimelineSelectionDeltaWirePayload { delta_frames })
             }
             TimelineSelectionEdit::SetClipsEnabled { enabled } => {
                 Self::SetClipsEnabled(TimelineSelectionEnabledWirePayload { enabled })
@@ -2481,14 +2816,14 @@ pub struct SequenceUpdateSettingsPayload {
 }
 
 /// Replace the complete constant reference owned by one stable Sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SequenceSetMusicalTimeReferencePayload {
     /// Explicit owner; switching the active Sequence cannot redirect a retained action.
     pub sequence_id: SequenceId,
     /// `null` explicitly clears musical time. Omission must not accidentally clear it.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub reference: Option<mondrian_core::MusicalTimeReference>,
+    pub reference: Option<mondrian_core::MusicalTimeline>,
 }
 
 /// One exact edit to the app-session Export draft.
@@ -2505,6 +2840,8 @@ pub enum ExportDraftEdit {
     Range(TimelineExportRange),
     /// Replace the user-entered output path without syntactic correction.
     OutputPath(String),
+    /// One-shot explicit replacement authority for the draft destination.
+    OutputPolicy(mondrian_export::preset::ExportOutputPolicy),
     /// Import one explicit canonical ANC JSON file into the immutable draft.
     ImportAncillary(PathBuf),
     /// Remove the current ANC attachment from future submissions.
@@ -2519,6 +2856,17 @@ pub enum ExportDraftEdit {
 #[serde(deny_unknown_fields)]
 struct ExportCancelWirePayload {
     job_id: JobId,
+}
+
+/// Retry an exact immutable export attempt, optionally at another new destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRetryPayload {
+    /// Retained reversible terminal attempt.
+    pub job_id: JobId,
+    /// Optional alternative create-only destination.
+    #[serde(default)]
+    pub output_path: Option<PathBuf>,
 }
 
 /// Machine-local OpenFX bundle and context explicitly selected for installation.
@@ -2552,6 +2900,16 @@ pub struct VisualEffectTargetPayload {
     pub effect_id: EffectId,
 }
 
+/// Trigger one button on the variant currently registered for the effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualEffectPressButtonPayload {
+    /// Clip and effect identities.
+    pub target: VisualEffectTargetPayload,
+    /// Declared button name.
+    pub name: String,
+}
+
 /// Change one visual Effect's enabled state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2562,6 +2920,19 @@ pub struct VisualEffectSetEnabledPayload {
     pub effect_id: EffectId,
     /// Whether the Effect participates in prepared visual execution.
     pub enabled: bool,
+}
+
+/// Replace one Clip effect's complete named input configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualEffectSetImageInputsPayload {
+    /// Clip that owns the effect.
+    pub clip_id: ClipId,
+    /// Stable effect instance identity on that Clip.
+    pub effect_id: EffectId,
+    /// An explicit null clears the configuration. An empty array declares zero connections.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub inputs: Option<Vec<EffectImageInput>>,
 }
 
 /// Move one visual Effect relative to another stable instance.
@@ -2763,6 +3134,66 @@ pub struct VideoTransitionCreateCrossDissolvePayload {
     pub right_clip_id: ClipId,
     /// Explicit behavior when current media/nested handles are insufficient.
     pub handle_policy: VideoTransitionHandlePolicy,
+}
+
+/// Create from an installed definition; no plugin binary or native instance is
+/// opened during authoring. Defaults use the owning Sequence's geometry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTransitionCreateRegisteredPayload {
+    /// Exact key in the existing effect definition registry.
+    pub definition_key: String,
+    /// Clip ending at the shared edit.
+    pub left_clip_id: ClipId,
+    /// Clip beginning at the shared edit.
+    pub right_clip_id: ClipId,
+    /// Exact requested half-open Sequence-local range.
+    pub requested_range: TimelineTimeRange,
+    /// Explicit behavior when current media/nested handles are insufficient.
+    pub handle_policy: VideoTransitionHandlePolicy,
+}
+
+/// Stable original Transition parameter owner, without an invented Clip identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTransitionParameterTargetPayload {
+    pub transition_id: VideoTransitionId,
+    pub parameter: AnimationParameterAddress,
+}
+
+/// Pulse a declared button on the currently presented Transition instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTransitionPressButtonPayload {
+    pub transition_id: VideoTransitionId,
+    pub name: String,
+}
+
+/// Edit the original PropertyBag at current Sequence time. Resource resolution,
+/// complete/sparse writes and default reset use the shared parameter contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTransitionSetParameterValuePayload {
+    pub transition_id: VideoTransitionId,
+    pub write: ParameterValueWrite,
+}
+
+/// Focused key operations preserve the original clipboard's canonical data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTransitionCurveClipboardPayload {
+    pub transition_id: VideoTransitionId,
+    pub parameter: AnimationParameterAddress,
+    pub operation: CurveClipboardOperation,
+}
+
+/// Exact owner and keys; no UI display range is author authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTransitionEditNumericCurvePayload {
+    pub transition_id: VideoTransitionId,
+    pub parameter: AnimationParameterAddress,
+    pub edit: ClipCurveEditPayload,
 }
 
 /// Change one visual Transition through exact Sequence-local author time.
@@ -3010,8 +3441,21 @@ pub struct ClipCurveClipboardPayload {
     pub clip_id: ClipId,
     /// Exact property instance; no display path or parameter-name fallback.
     pub parameter: AnimationParameterAddress,
+    /// Focused graph channel, or a whole-property capture when absent.
+    #[serde(default)]
+    pub channel_index: Option<usize>,
     /// Complete selection capture or explicit target paste.
     pub operation: CurveClipboardOperation,
+}
+
+/// Stable intrinsic Clip parameter targeted by a current-time key command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipParameterTargetPayload {
+    /// Clip owning the property.
+    pub clip_id: ClipId,
+    /// Stable intrinsic parameter address.
+    pub parameter: AnimationParameterAddress,
 }
 
 /// Edit one Clip-owned numeric curve through stable author identity.
@@ -3022,6 +3466,9 @@ pub struct ClipEditNumericCurvePayload {
     pub clip_id: ClipId,
     /// Stable owner-local parameter instance and Definition identity.
     pub parameter: AnimationParameterAddress,
+    /// Declared numeric channel in the parameter definition.
+    #[serde(default)]
+    pub channel_index: usize,
     /// Incremental key edit; never a replacement curve or point index.
     pub edit: ClipCurveEditPayload,
 }
@@ -3134,9 +3581,20 @@ impl<'a> ProductActionAvailability<'a> {
             AssetProductAction::SetProxyMode(payload) => asset_record(payload.asset_id)
                 .is_some_and(|asset| {
                     matches!(asset.kind, mondrian_assets::AssetKind::Video)
+                        && (!payload.enabled
+                            || (self.state.project_settings().proxy_enabled
+                                && asset.file_path().is_some()))
                         && self.state.proxy_mode_assets().contains(&payload.asset_id)
                             != payload.enabled
                 }),
+            AssetProductAction::RetryProxy(payload) => {
+                asset_record(payload.asset_id).is_some_and(|asset| {
+                    matches!(asset.kind, mondrian_assets::AssetKind::Video)
+                        && asset.file_path().is_some()
+                        && self.state.project_settings().proxy_enabled
+                        && self.state.proxy_mode_assets().contains(&payload.asset_id)
+                })
+            }
             AssetProductAction::RemoveEntries(payload) => {
                 !payload.asset_ids.is_empty() || !payload.folder_ids.is_empty()
             }
@@ -3161,6 +3619,7 @@ impl<'a> ProductActionAvailability<'a> {
             TimelineProductAction::TrimClips(payload) => {
                 self.state.can_trim_clips_from_product_action(payload)
             }
+            TimelineProductAction::PrecisionEdit(payload) => self.state.can_precision_edit(payload),
             TimelineProductAction::Seek(payload) => {
                 self.state.can_seek_from_product_action(*payload)
             }
@@ -3255,6 +3714,42 @@ impl<'a> ProductActionAvailability<'a> {
             VideoTransitionProductAction::CreateCrossDissolve(payload) => self
                 .state
                 .video_transition_creation_available(payload.left_clip_id, payload.right_clip_id),
+            VideoTransitionProductAction::CreateRegistered(payload) => {
+                self.state.registered_video_transition_creation_available(payload)
+            }
+            VideoTransitionProductAction::SetParameterValue(payload) => {
+                self.state.video_transition_parameter_edit_available(
+                    payload.transition_id,
+                    payload.write.parameter(),
+                )
+            }
+            VideoTransitionProductAction::PressButton(payload) => self
+                .state
+                .video_transition_button_available(payload.transition_id, &payload.name),
+            VideoTransitionProductAction::CurveClipboard(payload) => {
+                self.state.visual_curve_clipboard_available(
+                    super::AnimationOwner::VideoTransition(payload.transition_id),
+                    &payload.parameter,
+                    None,
+                    &payload.operation,
+                )
+            }
+            VideoTransitionProductAction::EditNumericCurve(payload) => {
+                super::clip_authoring::numeric_curve_edit_from_payload(&payload.edit)
+                    .ok()
+                    .is_some_and(|edit| {
+                        self.state
+                            .video_transition_numeric_curve_edit_would_change(
+                                payload.transition_id,
+                                &payload.parameter,
+                                edit,
+                            )
+                            .unwrap_or(false)
+                    })
+            }
+            VideoTransitionProductAction::ToggleCurrentKey(payload) => self
+                .state
+                .video_transition_key_edit_available(payload.transition_id, &payload.parameter),
             VideoTransitionProductAction::SetRange(payload) => {
                 self.state.video_transition_range_edit_available(
                     payload.transition_id,
@@ -3273,6 +3768,25 @@ impl<'a> ProductActionAvailability<'a> {
         };
         match action {
             ViewerProductAction::SetPreviewResolutionScale(_) => true,
+            ViewerProductAction::OpenSource(payload) => {
+                self.state.can_open_source_monitor(payload.asset_id)
+            }
+            ViewerProductAction::ControlSource(payload) => {
+                self.state.source_monitor_id() == Some(payload.source_id)
+                    && (self.state.source_transport_available()
+                        || payload.command == ViewerSourceCommand::ReturnProgram)
+                    && match payload.command {
+                        ViewerSourceCommand::Insert => self
+                            .state
+                            .source_edit_projection()
+                            .is_some_and(|projection| projection.insert_enabled),
+                        ViewerSourceCommand::Overwrite => self
+                            .state
+                            .source_edit_projection()
+                            .is_some_and(|projection| projection.overwrite_enabled),
+                        _ => true,
+                    }
+            }
         }
     }
 
@@ -3320,9 +3834,16 @@ impl<'a> ProductActionAvailability<'a> {
                         && TimelineTime::from_frame_position(payload.sequence_time)
                             .is_ok_and(|time| target.clip.contains(time).unwrap_or(false))
                 }),
-            ClipProductAction::WriteParameterValues(payload) => {
-                self.state.clip_parameter_writes_would_change(payload).unwrap_or(false)
+            ClipProductAction::WriteParameterValues(payload) => self
+                .state
+                .clip_parameter_writes_would_change(std::slice::from_ref(payload.as_ref()))
+                .unwrap_or(false),
+            ClipProductAction::WriteParameterBatch(batch) => {
+                self.state.clip_parameter_writes_would_change(batch).unwrap_or(false)
             }
+            ClipProductAction::ToggleCurrentKey(payload) => self
+                .state
+                .clip_current_key_toggle_available(payload.clip_id, &payload.parameter),
             ClipProductAction::EditNumericCurve(payload) => {
                 self.state.clip_numeric_curve_payload_would_change(payload).unwrap_or(false)
             }
@@ -3393,7 +3914,7 @@ impl<'a> ProductActionAvailability<'a> {
             }
             SequenceProductAction::SetMusicalTimeReference(payload) => {
                 document.sequences.sequence(payload.sequence_id).is_some_and(|sequence| {
-                    sequence.audio_program.musical_time_reference != payload.reference
+                    sequence.audio_program.musical_timeline != payload.reference
                 })
             }
         }
@@ -3416,6 +3937,11 @@ impl<'a> ProductActionAvailability<'a> {
                 ExportDraftEdit::OutputPath(output_path) => {
                     self.state.export_draft.output_path != *output_path
                 }
+                ExportDraftEdit::OutputPolicy(policy) => {
+                    self.state.export_draft_output_policy() != *policy
+                        && (*policy == mondrian_export::preset::ExportOutputPolicy::CreateNew
+                            || self.state.can_replace_export_output())
+                }
                 ExportDraftEdit::ImportAncillary(path) => !path.as_os_str().is_empty(),
                 ExportDraftEdit::ClearAncillary => self.state.export_draft.ancillary.is_some(),
                 ExportDraftEdit::ImportRegulatoryPse(path) => !path.as_os_str().is_empty(),
@@ -3429,6 +3955,9 @@ impl<'a> ProductActionAvailability<'a> {
                     |sequence_id| self.state.sequence_by_id(sequence_id),
                 );
                 !request.output_path.as_os_str().is_empty()
+                    && (request.output_policy
+                        == mondrian_export::preset::ExportOutputPolicy::CreateNew
+                        || request.preset.supports_replace_existing())
                     && sequence.is_some_and(|sequence| {
                         mondrian_export::delivery::resolve_export_delivery(
                             &request.preset,
@@ -3440,6 +3969,10 @@ impl<'a> ProductActionAvailability<'a> {
             }
             ExportProductAction::EnqueueDraft => self.state.can_enqueue_export_draft(),
             ExportProductAction::Cancel(job_id) => self.state.render_queue.can_cancel(*job_id),
+            ExportProductAction::Retry(payload) => {
+                payload.output_path.as_ref().is_none_or(|path| !path.as_os_str().is_empty())
+                    && self.state.render_queue.can_retry(payload.job_id)
+            }
             ExportProductAction::ClearTerminalHistory => {
                 self.state.render_queue.has_terminal_history()
             }
@@ -3491,6 +4024,29 @@ impl<'a> ProductActionAvailability<'a> {
                 self.state.clip_stabilization_status(payload.clip_id, payload.effect_id, false),
                 super::clip_stabilization::ClipStabilizationStatus::Analyzing { .. }
             ),
+            VisualEffectProductAction::PressButton(payload) => {
+                visual_effect_target(sequence, payload.target.clip_id, payload.target.effect_id)
+                    .is_some_and(|target| {
+                        target.track_unlocked
+                            && target.effect.is_enabled
+                            && mondrian_effects::effect_definition(&target.effect.effect_type)
+                                .is_some_and(|definition| {
+                                    definition
+                                        .buttons()
+                                        .iter()
+                                        .any(|button| button.enabled && button.name == payload.name)
+                                })
+                    })
+            }
+            VisualEffectProductAction::SetImageInputs(payload) => {
+                visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
+                    |target| {
+                        target.track_unlocked
+                            && target.clip.image_inputs_for_effect(payload.effect_id)
+                                != payload.inputs.as_deref()
+                    },
+                )
+            }
             VisualEffectProductAction::Remove(payload) => {
                 visual_effect_target(sequence, payload.clip_id, payload.effect_id)
                     .is_some_and(|target| target.track_unlocked)
@@ -3835,6 +4391,12 @@ mod tests {
                 TimelineSelectionEdit::RollCutToPlayhead,
             )),
             ProductAction::Timeline(TimelineProductAction::EditSelection(
+                TimelineSelectionEdit::SlipClipsByFrames { delta_frames: -1 },
+            )),
+            ProductAction::Timeline(TimelineProductAction::EditSelection(
+                TimelineSelectionEdit::SlideClipsByFrames { delta_frames: 2 },
+            )),
+            ProductAction::Timeline(TimelineProductAction::EditSelection(
                 TimelineSelectionEdit::SetClipsEnabled { enabled: false },
             )),
             ProductAction::Timeline(TimelineProductAction::CreateBasicTitle),
@@ -4160,6 +4722,9 @@ mod tests {
                 asset_id,
                 enabled: true,
             })),
+            ProductAction::Asset(AssetProductAction::RetryProxy(AssetTargetPayload {
+                asset_id,
+            })),
             ProductAction::Asset(AssetProductAction::RemoveEntries(Box::new(
                 AssetLibrarySelectionPayload {
                     asset_ids: vec![asset_id],
@@ -4210,6 +4775,10 @@ mod tests {
             TimelineTime::new(1, 10).expect("range duration"),
         )
         .expect("exact range");
+        let parameter = AnimationParameterAddress {
+            animation_track_id: mondrian_core::AnimationTrackId::new(),
+            parameter_id: mondrian_core::ParameterId::new("test.transition.scalar").unwrap(),
+        };
         let actions = [
             ProductAction::VideoTransition(VideoTransitionProductAction::Select(
                 VideoTransitionTargetPayload { transition_id },
@@ -4228,6 +4797,46 @@ mod tests {
                     handle_policy: VideoTransitionHandlePolicy::ShortenToAvailable,
                 },
             )),
+            ProductAction::VideoTransition(VideoTransitionProductAction::CreateRegistered(
+                VideoTransitionCreateRegisteredPayload {
+                    definition_key: "test.registered.transition".to_owned(),
+                    left_clip_id,
+                    right_clip_id,
+                    requested_range: range,
+                    handle_policy: VideoTransitionHandlePolicy::Reject,
+                },
+            )),
+            ProductAction::VideoTransition(VideoTransitionProductAction::SetParameterValue(
+                Box::new(VideoTransitionSetParameterValuePayload {
+                    transition_id,
+                    write: ParameterValueWrite::Value {
+                        parameter: parameter.clone(),
+                        value: mondrian_core::PropertyValue::Double(1.5),
+                    },
+                }),
+            )),
+            ProductAction::VideoTransition(VideoTransitionProductAction::CurveClipboard(Box::new(
+                VideoTransitionCurveClipboardPayload {
+                    transition_id,
+                    parameter: parameter.clone(),
+                    operation: CurveClipboardOperation::Copy {
+                        keyframe_ids: vec![KeyframeId::new()],
+                    },
+                },
+            ))),
+            ProductAction::VideoTransition(VideoTransitionProductAction::EditNumericCurve(
+                Box::new(VideoTransitionEditNumericCurvePayload {
+                    transition_id,
+                    parameter: parameter.clone(),
+                    edit: ClipCurveEditPayload::RemoveMany {
+                        keyframe_ids: vec![mondrian_core::KeyframeId::new()],
+                        retain_time: range.start,
+                    },
+                }),
+            )),
+            ProductAction::VideoTransition(VideoTransitionProductAction::ToggleCurrentKey(
+                VideoTransitionParameterTargetPayload { transition_id, parameter },
+            )),
             ProductAction::VideoTransition(VideoTransitionProductAction::Remove(
                 VideoTransitionTargetPayload { transition_id },
             )),
@@ -4240,6 +4849,27 @@ mod tests {
                 .expect("recognized visual Transition product action");
             assert_eq!(decoded, expected);
         }
+    }
+
+    #[test]
+    fn registered_transition_codec_rejects_missing_geometry_and_unknown_author_state() {
+        let mut payload = serde_json::json!({
+            "definition_key": "installed.transition",
+            "left_clip_id": ClipId::new(), "right_clip_id": ClipId::new(),
+            "handle_policy": "reject",
+        });
+        let make = |payload| Action::Custom {
+            namespace: VIDEO_TRANSITION_NAMESPACE.to_owned(),
+            name: VIDEO_TRANSITION_CREATE_REGISTERED.to_owned(),
+            payload,
+        };
+        assert!(ProductAction::decode_external(&make(payload.clone())).is_err());
+        payload["requested_range"] = serde_json::to_value(
+            TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE).unwrap(),
+        )
+        .unwrap();
+        payload["native_instance"] = serde_json::json!("must not enter author payload");
+        assert!(ProductAction::decode_external(&make(payload)).is_err());
     }
 
     #[test]
@@ -4297,6 +4927,7 @@ mod tests {
         ] {
             let expected = ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(
                 ClipCurveClipboardPayload {
+                    channel_index: None,
                     clip_id: ClipId::new(),
                     parameter: parameter.clone(),
                     operation,
@@ -4474,7 +5105,14 @@ mod tests {
                 },
             ))),
             ProductAction::Export(ExportProductAction::Cancel(job_id)),
+            ProductAction::Export(ExportProductAction::Retry(ExportRetryPayload {
+                job_id,
+                output_path: Some(PathBuf::from("retry.mp4")),
+            })),
             ProductAction::Export(ExportProductAction::EnqueueDraft),
+            ProductAction::Export(ExportProductAction::EditDraft(Box::new(
+                ExportDraftEdit::OutputPolicy(mondrian_export::preset::ExportOutputPolicy::OverwriteExisting),
+            ))),
             ProductAction::Export(ExportProductAction::EditDraft(Box::new(ExportDraftEdit::ImportAncillary(PathBuf::from("canonical.json"))))),
             ProductAction::Export(ExportProductAction::EditDraft(Box::new(ExportDraftEdit::ClearAncillary))),
             ProductAction::Export(ExportProductAction::EditDraft(Box::new(ExportDraftEdit::ImportRegulatoryPse(PathBuf::from("pse.json"))))),
@@ -4592,6 +5230,39 @@ mod tests {
                 payload: serde_json::json!({ "clip_id": clip_id, "effect_id": effect_id }),
             }
         );
+    }
+
+    #[test]
+    fn visual_effect_image_input_action_distinguishes_clear_empty_and_missing() {
+        let clip_id = ClipId::new();
+        let effect_id = EffectId::new();
+        for inputs in [
+            None,
+            Some(Vec::new()),
+            Some(vec![EffectImageInput {
+                port: "Mask".into(),
+                source: mondrian_timeline::EffectImageInputSource::ClipImage {
+                    clip_id: ClipId::new(),
+                },
+            }]),
+        ] {
+            let expected = ProductAction::VisualEffect(VisualEffectProductAction::SetImageInputs(
+                VisualEffectSetImageInputsPayload { clip_id, effect_id, inputs },
+            ));
+            let action = expected.clone().into_external_action();
+            assert_eq!(
+                ProductAction::decode_external(&action).unwrap(),
+                Some(expected)
+            );
+            let Action::Custom { namespace, name, mut payload } = action else {
+                panic!("custom transport");
+            };
+            payload.as_object_mut().unwrap().remove("inputs").unwrap();
+            assert!(
+                ProductAction::decode_external(&Action::Custom { namespace, name, payload })
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -4851,6 +5522,12 @@ mod tests {
                 AudioProcessorInsertClapPayload {
                     address,
                     plugin_id: "org.example.gain".to_owned(),
+                    audio_port_configuration: Some(
+                        mondrian_timeline::audio::ClapAudioPortConfigurationSelection {
+                            id: 7,
+                            binary_sha256: [8; 32],
+                        },
+                    ),
                     placement: AudioProcessorRackPlacement::End,
                 },
             )),
@@ -5355,18 +6032,23 @@ mod tests {
         let legacy: VisualEffectInstallOpenFxBundlePayload =
             serde_json::from_value(serde_json::json!({"path":path})).unwrap();
         assert_eq!(legacy.context, OpenFxContext::Filter);
-        let action = ProductAction::VisualEffect(VisualEffectProductAction::InstallOpenFxBundle(
-            VisualEffectInstallOpenFxBundlePayload {
-                path: path.clone(),
-                context: OpenFxContext::Generator,
-            },
-        ));
-        assert_eq!(
-            ProductAction::decode_external(&action.clone().into_external_action()).unwrap(),
-            Some(action)
-        );
+        for context in [
+            OpenFxContext::Generator,
+            OpenFxContext::Retimer,
+            OpenFxContext::Transition,
+            OpenFxContext::General,
+        ] {
+            let action =
+                ProductAction::VisualEffect(VisualEffectProductAction::InstallOpenFxBundle(
+                    VisualEffectInstallOpenFxBundlePayload { path: path.clone(), context },
+                ));
+            assert_eq!(
+                ProductAction::decode_external(&action.clone().into_external_action()).unwrap(),
+                Some(action)
+            );
+        }
         for value in [
-            serde_json::json!({"path":path,"context":"retimer"}),
+            serde_json::json!({"path":path,"context":"unrecognized_context"}),
             serde_json::json!({"path":path,"context":null}),
         ] {
             assert!(

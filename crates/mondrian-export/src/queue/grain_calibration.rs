@@ -115,7 +115,7 @@ impl ExportGrainCalibrationCache {
                 field_order_override: media.field_order_override,
                 unit: true,
             },
-            resolution,
+            Some(resolution),
             source.color_context,
             None,
             route,
@@ -146,6 +146,7 @@ impl ExportGrainCalibrationCache {
                 cancellation: source.cancellation,
                 route,
                 native_import_support: None,
+                temporal_working_sources: None,
             },
         )?;
         if decoded.source_fingerprint != key.source_fingerprint

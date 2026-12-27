@@ -1,25 +1,32 @@
 //! Prepared finite storage and the same Hosted instance's exclusive Note ledger.
 
 use super::note_ledger::{
-    InputPortBinding, LedgerError, LedgerOrigin, NoteEnd, NoteLedger, NoteOn,
+    InputPortBinding, LedgerError, LedgerOrigin, NoteEnd, NoteLedger, NoteOn, NoteRestartEntry,
+    ScoreNoteOccurrence,
 };
 use super::*;
-use crate::schedule::{PreparedNotePhase, PreparedNoteScore};
+use crate::render::{AudioExecutionBlock, NoteRenderSpan};
+use crate::schedule::{PreparedNotePhase, PreparedNoteScore, ScheduledNoteEvent};
 use crate::{
-    AudioNoteEndEvent, AudioNoteEvent, AudioNoteEventKind, AudioProcessorNoteInputContract,
+    AudioGeneratedEvent, AudioGeneratedNotePayload, AudioNoteEndEvent, AudioNoteEvent,
+    AudioNoteInputPayload, AudioProcessorEvent, AudioProcessorNoteInputContract,
 };
+use mondrian_core::AudioSampleLoop;
 
+const NO_EXPRESSION_INPUT: u16 = u16::MAX;
 pub(super) struct HostedNoteState {
     pub(super) ledger: NoteLedger,
-    pub(super) inputs: Vec<AudioNoteEvent>,
+    pub(super) inputs: Vec<AudioProcessorEvent>,
     pub(super) ends: Vec<AudioNoteEndEvent>,
-    ons: Vec<NoteOn>,
     input_limit: usize,
     pub(super) end_limit: usize,
     pub(super) ports: usize,
     pub(super) output_refused: bool,
     // One entry transaction only; included in storage_bytes through size_of<Self>().
     pending_entry: Option<PendingNoteEntry>,
+    // Set only by committed same-child reprepare. The existing ledger retains
+    // the prior producer and Note ID namespace until successful fresh entry.
+    restart_entry: Option<NoteRestartEntry>,
 }
 
 // Not Clone/Copy: capture only from a currently Installed owner, before revoke.
@@ -121,6 +128,7 @@ pub(super) fn refusal(reason: &'static str) -> AudioProcessorHostError {
 
 pub(super) fn ledger_refusal(error: LedgerError) -> AudioProcessorHostError {
     refusal(match error {
+        LedgerError::InputCapacity => "Note input event capacity",
         LedgerError::RecordCapacity => "retained Note record capacity",
         LedgerError::VoiceCapacity => "live/releasing Note voice capacity",
         LedgerError::NativeIdExhausted => "native Note ID namespace exhausted",
@@ -142,6 +150,9 @@ pub(super) fn ledger_refusal(error: LedgerError) -> AudioProcessorHostError {
         LedgerError::UnchangedEpoch => "cold Note entry did not change epoch",
         LedgerError::WrongCompletionPolicy => "unexpected Note completion policy",
         LedgerError::OffTupleMismatch => "successful Off changed its original tuple",
+        LedgerError::AmbiguousGeneratedExpression => {
+            "generated expression has multiple exact active addresses"
+        }
     })
 }
 
@@ -156,6 +167,12 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, AudioProcessorHostError> {
     Ok(storage)
 }
 
+#[derive(Clone, Copy)]
+struct EnteredNoteWindow {
+    origin: LedgerOrigin,
+    first_sample: i64,
+}
+
 impl HostedNoteState {
     pub(super) fn visit_storage<'a>(
         &'a self,
@@ -166,8 +183,7 @@ impl HostedNoteState {
         use crate::AudioProcessorFactoryStorageBorrow as Storage;
         self.ledger.visit_record_storage(visitor)?;
         visitor(Storage::complete(&self.inputs)?)?;
-        visitor(Storage::complete(&self.ends)?)?;
-        visitor(Storage::complete(&self.ons)?)
+        visitor(Storage::complete(&self.ends)?)
     }
     pub(super) fn storage_bytes(
         contract: &AudioProcessorNoteInputContract,
@@ -179,7 +195,7 @@ impl HostedNoteState {
         let limits = contract.limits;
         let records =
             NoteLedger::layout_bytes(limits.retained_records).map_err(|_| ExtentOverflow)?;
-        let payload = std::alloc::Layout::array::<AudioNoteEvent>(limits.input_events)
+        let payload = std::alloc::Layout::array::<AudioProcessorEvent>(limits.input_events)
             .map_err(|_| ExtentOverflow)?
             .size()
             .checked_add(
@@ -187,11 +203,6 @@ impl HostedNoteState {
                     .map_err(|_| ExtentOverflow)?
                     .size(),
             )
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    std::alloc::Layout::array::<NoteOn>(limits.retained_records).ok()?.size(),
-                )
-            })
             .ok_or(ExtentOverflow)?;
         // Ledger header is included in HostedNoteState; count its payload once.
         records
@@ -209,25 +220,42 @@ impl HostedNoteState {
         }
         let limits = contract.limits;
         Ok(Some(Box::new(Self {
-            ledger: NoteLedger::prepare(
+            ledger: NoteLedger::prepare_with_ports(
                 limits.retained_records,
                 limits.live_voices,
-                contract.completion,
+                std::array::from_fn(|index| contract.ports.get(index).map(|port| port.completion)),
             )
             .map_err(ledger_refusal)?,
             inputs: reserve(limits.input_events)?,
             ends: reserve(limits.output_ends)?,
-            ons: reserve(limits.retained_records)?,
             input_limit: limits.input_events,
             end_limit: limits.output_ends,
             ports: contract.ports.len(),
             output_refused: false,
             pending_entry: None,
+            restart_entry: None,
         })))
     }
 
+    pub(super) fn admits_retained_restart(&self, origin: LedgerOrigin) -> bool {
+        self.pending_entry.is_none()
+            && self.restart_entry.is_none()
+            && self.ledger.origin() == Some(origin)
+    }
+
+    pub(super) fn admits_cold_restart(&self) -> bool {
+        self.pending_entry.is_none()
+            && self.restart_entry.is_none()
+            && self.ledger.origin().is_none()
+    }
+
+    pub(super) fn requires_note_reentry_proof(&self) -> bool {
+        self.ledger.origin().is_some() && self.restart_entry.is_none()
+    }
+
+    #[cfg(test)]
     fn preflight(
-        &mut self,
+        &self,
         score: &PreparedNoteScore,
         processor_slot: usize,
         origin: LedgerOrigin,
@@ -236,123 +264,245 @@ impl HostedNoteState {
         priming_frames: usize,
         block_frames: usize,
     ) -> Result<(), AudioProcessorHostError> {
-        let end = start
-            .checked_add(i64::try_from(frames).map_err(|_| refusal("Note window overflow"))?)
-            .ok_or_else(|| refusal("Note window overflow"))?;
-        if block_frames == 0 || priming_frames > frames || frames - priming_frames > block_frames {
+        if frames.saturating_sub(priming_frames) > block_frames {
             return Err(refusal("invalid prospective Note block partition"));
         }
-        let cutoff = self.ledger.public_cutoff().map_err(ledger_refusal)?;
-        let events = score.window(start, end, cutoff).map_err(refusal)?;
-        for event in events.clone() {
-            let target = &score.targets()[event.target_slot];
-            if target.processor_slot == processor_slot
-                && (event.channel >= target.channel_count
-                    || target.completion != self.ledger.completion_policy())
-            {
-                return Err(refusal(
-                    "Note channel or completion differs from admitted contract",
-                ));
-            }
+        self.preflight_span(
+            score,
+            processor_slot,
+            Some(origin),
+            crate::render::NoteRenderSpan {
+                public_start: self.ledger.public_cutoff().map_err(ledger_refusal)?,
+                execution_start: start,
+                frames,
+                priming_frames,
+                block_frames,
+                public_block_frames: block_frames,
+            },
+        )
+    }
+
+    fn preflight_span(
+        &self,
+        score: &PreparedNoteScore,
+        processor_slot: usize,
+        origin: Option<LedgerOrigin>,
+        span: crate::render::NoteRenderSpan,
+    ) -> Result<(), AudioProcessorHostError> {
+        let start = span.execution_start;
+        let end = start
+            .checked_add(i64::try_from(span.frames).map_err(|_| refusal("Note window overflow"))?)
+            .ok_or_else(|| refusal("Note window overflow"))?;
+        if span.block_frames == 0
+            || span.public_block_frames == 0
+            || span.priming_frames > span.frames
+        {
+            return Err(refusal("invalid prospective Note block partition"));
         }
-        let successful_off =
-            self.ledger.completion_policy() == crate::AudioNoteCompletionPolicy::SuccessfulOffBlock;
-        self.ons.clear();
-        if !successful_off {
-            // Native Ends give no prospective credit; every new On in the
-            // complete known root window must fit before any provider runs.
-            for event in events.clone() {
-                let target = &score.targets()[event.target_slot];
-                if target.processor_slot != processor_slot || event.phase != PreparedNotePhase::On {
-                    continue;
+        let cutoff = match origin {
+            Some(_) => self.ledger.public_cutoff().map_err(ledger_refusal)?,
+            None => span.public_start,
+        };
+        let events = score.playback_window(start..end, cutoff, None).map_err(refusal)?;
+        let first_public_call = span.priming_frames.div_ceil(span.block_frames);
+        self.preflight_events(
+            score,
+            processor_slot,
+            events,
+            origin.map(|origin| EnteredNoteWindow { origin, first_sample: start }),
+            |sample| {
+                let relative =
+                    usize::try_from(sample - start).map_err(|_| refusal("Note window overflow"))?;
+                if relative < span.priming_frames {
+                    Ok(relative / span.block_frames)
+                } else {
+                    Ok(first_public_call
+                        + (relative - span.priming_frames) / span.public_block_frames)
                 }
-                if self.ons.len() == self.ons.capacity() {
-                    return Err(refusal("retained Note record capacity"));
-                }
-                self.ons.push(NoteOn {
-                    author_id: event.note_id,
-                    port: InputPortBinding {
-                        stable_id: target.native_port_id,
-                        index: target.native_port_index as i16,
-                    },
-                    channel: i16::from(event.channel),
-                    key: i16::from(event.key),
-                });
+            },
+        )
+    }
+
+    /// Both an entered window and the initial chased batch use the same
+    /// per-call input and occupancy rules. Only the entered window can refer
+    /// to pitch/port records carried from a previous successful Process call.
+    fn preflight_events(
+        &self,
+        score: &PreparedNoteScore,
+        processor_slot: usize,
+        events: impl Iterator<Item = ScheduledNoteEvent>,
+        entered: Option<EnteredNoteWindow>,
+        call_for: impl Fn(i64) -> Result<usize, AudioProcessorHostError>,
+    ) -> Result<(), AudioProcessorHostError> {
+        self.preflight_sequence(score, processor_slot, entered, |visit| {
+            for event in events {
+                visit(call_for(event.execution_sample)?, event)?;
             }
-            self.ledger.preflight_ons(origin, &self.ons).map_err(ledger_refusal)?;
+            Ok(())
+        })
+    }
+
+    fn preflight_loop_span(
+        &self,
+        schedule: &PreparedAudioSchedule,
+        processor_slot: usize,
+        origin: Option<LedgerOrigin>,
+        span: NoteRenderSpan,
+        delay: usize,
+        sample_loop: AudioSampleLoop,
+    ) -> Result<(), AudioExecutionError> {
+        let start = subtract_signal_delay(span.execution_start, delay)?;
+        let cutoff = match origin {
+            Some(_) => self.ledger.public_cutoff().map_err(ledger_refusal)?,
+            None => span.public_start,
+        };
+        if span.block_frames == 0
+            || span.public_block_frames == 0
+            || span.priming_frames > span.frames
+        {
+            return Err(AudioExecutionError::InvalidPreparedSchedule);
         }
-        let public_call = priming_frames.div_ceil(block_frames);
-        let mut records = self.ledger.retained_record_count();
+        let graph = AudioExecutionBlock::new(
+            AudioRenderRequest {
+                transport_activity: None,
+                start_sample: span.execution_start,
+                frames: span.frames,
+            },
+            Some(sample_loop),
+        );
+        self.preflight_sequence(
+            &schedule.notes,
+            processor_slot,
+            origin.map(|origin| EnteredNoteWindow { origin, first_sample: start }),
+            |visit| {
+                let mut offset = 0;
+                let mut call = 0;
+                while offset < span.frames {
+                    let (phase_end, block_frames) = if offset < span.priming_frames {
+                        (span.priming_frames, span.block_frames)
+                    } else {
+                        (span.frames, span.public_block_frames)
+                    };
+                    let block_end = offset + block_frames.min(phase_end - offset);
+                    while offset < block_end {
+                        let block = graph
+                            .part(offset..block_end)
+                            .and_then(|block| block.prefix(schedule))
+                            .map_err(|_| refusal("invalid compensated Note graph span"))?;
+                        let signal = subtract_signal_delay(block.request.start_sample, delay)
+                            .map_err(|_| refusal("Note window overflow"))?;
+                        let frames = block.request.frames;
+                        let end = crate::render::checked_advance_sample(signal, frames)
+                            .map_err(|_| refusal("Note window overflow"))?;
+                        let events = schedule
+                            .notes
+                            .playback_window(signal..end, cutoff, Some(sample_loop))
+                            .map_err(refusal)?;
+                        for event in events {
+                            visit(call, event)?;
+                        }
+                        call += 1;
+                        offset += frames;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    fn preflight_sequence(
+        &self,
+        score: &PreparedNoteScore,
+        processor_slot: usize,
+        entered: Option<EnteredNoteWindow>,
+        enumerate: impl FnOnce(
+            &mut dyn FnMut(usize, ScheduledNoteEvent) -> Result<(), AudioProcessorHostError>,
+        ) -> Result<(), AudioProcessorHostError>,
+    ) -> Result<(), AudioProcessorHostError> {
+        let mut records = entered.map_or(0, |_| self.ledger.retained_record_count());
         let mut peak = records;
         let mut total_ons = 0usize;
+        let mut native_ons = 0usize;
         let mut call = None;
         let (mut ons, mut offs, mut inputs) = (0usize, 0usize, 0usize);
-        for event in events {
+        enumerate(&mut |next_call, scheduled| {
+            let event = scheduled.event;
             let target = &score.targets()[event.target_slot];
             if target.processor_slot != processor_slot {
-                continue;
+                return Ok(());
             }
             if event.channel >= target.channel_count
-                || target.completion != self.ledger.completion_policy()
+                || Some(target.completion) != self.ledger.completion_policy(target.port_index)
             {
                 return Err(refusal(
                     "Note channel or completion differs from admitted contract",
                 ));
             }
-            let relative = usize::try_from(event.sample - start)
-                .map_err(|_| refusal("Note window overflow"))?;
-            let next_call = if relative < priming_frames {
-                relative / block_frames
-            } else {
-                public_call
-            };
             if call != Some(next_call) {
-                if successful_off {
-                    let pending =
-                        records.checked_add(ons).ok_or_else(|| refusal("Note window overflow"))?;
-                    peak = peak.max(pending);
-                    records = pending
-                        .checked_sub(offs)
-                        .ok_or_else(|| refusal("Off has no retained original On"))?;
-                }
+                // Only the prior successful DSP call can retire key/Off pairs.
+                // Native End callbacks give no prospective capacity credit.
+                let pending =
+                    records.checked_add(ons).ok_or_else(|| refusal("Note window overflow"))?;
+                peak = peak.max(pending);
+                records = pending
+                    .checked_sub(offs)
+                    .ok_or_else(|| refusal("Off has no retained original On"))?;
                 call = Some(next_call);
                 (ons, offs, inputs) = (0, 0, 0);
             }
-            inputs += 1;
+            inputs += 1
+                + event.initial_expressions.iter().flatten().count()
+                + score.onset_modulation(event).count();
             if inputs > self.input_limit {
                 return Err(refusal("Note input event capacity"));
             }
             let port = InputPortBinding {
                 stable_id: target.native_port_id,
-                index: target.native_port_index as i16,
+                index: target.port_index as i16,
+            };
+            let occurrence = ScoreNoteOccurrence {
+                author_id: event.note_id,
+                iteration: scheduled.iteration,
             };
             match event.phase {
                 PreparedNotePhase::On => {
-                    if successful_off {
+                    if let Some(window) = entered {
                         self.ledger
                             .preflight_on_identity(
-                                origin,
+                                window.origin,
                                 NoteOn {
-                                    author_id: event.note_id,
+                                    occurrence,
                                     port,
                                     channel: i16::from(event.channel),
                                     key: i16::from(event.key),
                                 },
                             )
                             .map_err(ledger_refusal)?;
-                        ons = ons.checked_add(1).ok_or_else(|| refusal("Note window overflow"))?;
-                        total_ons = total_ons
-                            .checked_add(1)
-                            .ok_or_else(|| refusal("Note window overflow"))?;
+                    }
+                    ons = ons.checked_add(1).ok_or_else(|| refusal("Note window overflow"))?;
+                    total_ons =
+                        total_ons.checked_add(1).ok_or_else(|| refusal("Note window overflow"))?;
+                    native_ons += usize::from(!target.completion.completes_on_off_block());
+                }
+                PreparedNotePhase::Expression(_) | PreparedNotePhase::ParameterModulation(_) => {
+                    if let Some(window) = entered
+                        && scheduled.on_execution_sample < window.first_sample
+                    {
+                        self.ledger
+                            .expression_address(window.origin, occurrence, port)
+                            .map_err(ledger_refusal)?;
                     }
                 }
                 PreparedNotePhase::Off => {
                     // Mutual paired IR proves a same-window On's original tuple.
                     // An older effective On must still exist in the sole ledger.
-                    if score.effective_on_sample(event, cutoff) < start {
+                    if let Some(window) = entered
+                        && scheduled.on_execution_sample < window.first_sample
+                    {
                         let original = self
                             .ledger
-                            .preflight_off(origin, event.note_id, port)
+                            .preflight_off(window.origin, occurrence, port)
                             .map_err(ledger_refusal)?;
                         if original.channel != i16::from(event.channel)
                             || original.key != i16::from(event.key)
@@ -360,26 +510,56 @@ impl HostedNoteState {
                             return Err(refusal("successful Off changed its original tuple"));
                         }
                     }
-                    offs = offs.checked_add(1).ok_or_else(|| refusal("Note window overflow"))?;
+                    if target.completion.completes_on_off_block() {
+                        offs =
+                            offs.checked_add(1).ok_or_else(|| refusal("Note window overflow"))?;
+                    }
                 }
             }
+            Ok(())
+        })?;
+        peak = peak.max(records.checked_add(ons).ok_or_else(|| refusal("Note window overflow"))?);
+        match entered {
+            Some(window) => {
+                self.ledger.preflight_window_peak(window.origin, peak, total_ons, native_ons)
+            }
+            None => self.ledger.preflight_cold_window_peak(peak, total_ons, native_ons),
         }
-        if successful_off {
-            peak =
-                peak.max(records.checked_add(ons).ok_or_else(|| refusal("Note window overflow"))?);
-            self.ledger
-                .preflight_off_block_peak(origin, peak, total_ons)
-                .map_err(ledger_refusal)?;
-        }
-        Ok(())
+        .map_err(ledger_refusal)
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_admitted_block(
         &mut self,
         score: &PreparedNoteScore,
         processor_slot: usize,
         origin: LedgerOrigin,
         request: AudioRenderRequest,
+    ) -> Result<(), AudioProcessorHostError> {
+        self.prepare_block(
+            score,
+            processor_slot,
+            origin,
+            request,
+            request.start_sample,
+            None,
+            &[],
+            &[],
+            &[],
+        )
+    }
+
+    pub(super) fn prepare_block(
+        &mut self,
+        score: &PreparedNoteScore,
+        processor_slot: usize,
+        origin: LedgerOrigin,
+        request: AudioRenderRequest,
+        execution_start: i64,
+        sample_loop: Option<AudioSampleLoop>,
+        generated: &[super::generated_notes::QueuedNote],
+        routes: &[crate::schedule::PreparedGeneratedNoteRoute],
+        ports: &[crate::AudioProcessorNoteInputPort],
     ) -> Result<(), AudioProcessorHostError> {
         self.inputs.clear();
         self.ends.clear();
@@ -389,50 +569,318 @@ impl HostedNoteState {
             .checked_add(request.frames as i64)
             .ok_or_else(|| refusal("Note window overflow"))?;
         let cutoff = self.ledger.public_cutoff().map_err(ledger_refusal)?;
-        for event in score.window(request.start_sample, end, cutoff).map_err(refusal)? {
+        let mut generated = generated.chunk_by(|a, b| a.due == b.due).peekable();
+        let events = score
+            .playback_window(request.start_sample..end, cutoff, sample_loop)
+            .map_err(refusal)?;
+        for scheduled in events {
+            let event = scheduled.event;
             let target = &score.targets()[event.target_slot];
             if target.processor_slot != processor_slot {
                 continue;
             }
+            let score_offset = scheduled.execution_sample - request.start_sample;
+            // Each source already owns the order of its same-sample events.
+            // At a tie, finish the score's events before the generated batch.
+            while generated
+                .peek()
+                .is_some_and(|sample| sample[0].due - execution_start < score_offset)
+            {
+                self.deliver_generated_sample(
+                    processor_slot,
+                    origin,
+                    execution_start,
+                    routes,
+                    ports,
+                    generated.next().expect("peeked generated Note"),
+                )?;
+            }
             if event.channel >= target.channel_count
-                || target.completion != self.ledger.completion_policy()
+                || Some(target.completion) != self.ledger.completion_policy(target.port_index)
             {
                 return Err(refusal(
                     "Note channel or completion differs from admitted contract",
                 ));
             }
-            if self.inputs.len() == self.input_limit {
+            let modulations = score.onset_modulation(event);
+            let required = 1
+                + event.initial_expressions.iter().flatten().count()
+                + score.onset_modulation(event).count();
+            if self.input_limit - self.inputs.len() < required {
                 return Err(refusal("Note input event capacity"));
             }
             let port = InputPortBinding {
                 stable_id: target.native_port_id,
-                index: target.native_port_index as i16,
+                index: target.port_index as i16,
+            };
+            let occurrence = ScoreNoteOccurrence {
+                author_id: event.note_id,
+                iteration: scheduled.iteration,
             };
             let tuple = match event.phase {
                 PreparedNotePhase::On => self.ledger.commit_on(
                     origin,
                     NoteOn {
-                        author_id: event.note_id,
+                        occurrence,
                         port,
                         channel: i16::from(event.channel),
                         key: i16::from(event.key),
                     },
                 ),
-                PreparedNotePhase::Off => self.ledger.commit_off(origin, event.note_id, port),
+                PreparedNotePhase::Off => self.ledger.commit_off(origin, occurrence, port),
+                PreparedNotePhase::Expression(_) | PreparedNotePhase::ParameterModulation(_) => {
+                    let Some(tuple) = self
+                        .ledger
+                        .expression_address(origin, occurrence, port)
+                        .map_err(ledger_refusal)?
+                    else {
+                        continue;
+                    };
+                    Ok(tuple)
+                }
             }
             .map_err(ledger_refusal)?;
-            self.inputs.push(AudioNoteEvent {
-                sample_offset: (event.sample - request.start_sample) as u32,
-                kind: match event.phase {
-                    PreparedNotePhase::Off => AudioNoteEventKind::Off,
-                    PreparedNotePhase::On => AudioNoteEventKind::On,
+            let input = AudioNoteEvent {
+                ump_group: tuple.ump_group,
+                sample_offset: score_offset as u32,
+                payload: match event.phase {
+                    PreparedNotePhase::Off => crate::AudioNoteInputPayload::Off(event.velocity),
+                    PreparedNotePhase::On => crate::AudioNoteInputPayload::On(event.velocity),
+                    PreparedNotePhase::Expression(kind) => {
+                        crate::AudioNoteInputPayload::from_expression(kind, event.velocity)
+                    }
+                    PreparedNotePhase::ParameterModulation(lane) => {
+                        crate::AudioNoteInputPayload::ParameterModulation {
+                            lane,
+                            amount: event.velocity,
+                        }
+                    }
                 },
                 port_index: tuple.port_index as u16,
                 channel: tuple.channel as u8,
                 key: tuple.key as u8,
                 native_note_id: tuple.native_id,
-                velocity: event.velocity,
-            });
+            };
+            self.inputs.push(input.into());
+            use mondrian_timeline::audio::AudioNoteExpressionKind;
+            for (kind, value) in
+                AudioNoteExpressionKind::ALL.into_iter().zip(event.initial_expressions)
+            {
+                if let Some(value) = value {
+                    self.inputs.push(AudioProcessorEvent::Note(AudioNoteEvent {
+                        payload: crate::AudioNoteInputPayload::from_expression(kind, value),
+                        ..input
+                    }));
+                }
+            }
+            self.inputs.extend(
+                modulations
+                    .map(|payload| AudioProcessorEvent::Note(AudioNoteEvent { payload, ..input })),
+            );
+        }
+        for sample in generated {
+            self.deliver_generated_sample(
+                processor_slot,
+                origin,
+                execution_start,
+                routes,
+                ports,
+                sample,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn deliver_generated_sample(
+        &mut self,
+        processor_slot: usize,
+        origin: LedgerOrigin,
+        execution_start: i64,
+        routes: &[crate::schedule::PreparedGeneratedNoteRoute],
+        ports: &[crate::AudioProcessorNoteInputPort],
+        sample: &[super::generated_notes::QueuedNote],
+    ) -> Result<(), AudioProcessorHostError> {
+        use mondrian_timeline::audio::AudioNoteExpressionKind;
+        // Preserve edge order. An expression at the onset sample applies even
+        // when the producer submitted it before that onset in its callback.
+        for note in sample.iter().filter(|note| {
+            note.event.note().and_then(|note| note.payload.expression_kind()).is_none()
+        }) {
+            self.deliver_generated(
+                processor_slot,
+                origin,
+                execution_start,
+                routes,
+                ports,
+                note,
+                &mut [],
+            )?;
+        }
+        let mut expressions = sample
+            .iter()
+            .filter_map(|note| {
+                note.event
+                    .note()
+                    .and_then(|event| event.payload.expression_kind())
+                    .map(|kind| (note, kind))
+            })
+            .peekable();
+        if expressions.peek().is_some() {
+            let mut pressure = [NO_EXPRESSION_INPUT; crate::AUDIO_NOTE_RECORDS];
+            let mut tuning = [NO_EXPRESSION_INPUT; crate::AUDIO_NOTE_RECORDS];
+            for (note, kind) in expressions {
+                let input_by_voice = match kind {
+                    AudioNoteExpressionKind::Pressure => &mut pressure,
+                    AudioNoteExpressionKind::Tuning => &mut tuning,
+                };
+                self.deliver_generated(
+                    processor_slot,
+                    origin,
+                    execution_start,
+                    routes,
+                    ports,
+                    note,
+                    input_by_voice,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver_generated(
+        &mut self,
+        processor_slot: usize,
+        origin: LedgerOrigin,
+        execution_start: i64,
+        routes: &[crate::schedule::PreparedGeneratedNoteRoute],
+        ports: &[crate::AudioProcessorNoteInputPort],
+        note: &super::generated_notes::QueuedNote,
+        input_by_voice: &mut [u16],
+    ) -> Result<(), AudioProcessorHostError> {
+        let route = routes
+            .get(note.route)
+            .filter(|route| route.target_processor == processor_slot)
+            .ok_or_else(|| refusal("generated Note changed its prepared target"))?;
+        let port = ports
+            .get(usize::from(route.target_port))
+            .ok_or_else(|| refusal("generated Note changed its prepared target port"))?;
+        let offset = note
+            .due
+            .checked_sub(execution_start)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| refusal("generated Note left its target execution window"))?;
+        let source = match note.event {
+            AudioGeneratedEvent::Channel(event) => {
+                if event.channel >= port.channel_count
+                    || !port.channel_input.accepts_group(event.ump_group)
+                {
+                    return Err(refusal(
+                        "generated channel event exceeds the prepared input capability",
+                    ));
+                }
+                if self.inputs.len() == self.input_limit {
+                    return Err(refusal("performance input event capacity"));
+                }
+                self.inputs.push(AudioProcessorEvent::Channel(crate::AudioChannelEvent {
+                    sample_offset: offset,
+                    port_index: route.target_port,
+                    ..event
+                }));
+                return Ok(());
+            }
+            AudioGeneratedEvent::Note(note) => note,
+        };
+        if !source.matches_channel_extent(port.channel_count)
+            || !port.completion.accepts_ump_group(source.ump_group)
+        {
+            return Err(refusal(
+                "generated Note exceeds target channel or UMP group extent",
+            ));
+        }
+        let binding = InputPortBinding {
+            stable_id: port.native_id,
+            index: route.target_port as i16,
+        };
+        let payload = source.payload.into_input();
+        let native_event = |tuple: super::note_ledger::NativeNoteTuple, payload| {
+            AudioProcessorEvent::Note(AudioNoteEvent {
+                ump_group: tuple.ump_group,
+                sample_offset: offset,
+                payload,
+                port_index: route.target_port,
+                channel: tuple.channel as u8,
+                key: tuple.key as u8,
+                native_note_id: tuple.native_id,
+            })
+        };
+        if matches!(
+            source.payload,
+            AudioGeneratedNotePayload::ReleaseMatching(_)
+                | AudioGeneratedNotePayload::ChokeMatching
+        ) {
+            if matches!(payload, AudioNoteInputPayload::Choke) && !port.supports_choke {
+                return Err(refusal(
+                    "generated Note Choke is unsupported by the prepared input",
+                ));
+            }
+            return self
+                .ledger
+                .release_matching(
+                    origin,
+                    note.route,
+                    binding,
+                    source,
+                    self.input_limit - self.inputs.len(),
+                    |tuple| self.inputs.push(native_event(tuple, payload)),
+                )
+                .map_err(ledger_refusal);
+        }
+        if source.payload.expression_kind().is_none() {
+            if self.inputs.len() == self.input_limit {
+                return Err(refusal("Note input event capacity"));
+            }
+            let tuple = self
+                .ledger
+                .commit_generated(origin, note.route, binding, source)
+                .map_err(ledger_refusal)?;
+            self.inputs.push(native_event(tuple, payload));
+            return Ok(());
+        }
+
+        let targets = self
+            .ledger
+            .generated_expression_targets(origin, note.route, binding, source)
+            .map_err(ledger_refusal)?;
+        let mut remaining = self.input_limit - self.inputs.len();
+        for (slot, tuple, _) in targets.clone() {
+            if !port.accepts_payload(tuple.channel as u8, payload) {
+                return Err(refusal(
+                    "generated expression is outside the prepared input channel capability",
+                ));
+            }
+            if input_by_voice[slot] == NO_EXPRESSION_INPUT {
+                remaining =
+                    remaining.checked_sub(1).ok_or_else(|| refusal("Note input event capacity"))?;
+            }
+        }
+        // The last matching value at one sample wins for each resolved voice.
+        for (slot, tuple, onset_semitones) in targets {
+            let payload = match payload {
+                AudioNoteInputPayload::Tuning(semitones) if onset_semitones != 0.0 => {
+                    AudioNoteInputPayload::TuningFromOnset { semitones, onset_semitones }
+                }
+                _ => payload,
+            };
+            let index = &mut input_by_voice[slot];
+            if *index == NO_EXPRESSION_INPUT {
+                *index = self.inputs.len() as u16;
+                self.inputs.push(native_event(tuple, payload));
+            } else {
+                let AudioProcessorEvent::Note(note) = &mut self.inputs[usize::from(*index)] else {
+                    unreachable!("expression index addresses a Note");
+                };
+                note.payload = payload;
+            }
         }
         Ok(())
     }
@@ -444,17 +892,12 @@ impl HostedNoteState {
         if self.output_refused {
             return Err(refusal("Note End retention refused"));
         }
-        if self.ledger.completion_policy() == crate::AudioNoteCompletionPolicy::SuccessfulOffBlock {
-            if !self.ends.is_empty() {
-                return Err(refusal(
-                    "unexpected native End for successful Off completion",
-                ));
-            }
-            return self
-                .ledger
-                .complete_successful_off_block(origin, &self.inputs)
-                .map_err(ledger_refusal);
-        }
+        self.ledger
+            .complete_successful_off_block(
+                origin,
+                self.inputs.iter().filter_map(|event| event.note()),
+            )
+            .map_err(ledger_refusal)?;
         for end in &self.ends {
             if !end.valid(self.ports) {
                 return Err(refusal("invalid retained Note End"));
@@ -546,30 +989,91 @@ pub(super) fn origin(
 }
 
 impl PreparedProcessorHost {
+    pub(crate) fn stage_reprepare_notes(
+        &self,
+        next: &mut Self,
+        program: &crate::CompiledAudioProgram,
+        destination: crate::AudioSessionCursorIdentity,
+    ) -> Result<(), crate::NativeAudioReprepareError> {
+        use crate::{NativeAudioReprepareError as Error, NativeConfigurationFormat as Format};
+        use mondrian_timeline::AudioProcessorDefinitionRef;
+
+        // The entire Session moves. Stage each producer's own entry proof
+        // in unused storage. The live ledger remains intact until commit.
+        for (slot, hosted) in self.instances.iter().enumerate() {
+            let prepared = next.prepared_notes.get_mut(slot).and_then(Option::as_mut);
+            let (prior, prepared) = match (&hosted.notes, prepared) {
+                (None, None) => continue,
+                (Some(prior), Some(prepared)) => (prior, prepared),
+                _ => {
+                    return Err(Error::Admission(
+                        "restart destination Note storage does not match its occurrence",
+                    ))
+                }
+            };
+            // A cold owner still enters through the ordinary first-entry
+            // acknowledgement. Only an entered producer carries a prior origin.
+            if matches!(hosted.continuity, HostedProcessorContinuity::Unentered)
+                && prior.admits_cold_restart()
+            {
+                continue;
+            }
+            let format = match &crate::schedule::processor(program, hosted.occurrence)?.definition {
+                AudioProcessorDefinitionRef::Clap { .. } => Format::ClapState,
+                AudioProcessorDefinitionRef::Vst3 { .. } => Format::Vst3ComponentAndController,
+                _ => return Err(Error::Admission("restart needs a native Note producer")),
+            };
+            prepared.restart_entry = Some(NoteRestartEntry { destination, format });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_retained_note_restart(&mut self, retiring: &mut Self) {
+        // After the Hosted swap the staged boxes are in the retiring host.
+        // Exchange them for old rows without allocation or drop under commit.
+        for (instance, prepared) in self.instances.iter_mut().zip(&mut retiring.prepared_notes) {
+            if let (Some(prior), Some(next)) = (&mut instance.notes, prepared) {
+                next.ledger.inherit_retained_restart_identity(&prior.ledger);
+                std::mem::swap(prior, next);
+            }
+        }
+    }
+
     pub(crate) fn note_storage_bytes(
         schedule: &PreparedAudioSchedule,
     ) -> Result<usize, crate::AudioResourceFootprintError> {
-        if schedule.notes.is_empty() {
+        Self::note_storage_bytes_with_replacement(schedule, None)
+    }
+
+    pub(crate) fn note_storage_bytes_with_replacement(
+        schedule: &PreparedAudioSchedule,
+        replacement: Option<(usize, &AudioProcessorNoteInputContract)>,
+    ) -> Result<usize, crate::AudioResourceFootprintError> {
+        if !schedule.has_note_inputs() {
             return Ok(0);
         }
         let slots =
             std::alloc::Layout::array::<Option<Box<HostedNoteState>>>(schedule.processors.len())
                 .map_err(|_| crate::AudioResourceFootprintError::ExtentOverflow)?
                 .size();
-        schedule
-            .processors
-            .iter()
-            .enumerate()
-            .try_fold(slots, |bytes, (slot, processor)| {
-                if !schedule.notes.targets().iter().any(|target| target.processor_slot == slot) {
+        schedule.processors.iter().enumerate().try_fold(
+            slots
+                .checked_add(super::generated_notes::GeneratedNoteRouting::storage_bytes(
+                    schedule.generated_note_routes.len(),
+                )?)
+                .ok_or(crate::AudioResourceFootprintError::ExtentOverflow)?,
+            |bytes, (slot, processor)| {
+                if !schedule.processor_has_note_input(slot) {
                     return Ok(bytes);
                 }
+                let notes = replacement
+                    .filter(|(selected, _)| *selected == slot)
+                    .map_or_else(|| processor.factory.note_inputs(), |(_, notes)| notes);
                 bytes
-                    .checked_add(HostedNoteState::storage_bytes(
-                        processor.factory.note_inputs(),
-                    )?)
+                    .checked_add(HostedNoteState::storage_bytes(notes)?)
                     .ok_or(crate::AudioResourceFootprintError::ExtentOverflow)
-            })
+            },
+        )
     }
 
     /// Read only the actual selected occurrence and existing Hosted/ledger
@@ -577,7 +1081,7 @@ impl PreparedProcessorHost {
     pub(crate) fn validate_vst3_note_entry(
         &self,
         program: &crate::CompiledAudioProgram,
-        _entry: AudioStateEntry,
+        entry: AudioStateEntry,
     ) -> Result<(), AudioExecutionError> {
         let mut deferred_refusal = None;
         for instance in &self.instances {
@@ -596,6 +1100,21 @@ impl PreparedProcessorHost {
             // never mistaken for a fresh producer or recoverable repeat.
             if matches!(instance.continuity, HostedProcessorContinuity::Failed) {
                 return Err(AudioProcessorHostError::PoisonedInstance.into());
+            }
+            if let Some(restart) = notes.restart_entry {
+                if restart.format != crate::NativeConfigurationFormat::Vst3ComponentAndController
+                    || !matches!(instance.continuity, HostedProcessorContinuity::Unentered)
+                    || notes
+                        .ledger
+                        .origin()
+                        .is_none_or(|origin| origin.address.epoch == Some(entry.epoch))
+                {
+                    return Err(refusal(
+                        "VST3 Note restart requires a fresh entry for its destination",
+                    )
+                    .into());
+                }
+                continue;
             }
             if notes.ledger.origin().is_some() {
                 if !matches!(
@@ -682,30 +1201,15 @@ impl PreparedProcessorHost {
             let Some(notes) = &instance.notes else {
                 continue;
             };
-            // All eager coordinates and paired/capacity admission finish before
-            // revoke, Preserve observation or native state changes.
-            let mut count = 0usize;
-            for event in events.clone() {
-                let target = &schedule.notes.targets()[event.target_slot];
-                if target.processor_slot != slot {
-                    continue;
-                }
-                if event.channel >= target.channel_count
-                    || target.completion != notes.ledger.completion_policy()
-                {
-                    return Err(refusal(
-                        "Note channel or completion differs from admitted contract",
-                    )
-                    .into());
-                }
-                if event.phase == PreparedNotePhase::On {
-                    count = count.checked_add(1).ok_or_else(|| refusal("Note window overflow"))?;
-                }
-            }
-            if count > notes.input_limit {
-                return Err(refusal("Note input event capacity").into());
-            }
-            notes.ledger.preflight_cold_on_count(count).map_err(ledger_refusal)?;
+            notes.preflight_events(
+                &schedule.notes,
+                slot,
+                events
+                    .clone()
+                    .map(|event| schedule.notes.linear_note_event(event, entry.start_sample)),
+                None,
+                |_| Ok(0),
+            )?;
         }
         Ok(())
     }
@@ -752,6 +1256,15 @@ impl PreparedProcessorHost {
             let Some(notes) = &instance.notes else {
                 continue;
             };
+            if let Some(restart) = notes.restart_entry {
+                let (context, local) = context
+                    .ok_or_else(|| refusal("Note restart requires its installed destination"))?;
+                context.validate(cancellation)?;
+                if restart.destination != context.root || restart.destination != *local {
+                    return Err(refusal("Note restart destination changed").into());
+                }
+                continue;
+            }
             let processor = crate::schedule::processor(program, instance.occurrence)
                 .map_err(|_| AudioExecutionError::InvalidPreparedSchedule)?;
             if !matches!(
@@ -770,7 +1283,10 @@ impl PreparedProcessorHost {
             let Some(notes) = &mut instance.notes else {
                 continue;
             };
-            if notes.pending_entry.is_some() || notes.ledger.origin().is_none() {
+            if notes.restart_entry.is_some()
+                || notes.pending_entry.is_some()
+                || notes.ledger.origin().is_none()
+            {
                 continue;
             }
             let processor = crate::schedule::processor(program, instance.occurrence)
@@ -850,8 +1366,14 @@ impl PreparedProcessorHost {
         } else {
             None
         };
-        let ledger = &mut instance.notes.as_mut().expect("observed Note owner").ledger;
-        if let Some(proof) = replacement {
+        let notes = instance.notes.as_mut().expect("observed Note owner");
+        let ledger = &mut notes.ledger;
+        if let Some(restart) = notes.restart_entry.take() {
+            if replacement.is_some() {
+                return Err(refusal("Note restart and ordinary replacement proofs overlap").into());
+            }
+            ledger.commit_confirmed_restart(next, restart, entry.start_sample)
+        } else if let Some(proof) = replacement {
             ledger.commit_confirmed_replacement(proof, entry.start_sample)
         } else {
             ledger.commit_confirmed_cold_entry(next, entry.start_sample)
@@ -861,11 +1383,11 @@ impl PreparedProcessorHost {
     }
 
     pub(crate) fn preflight_notes(
-        &mut self,
+        &self,
         schedule: &PreparedAudioSchedule,
-        execution_start: i64,
-        frames: usize,
-        priming_frames: usize,
+        span: crate::render::NoteRenderSpan,
+        cold: bool,
+        sample_loop: Option<AudioSampleLoop>,
     ) -> Result<(), AudioExecutionError> {
         if schedule.notes.sample_rate() != self.render_contract.sample_rate {
             return Err(AudioExecutionError::InvalidPreparedSchedule);
@@ -874,22 +1396,30 @@ impl PreparedProcessorHost {
             return Err(AudioExecutionError::InvalidPreparedSchedule);
         }
         for (slot, (processor, instance)) in
-            schedule.processors.iter().zip(&mut self.instances).enumerate()
+            schedule.processors.iter().zip(&self.instances).enumerate()
         {
-            if instance.notes.is_none() {
+            let Some(notes) = &instance.notes else {
+                continue;
+            };
+            let bound = if cold { None } else { Some(origin(instance)?) };
+            if let Some(sample_loop) = sample_loop {
+                notes.preflight_loop_span(
+                    schedule,
+                    slot,
+                    bound,
+                    span,
+                    processor.input_signal_delay_frames,
+                    sample_loop,
+                )?;
                 continue;
             }
-            let origin = origin(instance)?;
-            let start =
-                subtract_signal_delay(execution_start, processor.input_signal_delay_frames)?;
-            instance.notes.as_mut().expect("observed Note owner").preflight(
+            let execution_start =
+                subtract_signal_delay(span.execution_start, processor.input_signal_delay_frames)?;
+            notes.preflight_span(
                 &schedule.notes,
                 slot,
-                origin,
-                start,
-                frames,
-                priming_frames,
-                self.render_contract.max_block_frames,
+                bound,
+                crate::render::NoteRenderSpan { execution_start, ..span },
             )?;
         }
         Ok(())
@@ -900,6 +1430,7 @@ impl PreparedProcessorHost {
 mod tests {
     use super::*;
     use crate::schedule::{PreparedNoteEvent, PreparedNoteTarget};
+    use crate::AudioNoteEventKind;
     use crate::{
         AudioContinuityEpoch, AudioNativeProcessorAddress, AudioSessionCursorIdentity,
         NativeAudioObjectObservation,
@@ -958,6 +1489,7 @@ mod tests {
                 epoch: origin.address.epoch.unwrap(),
                 next_sample: 1,
             },
+            observed_tail: None,
             notes: Some(state(origin, 2)),
             native_binding: crate::native_runtime_owner::NativeHostedBinding::Installed {
                 lease,
@@ -967,6 +1499,7 @@ mod tests {
             native_reprepare_seed_bytes: 0,
             native_editor_detached: None,
             native_editor_attachment: None,
+            native_editor_open_pending: None,
         };
         (source, context, instance)
     }
@@ -1167,7 +1700,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(instance.notes.as_ref().unwrap().inputs[0].native_note_id, 1);
+        assert_eq!(
+            instance.notes.as_ref().unwrap().inputs[0].note().unwrap().native_note_id,
+            1
+        );
     }
 
     #[test]
@@ -1239,8 +1775,12 @@ mod tests {
     }
     fn contract(input_events: usize) -> AudioProcessorNoteInputContract {
         AudioProcessorNoteInputContract {
-            completion: crate::AudioNoteCompletionPolicy::NativeEnd,
             ports: vec![crate::AudioProcessorNoteInputPort {
+                completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                supports_pressure: true,
+                supports_choke: true,
+                channel_input: crate::AudioChannelInput::Unsupported,
+                tuning_channels: u16::MAX,
                 channel_count: 16,
                 port_key: "clap.note-input.27".to_owned(),
                 native_id: 27,
@@ -1278,6 +1818,9 @@ mod tests {
                     channel: 3,
                     key: 60,
                     velocity,
+                    initial_expressions: [None; 2],
+                    expression_ranges: [[0; 2]; 2],
+                    modulation_curves: [0; 2],
                     mate_event_index: usize::MAX,
                 });
             }
@@ -1290,7 +1833,11 @@ mod tests {
                 input_port_key: "clap.note-input.27".to_owned(),
                 native_port_id: 27,
                 native_port_index: 0,
+                port_index: 0,
                 channel_count: 16,
+                requires_pressure: false,
+                requires_tuning_channels: 0,
+                requires_parameter_modulation: false,
                 completion: crate::AudioNoteCompletionPolicy::NativeEnd,
                 limits: contract(4).limits,
             }],
@@ -1300,9 +1847,441 @@ mod tests {
     }
 
     #[test]
+    fn compensated_score_wrap_releases_the_old_iteration_before_chasing_the_new_one() {
+        use mondrian_core::{AudioSampleLoop, AudioSampleRate, TimelineTime, TimelineTimeRange};
+
+        let score = score(operation(), &[(1, 12), (2, 4), (4, 10), (6, 8), (10, 13)]);
+        let rate = AudioSampleRate::new(score.sample_rate()).unwrap();
+        let time = |samples| TimelineTime::new(samples, i64::from(rate.hz())).unwrap();
+        let sample_loop =
+            AudioSampleLoop::from_timeline(TimelineTimeRange::new(time(4), time(6)).unwrap(), rate)
+                .unwrap();
+        let events = |execution, cutoff| {
+            score
+                .playback_window(execution, cutoff, Some(sample_loop))
+                .unwrap()
+                .collect::<Vec<_>>()
+        };
+        let id_at = |project_on| {
+            score
+                .events()
+                .iter()
+                .find(|event| event.phase == PreparedNotePhase::On && event.sample == project_on)
+                .unwrap()
+                .note_id
+        };
+        let long = id_at(1);
+        let edge = id_at(4);
+        let inner = id_at(6);
+
+        assert!(events(0..3, 3).is_empty());
+        assert!(score.playback_window(9..11, 3, Some(sample_loop)).is_err());
+        let before = events(8..10, 3);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].event.note_id, inner);
+        assert_eq!(before[0].event.phase, PreparedNotePhase::Off);
+
+        for (seam, iteration, previous_onsets) in [(10, 1, [3, 4]), (16, 2, [10, 10])] {
+            let batch = events(seam..seam + 3, 3);
+            assert_eq!(batch.len(), 5);
+            for release in &batch[..2] {
+                assert_eq!(release.event.phase, PreparedNotePhase::Off);
+                assert_eq!(release.execution_sample, seam);
+                assert_eq!(release.iteration, iteration - 1);
+                let note_index =
+                    [long, edge].iter().position(|id| *id == release.event.note_id).unwrap();
+                assert_eq!(release.on_execution_sample, previous_onsets[note_index]);
+            }
+            for onset in &batch[2..4] {
+                assert_eq!(onset.event.phase, PreparedNotePhase::On);
+                assert_eq!(onset.execution_sample, seam);
+                assert_eq!(onset.iteration, iteration);
+                assert!([long, edge].contains(&onset.event.note_id));
+            }
+            assert_eq!(batch[4].event.note_id, inner);
+            assert_eq!(batch[4].execution_sample, seam + 2);
+        }
+        let cold_seam = events(10..11, 10);
+        assert_eq!(cold_seam.len(), 2);
+        assert!(cold_seam.iter().all(|item| item.event.phase == PreparedNotePhase::On));
+        let mid_iteration = events(10..12, 11);
+        assert_eq!(mid_iteration.len(), 2);
+        assert!(mid_iteration
+            .iter()
+            .all(|item| item.execution_sample == 11 && item.iteration == 1));
+    }
+
+    #[test]
+    fn generated_events_merge_into_score_delivery_at_the_target_clock() {
+        use super::super::generated_notes::GeneratedNoteRouting;
+        use crate::schedule::PreparedGeneratedNoteRoute;
+
+        let origin = operation();
+        let mut state = state(origin, 4);
+        let score = score(origin, &[(3, 7), (9, 12)]);
+        let mut events = score.events().to_vec();
+        events.iter_mut().find(|event| event.sample == 9).unwrap().initial_expressions[0] =
+            Some(0.5);
+        let mut targets = score.targets().to_vec();
+        targets[0].requires_pressure = true;
+        let score = PreparedNoteScore::from_test_parts(targets, events).unwrap();
+        let contract = contract(4);
+        let routes = [PreparedGeneratedNoteRoute {
+            source_processor: 1,
+            target_processor: 0,
+            source_port: 6,
+            target_port: 0,
+            delay_frames: 4,
+        }];
+        let mut routing = GeneratedNoteRouting::allocate(routes.len()).unwrap().unwrap();
+        let generated = crate::AudioGeneratedNote {
+            ump_group: 0,
+            sample_offset: 1,
+            payload: AudioGeneratedNotePayload::On(0.75),
+            port_index: 6,
+            channel: 3,
+            key: 60,
+            native_note_id: -1,
+        };
+        let mut generated_id = None;
+        let mut authored_id = None;
+        for (execution_start, signal_start) in [(100, 0), (104, 4), (108, 8)] {
+            let frame_count = 4;
+            if execution_start < 108 {
+                let event = if execution_start == 100 {
+                    generated
+                } else {
+                    crate::AudioGeneratedNote {
+                        payload: AudioGeneratedNotePayload::Off(0.75),
+                        ..generated
+                    }
+                };
+                routing.capture.clear();
+                assert!(routing.capture.capture(frame_count, &mut [event.into()].into_iter()));
+                routing.publish(&routes, 1, execution_start).unwrap();
+            }
+            let ready = routing.ready(0, execution_start, frame_count).unwrap();
+            state
+                .prepare_block(
+                    &score,
+                    0,
+                    origin,
+                    AudioRenderRequest {
+                        transport_activity: None,
+                        start_sample: signal_start,
+                        frames: frame_count,
+                    },
+                    execution_start,
+                    None,
+                    routing.queued(ready.clone()),
+                    &routes,
+                    &contract.ports,
+                )
+                .unwrap();
+            routing.consume(ready);
+            match state.inputs.as_slice() {
+                [AudioProcessorEvent::Note(event)] if signal_start == 0 => {
+                    assert_eq!(
+                        (event.payload.edge_kind().unwrap(), event.sample_offset),
+                        (AudioNoteEventKind::On, 3)
+                    );
+                    authored_id = Some(event.native_note_id);
+                }
+                [AudioProcessorEvent::Note(on), AudioProcessorEvent::Note(off)]
+                    if signal_start == 4 =>
+                {
+                    assert_eq!(
+                        (on.payload.edge_kind().unwrap(), on.sample_offset),
+                        (AudioNoteEventKind::On, 1)
+                    );
+                    assert_eq!(
+                        (off.payload.edge_kind().unwrap(), off.sample_offset),
+                        (AudioNoteEventKind::Off, 3)
+                    );
+                    assert_eq!(Some(off.native_note_id), authored_id);
+                    assert_ne!(Some(on.native_note_id), authored_id);
+                    generated_id = Some(on.native_note_id);
+                }
+                [AudioProcessorEvent::Note(on), AudioProcessorEvent::Note(pressure), AudioProcessorEvent::Note(off)]
+                    if signal_start == 8 =>
+                {
+                    assert_eq!(on.payload, crate::AudioNoteInputPayload::On(-0.0));
+                    assert_eq!(
+                        *pressure,
+                        AudioNoteEvent {
+                            payload: crate::AudioNoteInputPayload::Pressure(0.5),
+                            ..*on
+                        }
+                    );
+                    assert_eq!(off.payload, crate::AudioNoteInputPayload::Off(0.75));
+                    assert_eq!(Some(off.native_note_id), generated_id);
+                    assert_ne!(on.native_note_id, off.native_note_id);
+                    assert_eq!((on.sample_offset, off.sample_offset), (1, 1));
+                }
+                events => panic!("unexpected input batch {events:?}"),
+            }
+            state.accept_native_return(origin).unwrap();
+        }
+        assert!(routing.ready(0, 112, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn generated_pressure_and_tuning_keep_independent_values_at_one_sample() {
+        use super::super::generated_notes::GeneratedNoteRouting;
+        use crate::processor_isolation::measure_host_allocations_for_test;
+        use crate::schedule::PreparedGeneratedNoteRoute;
+        use crate::AudioGeneratedNote;
+
+        let origin = operation();
+        let mut state = state(origin, 6);
+        let score = score(origin, &[(99, 100)]);
+        let contract = contract(6);
+        let routes = [PreparedGeneratedNoteRoute {
+            source_processor: 1,
+            target_processor: 0,
+            source_port: 6,
+            target_port: 0,
+            delay_frames: 4,
+        }];
+        let mut routing = GeneratedNoteRouting::allocate(1).unwrap().unwrap();
+        let on = AudioGeneratedNote {
+            ump_group: 0,
+            sample_offset: 1,
+            payload: AudioGeneratedNotePayload::On(0.75),
+            port_index: 6,
+            channel: 3,
+            key: 60,
+            native_note_id: 7,
+        };
+        let second = AudioGeneratedNote { key: 61, native_note_id: 8, ..on };
+        let wildcard = AudioGeneratedNote {
+            channel: AudioGeneratedNote::WILDCARD,
+            key: AudioGeneratedNote::WILDCARD,
+            native_note_id: -1,
+            ..on
+        };
+        let pressure = AudioGeneratedNote {
+            payload: AudioGeneratedNotePayload::Pressure(0.25),
+            ..wildcard
+        };
+        let tuning = AudioGeneratedNote {
+            payload: AudioGeneratedNotePayload::Tuning(1.0),
+            ..wildcard
+        };
+        let exact = AudioGeneratedNote {
+            payload: AudioGeneratedNotePayload::Pressure(0.75),
+            ..on
+        };
+        let request = AudioRenderRequest {
+            transport_activity: None,
+            start_sample: 4,
+            frames: 4,
+        };
+        let (_, allocations) = measure_host_allocations_for_test(|| {
+            assert!(routing.capture.capture(
+                4,
+                &mut [pressure, on, second, tuning, exact].into_iter().map(Into::into)
+            ));
+            routing.publish(&routes, 1, 100).unwrap();
+            let ready = routing.ready(0, 104, 4).unwrap();
+            state
+                .prepare_block(
+                    &score,
+                    0,
+                    origin,
+                    request,
+                    104,
+                    None,
+                    routing.queued(ready.clone()),
+                    &routes,
+                    &contract.ports,
+                )
+                .unwrap();
+            routing.consume(ready);
+        });
+        assert_eq!(allocations, [0; 4]);
+        assert_eq!(state.inputs.len(), 6);
+        let [AudioProcessorEvent::Note(first_on), AudioProcessorEvent::Note(second_on), AudioProcessorEvent::Note(first_pressure), AudioProcessorEvent::Note(second_pressure), AudioProcessorEvent::Note(first_tuning), AudioProcessorEvent::Note(second_tuning)] =
+            state.inputs.as_slice()
+        else {
+            unreachable!()
+        };
+        assert_eq!(first_on.key, 60);
+        assert_eq!(second_on.key, 61);
+        for (edge, pressure, tuning, value) in [
+            (first_on, first_pressure, first_tuning, 0.75),
+            (second_on, second_pressure, second_tuning, 0.25),
+        ] {
+            assert_eq!(edge.sample_offset, 1);
+            assert_eq!(
+                *pressure,
+                AudioNoteEvent {
+                    payload: AudioNoteInputPayload::Pressure(value),
+                    ..*edge
+                }
+            );
+            assert_eq!(
+                *tuning,
+                AudioNoteEvent {
+                    payload: AudioNoteInputPayload::Tuning(1.0),
+                    ..*edge
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn cold_entry_admits_chased_and_authored_ons_in_the_same_initial_call() {
+        let origin = operation();
+        let cutoff = 5;
+        let score = score(origin, &[(1, cutoff), (2, 8), (cutoff, 9)]);
+        for limit in [1, 2] {
+            let state = state(origin, limit);
+            let before = state.ledger.usage().unwrap();
+            let result = state.preflight_events(
+                &score,
+                0,
+                score.entry_events(cutoff).map(|event| score.linear_note_event(event, cutoff)),
+                None,
+                |_| Ok(0),
+            );
+            assert_eq!(
+                result,
+                if limit == 1 {
+                    Err(refusal("Note input event capacity"))
+                } else {
+                    Ok(())
+                },
+            );
+            assert_eq!(state.ledger.usage().unwrap(), before);
+            assert_eq!(state.ledger.public_cutoff().unwrap(), 0);
+            assert!(state.inputs.is_empty());
+        }
+    }
+
+    #[test]
+    fn onset_expressions_follow_chased_and_retriggered_voice_ids_and_count_toward_capacity() {
+        use crate::AudioNoteInputPayload;
+        use mondrian_core::{AudioSampleLoop, AudioSampleRate, TimelineTime, TimelineTimeRange};
+
+        let origin = operation();
+        let cutoff = 4;
+        let original = score(origin, &[(1, 12), (cutoff, 12)]);
+        let mut events = original.events().to_vec();
+        let mut value = 0.25;
+        for event in events.iter_mut().filter(|event| event.phase == PreparedNotePhase::On) {
+            event.initial_expressions = [Some(value), Some(-12.0 * value)];
+            value *= 2.0;
+        }
+        let mut targets = original.targets().to_vec();
+        targets[0].requires_pressure = true;
+        targets[0].requires_tuning_channels = u16::MAX;
+        let score = PreparedNoteScore::from_test_parts(targets, events).unwrap();
+        let request =
+            |start_sample| AudioRenderRequest { transport_activity: None, start_sample, frames: 1 };
+        let insufficient = state(origin, 5);
+        let before = insufficient.ledger.usage().unwrap();
+        assert_eq!(
+            insufficient.preflight_events(
+                &score,
+                0,
+                score.entry_events(cutoff).map(|event| score.linear_note_event(event, cutoff)),
+                None,
+                |_| Ok(0),
+            ),
+            Err(refusal("Note input event capacity"))
+        );
+        assert_eq!(insufficient.ledger.usage().unwrap(), before);
+
+        let mut state = HostedNoteState::prepare(&contract(8)).unwrap().unwrap();
+        state.ledger.commit_confirmed_cold_entry(origin, cutoff).unwrap();
+        let rate = AudioSampleRate::new(score.sample_rate()).unwrap();
+        let time = |sample| TimelineTime::new(sample, i64::from(rate.hz())).unwrap();
+        let loop_frames = 2;
+        let sample_loop = AudioSampleLoop::from_timeline(
+            TimelineTimeRange::new(time(cutoff), time(loop_frames)).unwrap(),
+            rate,
+        )
+        .unwrap();
+        let paired = |events: &[AudioProcessorEvent]| {
+            assert_eq!(events.len(), 6);
+            events
+                .chunks_exact(3)
+                .map(|pair| {
+                    let on = pair[0].note().unwrap();
+                    assert!(matches!(on.payload, AudioNoteInputPayload::On(_)));
+                    assert_eq!(on.sample_offset, 0);
+                    let pressure = pair[1].note().unwrap();
+                    assert!(matches!(
+                        pressure.payload,
+                        AudioNoteInputPayload::Pressure(_)
+                    ));
+                    assert_eq!(pressure, AudioNoteEvent { payload: pressure.payload, ..on });
+                    let tuning = pair[2].note().unwrap();
+                    assert_eq!(
+                        tuning,
+                        AudioNoteEvent {
+                            payload: AudioNoteInputPayload::Tuning(
+                                -12.0 * pressure.payload.value()
+                            ),
+                            ..on
+                        }
+                    );
+                    (pressure.payload.value().to_bits(), on.native_note_id)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        state
+            .prepare_block(
+                &score,
+                0,
+                origin,
+                request(cutoff),
+                cutoff,
+                Some(sample_loop),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let first = paired(&state.inputs);
+        assert_eq!(
+            first.keys().copied().collect::<Vec<_>>(),
+            [0.25_f64.to_bits(), 0.5_f64.to_bits()]
+        );
+
+        let seam = cutoff + loop_frames;
+        state
+            .prepare_block(
+                &score,
+                0,
+                origin,
+                request(seam),
+                seam,
+                Some(sample_loop),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let (off, new_notes) = state.inputs.split_at(2);
+        assert!(off
+            .iter()
+            .all(|event| matches!(event.note().unwrap().payload, AudioNoteInputPayload::Off(_))));
+        for previous_id in first.values() {
+            assert!(off.iter().any(|event| event.note().unwrap().native_note_id == *previous_id));
+        }
+        let second = paired(new_notes);
+        for (pressure, id) in second {
+            assert!(!first.values().any(|previous| *previous == id));
+            assert!(first.contains_key(&pressure));
+        }
+    }
+
+    #[test]
     fn partial_priming_public_call_capacity_refuses_without_assigning_ids() {
         let origin = operation();
-        let mut state = state(origin, 1);
+        let state = state(origin, 1);
         let score = score(origin, &[(3, 20), (6, 21)]);
         let before = state.ledger.usage().unwrap();
         assert!(matches!(
@@ -1318,7 +2297,7 @@ mod tests {
     #[test]
     fn partial_priming_and_public_window_are_distinct_native_calls() {
         let origin = operation();
-        let mut state = state(origin, 1);
+        let state = state(origin, 1);
         let score = score(origin, &[(2, 20), (3, 21)]);
         let before = state.ledger.usage().unwrap();
         assert_eq!(state.preflight(&score, 0, origin, 0, 7, 3, 4), Ok(()));
@@ -1349,9 +2328,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let on = state.inputs[0];
-        assert_eq!(on.kind, AudioNoteEventKind::On);
-        assert_eq!(on.velocity.to_bits(), (-0.0f64).to_bits());
+        let on = state.inputs[0].note().unwrap();
+        assert_eq!(on.payload.edge_kind().unwrap(), AudioNoteEventKind::On);
+        assert_eq!(on.payload.value().to_bits(), (-0.0f64).to_bits());
         assert_eq!(on.sample_offset, 0);
         assert_eq!(state.ledger.usage().unwrap().next_native_id, 1);
         assert_eq!(state.preflight(&score, 0, origin, 1, 1, 0, 4), Ok(()));
@@ -1367,8 +2346,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let off = state.inputs[0];
-        assert_eq!(off.kind, AudioNoteEventKind::Off);
+        let off = state.inputs[0].note().unwrap();
+        assert_eq!(off.payload.edge_kind().unwrap(), AudioNoteEventKind::Off);
         assert_eq!(
             (off.native_note_id, off.port_index, off.channel, off.key),
             (on.native_note_id, on.port_index, on.channel, on.key)
@@ -1398,8 +2377,8 @@ mod tests {
             .unwrap();
         assert_eq!(state.inputs.len(), 2);
         assert_eq!(
-            state.inputs[0].native_note_id,
-            state.inputs[1].native_note_id
+            state.inputs[0].note().unwrap().native_note_id,
+            state.inputs[1].note().unwrap().native_note_id
         );
         assert_eq!(state.ledger.usage().unwrap().active_voices, 1);
     }
@@ -1409,7 +2388,7 @@ mod tests {
         let origin = operation();
         let make = |pairs: &[(i64, i64)]| {
             let mut contract = contract(2);
-            contract.completion = crate::AudioNoteCompletionPolicy::SuccessfulOffBlock;
+            contract.ports[0].completion = crate::AudioNoteCompletionPolicy::SuccessfulOffBlock;
             contract.limits.output_ends = 0;
             contract.limits.live_voices = 0;
             contract.limits.retained_records = 1;
@@ -1417,7 +2396,7 @@ mod tests {
             state.ledger.commit_confirmed_cold_entry(origin, 0).unwrap();
             let old = score(origin, pairs);
             let mut targets = old.targets().to_vec();
-            targets[0].completion = contract.completion;
+            targets[0].completion = contract.ports[0].completion;
             targets[0].limits = contract.limits;
             (
                 state,
@@ -1425,14 +2404,13 @@ mod tests {
             )
         };
         let pairs = (0..1100).map(|n| (n * 2, n * 2 + 1)).collect::<Vec<_>>();
-        let (mut state, score) = make(&pairs);
+        let (state, score) = make(&pairs);
         let before = state.ledger.usage().unwrap();
         assert_eq!(state.preflight(&score, 0, origin, 0, 2200, 2199, 2), Ok(()));
         assert_eq!(state.ledger.usage().unwrap(), before);
         assert!(state.inputs.is_empty());
-        assert!(state.ons.is_empty());
         // Partial priming [0,3) ends its own call before public [3,7).
-        let (mut state, score) = make(&[(0, 2), (3, 6)]);
+        let (state, score) = make(&[(0, 2), (3, 6)]);
         assert_eq!(state.preflight(&score, 0, origin, 0, 7, 3, 4), Ok(()));
         assert_eq!(
             state.preflight(&score, 0, origin, 0, 7, 0, 7),
@@ -1465,14 +2443,14 @@ mod tests {
     fn successful_off_preflight_refuses_adversarial_cached_identity_and_channel() {
         let origin = operation();
         let mut contract = contract(4);
-        contract.completion = crate::AudioNoteCompletionPolicy::SuccessfulOffBlock;
+        contract.ports[0].completion = crate::AudioNoteCompletionPolicy::SuccessfulOffBlock;
         contract.limits.output_ends = 0;
         contract.limits.live_voices = 0;
         let mut state = HostedNoteState::prepare(&contract).unwrap().unwrap();
         state.ledger.commit_confirmed_cold_entry(origin, 0).unwrap();
         let source = score(origin, &[(0, 1), (2, 3)]);
         let mut targets = source.targets().to_vec();
-        targets[0].completion = contract.completion;
+        targets[0].completion = contract.ports[0].completion;
         targets[0].limits = contract.limits;
         let mut events = source.events().to_vec();
         let first_id = events[0].note_id;
@@ -1537,6 +2515,8 @@ mod tests {
                 pcm: &mut pcm,
                 auxiliary_buses: &[],
                 auxiliary_pcm: &[],
+                tail: &mut None,
+                generated: None,
                 notes: Some(NoteBlockIo {
                     inputs: &state.inputs,
                     ends: &mut state.ends,

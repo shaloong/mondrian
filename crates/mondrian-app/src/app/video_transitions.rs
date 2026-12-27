@@ -8,7 +8,6 @@ use crate::app::AppMessage;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
 };
 
 use mondrian_core::{
@@ -16,11 +15,14 @@ use mondrian_core::{
     TimelineTimeRange, VideoTransitionId,
 };
 use mondrian_editor_state::AuthoringSessionId;
-use mondrian_timeline::{clip::Clip, VideoTransition};
+use mondrian_timeline::{clip::Clip, VideoTransition, VideoTransitionType};
 use parking_lot::Mutex;
 
-use super::product_action::VideoTransitionHandlePolicy;
+use super::product_action::{VideoTransitionCreateRegisteredPayload, VideoTransitionHandlePolicy};
 use super::AppState;
+
+mod parameters;
+pub(super) use parameters::editable_transition;
 
 /// Result of one committed visual-Transition edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,21 +102,21 @@ impl VideoTransitionHandleDiagnosticsCache {
 }
 
 impl AppState {
-    /// Revalidate only Transitions affected by a retime when their current
+    /// Capture source facts for Transitions affected by a cut or retime when their current
     /// external source extents are resolvable.
     ///
     /// Unresolved media remains recoverable author intent. A resolved but
     /// insufficient handle range rejects the author transaction.
-    pub(crate) fn resolved_retimed_transition_source_extents(
+    pub(crate) fn resolved_transition_source_extents_for_clips(
         &self,
         sequence: &mondrian_timeline::sequence::Sequence,
-        retimed_clip_ids: &[ClipId],
+        changed_clip_ids: &[ClipId],
     ) -> mondrian_core::Result<HashMap<ClipId, Option<TimelineTimeRange>>> {
-        let retimed = retimed_clip_ids.iter().copied().collect::<HashSet<_>>();
+        let changed = changed_clip_ids.iter().copied().collect::<HashSet<_>>();
         let mut extents = HashMap::new();
         for transition in sequence.video_transitions.iter().filter(|transition| {
             transition.is_enabled
-                && (retimed.contains(&transition.left) || retimed.contains(&transition.right))
+                && (changed.contains(&transition.left) || changed.contains(&transition.right))
         }) {
             let (_, _, left, right) =
                 transition_endpoints(sequence, transition.left, transition.right)?;
@@ -131,15 +133,15 @@ impl AppState {
     }
 }
 
-pub(super) fn validate_retimed_transition_handles_with_extents(
+pub(super) fn validate_transition_handles_with_extents(
     sequence: &mondrian_timeline::sequence::Sequence,
-    retimed_clip_ids: &[ClipId],
+    changed_clip_ids: &[ClipId],
     source_extents: &HashMap<ClipId, Option<TimelineTimeRange>>,
 ) -> mondrian_core::Result<()> {
-    let retimed = retimed_clip_ids.iter().copied().collect::<HashSet<_>>();
+    let changed = changed_clip_ids.iter().copied().collect::<HashSet<_>>();
     for transition in sequence.video_transitions.iter().filter(|transition| {
         transition.is_enabled
-            && (retimed.contains(&transition.left) || retimed.contains(&transition.right))
+            && (changed.contains(&transition.left) || changed.contains(&transition.right))
     }) {
         let (_, _, left, right) =
             transition_endpoints(sequence, transition.left, transition.right)?;
@@ -150,9 +152,9 @@ pub(super) fn validate_retimed_transition_handles_with_extents(
         };
         if !handles_satisfy(transition, left, right, *left_extent, *right_extent)? {
             return Err(MondrianError::WorkflowStepFailed {
-                step_id: "clip_retime_transition_handles".to_owned(),
+                step_id: "clip_edit_transition_handles".to_owned(),
                 reason: format!(
-                    "retime would exceed the resolved source handles of Transition {}",
+                    "edit would exceed the resolved source handles of Transition {}",
                     transition.id
                 ),
             });
@@ -195,7 +197,33 @@ impl AppState {
                 .video_transitions
                 .iter()
                 .any(|transition| transition.left == left_id && transition.right == right_id)
-            && default_cross_dissolve_range(left, right, sequence.settings.frame_rate).is_ok()
+            && default_video_transition_range(left, right, sequence.settings.frame_rate).is_ok()
+    }
+
+    /// Observe registry metadata and author geometry only. Native processing and
+    /// external source-handle resolution remain outside product availability.
+    pub(super) fn registered_video_transition_creation_available(
+        &self,
+        payload: &VideoTransitionCreateRegisteredPayload,
+    ) -> bool {
+        let Some(sequence) = self.active_sequence() else {
+            return false;
+        };
+        let Ok((_, locked, left, right)) =
+            transition_endpoints(sequence, payload.left_clip_id, payload.right_clip_id)
+        else {
+            return false;
+        };
+        !locked
+            && !sequence
+                .video_transitions
+                .iter()
+                .any(|transition| transition.left == left.id && transition.right == right.id)
+            && VideoTransition::cross_dissolve(left.id, right.id, payload.requested_range)
+                .source_demand(left, right)
+                .is_ok()
+            && mondrian_effects::effect_definition_by_key(&payload.definition_key)
+                .is_some_and(|definition| definition.supports_video_transition_evaluation())
     }
 
     /// Lightweight exact-range admission for product surfaces.
@@ -387,12 +415,20 @@ impl AppState {
         right_id: ClipId,
         handle_policy: VideoTransitionHandlePolicy,
     ) -> mondrian_core::Result<VideoTransitionEditOutcome> {
-        let requested_range = {
-            let sequence = self.active_sequence().ok_or_else(no_active_sequence)?;
-            let (_, _, left, right) = transition_endpoints(sequence, left_id, right_id)?;
-            default_cross_dissolve_range(left, right, sequence.settings.frame_rate)?
-        };
+        let requested_range = self.default_video_transition_creation_range(left_id, right_id)?;
         self.create_cross_dissolve(left_id, right_id, requested_range, handle_policy)
+    }
+
+    /// Query the shared product default against the owning Sequence clock and
+    /// ordered edit. UI projections never derive a second range/time policy.
+    pub(crate) fn default_video_transition_creation_range(
+        &self,
+        left_id: ClipId,
+        right_id: ClipId,
+    ) -> mondrian_core::Result<TimelineTimeRange> {
+        let sequence = self.active_sequence().ok_or_else(no_active_sequence)?;
+        let (_, _, left, right) = transition_endpoints(sequence, left_id, right_id)?;
+        default_video_transition_range(left, right, sequence.settings.frame_rate)
     }
 
     /// Create one Cross Dissolve between an ordered adjacent Clip pair.
@@ -406,10 +442,60 @@ impl AppState {
         requested_range: TimelineTimeRange,
         handle_policy: VideoTransitionHandlePolicy,
     ) -> mondrian_core::Result<VideoTransitionEditOutcome> {
+        self.create_video_transition(
+            VideoTransition::cross_dissolve(left_id, right_id, requested_range),
+            handle_policy,
+            "创建交叉溶解",
+        )
+    }
+
+    pub(super) fn create_registered_video_transition(
+        &mut self,
+        payload: VideoTransitionCreateRegisteredPayload,
+    ) -> mondrian_core::Result<VideoTransitionEditOutcome> {
+        let sequence = self.active_sequence().ok_or_else(no_active_sequence)?;
+        let geometry = super::animation_state::effect_project_geometry(
+            &sequence.settings,
+            "video_transition_create_registered",
+        )?;
+        let author = mondrian_effects::instantiate_video_transition_definition(
+            &payload.definition_key,
+            Some(geometry),
+        )
+        .map_err(|error| MondrianError::WorkflowStepFailed {
+            step_id: "video_transition_create_registered".to_owned(),
+            reason: error.to_string(),
+        })?;
+        self.create_video_transition(
+            VideoTransition {
+                id: VideoTransitionId::new(),
+                left: payload.left_clip_id,
+                right: payload.right_clip_id,
+                sequence_range: payload.requested_range,
+                transition_type: VideoTransitionType::External {
+                    definition_id: payload.definition_key,
+                },
+                properties: author.properties,
+                params: author.params,
+                is_enabled: true,
+            },
+            payload.handle_policy,
+            "创建注册转场",
+        )
+    }
+
+    /// Every Transition kind shares source-handle admission, author validation,
+    /// commit/rollback and the existing history boundary.
+    fn create_video_transition(
+        &mut self,
+        mut transition: VideoTransition,
+        handle_policy: VideoTransitionHandlePolicy,
+        description: &str,
+    ) -> mondrian_core::Result<VideoTransitionEditOutcome> {
         let (applied_range, was_shortened) = {
             let sequence = self.active_sequence().ok_or_else(no_active_sequence)?;
             let (track_id, track_locked, left, right) =
-                transition_endpoints(sequence, left_id, right_id)?;
+                transition_endpoints(sequence, transition.left, transition.right)?;
             if track_locked {
                 return Err(MondrianError::TrackLocked { track_id: track_id.to_string() });
             }
@@ -418,21 +504,21 @@ impl AppState {
             admit_transition_range(
                 left,
                 right,
-                requested_range,
+                transition.sequence_range,
                 left_extent,
                 right_extent,
                 handle_policy,
             )?
         };
-        let transition = VideoTransition::cross_dissolve(left_id, right_id, applied_range);
+        transition.sequence_range = applied_range;
         let transition_id = transition.id;
-        let _sequence_id = self.commit_active_sequence_edit("创建交叉溶解", |sequence| {
+        let _sequence_id = self.commit_active_sequence_edit(description, |sequence| {
             sequence.video_transitions.push(transition);
             sequence.validate_author_identities()?;
             Ok(sequence.id)
         })?;
         if was_shortened {
-            self.set_status_hint(AppMessage::new("status-cross-dissolve-shortened"), false);
+            self.set_status_hint(AppMessage::new("status-transition-shortened"), false);
         }
         Ok(VideoTransitionEditOutcome { transition_id, changed: true })
     }
@@ -572,36 +658,40 @@ impl AppState {
                 if video.total_frames == Some(1) {
                     return Ok(None);
                 }
-                let Some(duration) = video.duration.filter(|duration| !duration.is_zero()) else {
+                let duration = if let Some(exact) =
+                    video.exact_duration.filter(|duration| *duration > TimelineTime::ZERO)
+                {
+                    exact
+                } else if let Some(measured) = video.duration.filter(|duration| !duration.is_zero())
+                {
+                    TimelineTime::from_duration(measured)?
+                } else {
                     return Err(MondrianError::WorkflowStepFailed {
                         step_id: "video_transition_source_extent".to_owned(),
                         reason: format!("Transition video-stream duration is unknown: {asset_id}"),
                     });
                 };
-                Ok(Some(TimelineTimeRange::new(
-                    TimelineTime::ZERO,
-                    timeline_time_from_duration(duration)?,
-                )?))
+                Ok(Some(TimelineTimeRange::new(TimelineTime::ZERO, duration)?))
             }
         }
     }
 }
 
-fn default_cross_dissolve_range(
+fn default_video_transition_range(
     left: &Clip,
     right: &Clip,
     frame_rate: Rational,
 ) -> mondrian_core::Result<TimelineTimeRange> {
     if frame_rate.num <= 0 || frame_rate.den <= 0 {
         return Err(MondrianError::WorkflowStepFailed {
-            step_id: "default_cross_dissolve_range".to_owned(),
+            step_id: "default_video_transition_range".to_owned(),
             reason: "Sequence frame rate must be positive".to_owned(),
         });
     }
     let rounded_frames_per_second =
         frame_rate.num.checked_add(frame_rate.den / 2).ok_or_else(|| {
             MondrianError::WorkflowStepFailed {
-                step_id: "default_cross_dissolve_range".to_owned(),
+                step_id: "default_video_transition_range".to_owned(),
                 reason: "Sequence frame rate exceeds the default-duration range".to_owned(),
             }
         })? / frame_rate.den;
@@ -616,16 +706,16 @@ fn default_cross_dissolve_range(
     let cut = left.end_position()?;
     if right.position != cut {
         return Err(MondrianError::WorkflowStepFailed {
-            step_id: "default_cross_dissolve_range".to_owned(),
-            reason: "Cross Dissolve endpoints do not share one exact edit".to_owned(),
+            step_id: "default_video_transition_range".to_owned(),
+            reason: "Transition endpoints do not share one exact edit".to_owned(),
         });
     }
     let start = cut.checked_sub(outgoing)?.max(left.position);
     let end = cut.checked_add(incoming)?.min(right.end_position()?);
     if end <= start {
         return Err(MondrianError::WorkflowStepFailed {
-            step_id: "default_cross_dissolve_range".to_owned(),
-            reason: "adjacent Clips cannot contain a non-empty Cross Dissolve".to_owned(),
+            step_id: "default_video_transition_range".to_owned(),
+            reason: "adjacent Clips cannot contain a non-empty Transition".to_owned(),
         });
     }
     TimelineTimeRange::new(start, end.checked_sub(start)?).map_err(Into::into)
@@ -789,15 +879,6 @@ fn intersect_ranges(
     )?))
 }
 
-fn timeline_time_from_duration(duration: Duration) -> mondrian_core::Result<TimelineTime> {
-    let nanos = duration.as_nanos();
-    let numerator = i64::try_from(nanos).map_err(|_| MondrianError::WorkflowStepFailed {
-        step_id: "video_transition_source_extent".to_owned(),
-        reason: "source duration exceeds exact Timeline Time range".to_owned(),
-    })?;
-    Ok(TimelineTime::new(numerator, 1_000_000_000)?)
-}
-
 fn no_active_sequence() -> MondrianError {
     MondrianError::WorkflowStepFailed {
         step_id: "video_transition_authoring".to_owned(),
@@ -811,6 +892,13 @@ fn transition_not_found(id: VideoTransitionId) -> MondrianError {
         reason: format!("video Transition does not exist: {id}"),
     }
 }
+
+#[cfg(test)]
+mod curve_tests;
+#[cfg(test)]
+mod parameter_tests;
+#[cfg(test)]
+mod registered_tests;
 
 #[cfg(test)]
 mod tests {
@@ -828,7 +916,7 @@ mod tests {
         let right = Clip::new(AssetId::new(), tt(50), tt(50)).expect("right");
 
         let range =
-            default_cross_dissolve_range(&left, &right, Rational::FPS_25).expect("default range");
+            default_video_transition_range(&left, &right, Rational::FPS_25).expect("default range");
 
         assert_eq!(
             range,
@@ -842,7 +930,7 @@ mod tests {
         let right = Clip::new(AssetId::new(), tt(5), tt(3)).expect("right");
 
         let range =
-            default_cross_dissolve_range(&left, &right, Rational::FPS_25).expect("default range");
+            default_video_transition_range(&left, &right, Rational::FPS_25).expect("default range");
 
         assert_eq!(
             range,

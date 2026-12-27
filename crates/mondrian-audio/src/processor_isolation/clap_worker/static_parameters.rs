@@ -24,7 +24,7 @@ impl ClapWorker {
             || self.configuration_phase.blocked_request().is_some()
             || self.configuration_phase.ready_token().is_some()
             || !self.author_source_status().closed_empty()
-            || self.output_events.has_refusals()
+            || self.output_events.has_scalar_output_refusals()
             || self
                 .instance
                 .access_shared_handler(|host| host.services.wrong_thread.load(Ordering::Acquire))
@@ -47,7 +47,8 @@ impl ClapWorker {
             return Ok(Some(refusal));
         }
         // Prepare every event in the original prepared lane order, with no
-        // growth of the already admitted B*L parameter/ordinal owners.
+        // growth of the already admitted parameter/ordinal owners. Preparation
+        // reserves at least one slot per lane independently of the PCM quantum.
         if !prepare_input(&mut self.input_events, &self.parameter_lanes, values) {
             return Ok(Some(Refusal::ConfigurationPending));
         }
@@ -63,7 +64,7 @@ impl ClapWorker {
             || self.shared.restart_cohort() != cohort
             || self.shared.parameter_source.snapshot() != source
             || !self.author_source_status().closed_empty()
-            || self.output_events.has_refusals()
+            || self.output_events.has_scalar_output_refusals()
             || self
                 .instance
                 .access_shared_handler(|host| host.services.wrong_thread.load(Ordering::Acquire))
@@ -95,7 +96,7 @@ impl ClapWorker {
             || self.shared.restart_cohort() != cohort
             || after.incomplete != 0
             || after.publishing_output
-            || self.output_events.has_refusals()
+            || self.output_events.has_scalar_output_refusals()
             || self
                 .instance
                 .access_shared_handler(|host| host.services.wrong_thread.load(Ordering::Acquire))
@@ -116,7 +117,7 @@ impl ClapWorker {
             || self.shared.restart_cohort() != cohort
             || after.incomplete != 0
             || after.publishing_output
-            || self.output_events.has_refusals()
+            || self.output_events.has_scalar_output_refusals()
             || self
                 .instance
                 .access_shared_handler(|host| host.services.wrong_thread.load(Ordering::Acquire))
@@ -136,9 +137,11 @@ impl ClapWorker {
         values: &[(u32, u64)],
     ) -> Result<Option<Refusal>, AudioProcessorHostError> {
         for (index, (lane, _)) in values.iter().enumerate() {
-            if self.parameter_lanes.get(*lane as usize).is_none_or(|(id, _, _, _)| {
-                !self.parameter_signatures.iter().any(|signature| signature.id() == id.get())
-            }) || values[..index].iter().any(|(previous, _)| previous == lane)
+            if self.parameter_lanes.get(*lane as usize).is_none_or(
+                |ClapParameterLane { id, .. }| {
+                    !self.parameter_signatures.iter().any(|signature| signature.id() == id.get())
+                },
+            ) || values[..index].iter().any(|(previous, _)| previous == lane)
             {
                 return Err(invalid(
                     "CLAP static parameter processing lane is not admitted",
@@ -158,7 +161,7 @@ impl ClapWorker {
                 return Err(invalid("CLAP static parameter processing metadata changed"));
             }
             for &(lane, bits) in values {
-                if self.parameter_lanes[lane as usize].0.get() == signature.id()
+                if self.parameter_lanes[lane as usize].id.get() == signature.id()
                     && !selected_value_is_supported(
                         info.flags,
                         info.min_value,
@@ -188,11 +191,11 @@ fn selected_value_is_supported(flags: ParamInfoFlags, min: f64, max: f64, value:
 
 fn prepare_input(
     input: &mut ClapInputEvents,
-    lanes: &[(ClapId, f64, f64, bool)],
+    lanes: &[ClapParameterLane],
     values: &[(u32, u64)],
 ) -> bool {
     input.clear();
-    for (lane, (id, _, _, _)) in lanes.iter().enumerate() {
+    for (lane, ClapParameterLane { id, .. }) in lanes.iter().enumerate() {
         let Some((_, bits)) = values.iter().find(|(selected, _)| *selected as usize == lane) else {
             continue;
         };
@@ -253,9 +256,9 @@ mod tests {
     fn static_input_uses_native_mapping_prepared_order_and_refuses_actual_capacity_without_growth()
     {
         let lanes = [
-            (ClapId::new(900), 0.0, 1.0, false),
-            (ClapId::new(77), 0.0, 1.0, false),
-            (ClapId::new(0), 0.0, 1.0, false),
+            ClapParameterLane::unmodulated(ClapId::new(900), 0.0, 1.0, false),
+            ClapParameterLane::unmodulated(ClapId::new(77), 0.0, 1.0, false),
+            ClapParameterLane::unmodulated(ClapId::new(0), 0.0, 1.0, false),
         ];
         let selected = [(2, 0.75_f64.to_bits()), (0, (-0.0_f64).to_bits())];
         let mut input = ClapInputEvents::try_with_note_capacity(2, 0).unwrap();

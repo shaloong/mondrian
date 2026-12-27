@@ -1,6 +1,7 @@
 //! Stopped, real COM-backed observation controls. No DLL, DSP or whole-service peak claim.
 use super::*;
 use crate::audio::{AudioBusObservationError as Stage, AudioBusQueryFrame, AudioBusRole};
+use crate::internal::sdk_enum_i32;
 use vst3::Class;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,7 @@ impl IComponentTrait for Component {
         self.original.setIoMode(mode)
     }
     unsafe fn getBusCount(&self, media: i32, direction: i32) -> i32 {
-        if media != kAudio as i32 {
+        if media != sdk_enum_i32(kAudio) {
             return self.original.getBusCount(media, direction);
         }
         let mut p = self.probe.lock().unwrap();
@@ -66,7 +67,7 @@ impl IComponentTrait for Component {
         index: i32,
         info: *mut BusInfo,
     ) -> tresult {
-        if media != kAudio as i32 {
+        if media != sdk_enum_i32(kAudio) {
             return self.original.getBusInfo(media, direction, index, info);
         }
         let (fail, role) = {
@@ -182,21 +183,23 @@ pub(super) fn query_order(plugin: &mut PluginImpl) {
     assert_eq!(
         calls,
         [
-            Call::Count(kInput as i32, 2),
-            Call::Info(kInput as i32, 0),
-            Call::Info(kInput as i32, 1),
-            Call::Count(kOutput as i32, 1),
-            Call::Info(kOutput as i32, 0),
-            Call::Count(kInput as i32, 2),
-            Call::Arrangement(kInput as i32, 0),
-            Call::Arrangement(kInput as i32, 1),
-            Call::Count(kOutput as i32, 1),
-            Call::Arrangement(kOutput as i32, 0),
+            Call::Count(sdk_enum_i32(kInput), 2),
+            Call::Info(sdk_enum_i32(kInput), 0),
+            Call::Info(sdk_enum_i32(kInput), 1),
+            Call::Count(sdk_enum_i32(kOutput), 1),
+            Call::Info(sdk_enum_i32(kOutput), 0),
+            Call::Count(sdk_enum_i32(kInput), 2),
+            Call::Arrangement(sdk_enum_i32(kInput), 0),
+            Call::Arrangement(sdk_enum_i32(kInput), 1),
+            Call::Count(sdk_enum_i32(kOutput), 1),
+            Call::Arrangement(sdk_enum_i32(kOutput), 0),
         ]
     );
     probe.lock().unwrap().reset([2, 1, 2, 1]);
     let mut frame = AudioBusQueryFrame::default();
-    let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+    let observed = plugin
+        .observe_audio_buses_bounded(&mut frame, None)
+        .unwrap();
     for (facts, owned) in [
         (observed.native_inputs, &native.inputs),
         (observed.native_outputs, &native.outputs),
@@ -223,7 +226,9 @@ pub(super) fn query_order(plugin: &mut PluginImpl) {
         p.arrangement_result = kResultOk;
         p.arrangement = value;
         drop(p);
-        let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+        let observed = plugin
+            .observe_audio_buses_bounded(&mut frame, None)
+            .unwrap();
         assert!(observed
             .input_arrangements
             .iter()
@@ -242,7 +247,7 @@ fn owned_arrangements(plugin: &PluginImpl) -> Result<crate::audio::BusArrangemen
 }
 
 fn arrangement_failure_detail(direction: i32, index: i32, status: tresult) -> String {
-    let direction = if direction == kInput as i32 {
+    let direction = if direction == sdk_enum_i32(kInput) {
         "input"
     } else {
         "output"
@@ -254,24 +259,24 @@ pub(super) fn arrangement_status(plugin: &mut PluginImpl) {
     let probe = attach(plugin, [2; 4]);
     let mut frame = AudioBusQueryFrame::default();
     let full_calls = [
-        Call::Count(kInput as i32, 2),
-        Call::Info(kInput as i32, 0),
-        Call::Info(kInput as i32, 1),
-        Call::Count(kOutput as i32, 2),
-        Call::Info(kOutput as i32, 0),
-        Call::Info(kOutput as i32, 1),
-        Call::Count(kInput as i32, 2),
-        Call::Arrangement(kInput as i32, 0),
-        Call::Arrangement(kInput as i32, 1),
-        Call::Count(kOutput as i32, 2),
-        Call::Arrangement(kOutput as i32, 0),
-        Call::Arrangement(kOutput as i32, 1),
+        Call::Count(sdk_enum_i32(kInput), 2),
+        Call::Info(sdk_enum_i32(kInput), 0),
+        Call::Info(sdk_enum_i32(kInput), 1),
+        Call::Count(sdk_enum_i32(kOutput), 2),
+        Call::Info(sdk_enum_i32(kOutput), 0),
+        Call::Info(sdk_enum_i32(kOutput), 1),
+        Call::Count(sdk_enum_i32(kInput), 2),
+        Call::Arrangement(sdk_enum_i32(kInput), 0),
+        Call::Arrangement(sdk_enum_i32(kInput), 1),
+        Call::Count(sdk_enum_i32(kOutput), 2),
+        Call::Arrangement(sdk_enum_i32(kOutput), 0),
+        Call::Arrangement(sdk_enum_i32(kOutput), 1),
     ];
     // No-bounds and bounded owning APIs must agree with the fixed-frame borrow.
     for bounded in [false, true] {
         plugin.processing_resource_bounds =
             bounded.then(|| crate::audio::ProcessingResourceBounds::new(2, 2, 8, 4).unwrap());
-        for direction in [kInput as i32, kOutput as i32] {
+        for direction in [sdk_enum_i32(kInput), sdk_enum_i32(kOutput)] {
             for index in [0, 1] {
                 let stop = full_calls
                     .iter()
@@ -292,7 +297,7 @@ pub(super) fn arrangement_status(plugin: &mut PluginImpl) {
                             // Legal native roles may already fail a host's shape;
                             // the complete SDK census must succeed before that
                             // separate domain comparison can consume these facts.
-                            p.role = Some(BusTypes_::kAux as i32);
+                            p.role = Some(sdk_enum_i32(BusTypes_::kAux));
                         };
                         let expected = arrangement_failure_detail(direction, index, status);
                         configure();
@@ -305,7 +310,7 @@ pub(super) fn arrangement_status(plugin: &mut PluginImpl) {
                         assert_eq!(detail, expected);
                         assert_eq!(probe.lock().unwrap().calls, expected_calls);
                         configure();
-                        match plugin.observe_audio_buses_bounded(&mut frame) {
+                        match plugin.observe_audio_buses_bounded(&mut frame, None) {
                             Err(Stage::Arrangements(Error::InterfaceError(detail))) => {
                                 assert_eq!(detail, expected);
                             }
@@ -322,7 +327,9 @@ pub(super) fn arrangement_status(plugin: &mut PluginImpl) {
                             p.fail_arrangement = None;
                             p.arrangement = Some(0);
                         }
-                        let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+                        let observed = plugin
+                            .observe_audio_buses_bounded(&mut frame, None)
+                            .unwrap();
                         assert_eq!(observed.input_arrangements.len(), 2);
                         assert_eq!(observed.output_arrangements.len(), 2);
                         assert!(observed
@@ -347,7 +354,9 @@ pub(super) fn arrangement_status(plugin: &mut PluginImpl) {
 pub(super) fn bounds(plugin: &mut PluginImpl) {
     let probe = attach(plugin, [32; 4]);
     let mut frame = AudioBusQueryFrame::default();
-    let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+    let observed = plugin
+        .observe_audio_buses_bounded(&mut frame, None)
+        .unwrap();
     assert_eq!(
         (
             observed.native_inputs.len(),
@@ -365,7 +374,7 @@ pub(super) fn bounds(plugin: &mut PluginImpl) {
             let mut counts = [1; 4];
             counts[position] = bad;
             probe.lock().unwrap().reset(counts);
-            let result = plugin.observe_audio_buses_bounded(&mut frame);
+            let result = plugin.observe_audio_buses_bounded(&mut frame, None);
             if position < 2 {
                 assert_metadata_error(result);
             } else {
@@ -377,9 +386,9 @@ pub(super) fn bounds(plugin: &mut PluginImpl) {
                 p.calls.last(),
                 Some(&Call::Count(
                     if position % 2 == 0 {
-                        kInput as i32
+                        sdk_enum_i32(kInput)
                     } else {
-                        kOutput as i32
+                        sdk_enum_i32(kOutput)
                     },
                     bad
                 ))
@@ -397,7 +406,7 @@ pub(super) fn bounds(plugin: &mut PluginImpl) {
         };
         buses.push(unsafe { std::mem::zeroed() });
         probe.lock().unwrap().reset([1; 4]);
-        let result = plugin.observe_audio_buses_bounded(&mut frame);
+        let result = plugin.observe_audio_buses_bounded(&mut frame, None);
         let data = plugin.process_data.as_mut().unwrap();
         if input {
             data.input_bus_buffers.pop();
@@ -411,7 +420,9 @@ pub(super) fn bounds(plugin: &mut PluginImpl) {
     let old_inputs = std::mem::take(&mut data.input_bus_buffers);
     let old_outputs = std::mem::take(&mut data.output_bus_buffers);
     probe.lock().unwrap().reset([0; 4]);
-    let empty = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+    let empty = plugin
+        .observe_audio_buses_bounded(&mut frame, None)
+        .unwrap();
     assert!(
         empty.native_inputs.is_empty()
             && empty.native_outputs.is_empty()
@@ -425,7 +436,9 @@ pub(super) fn bounds(plugin: &mut PluginImpl) {
     data.output_bus_buffers = old_outputs;
     assert_eq!(probe.lock().unwrap().count_index, 4);
     probe.lock().unwrap().reset([1, 1, 2, 0]);
-    let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+    let observed = plugin
+        .observe_audio_buses_bounded(&mut frame, None)
+        .unwrap();
     assert_eq!(
         (
             observed.native_inputs.len(),
@@ -447,18 +460,18 @@ pub(super) fn errors_and_cached_facts(plugin: &mut PluginImpl) {
     let mut frame = AudioBusQueryFrame::default();
     {
         let mut p = probe.lock().unwrap();
-        p.role = Some(BusTypes_::kAux as i32); // legal native role, wrong host main shape
-        p.fail_info = Some((kOutput as i32, 0));
+        p.role = Some(sdk_enum_i32(BusTypes_::kAux)); // legal native role, wrong host main shape
+        p.fail_info = Some((sdk_enum_i32(kOutput), 0));
     }
     let old = plugin.native_audio_bus_info().unwrap_err().to_string();
     probe.lock().unwrap().reset([1; 4]);
-    let Err(Stage::Metadata(error)) = plugin.observe_audio_buses_bounded(&mut frame) else {
+    let Err(Stage::Metadata(error)) = plugin.observe_audio_buses_bounded(&mut frame, None) else {
         panic!("later native Info error must precede host shape comparison")
     };
     assert_eq!(error.to_string(), old);
     assert_eq!(
         probe.lock().unwrap().calls.last(),
-        Some(&Call::Info(kOutput as i32, 0))
+        Some(&Call::Info(sdk_enum_i32(kOutput), 0))
     );
     {
         let mut p = probe.lock().unwrap();
@@ -466,7 +479,7 @@ pub(super) fn errors_and_cached_facts(plugin: &mut PluginImpl) {
         p.fail_info = None;
     }
     let data = plugin.process_data.take();
-    let result = plugin.observe_audio_buses_bounded(&mut frame);
+    let result = plugin.observe_audio_buses_bounded(&mut frame, None);
     plugin.process_data = data;
     assert!(matches!(result, Err(Stage::Layout(_))));
     assert_eq!(probe.lock().unwrap().count_index, 2);
@@ -475,7 +488,7 @@ pub(super) fn errors_and_cached_facts(plugin: &mut PluginImpl) {
         p.reset([1, 1, 33, 1]);
     }
     assert!(matches!(
-        plugin.observe_audio_buses_bounded(&mut frame),
+        plugin.observe_audio_buses_bounded(&mut frame, None),
         Err(Stage::Arrangements(_))
     ));
     assert_eq!(probe.lock().unwrap().count_index, 3);
@@ -486,14 +499,16 @@ pub(super) fn errors_and_cached_facts(plugin: &mut PluginImpl) {
         p.reset([1; 4]);
         p.role = Some(99);
     }
-    assert_metadata_error(plugin.observe_audio_buses_bounded(&mut frame));
+    assert_metadata_error(plugin.observe_audio_buses_bounded(&mut frame, None));
     assert_eq!(probe.lock().unwrap().count_index, 1);
     probe.lock().unwrap().role = None;
     probe.lock().unwrap().reset([1; 4]);
     let old_channels = plugin.process_data.as_mut().unwrap().input_bus_buffers[0].numChannels;
     plugin.process_data.as_mut().unwrap().input_bus_buffers[0].numChannels = -1;
     let old_ack = std::mem::take(&mut plugin.bus_activation.audio_inputs);
-    let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+    let observed = plugin
+        .observe_audio_buses_bounded(&mut frame, None)
+        .unwrap();
     assert_eq!(observed.native_inputs[0].role, AudioBusRole::Main);
     assert_eq!(
         observed.layout_inputs,
@@ -512,7 +527,7 @@ pub(super) fn owner_and_allocations(plugin: &mut PluginImpl) {
     let probe = attach(plugin, [1; 4]);
     let mut frame = AudioBusQueryFrame::default();
     plugin.is_processing = true;
-    let processing = plugin.observe_audio_buses_bounded(&mut frame);
+    let processing = plugin.observe_audio_buses_bounded(&mut frame, None);
     plugin.is_processing = false;
     assert_metadata_error(processing);
     assert!(probe.lock().unwrap().calls.is_empty());
@@ -520,7 +535,7 @@ pub(super) fn owner_and_allocations(plugin: &mut PluginImpl) {
     plugin.control_thread = std::thread::spawn(|| std::thread::current().id())
         .join()
         .unwrap();
-    let foreign = plugin.observe_audio_buses_bounded(&mut frame);
+    let foreign = plugin.observe_audio_buses_bounded(&mut frame, None);
     plugin.control_thread = owner;
     assert_metadata_error(foreign);
     assert!(probe.lock().unwrap().calls.is_empty());
@@ -528,7 +543,9 @@ pub(super) fn owner_and_allocations(plugin: &mut PluginImpl) {
         probe.lock().unwrap().reset([1, 1, fresh_inputs, 1]);
         let (extents, operations) =
             super::super::data_exchange::measure_host_allocator_operations_for_test(|| {
-                let observed = plugin.observe_audio_buses_bounded(&mut frame).unwrap();
+                let observed = plugin
+                    .observe_audio_buses_bounded(&mut frame, None)
+                    .unwrap();
                 (
                     observed.native_inputs.len(),
                     observed.input_arrangements.len(),

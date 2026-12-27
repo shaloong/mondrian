@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mondrian panel verification</title>
+<template id="panel">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <style>
+    :root { color-scheme:dark; font:14px system-ui }
+    main { display:grid; grid-template-columns:1fr 1fr; gap:8px }
+    button { min-height:32px; font:inherit }
+    @media (max-width:300px) { main { grid-template-columns: 1fr } }
+  </style>
+  <main><output>Scale 100%</output><button>Half size</button></main>
+  <script>
+    const button = document.querySelector("button");
+    const output = document.querySelector("output");
+    const send = data => parent.postMessage(data, "*");
+    const sameRow = () => output.getBoundingClientRect().top === button.getBoundingClientRect().top;
+    button.onclick = () => send({kind:"invoke", command:"smaller"});
+    addEventListener("message", event => {
+      if (event.source !== parent || event.data !== "narrow") return;
+      const check = () => {
+        if (innerWidth > 300) return setTimeout(check, 20);
+        send({kind:"layout", narrow:!sameRow() && button.offsetWidth > 0});
+        send({kind:"invoke", command:"unexpected"});
+        button.click();
+        button.click();
+      };
+      check();
+    });
+    addEventListener("load", async () => {
+      let isolated = false, storageDenied = false, blocked = false;
+      try { void parent.document; } catch (e) { isolated = e.name === "SecurityError"; }
+      try { void localStorage.length; } catch (e) { storageDenied = e.name === "SecurityError"; }
+      try { await fetch("data:text/plain,probe"); } catch { blocked = true; }
+      send({kind:"ready", isolated, storageDenied, blocked, wide:sameRow() && innerWidth > 300});
+    });
+  </script>
+</template>
+<iframe title="Transform" width="460" height="120" sandbox="allow-scripts"></iframe>
+<script>
+  const frame = document.querySelector("iframe");
+  const results = {};
+  let active = true;
+  let attempts = 0;
+  addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || event.origin !== "null") return;
+    const data = event.data;
+    if (data.kind === "ready") {
+      for (const key of ["wide","isolated","blocked","storageDenied"]) results[key] = data[key] === true;
+      frame.width = "220";
+      frame.contentWindow.postMessage("narrow","*");
+    } else if (data.kind === "layout") {
+      results.narrow = data.narrow === true;
+    } else if (data.kind === "invoke") {
+      const accepted = active && data.command === "smaller";
+      if (accepted) active = false;
+      results[["unknownDenied","accepted","replayDenied"][attempts]] = attempts === 1 ? accepted : !accepted;
+      if (++attempts === 3) {
+        frame.remove();
+        fetch(location.pathname, {method:"POST", body:JSON.stringify(results)});
+      }
+    }
+  });
+  frame.srcdoc = document.getElementById("panel").innerHTML;
+</script>

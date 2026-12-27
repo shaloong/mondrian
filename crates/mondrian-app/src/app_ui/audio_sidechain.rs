@@ -71,18 +71,16 @@ pub(crate) fn retained_routes(
                 }),
                 Err(error) => Some(error.to_string()),
             };
+            let source_label = source_label(sequence, &route.source, localizer);
+            let label = format!("{source_label} → {}", route.bus_key);
             SidechainRouteModel {
                 scalar_target: None,
                 route_id: route.id,
                 source: route.source.clone(),
-                source_label: source_label(sequence, &route.source, localizer),
+                source_label,
                 rewire_options: Vec::new(),
                 bus_key: route.bus_key.clone(),
-                label: format!(
-                    "{} → {}",
-                    source_label(sequence, &route.source, localizer),
-                    route.bus_key
-                ),
+                label,
                 enabled: route.enabled,
                 static_gain: route.gain_automation.is_none().then_some(route.gain_db),
                 automation_key_count: route
@@ -108,7 +106,7 @@ pub(crate) fn input_options(
     sequence: &Sequence,
     binding: crate::app::product_action::AudioProcessorInputBinding,
     inputs: &mondrian_audio::AudioProcessorAuxiliaryInputContract,
-    input_names: &[mondrian_audio::AudioProcessorInputName],
+    input_names: &[mondrian_audio::AudioProcessorPortName],
     admission: Option<&AudioRouteCandidateInspection>,
     localizer: &Localizer,
 ) -> Vec<SidechainInputModel> {
@@ -212,15 +210,13 @@ pub(crate) fn rewire_action(option: &SidechainRewireOption) -> Action {
 
 pub(crate) fn bind_retained_input_names(
     routes: &mut [SidechainRouteModel],
-    sequence: &Sequence,
     inputs: &mondrian_audio::AudioProcessorAuxiliaryInputContract,
-    names: &[mondrian_audio::AudioProcessorInputName],
-    localizer: &Localizer,
+    names: &[mondrian_audio::AudioProcessorPortName],
 ) {
     for route in routes {
         route.label = format!(
             "{} → {}",
-            source_label(sequence, &route.source, localizer),
+            route.source_label,
             input_label(&route.bus_key, inputs, names)
         );
     }
@@ -229,7 +225,7 @@ pub(crate) fn bind_retained_input_names(
 fn input_label(
     key: &str,
     inputs: &mondrian_audio::AudioProcessorAuxiliaryInputContract,
-    names: &[mondrian_audio::AudioProcessorInputName],
+    names: &[mondrian_audio::AudioProcessorPortName],
 ) -> String {
     let label_for = |key: &str| {
         names
@@ -253,14 +249,23 @@ fn input_label(
     }
 }
 
+pub(super) fn processor_output_label(
+    source: &AudioRouteSource,
+    name: Option<&str>,
+) -> Option<String> {
+    let AudioRouteSource::ProcessorOutput { processor_id, port } = source else {
+        return None;
+    };
+    let label = name.unwrap_or(match port {
+        mondrian_timeline::AudioProcessorOutputPort::Main => "Main",
+        mondrian_timeline::AudioProcessorOutputPort::Auxiliary { bus_key } => bus_key,
+    });
+    Some(format!("{processor_id} · {label}"))
+}
+
 fn source_label(sequence: &Sequence, source: &AudioRouteSource, localizer: &Localizer) -> String {
-    if let AudioRouteSource::ProcessorOutput { processor_id, port } = source {
-        return match port {
-            mondrian_timeline::AudioProcessorOutputPort::Main => format!("{processor_id} · Main"),
-            mondrian_timeline::AudioProcessorOutputPort::Auxiliary { bus_key } => {
-                format!("{processor_id} · {bus_key}")
-            }
-        };
+    if let Some(label) = processor_output_label(source, None) {
+        return label;
     }
     let (name, port, is_bus) = match source {
         AudioRouteSource::Track { track_id, port } => (
@@ -743,7 +748,7 @@ mod tests {
         };
         let mut names = keys[..2]
             .iter()
-            .map(|key| mondrian_audio::AudioProcessorInputName {
+            .map(|key| mondrian_audio::AudioProcessorPortName {
                 bus_key: (*key).into(),
                 name: "压缩探测 🙂".into(),
             })
@@ -765,7 +770,7 @@ mod tests {
                     mondrian_core::TimelineTime::ZERO,
                 ),
             );
-            bind_retained_input_names(&mut models, &sequence, &contract, &names, &localizer);
+            bind_retained_input_names(&mut models, &contract, &names);
             assert!(models[0].label.ends_with("压缩探测 🙂 (detector.11)"));
             assert!(models[1].label.ends_with("压缩探测 🙂 (detector.7)"));
             assert!(models[2].label.ends_with("nameless"));

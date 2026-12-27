@@ -7,6 +7,10 @@
 
 use vst3::Steinberg::Vst::ParameterInfo;
 
+/// Native visibility bit used by stored and live controller metadata.
+pub const PARAMETER_FLAG_HIDDEN: u32 =
+    vst3::Steinberg::Vst::ParameterInfo_::ParameterFlags_::kIsHidden as u32;
+
 /// One reusable inline SDK output slot; no plugin-sized allocation is involved.
 pub struct ControllerParameterQueryFrame {
     pub(crate) info: ParameterInfo,
@@ -144,9 +148,7 @@ impl<'a> ControllerParameterPresentationRef<'a> {
     }
     /// Actual VST3 visibility flag, with no CLAP flag interpretation.
     pub fn hidden(self) -> bool {
-        self.frame.parameter.info.flags
-            & vst3::Steinberg::Vst::ParameterInfo_::ParameterFlags_::kIsHidden
-            != 0
+        self.parameter().flags() & PARAMETER_FLAG_HIDDEN != 0
     }
     /// Successful getParamStringByValue output, without lossy text conversion.
     /// The consumer must validate bounded UTF-16 and its own text/storage limits.

@@ -11,8 +11,10 @@ use super::headless_viewer_gpu::{
     HeadlessViewerGpuError, HeadlessViewerGpuExecution, HeadlessViewerGpuOutput,
 };
 use super::playback::FramePresentationCompletion;
+#[cfg(any(test, feature = "validation"))]
+use super::playback_preview::observe_stopped_preroll_successor;
 use super::playback_preview::{
-    observe_playback_video_preroll, observe_playback_video_preroll_with_presentation_readiness,
+    observe_playback_video_preroll, observe_playback_video_preroll_with_successor,
     pump_playback_preview, PlaybackPreviewAdapter,
 };
 use super::preview_execution::{PreviewGpuFrameState, PreviewOutputKey};
@@ -175,7 +177,7 @@ pub(crate) fn present_headless_preview_candidate_at(
 ) -> anyhow::Result<HeadlessPreviewCandidate> {
     apply_headless_gpu_resource_facts(preview, state, gpu)?;
     let observation_started = Instant::now();
-    let observed_frame = state.current_frame();
+    let observed_frame = state.viewer_frame();
     let candidate = present_headless_preview_candidate_inner(
         preview,
         state,
@@ -564,7 +566,9 @@ fn present_headless_preview_candidate_inner(
                 completed_presentation,
             })
         }
-        PreviewGpuFrameState::Prepared => Ok(HeadlessPreviewCandidate::Loading),
+        PreviewGpuFrameState::Prepared | PreviewGpuFrameState::PreparedRaster(_) => {
+            Ok(HeadlessPreviewCandidate::Loading)
+        }
         PreviewGpuFrameState::Transparent(candidate) => {
             let presentation = state.finalize_frame_presentation(
                 candidate.presentation_ticket(),
@@ -620,6 +624,7 @@ pub(crate) fn apply_headless_gpu_resource_facts(
     state: &AppState,
     gpu: &mut HeadlessViewerGpuAdapter,
 ) -> anyhow::Result<()> {
+    preview.set_effect_frontier_device(gpu.effect_frontier_device());
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let decision = state.observe_viewer_gpu_device_local_bytes(gpu.device_local_memory_bytes());
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -668,9 +673,16 @@ pub(crate) fn prepare_headless_preview_successor(
         .unwrap_or_else(|| preview.gpu_preview_frame(request));
     let candidate_elapsed = successor_started.elapsed();
     match candidate {
-        PreviewGpuFrameState::Prepared => {
+        PreviewGpuFrameState::PreparedRaster(intent) if intent != playback_intent => {
+            anyhow::bail!("mismatched raster successor")
+        }
+        PreviewGpuFrameState::Prepared | PreviewGpuFrameState::PreparedRaster(_) => {
             if publish_preroll_readiness {
-                observe_playback_video_preroll_with_presentation_readiness(state, preview, true);
+                observe_playback_video_preroll_with_successor(
+                    state,
+                    preview,
+                    mondrian_playback::VideoPrerollSuccessor::Ready,
+                );
             }
             Ok(Some(playback_intent))
         }
@@ -717,14 +729,22 @@ pub(crate) fn prepare_headless_preview_successor(
                 );
             }
             if publish_preroll_readiness {
-                observe_playback_video_preroll_with_presentation_readiness(state, preview, true);
+                observe_playback_video_preroll_with_successor(
+                    state,
+                    preview,
+                    mondrian_playback::VideoPrerollSuccessor::Ready,
+                );
             }
             Ok(Some(playback_intent))
         }
         PreviewGpuFrameState::Current(_)
         | PreviewGpuFrameState::Transparent(_)
-        | PreviewGpuFrameState::Loading
-        | PreviewGpuFrameState::Unavailable(_) => Ok(None),
+        | PreviewGpuFrameState::Loading => Ok(None),
+        PreviewGpuFrameState::Unavailable(reason) => {
+            // This reports the end of a wait, never a ready video horizon.
+            observe_stopped_preroll_successor(state, preview, &reason);
+            Ok(None)
+        }
     }
 }
 
@@ -814,6 +834,7 @@ fn maintain_headless_preview_lookahead(
                     cold_activation_prepared = true;
                 }
                 PreviewGpuFrameState::Prepared
+                | PreviewGpuFrameState::PreparedRaster(_)
                 | PreviewGpuFrameState::Current(_)
                 | PreviewGpuFrameState::Transparent(_) => {
                     cold_activation_prepared = true;
@@ -858,6 +879,7 @@ fn maintain_headless_preview_lookahead(
             }
             PreviewGpuFrameState::Loading | PreviewGpuFrameState::Unavailable(_) => {}
             PreviewGpuFrameState::Prepared
+            | PreviewGpuFrameState::PreparedRaster(_)
             | PreviewGpuFrameState::Current(_)
             | PreviewGpuFrameState::Transparent(_) => {
                 unreachable!("semantically prepared Headless lookahead was handled before staging")
@@ -876,6 +898,7 @@ fn headless_lookahead_candidate_is_semantically_prepared(candidate: &PreviewGpuF
     matches!(
         candidate,
         PreviewGpuFrameState::Prepared
+            | PreviewGpuFrameState::PreparedRaster(_)
             | PreviewGpuFrameState::Current(_)
             | PreviewGpuFrameState::Transparent(_)
     )
@@ -963,7 +986,7 @@ pub(crate) fn drive_headless_gpu_submission(
                     .filter(|key| headless_gpu_output_is_exact_current(preview, gpu, key));
                 let exact_intent = gpu.matches_consumer_intent(
                     submission_id,
-                    state.current_frame(),
+                    state.viewer_frame(),
                     state.pending_playback_frame_demand_identity(),
                 );
                 let candidate = if output_key.filter(|_| exact_intent).is_some() {
@@ -1108,7 +1131,7 @@ pub(crate) fn drive_headless_gpu_submission(
                         && completed.frame.presentation_ticket().is_none(),
                     "prepared Headless successor retained incompatible publication authority"
                 );
-                if completed.frame.frame == state.current_frame()
+                if completed.frame.frame == state.viewer_frame()
                     && state.pending_playback_frame_demand_identity().is_none()
                     && headless_gpu_output_is_exact_current(
                         preview,
@@ -1159,7 +1182,7 @@ pub(crate) fn drive_headless_gpu_submission(
                             preview,
                             gpu,
                             &completed.frame.output_key,
-                        ) && completed.frame.frame == state.current_frame()
+                        ) && completed.frame.frame == state.viewer_frame()
                             && state.pending_playback_frame_demand_identity().is_none_or(
                                 |pending| {
                                     completed
@@ -1256,8 +1279,10 @@ pub(crate) fn drive_headless_gpu_submission(
                             );
                         },
                     )?;
-                    observe_playback_video_preroll_with_presentation_readiness(
-                        state, preview, true,
+                    observe_playback_video_preroll_with_successor(
+                        state,
+                        preview,
+                        mondrian_playback::VideoPrerollSuccessor::Ready,
                     );
                     Ok(Some(HeadlessPreviewCandidate::CompletedGpu {
                         execution: Box::new(completed.execution),

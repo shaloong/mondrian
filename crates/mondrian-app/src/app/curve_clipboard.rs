@@ -12,7 +12,7 @@ pub(crate) enum CurveClipboardError {
     ParameterMissing,
     #[error("Focused curve parameter does not admit animation")]
     NotAnimated,
-    #[error("Capture requires a complete unique nonempty stable key selection")]
+    #[error("Capture requires a unique nonempty stable key selection in the focused channel")]
     InvalidSelection,
     #[error("Focused curve requires compatible single-parameter keyframe clipboard content")]
     IncompatibleClipboard,
@@ -42,44 +42,165 @@ impl CurveClipboardError {
     }
 }
 
+fn curve_selection_is_valid(
+    property: &mondrian_core::AnimatedProperty,
+    channel_index: Option<usize>,
+    ids: &[KeyframeId],
+) -> bool {
+    if let Some(index) = channel_index {
+        let Some(channel) = property.channel(index) else {
+            return false;
+        };
+        let identities: HashSet<_> = ids.iter().copied().collect();
+        !ids.is_empty()
+            && identities.len() == ids.len()
+            && channel.keyframes().iter().filter(|key| identities.contains(&key.id)).count()
+                == ids.len()
+    } else {
+        property.capture_complete_keyframes(ids).is_ok()
+    }
+}
+
+fn clipboard_fits_curve(
+    clipboard: &AnimationClipboard,
+    property: &mondrian_core::AnimatedProperty,
+    channel_index: Option<usize>,
+) -> bool {
+    let Some(first) = clipboard.entries.first() else {
+        return false;
+    };
+    clipboard.entries.iter().all(|entry| {
+        entry.property == first.property
+            && entry.source_channel_count == property.channel_count()
+            && channel_index.is_none_or(|index| {
+                entry.channel_keyframes.iter().any(|member| member.channel_index == index)
+            })
+    })
+}
+
 impl AppState {
-    fn focused_curve_clipboard_selection(
+    fn focused_curve_owner_is_current(&self, owner: AnimationOwner) -> bool {
+        match owner {
+            AnimationOwner::Clip(id) => {
+                self.primary_selected_clip().is_some_and(|selection| selection.clip_id == id)
+            }
+            AnimationOwner::VideoTransition(id) => self
+                .selected_video_transition()
+                .is_some_and(|selection| selection.transition_id == id),
+        }
+    }
+
+    fn curve_owner_is_editable(&self, owner: AnimationOwner) -> bool {
+        match owner {
+            AnimationOwner::Clip(id) => self
+                .active_sequence()
+                .and_then(|sequence| sequence.clip_track_location(id))
+                .is_some_and(|location| !location.is_locked),
+            AnimationOwner::VideoTransition(id) => self.video_transition_edit_available(id),
+        }
+    }
+
+    fn curve_clipboard_time(
         &self,
-        payload: &ClipCurveClipboardPayload,
-    ) -> mondrian_core::Result<SelectedClipRef> {
-        self.primary_selected_clip()
-            .filter(|selection| selection.clip_id == payload.clip_id)
-            .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())
+        owner: AnimationOwner,
+    ) -> mondrian_core::Result<(TimelineTime, Option<mondrian_core::TimelineTimeRange>)> {
+        let time = self
+            .current_timeline_time()?
+            .ok_or_else(|| CurveClipboardError::MissingPlayhead.into_core())?;
+        match owner {
+            AnimationOwner::Clip(id) => {
+                let clip = self
+                    .active_sequence()
+                    .and_then(|sequence| sequence.find_clip(id))
+                    .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())?;
+                Ok((
+                    clip.clamped_visual_author_time(time)?,
+                    Some(mondrian_core::TimelineTimeRange::new(
+                        clip.clip_time_in,
+                        clip.clip_time_out()?.checked_sub(clip.clip_time_in)?,
+                    )?),
+                ))
+            }
+            AnimationOwner::VideoTransition(_) => Ok((time, None)),
+        }
+    }
+
+    fn mutate_curve_owner_properties(
+        &mut self,
+        owner: AnimationOwner,
+        mutations: Vec<PropertyMutation>,
+        description: &str,
+    ) -> mondrian_core::Result<()> {
+        match owner {
+            AnimationOwner::Clip(_) => {
+                let selection = self
+                    .primary_selected_clip()
+                    .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())?;
+                self.mutate_clip_properties(selection, mutations, description)?;
+                Ok(())
+            }
+            AnimationOwner::VideoTransition(id) => {
+                super::video_transitions::editable_transition(self, id)?;
+                self.commit_active_sequence_edit(description, |sequence| {
+                    let transition = sequence
+                        .video_transitions
+                        .iter_mut()
+                        .find(|transition| transition.id == id)
+                        .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())?;
+                    for mutation in mutations {
+                        transition.properties.apply_mutation(mutation)?;
+                    }
+                    Ok(())
+                })
+            }
+        }
     }
 
     pub(super) fn curve_clipboard_available(&self, payload: &ClipCurveClipboardPayload) -> bool {
-        let Ok(selection) = self.focused_curve_clipboard_selection(payload) else {
-            return false;
-        };
-        let Some(clip) = self.clip_snapshot(selection) else {
-            return false;
-        };
-        let Ok(properties) = clip.property_bag() else {
-            return false;
-        };
-        let Some((_, property)) = properties.property_by_address(&payload.parameter) else {
-            return false;
-        };
-        if !property.descriptor.schema.is_animatable {
+        self.visual_curve_clipboard_available(
+            AnimationOwner::Clip(payload.clip_id),
+            &payload.parameter,
+            payload.channel_index,
+            &payload.operation,
+        )
+    }
+
+    pub(super) fn visual_curve_clipboard_available(
+        &self,
+        owner: AnimationOwner,
+        parameter: &AnimationParameterAddress,
+        channel_index: Option<usize>,
+        operation: &CurveClipboardOperation,
+    ) -> bool {
+        if !self.focused_curve_owner_is_current(owner) {
             return false;
         }
-        match &payload.operation {
+        let Some(sequence) = self.active_sequence() else {
+            return false;
+        };
+        let Some(properties) = super::animation_state::animation_owner_properties(sequence, owner)
+        else {
+            return false;
+        };
+        let Some((_, property)) = properties.property_by_address(parameter) else {
+            return false;
+        };
+        if !property.descriptor.schema.is_animatable
+            || channel_index.is_some_and(|index| property.numeric_curve_contract(index).is_none())
+        {
+            return false;
+        }
+        match operation {
             CurveClipboardOperation::Copy { keyframe_ids } => {
-                property.capture_complete_keyframes(keyframe_ids).is_ok()
+                curve_selection_is_valid(property, channel_index, keyframe_ids)
             }
             CurveClipboardOperation::Cut { keyframe_ids } => {
-                self.active_sequence()
-                    .and_then(|sequence| sequence.clip_track_location(payload.clip_id))
-                    .is_some_and(|location| !location.is_locked)
-                    && property.capture_complete_keyframes(keyframe_ids).is_ok()
+                self.curve_owner_is_editable(owner)
+                    && curve_selection_is_valid(property, channel_index, keyframe_ids)
             }
             CurveClipboardOperation::Paste {} => {
-                self.can_paste_from_app_clipboard() && self.has_animation_clipboard()
+                self.curve_owner_is_editable(owner)
+                    && matches!(&self.clipboard, Some(AppClipboard::AnimationKeyframes(clipboard)) if clipboard_fits_curve(clipboard, property, channel_index))
             }
         }
     }
@@ -88,58 +209,71 @@ impl AppState {
         &mut self,
         payload: ClipCurveClipboardPayload,
     ) -> mondrian_core::Result<()> {
-        let selection = self.focused_curve_clipboard_selection(&payload)?;
-        let clip = self
-            .clip_snapshot(selection)
-            .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())?;
-        let properties = clip.property_bag()?;
+        self.dispatch_visual_curve_clipboard(
+            AnimationOwner::Clip(payload.clip_id),
+            payload.parameter,
+            payload.channel_index,
+            payload.operation,
+        )
+    }
+
+    pub(super) fn dispatch_visual_curve_clipboard(
+        &mut self,
+        owner: AnimationOwner,
+        parameter: AnimationParameterAddress,
+        channel_index: Option<usize>,
+        operation: CurveClipboardOperation,
+    ) -> mondrian_core::Result<()> {
+        if !self.focused_curve_owner_is_current(owner) {
+            return Err(CurveClipboardError::OwnerChanged.into_core());
+        }
+        let properties = super::animation_state::animation_owner_properties(
+            self.active_sequence()
+                .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())?,
+            owner,
+        )
+        .ok_or_else(|| CurveClipboardError::OwnerChanged.into_core())?
+        .into_owned();
         let (path, property) = properties
-            .property_by_address(&payload.parameter)
+            .property_by_address(&parameter)
             .ok_or_else(|| CurveClipboardError::ParameterMissing.into_core())?;
-        if !property.descriptor.schema.is_animatable {
+        if !property.descriptor.schema.is_animatable
+            || channel_index.is_some_and(|index| property.numeric_curve_contract(index).is_none())
+        {
             return Err(CurveClipboardError::NotAnimated.into_core());
         }
-        let cut = matches!(&payload.operation, CurveClipboardOperation::Cut { .. });
-        match payload.operation {
+        let cut = matches!(&operation, CurveClipboardOperation::Cut { .. });
+        match operation {
             CurveClipboardOperation::Copy { keyframe_ids }
             | CurveClipboardOperation::Cut { keyframe_ids } => {
-                if keyframe_ids.is_empty()
-                    || keyframe_ids.iter().copied().collect::<HashSet<_>>().len()
-                        != keyframe_ids.len()
-                {
+                if !curve_selection_is_valid(property, channel_index, &keyframe_ids) {
                     return Err(CurveClipboardError::InvalidSelection.into_core());
                 }
                 let selected = keyframe_ids
                     .iter()
                     .copied()
                     .map(|keyframe_id| AnimationKeyframeSelection {
-                        property: AnimationPropertySelection {
-                            clip_id: payload.clip_id,
-                            property: payload.parameter.clone(),
-                        },
+                        property: AnimationPropertySelection { owner, property: parameter.clone() },
                         keyframe_id,
                     })
                     .collect();
                 let clipboard = Self::prepare_animation_keyframes(&properties, selected)?
                     .ok_or_else(|| CurveClipboardError::InvalidSelection.into_core())?;
                 if cut {
-                    let time = self
-                        .current_timeline_time()?
-                        .ok_or_else(|| CurveClipboardError::MissingPlayhead.into_core())?;
-                    let retain_time = clip.clamped_visual_author_time(time)?;
-                    self.mutate_clip_property(
-                        selection,
-                        PropertyMutation::RemoveKeyframes {
+                    let (retain_time, _) = self.curve_clipboard_time(owner)?;
+                    self.mutate_curve_owner_properties(
+                        owner,
+                        vec![PropertyMutation::RemoveKeyframeGroups {
                             path: path.to_owned(),
                             keyframe_ids: keyframe_ids.clone(),
                             retain_time,
-                        },
+                        }],
                         "Cut curve keyframes",
                     )?;
                     let removed: HashSet<_> = keyframe_ids.into_iter().collect();
                     self.animation_selection.selected_keyframes.retain(|key| {
-                        key.property.clip_id != payload.clip_id
-                            || key.property.property != payload.parameter
+                        key.property.owner != owner
+                            || key.property.property != parameter
                             || !removed.contains(&key.keyframe_id)
                     });
                 }
@@ -149,44 +283,42 @@ impl AppState {
                 let Some(AppClipboard::AnimationKeyframes(clipboard)) = &self.clipboard else {
                     return Err(CurveClipboardError::IncompatibleClipboard.into_core());
                 };
-                let Some(first) = clipboard.entries.first() else {
+                if clipboard.entries.is_empty() {
                     return Err(CurveClipboardError::EmptyClipboard.into_core());
-                };
-                if clipboard.entries.iter().any(|entry| entry.property != first.property) {
+                }
+                if !clipboard_fits_curve(clipboard, property, channel_index) {
                     return Err(CurveClipboardError::IncompatibleClipboard.into_core());
                 }
-                let time = self
-                    .current_timeline_time()?
-                    .ok_or_else(|| CurveClipboardError::MissingPlayhead.into_core())?;
-                let destination = clip.clamped_visual_author_time(time)?;
-                let end = clip.clip_time_out()?;
+                let (destination, bounds) = self.curve_clipboard_time(owner)?;
                 let mut groups = Vec::with_capacity(clipboard.entries.len());
                 let mut selected = Vec::with_capacity(clipboard.entries.len());
                 for entry in &clipboard.entries {
                     let id = KeyframeId::new();
                     let time = destination.checked_add(entry.relative_time)?;
-                    if time < clip.clip_time_in || time > end {
+                    if let Some(bounds) = bounds
+                        && (time < bounds.start || time > bounds.end()?)
+                    {
                         return Err(CurveClipboardError::OutOfBounds.into_core());
                     }
                     let mut keys = entry.channel_keyframes.clone();
                     for key in &mut keys {
-                        key.id = id;
-                        key.time = time;
+                        key.keyframe.id = id;
+                        key.keyframe.time = time;
                     }
                     selected.push(AnimationKeyframeSelection {
-                        property: AnimationPropertySelection {
-                            clip_id: payload.clip_id,
-                            property: payload.parameter.clone(),
-                        },
+                        property: AnimationPropertySelection { owner, property: parameter.clone() },
                         keyframe_id: id,
                     });
                     groups.push(keys);
                 }
-                let mutations = vec![PropertyMutation::PasteCompleteKeyframes {
-                    path: path.to_owned(),
-                    keyframes: groups,
-                }];
-                self.mutate_clip_properties(selection, mutations, "Paste curve keyframes")?;
+                self.mutate_curve_owner_properties(
+                    owner,
+                    vec![PropertyMutation::PasteKeyframeGroups {
+                        path: path.to_owned(),
+                        keyframes: groups,
+                    }],
+                    "Paste curve keyframes",
+                )?;
                 self.set_animation_keyframe_selection(selected);
             }
         }
@@ -199,6 +331,88 @@ mod tests {
     use super::*;
     use crate::app::AppMessage;
     use crate::app_ui::localization::{AppUiLocale, Localizer};
+
+    #[test]
+    fn focused_vector_curve_clipboard_preserves_independent_channel_membership() {
+        use crate::app::product_action::{ClipProductAction, ProductAction};
+        use mondrian_core::automation::{AnimationChannelValue, PropertyHost};
+        use mondrian_timeline::clip::Transform2D;
+        let (mut state, mut request) = clipboard_fixture();
+        let clip = state
+            .active_sequence_mut_uncommitted()
+            .unwrap()
+            .find_clip_mut(request.clip_id)
+            .unwrap();
+        let source_time = TimelineTime::new(1, 2).unwrap();
+        let destination = TimelineTime::ZERO;
+        let x_origin = Keyframe::linear(source_time, AnimationChannelValue::Number(3.0));
+        let y_origin = Keyframe::linear(source_time, AnimationChannelValue::Number(7.125));
+        let x_destination = Keyframe::linear(destination, AnimationChannelValue::Number(19.0));
+        let (x_id, y_id, destination_id) = (x_origin.id, y_origin.id, x_destination.id);
+        for (channel_index, keyframe) in [(0, x_origin), (1, y_origin.clone()), (0, x_destination)]
+        {
+            clip.apply_property_mutation(PropertyMutation::SetChannelKeyframe {
+                path: Transform2D::POSITION_PATH.into(),
+                channel_index,
+                keyframe,
+            })
+            .unwrap();
+        }
+        request.parameter = clip
+            .intrinsic_parameter_bag()
+            .address_for_path(Transform2D::POSITION_PATH)
+            .unwrap();
+        request.channel_index = Some(1);
+        request.operation = CurveClipboardOperation::Cut { keyframe_ids: vec![y_id] };
+        let action = |payload| {
+            ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(payload)))
+                .into_external_action()
+        };
+        assert!(state.curve_clipboard_available(&request));
+        let before_cut = state.active_sequence().unwrap().clone();
+        state.dispatch_action(action(request.clone())).unwrap();
+        let cut = state.active_sequence().unwrap().clone();
+        let bag = cut.find_clip(request.clip_id).unwrap().intrinsic_parameter_bag();
+        let property = bag.property(Transform2D::POSITION_PATH).unwrap();
+        assert_eq!(
+            property.channel(0).unwrap().keyframe_at(source_time).unwrap().id,
+            x_id
+        );
+        assert!(property.channel(1).unwrap().keyframe_at(source_time).is_none());
+        let retained_clipboard = state.clipboard.clone();
+        request.channel_index = Some(0);
+        request.operation = CurveClipboardOperation::Paste {};
+        assert!(!state.curve_clipboard_available(&request));
+        assert!(state.dispatch_action(action(request.clone())).is_err());
+        assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&cut));
+        assert_clipboard_unchanged(&retained_clipboard, &state.clipboard);
+
+        request.channel_index = Some(1);
+        assert!(state.curve_clipboard_available(&request));
+        state.dispatch_action(action(request.clone())).unwrap();
+        let bag = state
+            .active_sequence()
+            .unwrap()
+            .find_clip(request.clip_id)
+            .unwrap()
+            .intrinsic_parameter_bag();
+        let property = bag.property(Transform2D::POSITION_PATH).unwrap();
+        assert_eq!(
+            property.channel(0).unwrap().keyframe_at(destination).unwrap().id,
+            destination_id
+        );
+        assert_eq!(
+            property.channel(0).unwrap().keyframe_at(source_time).unwrap().id,
+            x_id
+        );
+        let pasted = property.channel(1).unwrap().keyframe_at(destination).unwrap();
+        assert_ne!(pasted.id, y_id);
+        assert_eq!(pasted.value, y_origin.value);
+        assert!(state.undo_timeline().unwrap());
+        assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&cut));
+        assert!(state.undo_timeline().unwrap());
+        assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&before_cut));
+    }
 
     #[test]
     fn focused_curve_clipboard_preserves_raw_channel_number_bits() {
@@ -257,7 +471,7 @@ mod tests {
             .find_clip(request.clip_id)
             .expect("pasted clip")
             .intrinsic_parameter_bag();
-        let value = pasted
+        let value = &pasted
             .property(mondrian_timeline::clip::Transform2D::OPACITY_PATH)
             .expect("pasted property")
             .channel(0)
@@ -558,7 +772,7 @@ mod tests {
         let rotation = bag.property(Transform2D::ROTATION_PATH).expect("rotation");
         let other = AnimationKeyframeSelection {
             property: AnimationPropertySelection {
-                clip_id: request.clip_id,
+                owner: crate::app::AnimationOwner::Clip(request.clip_id),
                 property: rotation.address(),
             },
             keyframe_id: rotation.channel(0).expect("channel").keyframes()[0].id,
@@ -567,7 +781,7 @@ mod tests {
             .iter()
             .map(|id| AnimationKeyframeSelection {
                 property: AnimationPropertySelection {
-                    clip_id: request.clip_id,
+                    owner: crate::app::AnimationOwner::Clip(request.clip_id),
                     property: request.parameter.clone(),
                 },
                 keyframe_id: *id,
@@ -616,7 +830,7 @@ mod tests {
                 entry.channel_keyframes,
                 bag.property(Transform2D::OPACITY_PATH)
                     .expect("source")
-                    .capture_complete_keyframes(&[*id])
+                    .capture_keyframe_groups(&[*id])
                     .expect("raw source")
                     .remove(0)
             );
@@ -690,6 +904,7 @@ mod tests {
         (
             state,
             ClipCurveClipboardPayload {
+                channel_index: None,
                 clip_id,
                 parameter,
                 operation: CurveClipboardOperation::Copy { keyframe_ids: ids },
@@ -711,6 +926,7 @@ mod tests {
                             (
                                 entry.property.clone(),
                                 entry.relative_time,
+                                entry.source_channel_count,
                                 entry.channel_keyframes.clone(),
                             )
                         })
@@ -802,7 +1018,7 @@ mod tests {
                         .iter()
                         .map(|id| AnimationKeyframeSelection {
                             property: AnimationPropertySelection {
-                                clip_id: request.clip_id,
+                                owner: crate::app::AnimationOwner::Clip(request.clip_id),
                                 property: request.parameter.clone(),
                             },
                             keyframe_id: *id,
@@ -810,7 +1026,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     selected.push(AnimationKeyframeSelection {
                         property: AnimationPropertySelection {
-                            clip_id: request.clip_id,
+                            owner: crate::app::AnimationOwner::Clip(request.clip_id),
                             property: rotation.address(),
                         },
                         keyframe_id: rotation.channels()[0].keyframes()[0].id,

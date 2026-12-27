@@ -22,7 +22,10 @@ This diagram is conceptual; exact Cargo dependencies may be narrower. New depend
 
 ## UI to Domain
 
-Widgets dispatch `Action`. App action handlers mutate `AppState` and domain models. Menus and shortcuts present commands; they do not own business logic.
+Widgets dispatch `Action`. App handlers route Project mutations through the
+editor-state Authoring Session, which validates and commits transactions before
+publishing notifications. App handlers also own transient product state and side
+effects. Menus and shortcuts present commands; they do not own business logic.
 
 ## Platform
 

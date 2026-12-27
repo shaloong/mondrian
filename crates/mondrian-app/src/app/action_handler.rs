@@ -29,12 +29,12 @@ use crate::app::AppMessage;
 #[cfg(test)]
 use crate::app::SelectedClipRef;
 use crate::app::{AppClipboardKind, AppState, ClipOverlapMode, ClipSelectionMode};
-use mondrian_assets::AssetKind;
+use mondrian_assets::{AssetKind, AssetRecord};
 use mondrian_core::automation::PropertyHost;
 #[cfg(test)]
 use mondrian_core::automation::{PropertyMutation, PropertyValue};
 use mondrian_core::events::AppEvent;
-use mondrian_core::types::{ClipId, EffectId, FramePosition};
+use mondrian_core::types::{AssetId, ClipId, EffectId, FramePosition};
 use mondrian_core::{FrameRounding, MondrianError, Result, TimelineTime};
 use mondrian_export::queue::ExportCancelOutcome;
 #[cfg(test)]
@@ -43,6 +43,7 @@ use mondrian_timeline::audio::AudioComponentSource;
 use mondrian_timeline::clip::Transform2D;
 use mondrian_timeline::clip::{Clip, TrimEdge};
 use std::path::PathBuf;
+#[cfg(test)]
 use std::time::Duration;
 
 enum AssetLibrarySubject {
@@ -73,6 +74,9 @@ impl AppState {
             });
         }
 
+        if self.cancel_native_viewer_parameter_gesture()? && matches!(action, Action::Undo) {
+            return Ok(());
+        }
         if let Some(gesture) = super::parameter_gesture::ParameterGestureAction::decode(&action)? {
             return self.dispatch_parameter_gesture(gesture);
         }
@@ -321,22 +325,33 @@ impl AppState {
                 reason,
             });
         }
-        let display_path = super::ensure_project_extension(path.clone());
-        self.request_project_save_as(path).map_err(|err| {
-            let reason = err.to_string();
-            self.set_status_hint(
-                AppMessage::new("status-save-as-failed")
-                    .with_message("reason", AppMessage::from_anyhow(&err)),
-                true,
-            );
-            MondrianError::WorkflowStepFailed { step_id: "save_project_as".to_string(), reason }
-        })?;
+        let target =
+            Self::confirm_project_save_as(path).map_err(|err| self.save_project_as_failure(err))?;
+        self.save_confirmed_project_as_from_action(target)
+    }
+
+    pub(crate) fn save_confirmed_project_as_from_action(
+        &mut self,
+        target: super::ConfirmedProjectSaveAs,
+    ) -> Result<()> {
+        let display_path = target.target_file.display().to_string();
+        self.submit_confirmed_project_save_as(target)
+            .map_err(|err| self.save_project_as_failure(err))?;
         self.set_status_hint(
-            AppMessage::new("status-save-as-started")
-                .with_text("path", (display_path.display()).to_string()),
+            AppMessage::new("status-save-as-started").with_text("path", display_path),
             false,
         );
         Ok(())
+    }
+
+    fn save_project_as_failure(&mut self, err: anyhow::Error) -> MondrianError {
+        let reason = err.to_string();
+        self.set_status_hint(
+            AppMessage::new("status-save-as-failed")
+                .with_message("reason", AppMessage::from_anyhow(&err)),
+            true,
+        );
+        MondrianError::WorkflowStepFailed { step_id: "save_project_as".to_string(), reason }
     }
 
     fn create_project_from_ui(&mut self, payload: ProjectCreateWithSettingsPayload) -> Result<()> {
@@ -616,6 +631,7 @@ impl AppState {
                     reason,
                 }
             })?;
+        self.invalidate_source_monitor_for_asset(payload.asset_id);
         self.event_bus.publish(AppEvent::AssetLibraryReloaded);
         self.set_status_hint(
             AppMessage::new("status-interpreted").with_text("asset_name", asset_name.clone()),
@@ -666,7 +682,7 @@ impl AppState {
         Ok(())
     }
 
-    fn set_asset_proxy_mode_from_ui(&mut self, payload: AssetSetProxyModePayload) -> Result<()> {
+    fn proxy_asset_from_ui(&mut self, asset_id: AssetId) -> Result<AssetRecord> {
         let library = self.asset_library_handle().ok_or_else(|| {
             let reason = "素材库未连接".to_string();
             self.set_status_hint(
@@ -679,8 +695,8 @@ impl AppState {
                 reason,
             }
         })?;
-        let asset = library.get_asset(payload.asset_id)?.ok_or_else(|| {
-            let error = MondrianError::AssetNotFound { asset_id: payload.asset_id.to_string() };
+        let asset = library.get_asset(asset_id)?.ok_or_else(|| {
+            let error = MondrianError::AssetNotFound { asset_id: asset_id.to_string() };
             self.set_status_hint(
                 AppMessage::new("status-proxy-mode-failed")
                     .with_message("reason", AppMessage::from_error(&error)),
@@ -700,24 +716,16 @@ impl AppState {
                 reason,
             });
         }
+        Ok(asset)
+    }
+
+    fn set_asset_proxy_mode_from_ui(&mut self, payload: AssetSetProxyModePayload) -> Result<()> {
+        let asset = self.proxy_asset_from_ui(payload.asset_id)?;
         if self.proxy_mode_assets().contains(&payload.asset_id) == payload.enabled {
             return Err(action_not_executed(
                 "set_asset_proxy_mode",
                 "素材代理偏好已经处于请求状态",
             ));
-        }
-        let source_path = asset.file_path().map(PathBuf::from);
-        if payload.enabled && source_path.as_ref().is_none_or(|source_path| !source_path.exists()) {
-            let reason = "素材文件不存在，请先重新链接媒体".to_string();
-            self.set_status_hint(
-                AppMessage::new("status-proxy-mode-failed")
-                    .with_message("reason", AppMessage::new("reason-proxy-source-missing")),
-                true,
-            );
-            return Err(MondrianError::WorkflowStepFailed {
-                step_id: "set_asset_proxy_mode".to_string(),
-                reason,
-            });
         }
         if payload.enabled && !self.project_settings().proxy_enabled {
             let reason = "项目已禁用代理工作流，请先在项目设置中启用代理".to_string();
@@ -727,76 +735,124 @@ impl AppState {
                 true,
             );
             return Err(MondrianError::WorkflowStepFailed {
-                step_id: "set_asset_proxy_mode".to_string(),
+                step_id: "set_asset_proxy_mode".into(),
                 reason,
             });
         }
+        if payload.enabled && asset.file_path().is_none() {
+            return Err(action_not_executed(
+                "set_asset_proxy_mode",
+                "视频素材没有文件源",
+            ));
+        }
 
-        let mut status = if payload.enabled {
-            AppMessage::new("status-proxy-enabled").with_text("name", asset.name.to_string())
-        } else {
-            AppMessage::new("status-proxy-disabled").with_text("name", asset.name.to_string())
-        };
-        if payload.enabled {
-            let source_path = source_path.ok_or_else(|| MondrianError::WorkflowStepFailed {
-                step_id: "set_asset_proxy_mode".to_owned(),
-                reason: "视频素材没有文件源".to_owned(),
-            })?;
-            let proxy_config = self.proxy_config();
-            let proxy_color =
-                resolve_app_state_proxy_color_contract(self, &asset).map_err(|reason| {
-                    self.set_status_hint(
-                        AppMessage::new("status-proxy-enable-failed")
-                            .with_text("reason", reason.clone()),
-                        true,
-                    );
-                    MondrianError::WorkflowStepFailed {
-                        step_id: "set_asset_proxy_mode".to_owned(),
-                        reason,
-                    }
-                })?;
-            match self.request_proxy_generation(
-                payload.asset_id,
-                source_path,
-                proxy_config,
-                proxy_color,
-                ProxyGenerationOrigin::User,
-            ) {
-                ProxyGenerationRequestOutcome::AlreadyFresh => {}
-                ProxyGenerationRequestOutcome::Admitted {
-                    prior_status: mondrian_media::ProxyStatus::Missing,
-                } => {
-                    status.id = "status-proxy-generating";
-                }
-                ProxyGenerationRequestOutcome::Admitted {
-                    prior_status: mondrian_media::ProxyStatus::Stale,
-                } => {
-                    status.id = "status-proxy-regenerating";
-                }
-                ProxyGenerationRequestOutcome::Admitted {
-                    prior_status: mondrian_media::ProxyStatus::Fresh,
-                } => {}
-                ProxyGenerationRequestOutcome::Deduplicated { .. } => {
-                    status.id = "status-proxy-generating";
-                }
-                ProxyGenerationRequestOutcome::RetainedFailure(failure)
-                | ProxyGenerationRequestOutcome::Failed(failure) => {
-                    let reason = failure.detail;
-                    self.set_status_hint(
-                        AppMessage::new("status-proxy-enable-failed")
-                            .with_text("reason", reason.clone()),
-                        true,
-                    );
-                    return Err(MondrianError::WorkflowStepFailed {
-                        step_id: "set_asset_proxy_mode".to_owned(),
-                        reason,
-                    });
-                }
+        // The preference is an author transaction; generation availability
+        // cannot erase it. A failed generation remains recoverable by retry
+        // or relinking the same Asset.
+        self.set_asset_proxy_mode(payload.asset_id, payload.enabled)?;
+        if !payload.enabled {
+            self.set_status_hint(
+                AppMessage::new("status-proxy-disabled").with_text("name", asset.name.to_string()),
+                false,
+            );
+            return Ok(());
+        }
+
+        match self.submit_asset_proxy_generation(&asset) {
+            Ok(outcome) => {
+                self.report_proxy_generation_request(&asset, outcome, "status-proxy-enabled")
+            }
+            Err(error) => self.set_status_hint(
+                AppMessage::new("status-proxy-intent-generation-failed")
+                    .with_text("name", asset.name.to_string())
+                    .with_text("reason", error.to_string()),
+                true,
+            ),
+        }
+        Ok(())
+    }
+
+    fn retry_asset_proxy_from_ui(&mut self, asset_id: AssetId) -> Result<()> {
+        let asset = self.proxy_asset_from_ui(asset_id)?;
+        if !self.project_settings().proxy_enabled || !self.proxy_mode_assets().contains(&asset_id) {
+            return Err(action_not_executed(
+                "retry_asset_proxy",
+                "素材或项目未启用代理工作流",
+            ));
+        }
+        match self.submit_asset_proxy_generation(&asset) {
+            Ok(outcome) => {
+                self.report_proxy_generation_request(&asset, outcome, "status-proxy-ready");
+                Ok(())
+            }
+            Err(error) => {
+                self.set_status_hint(
+                    AppMessage::new("status-proxy-failed").with_text("detail", error.to_string()),
+                    true,
+                );
+                Err(error)
             }
         }
-        self.set_asset_proxy_mode(payload.asset_id, payload.enabled);
-        self.set_status_hint(status, false);
-        Ok(())
+    }
+
+    fn submit_asset_proxy_generation(
+        &self,
+        asset: &AssetRecord,
+    ) -> Result<ProxyGenerationRequestOutcome> {
+        let error = |reason: String| MondrianError::WorkflowStepFailed {
+            step_id: "generate_asset_proxy".to_owned(),
+            reason,
+        };
+        let source_path = asset
+            .file_path()
+            .map(PathBuf::from)
+            .ok_or_else(|| error("视频素材没有文件源".to_owned()))?;
+        let color = resolve_app_state_proxy_color_contract(self, asset).map_err(error)?;
+        let outcome = self.request_proxy_generation(
+            asset.id,
+            source_path,
+            self.proxy_config(),
+            color,
+            ProxyGenerationOrigin::User,
+        );
+        match outcome {
+            ProxyGenerationRequestOutcome::RetainedFailure(failure)
+            | ProxyGenerationRequestOutcome::Failed(failure) => Err(error(failure.detail)),
+            outcome => Ok(outcome),
+        }
+    }
+
+    fn report_proxy_generation_request(
+        &mut self,
+        asset: &AssetRecord,
+        outcome: ProxyGenerationRequestOutcome,
+        fresh_message: &'static str,
+    ) {
+        let id = match outcome {
+            ProxyGenerationRequestOutcome::AlreadyFresh
+            | ProxyGenerationRequestOutcome::Admitted {
+                prior_status: mondrian_media::ProxyStatus::Fresh,
+            } => fresh_message,
+            ProxyGenerationRequestOutcome::Admitted {
+                prior_status: mondrian_media::ProxyStatus::Stale,
+            } => "status-proxy-regenerating",
+            ProxyGenerationRequestOutcome::Admitted {
+                prior_status: mondrian_media::ProxyStatus::Missing,
+            }
+            | ProxyGenerationRequestOutcome::Deduplicated { .. } => "status-proxy-generating",
+            ProxyGenerationRequestOutcome::RetainedFailure(failure)
+            | ProxyGenerationRequestOutcome::Failed(failure) => {
+                self.set_status_hint(
+                    AppMessage::new("status-proxy-failed").with_text("detail", failure.detail),
+                    true,
+                );
+                return;
+            }
+        };
+        self.set_status_hint(
+            AppMessage::new(id).with_text("name", asset.name.to_string()),
+            false,
+        );
     }
 
     fn remove_asset_library_entries(
@@ -857,6 +913,7 @@ impl AppState {
         for asset_id in payload.asset_ids {
             if !retired_ids.contains(&asset_id) {
                 retired_ids.push(asset_id);
+                self.invalidate_source_monitor_for_asset(asset_id);
                 self.event_bus
                     .publish(mondrian_core::events::AppEvent::AssetRetired { asset_id });
             }
@@ -1297,6 +1354,9 @@ impl AppState {
             AssetProductAction::Rename(payload) => self.rename_asset_from_ui(payload),
             AssetProductAction::RenameFolder(payload) => self.rename_folder_from_ui(payload),
             AssetProductAction::SetProxyMode(payload) => self.set_asset_proxy_mode_from_ui(payload),
+            AssetProductAction::RetryProxy(payload) => {
+                self.retry_asset_proxy_from_ui(payload.asset_id)
+            }
             AssetProductAction::RemoveEntries(payload) => {
                 self.remove_asset_library_entries(*payload)
             }
@@ -1342,6 +1402,71 @@ impl AppState {
                         Err(error)
                     }
                 }
+            }
+            VideoTransitionProductAction::CreateRegistered(payload) => {
+                match self.create_registered_video_transition(payload) {
+                    Ok(outcome) => {
+                        self.select_video_transition_by_id(outcome.transition_id);
+                        self.set_status_hint(AppMessage::new("status-transition-created"), false);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.set_status_hint(
+                            AppMessage::new("status-transition-create-failed")
+                                .with_text("error", error.to_string()),
+                            true,
+                        );
+                        Err(error)
+                    }
+                }
+            }
+            VideoTransitionProductAction::SetParameterValue(payload) => {
+                let changed = self.set_video_transition_parameter_value(*payload)?;
+                require_action_executed(
+                    changed,
+                    "video_transition_set_parameter_value",
+                    "Transition parameter already has the requested author value",
+                )
+            }
+            VideoTransitionProductAction::PressButton(_) => {
+                Err(MondrianError::WorkflowStepFailed {
+                    step_id: "video_transition_press_button".into(),
+                    reason: "an OpenFX Transition button requires its presented native instance"
+                        .into(),
+                })
+            }
+            VideoTransitionProductAction::CurveClipboard(payload) => self
+                .dispatch_visual_curve_clipboard(
+                    crate::app::AnimationOwner::VideoTransition(payload.transition_id),
+                    payload.parameter,
+                    None,
+                    payload.operation,
+                ),
+            VideoTransitionProductAction::EditNumericCurve(payload) => {
+                let edit = super::clip_authoring::numeric_curve_edit_from_payload(&payload.edit)?;
+                let outcome = self.edit_video_transition_numeric_curve(
+                    payload.transition_id,
+                    payload.parameter.clone(),
+                    edit,
+                )?;
+                if !outcome.changed && self.parameter_gesture_command.is_some() {
+                    return Ok(());
+                }
+                require_action_executed(
+                    outcome.changed,
+                    "video_transition_edit_numeric_curve",
+                    "Transition curve already contains the requested key state",
+                )?;
+                self.update_numeric_curve_selection(
+                    crate::app::AnimationOwner::VideoTransition(payload.transition_id),
+                    payload.parameter,
+                    &payload.edit,
+                    outcome.keyframe_id,
+                );
+                Ok(())
+            }
+            VideoTransitionProductAction::ToggleCurrentKey(payload) => {
+                self.toggle_video_transition_current_key(payload)
             }
             VideoTransitionProductAction::SetRange(payload) => {
                 match self.set_video_transition_range(
@@ -1392,6 +1517,7 @@ impl AppState {
             TimelineProductAction::TrimClips(payload) => {
                 self.trim_clips_from_product_action(payload).map(|_| ())
             }
+            TimelineProductAction::PrecisionEdit(payload) => self.apply_precision_edit(payload),
             TimelineProductAction::Seek(payload) => self.seek_from_product_action(payload),
             TimelineProductAction::SetInOutPoint(payload) => {
                 self.set_timeline_in_out_point(payload)
@@ -1536,6 +1662,19 @@ impl AppState {
             VisualEffectProductAction::CancelStabilization(payload) => {
                 self.cancel_clip_stabilization(payload.clip_id, payload.effect_id)
             }
+            VisualEffectProductAction::PressButton(_) => Err(MondrianError::WorkflowStepFailed {
+                step_id: "visual_effect_press_button".to_owned(),
+                reason: "the effect button requires a presented native instance".to_owned(),
+            }),
+            VisualEffectProductAction::SetImageInputs(payload) => require_action_executed(
+                self.set_clip_effect_image_inputs(
+                    payload.clip_id,
+                    payload.effect_id,
+                    payload.inputs,
+                )?,
+                "visual_effect_set_image_inputs",
+                "Effect already has the requested image inputs",
+            ),
             VisualEffectProductAction::Remove(payload) => require_action_executed(
                 self.remove_effect_from_clip(payload.clip_id, payload.effect_id)?,
                 "visual_effect_remove",
@@ -1562,12 +1701,7 @@ impl AppState {
                 let edit = super::clip_authoring::numeric_curve_edit_from_payload(&payload.edit)?;
                 let clip_id = payload.clip_id;
                 let property = payload.parameter.clone();
-                let retained_keys =
-                    payload.edit.retained_group_keyframe_ids().map(|ids| ids.to_vec());
-                let removed_keys = payload
-                    .edit
-                    .removed_keyframe_ids()
-                    .map(|ids| ids.iter().copied().collect::<std::collections::HashSet<_>>());
+                let selection_edit = payload.edit.clone();
                 let outcome = self.edit_effect_numeric_curve(
                     payload.clip_id,
                     payload.effect_id,
@@ -1582,31 +1716,12 @@ impl AppState {
                     "visual_effect_edit_numeric_curve",
                     "Effect curve already contains the requested key state",
                 )?;
-                let key_selection = crate::app::AnimationKeyframeSelection {
-                    property: crate::app::AnimationPropertySelection {
-                        clip_id,
-                        property: property.clone(),
-                    },
-                    keyframe_id: outcome.keyframe_id,
-                };
-                if let Some(removed_keys) = removed_keys {
-                    self.animation_selection.selected_keyframes.retain(|selected| {
-                        selected.property != key_selection.property
-                            || !removed_keys.contains(&selected.keyframe_id)
-                    });
-                    self.set_active_animation_property(clip_id, property);
-                } else if let Some(ids) = retained_keys {
-                    self.set_animation_keyframe_selection(
-                        ids.into_iter()
-                            .map(|keyframe_id| crate::app::AnimationKeyframeSelection {
-                                property: key_selection.property.clone(),
-                                keyframe_id,
-                            })
-                            .collect(),
-                    );
-                } else {
-                    self.select_animation_keyframe_only(key_selection);
-                }
+                self.update_numeric_curve_selection(
+                    crate::app::AnimationOwner::Clip(clip_id),
+                    property,
+                    &selection_edit,
+                    outcome.keyframe_id,
+                );
                 Ok(())
             }
             VisualEffectProductAction::ToggleCurrentKey(payload) => require_action_executed(
@@ -1654,6 +1769,9 @@ impl AppState {
                     ExportDraftEdit::OutputPath(output_path) => {
                         self.set_export_draft_output_path(output_path)
                     }
+                    ExportDraftEdit::OutputPolicy(policy) => {
+                        self.set_export_draft_output_policy(policy)
+                    }
                     ExportDraftEdit::ImportAncillary(path) => {
                         self.import_export_draft_ancillary(path)?
                     }
@@ -1692,6 +1810,9 @@ impl AppState {
                     format!("Export job is no longer retained: {job_id}"),
                 )),
             },
+            ExportProductAction::Retry(payload) => {
+                self.retry_export_job(payload.job_id, payload.output_path).map(|_| ())
+            }
             ExportProductAction::ClearTerminalHistory => require_action_executed(
                 self.clear_terminal_export_history() > 0,
                 "clear_terminal_export_history",
@@ -1702,6 +1823,10 @@ impl AppState {
 
     fn dispatch_viewer_product_action(&mut self, action: ViewerProductAction) -> Result<()> {
         match action {
+            ViewerProductAction::OpenSource(payload) => self.open_source_monitor(payload.asset_id),
+            ViewerProductAction::ControlSource(payload) => {
+                self.control_source_monitor(payload.source_id, payload.command)
+            }
             ViewerProductAction::SetPreviewResolutionScale(payload) => {
                 self.set_preview_resolution_scale_from_ui(payload.scale)
             }
@@ -1740,23 +1865,27 @@ impl AppState {
                 "Clip already holds the requested source picture",
             ),
             ClipProductAction::WriteParameterValues(payload) => {
-                let changed = self.write_clip_parameter_values(*payload)?;
+                let changed =
+                    self.write_clip_parameter_values(std::slice::from_ref(payload.as_ref()))?;
                 if self.parameter_gesture_command.is_some() {
                     Ok(())
                 } else {
                     require_action_executed(changed, "clip_write_parameter_values", "Clip parameters already have the requested values at the current author time")
                 }
             }
+            ClipProductAction::WriteParameterBatch(batch) => require_action_executed(
+                self.write_clip_parameter_values(&batch)?,
+                "clip_write_parameter_batch",
+                "No selected clip parameters changed",
+            ),
             ClipProductAction::CurveClipboard(payload) => self.dispatch_curve_clipboard(*payload),
+            ClipProductAction::ToggleCurrentKey(payload) => {
+                self.toggle_clip_current_key(payload.clip_id, payload.parameter)
+            }
             ClipProductAction::EditNumericCurve(payload) => {
                 let clip_id = payload.clip_id;
                 let property = payload.parameter.clone();
-                let retained_keys =
-                    payload.edit.retained_group_keyframe_ids().map(|ids| ids.to_vec());
-                let removed_keys = payload
-                    .edit
-                    .removed_keyframe_ids()
-                    .map(|ids| ids.iter().copied().collect::<std::collections::HashSet<_>>());
+                let selection_edit = payload.edit.clone();
                 let outcome = self.edit_clip_numeric_curve_payload(*payload)?;
                 if !outcome.changed && self.parameter_gesture_command.is_some() {
                     return Ok(());
@@ -1766,31 +1895,12 @@ impl AppState {
                     "clip_edit_numeric_curve",
                     "Numeric curve already contains the requested key state",
                 )?;
-                let key_selection = crate::app::AnimationKeyframeSelection {
-                    property: crate::app::AnimationPropertySelection {
-                        clip_id,
-                        property: property.clone(),
-                    },
-                    keyframe_id: outcome.keyframe_id,
-                };
-                if let Some(removed_keys) = removed_keys {
-                    self.animation_selection.selected_keyframes.retain(|selected| {
-                        selected.property != key_selection.property
-                            || !removed_keys.contains(&selected.keyframe_id)
-                    });
-                    self.set_active_animation_property(clip_id, property);
-                } else if let Some(ids) = retained_keys {
-                    self.set_animation_keyframe_selection(
-                        ids.into_iter()
-                            .map(|keyframe_id| crate::app::AnimationKeyframeSelection {
-                                property: key_selection.property.clone(),
-                                keyframe_id,
-                            })
-                            .collect(),
-                    );
-                } else {
-                    self.select_animation_keyframe_only(key_selection);
-                }
+                self.update_numeric_curve_selection(
+                    crate::app::AnimationOwner::Clip(clip_id),
+                    property,
+                    &selection_edit,
+                    outcome.keyframe_id,
+                );
                 Ok(())
             }
         }
@@ -1858,7 +1968,7 @@ impl AppState {
                 payload.sequence_id,
                 "编辑音乐时间参考",
                 |sequence| {
-                    sequence.audio_program.musical_time_reference = payload.reference;
+                    sequence.audio_program.musical_timeline = payload.reference;
                     Ok(())
                 },
             ),
@@ -1867,6 +1977,9 @@ impl AppState {
 
     fn set_preview_resolution_scale_from_ui(&mut self, scale: f32) -> Result<()> {
         let scale = normalize_preview_resolution_scale(scale);
+        if self.source_monitor().is_some() {
+            return self.set_source_preview_scale(scale);
+        }
 
         let sequence_id = self
             .active_sequence_id()
@@ -1946,13 +2059,16 @@ impl AppState {
             }
             AssetKind::StillImage => self.default_visual_placement_drag_duration()?,
             AssetKind::Audio | AssetKind::Video => {
-                let Some(probe) = media_probe else {
-                    return Err(MondrianError::WorkflowStepFailed {
-                        step_id: "assets_prepare_drag".to_owned(),
-                        reason: "文件素材探测证据在动作执行期间失效".to_owned(),
-                    });
+                let duration = if asset.kind == AssetKind::Video {
+                    super::clip_source::asset_picture_duration(&asset)?
+                } else {
+                    super::clip_source::asset_audio_component_duration(
+                        &asset,
+                        mondrian_core::AudioSourceComponentId::primary(),
+                    )?
                 };
-                if probe.duration == Duration::ZERO {
+                let Some(duration) = duration.filter(|duration| *duration > TimelineTime::ZERO)
+                else {
                     let reason = "媒体探测没有证明正的源时长，不能创建虚构长度的 Clip".to_owned();
                     self.set_status_hint(
                         AppMessage::new("status-asset-prepare-failed").with_message(
@@ -1965,12 +2081,10 @@ impl AppState {
                         step_id: "assets_prepare_drag".to_owned(),
                         reason,
                     });
-                }
-                probe.duration
+                };
+                duration
             }
         };
-        let has_linked_audio = matches!(asset.kind, AssetKind::Video)
-            && media_probe.is_some_and(|probe| probe.has_audio);
         let lane = match asset.kind {
             AssetKind::Audio => AppMessage::new("status-audio-track"),
             AssetKind::Video
@@ -1978,13 +2092,7 @@ impl AppState {
             | AssetKind::AdjustmentLayer
             | AssetKind::SolidColor => AppMessage::new("status-video-track"),
         };
-        self.begin_drag_asset(
-            asset.id,
-            asset.name.clone(),
-            asset.kind,
-            duration,
-            has_linked_audio,
-        );
+        self.begin_drag_asset(asset.id, asset.name.clone(), duration);
         self.set_status_hint(
             AppMessage::new("status-drag-ready")
                 .with_text("name", asset.name.to_string())
@@ -1999,6 +2107,38 @@ impl AppState {
         payload: VisualEffectSetParameterValuePayload,
     ) -> Result<bool> {
         let VisualEffectSetParameterValuePayload { clip_id, effect_id, write } = payload;
+        self.set_effect_parameter_values(clip_id, effect_id, &[write])
+    }
+
+    /// Commit one final value per distinct effect parameter at the current author time.
+    /// Invalid or stale addresses reject the entire batch before publication.
+    pub(crate) fn set_effect_parameter_values(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        writes: &[ParameterValueWrite],
+    ) -> Result<bool> {
+        self.set_effect_parameter_values_described(clip_id, effect_id, writes, "调整特效属性")
+    }
+
+    pub(crate) fn set_effect_parameter_values_described(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        writes: &[ParameterValueWrite],
+        description: &str,
+    ) -> Result<bool> {
+        self.set_effect_parameter_values_and_keys(clip_id, effect_id, writes, &[], description)
+    }
+
+    pub(crate) fn set_effect_parameter_values_and_keys(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        writes: &[ParameterValueWrite],
+        keys: &[crate::openfx_host::OpenFxKeyEdit],
+        description: &str,
+    ) -> Result<bool> {
         self.ensure_clip_track_unlocked("visual_effect_set_parameter_value", clip_id)?;
         let (_, is_video_track, _) =
             self.clip_action_location("visual_effect_set_parameter_value", clip_id)?;
@@ -2012,8 +2152,7 @@ impl AppState {
         let Some(sequence_id) = self.active_sequence_id() else {
             return Err(missing_sequence_error("visual_effect_set_parameter_value"));
         };
-        let write = self.resolve_resource_parameter_write(&write)?;
-        let mutation = {
+        let mutations = {
             let sequence = self
                 .active_sequence()
                 .ok_or_else(|| missing_sequence_error("visual_effect_set_parameter_value"))?;
@@ -2029,26 +2168,54 @@ impl AppState {
                         reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
                     }
                 })?;
-            effect.properties.prepare_parameter_write(&write, author_time)?
+            let mut targets = std::collections::HashSet::new();
+            let mut mutations = Vec::with_capacity(writes.len());
+            for write in writes {
+                if writes.len() > 1 && !targets.insert(write.parameter()) {
+                    return Err(MondrianError::WorkflowStepFailed {
+                        step_id: "visual_effect_set_parameter_value".to_owned(),
+                        reason: "an effect parameter may occur only once in a value batch"
+                            .to_owned(),
+                    });
+                }
+                let write = self.resolve_resource_parameter_write(write)?;
+                if let Some(mutation) =
+                    effect.properties.prepare_parameter_write(&write, author_time)?
+                {
+                    mutations.push(mutation);
+                }
+            }
+            if !keys.is_empty() {
+                mutations.extend(crate::openfx_effect::lower_native_key_edits(
+                    effect,
+                    sequence.settings.frame_rate,
+                    author_time,
+                    keys,
+                )?);
+            }
+            mutations
         };
-        let Some(mutation) = mutation else {
+        if mutations.is_empty() {
             return Ok(false);
-        };
-        let _sequence_id =
-            self.commit_sequence_edit(sequence_id, "调整特效属性", |sequence| {
-                let clip = sequence.find_clip_mut(clip_id).ok_or_else(|| {
-                    missing_clip_error("visual_effect_set_parameter_value", clip_id)
+        }
+        let _sequence_id = self.commit_sequence_edit(sequence_id, description, |sequence| {
+            let rate = sequence.settings.frame_rate;
+            let clip = sequence
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| missing_clip_error("visual_effect_set_parameter_value", clip_id))?;
+            let effect =
+                clip.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(|| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: "visual_effect_set_parameter_value".to_owned(),
+                        reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+                    }
                 })?;
-                let effect =
-                    clip.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(
-                        || MondrianError::WorkflowStepFailed {
-                            step_id: "visual_effect_set_parameter_value".to_owned(),
-                            reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
-                        },
-                    )?;
-                effect.apply_property_mutation(mutation)?;
-                Ok(sequence.id)
-            })?;
+            effect.apply_property_mutations(mutations)?;
+            if !keys.is_empty() {
+                crate::openfx_effect::validate_authored_bytes(&effect.properties, rate)?;
+            }
+            Ok(sequence.id)
+        })?;
         Ok(true)
     }
 
@@ -2675,7 +2842,7 @@ mod tests {
         clip_id: ClipId,
     ) -> crate::app::AnimationPropertySelection {
         crate::app::AnimationPropertySelection {
-            clip_id,
+            owner: crate::app::AnimationOwner::Clip(clip_id),
             property: opacity_parameter_address(state, clip_id),
         }
     }
@@ -2766,6 +2933,17 @@ mod tests {
                     mondrian_core::NormalizedCurve::new(points).expect("changed test curve"),
                 )
             }
+            PropertyValue::ParametricCurves(value) => {
+                let mut channels = value.channels().to_vec();
+                if channels[0].pop().is_none() {
+                    channels[0]
+                        .push(mondrian_core::ParametricPoint { x: value.domain()[0], y: 0.0 });
+                }
+                PropertyValue::ParametricCurves(
+                    mondrian_core::ParametricCurves::new(value.domain(), channels)
+                        .expect("changed parametric test curve"),
+                )
+            }
             PropertyValue::QualifierSamples(value) => {
                 let mut samples = value.samples().to_vec();
                 samples.push(mondrian_core::automation::QualifierSample::new(
@@ -2832,6 +3010,7 @@ mod tests {
                 )
             }
             PropertyValue::Text(value) => PropertyValue::Text(format!("{value} edited")),
+            PropertyValue::Bytes(value) => PropertyValue::Bytes(value.clone()),
         }
     }
 
@@ -4302,6 +4481,17 @@ mod tests {
     fn dispatch_timeline_ui_rolls_single_selected_cut_to_playhead() {
         let (mut state, track_id, clip_a_id) = state_with_two_video_tracks();
         let tb = state.active_sequence().expect("sequence").time_base();
+        // This test moves a real admissible cut. Generated content has a
+        // placement-owned duration and can be extended without media metadata.
+        let first = state
+            .active_sequence_mut_uncommitted()
+            .unwrap()
+            .find_clip_mut(clip_a_id)
+            .unwrap();
+        first.content = mondrian_core::timeline_data::ClipContent::SolidColor {
+            asset_id: AssetId::new(),
+            color: Color::BLACK,
+        };
         let clip_b = Clip::new(AssetId::new(), tt(30, tb), tt(20, tb)).expect("valid clip");
         let clip_b_id = clip_b.id;
         state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0]
@@ -4331,6 +4521,25 @@ mod tests {
         assert_eq!(second.position, tt(35, tb));
         assert_eq!(second.duration, tt(15, tb));
         assert_eq!(second.source_origin(), tt(5, tb));
+    }
+
+    #[test]
+    fn dispatch_timeline_ui_rejects_unproven_source_extension() {
+        let (mut state, track_id, clip_a_id) = state_with_two_video_tracks();
+        let tb = state.active_sequence().expect("sequence").time_base();
+        let clip_b = Clip::new(AssetId::new(), tt(30, tb), tt(20, tb)).expect("valid clip");
+        state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0]
+            .add_clip(clip_b)
+            .expect("add adjacent clip");
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, is_video_track: true, clip_id: clip_a_id }];
+        state.seek(35).expect("seek");
+
+        let before = state.active_sequence().unwrap().clone();
+        let generation = state.project_author_generation();
+        assert!(state.dispatch_action(timeline_roll_selected_cut_to_playhead_action()).is_err());
+        assert_eq!(state.project_author_generation(), generation);
+        assert_eq!(state.active_sequence(), Some(&before));
     }
 
     #[test]
@@ -4717,9 +4926,7 @@ mod tests {
         let dragging = state.dragging_asset().expect("dragging asset");
         assert_eq!(dragging.asset_id, asset_id);
         assert_eq!(dragging.name, "Brand Solid");
-        assert_eq!(dragging.kind, AssetKind::SolidColor);
-        assert!(dragging.duration > Duration::ZERO);
-        assert!(!dragging.has_linked_audio);
+        assert!(dragging.duration > TimelineTime::ZERO);
         assert!(
             state.status_hint.as_ref().is_some_and(|(message, is_error)| {
                 !*is_error
@@ -4796,7 +5003,7 @@ mod tests {
             .content =
             mondrian_core::timeline_data::ClipContent::SolidColor { asset_id, color: Color::BLACK };
         state.test_set_asset_library(Some(library));
-        state.set_asset_proxy_mode(asset_id, true);
+        state.set_asset_proxy_mode(asset_id, true).expect("proxy preference");
         let sequence_before = state.active_sequence().expect("sequence").clone();
         let events = state.event_bus.subscribe();
 
@@ -5248,6 +5455,79 @@ mod tests {
                         .contains("设置代理模式失败")
             })
         );
+    }
+
+    #[test]
+    #[ignore = "requires real FFmpeg proxy encoder execution"]
+    fn proxy_retry_preserves_offline_author_intent_and_recovers_real_media() {
+        use crate::app::product_action::{AssetProductAction, AssetTargetPayload, ProductAction};
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new();
+        state.test_project_settings_mut().proxy_enabled = true;
+        state.test_project_settings_mut().cache_dir = Some(temp.path().join("cache"));
+        let library = AssetLibrary::open(temp.path().join("library")).unwrap();
+        let media = temp.path().join("source.mp4");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/small/h264-bframes.mp4");
+        std::fs::copy(&fixture, &media).unwrap();
+        let asset_id = commit_probed_test_media(&library, &media);
+        state.test_set_asset_library(Some(library));
+        std::fs::remove_file(&media).unwrap();
+        let generation = state.project_author_generation();
+        state
+            .dispatch_action(assets_set_proxy_mode_action(AssetsSetProxyModePayload {
+                asset_id,
+                enabled: true,
+            }))
+            .expect("proxy preference remains meaningful while offline");
+        assert!(state.is_asset_proxy_mode(asset_id));
+        assert_eq!(state.project_author_generation(), generation + 1);
+        assert!(state.status_hint.as_ref().is_some_and(|(_, is_error)| *is_error));
+
+        let retry = || {
+            ProductAction::Asset(AssetProductAction::RetryProxy(AssetTargetPayload {
+                asset_id,
+            }))
+            .into_external_action()
+        };
+        assert!(
+            state.dispatch_action(retry()).is_err(),
+            "offline retry cannot generate an artifact"
+        );
+        assert!(state.is_asset_proxy_mode(asset_id));
+        assert_eq!(state.project_author_generation(), generation + 1);
+
+        std::fs::copy(&fixture, &media).unwrap();
+        state.dispatch_action(retry()).expect("retry after original media returns");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let publication = loop {
+            state.poll_proxy_generation();
+            let diagnostics = state.proxy_generation_diagnostics();
+            if let Some(record) = diagnostics
+                .terminal_records
+                .iter()
+                .find(|record| record.asset_id == asset_id && record.publication.is_some())
+            {
+                break record.publication.clone().unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "proxy retry failed to produce media: {:?}",
+                diagnostics.terminal_records
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(publication.media_path.is_file());
+        let probe = mondrian_media::probe_media_info(&publication.media_path).unwrap();
+        assert!(probe.primary_video().is_some());
+        assert!(state.is_asset_proxy_mode(asset_id));
+        assert_eq!(state.project_author_generation(), generation + 1);
+        assert!(state
+            .proxy_generation
+            .finish_endurance_shutdown(
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .lifecycle_closed());
     }
 
     #[test]
@@ -7827,6 +8107,7 @@ mod tests {
             state
                 .dispatch_action(clip_edit_numeric_curve_action(
                     ClipEditNumericCurvePayload {
+                        channel_index: 0,
                         clip_id,
                         parameter: property.clone(),
                         edit: ClipCurveEditPayload::Upsert { keyframe_id: None, point },
@@ -7873,6 +8154,7 @@ mod tests {
                 PropertyValue::Vec2(glam::Vec2::new(128.0, 72.0)),
             ),
             clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+                channel_index: 0,
                 clip_id,
                 parameter: opacity_property,
                 edit: ClipCurveEditPayload::Upsert {
@@ -9285,6 +9567,7 @@ mod tests {
                         (
                             entry.property.clone(),
                             entry.relative_time,
+                            entry.source_channel_count,
                             entry.channel_keyframes.clone(),
                         )
                     })

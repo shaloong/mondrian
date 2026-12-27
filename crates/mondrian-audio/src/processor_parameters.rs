@@ -7,6 +7,13 @@ use crate::{
 use mondrian_core::AudioSampleRate;
 use std::ops::Range;
 
+// Keep preparation's event reservation and the canonical lowering's constant
+// classification identical. Multi-keyframe curves keep sample-accurate events,
+// including coincident/equal-valued points; this does not simplify author data.
+pub(crate) fn parameter_curve_is_constant(curve: &mondrian_core::ExactAutomationCurve) -> bool {
+    curve.keyframes.len() <= 1
+}
+
 #[derive(Debug)]
 pub(crate) struct ProcessorParameterEventScratch {
     lane_ranges: Vec<Range<usize>>,

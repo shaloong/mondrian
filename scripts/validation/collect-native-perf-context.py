@@ -221,6 +221,8 @@ def main() -> None:
                         "crates/mondrian-renderer/Cargo.toml", "crates/mondrian-app/src/openfx_adapter.rs",
                         "crates/mondrian-app/src/openfx_effect.rs", "crates/mondrian-app/src/openfx_host/curves.rs",
                         "crates/mondrian-app/src/openfx_host/resident.rs", "crates/mondrian-app/tests/openfx_host.rs",
+                        "crates/mondrian-app/examples/openfx_frame_diagnostic.rs",
+                        "crates/mondrian-app/tests/support/openfx_resident_performance.rs",
                         "tests/openfx_reference/session_probe.cpp", "tests/openfx_reference/CMakeLists.txt",
                         "tests/openfx_reference/README.md"})
     for extra in args.source:

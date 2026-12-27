@@ -5,7 +5,7 @@ use std::time::Duration;
 use mondrian_core::{AssetId, ExecutionCancellationToken, ExecutionTerminalDisposition};
 use mondrian_media::{info::ChannelLayout, AudioSourceSelection};
 
-use super::analysis::resample_peaks;
+use super::analysis::{resample_peaks, slice_and_resample};
 use super::state::{
     duration_to_waveform_frames, push_terminal, rotate_waveform_generation, PendingWaveform,
     WaveformFailure, WaveformJob, WaveformResult, WaveformSource, WaveformSourceKey, WaveformState,
@@ -73,6 +73,23 @@ fn duration_projection_uses_ceil_and_rejects_zero() {
     assert_eq!(
         duration_to_waveform_frames(Duration::from_secs(10)),
         Some(480_000)
+    );
+}
+
+#[test]
+fn waveform_visible_interval_preserves_forward_and_reverse_source_order() {
+    let source = WaveformSource {
+        envelope: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6].into(),
+        total_frames: 600,
+        sample_rate: 100,
+    };
+    assert_eq!(
+        slice_and_resample(&source, 1.0, 5.0, 4),
+        [0.2, 0.3, 0.4, 0.5]
+    );
+    assert_eq!(
+        slice_and_resample(&source, 5.0, 1.0, 4),
+        [0.5, 0.4, 0.3, 0.2]
     );
 }
 

@@ -2,8 +2,8 @@
 //! Both consumers use the public Audio API and retain the original file/owner rules.
 
 use super::audio::{
-    self, AudioDecodedSource, AudioMediaResolver, AudioProgramRuntime, ClapParameterDescriptor,
-    ResolvedAudioSource, Vst3ParameterDescriptor,
+    AudioDecodedSource, AudioMediaResolver, ClapParameterDescriptor, ResolvedAudioSource,
+    Vst3ParameterDescriptor,
 };
 use mondrian_core::{
     AssetId, AudioChannelLayout, AudioSourceComponentId, ExecutionCancellationToken, ParameterId,
@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,46 +82,7 @@ impl AudioDecodedSource for PcmMedia {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Cursors {
-    pub(super) sessions: Vec<audio::AudioSessionCursorEvidence>,
-    pub(super) processors: Vec<audio::AudioProcessorCursorEvidence>,
-}
-impl audio::AudioContinuityEvidenceVisitor for Cursors {
-    fn session(
-        &mut self,
-        evidence: audio::AudioSessionCursorEvidence,
-    ) -> Result<(), audio::AudioExecutionError> {
-        self.sessions.push(evidence);
-        Ok(())
-    }
-    fn processor(
-        &mut self,
-        evidence: audio::AudioProcessorCursorEvidence,
-    ) -> Result<(), audio::AudioExecutionError> {
-        self.processors.push(evidence);
-        Ok(())
-    }
-}
-pub(super) fn owner(runtime: &AudioProgramRuntime) -> audio::AudioNativeProcessorOwnerLease {
-    let mut cursors = Cursors::default();
-    runtime.visit_continuity_evidence(&mut cursors).expect("actual Runtime cursors");
-    assert_eq!((cursors.sessions.len(), cursors.processors.len()), (1, 1));
-    let processor = cursors.processors[0];
-    let epoch = match processor.state {
-        audio::AudioProcessorCursorState::Unentered => None,
-        audio::AudioProcessorCursorState::Active { epoch, .. } => Some(epoch),
-        _ => panic!("actual native occurrence has no usable cold/active owner"),
-    };
-    runtime
-        .native_owner_lease(audio::AudioNativeProcessorAddress {
-            root: cursors.sessions[0].identity,
-            local: processor.identity,
-            occurrence: processor.occurrence,
-            epoch,
-        })
-        .expect("actual installed Runtime-issued native lease")
-}
+pub(super) use super::native_runtime_owner::{owner, Cursors};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -208,7 +170,10 @@ pub(super) fn no_reparse(path: &Path) {
             continue;
         }
         let m = fs::symlink_metadata(ancestor).expect("existing external ancestor");
+        #[cfg(windows)]
         assert_eq!(m.file_attributes() & 0x400, 0, "reparse external ancestor");
+        #[cfg(unix)]
+        assert!(!m.file_type().is_symlink(), "symlink external ancestor");
     }
 }
 
@@ -231,13 +196,12 @@ impl Lease {
             "lowercase SHA256"
         );
         let path = fs::canonicalize(&binding.path).expect("canonical external path");
-        // FILE_SHARE_READ denies concurrent writes/delete; root additionally
-        // owns directory/source/artifact leases and the outer process Job.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&path)
-            .expect("read-only external lease");
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // FILE_SHARE_READ denies other handles write and delete access.
+        #[cfg(windows)]
+        options.share_mode(1);
+        let mut file = options.open(&path).expect("read-only external lease");
         let metadata = file.metadata().expect("leased file metadata");
         assert!(metadata.is_file());
         assert_eq!(metadata.len(), binding.bytes, "exact external byte count");

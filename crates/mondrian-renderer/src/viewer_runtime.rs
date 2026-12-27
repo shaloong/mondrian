@@ -56,16 +56,6 @@ use mondrian_core::{ProgramScopesTap, WorkingColorSpace};
 use mondrian_effects::{CompiledEffectGpuPipeline, EffectColorDomain};
 use mondrian_media::{DecodedFrameResidency, DecodedGpuFrameHandleKind};
 
-/// Device calibration bound to an opaque presentation backdrop. Program Output
-/// and monitor-analysis taps remain upstream of this presentation-only matte.
-#[derive(Debug, Clone)]
-pub struct ViewerGpuDisplayCalibration {
-    /// Proven immutable display calibration LUT.
-    pub lut: Arc<DisplayCalibrationLut3d>,
-    /// Exact canvas paint and sampling identity for this output texture.
-    pub backdrop: crate::GpuDisplayCalibrationBackdrop,
-}
-
 /// Immutable renderer input for one Viewer GPU execution.
 pub struct ViewerGpuExecutionRequest<'a> {
     /// Sequence identity used only to correlate renderer diagnostics.
@@ -100,11 +90,21 @@ pub struct ViewerGpuExecutionRequest<'a> {
     /// Encoded output precision required by the presentation Adapter.
     pub output_precision: ViewerGpuOutputPrecision,
     /// Optional proven display calibration applied after the output boundary.
-    pub display_calibration: Option<ViewerGpuDisplayCalibration>,
+    pub display_calibration: Option<Arc<DisplayCalibrationLut3d>>,
+    /// Exact canvas paint and sampling geometry. Headless presentation defaults to black.
+    pub presentation_backdrop: Option<crate::GpuDisplayCalibrationBackdrop>,
     /// Optional full-raster float analysis before ICC and Viewer crop/resize.
     pub program_scopes: Option<GpuProgramScopesRequest>,
     /// Optional fused false-color, zebra, and gamut warning pass.
     pub signal_monitoring: Option<GpuSignalMonitorRequest>,
+}
+
+/// The same raster split is used for preflight allocation and command recording.
+pub(crate) struct ViewerProgramRasterLayout {
+    pub(crate) full_scope: bool,
+    pub(crate) separate_spatial_analysis: bool,
+    pub(crate) separate_monitor_scope: bool,
+    pub(crate) separate_monitor_analysis: bool,
 }
 
 impl ViewerGpuExecutionRequest<'_> {
@@ -116,19 +116,74 @@ impl ViewerGpuExecutionRequest<'_> {
         )
     }
 
-    pub(crate) fn has_distinct_scope_raster(&self) -> bool {
-        self.program_scopes.is_some()
-            && (self.source_rect != ViewerSourceRect::FULL
-                || self.width != self.output_width
-                || self.height != self.output_height)
+    pub(crate) fn backdrop(&self) -> crate::GpuDisplayCalibrationBackdrop {
+        self.presentation_backdrop
+            .unwrap_or(crate::GpuDisplayCalibrationBackdrop::solid(Color::BLACK))
     }
 
-    pub(crate) fn has_distinct_monitor_scope_raster(&self) -> bool {
-        self.has_distinct_scope_raster()
+    pub(crate) fn program_raster_layout(&self, associated: bool) -> ViewerProgramRasterLayout {
+        let full_scope = self.program_scopes.is_some()
+            && (self.source_rect != ViewerSourceRect::FULL
+                || self.width != self.output_width
+                || self.height != self.output_height);
+        let themed = associated
+            && self.backdrop() != crate::GpuDisplayCalibrationBackdrop::solid(Color::BLACK);
+        let separate_spatial_analysis = themed && (!full_scope || self.signal_monitoring.is_some());
+        let adapt = self.monitor_adaptation.requires_pass();
+        let separate_monitor_scope = adapt
+            && (full_scope || separate_spatial_analysis)
             && self
                 .program_scopes
-                .is_some_and(|scopes| scopes.tap() == ProgramScopesTap::MonitorOutput)
-            && self.monitor_adaptation.requires_pass()
+                .is_some_and(|scopes| scopes.tap() == ProgramScopesTap::MonitorOutput);
+        let separate_monitor_analysis = adapt
+            && separate_spatial_analysis
+            && self
+                .signal_monitoring
+                .is_some_and(|monitor| monitor.tap == ProgramScopesTap::MonitorOutput)
+            && (full_scope || !separate_monitor_scope);
+        ViewerProgramRasterLayout {
+            full_scope,
+            separate_spatial_analysis,
+            separate_monitor_scope,
+            separate_monitor_analysis,
+        }
+    }
+
+    pub(crate) fn may_have_associated_composite(&self) -> bool {
+        let source_may_be_associated = |source: &crate::ViewerGpuSourceLayer| {
+            if let crate::ViewerGpuSourceLayer::Media {
+                heterogeneous_input: Some(address), ..
+            } = source
+            {
+                self.heterogeneous_inputs.get(*address as usize).is_some_and(|input| {
+                    let completion = &input.completion;
+                    completion
+                        .execution_plan()
+                        .materialization(completion.gpu_suffix().output_materialization())
+                        .and_then(|m| m.residency().format().exact_format())
+                        .is_none_or(|format| format.alpha().is_premultiplied())
+                })
+            } else {
+                source
+                    .known_image_descriptors()
+                    .into_iter()
+                    .flatten()
+                    .any(|descriptor| descriptor.alpha.is_premultiplied())
+            }
+        };
+
+        self.layers.iter().any(|layer| match layer {
+            ViewerGpuExecutionLayer::Source(source) => source_may_be_associated(source),
+            ViewerGpuExecutionLayer::CrossDissolve(transition) => {
+                [&transition.left, &transition.right].into_iter().any(|input| match input {
+                    crate::ViewerGpuTransitionInput::Source(source) => {
+                        source_may_be_associated(source)
+                    }
+                    crate::ViewerGpuTransitionInput::Transparent => false,
+                })
+            }
+            ViewerGpuExecutionLayer::Adjustment { .. } => false,
+        })
     }
 }
 
@@ -242,6 +297,9 @@ pub struct ViewerGpuExecutionRuntime {
     display_calibration: GpuDisplayCalibrationRuntime,
     signal_monitor: GpuSignalMonitorRuntime,
     working_compositor: GpuFrameCompositor,
+    effect_frontier_device: Option<crate::NativeEffectFrontier>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    native_frontier: Option<crate::heterogeneous_gpu::DeviceFrontierAdmission>,
     current_frame_submission: Option<Arc<AtomicBool>>,
 }
 
@@ -342,8 +400,42 @@ impl ViewerGpuExecutionRuntime {
             display_calibration,
             signal_monitor,
             working_compositor,
+            effect_frontier_device: {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::context::metal_device_registry_id(device)
+                        .map(crate::NativeEffectFrontier::metal)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            native_frontier: None,
             current_frame_submission: None,
         })
+    }
+
+    /// Create the Viewer on its original render device, including the queue
+    /// reserved by that device for releasing native output storage.
+    pub fn new_on_context(
+        context: &crate::GpuContext,
+        policy: crate::NativeVideoImportGpuTimingPolicy,
+    ) -> Result<Self, ViewerGpuExecutionRuntimeCreateError> {
+        let mut runtime = Self::new_with_native_import_gpu_timing_policy(
+            &context.adapter,
+            &context.device,
+            &context.queue,
+            policy,
+        )?;
+        runtime.effect_frontier_device = context.effect_frontier();
+        Ok(runtime)
+    }
+
+    /// Native Effect outputs have to target this exact renderer device.
+    pub fn effect_frontier_device(&self) -> Option<crate::NativeEffectFrontier> {
+        self.effect_frontier_device.clone()
     }
 
     /// Close upload admission and transfer all resources to a poll-only owner.
@@ -363,6 +455,9 @@ impl ViewerGpuExecutionRuntime {
             display_calibration,
             signal_monitor,
             working_compositor,
+            effect_frontier_device: _,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                native_frontier: _,
             current_frame_submission: _,
         } = self;
         color_output.begin_retirement();
@@ -651,15 +746,15 @@ impl ViewerGpuExecutionRuntime {
         &self,
         request: &ViewerGpuExecutionRequest<'_>,
     ) -> Result<crate::ViewerGpuActiveWorkingSetEstimate, ViewerGpuExecutionError> {
-        if let Some(calibration) = &request.display_calibration {
-            if calibration.lut.source_color_space()
-                != request.monitor_adaptation.monitor_color_space()
-            {
-                return Err(ViewerGpuExecutionError::Calibration(
-                    "ICC source does not match the monitor signal".to_owned(),
-                ));
-            }
-            calibration.backdrop.validate().map_err(ViewerGpuExecutionError::Calibration)?;
+        if let Some(calibration) = &request.display_calibration
+            && calibration.source_color_space() != request.monitor_adaptation.monitor_color_space()
+        {
+            return Err(ViewerGpuExecutionError::Calibration(
+                "ICC source does not match the monitor signal".to_owned(),
+            ));
+        }
+        if let Some(backdrop) = request.presentation_backdrop {
+            backdrop.validate().map_err(ViewerGpuExecutionError::PresentationMatte)?;
         }
         let mut active_working_set =
             estimate_viewer_gpu_active_working_set(request).map_err(|error| match error {
@@ -993,7 +1088,28 @@ impl ViewerGpuExecutionRuntime {
                     "Program Output backend preparation is pending".to_owned(),
                 )
             })?;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if self.native_frontier.is_none()
+            && request.heterogeneous_inputs.iter().any(|input| {
+                input
+                    .completion
+                    .boundary_values()
+                    .iter()
+                    .any(|value| value.device_frame().is_some())
+            })
+        {
+            self.native_frontier = Some(
+                crate::heterogeneous_gpu::DeviceFrontierAdmission::new(device, queue).map_err(
+                    |error| {
+                        ViewerGpuExecutionError::HeterogeneousContinuation(Box::new(
+                            HeterogeneousGpuContinuationError::DeviceFrontier(error),
+                        ))
+                    },
+                )?,
+            );
+        }
         let input_prepare_started = Instant::now();
+        let may_have_associated_composite = request.may_have_associated_composite();
         let mut heterogeneous_inputs = std::mem::take(&mut request.heterogeneous_inputs)
             .into_iter()
             .map(Some)
@@ -1009,6 +1125,8 @@ impl ViewerGpuExecutionRuntime {
             device,
             queue,
             encoder,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.native_frontier.as_ref(),
         )?;
         let input_prepare_us = elapsed_us(input_prepare_started);
         let working_composite_started = Instant::now();
@@ -1101,30 +1219,30 @@ impl ViewerGpuExecutionRuntime {
         )?;
         let program_output_boundary_started = Instant::now();
         let program_output_texture_format = request.program_output_texture_format();
-        let program_output_record = color_output
-            .record_wgpu_output_boundary_gpu_frame_owned_backend(
-                request.program_output_boundary,
-                &spatial_output,
-                program_output_texture_format,
-                RenderColorTransformGpuOptions::default(),
-                RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
-                    device,
-                    queue,
-                    encoder,
-                    load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                },
-            )
-            .map_err(|error| ViewerGpuExecutionError::ProgramOutputBoundary(Box::new(error)))?;
-        stage_diagnostics.accumulate(program_output_record.stage_diagnostics);
-        let presentation_program_output = program_output_record.materialized.output;
-        // Viewer filtering stays in working-linear space. Scopes instead sample
-        // the complete composite through the same Program boundary and session.
-        // Full-size uncropped presentation already supplies that exact raster.
-        let program_output = if request.has_distinct_scope_raster() {
-            let canonical_record = color_output
+        let associated = spatial_output.descriptor().alpha.is_premultiplied();
+        if associated && !may_have_associated_composite {
+            return Err(ViewerGpuExecutionError::PresentationMatte(
+                "associated working output was not covered by the frame resource estimate".into(),
+            ));
+        }
+        let black = crate::GpuDisplayCalibrationBackdrop::solid(Color::BLACK);
+        let backdrop = request.backdrop();
+        let rasters = request.program_raster_layout(associated);
+        let mut record_program = |input: &GpuColorFrameHandle, matte| {
+            let resolved;
+            let input = if let Some(backdrop) = matte {
+                resolved = self
+                    .display_calibration
+                    .record_matte(device, encoder, color_output, input, backdrop)
+                    .map_err(ViewerGpuExecutionError::PresentationMatte)?;
+                &resolved
+            } else {
+                input
+            };
+            let record = color_output
                 .record_wgpu_output_boundary_gpu_frame_owned_backend(
                     request.program_output_boundary,
-                    &composite.output,
+                    input,
                     program_output_texture_format,
                     RenderColorTransformGpuOptions::default(),
                     RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
@@ -1135,10 +1253,22 @@ impl ViewerGpuExecutionRuntime {
                     },
                 )
                 .map_err(|error| ViewerGpuExecutionError::ProgramOutputBoundary(Box::new(error)))?;
-            stage_diagnostics.accumulate(canonical_record.stage_diagnostics);
-            canonical_record.materialized.output
+            stage_diagnostics.accumulate(record.stage_diagnostics);
+            Ok::<_, ViewerGpuExecutionError>(record.materialized.output)
+        };
+        // Resolve associated emission over the canvas before a nonlinear
+        // display transform. Analysis always observes the signal over black.
+        let presentation_program_output =
+            record_program(&spatial_output, associated.then_some(backdrop))?;
+        let spatial_analysis_program = if rasters.separate_spatial_analysis {
+            record_program(&spatial_output, Some(black))?
         } else {
             presentation_program_output.clone()
+        };
+        let program_output = if rasters.full_scope {
+            record_program(&composite.output, associated.then_some(black))?
+        } else {
+            spatial_analysis_program.clone()
         };
         let program_output_boundary_us = elapsed_us(program_output_boundary_started);
         mark_gpu_stage(
@@ -1147,13 +1277,16 @@ impl ViewerGpuExecutionRuntime {
             ViewerGpuExecutionGpuStage::ProgramOutputBoundary,
         )?;
         let monitor_adaptation_started = Instant::now();
-        let output = if let Some(transform) = request.monitor_adaptation.gpu_transform() {
-            let monitor_record = color_output
+        let mut adapt = |input: &GpuColorFrameHandle, label| {
+            let Some(transform) = request.monitor_adaptation.gpu_transform() else {
+                return Ok(input.clone());
+            };
+            let record = color_output
                 .record_wgpu_intermediate_color_transform_owned_backend(
                     &transform,
-                    &presentation_program_output,
+                    input,
                     GpuColorFrameTextureFormat::Rgba16Float,
-                    "viewer-monitor-adaptation",
+                    label,
                     RenderColorTransformGpuOptions::default(),
                     RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
                         device,
@@ -1163,35 +1296,22 @@ impl ViewerGpuExecutionRuntime {
                     },
                 )
                 .map_err(|error| ViewerGpuExecutionError::MonitorAdaptation(Box::new(error)))?;
-            stage_diagnostics.accumulate(monitor_record.stage_diagnostics);
-            monitor_record.materialized.output
-        } else {
-            presentation_program_output.clone()
+            stage_diagnostics.accumulate(record.stage_diagnostics);
+            Ok::<_, ViewerGpuExecutionError>(record.materialized.output)
         };
-        let monitor_scope_output = if request.has_distinct_monitor_scope_raster() {
-            let transform = request
-                .monitor_adaptation
-                .gpu_transform()
-                .expect("distinct monitor Scope requires adaptation");
-            let monitor_record = color_output
-                .record_wgpu_intermediate_color_transform_owned_backend(
-                    &transform,
-                    &program_output,
-                    GpuColorFrameTextureFormat::Rgba16Float,
-                    "scope-monitor-adaptation",
-                    RenderColorTransformGpuOptions::default(),
-                    RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
-                        device,
-                        queue,
-                        encoder,
-                        load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    },
-                )
-                .map_err(|error| ViewerGpuExecutionError::MonitorAdaptation(Box::new(error)))?;
-            stage_diagnostics.accumulate(monitor_record.stage_diagnostics);
-            Some(monitor_record.materialized.output)
+        let output = adapt(&presentation_program_output, "viewer-monitor-adaptation")?;
+        let monitor_scope_output = rasters
+            .separate_monitor_scope
+            .then(|| adapt(&program_output, "scope-monitor-adaptation"))
+            .transpose()?;
+        let spatial_analysis_monitor = if rasters.separate_monitor_analysis {
+            adapt(&spatial_analysis_program, "monitor-analysis-adaptation")?
+        } else if !request.monitor_adaptation.requires_pass() {
+            spatial_analysis_program.clone()
+        } else if rasters.separate_spatial_analysis && !rasters.full_scope {
+            monitor_scope_output.as_ref().unwrap_or(&output).clone()
         } else {
-            None
+            output.clone()
         };
         let monitor_adaptation_us = elapsed_us(monitor_adaptation_started);
         mark_gpu_stage(
@@ -1245,8 +1365,8 @@ impl ViewerGpuExecutionRuntime {
         let signal_monitoring_started = Instant::now();
         let (mut output, output_owner) = if let Some(monitoring) = request.signal_monitoring {
             let signal = match monitoring.tap {
-                ProgramScopesTap::ProgramOutput => &presentation_program_output,
-                ProgramScopesTap::MonitorOutput => &output,
+                ProgramScopesTap::ProgramOutput => &spatial_analysis_program,
+                ProgramScopesTap::MonitorOutput => &spatial_analysis_monitor,
             };
             let signal_resource = color_output.frame_table().get(signal).map_err(|error| {
                 ViewerGpuExecutionError::ProgramOutputMissing(format!("{error:?}"))
@@ -1302,79 +1422,71 @@ impl ViewerGpuExecutionRuntime {
                     ViewerGpuExecutionError::Calibration(format!("signal-monitor transfer: {e:?}"))
                 })?;
             }
-            let engine = mondrian_core::types::ColorEngine::mondrian_standard();
-            let decode = crate::RenderIntermediateColorTransform {
-                output_identity: WorkingColorSpace::LinearRec709.into(),
-                output_domain: crate::ColorFrameDomain::Display,
-                output_encoding: crate::ColorFrameEncoding::LinearFloat,
-                engine: engine.clone(),
-            };
-            let linear = color_output
-                .record_wgpu_intermediate_color_transform_owned_backend(
-                    &decode,
-                    &output,
-                    GpuColorFrameTextureFormat::Rgba32Float,
-                    "viewer-display-linear",
-                    RenderColorTransformGpuOptions::default(),
-                    RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
-                        device,
-                        queue,
-                        encoder,
-                        load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    },
-                )
-                .map_err(|e| ViewerGpuExecutionError::Calibration(format!("{e:?}")))?;
-            stage_diagnostics.accumulate(linear.stage_diagnostics);
-            let matted = {
-                let (table, ids) = color_output.frame_table_and_ids_mut();
-                let input = table.get(&linear.materialized.output).map_err(|e| {
-                    ViewerGpuExecutionError::Calibration(format!("display-linear input: {e:?}"))
-                })?;
-                self.display_calibration
-                    .matte
-                    .get_or_insert_with(|| {
-                        crate::display_matte::GpuDisplayMattePipeline::new(device)
-                    })
-                    .record(
-                        device,
-                        encoder,
-                        ids,
-                        &self.resource_pool,
-                        input,
-                        calibration.backdrop,
+            // Associated presentation is already opaque in scene light.
+            // Device calibration still operates on the monitor-encoded signal.
+            let icc_input = if associated {
+                output
+            } else {
+                let engine = mondrian_core::types::ColorEngine::mondrian_standard();
+                let decode = crate::RenderIntermediateColorTransform {
+                    output_identity: WorkingColorSpace::LinearRec709.into(),
+                    output_domain: crate::ColorFrameDomain::Display,
+                    output_encoding: crate::ColorFrameEncoding::LinearFloat,
+                    engine: engine.clone(),
+                };
+                let linear = color_output
+                    .record_wgpu_intermediate_color_transform_owned_backend(
+                        &decode,
+                        &output,
+                        GpuColorFrameTextureFormat::Rgba32Float,
+                        "viewer-display-linear",
+                        RenderColorTransformGpuOptions::default(),
+                        RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
+                            device,
+                            queue,
+                            encoder,
+                            load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        },
                     )
-                    .map_err(ViewerGpuExecutionError::Calibration)?
-            };
-            let matted_handle = matted.handle().clone();
-            color_output.frame_table_mut().insert(matted).map_err(|e| {
-                ViewerGpuExecutionError::Calibration(format!("display matte transfer: {e:?}"))
-            })?;
-            let encode = crate::RenderIntermediateColorTransform {
-                output_identity: calibration.lut.source_color_space().into(),
-                output_domain: crate::ColorFrameDomain::Display,
-                output_encoding: crate::ColorFrameEncoding::EncodedFloat,
-                engine,
-            };
-            let encoded = color_output
-                .record_wgpu_intermediate_color_transform_owned_backend(
-                    &encode,
-                    &matted_handle,
-                    GpuColorFrameTextureFormat::Rgba16Float,
-                    "viewer-display-matted-signal",
-                    RenderColorTransformGpuOptions::default(),
-                    RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
+                    .map_err(|e| ViewerGpuExecutionError::Calibration(format!("{e:?}")))?;
+                stage_diagnostics.accumulate(linear.stage_diagnostics);
+                let matted_handle = self
+                    .display_calibration
+                    .record_matte(
                         device,
-                        queue,
                         encoder,
-                        load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    },
-                )
-                .map_err(|e| ViewerGpuExecutionError::Calibration(format!("{e:?}")))?;
-            stage_diagnostics.accumulate(encoded.stage_diagnostics);
-            let output_resource =
-                color_output.frame_table().get(&encoded.materialized.output).map_err(|e| {
-                    ViewerGpuExecutionError::Calibration(format!("matted signal: {e:?}"))
-                })?;
+                        color_output,
+                        &linear.materialized.output,
+                        backdrop,
+                    )
+                    .map_err(ViewerGpuExecutionError::Calibration)?;
+                let encode = crate::RenderIntermediateColorTransform {
+                    output_identity: calibration.source_color_space().into(),
+                    output_domain: crate::ColorFrameDomain::Display,
+                    output_encoding: crate::ColorFrameEncoding::EncodedFloat,
+                    engine,
+                };
+                let encoded = color_output
+                    .record_wgpu_intermediate_color_transform_owned_backend(
+                        &encode,
+                        &matted_handle,
+                        GpuColorFrameTextureFormat::Rgba16Float,
+                        "viewer-display-matted-signal",
+                        RenderColorTransformGpuOptions::default(),
+                        RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
+                            device,
+                            queue,
+                            encoder,
+                            load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        },
+                    )
+                    .map_err(|e| ViewerGpuExecutionError::Calibration(format!("{e:?}")))?;
+                stage_diagnostics.accumulate(encoded.stage_diagnostics);
+                encoded.materialized.output
+            };
+            let output_resource = color_output.frame_table().get(&icc_input).map_err(|e| {
+                ViewerGpuExecutionError::Calibration(format!("matted signal: {e:?}"))
+            })?;
             let calibrated = self
                 .display_calibration
                 .record(
@@ -1382,7 +1494,7 @@ impl ViewerGpuExecutionRuntime {
                     queue,
                     encoder,
                     output_resource,
-                    calibration.lut,
+                    calibration,
                     GpuColorFrameTextureFormat::Rgba16Float,
                 )
                 .map_err(|error| ViewerGpuExecutionError::Calibration(error.to_string()))?;
@@ -1681,6 +1793,26 @@ impl ViewerGpuExecutionRecord {
         self.heterogeneous_continuations.len()
     }
 
+    /// Submit the Viewer commands together with any native image acquires.
+    /// Only this submission may feed the subsequent publication receipt.
+    pub fn submit_commands(
+        &mut self,
+        queue: &wgpu::Queue,
+        command: wgpu::CommandBuffer,
+    ) -> Result<wgpu::SubmissionIndex, ViewerGpuExecutionError> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let acquires = self
+                .heterogeneous_continuations
+                .iter_mut()
+                .flat_map(|continuation| std::mem::take(&mut continuation.acquires));
+            crate::context::VulkanShaderAcquire::submit(queue, acquires, command)
+                .map_err(ViewerGpuExecutionError::VulkanAcquire)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        Ok(queue.submit([command]))
+    }
+
     /// Bind every recorded heterogeneous continuation to the exact Adapter
     /// submission containing this Viewer frame.
     ///
@@ -1735,15 +1867,14 @@ impl ViewerHeterogeneousGpuSubmissionBatch {
     ) -> Result<ViewerHeterogeneousGpuCompletedBatch, HeterogeneousGpuContinuationError> {
         let mut continuations = self.continuations.into_iter();
         let Some(first) = continuations.next() else {
-            return Ok(ViewerHeterogeneousGpuCompletedBatch { continuations: Vec::new() });
+            return Ok(ViewerHeterogeneousGpuCompletedBatch::default());
         };
         let mut completed = Vec::with_capacity(continuations.len().saturating_add(1));
         completed.push(first.wait_until(device, deadline)?);
-        completed.extend(
-            continuations
-                .map(HeterogeneousGpuSubmittedContinuation::complete_after_observed_submission),
-        );
-        Ok(ViewerHeterogeneousGpuCompletedBatch { continuations: completed })
+        for continuation in continuations {
+            completed.push(continuation.complete_after_observed_submission()?);
+        }
+        Ok(ViewerHeterogeneousGpuCompletedBatch { continuations: completed, failure: None })
     }
 
     /// Register one short queue-completion callback for this whole Viewer
@@ -1758,12 +1889,20 @@ impl ViewerHeterogeneousGpuSubmissionBatch {
         callback: impl FnOnce(ViewerHeterogeneousGpuCompletedBatch) + Send + 'static,
     ) {
         queue.on_submitted_work_done(move || {
-            let continuations = self
+            let result: Result<Vec<_>, _> = self
                 .continuations
                 .into_iter()
                 .map(HeterogeneousGpuSubmittedContinuation::complete_after_observed_submission)
                 .collect();
-            callback(ViewerHeterogeneousGpuCompletedBatch { continuations });
+            callback(match result {
+                Ok(continuations) => {
+                    ViewerHeterogeneousGpuCompletedBatch { continuations, failure: None }
+                }
+                Err(error) => ViewerHeterogeneousGpuCompletedBatch {
+                    continuations: Vec::new(),
+                    failure: Some(error),
+                },
+            });
         });
     }
 }
@@ -1773,6 +1912,7 @@ impl ViewerHeterogeneousGpuSubmissionBatch {
 #[derive(Default)]
 pub struct ViewerHeterogeneousGpuCompletedBatch {
     continuations: Vec<HeterogeneousGpuCompletedContinuation>,
+    failure: Option<HeterogeneousGpuContinuationError>,
 }
 
 impl ViewerHeterogeneousGpuCompletedBatch {
@@ -1786,9 +1926,14 @@ impl ViewerHeterogeneousGpuCompletedBatch {
         self.continuations.len()
     }
 
+    /// A failed validation invalidates the entire candidate.
+    pub fn failure(&self) -> Option<&HeterogeneousGpuContinuationError> {
+        self.failure.as_ref()
+    }
+
     /// Whether the batch contains no heterogeneous work.
     pub fn is_empty(&self) -> bool {
-        self.continuations.is_empty()
+        self.continuations.is_empty() && self.failure.is_none()
     }
 }
 
@@ -1855,6 +2000,9 @@ pub enum ViewerGpuPresentationOutputTakeError {
 /// Stage-specific failures from the shared Viewer GPU execution Interface.
 #[derive(Debug, thiserror::Error)]
 pub enum ViewerGpuExecutionError {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[error("could not submit the Viewer Vulkan acquire: {0}")]
+    VulkanAcquire(#[source] crate::context::VulkanOpaqueStorageError),
     /// The exact backend contract could not be prepared by its existing owner.
     #[error("Viewer Program Output backend preparation failed: {0}")]
     BackendPreparation(#[source] Arc<crate::ViewerGpuBackendPreparationError>),
@@ -1951,6 +2099,9 @@ pub enum ViewerGpuExecutionError {
     ProgramOutputMissing(String),
     #[error("Viewer GPU display output is missing: {0}")]
     DisplayOutputMissing(String),
+    /// Presentation-only alpha resolution failed before display encoding.
+    #[error("Viewer GPU presentation matte failed: {0}")]
+    PresentationMatte(String),
     #[error("Viewer GPU display calibration failed: {0}")]
     Calibration(String),
     #[error("Viewer GPU profiling stage marker failed: {0}")]
@@ -2108,6 +2259,8 @@ fn prepare_composite<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    native_frontier: Option<&crate::heterogeneous_gpu::DeviceFrontierAdmission>,
 ) -> Result<PreparedComposite<'a>, ViewerGpuExecutionError> {
     let mut prepared = PreparedComposite {
         gpu_input_handles: Vec::new(),
@@ -2138,6 +2291,8 @@ fn prepare_composite<'a>(
                     device,
                     queue,
                     encoder,
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    native_frontier,
                 )?;
                 prepared.nodes.push(PreparedCompositeNode::Layer(layer));
             }
@@ -2188,6 +2343,8 @@ fn prepare_composite<'a>(
                     device,
                     queue,
                     encoder,
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    native_frontier,
                 )?;
                 let right = prepare_transition_input(
                     right,
@@ -2203,6 +2360,8 @@ fn prepare_composite<'a>(
                     device,
                     queue,
                     encoder,
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    native_frontier,
                 )?;
                 if left.is_some() || right.is_some() {
                     prepared.nodes.push(PreparedCompositeNode::CrossDissolve {
@@ -2233,6 +2392,8 @@ fn prepare_transition_input<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    native_frontier: Option<&crate::heterogeneous_gpu::DeviceFrontierAdmission>,
 ) -> Result<Option<PreparedCompositeLayer<'a>>, ViewerGpuExecutionError> {
     if weight <= 0.0 {
         return Ok(None);
@@ -2257,6 +2418,8 @@ fn prepare_transition_input<'a>(
             device,
             queue,
             encoder,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            native_frontier,
         )
         .map(Some),
     }
@@ -2276,6 +2439,8 @@ fn prepare_source_layer<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    native_frontier: Option<&crate::heterogeneous_gpu::DeviceFrontierAdmission>,
 ) -> Result<PreparedCompositeLayer<'a>, ViewerGpuExecutionError> {
     match source_layer {
         crate::ViewerGpuSourceLayer::Media {
@@ -2341,7 +2506,7 @@ fn prepare_source_layer<'a>(
                 }
                 let recorded = {
                     let (frame_table, frame_ids) = runtime.frame_table_and_ids_mut();
-                    HeterogeneousGpuRecordResources::new(
+                    let mut resources = HeterogeneousGpuRecordResources::new(
                         device,
                         queue,
                         encoder,
@@ -2349,9 +2514,10 @@ fn prepare_source_layer<'a>(
                         frame_table,
                         compositor,
                         Some(resource_pool),
-                    )
-                    .record(input.request, input.completion)
-                    .map_err(|error| {
+                    );
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    resources.bind_inline_device_frontier(native_frontier);
+                    resources.record(input.request, input.completion).map_err(|error| {
                         ViewerGpuExecutionError::HeterogeneousContinuation(Box::new(error))
                     })?
                 };
@@ -2496,12 +2662,31 @@ fn prepare_source_layer<'a>(
                     }
                 }
             };
-            let (source, effect_plan, pipeline) = if let Some(spatial_plan) = spatial_plan {
-                // The chain records the whole graph, including its point stages,
-                // so attaching a point plan as well would double-apply the graph.
-                (source, None, Some(spatial_plan.pipeline.as_ref()))
-            } else if effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb {
-                (source, Some(effect_plan.as_ref()), None)
+            // Associated samples need a typed resident frame; the compositor
+            // may reuse it exactly but may not treat it as straight upload data.
+            let source = match source {
+                PreparedCompositeLayerSource::CpuFrame(frame)
+                    if frame.descriptor().alpha.is_premultiplied()
+                        && effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb =>
+                {
+                    let upload = runtime.upload_wgpu_working_frame(device, queue, frame).map_err(
+                        |error| {
+                            ViewerGpuExecutionError::InputPreparation(format!(
+                                "associated working source upload failed: {error:?}"
+                            ))
+                        },
+                    )?;
+                    prepared.input_stage_diagnostics.accumulate(upload.stage_diagnostics);
+                    let index = prepared.gpu_input_handles.len();
+                    prepared.gpu_input_handles.push(upload.output);
+                    PreparedCompositeLayerSource::GpuFrame(index)
+                }
+                source => source,
+            };
+            let (source, effect_plan) = if effect_plan.processing_domain()
+                == EffectColorDomain::SceneLinearRgb
+            {
+                (source, Some(effect_plan.as_ref()))
             } else {
                 let input = match source {
                     PreparedCompositeLayerSource::GpuFrame(index) => {
@@ -2571,7 +2756,7 @@ fn prepare_source_layer<'a>(
                     queue,
                     encoder,
                 )?;
-                (PreparedCompositeLayerSource::GpuFrame(index), None, None)
+                (PreparedCompositeLayerSource::GpuFrame(index), None)
             };
             let auxiliary = prepare_visual_auxiliary_inputs(
                 spatial_plan.as_ref(),
@@ -2590,7 +2775,7 @@ fn prepare_source_layer<'a>(
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(*blend_mode),
                 transform: *transform,
                 effect_plan,
-                spatial_plan: pipeline,
+                spatial_plan: spatial_plan.as_ref().map(|plan| plan.pipeline.as_ref()),
                 auxiliary,
                 frame_seed: *frame_seed,
             })
@@ -3315,10 +3500,8 @@ mod tests {
                 output_width: 4,
                 output_height: 4,
                 output_precision,
-                display_calibration: display_calibration.map(|lut| ViewerGpuDisplayCalibration {
-                    lut,
-                    backdrop: crate::GpuDisplayCalibrationBackdrop::solid(Color::BLACK),
-                }),
+                display_calibration,
+                presentation_backdrop: None,
                 program_scopes: None,
                 signal_monitoring: None,
             },
@@ -3491,6 +3674,7 @@ mod tests {
                         output_height: 4,
                         output_precision: plan.output_precision,
                         display_calibration: None,
+                        presentation_backdrop: None,
                         program_scopes: None,
                         signal_monitoring: None,
                     },
@@ -3881,6 +4065,7 @@ mod tests {
                     output_height: 64,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 }
@@ -4035,6 +4220,7 @@ mod tests {
                         output_height: 4,
                         output_precision: ViewerGpuOutputPrecision::Encoded8,
                         display_calibration: None,
+                        presentation_backdrop: None,
                         program_scopes: None,
                         signal_monitoring: None,
                     },
@@ -4389,6 +4575,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: Some(
                         GpuProgramScopesRequest::new(
                             ColorSpace::Rec709,
@@ -4448,6 +4635,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: Some(
                         GpuProgramScopesRequest::with_controls(
                             ColorSpace::DisplayP3,
@@ -4573,6 +4761,7 @@ mod tests {
                         output_height: 4,
                         output_precision: ViewerGpuOutputPrecision::Encoded8,
                         display_calibration: None,
+                        presentation_backdrop: None,
                         program_scopes: None,
                         signal_monitoring: None,
                     },
@@ -4678,6 +4867,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -4775,6 +4965,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -4868,6 +5059,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -4947,6 +5139,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -5037,6 +5230,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -5173,6 +5367,7 @@ mod tests {
                 output_height: 1,
                 output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
                 display_calibration: None,
+                presentation_backdrop: None,
                 program_scopes: None,
                 signal_monitoring: None,
             };
@@ -5386,6 +5581,7 @@ mod tests {
                     output_height: HEIGHT * 2,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -5534,6 +5730,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },
@@ -5671,6 +5868,7 @@ mod tests {
                     output_height: 4,
                     output_precision: ViewerGpuOutputPrecision::Encoded8,
                     display_calibration: None,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 },

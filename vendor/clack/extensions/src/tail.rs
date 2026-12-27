@@ -121,13 +121,13 @@ mod host {
     /// Implementation of the Host-side of the Tail extension.
     pub trait HostTailImpl {
         /// Informs the host that the plugin's tail length has changed and needs to be updated.
-        fn changed(&mut self);
+        fn changed(&self);
     }
 
     // SAFETY: The given struct is the CLAP extension struct for the matching side of this extension.
     unsafe impl<H> ExtensionImplementation<H> for HostTail
     where
-        H: for<'a> HostHandlers<AudioProcessor<'a>: HostTailImpl>,
+        H: for<'a> HostHandlers<Shared<'a>: HostTailImpl>,
     {
         #[doc(hidden)]
         const IMPLEMENTATION: RawExtensionImplementation =
@@ -136,15 +136,18 @@ mod host {
             });
     }
 
-    #[allow(clippy::missing_safety_doc)]
     unsafe extern "C" fn changed<H>(host: *const clap_host)
     where
-        for<'a> H: HostHandlers<AudioProcessor<'a>: HostTailImpl>,
+        for<'a> H: HostHandlers<Shared<'a>: HostTailImpl>,
     {
-        HostWrapper::<H>::handle(host, |host| {
-            host.audio_processor()?.as_mut().changed();
-            Ok(())
-        });
+        // SAFETY: the ABI caller supplies the matching live host. Only Shared
+        // is borrowed, so a wrong-thread callback never aliases the audio handler.
+        let _ = unsafe {
+            HostWrapper::<H>::handle_observation(host, |host| {
+                host.shared().changed();
+                Ok(())
+            })
+        };
     }
 }
 

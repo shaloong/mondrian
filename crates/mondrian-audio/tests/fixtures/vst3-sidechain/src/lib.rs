@@ -7,11 +7,28 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::{ptr, slice};
 
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 use std::thread::{self, ThreadId};
+#[path = "../../vst3_retirement_audit.rs"]
+mod vst3_retirement_audit;
+use vst3_retirement_audit::RetirementAudit;
+
+// SDK plain-enum constants are signed on Windows and unsigned on Unix; the
+// corresponding interface arguments and POD fields remain signed int32.
+// Preserve their ABI bits once, rather than changing callbacks or speaker widths.
+const INPUT: BusDirection = i32::from_ne_bytes(BusDirections_::kInput.to_ne_bytes());
+const OUTPUT: BusDirection = i32::from_ne_bytes(BusDirections_::kOutput.to_ne_bytes());
+const AUDIO: MediaType = i32::from_ne_bytes(MediaTypes_::kAudio.to_ne_bytes());
+const EVENT: MediaType = i32::from_ne_bytes(MediaTypes_::kEvent.to_ne_bytes());
+const SAMPLE32: i32 = i32::from_ne_bytes(SymbolicSampleSizes_::kSample32.to_ne_bytes());
+const SAMPLE64: i32 = i32::from_ne_bytes(SymbolicSampleSizes_::kSample64.to_ne_bytes());
+#[cfg(test)]
+const REALTIME: i32 = i32::from_ne_bytes(ProcessModes_::kRealtime.to_ne_bytes());
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let c_string = CString::new(src).unwrap_or_else(|_| CString::default());
@@ -78,8 +95,34 @@ unsafe fn read_gain_state(stream: *mut IBStream) -> Option<(f64, u32)> {
     }
     let gain = f64::from_le_bytes(bytes[8..16].try_into().ok()?);
     let mode = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
-    (gain.is_finite() && (0.0..=1.0).contains(&gain) && mode <= 11).then_some((gain, mode))
+    (gain.is_finite() && (0.0..=1.0).contains(&gain) && mode <= FIRST_PROCESS_LATENCY_NOTICE)
+        .then_some((gain, mode))
 }
+
+const IO_NEGOTIABLE: u32 = 14;
+const IO_FIXED: u32 = 15;
+const IO_PROPOSED: u32 = 16;
+const IO_INCOMPATIBLE: u32 = 17;
+const IO_CONFIRMED: u32 = 18;
+const RESTORED_MONO: u32 = 19;
+const RESTORED_MONO_LATE_NOTICE: u32 = 20;
+const IO_WIDTH_STEREO: u32 = 21;
+const IO_WIDTH_REQUESTED: u32 = 22;
+const IO_WIDTH_MONO: u32 = 23;
+const IO_AUX_MONO: u32 = 24;
+const IO_AUX_WIDENING: u32 = 25;
+const IO_AUX_WIDE: u32 = 26;
+const STEP_METER_MODE: u32 = 27;
+const IO_WIDTH_STEREO_LIVE: u32 = 28;
+const IO_WIDTH_STEREO_LOOP: u32 = 29;
+const ACTIVATION_LATENCY_NOTICE: u32 = 30;
+// Each new component requests one latency refresh after real DSP. The
+// delay stays constant and the notice is not part of persistent state.
+const FIRST_PROCESS_LATENCY_NOTICE: u32 = 31;
+const DELAY_PLANES_PER_BUS: usize = 2;
+const DELAY_FRAMES_MAX: usize = 7;
+const DELAY_SAMPLES_PER_BUS: usize = DELAY_PLANES_PER_BUS * DELAY_FRAMES_MAX;
+const RESTORED_IO_FLAGS: i32 = RestartFlags_::kIoChanged | RestartFlags_::kLatencyChanged;
 
 unsafe fn write_gain_state(stream: *mut IBStream, gain: f64, mode: u32) -> tresult {
     let Some(stream) = ComRef::from_raw(stream) else {
@@ -289,6 +332,57 @@ fn canonical_musical_context(data: &ProcessData, prepared_rate: u64) -> Option<(
 #[path = "../../native-meter-oracle.rs"]
 mod meter_oracle;
 
+fn step_tempo_context(data: &ProcessData, prepared_rate: u64, meter_changes: bool) -> Option<(i64, f32)> {
+    // SAFETY: the native call retains its ProcessContext for this callback.
+    let context = unsafe { data.processContext.as_ref()? };
+    let start = context.projectTimeSamples;
+    if !(0..2_100).contains(&start) {
+        return None;
+    }
+    let (limit, quarter_notes, tempo) = match start {
+        ..7 => (7, (6 * start - 67) as f64 / 144_000.0, 120.0_f64),
+        7..12 => (12, (start - 9) as f64 / 12_000.0, 240.0),
+        _ => (2_100, (start - 3) as f64 / 36_000.0, 80.0),
+    };
+    use ProcessContext_::StatesAndFlags_ as S;
+    let mut flags = (S::kPlaying | S::kProjectTimeMusicValid | S::kTempoValid) as u32;
+    let cycle = context.state & S::kCycleActive as u32 != 0;
+    if cycle {
+        flags |= (S::kCycleActive | S::kCycleValid) as u32;
+        if [context.cycleStartMusic.to_bits(), context.cycleEndMusic.to_bits()]
+            != [(-37.0_f64 / 144_000.0).to_bits(), (11.0_f64 / 36_000.0).to_bits()]
+        {
+            return None;
+        }
+    } else if context.cycleStartMusic != 0.0 || context.cycleEndMusic != 0.0 {
+        return None;
+    }
+    if meter_changes {
+        flags |= (S::kBarPositionValid | S::kTimeSigValid) as u32;
+        let (n, d, start) = match start {
+            ..7 => (4, 4, -4.0_f64),
+            7..12 => (7, 8, -3.0_f64 / 16_000.0),
+            _ => (5, 4, 1.0_f64 / 4_000.0),
+        };
+        if (context.timeSigNumerator, context.timeSigDenominator) != (n, d)
+            || context.barPositionMusic.to_bits() != start.to_bits()
+        {
+            return None;
+        }
+    }
+    if context.sampleRate.to_bits() != prepared_rate
+        || context.sampleRate != 48_000.0
+        || context.state != flags
+        || context.projectTimeMusic.to_bits() != quarter_notes.to_bits()
+        || context.tempo.to_bits() != tempo.to_bits()
+        || data.numSamples <= 0
+        || start.checked_add(i64::from(data.numSamples))? > limit
+    {
+        return None;
+    }
+    Some((start, context.tempo as f32 / 1024.0 + if cycle { 0.25 } else { 0.0 }))
+}
+
 fn meter_context(data: &ProcessData, prepared_rate: u64) -> Option<(i64, i32, f32)> {
     if data.processContext.is_null()
         || !(1..=meter_oracle::MAX_BLOCK_FRAMES as i32).contains(&data.numSamples)
@@ -346,16 +440,22 @@ fn meter_context(data: &ProcessData, prepared_rate: u64) -> Option<(i64, i32, f3
 struct GainProcessor {
     mode: AtomicU32,
     active: AtomicBool,
+    processing: AtomicBool,
+    latency_notice_sent: AtomicBool,
     active_buses: AtomicU32,
-    delay: [AtomicU32; 14],
+    renamed: AtomicBool,
+    delay: [AtomicU32; 2 * DELAY_SAMPLES_PER_BUS],
     configured_latency: AtomicUsize,
     connection: RefCell<Option<ComPtr<IConnectionPoint>>>,
+    host: RefCell<Option<ComPtr<IHostApplication>>>,
     control_thread: Cell<Option<ThreadId>>,
     position: AtomicUsize,
     gain: AtomicU64,
     sample_rate: AtomicU64,
     // Mode7-only, non-restorable diagnostic count of actual process attempts.
     musical_attempts: AtomicU64,
+    loop_previous_sample: AtomicI64,
+    loop_restart_sample: AtomicI64,
     // The factory records this object's stable COM identity without retaining a
     // self-reference. It remains valid until the component's final COM release.
     exchange_processor: AtomicPtr<IAudioProcessor>,
@@ -364,6 +464,7 @@ struct GainProcessor {
     exchange: RefCell<Option<ComPtr<IDataExchangeHandler>>>,
     profile_queue: AtomicU32,
     profile_notification_pending: AtomicBool,
+    retirement_audit: Option<RetirementAudit>,
 }
 
 impl Class for GainProcessor {
@@ -378,8 +479,22 @@ impl Class for GainProcessor {
 impl GainProcessor {
     fn audio_channels(&self, direction: BusDirection, index: i32) -> i32 {
         let mode = self.mode.load(Ordering::Relaxed);
-        if (mode == 10 && direction == BusDirections_::kInput && index == 1)
-            || (mode == 11 && (index == 0 || (direction == BusDirections_::kInput && index == 2)))
+        if matches!(mode, IO_AUX_MONO | IO_AUX_WIDENING | IO_AUX_WIDE) {
+            let widened_aux = index == 1
+                && (mode == IO_AUX_WIDE
+                    || (mode == IO_AUX_WIDENING && !self.active.load(Ordering::Acquire)));
+            return if widened_aux { 2 } else { 1 };
+        }
+        if (matches!(
+            mode,
+            10 | RESTORED_MONO | RESTORED_MONO_LATE_NOTICE | IO_WIDTH_MONO
+        ) && direction == INPUT
+            && index == 1)
+            || (mode == 11 && (index == 0 || (direction == INPUT && index == 2)))
+            || (!self.active.load(Ordering::Acquire)
+                && direction == INPUT
+                && ((matches!(mode, IO_PROPOSED | IO_WIDTH_REQUESTED) && index == 1)
+                    || (mode == IO_INCOMPATIBLE && index == 0)))
         {
             1
         } else {
@@ -401,17 +516,24 @@ impl GainProcessor {
             gain: AtomicU64::new(0.5f64.to_bits()),
             sample_rate: AtomicU64::new(0),
             musical_attempts: AtomicU64::new(0),
+            loop_previous_sample: AtomicI64::new(i64::MIN),
+            loop_restart_sample: AtomicI64::new(i64::MAX),
             exchange_processor: AtomicPtr::new(ptr::null_mut()),
             exchange: RefCell::new(None),
             profile_queue: AtomicU32::new(InvalidDataExchangeQueueID),
             profile_notification_pending: AtomicBool::new(false),
+            retirement_audit: RetirementAudit::from_environment(),
             mode: AtomicU32::new(0),
             active: AtomicBool::new(false),
+            processing: AtomicBool::new(false),
+            latency_notice_sent: AtomicBool::new(false),
             active_buses: AtomicU32::new(0),
+            renamed: AtomicBool::new(false),
             delay: std::array::from_fn(|_| AtomicU32::new(0)),
             position: AtomicUsize::new(0),
             configured_latency: AtomicUsize::new(3),
             connection: RefCell::new(None),
+            host: RefCell::new(None),
             control_thread: Cell::new(None),
         }
     }
@@ -471,7 +593,8 @@ impl GainProcessor {
             let _ = exchange.freeBlock(queue, block.blockID, 0);
             return kInvalidArgument;
         }
-        ptr::copy_nonoverlapping(6_u32.to_le_bytes().as_ptr(), block.data.cast(), 4);
+        let profile = self.mode.load(Ordering::Acquire);
+        ptr::copy_nonoverlapping(profile.to_le_bytes().as_ptr(), block.data.cast(), 4);
         let result = exchange.freeBlock(queue, block.blockID, 1);
         if result == kResultOk || result == kResultTrue {
             self.profile_notification_pending.store(false, Ordering::Release);
@@ -480,17 +603,37 @@ impl GainProcessor {
             result
         }
     }
+
+    unsafe fn send_activation_notice(&self) -> tresult {
+        let Some(host) = self.host.borrow().clone() else { return kNoInterface; };
+        let Some(peer) = self.connection.borrow().clone() else { return kNoInterface; };
+        let mut cid = IMessage_iid;
+        let mut iid = IMessage_iid;
+        let mut raw = ptr::null_mut();
+        let result = host.createInstance(&mut cid, &mut iid, &mut raw);
+        if result != kResultOk { return result; }
+        let Some(message) = ComPtr::<IMessage>::from_raw(raw.cast()) else { return kResultFalse; };
+        message.setMessageID(c"mondrian.fixture.activation-io".as_ptr());
+        peer.notify(message.as_ptr())
+    }
 }
 
 impl IPluginBaseTrait for GainProcessor {
     unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
         self.control_thread.set(Some(thread::current().id()));
+        *self.host.borrow_mut() = ComRef::from_raw(context)
+            .and_then(|host| host.cast::<IHostApplication>());
         *self.exchange.borrow_mut() = ComRef::from_raw(context)
             .and_then(|host| host.cast::<IDataExchangeHandler>());
         kResultOk
     }
 
     unsafe fn terminate(&self) -> tresult {
+        if let Some(audit) = &self.retirement_audit {
+            let result = audit.observe("terminate");
+            if result != kResultOk { return result; }
+        }
+        self.host.borrow_mut().take();
         let result = self.close_profile_queue();
         if result != kResultOk { return result; }
         self.exchange.borrow_mut().take();
@@ -532,6 +675,15 @@ impl IConnectionPointTrait for GainProcessor {
             // earlier real DSP call recorded. The controller does not create it.
             return attributes.setInt(c"profile".as_ptr(), i64::from(profile));
         }
+        if id.to_bytes() == b"mondrian.fixture.rename" {
+            if self.mode.load(Ordering::Relaxed) == 13
+                && self.position.load(Ordering::Relaxed) > 0
+                && !self.renamed.swap(true, Ordering::Relaxed)
+            {
+                return kResultOk;
+            }
+            return kResultFalse;
+        }
         if id.to_bytes() != b"mondrian.fixture.quality" { return kResultFalse; }
         let mut quality = 0.0;
         if attributes.getFloat(c"quality".as_ptr(), &mut quality) != kResultOk
@@ -556,19 +708,24 @@ impl IComponentTrait for GainProcessor {
     }
 
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
-        match mediaType as BusDirections {
-            MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => {
+        match mediaType {
+            AUDIO => match dir {
+                INPUT => {
                     if self.mode.load(Ordering::Relaxed) == 2 {
                         2
                     } else {
                         3
                     }
                 }
-                BusDirections_::kOutput => 1,
+                OUTPUT => {
+                    if matches!(
+                        self.mode.load(Ordering::Relaxed),
+                        IO_AUX_MONO | IO_AUX_WIDENING | IO_AUX_WIDE
+                    ) { 2 } else { 1 }
+                }
                 _ => 0,
             },
-            MediaTypes_::kEvent => 0,
+            EVENT => 0,
             _ => 0,
         }
     }
@@ -589,10 +746,13 @@ impl IComponentTrait for GainProcessor {
         bus.direction = direction;
         bus.channelCount = self.audio_channels(direction, index);
         let name = match (direction, index, self.mode.load(Ordering::Relaxed)) {
-            (BusDirections_::kInput, 0, _) => "Main",
-            (BusDirections_::kInput, _, 2) => "   ",
-            (BusDirections_::kInput, _, 1) | (BusDirections_::kInput, 1, _) => "压缩探测 🙂",
-            (BusDirections_::kInput, _, _) => "备用探测",
+            (OUTPUT, 0, 13) if self.renamed.load(Ordering::Relaxed) => "主输出更新 🔊",
+            (INPUT, 1, 13) if self.renamed.load(Ordering::Relaxed) => "侧链更新 🎚",
+            (INPUT, 0, _) => "Main",
+            (OUTPUT, 1, _) => "Detector stem",
+            (INPUT, _, 2) => "   ",
+            (INPUT, _, 1) | (INPUT, 1, _) => "压缩探测 🙂",
+            (INPUT, _, _) => "备用探测",
             _ => "Audio",
         };
         copy_wstring(name, &mut bus.name);
@@ -629,7 +789,7 @@ impl IComponentTrait for GainProcessor {
         }
         let bit = 1
             << (index
-                + if direction == BusDirections_::kOutput {
+                + if direction == OUTPUT {
                     8
                 } else {
                     0
@@ -643,23 +803,57 @@ impl IComponentTrait for GainProcessor {
     }
 
     unsafe fn setActive(&self, state: TBool) -> tresult {
+        if let Some(audit) = &self.retirement_audit {
+            let result = audit.observe(if state == 0 { "deactivate" } else { "activate" });
+            if result != kResultOk { return result; }
+        }
         if state != 0 && self.active.load(Ordering::Acquire) { return kResultOk; }
         let mode = self.mode.load(Ordering::Acquire);
+        if state != 0 && matches!(mode, IO_PROPOSED | IO_INCOMPATIBLE | IO_WIDTH_REQUESTED | IO_AUX_WIDENING) {
+            return kInvalidArgument;
+        }
         let result = if state == 0 {
             // The owning host already stopped DSP. Complete this component's
             // inactive transition before closing its main-thread queue.
             self.active.store(false, Ordering::Release);
             self.close_profile_queue()
-        } else if mode == 5 {
+        } else if matches!(
+            mode,
+            5 | FIRST_PROCESS_LATENCY_NOTICE | IO_NEGOTIABLE | IO_FIXED | IO_WIDTH_STEREO | IO_AUX_MONO
+                | IO_WIDTH_STEREO_LIVE | IO_WIDTH_STEREO_LOOP
+        ) {
             self.open_profile_queue()
-        } else { kResultOk };
-        if result != kResultOk { return result; }
-        if matches!(mode, 4 | 5 | 6) && state != 0 {
+        } else {
+            kResultOk
+        };
+        if result != kResultOk {
+            return result;
+        }
+        if matches!(
+            mode,
+            4 | 5 | 6 | IO_CONFIRMED | RESTORED_MONO | RESTORED_MONO_LATE_NOTICE | IO_WIDTH_MONO | IO_AUX_WIDE
+                | ACTIVATION_LATENCY_NOTICE | FIRST_PROCESS_LATENCY_NOTICE
+        ) && state != 0
+        {
             let gain = f64::from_bits(self.gain.load(Ordering::Acquire));
-            let latency = if mode == 6 || (mode == 4 && gain >= 0.75) { 7 } else { 3 };
+            let latency = if matches!(
+                mode,
+                6 | IO_CONFIRMED | RESTORED_MONO | RESTORED_MONO_LATE_NOTICE | IO_WIDTH_MONO | IO_AUX_WIDE
+            ) || (mode == 4 && gain >= 0.75)
+            {
+                7
+            } else {
+                3
+            };
             self.configured_latency.store(latency, Ordering::Release);
             for sample in &self.delay { sample.store(0, Ordering::Relaxed); }
             self.position.store(0, Ordering::Relaxed);
+        }
+        if state != 0 && (mode == RESTORED_MONO_LATE_NOTICE
+            || mode == ACTIVATION_LATENCY_NOTICE
+                && !self.latency_notice_sent.swap(true, Ordering::AcqRel)) {
+            let result = self.send_activation_notice();
+            if result != kResultOk { return result; }
         }
         self.active.store(state != 0, Ordering::Release);
         kResultOk
@@ -670,6 +864,8 @@ impl IComponentTrait for GainProcessor {
             return kResultFalse;
         };
         self.gain.store(gain.to_bits(), Ordering::Release);
+        self.loop_previous_sample.store(i64::MIN, Ordering::Relaxed);
+        self.loop_restart_sample.store(i64::MAX, Ordering::Relaxed);
         self.mode.store(mode, Ordering::Release);
         kResultOk
     }
@@ -709,19 +905,42 @@ impl IAudioProcessorTrait for GainProcessor {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        let count = self.getBusCount(MediaTypes_::kAudio, BusDirections_::kInput);
-        if num_ins != count || num_outs != 1 || inputs.is_null() || outputs.is_null() {
+        let input_count = self.getBusCount(AUDIO, INPUT);
+        let output_count = self.getBusCount(AUDIO, OUTPUT);
+        if num_ins != input_count || num_outs != output_count || inputs.is_null() || outputs.is_null() {
             return kResultFalse;
         }
-        if slice::from_raw_parts(inputs, count as usize)
-            .iter()
-            .enumerate()
-            .any(|(index, value)| {
-                *value != self.audio_arrangement(BusDirections_::kInput, index as i32)
-            })
-            || *outputs != self.audio_arrangement(BusDirections_::kOutput, 0)
+        let inputs = slice::from_raw_parts(inputs, input_count as usize);
+        let outputs = slice::from_raw_parts(outputs, output_count as usize);
+        if self.mode.load(Ordering::Acquire) == IO_PROPOSED
+            && self.control_thread.get() == Some(thread::current().id())
+            && !self.active.load(Ordering::Acquire)
+            && !self.processing.load(Ordering::Acquire)
+            && inputs
+                .iter()
+                .all(|value| *value == SpeakerArr::kStereo)
+            && outputs == [SpeakerArr::kStereo]
         {
-            return kResultFalse;
+            self.mode.store(IO_CONFIRMED, Ordering::Release);
+        }
+        for (direction, arrangements) in [(INPUT, inputs), (OUTPUT, outputs)] {
+            if arrangements.iter().enumerate().any(|(index, value)| {
+                *value != self.audio_arrangement(direction, index as i32)
+            }) {
+                return kResultFalse;
+            }
+        }
+
+        let negotiated = match self.mode.load(Ordering::Acquire) {
+            IO_WIDTH_REQUESTED => Some(IO_WIDTH_MONO),
+            IO_AUX_WIDENING => Some(IO_AUX_WIDE),
+            _ => None,
+        };
+        if let Some(negotiated) = negotiated {
+            if self.active.load(Ordering::Acquire) || self.processing.load(Ordering::Acquire) {
+                return kResultFalse;
+            }
+            self.mode.store(negotiated, Ordering::Release);
         }
 
         kResultTrue
@@ -733,31 +952,18 @@ impl IAudioProcessorTrait for GainProcessor {
         index: i32,
         arr: *mut SpeakerArrangement,
     ) -> tresult {
-        match dir as BusDirections {
-            BusDirections_::kInput => {
-                if index >= 0 && index < self.getBusCount(MediaTypes_::kAudio, dir) {
-                    *arr = self.audio_arrangement(dir, index);
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            BusDirections_::kOutput => {
-                if index == 0 {
-                    *arr = self.audio_arrangement(dir, index);
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            _ => kInvalidArgument,
+        if index >= 0 && index < self.getBusCount(AUDIO, dir) && !arr.is_null() {
+            *arr = self.audio_arrangement(dir, index);
+            kResultOk
+        } else {
+            kInvalidArgument
         }
     }
 
     unsafe fn canProcessSampleSize(&self, symbolic_sample_size: i32) -> tresult {
-        match symbolic_sample_size as SymbolicSampleSizes {
-            SymbolicSampleSizes_::kSample32 => kResultOk,
-            SymbolicSampleSizes_::kSample64 => kNotImplemented,
+        match symbolic_sample_size {
+            SAMPLE32 => kResultOk,
+            SAMPLE64 => kNotImplemented,
             _ => kInvalidArgument,
         }
     }
@@ -774,8 +980,20 @@ impl IAudioProcessorTrait for GainProcessor {
         kResultOk
     }
 
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
-        kResultOk
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        let result = self.retirement_audit.as_ref().map_or(kResultOk, |audit| {
+            let result = audit.observe(if state == 0 { "stop" } else { "start" });
+            if state != 0 && result == kResultOk && audit.arms_on_start() {
+                // The stopped probe sees the regular contract. The subsequent
+                // Worker must reject the changed contract after successful start.
+                self.configured_latency.fetch_add(1, Ordering::Release);
+            }
+            result
+        });
+        if result == kResultOk {
+            self.processing.store(state != 0, Ordering::Release);
+        }
+        result
     }
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
@@ -788,10 +1006,11 @@ impl IAudioProcessorTrait for GainProcessor {
             // A normative parameter flush has no sample grid, audio-pointer or
             // musical-context access. Both absent I/O and the original declared
             // bus counts are valid; zero counts never require null pointers.
-            let inputs = if mode == 2 { 2 } else { 3 };
+            let inputs = self.getBusCount(AUDIO, INPUT);
+            let outputs = self.getBusCount(AUDIO, OUTPUT);
             if (data.numInputs != 0 && data.numInputs != inputs)
-                || (data.numOutputs != 0 && data.numOutputs != 1)
-                || data.symbolicSampleSize != SymbolicSampleSizes_::kSample32
+                || (data.numOutputs != 0 && data.numOutputs != outputs)
+                || data.symbolicSampleSize != SAMPLE32
             {
                 return kInvalidArgument;
             }
@@ -843,6 +1062,10 @@ impl IAudioProcessorTrait for GainProcessor {
         } else { None };
         let canonical_music = if let Some(((sample, _, _), _)) = meter {
             Some((sample, 80.0_f32 / 1024.0))
+        } else if matches!(mode, 12 | STEP_METER_MODE) {
+            let Some(context) = step_tempo_context(data, self.sample_rate.load(Ordering::Relaxed), mode == STEP_METER_MODE)
+            else { return kInvalidArgument; };
+            Some(context)
         } else if mode == 8 {
             if self.configured_latency.load(Ordering::Relaxed) != 3 {
                 return kInvalidArgument;
@@ -876,7 +1099,8 @@ impl IAudioProcessorTrait for GainProcessor {
             if data.processContext.is_null() { return kInvalidArgument; }
             let context = &*data.processContext;
             if context.sampleRate != f64::from_bits(self.sample_rate.load(Ordering::Relaxed))
-                || context.state & !(ProcessContext_::StatesAndFlags_::kPlaying as u32) != 0
+                || context.state & !((ProcessContext_::StatesAndFlags_::kPlaying
+                    | ProcessContext_::StatesAndFlags_::kCycleActive) as u32) != 0
                 || context.systemTime != 0 || context.continousTimeSamples != 0
                 || context.projectTimeMusic != 0.0 || context.barPositionMusic != 0.0
                 || context.cycleStartMusic != 0.0 || context.cycleEndMusic != 0.0
@@ -886,27 +1110,30 @@ impl IAudioProcessorTrait for GainProcessor {
             { return kInvalidArgument; }
             Some(context.projectTimeSamples)
         } else { canonical_music.map(|(start, _)| start) };
-        let mask = ((1 << count) - 1) | (1 << 8);
+        let output_count = self.getBusCount(AUDIO, OUTPUT);
+        let input_mask = (1 << count) - 1;
+        let output_mask = ((1 << output_count) - 1) << 8;
+        let mask = input_mask | output_mask;
         if data.numSamples < 0
             || data.numSamples > 65536
             || data.numInputs != count
-            || data.numOutputs != 1
+            || data.numOutputs != output_count
             || self.active_buses.load(Ordering::Relaxed) & mask != mask
-            || data.symbolicSampleSize != SymbolicSampleSizes_::kSample32
+            || data.symbolicSampleSize != SAMPLE32
             || data.inputs.is_null()
             || data.outputs.is_null()
         {
             return kInvalidArgument;
         }
         let inputs = slice::from_raw_parts(data.inputs, count as usize);
-        let outputs = slice::from_raw_parts(data.outputs, 1);
-        if inputs.iter().enumerate().any(|(index, bus)| {
-            bus.numChannels != self.audio_channels(BusDirections_::kInput, index as i32)
-                || bus.__field0.channelBuffers32.is_null()
-        }) || outputs[0].numChannels != self.audio_channels(BusDirections_::kOutput, 0)
-            || outputs[0].__field0.channelBuffers32.is_null()
-        {
-            return kInvalidArgument;
+        let outputs = slice::from_raw_parts(data.outputs, output_count as usize);
+        for (direction, buses) in [(INPUT, inputs), (OUTPUT, outputs)] {
+            if buses.iter().enumerate().any(|(index, bus)| {
+                bus.numChannels != self.audio_channels(direction, index as i32)
+                    || bus.__field0.channelBuffers32.is_null()
+            }) {
+                return kInvalidArgument;
+            }
         }
         if inputs.iter().chain(outputs).any(|bus| {
             (0..bus.numChannels as usize)
@@ -944,6 +1171,10 @@ impl IAudioProcessorTrait for GainProcessor {
                     self.delay[slot].swap({
                     let tag = timeline_start.map_or(0.0, |start| ((start + frame as i64) % 251) as f32 / 1024.0);
                     let gain = if timeline_start.is_some() { gain as f32 + tag } else { gain as f32 };
+                    let gain = gain + if mode == 3
+                        && (*data.processContext).state & ProcessContext_::StatesAndFlags_::kCycleActive as u32 != 0 {
+                        0.25
+                    } else { 0.0 };
                     let gain = if let Some((_, tempo)) = canonical_music { gain + tempo } else { gain };
                     let gain = if meter.is_some() { gain + meter_tag } else { gain };
                     // Preserve old None/Stopped PCM; Playing has an independently expected audible tag.
@@ -958,6 +1189,21 @@ impl IAudioProcessorTrait for GainProcessor {
                     // Outside the original delay: the final partial native chunk
                     // must remain observable without an extra flush callback.
                     *pointer.add(frame) += if channel == 0 { tag } else { -tag };
+                }
+            }
+            if let Some(auxiliary) = outputs.get(1) {
+                let detector = &inputs[1];
+                for channel in 0..auxiliary.numChannels as usize {
+                    let input = *detector.__field0.channelBuffers32.add(channel);
+                    let output = *auxiliary.__field0.channelBuffers32.add(channel);
+                    // Equal input lanes produce distinct stereo output lanes. The
+                    // Export oracle must account for both of them in the mono stem.
+                    let weight = if channel == 0 { 2.0 } else { 6.0 };
+                    let sample = *input.add(frame) * weight * gain as f32;
+                    let slot = DELAY_SAMPLES_PER_BUS + position * DELAY_PLANES_PER_BUS + channel;
+                    *output.add(frame) = f32::from_bits(
+                        self.delay[slot].swap(sample.to_bits(), Ordering::Relaxed),
+                    );
                 }
             }
             position = (position + 1) % self.configured_latency.load(Ordering::Relaxed);
@@ -1004,12 +1250,52 @@ impl IAudioProcessorTrait for GainProcessor {
         }
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
         self.position.store(position, Ordering::Relaxed);
-        if mode == 5 && data.numSamples > 0 {
+        let next_profile = match mode {
+            FIRST_PROCESS_LATENCY_NOTICE if data.numSamples > 0
+                && !self.latency_notice_sent.swap(true, Ordering::AcqRel) => Some(mode),
+            5 => Some(6),
+            IO_NEGOTIABLE => Some(IO_PROPOSED),
+            IO_FIXED => Some(IO_INCOMPATIBLE),
+            IO_WIDTH_STEREO => Some(IO_WIDTH_REQUESTED),
+            IO_WIDTH_STEREO_LIVE => {
+                // The callback borrows ProcessContext for this block. Delay
+                // the proposal to two seconds on the playing project clock,
+                // so startup/preroll cannot qualify the live reconfiguration.
+                let Some(context) = data.processContext.as_ref() else { return kInvalidArgument; };
+                let playing = context.state & ProcessContext_::StatesAndFlags_::kPlaying as u32 != 0;
+                let rate = f64::from_bits(self.sample_rate.load(Ordering::Relaxed));
+                (playing && context.projectTimeSamples as f64 >= 2.0 * rate)
+                    .then_some(IO_WIDTH_REQUESTED)
+            }
+            IO_WIDTH_STEREO_LOOP => {
+                use ProcessContext_::StatesAndFlags_ as S;
+                let Some(context) = data.processContext.as_ref() else { return kInvalidArgument; };
+                let active_loop = (S::kPlaying | S::kCycleActive) as u32;
+                if context.state & active_loop != active_loop || data.numSamples == 0 {
+                    None
+                } else {
+                    let sample = context.projectTimeSamples;
+                    let previous = self.loop_previous_sample.swap(sample, Ordering::Relaxed);
+                    if sample < previous {
+                        // Leave one second of project audio after the wrap so
+                        // the physical callback can observe it before restart.
+                        let rate = f64::from_bits(self.sample_rate.load(Ordering::Relaxed)) as i64;
+                        self.loop_restart_sample.store(sample.saturating_add(rate), Ordering::Relaxed);
+                    }
+                    (sample >= self.loop_restart_sample.load(Ordering::Relaxed))
+                        .then_some(IO_WIDTH_REQUESTED)
+                }
+            }
+            IO_AUX_MONO => Some(IO_AUX_WIDENING),
+            _ => None,
+        };
+        if let Some(next_profile) = next_profile.filter(|_| data.numSamples > 0) {
             // Configuration changes after actual DSP. Active delay remains three
             // until the host's later deactivate/reactivate. No main-thread SDK
             // interface or restartComponent is called from process().
-            self.mode.store(6, Ordering::Release);
+            self.mode.store(next_profile, Ordering::Release);
             self.profile_notification_pending.store(true, Ordering::Release);
+            if let Some(audit) = &self.retirement_audit { audit.arm(); }
         }
         self.send_profile_notification()
     }
@@ -1048,6 +1334,27 @@ impl Class for GainController {
 impl GainController {
     const CID: TUID = uid(0x681E57F2, 0x2DB047A8, 0xB94A35C1, 0xA070213D);
 
+    unsafe fn publish_active_bus_titles(&self) {
+        if self.control_thread.get() != Some(thread::current().id()) {
+            return;
+        }
+        let Some(host) = self.host.borrow().clone() else { return; };
+        let Some(peer) = self.connection.borrow().clone() else { return; };
+        let Some(handler) = self.handler.borrow().clone() else { return; };
+        let mut cid = IMessage_iid;
+        let mut iid = IMessage_iid;
+        let mut raw = ptr::null_mut();
+        let result = host.createInstance(&mut cid, &mut iid, &mut raw);
+        if result != kResultOk && result != kResultTrue {
+            return;
+        }
+        let Some(message) = ComPtr::<IMessage>::from_raw(raw.cast()) else { return; };
+        message.setMessageID(c"mondrian.fixture.rename".as_ptr());
+        if peer.notify(message.as_ptr()) == kResultOk {
+            let _ = handler.restartComponent(RestartFlags_::kIoTitlesChanged);
+        }
+    }
+
     fn new() -> GainController {
         GainController {
             gain: Cell::new(0.5), mode: Cell::new(0),
@@ -1079,19 +1386,31 @@ impl IDataExchangeReceiverTrait for GainController {
     ) {
         if self.control_thread.get() != Some(thread::current().id()) || background != 0
             || context != PROFILE_CONTEXT || !self.profile_queue_open.get()
-            || count != 1 || blocks.is_null() || self.mode.get() != 5
+            || count != 1 || blocks.is_null()
         { return; }
         let block = &*blocks;
         if block.size != PROFILE_BYTES || block.data.is_null()
             || block.blockID == InvalidDataExchangeBlockID
-            || u32::from_le_bytes(ptr::read_unaligned(block.data.cast::<[u8; 4]>())) != 6
         { return; }
+        let profile = u32::from_le_bytes(ptr::read_unaligned(block.data.cast::<[u8; 4]>()));
+        let flags = match (self.mode.get(), profile) {
+            (5, 6) | (FIRST_PROCESS_LATENCY_NOTICE, FIRST_PROCESS_LATENCY_NOTICE) => {
+                RestartFlags_::kLatencyChanged
+            }
+            (IO_NEGOTIABLE, IO_PROPOSED) => RestartFlags_::kIoChanged | RestartFlags_::kLatencyChanged,
+            (IO_FIXED, IO_INCOMPATIBLE) => RestartFlags_::kIoChanged,
+            (IO_WIDTH_STEREO | IO_WIDTH_STEREO_LIVE | IO_WIDTH_STEREO_LOOP, IO_WIDTH_REQUESTED)
+            | (IO_AUX_MONO, IO_AUX_WIDENING) => {
+                RestartFlags_::kIoChanged | RestartFlags_::kLatencyChanged
+            }
+            _ => return,
+        };
         let Some(handler) = self.handler.borrow().clone() else { return; };
         // The component emitted this fact only after real DSP changed its desired
         // profile. Record it before foreign reentry so either this foreground
         // notification or the ordinary scalar-sync path requests restart once.
-        self.mode.set(6);
-        let _ = handler.restartComponent(RestartFlags_::kLatencyChanged);
+        self.mode.set(profile);
+        let _ = handler.restartComponent(flags);
     }
 }
 
@@ -1133,7 +1452,25 @@ impl IConnectionPointTrait for GainController {
         kResultOk
     }
 
-    unsafe fn notify(&self, _message: *mut IMessage) -> tresult { kResultFalse }
+    unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+        if self.control_thread.get() != Some(thread::current().id())
+            || !matches!(self.mode.get(), RESTORED_MONO_LATE_NOTICE | ACTIVATION_LATENCY_NOTICE)
+        {
+            return kResultFalse;
+        }
+        let Some(message) = ComRef::from_raw(message) else { return kInvalidArgument; };
+        let id = message.getMessageID();
+        if id.is_null() || CStr::from_ptr(id) != c"mondrian.fixture.activation-io" {
+            return kResultFalse;
+        }
+        let Some(handler) = self.handler.borrow().clone() else { return kNoInterface; };
+        let flags = if self.mode.get() == ACTIVATION_LATENCY_NOTICE {
+            RestartFlags_::kLatencyChanged
+        } else {
+            RESTORED_IO_FLAGS
+        };
+        handler.restartComponent(flags)
+    }
 }
 
 impl IEditControllerTrait for GainController {
@@ -1143,6 +1480,10 @@ impl IEditControllerTrait for GainController {
         };
         self.gain.set(gain);
         self.mode.set(mode);
+        if matches!(mode, RESTORED_MONO | RESTORED_MONO_LATE_NOTICE) {
+            let Some(handler) = self.handler.borrow().clone() else { return kNoInterface; };
+            return handler.restartComponent(RESTORED_IO_FLAGS);
+        }
         kResultOk
     }
 
@@ -1239,10 +1580,13 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
-        match id {
-            0 => self.gain.get(),
-            _ => 0.0,
+        if id != 0 {
+            return 0.0;
         }
+        if self.mode.get() == 13 {
+            self.publish_active_bus_titles();
+        }
+        self.gain.get()
     }
 
     unsafe fn setParamNormalized(&self, id: u32, value: f64) -> tresult {
@@ -1620,8 +1964,8 @@ mod zero_sample_contracts {
     }
     fn data() -> ProcessData {
         ProcessData {
-            processMode: ProcessModes_::kRealtime,
-            symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+            processMode: REALTIME,
+            symbolicSampleSize: SAMPLE32,
             numSamples: 0,
             numInputs: 0,
             numOutputs: 0,
@@ -1951,17 +2295,17 @@ mod profile_notification_contracts {
                 );
                 for bus in 0..3 {
                     assert_eq!(
-                        control.activateBus(MediaTypes_::kAudio, BusDirections_::kInput, bus, 1),
+                        control.activateBus(AUDIO, INPUT, bus, 1),
                         kResultOk
                     );
                 }
                 assert_eq!(
-                    control.activateBus(MediaTypes_::kAudio, BusDirections_::kOutput, 0, 1),
+                    control.activateBus(AUDIO, OUTPUT, 0, 1),
                     kResultOk
                 );
                 let mut setup = ProcessSetup {
-                    processMode: ProcessModes_::kRealtime,
-                    symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+                    processMode: REALTIME,
+                    symbolicSampleSize: SAMPLE32,
                     maxSamplesPerBlock: 4,
                     sampleRate: 48000.0,
                 };
@@ -1996,8 +2340,8 @@ mod profile_notification_contracts {
                     },
                 };
                 let mut data = ProcessData {
-                    processMode: ProcessModes_::kRealtime,
-                    symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+                    processMode: REALTIME,
+                    symbolicSampleSize: SAMPLE32,
                     numSamples: 4,
                     numInputs: 3,
                     numOutputs: 1,
@@ -2023,12 +2367,12 @@ mod profile_notification_contracts {
                 assert_eq!(control.setActive(0), kResultOk);
                 for bus in 0..3 {
                     assert_eq!(
-                        control.activateBus(MediaTypes_::kAudio, BusDirections_::kInput, bus, 0),
+                        control.activateBus(AUDIO, INPUT, bus, 0),
                         kResultOk
                     );
                 }
                 assert_eq!(
-                    control.activateBus(MediaTypes_::kAudio, BusDirections_::kOutput, 0, 0),
+                    control.activateBus(AUDIO, OUTPUT, 0, 0),
                     kResultOk
                 );
                 let component_peer = self.component.to_com_ptr::<IConnectionPoint>().unwrap();

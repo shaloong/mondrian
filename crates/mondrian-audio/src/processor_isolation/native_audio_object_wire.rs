@@ -1,6 +1,11 @@
 //! Bounded native-object observations on the sole authenticated owner stream.
 //! Metadata and binding acknowledgements cannot mint installed/author leases.
 
+#[cfg(test)]
+use crate::processor_isolation::protocol::TEST_VERSION_BYTES as V;
+
+use super::native_configuration_wire::OBSERVED_REQUEST_BYTES;
+use super::protocol::{CommandKind, WorkerCommand};
 use crate::{
     NativeAudioObjectBindOutcome, NativeAudioObjectBindReceipt, NativeAudioObjectBindRefusal,
     NativeAudioObjectBindRequest, NativeAudioObjectObservation,
@@ -10,13 +15,14 @@ use std::io::{self, Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 
 const MAGIC: [u8; 4] = *b"MAOB";
+const OBJECT_BYTES: usize = 12;
 
 fn invalid(detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail)
 }
 
 fn read_object(reader: &mut impl Read) -> io::Result<NativeAudioObjectObservation> {
-    let mut bytes = [0_u8; 12];
+    let mut bytes = [0_u8; OBJECT_BYTES];
     reader.read_exact(&mut bytes)?;
     let pid = NonZeroU32::new(u32::from_le_bytes(
         bytes[..4].try_into().map_err(|_| invalid("native PID extent"))?,
@@ -52,6 +58,35 @@ pub(super) fn read_bind_request(
         binding: AudioProcessorBindingId(uuid::Uuid::from_bytes(id)),
         expected_object: read_object(reader)?,
     })
+}
+
+pub(super) fn write_observation_poll(
+    writer: &mut impl Write,
+    consumption: crate::NativeAudioObservationConsumption,
+) -> io::Result<()> {
+    use crate::NativeAudioObservationConsumption::{Drain, Preserve};
+    let command = WorkerCommand {
+        transport_activity: None,
+        kind: CommandKind::PollNativeObservations,
+        start_sample: 0,
+        frames: 0,
+        event_count: 0,
+        note_count: 0,
+    };
+    if matches!(consumption, Preserve | Drain) {
+        // The common poll has only the fixed command and consumption tag.
+        // Send them together on the control connection.
+        let mut bytes = [0; WorkerCommand::WIRE_BYTES + size_of::<u32>()];
+        let mut frame = bytes.as_mut_slice();
+        command.write_to(&mut frame)?;
+        write_observation_request(&mut frame, consumption)?;
+        debug_assert!(frame.is_empty());
+        writer.write_all(&bytes)?;
+        writer.flush()
+    } else {
+        command.write_to(writer)?;
+        write_observation_request(writer, consumption)
+    }
 }
 
 pub(super) fn write_observation_request(
@@ -179,7 +214,7 @@ fn write_observations(
     observations: &crate::NativeAudioObservations,
 ) -> io::Result<()> {
     use crate::native_audio_observations::*;
-    if observations.logs.count > NATIVE_AUDIO_LOG_RECORDS
+    if observations.logs.records().len() > NATIVE_AUDIO_LOG_RECORDS
         || observations.logs.loss_reasons & !LOG_LOSS_FLAGS != 0
     {
         return Err(invalid("native diagnostic batch bound"));
@@ -217,8 +252,8 @@ fn write_observations(
         &observations.parameters,
         observations.object,
     )?;
-    let count =
-        u32::try_from(observations.logs.count).map_err(|_| invalid("native diagnostic count"))?;
+    let count = u32::try_from(observations.logs.records().len())
+        .map_err(|_| invalid("native diagnostic count"))?;
     writer.write_all(&count.to_le_bytes())?;
     writer.write_all(&observations.logs.loss_reasons.to_le_bytes())?;
     let mut previous = None;
@@ -240,26 +275,45 @@ fn write_observations(
     Ok(())
 }
 
-fn read_observations(reader: &mut impl Read) -> io::Result<crate::NativeAudioObservations> {
+fn read_observations(
+    reader: &mut impl Read,
+    allow_logs: bool,
+) -> io::Result<crate::NativeAudioObservations> {
     use crate::native_audio_observations::*;
-    let mut pid = [0; 4];
-    reader.read_exact(&mut pid)?;
-    let owner_process_id = u32::from_le_bytes(pid);
+    let mut prefix = [0; 5];
+    reader.read_exact(&mut prefix)?;
+    let owner_process_id = u32::from_le_bytes(
+        prefix[..4].try_into().map_err(|_| invalid("native producer PID extent"))?,
+    );
     if owner_process_id == 0 {
         return Err(invalid("native observation producer PID is zero"));
     }
-    let mut present = [0];
-    reader.read_exact(&mut present)?;
-    let object = match present[0] {
-        0 => None,
-        1 => Some(read_object(reader)?),
+    let object_present = match prefix[4] {
+        0 => false,
+        1 => true,
         _ => return Err(invalid("native object presence flag")),
+    };
+    // The presence flag fixes the remaining header extent. Read only those
+    // bytes before the variable author, parameter and diagnostic bodies.
+    const FIXED_BYTES: usize = 4 + OBSERVED_REQUEST_BYTES;
+    let mut fixed = [0; FIXED_BYTES + OBJECT_BYTES];
+    let extent = if object_present {
+        fixed.len()
+    } else {
+        FIXED_BYTES
+    };
+    reader.read_exact(&mut fixed[..extent])?;
+    let mut fields = &fixed[..extent];
+    let object = if object_present {
+        Some(read_object(&mut fields)?)
+    } else {
+        None
     };
     if object.is_some_and(|object| object.process_id().get() != owner_process_id) {
         return Err(invalid("native object/observation owner mismatch"));
     }
     let mut cleanup = [0; 4];
-    reader.read_exact(&mut cleanup)?;
+    fields.read_exact(&mut cleanup)?;
     let editor_cleanup = match u32::from_le_bytes(cleanup) {
         0 => None,
         1 => Some(crate::NativeAudioEditorCloseStage::RemoveView),
@@ -269,7 +323,7 @@ fn read_observations(reader: &mut impl Read) -> io::Result<crate::NativeAudioObs
     if editor_cleanup.is_some() && object.is_none() {
         return Err(invalid("native cleanup has no actual object"));
     }
-    let pending_reprepare = read_pending_request(reader)?;
+    let pending_reprepare = read_pending_request(&mut fields)?;
     let author = super::native_audio_author_wire::read_author(reader, object)?;
     let (parameter_revision, parameters) =
         super::native_audio_parameter_wire::read_parameters(reader, object)?;
@@ -285,9 +339,18 @@ fn read_observations(reader: &mut impl Read) -> io::Result<crate::NativeAudioObs
     if count > NATIVE_AUDIO_LOG_RECORDS || loss_reasons & !LOG_LOSS_FLAGS != 0 {
         return Err(invalid("native diagnostic batch exceeds bound"));
     }
-    let mut logs = crate::NativeAudioLogBatch { count, loss_reasons, ..Default::default() };
+    if count != 0 && !allow_logs {
+        return Err(invalid(
+            "unexpected native diagnostic records on non-consuming request",
+        ));
+    }
+    let mut logs = crate::NativeAudioLogBatch { loss_reasons, ..Default::default() };
+    logs.records
+        .try_reserve_exact(count)
+        .map_err(|_| invalid("native diagnostic batch reservation failed"))?;
     let mut previous = None;
-    for record in &mut logs.records[..count] {
+    for _ in 0..count {
+        let mut record = NativeAudioLogRecord::EMPTY;
         let mut header = [0; 18];
         reader.read_exact(&mut header)?;
         record.sequence = u64::from_le_bytes(
@@ -319,11 +382,12 @@ fn read_observations(reader: &mut impl Read) -> io::Result<crate::NativeAudioObs
             return Err(invalid("native diagnostic payload exceeds bound"));
         }
         reader.read_exact(&mut record.bytes[..usize::from(record.length)])?;
-        validate_log(record)?;
+        validate_log(&record)?;
         if previous.is_some_and(|value| value >= record.sequence) {
             return Err(invalid("native diagnostic sequence order"));
         }
         previous = Some(record.sequence);
+        logs.records.push(record);
     }
     Ok(crate::NativeAudioObservations {
         owner_process_id,
@@ -343,10 +407,14 @@ pub(super) enum ObjectReply<'a> {
     Failed(String),
 }
 
-struct BoundedObservationBytes {
+pub(super) const INLINE_OBJECT_REPLY_BYTES: usize = 256;
+
+struct NativeObjectReplyBuffer {
+    inline: [u8; INLINE_OBJECT_REPLY_BYTES],
     used: usize,
 }
-impl Write for BoundedObservationBytes {
+
+impl Write for NativeObjectReplyBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let next = self
             .used
@@ -354,6 +422,9 @@ impl Write for BoundedObservationBytes {
             .ok_or_else(|| invalid("native observation body extent"))?;
         if next > super::protocol::MAX_CONTROL_FRAME_BYTES {
             return Err(invalid("native observation body exceeds control frame"));
+        }
+        if let Some(destination) = self.inline.get_mut(self.used..next) {
+            destination.copy_from_slice(bytes);
         }
         self.used = next;
         Ok(bytes.len())
@@ -363,31 +434,24 @@ impl Write for BoundedObservationBytes {
     }
 }
 
-// Cold owned deliveries may combine author/configuration and parameter facts.
-// Admit their aggregate actual wire extent before publishing ANY socket byte.
-// Preserve's fixed-size source snapshot remains on the original direct path.
+// Encode short replies in one write on the control stream. The inline buffer
+// also validates the full wire extent before sending; larger replies use the
+// same encoder to stream after validation.
 pub(super) fn write_reply(writer: &mut impl Write, reply: ObjectReply<'_>) -> io::Result<()> {
-    if let ObjectReply::Observation(observation) = &reply {
-        let author_owned = observation.author.as_ref().is_some_and(|author| {
-            matches!(
-                author.delivery,
-                crate::NativeAudioAuthorDeliveryState::Delivered(_)
-            )
-        });
-        if author_owned || !observation.parameters.is_empty() {
-            write_reply_fields(
-                &mut BoundedObservationBytes { used: 0 },
-                ObjectReply::Observation(observation),
-            )?;
-        }
+    let mut encoded = NativeObjectReplyBuffer { inline: [0; INLINE_OBJECT_REPLY_BYTES], used: 0 };
+    write_reply_fields(&mut encoded, &reply)?;
+    if let Some(bytes) = encoded.inline.get(..encoded.used) {
+        writer.write_all(bytes)?;
+        writer.flush()
+    } else {
+        write_reply_fields(writer, &reply)
     }
-    write_reply_fields(writer, reply)
 }
 
-fn write_reply_fields(writer: &mut impl Write, reply: ObjectReply<'_>) -> io::Result<()> {
+fn write_reply_fields(writer: &mut impl Write, reply: &ObjectReply<'_>) -> io::Result<()> {
     writer.write_all(&MAGIC)?;
     writer.write_all(&super::protocol::PROTOCOL_VERSION.to_le_bytes())?;
-    let tag: u32 = match &reply {
+    let tag: u32 = match reply {
         ObjectReply::Observation(_) => 1,
         ObjectReply::Binding(NativeAudioObjectBindOutcome::Bound(_)) => 3,
         ObjectReply::Binding(NativeAudioObjectBindOutcome::Refused(_)) => 4,
@@ -449,11 +513,13 @@ impl<R: Read> Read for BoundedObservationReader<'_, R> {
 
 fn read_reply<T>(
     reader: &mut impl Read,
+    allow_logs: bool,
     observation: impl FnOnce(crate::NativeAudioObservations) -> io::Result<T>,
     binding: impl FnOnce(NativeAudioObjectBindOutcome) -> io::Result<T>,
 ) -> io::Result<T> {
     read_reply_fields(
         &mut BoundedObservationReader { reader, used: 0 },
+        allow_logs,
         observation,
         binding,
     )
@@ -461,6 +527,7 @@ fn read_reply<T>(
 
 fn read_reply_fields<T>(
     reader: &mut impl Read,
+    allow_logs: bool,
     observation: impl FnOnce(crate::NativeAudioObservations) -> io::Result<T>,
     binding: impl FnOnce(NativeAudioObjectBindOutcome) -> io::Result<T>,
 ) -> io::Result<T> {
@@ -477,7 +544,7 @@ fn read_reply_fields<T>(
         header[8..12].try_into().map_err(|_| invalid("native reply tag extent"))?,
     );
     match tag {
-        1 => observation(read_observations(reader)?),
+        1 => observation(read_observations(reader, allow_logs)?),
         3 => {
             let request = read_bind_request(reader)?;
             let receipt =
@@ -513,12 +580,20 @@ fn read_reply_fields<T>(
     }
 }
 
+pub(super) fn read_poll_reply(
+    reader: &mut impl Read,
+    consumption: crate::NativeAudioObservationConsumption,
+) -> io::Result<crate::NativeAudioObservations> {
+    read_reply(reader, consumption.drains_logs(), Ok, |_| {
+        Err(invalid("native object observation correlation mismatch"))
+    })
+}
+
+#[cfg(test)]
 pub(super) fn read_observation_reply(
     reader: &mut impl Read,
 ) -> io::Result<crate::NativeAudioObservations> {
-    read_reply(reader, Ok, |_| {
-        Err(invalid("native object observation correlation mismatch"))
-    })
+    read_poll_reply(reader, crate::NativeAudioObservationConsumption::Drain)
 }
 
 pub(super) fn read_bind_reply(
@@ -527,6 +602,7 @@ pub(super) fn read_bind_reply(
 ) -> io::Result<NativeAudioObjectBindOutcome> {
     read_reply(
         reader,
+        false,
         |_| Err(invalid("native binding reply correlation mismatch")),
         |outcome| match outcome {
             NativeAudioObjectBindOutcome::Bound(receipt)
@@ -582,17 +658,15 @@ mod native_object_wire_contracts {
         )
         .expect("correlated acknowledgement");
         assert_eq!(bytes.len(), 40);
-        for version in [
-            8_u32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-        ] {
+        for version in crate::processor_isolation::protocol::unsupported_protocol_versions() {
             let mut old = bytes.clone();
             old[4..8].copy_from_slice(&version.to_le_bytes());
             assert!(read_bind_reply(&mut Cursor::new(old), request).is_err());
         }
         assert_eq!(
             &bytes[..12],
-            &[77, 65, 79, 66, 25, 0, 0, 0, 3, 0, 0, 0],
-            "single current V25 schema"
+            &[77, 65, 79, 66, V[0], V[1], V[2], V[3], 3, 0, 0, 0],
+            "single current V26 schema"
         );
         assert_eq!(
             read_bind_reply(&mut Cursor::new(bytes.clone()), request).expect("same binding/object"),
@@ -662,6 +736,59 @@ mod native_object_wire_contracts {
     }
 
     #[test]
+    fn preserve_snapshot_reads_fixed_fields_together_without_consuming_the_next_reply() {
+        struct Fragmented<'a> {
+            bytes: &'a [u8],
+            max_chunk: usize,
+            reads: usize,
+        }
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                let extent = destination.len().min(self.max_chunk);
+                self.bytes.read(&mut destination[..extent])
+            }
+        }
+
+        let object = object(11);
+        let expected = crate::NativeAudioObservations {
+            owner_process_id: object.process_id().get(),
+            object: Some(object),
+            author: Some(crate::NativeAudioAuthorObservation {
+                source: crate::NativeAudioAuthorSourceStatus {
+                    revision: 5,
+                    pending_events: 2,
+                    pending_state_dirty_only: false,
+                    pending_parameter_observations: 1,
+                    pending_dsp_feedback_values: 3,
+                    open_parameter_edits: 1,
+                    group_depth: 0,
+                    failure: None,
+                    parameter_flush_pending: true,
+                    publishing: false,
+                },
+                delivery: crate::NativeAudioAuthorDeliveryState::Preserved,
+            }),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, ObjectReply::Observation(&expected)).unwrap();
+        let end = bytes.len();
+        write_reply(&mut bytes, ObjectReply::Observation(&expected)).unwrap();
+
+        for max_chunk in [1, 7, usize::MAX] {
+            let mut input = Fragmented { bytes: &bytes, max_chunk, reads: 0 };
+            assert_eq!(read_observation_reply(&mut input).unwrap(), expected);
+            assert_eq!(input.bytes, &bytes[end..]);
+            if max_chunk == usize::MAX {
+                assert!(input.reads <= 8, "fixed fields used {} reads", input.reads);
+            }
+            assert_eq!(read_observation_reply(&mut input).unwrap(), expected);
+            assert!(input.bytes.is_empty());
+        }
+    }
+
+    #[test]
     fn native_object_wire_rejects_old_unknown_and_partial_envelopes() {
         use super::super::protocol::{CommandKind, WorkerCommand};
         let command = WorkerCommand {
@@ -674,10 +801,8 @@ mod native_object_wire_contracts {
         };
         let mut bytes = Vec::new();
         command.write_to(&mut bytes).expect("current header");
-        assert_eq!(&bytes[4..12], &[25, 0, 0, 0, 9, 0, 0, 0]);
-        for version in [
-            5_u32, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-        ] {
+        assert_eq!(&bytes[4..12], &[V[0], V[1], V[2], V[3], 9, 0, 0, 0]);
+        for version in crate::processor_isolation::protocol::unsupported_protocol_versions() {
             let mut old = bytes.clone();
             old[4..8].copy_from_slice(&version.to_le_bytes());
             assert!(
@@ -722,11 +847,6 @@ mod native_log_wire_contracts {
     use std::io::Cursor;
 
     fn observation() -> crate::NativeAudioObservations {
-        let mut logs = crate::NativeAudioLogBatch {
-            count: 2,
-            loss_reasons: LOSS_FULL | LOSS_CONTENTION,
-            ..Default::default()
-        };
         let mut first = crate::NativeAudioLogRecord::EMPTY;
         first.sequence = 17;
         first.raw_severity = -17;
@@ -740,7 +860,10 @@ mod native_log_wire_contracts {
         second.utf8_prefix_bytes = 512;
         second.flags = LOG_TRUNCATED;
         second.bytes = [b'x'; 512];
-        logs.records[..2].copy_from_slice(&[first, second]);
+        let logs = crate::NativeAudioLogBatch {
+            records: vec![first, second],
+            loss_reasons: LOSS_FULL | LOSS_CONTENTION,
+        };
         crate::NativeAudioObservations {
             owner_process_id: 127,
             object: None,
@@ -754,12 +877,38 @@ mod native_log_wire_contracts {
     }
 
     #[test]
+    fn preserve_accepts_sticky_loss_without_allocating_or_accepting_records() {
+        let mut expected = observation();
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, ObjectReply::Observation(&expected)).unwrap();
+        let preserve = NativeAudioObservationConsumption::Preserve;
+        let mut reader = bytes.as_slice();
+        let err = read_poll_reply(&mut reader, preserve).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !reader.is_empty(),
+            "reject the count before reading any log payload"
+        );
+
+        expected.logs.records.clear();
+        bytes.clear();
+        write_reply(&mut bytes, ObjectReply::Observation(&expected)).unwrap();
+        let observed = read_poll_reply(&mut bytes.as_slice(), preserve).unwrap();
+        assert_eq!(observed.logs.records.capacity(), 0);
+        assert!(observed.logs.incomplete());
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
     fn native_log_wire_current_single_response_preserves_exact_bytes_and_no_object_capability() {
         let expected = observation();
         let mut bytes = Vec::new();
         write_reply(&mut bytes, ObjectReply::Observation(&expected))
             .expect("one bounded current response");
-        assert_eq!(&bytes[..12], &[77, 65, 79, 66, 25, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            &bytes[..12],
+            &[77, 65, 79, 66, V[0], V[1], V[2], V[3], 1, 0, 0, 0]
+        );
         assert_eq!(
             &bytes[17..37],
             &[0; 20],
@@ -797,7 +946,10 @@ mod native_log_wire_contracts {
             let mut bad = good.clone();
             match invalid_case {
                 0 => bad.owner_process_id = 0,
-                1 => bad.logs.count = NATIVE_AUDIO_LOG_RECORDS + 1,
+                1 => bad
+                    .logs
+                    .records
+                    .resize(NATIVE_AUDIO_LOG_RECORDS + 1, NativeAudioLogRecord::EMPTY),
                 2 => bad.logs.loss_reasons = 8,
                 3 => bad.logs.records[0].length = 513,
                 4 => bad.logs.records[0].utf8_prefix_bytes = 1,
@@ -806,9 +958,11 @@ mod native_log_wire_contracts {
                 7 => bad.logs.records[1].flags = LOG_TRUNCATED | LOG_NULL,
                 _ => bad.logs.records[1].length = 511,
             }
+            let mut output = Vec::new();
+            assert!(write_reply(&mut output, ObjectReply::Observation(&bad)).is_err());
             assert!(
-                write_reply(&mut Vec::new(), ObjectReply::Observation(&bad)).is_err(),
-                "cannot publish invalidcase{invalid_case}"
+                output.is_empty(),
+                "invalid case {invalid_case} wrote an incomplete reply"
             );
         }
         let mut bytes = Vec::new();
@@ -868,17 +1022,64 @@ mod native_log_wire_contracts {
 #[cfg(test)]
 mod native_preflight_snapshot_existing_wire_contracts {
     use super::*;
+
+    #[derive(Default)]
+    struct RecordedWrite {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+    }
+
+    impl Write for RecordedWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_fixed_observation_poll_writes_the_existing_frame_once() {
+        use crate::NativeAudioObservationConsumption::{Drain, Preserve};
+
+        for (tag, consumption) in [(0_u32, Preserve), (1, Drain)] {
+            let mut output = RecordedWrite::default();
+            write_observation_poll(&mut output, consumption).unwrap();
+            assert_eq!((output.writes, output.flushes), (1, 1));
+
+            let mut expected = [0; 36];
+            expected[..4].copy_from_slice(b"MAPC");
+            expected[4..8].copy_from_slice(&V);
+            expected[8..12].copy_from_slice(&9_u32.to_le_bytes());
+            expected[32..].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(output.bytes, expected);
+
+            let mut reader = output.bytes.as_slice();
+            assert_eq!(
+                WorkerCommand::read_from(&mut reader).unwrap().kind,
+                CommandKind::PollNativeObservations
+            );
+            assert_eq!(read_observation_request(&mut reader).unwrap(), consumption);
+            assert!(reader.is_empty());
+        }
+    }
+
     #[test]
     fn native_preflight_snapshot_existing_wire_has_one_fixed_pending_field_before_diagnostics() {
         let observations =
             crate::NativeAudioObservations { owner_process_id: 127, ..Default::default() };
-        let mut actual = Vec::new();
+        let mut actual = RecordedWrite::default();
         write_reply(&mut actual, ObjectReply::Observation(&observations))
             .expect("canonical encoder");
+        assert_eq!((actual.writes, actual.flushes), (1, 1));
         // Independent byte oracle, not the decoder or a mirrored field helper.
         let mut expected = Vec::new();
         expected.extend_from_slice(b"MAOB");
-        expected.extend_from_slice(&25_u32.to_le_bytes());
+        expected.extend_from_slice(&V);
         expected.extend_from_slice(&1_u32.to_le_bytes());
         expected.extend_from_slice(&127_u32.to_le_bytes());
         expected.push(0);
@@ -895,7 +1096,7 @@ mod native_preflight_snapshot_existing_wire_contracts {
             "no Rust padding or variable pending payload"
         );
         assert_eq!(
-            actual, expected,
+            actual.bytes, expected,
             "one current schema must carry pending and cleanup in the same reply"
         );
     }

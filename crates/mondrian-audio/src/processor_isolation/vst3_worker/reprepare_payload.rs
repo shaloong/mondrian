@@ -85,7 +85,7 @@ pub(in crate::processor_isolation) fn reprepare_payload_output_bound(
     }
     // Streamed base64 has no separate encoded owner. Include its exact length,
     // all old raw fragments, twelve keys/punctuation, quotes and default null.
-    super::super::vst3_state_json::encoded_len(configuration_bytes)?
+    super::super::native_state_json::encoded_len(configuration_bytes)?
         .checked_add(n)?
         .checked_add(FIELD_NAME_BYTES + 4 * FIELD_NAMES.len() + 8)
 }
@@ -118,7 +118,7 @@ pub(in crate::processor_isolation) fn payload_with_reprepare_configuration(
     // Original Option fields admit both absent and null. The old state is never
     // decoded/allocated; absent vendor re-emits null just like the typed codec.
     if let Some(old_state) = view.state {
-        super::super::vst3_state_json::validate_json(old_state)
+        super::super::native_state_json::validate_json(old_state)
             .map_err(|error| invalid(format!("invalid retained VST3 state: {error}")))?;
     }
     struct Replacement<'a, 'b> {
@@ -141,7 +141,7 @@ pub(in crate::processor_isolation) fn payload_with_reprepare_configuration(
             object.serialize_field("binary_sha256", v.binary_sha256)?;
             object.serialize_field(
                 "state",
-                &super::super::vst3_state_json::StateBytes(self.state),
+                &super::super::native_state_json::StateBytes(self.state),
             )?;
             object.serialize_field("parameters", v.parameters)?;
             object.serialize_field("parameter_ids", v.parameter_ids)?;

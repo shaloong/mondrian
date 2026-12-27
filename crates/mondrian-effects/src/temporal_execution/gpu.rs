@@ -444,7 +444,7 @@ impl EffectTemporalExecutionOutput {
     ) -> Self {
         Self {
             tile,
-            cache_identity,
+            cache_identity: Some(cache_identity),
             provider_requests,
             execution_tiles: 1,
             peak_working_bytes,

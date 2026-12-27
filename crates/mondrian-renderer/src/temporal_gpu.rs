@@ -103,7 +103,9 @@ impl ViewerTemporalPicture {
         let auxiliary = match auxiliary {
             Some(auxiliary) => auxiliary,
             None => PreparedTemporalAuxiliarySet::prepare(
-                frames.source_identity(),
+                frames
+                    .source_identity()
+                    .map_err(|error| TemporalGpuExecutionError::ResourceTable(error.to_string()))?,
                 schedule.request().generation(),
                 [],
             )
@@ -1415,8 +1417,10 @@ mod tests {
     }
 
     impl EffectTemporalFrameProvider for GradientFrames {
-        fn source_identity(&self) -> EffectTemporalSourceIdentity {
-            EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([0x31; 32])
+        fn source_identity(
+            &self,
+        ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError> {
+            Ok(EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([0x31; 32]))
         }
 
         fn retained_coverage_bytes(&self) -> usize {
@@ -2653,7 +2657,7 @@ mod tests {
             .execute_prepared_temporal_f32(&prepared, &mut frames())
             .unwrap();
         let mut auxiliary = PreparedTemporalAuxiliarySet::prepare(
-            frames().source_identity(),
+            frames().source_identity().expect("test source identity"),
             request.generation(),
             [],
         )
@@ -2766,7 +2770,7 @@ mod tests {
             .execute_prepared_temporal_f32(&prepared, &mut frames())
             .unwrap();
         let mut auxiliary = PreparedTemporalAuxiliarySet::prepare(
-            frames().source_identity(),
+            frames().source_identity().expect("test source identity"),
             request.generation(),
             [],
         )
@@ -2864,7 +2868,7 @@ mod tests {
             .execute_prepared_temporal_f32(&prepared, &mut frames())
             .unwrap();
         let mut auxiliary = PreparedTemporalAuxiliarySet::prepare(
-            frames().source_identity(),
+            frames().source_identity().expect("test source identity"),
             request.generation(),
             [],
         )

@@ -13,6 +13,8 @@ fn installed_vst3_canonical_transport_signal_time() {
 }
 
 fn transport_reference(clap: bool) {
+    use mondrian_core::{AudioSampleLoop, TimelineTime, TimelineTimeRange};
+
     let helper = std::env::var_os(if clap {
         "MONDRIAN_CLAP_TEST_HELPER"
     } else {
@@ -116,10 +118,37 @@ fn transport_reference(clap: bool) {
                 // Sequence input-signal coordinates are already latency-adjusted
                 // by processor_host before this typed adapter boundary. Keep the
                 // originating request and PDC explicit in this independent oracle.
-                for (sequence_origin, input_delay) in
-                    [(73_i64, 0_i64), (0, 17), (991, 5), (0, 0), (19, 0)]
-                {
+                for (sequence_origin, input_delay, rewind_project) in [
+                    (73_i64, 0_i64, false),
+                    (0, 17, false),
+                    (991, 5, false),
+                    (0, 0, false),
+                    (19, 0, false),
+                    (73, 17, true),
+                ] {
                     let signal_origin = sequence_origin - input_delay;
+                    let cycle = (rewind_project && partitions[1] == partitions[0]).then(|| {
+                        let grid = AudioSampleRate::new(rate).expect("grid");
+                        AudioSampleLoop::from_timeline(
+                            TimelineTimeRange::new(
+                                TimelineTime::new(signal_origin, i64::from(rate)).unwrap(),
+                                TimelineTime::new(partitions[0] as i64, i64::from(rate)).unwrap(),
+                            )
+                            .unwrap(),
+                            grid,
+                        )
+                        .unwrap()
+                    });
+                    let project_sample = |offset: usize| {
+                        let offset = if cycle.is_some() {
+                            offset % partitions[0]
+                        } else if rewind_project && offset >= partitions[0] {
+                            offset - partitions[0]
+                        } else {
+                            offset
+                        };
+                        signal_origin + offset as i64
+                    };
                     processor.enter_state(signal_origin).expect("seek resets native history");
                     let mut actual = Vec::new();
                     let mut offset = 0;
@@ -134,7 +163,7 @@ fn transport_reference(clap: bool) {
                                 })
                                 .collect(),
                         };
-                        let start = signal_origin + offset as i64;
+                        let start = project_sample(offset);
                         let context = AudioProcessorProcessContext::new(
                             AudioRenderRequest {
                                 transport_activity: activity,
@@ -145,7 +174,9 @@ fn transport_reference(clap: bool) {
                             AudioChannelLayout::Stereo,
                             mode,
                             AudioKernelBackend::ScalarReference,
-                        );
+                        )
+                        .with_execution_start_sample(signal_origin + offset as i64)
+                        .with_sample_loop(cycle);
                         processor
                             .process(
                                 context,
@@ -164,12 +195,13 @@ fn transport_reference(clap: bool) {
                             let affine = 2 * transport_numerator(0, source)
                                 + 3 * transport_numerator(1, source)
                                 + 5 * transport_numerator(2, source);
-                            let signed_tag = ((signal_origin + source as i64) % 251) as i32;
+                            let signed_tag = (project_sample(source) % 251) as i32;
                             // Native time modulates gain, preserving silence
                             // and the declared finite delay/tail contract.
                             (affine
                                 * (512
                                     + signed_tag
+                                    + if cycle.is_some() { 256 } else { 0 }
                                     + if activity
                                         == Some(mondrian_core::TimelineTransportActivity::Playing)
                                     {
@@ -337,13 +369,13 @@ fn installed_clap_canonical_tempo_scope_retime_keeps_sequence_clock() {
                 ..test_render_contract()
             };
             let mut sequence = Sequence::new("actual musical Scope with retimed source");
-            sequence.audio_program.musical_time_reference = with_music.then(|| {
+            sequence.audio_program.set_constant_musical_time_reference(with_music.then(|| {
                 MusicalTimeReference::new(
                     TimelineTime::new(-19, 7).unwrap(),
                     TimelineTime::new(3, 4).unwrap(),
                 )
                 .unwrap()
-            });
+            }));
             let mut clip = Clip::new(AssetId::new(), time(0), time(64)).unwrap();
             clip.set_constant_source_time_map(time(5), TimeScale::new(3, 2).unwrap())
                 .unwrap();
@@ -552,7 +584,8 @@ fn installed_clap_canonical_tempo_scope_retime_keeps_sequence_clock() {
             .with_musical_time_reference(Some(reference));
             assert!(!request.note_input_requested());
             let spec = catalog.resolve(request).unwrap();
-            assert_eq!(spec.musical_time_reference, Some(reference));
+            let timeline = spec.prepared_musical_timeline.clone().unwrap();
+            assert_eq!(timeline.constant_reference(), Some(reference));
             assert!(spec.note_input_contract.ports.is_empty());
             assert_eq!(
                 spec.plugin_execution_contract.algorithmic_latency_frames(),
@@ -596,7 +629,7 @@ fn installed_clap_canonical_tempo_scope_retime_keeps_sequence_clock() {
                         AudioProcessingMode::Offline,
                         AudioKernelBackend::ScalarReference,
                     )
-                    .with_musical_time_reference(Some(reference));
+                    .with_prepared_musical_timeline(Some(&timeline));
                     processor
                         .process(
                             context,
@@ -714,7 +747,13 @@ fn installed_vst3_product_musical_reference_reaches_bounded_effect_worker() {
                     .resolve(request)
                     .expect("VST3 effect must admit the exact prepared musical reference");
                 assert!(spec.note_input_contract.ports.is_empty());
-                assert_eq!(spec.musical_time_reference, reference);
+                let timeline = reference.map(|reference| {
+                    mondrian_core::PreparedMusicalTimeline::constant(
+                        AudioSampleRate::new(rate).unwrap(),
+                        reference,
+                    )
+                });
+                assert_eq!(spec.prepared_musical_timeline, timeline);
                 assert_eq!(
                     spec.plugin_execution_contract.algorithmic_latency_frames(),
                     3
@@ -768,6 +807,12 @@ fn installed_vst3_product_musical_reference_reaches_bounded_effect_worker() {
                     };
                     let mut rejected = make_io(4);
                     let unchanged = rejected.main.clone();
+                    let wrong_timeline = wrong_reference.map(|reference| {
+                        mondrian_core::PreparedMusicalTimeline::constant(
+                            AudioSampleRate::new(rate).unwrap(),
+                            reference,
+                        )
+                    });
                     let wrong_context = AudioProcessorProcessContext::new(
                         AudioRenderRequest {
                             transport_activity: None,
@@ -779,7 +824,7 @@ fn installed_vst3_product_musical_reference_reaches_bounded_effect_worker() {
                         AudioProcessingMode::Offline,
                         AudioKernelBackend::ScalarReference,
                     )
-                    .with_musical_time_reference(wrong_reference);
+                    .with_prepared_musical_timeline(wrong_timeline.as_ref());
                     assert!(matches!(
                         processor.process(
                             wrong_context,
@@ -808,7 +853,7 @@ fn installed_vst3_product_musical_reference_reaches_bounded_effect_worker() {
                             AudioProcessingMode::Offline,
                             AudioKernelBackend::ScalarReference,
                         )
-                        .with_musical_time_reference(reference);
+                        .with_prepared_musical_timeline(timeline.as_ref());
                         processor
                             .process(
                                 context,
@@ -996,13 +1041,13 @@ fn installed_vst3_canonical_musical_scope_retime_keeps_sequence_clock() {
             };
             let mut sequence =
                 Sequence::new("actual VST3 anchored musical Scope with retimed source");
-            sequence.audio_program.musical_time_reference = with_music.then(|| {
+            sequence.audio_program.set_constant_musical_time_reference(with_music.then(|| {
                 MusicalTimeReference::new(
                     TimelineTime::new(-19, 7).unwrap(),
                     TimelineTime::new(3, 4).unwrap(),
                 )
                 .unwrap()
-            });
+            }));
             let mut clip = Clip::new(AssetId::new(), time(0), time(64)).unwrap();
             clip.set_constant_source_time_map(time(5), TimeScale::new(3, 2).unwrap())
                 .unwrap();

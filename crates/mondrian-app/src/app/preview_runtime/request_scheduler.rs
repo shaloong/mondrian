@@ -1,7 +1,7 @@
 //! Preview prefetch, preroll, adaptive-hint, and Broker-admission Adapter.
 
 use super::*;
-use crate::app::preview_access_mode::MediaPreviewRequestIntent;
+use crate::app::preview_access_mode::{MediaPreviewRequestIntent, PreviewMediaWorkPolicy};
 use crate::app::preview_timeline_execution::{
     collect_preview_timeline_picture_demands_with_programs, resolve_preview_picture_media_demands,
     PreviewGrainGraphBinding,
@@ -10,6 +10,437 @@ use mondrian_media::PreviewPlaybackDirection;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// The Window may start one preparation or return to the existing CPU owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuLookahead {
+    Prefer(usize),
+    Retain(usize),
+    /// A fresh slow job would be revoked on the natural stop.
+    WaitForEnd,
+}
+
+impl CpuLookahead {
+    pub(crate) fn offset(self) -> usize {
+        match self {
+            Self::Prefer(offset) | Self::Retain(offset) => offset,
+            Self::WaitForEnd => 0,
+        }
+    }
+}
+
+/// Identity of one working frame, without retaining its resources.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CpuPlaybackTarget {
+    generation: u64,
+    intent: PreviewPlaybackIntent,
+    sequence: SequenceId,
+    size: (u32, u32),
+}
+
+impl CpuPlaybackTarget {
+    fn from_attempt(
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+    ) -> Self {
+        let key = &attempt.semantic_key;
+        Self {
+            generation: attempt.generation,
+            intent: attempt.intent,
+            sequence: key.sequence_id,
+            size: (key.width, key.height),
+        }
+    }
+
+    fn same_playback(self, other: Self) -> bool {
+        self.sequence == other.sequence && self.intent.epoch == other.intent.epoch
+    }
+
+    fn same_run(self, other: Self) -> bool {
+        self.same_playback(other)
+            && self.generation == other.generation
+            && self.intent.quality_revision == other.intent.quality_revision
+            && self.size == other.size
+    }
+
+    fn nearby(self, other: Self) -> bool {
+        self.intent.frame.abs_diff(other.intent.frame) <= CpuPlaybackCost::MAX_SAMPLE_GAP
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CpuDemandExpiry {
+    // No working frame has completed in this playback yet.
+    First,
+    // A more recent demand can confirm the working path during recovery.
+    Recovery(CpuPlaybackTarget),
+}
+
+/// Cost of two recent, distinct working frames in a single playback run.
+/// An initial deadline can contribute only a lower bound.
+/// This hint cannot confer readiness or extend a demand's lifetime.
+#[derive(Clone, Copy)]
+pub(super) struct CpuPlaybackCost {
+    measured: CpuPlaybackTarget,
+    expiry: Option<CpuDemandExpiry>,
+    previous_us: u64,
+    last_us: u64,
+}
+
+impl CpuPlaybackCost {
+    const MAX_LEAD: usize = 6;
+    // A single slow decode or worker restart can span multiple target
+    // advances. Age only the estimate, never a ticket or a running job.
+    const MAX_SAMPLE_GAP: u64 = 3 * Self::MAX_LEAD as u64;
+
+    // Even the faster sample needs time for admission and presentation.
+    fn faster_with_margin(self, period_us: u64) -> u64 {
+        self.previous_us.min(self.last_us).saturating_add(period_us / 2)
+    }
+
+    fn missed_first(self) -> bool {
+        matches!(self.expiry, Some(CpuDemandExpiry::First))
+    }
+
+    fn offset(self, frame: i64, period_us: u64) -> Option<usize> {
+        let delta = frame.saturating_sub(self.measured.intent.frame);
+        // Without a first picture the advancing clock can keep displacing
+        // cold work before any job completes. The elapsed lower bound can
+        // exceed the usual lead. The media horizon still caps the target.
+        if self.missed_first() {
+            if period_us == 0
+                || !(0..=Self::MAX_SAMPLE_GAP as i64).contains(&delta)
+                || self.last_us <= period_us.saturating_mul(2)
+            {
+                return None;
+            }
+            let lead = self.last_us.div_ceil(period_us);
+            return Some(lead.clamp(WINDOW_CPU_LOOKAHEAD as u64, Self::MAX_LEAD as u64) as usize);
+        }
+        // A ticketless result may finish while its target is still ahead.
+        if !(-(Self::MAX_LEAD as i64)..=Self::MAX_SAMPLE_GAP as i64).contains(&delta)
+            || period_us == 0
+            || self.previous_us.min(self.last_us) <= period_us
+        {
+            return None;
+        }
+        // Leave half a period for admission, GPU continuation and presentation.
+        let cost = self.previous_us.max(self.last_us).saturating_add(period_us / 2);
+        let normal = cost.div_ceil(period_us).clamp(2, WINDOW_CPU_LOOKAHEAD as u64);
+        // Go farther only if both recent completions require it.
+        let faster = self.faster_with_margin(period_us);
+        let confirmed = faster.div_ceil(period_us).min(Self::MAX_LEAD as u64);
+        Some(normal.max(confirmed) as usize)
+    }
+}
+
+impl<O: Clone> PreviewProductionRuntime<O> {
+    // One CPU execution slot, two distinct destinations. A speculative
+    // raster can serve a later demand only through the reusable frame store.
+    // A single-use raster belongs to the original presentation candidate.
+    pub(super) fn paces_cpu_output(&self, target: PreviewCpuOutputTarget, reusable: bool) -> bool {
+        if self.viewer_cpu_fallback_active.get() {
+            target == PreviewCpuOutputTarget::Raster && reusable
+        } else {
+            target == PreviewCpuOutputTarget::WorkingGpu
+        }
+    }
+
+    pub(super) fn awaiting_first_cpu_successor(
+        &self,
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+    ) -> bool {
+        self.cpu_playback_cost.get().is_some_and(|cost| {
+            cost.previous_us == 0
+                && !cost.missed_first()
+                && cost.measured.same_run(CpuPlaybackTarget::from_attempt(attempt))
+                && cost.measured.intent.frame.checked_add(1) == Some(attempt.intent.frame)
+        })
+    }
+
+    pub(super) fn observe_cpu_playback_cost(
+        &self,
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+        last_us: u64,
+    ) {
+        if !self.paces_cpu_output(attempt.target, attempt.reusable) {
+            return;
+        }
+        let measured = CpuPlaybackTarget::from_attempt(attempt);
+        let previous_us = self
+            .cpu_playback_cost
+            .get()
+            .filter(|old| {
+                old.measured.same_run(measured)
+                    && old.measured.nearby(measured)
+                    && measured.intent.frame > old.measured.intent.frame
+            })
+            .map_or(0, |old| old.last_us);
+        self.cpu_playback_cost.set(Some(CpuPlaybackCost {
+            measured,
+            expiry: None,
+            previous_us,
+            last_us,
+        }));
+    }
+
+    pub(super) fn observe_cpu_demand_expiry(
+        &self,
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+        elapsed_us: u64,
+    ) {
+        if attempt.speculative || !self.paces_cpu_output(attempt.target, attempt.reusable) {
+            return;
+        }
+        let expired = CpuPlaybackTarget::from_attempt(attempt);
+        let Some(mut cost) =
+            self.cpu_playback_cost.get().filter(|old| old.measured.same_playback(expired))
+        else {
+            self.cpu_playback_cost.set(Some(CpuPlaybackCost {
+                measured: expired,
+                previous_us: 0,
+                last_us: elapsed_us,
+                expiry: Some(CpuDemandExpiry::First),
+            }));
+            return;
+        };
+        if cost.missed_first() {
+            return;
+        }
+        if expired.same_run(cost.measured)
+            || expired.intent.quality_revision > cost.measured.intent.quality_revision
+        {
+            cost.expiry = Some(CpuDemandExpiry::Recovery(expired));
+            self.cpu_playback_cost.set(Some(cost));
+        }
+    }
+
+    /// Choose at most one coordinate in the Window's existing staging horizon.
+    /// Zero and one leave the existing current and successor paths in charge.
+    pub(crate) fn window_cpu_lookahead(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) -> Option<CpuLookahead> {
+        self.cpu_lookahead_for_output(snapshot, None)
+    }
+
+    fn cpu_lookahead_for_output(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        output: Option<&PreviewOutputKey>,
+    ) -> Option<CpuLookahead> {
+        let cost = self.cpu_playback_cost.get()?;
+        let transport = snapshot.transport();
+        let current = transport.current_frame();
+        let priming = output.is_none() && transport.priming_forward();
+        let recovering = transport.recovering_forward();
+        let steady = if priming || recovering {
+            None
+        } else {
+            let period = app_duration_us(transport.steady_frame_period()?);
+            cost.offset(current, period).map(|distance| (period, distance))
+        };
+        // A display raster is collected on the next window turn. Even a fast
+        // worker can miss every demand when drawing takes longer than a frame.
+        // Use the engine's recovery state, or a gap in current work, to warm
+        // one reusable frame. Never infer delivery from worker timing.
+        let raster_recovery = self.viewer_cpu_fallback_active.get()
+            && (recovering
+                || (transport.demand().is_some()
+                    && current.saturating_sub(cost.measured.intent.frame)
+                        >= WINDOW_CPU_LOOKAHEAD as i64));
+        if !priming && !recovering && !raster_recovery && steady.is_none() {
+            return None;
+        }
+        let authoring = snapshot.authoring()?;
+        let sequence = authoring.active_sequence()?;
+        let target = CpuPlaybackTarget {
+            generation: self.execution.borrow().generation(),
+            intent: transport.playback_intent(),
+            sequence: sequence.id,
+            size: preview_dimensions_for_snapshot(
+                snapshot,
+                sequence,
+                self.raster_requirement.get(),
+            ),
+        };
+        if output.is_some_and(|key| {
+            key.sequence_id != target.sequence || (key.width, key.height) != target.size
+        }) {
+            return None;
+        }
+        let span = usize::try_from(authoring.last_content_frame()?.checked_sub(current)?).ok()?;
+        if priming {
+            // The optional second successor has three frame periods before
+            // the advancing clock passes it. If neither recent job would fit,
+            // collect the completed successor and let steady playback choose
+            // the next coordinate. Do not defer a current or successor start.
+            let period = app_duration_us(transport.frame_period()?);
+            if period == 0
+                || span <= WINDOW_CPU_LOOKAHEAD
+                || cost.faster_with_margin(period) <= period.saturating_mul(3)
+            {
+                return None;
+            }
+            let (offset, owner, completed) = self.pending_cpu_target(target, 1)?;
+            return (offset == 1 && completed && owner == cost.measured)
+                .then_some(CpuLookahead::Prefer(1));
+        }
+        if raster_recovery
+            && target.same_playback(cost.measured)
+            && (steady.is_none() || !target.same_run(cost.measured))
+        {
+            let lead = WINDOW_CPU_LOOKAHEAD;
+            if let Some((offset, _, _)) = self.pending_cpu_target(target, span.min(lead)) {
+                return Some(CpuLookahead::Retain(offset));
+            }
+            return (output.is_none() && span > lead).then_some(CpuLookahead::Prefer(lead));
+        }
+        let Some((period_us, distance)) = steady else {
+            return self.recovering_cpu_lookahead(target, cost, span);
+        };
+        if !target.same_run(cost.measured) {
+            return None;
+        }
+        // Expand only within the existing media prefetch horizon. The
+        // Window substitutes its farthest candidate without adding a slot.
+        let horizon = media_preview_forward_prefetch_window_frames(sequence.settings.frame_rate)
+            .unwrap_or(WINDOW_CPU_LOOKAHEAD)
+            .clamp(WINDOW_CPU_LOOKAHEAD, CpuPlaybackCost::MAX_LEAD);
+        let distance = distance.min(horizon);
+        if let Some((offset, _, completed)) = self.pending_cpu_target(target, span.min(horizon))
+            // A terminal delivery may leave a completed speculative attempt
+            // in the slot until the next tick. It no longer needs this turn.
+            && (offset != 0 || transport.demand().is_some() || !completed)
+        {
+            return Some(CpuLookahead::Retain(offset));
+        }
+        if cost.missed_first() && span <= distance {
+            return None;
+        }
+        // The natural stop retires playback work. Avoid starting a new
+        // attempt that neither of the last two jobs could have completed
+        // before that boundary. Existing work and the final still keep
+        // their normal admission and cancellation rules.
+        let faster = cost.previous_us.min(cost.last_us);
+        if faster > period_us.saturating_mul(2) {
+            let remaining_us = (span as u64).saturating_mul(period_us);
+            if remaining_us < cost.faster_with_margin(period_us) {
+                return Some(CpuLookahead::WaitForEnd);
+            }
+            // Leave the final still to its own demand after the clock stops.
+            if distance >= span {
+                return Some(CpuLookahead::Prefer(span.saturating_sub(1)));
+            }
+        }
+        (span >= 2).then_some(CpuLookahead::Prefer(distance.min(span)))
+    }
+
+    /// The Window may move the exact, completed successor into ordinary
+    /// ticketless staging while the current demand is still loading.
+    pub(crate) fn can_stage_completed_successor(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) -> bool {
+        self.window_cpu_lookahead(snapshot) == Some(CpuLookahead::Retain(1))
+            && self
+                .cpu_fallback_in_flight
+                .borrow()
+                .as_ref()
+                .is_some_and(|owner| owner.completion.is_some())
+    }
+
+    fn pending_cpu_target(
+        &self,
+        current: CpuPlaybackTarget,
+        limit: usize,
+    ) -> Option<(usize, CpuPlaybackTarget, bool)> {
+        let pending = self.cpu_fallback_in_flight.borrow();
+        let owner = pending.as_ref()?;
+        if owner.deferred_stop.is_some()
+            || !owner.attempt.speculative
+            || !self.paces_cpu_output(owner.attempt.target, owner.attempt.reusable)
+        {
+            return None;
+        }
+        let target = CpuPlaybackTarget::from_attempt(&owner.attempt);
+        let offset =
+            usize::try_from(target.intent.frame.checked_sub(current.intent.frame)?).ok()?;
+        (target.same_run(current) && offset <= limit).then_some((
+            offset,
+            target,
+            owner.completion.is_some(),
+        ))
+    }
+
+    /// A quality change replaces the generation. The prior working frame
+    /// can age out before the first new picture, and a later deadline can
+    /// interrupt recovery again. Only a recent expiry in this exact run
+    /// confirms the path independently of the previous timing sample.
+    fn recovering_cpu_lookahead(
+        &self,
+        current: CpuPlaybackTarget,
+        cost: CpuPlaybackCost,
+        span: usize,
+    ) -> Option<CpuLookahead> {
+        let measured = cost.measured;
+        let recent_expiry = match cost.expiry {
+            Some(CpuDemandExpiry::First) => return None,
+            Some(CpuDemandExpiry::Recovery(expired)) => {
+                current.same_run(expired) && current.nearby(expired)
+            }
+            None => false,
+        };
+        if !current.same_playback(measured) || (!current.nearby(measured) && !recent_expiry) {
+            return None;
+        }
+        let lead = WINDOW_CPU_LOOKAHEAD;
+        let pending = self.pending_cpu_target(current, lead.min(span));
+        if recent_expiry || current.intent.quality_revision > measured.intent.quality_revision {
+            if let Some((offset, _, _)) = pending {
+                return Some(CpuLookahead::Retain(offset));
+            }
+            // A preference alone cannot block a current demand. Leave the
+            // terminal still to its own demand after the clock stops.
+            return (span > lead).then_some(CpuLookahead::Prefer(lead));
+        }
+        // The first success updates the measurement before the Window
+        // collects the frame. Protect only that exact completed owner.
+        let (offset, owner, completed) = pending?;
+        (offset > 0 && completed && owner == measured).then_some(CpuLookahead::Retain(offset))
+    }
+
+    /// Admission applies only after exact hits and matching owners have been served.
+    pub(super) fn defer_window_cpu_start(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        key: &PreviewOutputKey,
+    ) -> bool {
+        if !snapshot.protects_cpu_lookahead() {
+            return false;
+        }
+        let Some(hint) = self.cpu_lookahead_for_output(snapshot, Some(key)) else {
+            return false;
+        };
+        if matches!(hint, CpuLookahead::Retain(1..) | CpuLookahead::WaitForEnd) {
+            return true;
+        }
+        // Do not let a fresh current job displace near-future work
+        // after both recent jobs took more than two frame periods.
+        let transport = snapshot.transport();
+        let (Some(period), Some(cost)) = (
+            transport.steady_frame_period(),
+            self.cpu_playback_cost.get(),
+        ) else {
+            return false;
+        };
+        // A newly started, slower-than-two-frames successor cannot
+        // arrive in the gap before a frame we have already computed.
+        let backfill = transport.is_successor_preparation()
+            && transport.current_frame() < cost.measured.intent.frame;
+        (!transport.is_speculative_preparation() || backfill)
+            && cost.previous_us.min(cost.last_us) > app_duration_us(period).saturating_mul(2)
+    }
+}
 
 const MEDIA_PREVIEW_COLD_ACTIVATION_LOOKAHEAD_US: u64 = 2_000_000;
 const MEDIA_PREVIEW_COLD_ACTIVATION_MAX_FRAMES: i64 = 120;
@@ -33,6 +464,45 @@ const fn opposite_media_preview_worker_lane(
         MediaPreviewWorkerLane::NonPlayback
         | MediaPreviewWorkerLane::Still
         | MediaPreviewWorkerLane::Any => MediaPreviewWorkerLane::Playback,
+    }
+}
+
+/// A paused picture and its temporal taps share one demand. Assign at most one
+/// moving source to each still-capable worker for that demand. This is only a
+/// placement hint for new jobs. No decoded resources or leases live here.
+#[derive(Default)]
+pub(super) struct StillDemandAffinity {
+    demand: Option<mondrian_playback::MediaWorkDemandId>,
+    sources: [Option<mondrian_media::PreviewDecodeSource>; 2],
+}
+
+impl StillDemandAffinity {
+    pub(super) fn lane(
+        &mut self,
+        demand: mondrian_playback::MediaWorkDemandId,
+        source: &mondrian_media::PreviewDecodeSource,
+        worker_count: usize,
+    ) -> Option<MediaPreviewWorkerLane> {
+        use MediaPreviewWorkerLane::{NonPlayback, Still};
+        // Without a dedicated Still worker there is only one eligible lane.
+        if source.is_still_image()
+            || !(0..worker_count)
+                .any(|index| media_preview_worker_lane(index, worker_count) == Still)
+        {
+            return None;
+        }
+        if self.demand != Some(demand) {
+            self.demand = Some(demand);
+            self.sources = [None, None];
+        }
+        for (slot, lane) in self.sources.iter_mut().zip([Still, NonPlayback]) {
+            let assigned = slot.get_or_insert_with(|| source.clone());
+            if assigned == source {
+                return Some(lane);
+            }
+        }
+        // Further sources can use whichever worker becomes available first.
+        None
     }
 }
 
@@ -109,7 +579,7 @@ enum MediaWorkReservationOutcome {
 }
 
 #[derive(Clone)]
-struct PlannedFutureMediaRequest {
+struct PlannedMediaRequest {
     key: MediaPreviewKey,
     reservation: MediaPreviewResidencyReservation,
     hardware_decode_request: PreviewHardwareDecodeRequest,
@@ -131,11 +601,12 @@ struct FutureMediaWindowIdentity {
     grain_calibration_revision: u64,
     proxy_config: mondrian_media::ProxyConfig,
     hardware_admission: Option<PlaybackHardwareDecodeAdmission>,
+    viewer_cpu_fallback: bool,
 }
 
 #[derive(Clone)]
 enum CachedFutureMediaFrame {
-    Complete(Arc<[PlannedFutureMediaRequest]>),
+    Complete(Arc<[PlannedMediaRequest]>),
     Unavailable,
 }
 
@@ -476,8 +947,8 @@ impl FutureMediaWindowCache {
 
     fn cold_activation_shared_near_sources(
         &self,
-        cold_requests: &[PlannedFutureMediaRequest],
-        near_closure: &[PlannedFutureMediaRequest],
+        cold_requests: &[PlannedMediaRequest],
+        near_closure: &[PlannedMediaRequest],
         worker_count: usize,
     ) -> Vec<mondrian_media::PreviewDecodeSource> {
         near_closure
@@ -640,11 +1111,11 @@ struct FutureMediaPrefixPlan {
     /// and pending keys. Complete-frame plans use the full closure to derive
     /// cold Session affinity; source coverage projects only the selected owner.
     /// This Arc retains no pixel leases and proves no physical admission.
-    first_media_frame: Option<Arc<[PlannedFutureMediaRequest]>>,
+    first_media_frame: Option<Arc<[PlannedMediaRequest]>>,
     /// Physical guards that keep accepted near-term resident frames non-evictable
     /// until every planned missing request has transferred into Broker ownership.
     resident_guards: Vec<FutureMediaResidentFrame>,
-    requests: Vec<PlannedFutureMediaRequest>,
+    requests: Vec<PlannedMediaRequest>,
     ready_media_frames: usize,
     preservable_media_frames: usize,
     window_proven_blank: bool,
@@ -656,7 +1127,7 @@ struct FutureMediaPrefixPlan {
 impl FutureMediaPrefixPlan {
     fn retain_frontier_guards(
         &mut self,
-        nearest: &[PlannedFutureMediaRequest],
+        nearest: &[PlannedMediaRequest],
         resident_keys: &mut HashSet<MediaPreviewKey>,
     ) {
         // The closest complete picture and the candidate missing picture
@@ -835,6 +1306,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             grain_calibration_revision: self.grain_calibration.borrow().revision(),
             proxy_config: authoring.proxy().config().clone(),
             hardware_admission: self.hardware_decode_admission.get().observation(),
+            viewer_cpu_fallback: self.viewer_cpu_fallback_active.get(),
         })
     }
 
@@ -900,24 +1372,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let mut lowering_count = calibration_keys.len();
         let mut frame_keys = HashSet::new();
         let mut requests = Vec::with_capacity(request_capacity);
-        let mut push_key = |key: MediaPreviewKey| {
+        let mut push_key = |key: MediaPreviewKey, cpu_working_required: bool| {
             if !frame_keys.insert(key.clone()) {
                 return;
             }
-            let hardware_decode_request =
-                self.hardware_decode_request_for_key(PreviewDecodeAccessMode::PlaybackCursor, &key);
-            requests.push(PlannedFutureMediaRequest {
-                reservation: media_preview_residency_reservation(&key, hardware_decode_request),
+            requests.push(self.plan_media_request(
                 key,
-                hardware_decode_request,
-                hardware_decode_device_selector: self
-                    .hardware_decode_device_selector_for_access_mode(
-                        PreviewDecodeAccessMode::PlaybackCursor,
-                    ),
-            });
+                PreviewDecodeAccessMode::PlaybackCursor,
+                cpu_working_required,
+            ));
         };
         for key in calibration_keys {
-            push_key(key);
+            push_key(key, false);
         }
         for demand in demands {
             lowering_count = lowering_count.saturating_add(1);
@@ -937,7 +1403,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     return CachedFutureMediaFrame::Unavailable;
                 }
             };
-            push_key(key);
+            push_key(key, demand.requires_cpu_working_frame());
         }
         self.future_media_window.borrow_mut().record_evaluation(lowering_count);
         CachedFutureMediaFrame::Complete(requests.into())
@@ -1962,13 +2428,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let mut resident_keys = HashSet::new();
         let mut ready_prefix = true;
         let mut remaining_jobs = max_new_jobs;
-        let runtime_scale = snapshot.transport().runtime_scale();
+        let transport = snapshot.transport();
+        let runtime_scale = transport.runtime_scale();
         let mut source_observations = FutureMediaSourceObservationMemo::default();
 
-        for offset in 1..=max_future_frames as i64 {
-            let frame = match playback_direction {
-                PreviewPlaybackDirection::Forward => current_frame.saturating_add(offset),
-                PreviewPlaybackDirection::Reverse => current_frame.saturating_sub(offset),
+        for offset in 1..=max_future_frames {
+            let Some(frame) = transport.playback_frame_at_offset_from(current_frame, offset) else {
+                break;
             };
             let crossed_terminal = terminal_frame.is_some_and(|terminal_frame| {
                 if playback_direction == PreviewPlaybackDirection::Forward {
@@ -2321,13 +2787,19 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 bounded_cold_activation_frame: None,
             });
         }
-        let (width, height) =
-            preview_dimensions_for_snapshot(snapshot, sequence, self.raster_requirement.get());
+        let (generation_key, width, height, _) =
+            self.resolve_preview_generation_contract(snapshot, authoring, sequence).ok()?;
         let color_context = sequence
             .settings
             .root_program_color_context(authoring.color_environment())
             .ok()?;
         let window = media_preview_forward_prefetch_window_frames(sequence.settings.frame_rate)?;
+        // Preroll can precede the first Viewer request after a transport
+        // change. Bind its generation before reserving the prefix, or that
+        // first request will cancel its own in-flight decoder open.
+        if !self.execution.borrow().is_current_generation_key(&generation_key) {
+            self.activate_preview_generation(generation_key);
+        }
         let preroll_window = window.min(MEDIA_PREVIEW_PREROLL_MEDIA_FRAMES);
         let worker_queue = self.jobs.diagnostics();
         let prefetch_pressure = worker_queue
@@ -2428,6 +2900,33 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         hints
     }
 
+    // Foreground and speculative requests must agree on the decoder contract.
+    // A device selector alone can split one stream across two codec sessions,
+    // even when both requests ultimately produce CPU-addressable pixels.
+    fn plan_media_request(
+        &self,
+        key: MediaPreviewKey,
+        access_mode: PreviewDecodeAccessMode,
+        cpu_working_required: bool,
+    ) -> PlannedMediaRequest {
+        let (hardware_decode_request, hardware_decode_device_selector) =
+            if cpu_working_required || self.viewer_cpu_fallback_active.get() {
+                (PreviewHardwareDecodeRequest::Auto, None)
+            } else {
+                (
+                    self.hardware_decode_request_for_key(access_mode, &key),
+                    self.hardware_decode_device_selector_for_access_mode(access_mode),
+                )
+            };
+        PlannedMediaRequest {
+            reservation: media_preview_residency_reservation(&key, hardware_decode_request),
+            key,
+            hardware_decode_request,
+            hardware_decode_device_selector,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn request_media_preview(
         &self,
         key: MediaPreviewKey,
@@ -2437,59 +2936,35 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         demand_identity: Option<mondrian_playback::FrameDemandIdentity>,
         adaptive_hints: PreviewDecodeAdaptiveHints,
     ) -> MediaPreviewRequestAdmission {
-        let hardware_decode_request = self.hardware_decode_request_for_key(access_mode, &key);
-        let hardware_decode_device_selector =
-            self.hardware_decode_device_selector_for_access_mode(access_mode);
-        self.request_media_preview_with_hardware_policy(
+        self.admit_media_preview(
             key,
-            intent,
-            access_mode,
-            playback_current_deadline_at,
-            demand_identity,
+            PreviewMediaWorkPolicy {
+                intent,
+                access_mode,
+                deadline: playback_current_deadline_at,
+                demand_identity,
+                direction: adaptive_hints.playback_direction,
+            },
             adaptive_hints,
-            hardware_decode_request,
-            hardware_decode_device_selector,
+            false,
         )
     }
 
-    /// Requests a CPU-addressable working source for temporal Effect execution.
-    ///
-    /// Temporal source demands must never resolve to an opaque native surface:
-    /// their complete generation-bound source set is converted to the declared
-    /// working space before the Effect graph is allowed to execute.
-    pub(super) fn request_cpu_working_media_preview(
+    pub(super) fn admit_media_preview(
         &self,
         key: MediaPreviewKey,
-        intent: MediaPreviewRequestIntent,
-        access_mode: PreviewDecodeAccessMode,
-        playback_current_deadline_at: Option<Instant>,
-        demand_identity: Option<mondrian_playback::FrameDemandIdentity>,
-        adaptive_hints: PreviewDecodeAdaptiveHints,
+        policy: PreviewMediaWorkPolicy,
+        mut adaptive_hints: PreviewDecodeAdaptiveHints,
+        cpu_working_required: bool,
     ) -> MediaPreviewRequestAdmission {
-        self.request_media_preview_with_hardware_policy(
-            key,
+        let PreviewMediaWorkPolicy {
             intent,
             access_mode,
-            playback_current_deadline_at,
+            deadline: playback_current_deadline_at,
             demand_identity,
-            adaptive_hints,
-            PreviewHardwareDecodeRequest::Auto,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn request_media_preview_with_hardware_policy(
-        &self,
-        key: MediaPreviewKey,
-        intent: MediaPreviewRequestIntent,
-        access_mode: PreviewDecodeAccessMode,
-        playback_current_deadline_at: Option<Instant>,
-        demand_identity: Option<mondrian_playback::FrameDemandIdentity>,
-        adaptive_hints: PreviewDecodeAdaptiveHints,
-        hardware_decode_request: PreviewHardwareDecodeRequest,
-        hardware_decode_device_selector: Option<HwAccelDeviceSelector>,
-    ) -> MediaPreviewRequestAdmission {
+            direction,
+        } = policy;
+        adaptive_hints.playback_direction = direction;
         if self.media_worker_health_failed() {
             return MediaPreviewRequestAdmission::WorkerUnavailable;
         }
@@ -2530,7 +3005,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let resource_scope =
             mondrian_playback::FrameWorkResourceScope::Media(intent.media_work_intent());
-        let reservation = media_preview_residency_reservation(&key, hardware_decode_request);
+        let PlannedMediaRequest {
+            key,
+            reservation,
+            hardware_decode_request,
+            hardware_decode_device_selector,
+        } = self.plan_media_request(key, access_mode, cpu_working_required);
         let mut job = MediaPreviewJob {
             key: key.clone(),
             generation,
@@ -2626,11 +3106,21 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             }
         };
         job.residency_work = Some(residency_work);
-        let worker_affinity = (access_mode == PreviewDecodeAccessMode::PlaybackCursor).then(|| {
-            self.future_media_window
-                .borrow_mut()
-                .playback_worker_affinity(key.decode.source(), self.decode_worker_count)
-        });
+        let source = key.decode.source();
+        let worker_affinity = match (access_mode, intent) {
+            (PreviewDecodeAccessMode::PlaybackCursor, _) => Some(
+                self.future_media_window
+                    .borrow_mut()
+                    .playback_worker_affinity(source, self.decode_worker_count),
+            ),
+            (
+                PreviewDecodeAccessMode::RandomAccessStillFrame,
+                MediaPreviewRequestIntent::Current(demand),
+            ) if cpu_working_required => {
+                self.still_affinity.borrow_mut().lane(demand, source, self.decode_worker_count)
+            }
+            _ => None,
+        };
         let submission = self.scheduler.submit_job(job, resource_scope, worker_affinity);
         self.media_request_admission_from_submission(
             &key,

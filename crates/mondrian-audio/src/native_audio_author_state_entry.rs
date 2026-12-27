@@ -5,8 +5,8 @@
 //! author, installation or DSP-history authority.
 
 use crate::{
-    AudioProcessorExecutionContract, NativeAudioObjectBindRequest, NativeAudioObjectObservation,
-    NativeConfigurationFormat,
+    AudioProcessorExecutionContract, AudioProcessorTail, NativeAudioObjectBindRequest,
+    NativeAudioObjectObservation, NativeConfigurationFormat,
 };
 use std::num::NonZeroU64;
 
@@ -55,7 +55,8 @@ pub enum NativeAudioAuthorStateEntryRefusal {
     ContractChanged,
 }
 
-/// Actual old-to-fresh native preparation facts, not an installed lease.
+/// Native preparation of a fresh DSP continuity, separate from installation.
+/// VST3 replaces the native object. CLAP resets DSP state on the same object.
 ///
 /// Construction is crate-private and used only by the native adapter/decoder.
 /// A successful receipt must be checked against that adapter's private retained
@@ -64,14 +65,16 @@ pub enum NativeAudioAuthorStateEntryRefusal {
 pub struct NativeAudioAuthorStateEntryReceipt {
     pub(crate) source_binding: NativeAudioObjectBindRequest,
     pub(crate) source: NativeAudioAuthorStateEntrySource,
+    pub(crate) format: NativeConfigurationFormat,
     pub(crate) object: NativeAudioObjectObservation,
     pub(crate) configuration_sha256: [u8; 32],
     pub(crate) configuration_bytes: usize,
     pub(crate) contract: AudioProcessorExecutionContract,
+    pub(crate) observed_tail: AudioProcessorTail,
 }
 
 impl NativeAudioAuthorStateEntryReceipt {
-    /// Previously installed source object that was actually retired.
+    /// Previous binding whose execution continuity was retired.
     pub const fn source_binding(self) -> NativeAudioObjectBindRequest {
         self.source_binding
     }
@@ -79,7 +82,11 @@ impl NativeAudioAuthorStateEntryReceipt {
     pub const fn source(self) -> NativeAudioAuthorStateEntrySource {
         self.source
     }
-    /// Fresh actual incarnation on the same native child, before any PCM.
+    /// Exact state format and corresponding native state-entry mechanism.
+    pub const fn format(self) -> NativeConfigurationFormat {
+        self.format
+    }
+    /// Actual native object after fresh DSP preparation, before any PCM.
     pub const fn object(self) -> NativeAudioObjectObservation {
         self.object
     }
@@ -91,9 +98,13 @@ impl NativeAudioAuthorStateEntryReceipt {
     pub const fn configuration_bytes(self) -> usize {
         self.configuration_bytes
     }
-    /// Actual restored object contract, independently compared with the plan.
+    /// Restored execution contract, independently compared with the plan.
     pub const fn contract(self) -> AudioProcessorExecutionContract {
         self.contract
+    }
+    /// Actual post-reset tail, separate from the prepared initial contract.
+    pub const fn observed_tail(self) -> AudioProcessorTail {
+        self.observed_tail
     }
 }
 
@@ -114,6 +125,6 @@ pub enum NativeAudioAuthorStateEntryOutcome {
 pub struct NativeAudioReenteredAuthorAcknowledgement {
     /// Original exact native prefix revision and actual old/fresh incarnation.
     pub preparation: NativeAudioAuthorStateEntryReceipt,
-    /// New binding already acknowledged by the same actual fresh object.
+    /// New binding already acknowledged by the prepared native object.
     pub installed_binding: NativeAudioObjectBindRequest,
 }

@@ -37,18 +37,72 @@ impl PreviewPlaybackRing {
         let mut best_index = None;
         let mut best_start = i64::MIN;
         for (index, entry) in self.entries.iter().enumerate() {
-            if entry.extent.covers(target_pts) && entry.extent.start_pts >= best_start {
+            // A frame may have entered the ring at its exact start before
+            // the next PTS was known. Never extrapolate a packet duration.
+            if entry.extent.start_pts >= best_start
+                && entry.extent.covers(target_pts)
+                && (entry.extent.start_pts == target_pts || entry.extent.source.confirms_interval())
+            {
                 best_start = entry.extent.start_pts;
                 best_index = Some(index);
             }
         }
-        let index = best_index?;
+        let entry = self.promote(best_index?)?;
+        Some((entry.extent, entry.frame.clone()))
+    }
 
+    fn promote(&mut self, index: usize) -> Option<&PreviewPlaybackRingEntry> {
         let entry = self.entries.remove(index)?;
-        let frame = entry.frame.clone();
-        let extent = entry.extent;
         self.entries.push_front(entry);
-        Some((extent, frame))
+        self.entries.front()
+    }
+
+    /// A confirmed output used in place of a decoded surface is a real
+    /// cache use. Otherwise the next insertion can evict both copies.
+    pub(super) fn promote_confirmed(&mut self, selected: DecodedTemporalExtent) -> bool {
+        if selected.source != PreviewTemporalExtentSource::SuccessorBoundary {
+            return false;
+        }
+        let index = self.entries.iter().position(|entry| {
+            entry.extent == selected
+                && !matches!(entry.frame, PreviewDecodedFramePayload::NativeGpu(_))
+        });
+        index.and_then(|i| self.promote(i)).is_some()
+    }
+
+    /// The decoder just proved which picture covers a subframe. Match the
+    /// whole observed interval, never an estimated duration or just the PTS.
+    /// The caller will reinsert the result, so don't promote this entry here.
+    pub(super) fn confirmed_pixels(
+        &self,
+        selected: DecodedTemporalExtent,
+    ) -> Option<PreviewDecodedFramePayload> {
+        if selected.source != PreviewTemporalExtentSource::SuccessorBoundary {
+            return None;
+        }
+        let mut frame = self.entries.iter().find(|entry| entry.extent == selected)?.frame.clone();
+        // The ring holds materialization results before request diagnostics.
+        // Keep the pixel contract, but charge no conversion to this request.
+        let diagnostics = match &mut frame {
+            PreviewDecodedFramePayload::CpuRgba(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::CpuFloat(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::CpuUnorm16(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::CpuYuv(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::NativeGpu(_) => return None,
+        };
+        diagnostics.stage_durations = PreviewDecodeStageDurations::default();
+        Some(frame)
+    }
+
+    /// A scaled picture can be cached before the decoder sees its successor.
+    /// Refresh its interval without treating the observation as a cache use.
+    pub(super) fn confirm_extent(&mut self, extent: DecodedTemporalExtent) {
+        if extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+            && let Some(entry) =
+                self.entries.iter_mut().find(|entry| entry.extent.start_pts == extent.start_pts)
+        {
+            entry.extent = extent;
+        }
     }
 
     pub(super) fn put(

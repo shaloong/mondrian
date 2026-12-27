@@ -1,0 +1,23 @@
+{
+  "api": 1,
+  "id": "studio.shot-list",
+  "revision": 1,
+  "commands": [{
+    "id": "export", "title": "Export selected shot list…", "multiple": true,
+    "menus": ["edit"],
+    "steps": [{"save_shot_list": ["track_kind", "track_locked", "timeline_start", "timeline_end", "duration", "scale"]}]
+  }],
+  "windows": [{
+    "id": "shots", "dock": true, "title": "Shot list", "menus": ["window"],
+    "buttons": ["export"],
+    "web": {
+      "reads": ["track_kind", "track_locked", "timeline_start", "timeline_end", "duration", "scale"],
+      "html": "<main><button data-command='export'></button><output data-selection=''></output></main>",
+      "css": "body{margin:0;padding:10px}main{display:grid;gap:8px}button{height:36px}output{font-size:12px;line-height:1.6}"
+    }
+  }],
+  "translations": [{"target": "studio.shot-list", "locale": "zh-CN", "labels": [
+    {"key":"shots","text":"镜头清单"},
+    {"key":"export","text":"导出选中镜头清单…"}
+  ]}]
+}

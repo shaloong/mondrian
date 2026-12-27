@@ -12,8 +12,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
-use mondrian_app::app_ui::accessibility::MacAccessibility;
+use mondrian_app::app_ui::accessibility::WindowAccessibility;
 use mondrian_app::app_ui::icons::AppIcon;
 use mondrian_app::app_ui::rendering::{
     AppUiFramePressure, AppUiFrameRenderer, AppUiRenderDiagnosticReporter,
@@ -54,13 +53,11 @@ use mondrian_ui_widgets::{
     TimelineClip, TimelineClipRef, TimelineTrack, TimelineView, ViewerSurface,
 };
 
-#[cfg(target_os = "macos")]
 #[derive(Debug)]
 enum DemoUserEvent {
     Accessibility(accesskit_winit::Event),
 }
 
-#[cfg(target_os = "macos")]
 impl From<accesskit_winit::Event> for DemoUserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility(event)
@@ -1482,11 +1479,7 @@ fn route_demo_window_event(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mondrian_platform::prepare_graphics_process()?;
-    #[cfg(target_os = "macos")]
     let event_loop = winit::event_loop::EventLoop::<DemoUserEvent>::with_user_event().build()?;
-    #[cfg(not(target_os = "macos"))]
-    let event_loop = winit::event_loop::EventLoop::new()?;
-    #[cfg(target_os = "macos")]
     let accessibility_proxy = event_loop.create_proxy();
     let window_attrs = winit::window::Window::default_attributes()
         .with_title("Mondrian UI — 控件画廊 (Gallery)")
@@ -1534,13 +1527,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut modifiers_state = Modifiers::none();
     let mut ui_runtime = WinitUiRuntime::new();
     let mut pending_initial_redraw = true;
-    #[cfg(target_os = "macos")]
-    let mut accessibility: Option<MacAccessibility> = None;
-    #[cfg(not(target_os = "macos"))]
-    {
-        window.set_visible(true);
-        window.request_redraw();
-    }
+    let mut accessibility: Option<WindowAccessibility> = None;
 
     event_loop.run(move |event, elwt| {
         use winit::event::ElementState;
@@ -1549,10 +1536,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use winit::event_loop::ControlFlow;
         elwt.set_control_flow(ControlFlow::Wait);
 
-        #[cfg(target_os = "macos")]
         {
             if accessibility.is_none() {
-                accessibility = Some(MacAccessibility::new(
+                accessibility = Some(WindowAccessibility::new(
                     elwt,
                     &window,
                     accessibility_proxy.clone(),
@@ -1568,8 +1554,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // Project semantics once after each event batch, or immediately for
+        // a native accessibility request. Pointer/paint bursts do not need
+        // to rebuild the same tree independently.
+        let publish_accessibility = matches!(
+            &event,
+            Event::AboutToWait | Event::UserEvent(DemoUserEvent::Accessibility(_))
+        );
         match event {
-            #[cfg(target_os = "macos")]
             Event::UserEvent(DemoUserEvent::Accessibility(event)) => {
                 if event.window_id == window.id()
                     && let Some(bridge) = &mut accessibility
@@ -1845,8 +1837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         }
-        #[cfg(target_os = "macos")]
-        if let Some(accessibility) = &mut accessibility {
+        if publish_accessibility && let Some(accessibility) = &mut accessibility {
             accessibility.update(&window, &root, router.focused(), current_bounds.get());
         }
     })?;

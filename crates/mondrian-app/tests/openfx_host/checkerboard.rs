@@ -70,7 +70,7 @@ fn timing(frame: f64) -> OpenFxRenderTiming {
 }
 
 #[test]
-#[ignore = "requires native-v12 Product and published Natron-2.3.16-beta3 Misc.ofx"]
+#[ignore = "requires the current Product and published Natron Misc.ofx CheckerBoard"]
 fn published_checkerboard_direct_and_graph_preserve_par_orientation_curves_and_reset() {
     let binary =
         PathBuf::from(std::env::var_os("MONDRIAN_OPENFX_INVERT_BINARY").expect("published Misc"));
@@ -82,7 +82,8 @@ fn published_checkerboard_direct_and_graph_preserve_par_orientation_curves_and_r
         identifier,
     )
     .unwrap();
-    assert_eq!(description.parameters.len(), 18);
+    // This generator qualification depends on the authored parameters and
+    // the reset default below. Other descriptors may vary by Misc release.
     let box_description = description.parameters.iter().find(|p| p.name == "boxSize").unwrap();
     assert_eq!(
         box_description.default_value,

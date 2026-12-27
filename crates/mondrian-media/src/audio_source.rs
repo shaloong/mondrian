@@ -4,6 +4,7 @@ mod mapping;
 mod session;
 mod startup_evidence;
 
+pub(crate) use mapping::exact_signal_layout_from_ffmpeg_mask;
 pub use mapping::AudioSourceSelection;
 pub use startup_evidence::AudioDecoderStartupShutdownEvidence;
 

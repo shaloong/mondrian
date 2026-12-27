@@ -218,10 +218,11 @@ fn prepare(
         file.flush()?;
         paths.push(path);
     }
+    let native_binary_sha256 = inspection.binary_sha256().to_owned();
     Ok(NativeQuestionFixtureReport {
         project: Some(request.project.clone()),
         native_binary: Some(inspection.binary_path),
-        native_binary_sha256: Some(inspection.binary_sha256),
+        native_binary_sha256: Some(native_binary_sha256),
         plugin_identifier: Some(request.plugin_identifier.clone()),
         sequence: Some(sequence_id),
         clip: Some(clip_id),

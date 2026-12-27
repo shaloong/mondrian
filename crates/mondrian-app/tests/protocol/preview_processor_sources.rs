@@ -28,13 +28,14 @@ fn decoded_frame(
     }
 }
 
-fn finite_temporal_prefix() -> mondrian_core::effect_data::EffectNode {
+pub(super) fn finite_temporal_prefix(
+    offset: mondrian_core::TimelineTime,
+) -> mondrian_core::effect_data::EffectNode {
     use mondrian_effects::*;
     let kind = mondrian_core::effect_data::EffectType::External(format!(
         "test.preview.prepared-temporal.{}",
         AssetId::new()
     ));
-    let offset = mondrian_core::TimelineTime::new(1, 4).unwrap();
     register_effect_definition(
         EffectDefinition::new(
             kind.key(),
@@ -72,7 +73,10 @@ fn processor_source_preplanned_production_acquire_preserves_gpu_only_layers_and_
         source_job_request_with_media(false, None);
     drop((request, plan, routes));
     assert!(old_program.upgrade().is_none());
-    sequence.video_tracks[0].clips[0].insert_effect_node_at(1, finite_temporal_prefix());
+    sequence.video_tracks[0].clips[0].insert_effect_node_at(
+        1,
+        finite_temporal_prefix(mondrian_core::TimelineTime::new(1, 4).unwrap()),
+    );
     let kind = mondrian_core::effect_data::EffectType::External(format!(
         "test.preview.gpu-only.{}",
         AssetId::new()
@@ -208,14 +212,24 @@ fn processor_source_preplanned_user_block_keeps_current_feedback_authority() {
         drop((request, plan, routes));
         assert!(old_program.upgrade().is_none());
         facts.blocked.store(true, Ordering::SeqCst);
-        sequence.video_tracks[0].clips[0].insert_effect_node_at(1, finite_temporal_prefix());
+        sequence.video_tracks[0].clips[0].insert_effect_node_at(
+            1,
+            finite_temporal_prefix(mondrian_core::TimelineTime::new(1, 4).unwrap()),
+        );
         let mut state = AppState::new();
         state.test_set_sequence(Some(sequence));
         state.seek(72).unwrap();
         state.play().unwrap();
         let delivered =
             deliver_test_current_frame(&mut state, mondrian_playback::FrameDeliveryKind::Ready);
-        state.observe_video_preroll_at_wall(delivered, 1, 1, true, true, Instant::now());
+        state.observe_video_preroll_at_wall(
+            delivered,
+            1,
+            1,
+            true,
+            mondrian_playback::VideoPrerollSuccessor::Ready,
+            Instant::now(),
+        );
         let runtime = PreviewProductionRuntime::<()>::try_new_boxed().unwrap();
         runtime.synchronize_transport_intent(state.preview_transport_intent());
         let request = if speculative {
@@ -330,7 +344,10 @@ fn processor_source_preplanned_retired_failures_release_original_observation() {
     drop((request, plan, routes));
     assert!(old_program.upgrade().is_none());
     facts.blocked.store(true, Ordering::SeqCst);
-    sequence.video_tracks[0].clips[0].insert_effect_node_at(1, finite_temporal_prefix());
+    sequence.video_tracks[0].clips[0].insert_effect_node_at(
+        1,
+        finite_temporal_prefix(mondrian_core::TimelineTime::new(1, 4).unwrap()),
+    );
     let mut state = AppState::new();
     state.test_set_sequence(Some(sequence));
     state.seek(72).unwrap();
@@ -355,7 +372,6 @@ fn processor_source_preplanned_retired_failures_release_original_observation() {
             match runtime.visual_execution.as_ref().unwrap().try_poll() {
                 VisualExecutionTaskPoll::Result(result) => match *result {
                     VisualExecutionTaskResult::Failed(failed) => break failed,
-                    VisualExecutionTaskResult::Progress(_) => {}
                     _ => panic!("blocked processor must only publish its failure"),
                 },
                 VisualExecutionTaskPoll::Empty => {}
@@ -507,7 +523,10 @@ fn preplanned_real_media(source_width: u32, source_height: u32, modes: &[u8]) {
         drop((request, plan, routes));
         assert!(old_program.upgrade().is_none());
         sequence.settings.resolution = Resolution { width: 2, height: 2 };
-        sequence.video_tracks[0].clips[0].insert_effect_node_at(1, finite_temporal_prefix());
+        sequence.video_tracks[0].clips[0].insert_effect_node_at(
+            1,
+            finite_temporal_prefix(mondrian_core::TimelineTime::new(1, 4).unwrap()),
+        );
         state.test_set_sequence(Some(sequence));
         state.seek(72).unwrap();
         runtime.synchronize_transport_intent(state.preview_transport_intent());
@@ -545,7 +564,7 @@ fn preplanned_real_media(source_width: u32, source_height: u32, modes: &[u8]) {
                 if work_weak.is_none() {
                     work_weak = Some(Arc::downgrade(&work));
                 }
-                runtime.execute_prepared_timeline_work(&snapshot, work)
+                runtime.execute_prepared_timeline_work(&snapshot, &state, work)
             };
             let result = resolve_preview_timeline_with_programs_and_observer(
                 PreviewTimelineFrameRequest::new(
@@ -670,7 +689,8 @@ fn preplanned_real_media(source_width: u32, source_height: u32, modes: &[u8]) {
                 runtime.pump_processor_source_requests();
                 let mut media = |_| panic!("ready static source cannot be reacquired");
                 let mut title = |_| panic!("no title");
-                let mut execute = |work| runtime.execute_prepared_timeline_work(&snapshot, work);
+                let mut execute =
+                    |work| runtime.execute_prepared_timeline_work(&snapshot, &state, work);
                 match resolve_preview_timeline_with_programs_and_observer(
                     PreviewTimelineFrameRequest::new(
                         sequence,
@@ -1074,6 +1094,8 @@ fn processor_source_real_media_resumes_original_cpu_and_broker_jobs_without_dsp_
                             let (output, lease) = ready.into_parts();
                             let (output, _, _) = output.into_heterogeneous_cpu_prefix_batch();
                             let pixels = output.completions()[0].completion().boundary_values()[0]
+                                .cpu_frame()
+                                .unwrap()
                                 .pixels()
                                 .to_vec();
                             drop(output);

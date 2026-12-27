@@ -3211,20 +3211,30 @@ impl GpuColorFrameReadbackPlan {
                 actual: mapped.len(),
             });
         }
-        let pixel_count = self.extent.width as usize * self.extent.height as usize;
-        let mut data = Vec::with_capacity(pixel_count * 4);
-        for row in 0..self.extent.height as usize {
-            let src_start = row * self.padded_bytes_per_row as usize;
-            for component in 0..self.extent.width as usize * 4 {
-                let offset = src_start + component * size_of::<f32>();
-                let bytes = [
-                    mapped[offset],
-                    mapped[offset + 1],
-                    mapped[offset + 2],
-                    mapped[offset + 3],
-                ];
-                data.push(f32::from_le_bytes(bytes));
+        let mapped = &mapped[..expected];
+        let row_bytes = self.unpadded_bytes_per_row as usize;
+        let stride = self.padded_bytes_per_row as usize;
+        let components = row_bytes / size_of::<f32>();
+        let capacity = components * self.extent.height as usize;
+
+        // A mapped byte range need not be aligned for f32. When it is, a
+        // little-endian CPU can copy the logical samples without decoding them.
+        #[cfg(target_endian = "little")]
+        if let Ok(samples) = bytemuck::try_cast_slice::<u8, f32>(mapped) {
+            if row_bytes == stride {
+                return Ok(samples.to_vec());
             }
+            let mut data = Vec::with_capacity(capacity);
+            for row in samples.chunks_exact(stride / size_of::<f32>()) {
+                data.extend_from_slice(&row[..components]);
+            }
+            return Ok(data);
+        }
+
+        let mut data = Vec::with_capacity(capacity);
+        for row in mapped.chunks_exact(stride) {
+            let (words, _) = row[..row_bytes].as_chunks::<{ size_of::<f32>() }>();
+            data.extend(words.iter().copied().map(f32::from_le_bytes));
         }
         Ok(data)
     }
@@ -3461,6 +3471,16 @@ impl CpuColorFrame {
         self.frame.as_ref()
     }
 
+    pub(crate) fn retained_working_bytes(&self) -> usize {
+        self.frame
+            .data
+            .capacity()
+            .saturating_mul(std::mem::size_of::<[f32; 4]>())
+            .saturating_add(
+                std::mem::size_of::<WorkingRgbaF32Frame>() + 2 * std::mem::size_of::<usize>(),
+            )
+    }
+
     /// Clone the shared immutable linear-light frame backing this wrapper.
     pub fn rgba_f32_shared(&self) -> Arc<WorkingRgbaF32Frame> {
         Arc::clone(&self.frame)
@@ -3530,6 +3550,14 @@ impl CpuEncodedUnorm16ColorFrame {
     }
 }
 
+/// Group a validated, complete interleaved RGBA raster. The initialized
+/// length is a multiple of four, but a decoder may reserve extra components
+/// that do not form a pixel. Only that allocation needs repacking.
+pub(crate) fn into_rgba_f32_pixels(samples: Vec<f32>) -> Vec<[f32; 4]> {
+    bytemuck::allocation::try_cast_vec(samples)
+        .unwrap_or_else(|(_, samples)| bytemuck::cast_slice(&samples).to_vec())
+}
+
 /// CPU-resident color-space-encoded floating-point frame at a graph boundary.
 ///
 /// This type is intentionally distinct from [`CpuColorFrame`]: its RGB samples
@@ -3584,10 +3612,7 @@ impl CpuEncodedFloatColorFrame {
             width as usize * height as usize * 4,
             "encoded source data length must be width * height * 4"
         );
-        // `[f32; 4]` has the same alignment as `f32`; the validated component
-        // count makes this an allocation-preserving ownership cast rather than
-        // a second full-frame copy at the 4K software-decode boundary.
-        let data = bytemuck::allocation::cast_vec(data);
+        let data = into_rgba_f32_pixels(data);
         Self::new(
             EncodedRgbaF32Frame { width, height, data, color_space },
             ColorFrameDomain::Source,
@@ -3771,6 +3796,12 @@ impl LinearFloatSource {
         Self { descriptor, data }
     }
 
+    /// Carry associated Float samples validated at the decoded input boundary.
+    pub(crate) fn with_associated_alpha(mut self) -> Self {
+        self.descriptor.alpha = ColorFrameAlpha::PremultipliedFloat;
+        self
+    }
+
     /// Return frame width.
     pub fn width(&self) -> u32 {
         self.descriptor.width
@@ -3813,7 +3844,7 @@ impl LinearFloatSource {
             self.data.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
         let frame = WorkingRgbaF32Frame {
             sampling,
-            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            alpha: self.descriptor.alpha,
             width: self.descriptor.width,
             height: self.descriptor.height,
             data: pixels,
@@ -3901,7 +3932,7 @@ impl CpuSourceColorFrame {
         interpretation: AlphaInterpretation,
     ) -> Result<Self, SourceAlphaInterpretationError> {
         match (self, interpretation) {
-            (mut frame, AlphaInterpretation::Straight) => {
+            (mut frame, AlphaInterpretation::Auto | AlphaInterpretation::Straight) => {
                 frame.set_alpha_contract(ColorFrameAlpha::StraightCoverage);
                 Ok(frame)
             }
@@ -3909,9 +3940,9 @@ impl CpuSourceColorFrame {
                 let mut descriptor = frame.descriptor;
                 descriptor.alpha = match interpretation {
                     AlphaInterpretation::Ignore => ColorFrameAlpha::Opaque,
-                    AlphaInterpretation::Straight | AlphaInterpretation::Premultiplied => {
-                        ColorFrameAlpha::StraightCoverage
-                    }
+                    AlphaInterpretation::Auto
+                    | AlphaInterpretation::Straight
+                    | AlphaInterpretation::Premultiplied => ColorFrameAlpha::StraightCoverage,
                 };
                 let mut rgba = frame.into_rgba();
                 normalize_rgba8_alpha(&mut rgba, interpretation);
@@ -3964,9 +3995,9 @@ impl CpuSourceColorFrame {
                 let mut descriptor = frame.descriptor;
                 descriptor.alpha = match interpretation {
                     AlphaInterpretation::Ignore => ColorFrameAlpha::Opaque,
-                    AlphaInterpretation::Straight | AlphaInterpretation::Premultiplied => {
-                        ColorFrameAlpha::StraightCoverage
-                    }
+                    AlphaInterpretation::Auto
+                    | AlphaInterpretation::Straight
+                    | AlphaInterpretation::Premultiplied => ColorFrameAlpha::StraightCoverage,
                 };
                 let mut rgba = frame.into_rgba_f32();
                 normalize_rgba_f32_alpha(rgba.data.as_flattened_mut(), interpretation)?;
@@ -3977,9 +4008,9 @@ impl CpuSourceColorFrame {
                 let mut descriptor = frame.descriptor;
                 descriptor.alpha = match interpretation {
                     AlphaInterpretation::Ignore => ColorFrameAlpha::Opaque,
-                    AlphaInterpretation::Straight | AlphaInterpretation::Premultiplied => {
-                        ColorFrameAlpha::StraightCoverage
-                    }
+                    AlphaInterpretation::Auto
+                    | AlphaInterpretation::Straight
+                    | AlphaInterpretation::Premultiplied => ColorFrameAlpha::StraightCoverage,
                 };
                 let mut rgba = frame.into_data();
                 normalize_rgba_f32_alpha(&mut rgba, interpretation)?;
@@ -4002,7 +4033,7 @@ impl CpuSourceColorFrame {
 pub(crate) fn normalize_rgba8_alpha(rgba: &mut [u8], interpretation: AlphaInterpretation) {
     for pixel in rgba.chunks_exact_mut(4) {
         match interpretation {
-            AlphaInterpretation::Straight => {}
+            AlphaInterpretation::Auto | AlphaInterpretation::Straight => {}
             AlphaInterpretation::Ignore => pixel[3] = u8::MAX,
             AlphaInterpretation::Premultiplied => {
                 let alpha = u32::from(pixel[3]);
@@ -4026,7 +4057,7 @@ pub(crate) fn normalize_rgba_f32_alpha(
 ) -> Result<(), SourceAlphaInterpretationError> {
     for (pixel_index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
         match interpretation {
-            AlphaInterpretation::Straight => {}
+            AlphaInterpretation::Auto | AlphaInterpretation::Straight => {}
             AlphaInterpretation::Ignore => pixel[3] = 1.0,
             AlphaInterpretation::Premultiplied => {
                 let alpha = pixel[3];
@@ -6213,6 +6244,39 @@ mod tests {
 
         assert_eq!(frame.descriptor(), plan.output_descriptor);
         assert_eq!(frame.rgba(), [&row0[..], &row1[..]].concat().as_slice());
+    }
+
+    #[test]
+    fn gpu_color_frame_readback_rgba32float_preserves_sample_bits() {
+        let tightly_packed_width = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+            / GpuColorFrameTextureFormat::Rgba32Float.bytes_per_pixel();
+        // Include signed zero, a subnormal, HDR, and a NaN with a payload.
+        let patterns: [u32; 4] = [0x8000_0000, 0x0000_0001, 0x4040_0000, 0x7fc0_0135];
+        for width in [tightly_packed_width - 1, tightly_packed_width] {
+            let descriptor = ColorFrameDescriptor { width, height: 2, ..working_descriptor() };
+            let handle = gpu_handle(304, descriptor, GpuColorFrameTextureFormat::Rgba32Float);
+            let plan =
+                GpuColorFrameReadbackPlan::encoded_rgba32float(handle).expect("Float32 plan");
+            let stride = plan.padded_bytes_per_row as usize;
+            let components = plan.unpadded_bytes_per_row as usize / size_of::<f32>();
+            let bytes = plan.buffer_size as usize;
+            let expected: Vec<_> = (0..components * descriptor.height as usize)
+                .map(|index| patterns[(index + index / components) % patterns.len()])
+                .collect();
+
+            // A u32 allocation lets each run exercise the intended alignment.
+            let mut storage = vec![u32::MAX; bytes / size_of::<u32>() + 1];
+            for offset in [0, 1] {
+                let storage = bytemuck::cast_slice_mut::<u32, u8>(&mut storage);
+                let mapped = &mut storage[offset..][..bytes];
+                for (index, bits) in expected.iter().enumerate() {
+                    let start = index / components * stride + index % components * size_of::<f32>();
+                    mapped[start..start + size_of::<f32>()].copy_from_slice(&bits.to_le_bytes());
+                }
+                let actual = plan.unpack_mapped_rgba32float(mapped).expect("unpack Float32");
+                assert!(actual.iter().map(|sample| sample.to_bits()).eq(expected.iter().copied()));
+            }
+        }
     }
 
     #[test]

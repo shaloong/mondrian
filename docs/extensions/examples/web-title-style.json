@@ -1,0 +1,24 @@
+{
+  "api": 1,
+  "id": "studio.title-style",
+  "revision": 1,
+  "commands": [{
+    "id": "apply", "title": "Review text and opacity", "multiple": true, "preview": true,
+    "steps": [
+      {"range": {"field": "opacity", "min": 0, "max": 1, "steps": 100, "initial": 100}},
+      {"title_text": "replace"}
+    ]
+  }],
+  "windows": [{
+    "id": "titles", "dock": true, "title": "Title and opacity", "menus": ["window"],
+    "buttons": ["apply"],
+    "web": {
+      "html": "<main><input type='text' data-command='apply'/><output data-command='apply' data-field='opacity'/><input type='range' data-command='apply' data-field='opacity'/><button data-command='apply'/></main>",
+      "css": "body{margin:0;padding:8px}main{display:grid;gap:6px}input,button{box-sizing:border-box;margin:0;width:100%;min-width:0;height:30px}button{border:0;border-radius:4px}"
+    }
+  }],
+  "translations": [{"target":"studio.title-style", "locale":"zh-CN", "labels":[
+    {"key":"titles", "text":"标题与不透明度"},
+    {"key":"apply", "text":"预览文字与不透明度"}
+  ]}]
+}

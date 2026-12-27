@@ -17,6 +17,8 @@ pub struct NativeConfigurationSeedTicket {
     pub control_token: NonZeroU64,
     /// Actual activated scheduling facts observed during that attempt.
     pub observed_contract: AudioProcessorExecutionContract,
+    /// Exact activated VST3 Tuning capability issued with this configuration.
+    pub vst3_tuning_channels: Option<[u16; crate::AUDIO_NOTE_INPUT_PORTS]>,
     /// Canonical native state encoding.
     pub format: NativeConfigurationFormat,
     /// Initialized configuration extent, independently of allocation capacity.
@@ -32,6 +34,7 @@ impl NativeConfigurationSeedTicket {
             serviced_cohort: candidate.serviced_cohort,
             control_token: candidate.control_token,
             observed_contract: candidate.observed_contract,
+            vst3_tuning_channels: candidate.vst3_tuning_channels,
             format: candidate.format,
             configuration_bytes: candidate.configuration.len(),
             configuration_sha256: Sha256::digest(&candidate.configuration).into(),
@@ -210,6 +213,8 @@ mod seed_tests {
                 configuration_capacity_bytes: 3,
             },
             parent_configuration_capacity_bytes: 0,
+            input_port_names: None,
+            vst3_tuning_channels: None,
         }
     }
     fn owned(

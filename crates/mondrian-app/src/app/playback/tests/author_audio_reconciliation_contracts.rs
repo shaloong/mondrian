@@ -3,6 +3,341 @@
 
 use super::project_close_audio_contracts::{available_state, install_builtin_source};
 use super::*;
+use std::sync::mpsc;
+
+struct BlockingResolver {
+    entered: mpsc::Sender<()>,
+    release: parking_lot::Mutex<mpsc::Receiver<()>>,
+}
+
+impl AudioProcessorResolver for BlockingResolver {
+    fn native_child_settlement_requirement(
+        &self,
+    ) -> mondrian_core::NativeChildSettlementRequirement {
+        BuiltInAudioProcessorResolver.native_child_settlement_requirement()
+    }
+
+    fn prepare(
+        &self,
+        request: AudioProcessorPrepareRequest<'_>,
+    ) -> Result<Arc<dyn mondrian_audio::AudioProcessorFactory>, AudioProcessorHostError> {
+        self.entered.send(()).unwrap();
+        self.release.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+        BuiltInAudioProcessorResolver.prepare(request)
+    }
+}
+
+fn block_audio_resolver(state: &mut AppState) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    state.audio_processor_resolver = Arc::new(BlockingResolver {
+        entered: entered_tx,
+        release: parking_lot::Mutex::new(release_rx),
+    });
+    (entered, release)
+}
+
+#[test]
+fn play_starts_the_observation_clock_after_source_admission() {
+    check_prepared_playback_clock(AppState::play);
+    check_prepared_playback_clock(|state| state.shuttle(PlaybackShuttleDirection::Forward));
+}
+
+fn check_prepared_playback_clock(start: impl FnOnce(&mut AppState) -> mondrian_core::Result<()>) {
+    let (mut state, _) = available_state();
+    install_builtin_source(&mut state);
+    let (entered, release) = block_audio_resolver(&mut state);
+    let admission = std::thread::spawn(move || {
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let preparing_at = Instant::now();
+        release.send(()).unwrap();
+        preparing_at
+    });
+    start(&mut state).unwrap();
+    let preparing_at = admission.join().unwrap();
+    let observed_at = Instant::now();
+    let latest = state
+        .playback_engine
+        .monotonic_high_water()
+        .checked_add(observed_at.duration_since(preparing_at))
+        .unwrap();
+    assert!(
+        state.playback_timestamp_for_observation(observed_at).unwrap() <= latest,
+        "the new playback epoch included time spent preparing its unpublished Source"
+    );
+}
+
+#[test]
+fn owned_audio_preparation_refuses_project_closed_while_resolving() {
+    let (mut state, _) = available_state();
+    install_builtin_source(&mut state);
+    let (entered, release) = block_audio_resolver(&mut state);
+    let captured = state
+        .capture_timeline_audio_preparation("seek", state.active_sequence().unwrap())
+        .unwrap()
+        .unwrap();
+    let preparation = std::thread::spawn(move || captured.prepare("seek"));
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Close the actual Authoring Session and revoke its admission.
+    // Releasing the resolver afterwards also exercises disposal on its worker.
+    state.close_project().expect("close while the candidate is still resolving");
+    release.send(()).unwrap();
+    let error = preparation.join().unwrap().err().expect("closed project refuses preparation");
+    assert!(matches!(
+        error,
+        mondrian_core::MondrianError::ActionNotExecuted { action, reason }
+            if action == "seek" && reason == mondrian_editor_state::AuthorExecutionAdmissionError::SessionClosed.to_string()
+    ));
+    let cleanup = state.shutdown_for_endurance(Instant::now() + Duration::from_secs(2));
+    assert!(cleanup.all_resources_released(), "{cleanup:?}");
+}
+
+#[test]
+fn project_close_cancels_pending_seek_and_retires_its_worker() {
+    let (mut state, output) = available_state();
+    install_builtin_source(&mut state);
+    state.set_playback_frame_running(2);
+    output.lock().snapshot.active = true;
+    let (entered, release) = block_audio_resolver(&mut state);
+
+    state.seek(3).expect("seek dispatch returns before the resolver is released");
+    entered.recv_timeout(Duration::from_secs(5)).expect("worker owns the seek");
+    assert!(state.audio_source_preparation.is_pending());
+    assert_eq!(state.current_frame(), 3);
+    assert!(!output.lock().snapshot.active);
+
+    state.close_project().expect("close with outstanding seek preparation");
+    assert!(!state.audio_source_preparation.is_pending());
+    assert!(state.active_sequence().is_none());
+    release.send(()).unwrap();
+    state.pump_audio_output().unwrap();
+    assert!(state.native_audio_renderer.is_none());
+    assert!(!output.lock().snapshot.active);
+    assert_eq!(output.lock().queued, 0);
+    let cleanup = state.shutdown_for_endurance(Instant::now() + Duration::from_secs(2));
+    assert!(cleanup.all_resources_released(), "{cleanup:?}");
+}
+
+#[test]
+fn in_flight_seek_preparation_is_reused_until_audio_execution_changes() {
+    for change_resolver in [false, true] {
+        let (mut state, output) = available_state();
+        install_builtin_source(&mut state);
+        state.set_playback_frame_running(2);
+        output.lock().snapshot.active = true;
+        let (entered, release) = block_audio_resolver(&mut state);
+        state.seek(3).unwrap();
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first preparation entered resolver");
+        let earlier = state.playback_engine.snapshot().epoch;
+        let next_resolver = change_resolver.then(|| block_audio_resolver(&mut state));
+
+        state.seek(7).unwrap();
+        let latest = state.playback_engine.snapshot().epoch;
+        assert_ne!(latest, earlier);
+        let retired = state.audio_playback_snapshot().generation;
+        release.send(()).unwrap();
+        if let Some((new_entered, new_release)) = next_resolver {
+            new_entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("changed resolver must prepare separately");
+            state.pump_audio_output().unwrap();
+            assert_eq!(state.audio_playback_snapshot().generation, retired);
+            assert!(
+                state.audio_source_preparation.is_pending(),
+                "old resolver cannot satisfy the latest seek"
+            );
+            new_release.send(()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.audio_source_preparation.is_pending() {
+            state.pump_audio_output().unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "the latest seek must finish without another call to its resolver"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            entered.try_recv().is_err(),
+            "the original resolver only ran once"
+        );
+        assert_eq!(state.playback_engine.snapshot().epoch, latest);
+        assert_eq!(state.current_frame(), 7);
+        assert_eq!(state.audio_playback_snapshot().generation, retired + 1);
+        state.close_project().unwrap();
+        let cleanup = state.shutdown_for_endurance(Instant::now() + Duration::from_secs(2));
+        assert!(cleanup.all_resources_released(), "{cleanup:?}");
+    }
+}
+
+fn start_playing_with_retained_audio(state: &mut AppState) {
+    state.set_playback_frame_running(2);
+    let now = state.playback_engine.monotonic_high_water();
+    let playback = state.playback_engine.complete_priming(ClockMaster::Synthetic, now).unwrap();
+    assert_eq!(playback.state, TransportState::Playing);
+}
+
+fn edit_output_gain(state: &mut AppState, value: f64) {
+    let id = mondrian_core::ParameterId::new_static(mondrian_timeline::audio::GAIN_DB_PARAMETER_ID);
+    let curve =
+        mondrian_core::ExactAutomationCurve::new(id.clone(), value).expect("finite test gain");
+    state
+        .commit_active_sequence_edit("edit audible BuiltIn gain", |sequence| {
+            sequence.audio_program.outputs[0].strip.pre_fader.processors[0]
+                .parameters
+                .get_mut(&id)
+                .expect("actual BuiltIn gain parameter")
+                .set_automation(curve)
+                .expect("compatible BuiltIn gain automation");
+            Ok(())
+        })
+        .expect("the author commit returns without waiting for Source preparation");
+}
+
+#[test]
+fn playing_author_edits_keep_the_old_source_until_the_latest_graph_is_ready() {
+    let (mut state, output) = available_state();
+    let original = install_builtin_source(&mut state);
+    start_playing_with_retained_audio(&mut state);
+    output.lock().snapshot.active = true;
+    let (entered, release) = block_audio_resolver(&mut state);
+    let epoch = state.playback_engine.snapshot().epoch;
+    let generation = state.audio_playback_snapshot().generation;
+
+    edit_output_gain(&mut state, -3.0);
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker owns the first edit");
+    edit_output_gain(&mut state, -9.0);
+    assert_eq!(state.playback_engine.snapshot().epoch, epoch);
+    assert_eq!(state.audio_playback_snapshot().generation, generation);
+    assert!(output.lock().snapshot.active);
+    assert!(std::sync::Weak::ptr_eq(
+        state.native_audio_renderer.as_ref().unwrap(),
+        &original
+    ));
+
+    release.send(()).unwrap();
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second edit replaces the earlier build");
+    assert!(
+        !state.audio_source_preparation.ready(),
+        "the first result cannot satisfy the second edit"
+    );
+    assert_eq!(state.audio_playback_snapshot().generation, generation);
+    assert!(output.lock().snapshot.active);
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state.audio_source_preparation.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "latest audio Source preparation must complete"
+        );
+        std::thread::yield_now();
+    }
+    state.pump_audio_output().unwrap();
+    assert!(!state.audio_source_preparation.is_pending());
+    assert_eq!(state.audio_playback_snapshot().generation, generation + 1);
+    assert_eq!(state.playback_engine.snapshot().epoch, epoch);
+    assert_eq!(
+        state.audio_playback_author_binding,
+        state.current_audio_playback_author_binding().unwrap(),
+    );
+    state.close_project().unwrap();
+    let cleanup = state.shutdown_for_endurance(Instant::now() + Duration::from_secs(2));
+    assert!(cleanup.all_resources_released(), "{cleanup:?}");
+}
+
+#[test]
+fn seek_retargets_playing_author_preparation_for_the_same_snapshot() {
+    assert_seek_after_playing_author_edit(false);
+}
+
+#[test]
+fn seek_rebuilds_playing_author_preparation_after_a_resolver_change() {
+    assert_seek_after_playing_author_edit(true);
+}
+
+fn assert_seek_after_playing_author_edit(change_resolver: bool) {
+    let (mut state, output) = available_state();
+    install_builtin_source(&mut state);
+    start_playing_with_retained_audio(&mut state);
+    output.lock().snapshot.active = true;
+    let (entered, release) = block_audio_resolver(&mut state);
+
+    edit_output_gain(&mut state, -3.0);
+    entered.recv_timeout(Duration::from_secs(5)).expect("worker owns the edit");
+    let replacement = change_resolver.then(|| block_audio_resolver(&mut state));
+    state
+        .seek(7)
+        .expect("seek takes publication authority from the in-flight author edit");
+    let seek_epoch = state.playback_engine.snapshot().epoch;
+    let suspended = state.audio_playback_snapshot().generation;
+    assert!(state.audio_source_preparation.is_pending_seek());
+    assert!(!output.lock().snapshot.active);
+    release.send(()).unwrap();
+
+    if let Some((new_entered, new_release)) = replacement {
+        new_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("changed resolver needs a new build");
+        assert!(!state.audio_source_preparation.ready());
+        assert_eq!(state.audio_playback_snapshot().generation, suspended);
+        new_release.send(()).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.audio_source_preparation.is_pending() {
+        state.pump_audio_output().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "the seek must finish with the new author graph"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        entered.try_recv().is_err(),
+        "the original resolver only built once"
+    );
+    assert_eq!(state.current_frame(), 7);
+    assert_eq!(state.playback_engine.snapshot().epoch, seek_epoch);
+    assert_eq!(state.audio_playback_snapshot().generation, suspended + 1);
+    assert_eq!(
+        state.audio_playback_author_binding,
+        state.current_audio_playback_author_binding().unwrap(),
+    );
+    state.close_project().unwrap();
+    let cleanup = state.shutdown_for_endurance(Instant::now() + Duration::from_secs(2));
+    assert!(cleanup.all_resources_released(), "{cleanup:?}");
+}
+
+#[test]
+fn project_close_retires_unpublished_playing_author_preparation() {
+    let (mut state, output) = available_state();
+    install_builtin_source(&mut state);
+    start_playing_with_retained_audio(&mut state);
+    output.lock().snapshot.active = true;
+    let (entered, release) = block_audio_resolver(&mut state);
+
+    edit_output_gain(&mut state, -3.0);
+    entered.recv_timeout(Duration::from_secs(5)).expect("worker owns the edit");
+    assert!(state.audio_source_preparation.is_pending());
+    state
+        .close_project()
+        .expect("the old physical Source closes while its successor is unentered");
+    release.send(()).unwrap();
+
+    assert!(!state.audio_source_preparation.is_pending());
+    state.pump_audio_output().unwrap();
+    assert!(state.native_audio_renderer.is_none());
+    assert!(state.active_sequence().is_none());
+    assert!(!output.lock().snapshot.active);
+    let cleanup = state.shutdown_for_endurance(Instant::now() + Duration::from_secs(2));
+    assert!(cleanup.all_resources_released(), "{cleanup:?}");
+}
 
 #[test]
 fn idle_audible_author_edit_retires_installed_source_without_moving_transport() {
@@ -57,7 +392,8 @@ fn assert_idle_audible_author_edit(musical_reference: bool) {
                                     TimelineTime::ZERO,
                                     TimelineTime::new(3, 4).unwrap(),
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                             ),
                         },
                     ),

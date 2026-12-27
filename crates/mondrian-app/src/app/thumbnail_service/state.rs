@@ -12,6 +12,9 @@ use mondrian_media::MediaFileFingerprint;
 use mondrian_timeline::sequence::ProgramColorContext;
 
 use super::analysis::ThumbnailColorContract;
+use super::source_observation::{
+    SourceObservationJob, SourceObservationResult, SourceObservations,
+};
 use super::{
     ThumbnailFailure, ThumbnailFailureReason, ThumbnailRasterFrame, ThumbnailTerminalRecord,
     THUMBNAIL_FAILURE_CAPACITY, THUMBNAIL_TERMINAL_CAPACITY,
@@ -31,6 +34,19 @@ pub(super) struct ThumbnailJob {
     pub(super) key: ThumbnailRequestKey,
     pub(super) generation: u64,
     pub(super) cancellation: ExecutionCancellationToken,
+}
+
+/// Two distinct operations share the asset worker and its bounded lifecycle.
+#[derive(Debug)]
+pub(super) enum ThumbnailWork {
+    Decode(Box<ThumbnailJob>),
+    Observe(SourceObservationJob),
+}
+
+#[derive(Debug)]
+pub(super) enum ThumbnailWorkResult {
+    Decode(Box<ThumbnailResult>),
+    Observe(SourceObservationResult),
 }
 
 /// Bounded dispatch keeps normal backpressure distinct from transport failure.
@@ -119,6 +135,7 @@ pub(super) struct ThumbnailState {
     pub(super) pending: HashMap<ThumbnailRequestKey, PendingThumbnail>,
     pub(super) deferred: VecDeque<ThumbnailJob>,
     pub(super) active: HashMap<AssetId, ThumbnailRequestKey>,
+    pub(super) sources: SourceObservations,
     pub(super) terminal_records: VecDeque<ThumbnailTerminalRecord>,
     pub(super) counters: ThumbnailCounters,
 }
@@ -140,6 +157,7 @@ impl Default for ThumbnailState {
             pending: HashMap::new(),
             deferred: VecDeque::new(),
             active: HashMap::new(),
+            sources: SourceObservations::default(),
             terminal_records: VecDeque::new(),
             counters: ThumbnailCounters::default(),
         }

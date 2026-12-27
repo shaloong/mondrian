@@ -122,7 +122,9 @@ impl TextResolveViewport {
 }
 
 pub struct TextRenderer {
-    pub font_manager: FontManager,
+    // Layouts and glyphs belong to this font catalog for the renderer's lifetime.
+    font_manager: FontManager,
+    labels: crate::paint_cache::PaintCache,
     pub atlas: GlyphAtlas,
 }
 
@@ -167,6 +169,7 @@ impl TextRenderer {
     pub fn new() -> Self {
         Self {
             font_manager: FontManager::new(),
+            labels: Default::default(),
             atlas: GlyphAtlas::new(2048),
         }
     }
@@ -220,44 +223,11 @@ impl TextRenderer {
                 },
             };
         }
-        let attrs = cosmic_text::Attrs::new()
-            .family(cosmic_text::Family::SansSerif)
-            .weight(cosmic_text::Weight::NORMAL);
-
         let font_system = &mut self.font_manager.font_system;
-        let layout = if let Some(w) = max_width {
-            TextLayout::new_multiline(font_system, text, attrs, font_size, w)
-        } else {
-            TextLayout::new_single_line(font_system, text, attrs, font_size)
-        };
-
         let mut commands = Vec::new();
         let mut stats = TextResolveStats::default();
-        // Whitespace and bidi controls participate in shaping but have no image.
-        // Keep the original text in cosmic-text so isolates and embeddings still
-        // determine visual order; only skip their atlas requests. Glyph byte
-        // offsets are line-relative, so inspect each run's text.
-        let atlas_glyphs = layout.runs().into_iter().flat_map(|run| {
-            let text = run.text;
-            let line_y = run.line_y;
-            run.glyphs
-                .iter()
-                .filter(move |glyph| {
-                    !text.get(glyph.start..glyph.end).is_some_and(|span| {
-                        !span.is_empty()
-                            && span.chars().all(|ch| {
-                                ch.is_whitespace()
-                                    || matches!(
-                                        ch,
-                                        '\u{061c}' | '\u{200e}' | '\u{200f}'
-                                            | '\u{202a}'..='\u{202e}'
-                                            | '\u{2066}'..='\u{2069}'
-                                    )
-                            })
-                    })
-                })
-                .map(move |glyph| (line_y, glyph))
-        });
+        let layout = self.labels.layout(font_system, text, font_size, max_width);
+        let atlas_glyphs = layout.glyphs();
         for (line_y, glyph) in atlas_glyphs {
             stats.glyphs_requested = stats.glyphs_requested.saturating_add(1);
             match self.atlas.get_or_rasterize_with_clip(
@@ -270,11 +240,25 @@ impl TextRenderer {
                 GlyphRasterizeOutcome::Resolved(uv_rect, bmp_w, bmp_h, top, left) => {
                     let bitmap_x = position.x + glyph.x + left as f32;
                     let bitmap_top = position.y + line_y - top as f32;
-                    commands.push(DrawCommand::Image {
-                        bounds: Rect::new(bitmap_x, bitmap_top, bmp_w as f32, bmp_h as f32),
-                        uv_rect,
-                        tint: color,
-                    });
+                    let bounds = Rect::new(bitmap_x, bitmap_top, bmp_w as f32, bmp_h as f32);
+                    let (bounds, uv_rect) = match policy.clip {
+                        Some(clip)
+                            if !clip.contains(bounds.min()) || !clip.contains(bounds.max()) =>
+                        {
+                            let visible = bounds.intersection(&clip);
+                            let u = uv_rect.width / bounds.width;
+                            let v = uv_rect.height / bounds.height;
+                            let sampled = Rect::new(
+                                uv_rect.x + (visible.x - bounds.x) * u,
+                                uv_rect.y + (visible.y - bounds.y) * v,
+                                visible.width * u,
+                                visible.height * v,
+                            );
+                            (visible, sampled)
+                        }
+                        _ => (bounds, uv_rect),
+                    };
+                    commands.push(DrawCommand::Image { bounds, uv_rect, tint: color });
                     stats.glyphs_resolved = stats.glyphs_resolved.saturating_add(1);
                 }
                 GlyphRasterizeOutcome::PageReset => {
@@ -397,12 +381,20 @@ impl TextRenderer {
     }
 
     pub fn measure_text(&mut self, text: &str, font_size: f32) -> (f32, f32) {
+        let (width, height, _) = self.measure_text_with_baseline(text, font_size);
+        (width, height)
+    }
+
+    /// Shaped layout size and first baseline relative to its top-left origin.
+    pub fn measure_text_with_baseline(&mut self, text: &str, font_size: f32) -> (f32, f32, f32) {
         let attrs = cosmic_text::Attrs::new()
             .family(cosmic_text::Family::SansSerif)
             .weight(cosmic_text::Weight::NORMAL);
         let layout =
             TextLayout::new_single_line(&mut self.font_manager.font_system, text, attrs, font_size);
-        layout.size()
+        let (width, height) = layout.size();
+        let baseline = layout.buffer().layout_runs().next().map_or(0.0, |run| run.line_y);
+        (width, height, baseline)
     }
 
     /// Measure wrapped paragraph text using the same cosmic-text layout path
@@ -534,6 +526,39 @@ mod tests {
     }
 
     // ── Basic Tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn warm_label_uses_current_atlas_position_clip_and_tint() {
+        let mut renderer = TextRenderer::new();
+        let text = "Editor";
+        let size = 18.;
+        let cold = renderer.layout_and_render(text, size, Point::ZERO, Color::WHITE, None);
+        let first = image_bounds(&cold)[0];
+        let offset = Point::new(4.25, 6.75);
+        let clip = Rect::new(
+            first.x + offset.x,
+            first.y + offset.y,
+            first.width * 0.5,
+            first.height,
+        );
+        let tint = Color::from_rgba8(30, 40, 50, 128);
+        renderer.atlas = GlyphAtlas::new(512);
+        let result = renderer.layout_and_render_with_policy(
+            text,
+            size,
+            offset,
+            tint,
+            None,
+            GlyphRenderPolicy { allow_atlas_page_reset: true, clip: Some(clip) },
+        );
+        assert!(renderer.atlas.has_pending());
+        assert_eq!(result.stats.missing_glyphs, 0);
+        let Some(DrawCommand::Image { bounds, tint: actual, .. }) = result.commands.first() else {
+            panic!("missing clipped label");
+        };
+        assert_eq!(*bounds, clip);
+        assert_eq!(*actual, tint);
+    }
 
     #[test]
     fn text_renderer_creates() {
@@ -1423,6 +1448,51 @@ mod tests {
                 .all(|command| matches!(command, DrawCommand::Image { .. })),
             "resolved glyph images must remain between the original clip commands: {:?}",
             result.commands
+        );
+    }
+
+    #[test]
+    fn partially_clipped_glyph_crops_geometry_and_preserves_atlas_sampling() {
+        let mut renderer = TextRenderer::new();
+        let mut encoder = mondrian_ui_renderer::DrawEncoder::new();
+        mondrian_ui_core::DrawCommandEncoder::draw_text(
+            &mut encoder,
+            "A",
+            16.0,
+            Point::new(40.0, 40.0),
+            Color::WHITE,
+        );
+        let commands = encoder.finish();
+        let glyph = |resolved: Vec<DrawCommand>| {
+            let mut images = resolved.into_iter().filter_map(|command| match command {
+                DrawCommand::Image { bounds, uv_rect, .. } => Some((bounds, uv_rect)),
+                _ => None,
+            });
+            let image = images.next().expect("the text resolves to one glyph");
+            assert!(images.next().is_none());
+            image
+        };
+        let (bounds, uv) = glyph(resolve_text_commands(commands.clone(), &mut renderer).commands);
+        let clip = Rect::new(
+            bounds.center().x,
+            bounds.center().y,
+            bounds.width / 2.0,
+            bounds.height / 2.0,
+        );
+        let mut clipped = vec![DrawCommand::PushClip { bounds: clip }];
+        clipped.extend(commands);
+        clipped.push(DrawCommand::PopClip);
+        let (cropped, uv_cropped) = glyph(resolve_text_commands(clipped, &mut renderer).commands);
+
+        assert_eq!(cropped, clip);
+        assert_eq!(
+            uv_cropped,
+            Rect::new(
+                uv.center().x,
+                uv.center().y,
+                uv.width / 2.0,
+                uv.height / 2.0,
+            )
         );
     }
 

@@ -171,7 +171,8 @@ pub(crate) fn verify_finished_broadcast_artifact_until(
             )? == (snapshot.bytes, snapshot.sha256.clone()),
             "snapshot changed before read lease"
         );
-        let digest: [u8; 32] = decode_sha256(&snapshot.sha256)?;
+        let digest = mondrian_core::parse_sha256_hex(&snapshot.sha256)
+            .ok_or_else(|| anyhow::anyhow!("invalid artifact digest"))?;
         let probe =
             validate_export_output_until(&snapshot_path, expectations, cancellation, deadline)?;
         let video =
@@ -420,18 +421,6 @@ fn yuv444p16_to_gbr_f32(bytes: &[u8], pixels: usize, limited: bool, kr: f32, kb:
         }
     }
     output
-}
-
-fn decode_sha256(value: &str) -> anyhow::Result<[u8; 32]> {
-    anyhow::ensure!(
-        value.len() == 64 && value.is_ascii(),
-        "invalid artifact digest"
-    );
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)?;
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

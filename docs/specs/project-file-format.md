@@ -83,7 +83,7 @@ See [Project Model](../architecture/project-model.md) and the authoritative
 
 ## Layout Direction
 
-Mondrian currently follows a Premiere-style single project document. Do not split
+Mondrian uses a single project document. Do not split
 sequences/assets/settings into multiple archive entries unless there is a hard
 technical need such as lazy sequence loading, local autosave, collaboration,
 partial recovery, or measurable save/load bottlenecks.

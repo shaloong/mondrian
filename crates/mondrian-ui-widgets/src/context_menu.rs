@@ -237,7 +237,13 @@ impl ContextMenu {
         }
         let parent_rect = self.item_rect(chain_path[0]);
         let children = self.children_at(&chain_path[..1])?;
-        let mut bg = submenu_rect(parent_rect, children, MAX_VISIBLE_ITEMS, self.item_height());
+        let mut bg = submenu_rect(
+            parent_rect,
+            children,
+            MAX_VISIBLE_ITEMS,
+            self.item_height(),
+            self.overlay_viewport.get(),
+        );
         if chain_path.len() == 1 {
             return Some(bg);
         }
@@ -255,6 +261,7 @@ impl ContextMenu {
                         new_children,
                         MAX_VISIBLE_ITEMS,
                         self.item_height(),
+                        self.overlay_viewport.get(),
                     );
                     if d == chain_path.len() - 1 {
                         return Some(sub);
@@ -620,7 +627,13 @@ impl Widget for ContextMenu {
             } else {
                 geometry_item_rect(current_bg, sub_idx, self.item_height(), current_scroll)
             };
-            let sub_bg = submenu_rect(parent_rect, children, MAX_VISIBLE_ITEMS, self.item_height());
+            let sub_bg = submenu_rect(
+                parent_rect,
+                children,
+                MAX_VISIBLE_ITEMS,
+                self.item_height(),
+                self.overlay_viewport.get(),
+            );
 
             paint_menu_popup_chrome(ctx, sub_bg);
             ctx.push_clip(sub_bg.inset(1.0, 1.0));

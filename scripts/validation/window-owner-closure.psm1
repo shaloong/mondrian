@@ -20,6 +20,8 @@ $script:WindowOwnerShapes = @{
     }
     Auxiliary = @{
         catalog = 'object'
+        clap_port_preset_query_joined = 'bool'
+        native_audio_discovery_joined = 'bool'
         thumbnails = 'object'
         waveform = 'object'
     }
@@ -229,6 +231,8 @@ function Assert-MondrianWindowOwnerClosure($Runtime, $Host) {
     Assert-MondrianPreviewOwnerClosure $Host.preview
     $aux = $Host.auxiliary
     Assert-WindowOwnerShape $aux 'Auxiliary'
+    if (-not $aux.clap_port_preset_query_joined) { throw 'Window CLAP port preset query did not close' }
+    if (-not $aux.native_audio_discovery_joined) { throw 'Window native audio discovery did not close' }
     Assert-MondrianWaveformOwnerClosure $aux.waveform
     Assert-WindowOwnerShape $aux.thumbnails 'Thumbnails'
     $thumbnail = $aux.thumbnails.Ok

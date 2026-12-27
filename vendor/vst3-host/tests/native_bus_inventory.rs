@@ -411,8 +411,8 @@ fn external_surge_vst3_full_parameter_replay_sustained_note_ab() {
     let _native_main = vst3_host::window::WindowsEditorMainThread::initialize().unwrap();
     let reference = ProcessMusicalReference::new(0, 1, 1, 2).unwrap();
     let mut expected_census: Option<Vec<ParameterCensusRow>> = None;
-    let mut expected_initial_source: Option<(bool, bool, Vec<NativeEditorEvent>, Vec<(u32, f64)>)> =
-        None;
+    type InitialSourceSnapshot = (bool, bool, Vec<NativeEditorEvent>, Vec<(u32, f64)>);
+    let mut expected_initial_source: Option<InitialSourceSnapshot> = None;
     let mut reports = Vec::with_capacity(ARMS);
     let mut middle_energy = [0.0_f64; ARMS];
     let mut middle_nonzero_blocks = [0_usize; ARMS];

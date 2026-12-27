@@ -28,8 +28,14 @@ mod choice_hold;
 #[path = "openfx_host/angle.rs"]
 mod angle;
 
+#[path = "openfx_host/frame_time.rs"]
+mod frame_time;
+
 #[path = "openfx_host/invert.rs"]
 mod invert;
+
+#[path = "openfx_host/parametric.rs"]
+mod parametric;
 
 #[path = "openfx_host/spatial.rs"]
 mod spatial;
@@ -42,6 +48,12 @@ mod checkerboard;
 
 #[path = "openfx_host/image_domain.rs"]
 mod image_domain;
+
+#[path = "openfx_host/sampling.rs"]
+mod sampling;
+
+#[path = "openfx_host/identity_time.rs"]
+mod identity_time;
 
 fn constant_parameters<const N: usize>(
     values: [(String, OpenFxParameterValue); N],
@@ -84,6 +96,14 @@ fn product_worker_queries_canonical_sparse_curves_across_seeks() {
             .expect("canonical provider author property")
             .1
             .clone();
+        if matches!(parameter.name.as_str(), "point2" | "point3") {
+            assert_eq!(parameter.double_type, Some(OpenFxDoubleType::Angle));
+            assert_eq!(parameter.spatial_defaults, None);
+            assert_eq!(
+                property.descriptor.schema.unit,
+                mondrian_core::ParameterUnit::Degrees
+            );
+        }
         let channel = if parameter.name == "scale" { 0 } else { 1 };
         let default = property.static_value().to_channel_values()[channel];
         property.set_animation_enabled(true);
@@ -266,6 +286,12 @@ fn product_worker_reports_parameter_animation_state_from_source_bindings() {
     curve_source_lifecycle("curve_animation_state");
 }
 
+#[test]
+#[ignore = "requires SessionProbe mode change_reason and current product"]
+fn product_worker_separates_author_and_time_parameter_changes() {
+    curve_source_lifecycle("change_reason");
+}
+
 fn curve_source_lifecycle(expected_mode: &str) {
     use mondrian_core::{InterpolationType, TimeScale};
     assert_eq!(
@@ -357,7 +383,7 @@ fn curve_source_lifecycle(expected_mode: &str) {
     if expected_mode == "curve_animation_state" {
         println!("curve-animation-worker-pid={worker}");
     }
-    for (phase, (binding, gain)) in [
+    let ordinary = [
         (&first, 2.0),
         (&first, 2.0),
         (&changed, 3.0),
@@ -367,13 +393,42 @@ fn curve_source_lifecycle(expected_mode: &str) {
         (&sampled, 1.0),
         (&sampled, 1.0),
         (&first, 2.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let bindings = BTreeMap::from([("scale".to_owned(), binding.clone())]);
+    ];
+    let mixed = [
+        (6.0, &first, false, 1.25),
+        (12.0, &first, true, 1.5),
+        (18.0, &first, true, 1.75),
+        (24.0, &changed, true, 3.0),
+        (24.0, &changed, true, 3.0),
+        (12.0, &changed, true, 2.0),
+    ];
+    let cases: Vec<_> = if expected_mode == "change_reason" {
+        mixed
+            .into_iter()
+            .map(|(frame, binding, enabled, gain)| (frame, binding, Some(enabled), gain))
+            .collect()
+    } else {
+        ordinary
+            .into_iter()
+            .map(|(binding, gain)| (timing.frame, binding, None, gain))
+            .collect()
+    };
+    for (phase, (frame, binding, enabled, gain)) in cases.into_iter().enumerate() {
+        let mut bindings = BTreeMap::from([("scale".to_owned(), binding.clone())]);
+        if let Some(enabled) = enabled {
+            bindings.insert(
+                "scaleComponents".to_owned(),
+                OpenFxParameterBinding::constant(OpenFxParameterValue::Boolean(enabled)),
+            );
+        }
+        let frame_timing = OpenFxRenderTiming { frame, ..timing.clone() };
         let output = session
-            .render(&timing, &bindings, &input, &mut checkpoint(&cancellation))
+            .render(
+                &frame_timing,
+                &bindings,
+                &input,
+                &mut checkpoint(&cancellation),
+            )
             .expect("SDK queries and change notification counts");
         assert_eq!(
             output.pixels(),
@@ -392,7 +447,29 @@ fn curve_source_lifecycle(expected_mode: &str) {
 }
 
 fn product_executable() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_mondrian"))
+    // A native lab can select the separately built normal Product without
+    // replacing Cargo's feature-unified integration-test companion in place.
+    static PRODUCT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PRODUCT
+        .get_or_init(|| {
+            std::env::var_os("MONDRIAN_OPENFX_TEST_HELPER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mondrian")))
+        })
+        .as_path()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_selected_product_worker_image(pid: u32) {
+    if let Some(expected) = std::env::var_os("MONDRIAN_OPENFX_TEST_HELPER") {
+        let expected = PathBuf::from(expected).canonicalize().expect("explicit normal Product");
+        let actual = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .expect("actual retained native worker executable");
+        assert_eq!(
+            actual, expected,
+            "resident owner must execute the selected Product"
+        );
+    }
 }
 
 #[test]
@@ -740,6 +817,28 @@ fn official_basic_filter_renders_authored_float32_pixels_in_child() {
     assert!(!description.label.is_empty());
     assert_ne!(description.label, description.identifier);
     assert_eq!(description.parameters.len(), 6);
+    let groups = description
+        .group_layout
+        .iter()
+        .filter(|item| item.group.is_some())
+        .collect::<Vec<_>>();
+    let [component_group] = groups.as_slice() else {
+        panic!("official Basic must describe a single component Group");
+    };
+    assert_eq!(component_group.name, "componentScales");
+    assert!(component_group.parent.is_none());
+    assert_eq!(component_group.group.as_ref().unwrap().label, "Components");
+    let components = description
+        .group_layout
+        .iter()
+        .filter(|item| item.parent.as_deref() == Some(component_group.name.as_str()))
+        .map(|item| item.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(components, ["scaleR", "scaleG", "scaleB", "scaleA"]);
+    assert!(!description
+        .parameters
+        .iter()
+        .any(|parameter| parameter.name == component_group.name));
     let scale = description
         .parameters
         .iter()
@@ -758,7 +857,21 @@ fn official_basic_filter_renders_authored_float32_pixels_in_child() {
     assert_eq!(switch.default_value, OpenFxParameterValue::Boolean(false));
     assert_eq!(switch.label, "Scale Individual Components");
     let mut stale = inspection.clone();
-    stale.binary_sha256 = "0".repeat(64);
+    let stage = tempfile::tempdir().expect("changed Basic binary staging");
+    let bundle = inspection
+        .binary_path
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "bundle"))
+        .expect("official Basic bundle");
+    let changed_path = stage
+        .path()
+        .join(bundle.file_name().unwrap())
+        .join(inspection.binary_path.strip_prefix(bundle).unwrap());
+    std::fs::create_dir_all(changed_path.parent().unwrap()).unwrap();
+    let mut changed_bytes = std::fs::read(&inspection.binary_path).unwrap();
+    changed_bytes.push(0);
+    std::fs::write(&changed_path, changed_bytes).unwrap();
+    stale.binary_path = changed_path.canonicalize().unwrap();
     assert!(matches!(
         describe_openfx_filter(
             product_executable(),
@@ -846,30 +959,89 @@ fn official_basic_filter_renders_authored_float32_pixels_in_child() {
         ("scaleA".to_owned(), OpenFxParameterValue::Double(3.0)),
     ]);
     let component_input = cpu_contract_image_par(&component_input, 1.2);
-    let component_timing = OpenFxRenderTiming { frame: 42.0, ..timing.clone() };
-    let component_output = render_openfx_filter_frame(
+    let effect_type = register_selected_openfx_filter(
         product_executable(),
         &inspection,
         "uk.co.thefoundry.BasicGainPlugin",
-        &component_timing,
-        &component_parameters,
-        &component_input,
+    )
+    .expect("register the selected native Filter as a visual effect");
+    let mut effect = instantiate_effect_node(effect_type).expect("insert the Filter");
+    let disabled_paths = ["scaleR", "scaleG", "scaleB", "scaleA"].map(|name| {
+        let descriptor = description
+            .parameters
+            .iter()
+            .find(|parameter| parameter.name == name)
+            .expect("Basic component parameter");
+        assert!(descriptor.enabled, "the descriptor enables {name}");
+        effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.display_name == descriptor.label)
+            .expect("registered Basic component property")
+            .0
+            .to_owned()
+    });
+    let cancellation = mondrian_core::ExecutionCancellationToken::new();
+    let mut session = OpenFxFilterSession::prepare(
+        product_executable(),
+        &inspection,
+        "uk.co.thefoundry.BasicGainPlugin",
+        component_input.width(),
+        component_input.height(),
+        component_input.format(),
         mondrian_effects::EffectProjectGeometry::new(
-            (component_input).width(),
-            (component_input).height(),
+            component_input.width(),
+            component_input.height(),
             mondrian_core::SampleAspectRatio::SQUARE,
         )
         .expect("explicit owner project geometry"),
+        &mut checkpoint(&cancellation),
     )
-    .expect("render per-component authored gains without clipping HDR or alpha");
-    for (actual, source) in component_output.pixels().iter().zip(component_input.pixels()) {
-        for (actual, expected) in actual
-            .iter()
-            .zip(source.iter().zip([1.0, 0.25, 0.5, 1.5]).map(|(value, gain)| value * gain))
-        {
-            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    .expect("prepare the Basic resident");
+    let worker = session.worker_process_id();
+    let mut bindings = component_parameters.clone();
+    // Basic changes component editability only on UserEdited. Exercise edits
+    // at the same time and edits delivered together with a seek.
+    for (frame, enabled) in [(42.0, false), (42.0, true), (43.0, false), (44.0, true)] {
+        let component_timing = OpenFxRenderTiming { frame, ..timing.clone() };
+        bindings.insert(
+            "scaleComponents".to_owned(),
+            OpenFxParameterBinding::constant(OpenFxParameterValue::Boolean(enabled)),
+        );
+        let output = session
+            .render(
+                &component_timing,
+                &bindings,
+                &component_input,
+                &mut checkpoint(&cancellation),
+            )
+            .expect("render Basic with authored component gains");
+        let gains = if enabled {
+            [1.0, 0.25, 0.5, 1.5]
+        } else {
+            [0.5; 4]
+        };
+        for (actual, source) in output.pixels().iter().zip(component_input.pixels()) {
+            for (actual, expected) in
+                actual.iter().zip(source.iter().zip(gains).map(|(value, gain)| value * gain))
+            {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
         }
+        let feedback = session.take_feedback().expect("presented Basic frame");
+        let rows = feedback.snapshot.parameter_presentation().expect("complete presentation");
+        assert_eq!(rows.len(), if enabled { 0 } else { disabled_paths.len() });
+        assert!(rows.iter().all(|row| {
+            row.enabled == Some(false)
+                && row.options.is_empty()
+                && row
+                    .parameter_path()
+                    .is_some_and(|path| disabled_paths.iter().any(|name| name == path))
+        }));
+        assert_eq!(session.worker_process_id(), worker);
     }
+    assert_eq!(bindings, component_parameters);
+    session.shutdown().expect("retire Basic resident");
 
     let mut invalid = input.clone();
     invalid.pixels_mut()[7][2] = f32::NAN;
@@ -925,13 +1097,6 @@ fn official_basic_filter_renders_authored_float32_pixels_in_child() {
         Err(OpenFxHostError::WorkerFailed(_))
     ));
 
-    let effect_type = register_selected_openfx_filter(
-        product_executable(),
-        &inspection,
-        "uk.co.thefoundry.BasicGainPlugin",
-    )
-    .expect("register the selected native Filter as a visual effect");
-    let mut effect = instantiate_effect_node(effect_type).expect("insert the Filter");
     let scale_parameter = effect
         .properties
         .iter()
@@ -1029,6 +1194,12 @@ fn official_basic_resident_sessions_reuse_workers_and_isolate_frames() {
     let preview_id = preview.worker_process_id();
     let export_id = export.worker_process_id();
     assert_ne!(preview_id, export_id);
+    #[cfg(target_os = "linux")]
+    {
+        for pid in [preview_id, export_id] {
+            assert_selected_product_worker_image(pid);
+        }
+    }
     let mut timing = OpenFxRenderTiming {
         frame: 0.0,
         frame_rate: 24.0,
@@ -2335,8 +2506,15 @@ fn qualify_native_discrete_filter(string_choice: bool) {
     effect
         .set_static_value_by_parameter(&id, PropertyValue::Enum(keys[2].into()))
         .expect("author canonical choice");
+    // StrChoice membership is checked by the instance above. Authoring
+    // still rejects a malformed identity and preserves the selected key.
+    let invalid_key = if string_choice {
+        "invalid\0key"
+    } else {
+        "unknown"
+    };
     assert!(effect
-        .set_static_value_by_parameter(&id, PropertyValue::Enum("unknown".into()))
+        .set_static_value_by_parameter(&id, PropertyValue::Enum(invalid_key.into()))
         .is_err());
     let range = TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::new(10, 24).expect("end"))
         .expect("range");
@@ -2590,6 +2768,46 @@ fn assert_cpu_contract_pixels(
     }
 }
 
+#[test]
+#[ignore = "requires current product and SessionProbe short_only"]
+fn short_only_filter_repacks_the_borrowed_viewport_and_publishes_float() {
+    let inspection = cpu_contract_probe("short_only");
+    let input = cpu_contract_image_par(&cpu_contract_input(), 2.0);
+    let cancellation = mondrian_core::ExecutionCancellationToken::new();
+    let mut session = OpenFxFilterSession::prepare(
+        product_executable(),
+        &inspection,
+        "uk.co.thefoundry.BasicGainPlugin",
+        input.width(),
+        input.height(),
+        input.format(),
+        mondrian_effects::EffectProjectGeometry::new(
+            input.width(),
+            input.height(),
+            mondrian_core::SampleAspectRatio::new(2, 1).unwrap(),
+        )
+        .unwrap(),
+        &mut checkpoint(&cancellation),
+    )
+    .unwrap();
+    let parameters = constant_parameters([("scale".to_owned(), OpenFxParameterValue::Double(1.0))]);
+    let output = session
+        .render(
+            &cpu_contract_timing(),
+            &parameters,
+            &input,
+            &mut checkpoint(&cancellation),
+        )
+        .unwrap();
+    assert_eq!(output.extent(), input.extent());
+    for (actual, original) in output.pixels().iter().zip(input.pixels()) {
+        assert_eq!(
+            *actual,
+            original.map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() / 65535.0)
+        );
+    }
+}
+
 fn qualify_cpu_contract_resident_and_graph(mode: &str, coordinate_output: bool) {
     let inspection = cpu_contract_probe(mode);
     assert_eq!(inspection.plugins.len(), 1);
@@ -2654,25 +2872,23 @@ fn qualify_cpu_contract_resident_and_graph(mode: &str, coordinate_output: bool) 
             );
         }
         let invalid = cpu_contract_timing();
-        let reduced = EffectFloatFrame::from_pixels(
-            input.extent(),
+        // Density is now supported. The immutable prepared raster dimensions
+        // remain a genuine admission boundary and must preserve the owner.
+        let incompatible = EffectFloatFrame::from_pixels(
+            mondrian_effects::EffectFrameExtent::new(input.width() + 1, input.height()),
             input.format(),
-            mondrian_core::ImageSampling::new(
-                input.sampling().sample_aspect_ratio(),
-                [Rational::new(1, 2); 2],
-            )
-            .unwrap(),
-            input.pixels().to_vec(),
+            input.sampling(),
+            vec![[0.0; 4]; (input.width() as usize + 1) * input.height() as usize],
         )
         .unwrap();
         assert!(matches!(
             session.render(
                 &invalid,
                 &BTreeMap::new(),
-                &reduced,
+                &incompatible,
                 &mut checkpoint(&cancellation)
             ),
-            Err(OpenFxHostError::UnsupportedImageSampling { .. })
+            Err(OpenFxHostError::Invalid(_))
         ));
         let valid = cpu_contract_timing();
         let parameters =
@@ -3853,265 +4069,10 @@ fn product_rejects_unknown_representation_or_nonfinite_native_pixels_without_pub
     }
 }
 
-#[test]
-#[ignore = "requires release product, official Basic bundle and explicit OpenFX perf receipt/budget"]
-fn official_basic_production_resident_steady_frame_performance_gate() {
-    use sha2::Digest;
-    use std::time::Instant;
-
-    if cfg!(debug_assertions) {
-        panic!("frame-budget qualification requires --release");
-    }
-    assert!(
-        std::env::var_os("MONDRIAN_OPENFX_SESSION_PROBE_MODE").is_none(),
-        "use untouched official Basic, with no SessionProbe behavior"
-    );
-    let integer = |name: &str| -> u32 { std::env::var(name).expect(name).parse().expect(name) };
-    let width = integer("MONDRIAN_OPENFX_PERF_WIDTH");
-    let height = integer("MONDRIAN_OPENFX_PERF_HEIGHT");
-    OpenFxFilterSession::storage(width, height)
-        .expect("dimensions must be admitted before source allocation")
-        .active_peak_bytes();
-    let rate_num = integer("MONDRIAN_OPENFX_PERF_FPS_NUM");
-    let rate_den = integer("MONDRIAN_OPENFX_PERF_FPS_DEN");
-    let stage_percent = integer("MONDRIAN_OPENFX_PERF_STAGE_BUDGET_PERCENT");
-    let count = integer("MONDRIAN_OPENFX_PERF_FRAMES");
-    let warmup = integer("MONDRIAN_OPENFX_PERF_WARMUP");
-    assert!(rate_num > 0 && rate_den > 0 && (1..=100).contains(&stage_percent));
-    assert!((200..=10_000).contains(&count) && (16..=1000).contains(&warmup));
-    let frame_budget_ns = 1_000_000_000_u64 * u64::from(rate_den) / u64::from(rate_num);
-    let stage_budget_ns =
-        u64::try_from(u128::from(frame_budget_ns) * u128::from(stage_percent) / 100)
-            .expect("stage budget must be representable");
-    assert!(stage_budget_ns > 0);
-    let machine_path = PathBuf::from(
-        std::env::var_os("MONDRIAN_NATIVE_PERF_CONTEXT").expect("machine/build receipt path"),
-    );
-    let context: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&machine_path).expect("read machine/build receipt"))
-            .expect("machine/build receipt JSON");
-    assert_eq!(context["schema_version"], 1);
-    assert_eq!(context["machine"]["cpu_identity_and_ram_available"], true);
-    assert_eq!(context["build"]["profile"], "release");
-    assert!(context["build"]["commands"]
-        .as_array()
-        .is_some_and(|commands| !commands.is_empty()));
-    assert!(context["build"]["rustc_verbose"]
-        .as_str()
-        .is_some_and(|value| !value.is_empty()));
-    let hash = |path: &Path| -> String {
-        format!(
-            "{:x}",
-            sha2::Sha256::digest(std::fs::read(path).expect("receipt identity"))
-        )
-    };
-    let worktree =
-        PathBuf::from(std::env::var_os("MONDRIAN_PERF_WORKTREE").expect("receipt worktree"));
-    assert!(worktree.is_absolute() && worktree.is_dir());
-    assert_eq!(
-        hash(&worktree.join("Cargo.lock")),
-        context["build"]["cargo_lock_sha256"]
-    );
-    let transcript =
-        Path::new(context["build"]["transcript"]["path"].as_str().expect("build transcript path"));
-    assert_eq!(hash(transcript), context["build"]["transcript"]["sha256"]);
-    let sources = context["source_receipts"].as_array().expect("source receipts");
-    assert!(!sources.is_empty());
-    for source in sources {
-        let path = Path::new(source["path"].as_str().expect("relative source path"));
-        assert!(
-            path.components().all(|part| matches!(part, std::path::Component::Normal(_))),
-            "source receipt must stay inside the worktree"
-        );
-        assert_eq!(
-            hash(&worktree.join(path)),
-            source["sha256"],
-            "source changed after the build receipt"
-        );
-    }
-    for required in [
-        "crates/mondrian-app/src/openfx_host.rs",
-        "crates/mondrian-app/src/openfx_host/resident.rs",
-        "crates/mondrian-app/native/openfx/host/render.cpp",
-        "crates/mondrian-app/tests/openfx_host.rs",
-    ] {
-        assert!(
-            sources.iter().any(|source| source["path"] == required),
-            "source receipt missing {required}"
-        );
-    }
-    if let Some(external) = context["external_source_receipts"].as_array() {
-        for source in external {
-            let path = Path::new(source["path"].as_str().expect("external source path"));
-            assert!(path.is_absolute(), "external receipt path must be explicit");
-            assert_eq!(
-                hash(path),
-                source["sha256"],
-                "reference source changed after the build receipt"
-            );
-        }
-    }
-    let binary = PathBuf::from(
-        std::env::var_os("MONDRIAN_OPENFX_REFERENCE_BINARY").expect("official Basic binary"),
-    );
-    let test_executable = std::env::current_exe().expect("current test executable");
-    let artifacts = context["artifacts"].as_array().expect("artifact receipts");
-    for (role, actual) in [
-        ("openfx_worker", product_executable()),
-        ("openfx_reference", binary.as_path()),
-        ("openfx_test_executable", test_executable.as_path()),
-    ] {
-        let entries = artifacts.iter().filter(|entry| entry["role"] == role).collect::<Vec<_>>();
-        assert_eq!(
-            entries.len(),
-            1,
-            "artifact identity missing or ambiguous: {role}"
-        );
-        let recorded = Path::new(entries[0]["path"].as_str().expect("artifact path"));
-        assert_eq!(
-            std::fs::canonicalize(recorded).expect("recorded artifact"),
-            std::fs::canonicalize(actual).expect("actual artifact"),
-            "wrong artifact selected: {role}"
-        );
-        assert_eq!(
-            hash(actual),
-            entries[0]["sha256"],
-            "artifact changed: {role}"
-        );
-    }
-    let setup = Instant::now();
-    let inspection = inspect_openfx_binary(product_executable(), &binary).expect("inspect Basic");
-    let gain = constant_parameters([("scale".to_owned(), OpenFxParameterValue::Double(0.5))]);
-    let pixels = usize::try_from(u64::from(width) * u64::from(height)).expect("pixel count");
-    let mut input = mondrian_effects::EffectFloatFrame::from_pixels(
-        mondrian_effects::EffectFrameExtent::new(width, height),
-        mondrian_effects::EffectValueFormat::new(
-            mondrian_effects::EffectWorkingPrecision::Float32,
-            mondrian_effects::EffectColorDomain::SceneLinearRgb,
-            mondrian_core::ColorFrameAlpha::StraightFloat,
-        ),
-        mondrian_core::ImageSampling::UNIT_SQUARE,
-        (0..pixels)
-            .map(|index| {
-                let x = (index % width as usize) as f32 / width as f32;
-                let y = (index / width as usize) as f32 / height as f32;
-                [-0.25 + x, 0.5 + y, 2.0 - x, 0.25 + y / 4.0]
-            })
-            .collect(),
-    )
-    .expect("owned Float fixture");
-    let mut session = OpenFxFilterSession::prepare(
-        product_executable(),
-        &inspection,
-        "uk.co.thefoundry.BasicGainPlugin",
-        width,
-        height,
-        mondrian_effects::EffectValueFormat::new(
-            mondrian_effects::EffectWorkingPrecision::Float32,
-            mondrian_effects::EffectColorDomain::SceneLinearRgb,
-            mondrian_core::ColorFrameAlpha::StraightFloat,
-        ),
-        mondrian_effects::EffectProjectGeometry::new(
-            width,
-            height,
-            mondrian_core::SampleAspectRatio::SQUARE,
-        )
-        .expect("explicit owner project geometry"),
-        &mut || Ok(()),
-    )
-    .expect("prepare real production resident worker");
-    let pid = session.worker_process_id();
-    let setup_ns = u64::try_from(setup.elapsed().as_nanos()).expect("setup duration");
-    let mut timing = OpenFxRenderTiming {
-        frame: 0.0,
-        frame_rate: f64::from(rate_num) / f64::from(rate_den),
-        first_frame: 0.0,
-        last_frame: f64::from(count + warmup),
-    };
-    let mut durations = Vec::with_capacity(count as usize);
-    let mut errors = Vec::new();
-    for index in 0..(warmup + count) {
-        timing.frame = f64::from(index);
-        // Vary a deterministic source pixel so retained output cannot masquerade
-        // as completed native work. Correctness is checked outside the timer.
-        input.pixels_mut()[0][0] = -0.25 + index as f32 / 65536.0;
-        let begin = Instant::now();
-        let result = session.render(&timing, &gain, &input, &mut || Ok(()));
-        let elapsed = u64::try_from(begin.elapsed().as_nanos()).expect("render duration");
-        if index >= warmup {
-            durations.push(elapsed);
-        }
-        match result {
-            Ok(output) => {
-                if session.worker_process_id() != pid {
-                    errors.push("steady execution respawned a worker".into());
-                    break;
-                }
-                let correct = output.pixels().len() == input.pixels().len()
-                    && output.pixels().iter().zip(input.pixels()).all(|(actual, source)| {
-                        (0..4).all(|channel| {
-                            actual[channel].is_finite()
-                                && (actual[channel] - source[channel] * 0.5).abs() < 1e-6
-                        })
-                    });
-                if !correct {
-                    errors.push(format!("independent gain oracle failed at frame {index}"));
-                    break;
-                }
-            }
-            Err(error) => {
-                errors.push(error.to_string());
-                break;
-            }
-        }
-    }
-    let shutdown = Instant::now();
-    let shutdown_result = session.shutdown();
-    let shutdown_ns = u64::try_from(shutdown.elapsed().as_nanos()).expect("shutdown duration");
-    if let Err(error) = shutdown_result {
-        errors.push(error.to_string());
-    }
-    let mut sorted = durations.clone();
-    sorted.sort_unstable();
-    let percentile = |percent: usize| -> Option<u64> {
-        sorted.get((sorted.len() * percent).div_ceil(100).saturating_sub(1)).copied()
-    };
-    let missed_frames = durations.iter().filter(|&&nanos| nanos > frame_budget_ns).count();
-    let missed_stage_budget = durations.iter().filter(|&&nanos| nanos > stage_budget_ns).count();
-    let worker_hash = format!(
-        "{:x}",
-        sha2::Sha256::digest(
-            std::fs::read(product_executable()).expect("actual product worker identity")
-        )
-    );
-    let receipt = serde_json::json!({ "gate": "openfx_production_resident_cpu_frame_v1",
-        "context": context, "context_sha256": hash(&machine_path),
-        "fixture_sha256": inspection.binary_sha256,
-        "worker_sha256": worker_hash, "width": width, "height": height,
-        "fps_num": rate_num, "fps_den": rate_den, "stage_budget_percent": stage_percent,
-        "frame_budget_ns": frame_budget_ns, "stage_budget_ns": stage_budget_ns,
-        "warmup_excluded": warmup, "samples_requested": count, "samples": durations.len(),
-        "setup_ns": setup_ns, "shutdown_ns": shutdown_ns, "p50_ns": percentile(50),
-        "p95_ns": percentile(95), "p99_ns": percentile(99), "max_ns": sorted.last(),
-        "frame_budget_misses": missed_frames, "stage_budget_misses": missed_stage_budget,
-        "render_ns": durations, "errors": errors,
-        "oracle": "independent asymmetric HDR/negative/alpha gain on every output; timed render excludes oracle",
-        "timed_boundary": "public OpenFxFilterSession::render including validation, hashes, copies, IPC, native work and output allocation" });
-    let output_path = PathBuf::from(
-        std::env::var_os("MONDRIAN_PERF_OUTPUT").expect("qualification JSON output path"),
-    );
-    std::fs::write(
-        output_path,
-        serde_json::to_vec_pretty(&receipt).expect("serialize receipt"),
-    )
-    .expect("write qualification receipt before budget verdict");
-    assert!(errors.is_empty(), "native work failed: {errors:?}");
-    assert_eq!(sorted.len(), count as usize);
-    assert_eq!(
-        missed_stage_budget, 0,
-        "real resident frame exceeded declared NLE stage budget: {receipt}"
-    );
-}
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/support/openfx_resident_performance.rs"
+));
 
 #[test]
 #[ignore = "requires SessionProbe mode mixed_api_long and current product"]
@@ -4979,7 +4940,7 @@ fn native_persistent_error_repairs_through_real_effects_residency_without_owner_
             panic!("actual persistent Error must return recoverable typed receipt");
         };
         assert!(blocked.feedback.snapshot.is_blocked());
-        assert_eq!(blocked.preparation.effect_id, blocked.effect_id);
+        assert_eq!(blocked.occurrence_id(), effect.id.into());
         assert_eq!(blocked.feedback.snapshot.invocation(), 1);
         assert_eq!(
             blocked.retention,
@@ -5021,7 +4982,7 @@ fn native_persistent_error_repairs_through_real_effects_residency_without_owner_
         let recovered = reports.iter().next().expect("actual recovered feedback");
         assert!(!recovered.feedback.snapshot.is_blocked());
         assert!(recovered.feedback.snapshot.persistent().is_none());
-        assert_eq!(recovered.effect_id, blocked.effect_id);
+        assert_eq!(recovered.occurrence_id(), blocked.occurrence_id());
         assert_eq!(
             recovered.provider_revision, revision,
             "author parameters are not immutable provider replacement"
@@ -5317,7 +5278,7 @@ fn native_live_progress_flows_through_real_effects_residency_before_frame_comple
     assert_eq!(terminal.len(), 1);
     let terminal = terminal.iter().next().expect("one actual invocation");
     assert_eq!(live.preparation, terminal.preparation);
-    assert_eq!(live.preparation.effect_id, effect.id);
+    assert_eq!(live.preparation.occurrence_id, effect.id.into());
     assert_eq!(live.provider_revision, terminal.provider_revision);
     assert_eq!(live.progress.owner, terminal.feedback.owner);
     assert_eq!(live.progress.origin, terminal.feedback.origin);
@@ -5822,7 +5783,7 @@ fn qualify_native_clip_preferences_par(mode: &str, rejected: bool) {
     let owner = session.processor_owner();
     let parameters = constant_parameters([("scale".to_owned(), OpenFxParameterValue::Double(0.5))]);
     let mut results = Vec::new();
-    let requests = [(0.0, 1.0), (6.0, 1.2), (3.0, 1.0)];
+    let requests = [(0.0, 1.0), (3.0, 1.0), (6.0, 1.2), (3.0, 1.0), (0.0, 1.0)];
     for &(frame, par) in &requests[..if rejected { 1 } else { requests.len() }] {
         let sampled = cpu_contract_image_par(&input, par);
         let output = session.render(
@@ -5874,8 +5835,9 @@ fn qualify_native_clip_preferences_par(mode: &str, rejected: bool) {
     } else {
         assert_eq!(
             results.len(),
-            3,
-            "all warm requests must complete; cleanup={cleanup:?}"
+            requests.len(),
+            "all warm requests must complete; last error={:?}; cleanup={cleanup:?}",
+            results.last().and_then(|(_, result, _)| result.as_ref().err())
         );
         let mut native_owner = None;
         for (index, (sampled, output, feedback)) in results.into_iter().enumerate() {
@@ -5902,10 +5864,15 @@ fn qualify_native_clip_preferences_par(mode: &str, rejected: bool) {
             rows.iter()
                 .filter(|row| *row == "clip-par images attempted=2 accepted=2 status=0 complete=1")
                 .count(),
-            3,
+            requests.len(),
             "each actual Render must inspect current clip/image PAR"
         );
-        // Preference action frequency is intentionally not an oracle.
+        let grids = 1 + requests.windows(2).filter(|pair| pair[0].1 != pair[1].1).count();
+        assert_eq!(
+            rows.iter().filter(|row| row.starts_with("clip-par preferences ")).count(),
+            grids,
+            "renegotiate on each actual PAR change and reuse preferences for an unchanged grid"
+        );
     }
     assert_eq!(session.worker_process_id(), pid);
     cleanup.expect("original native owner shutdown");
@@ -6038,7 +6005,8 @@ fn qualify_native_generator_preference_defaults(family: NativeGeneratorPreferenc
     assert_eq!(
         results.len(),
         3,
-        "all original Generator warm renders must complete"
+        "all original Generator warm renders must complete; errors={:?}; cleanup={cleanup:?}",
+        results.iter().map(|(_, result, _)| result.as_ref().err()).collect::<Vec<_>>()
     );
 
     let mut native_owner = None;
@@ -6093,7 +6061,7 @@ fn native_generator_clip_preferences_defaults_follow_actual_frame_rate() {
     qualify_native_generator_preference_defaults(NativeGeneratorPreferenceFamily::FrameRate);
 }
 
-// The current single-depth host rejects Depth writes at the suite boundary.
+// A plugin without independent clip depths sees read-only Depth properties.
 // Writable Components/PreMultiplication residuals distinguish Default from OK.
 fn qualify_native_default_clip_preferences(mode: &str, rejected: bool) {
     const HALF: [[f32; 4]; 15] = [

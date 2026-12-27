@@ -10,11 +10,12 @@ use std::path::PathBuf;
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        build_videotoolbox();
+        build_macos_adapters();
     }
     println!("cargo:rustc-check-cfg=cfg(mondrian_ffmpeg_7_0)");
     println!("cargo:rustc-check-cfg=cfg(mondrian_ffmpeg_7_1)");
     println!("cargo:rustc-check-cfg=cfg(mondrian_ffmpeg_8_0)");
+    println!("cargo:rustc-check-cfg=cfg(mondrian_ffmpeg_8_1)");
     println!("cargo:rustc-check-cfg=cfg(mondrian_ffmpeg_d3d12va_frame_v2)");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-env-changed=FFMPEG_INCLUDE_DIR");
@@ -28,6 +29,10 @@ fn main() {
 
     match detect_libavcodec_version() {
         Some((major, minor)) => {
+            // FFmpeg 8.1 (libavcodec 62.28) exposes decoder alpha mode on AVFrame.
+            if major > 62 || (major == 62 && minor >= 28) {
+                println!("cargo:rustc-cfg=mondrian_ffmpeg_8_1");
+            }
             // FFmpeg 8 removes deprecated AVFrame scan-field mirrors.
             if major >= 62 {
                 println!("cargo:rustc-cfg=mondrian_ffmpeg_8_0");
@@ -116,28 +121,29 @@ fn parse_define(text: &str, name: &str) -> Option<u32> {
     line.split_whitespace().nth(2)?.parse().ok()
 }
 
-/// Compile the small public-API codec adapter with the selected macOS SDK.
-fn build_videotoolbox() {
+/// Compile native adapters against the same macOS SDK as the target.
+fn build_macos_adapters() {
     use std::process::Command;
 
     println!("cargo:rerun-if-changed=native/videotoolbox.c");
     println!("cargo:rerun-if-changed=native/videotoolbox.h");
     println!("cargo:rerun-if-changed=native/videotoolbox_encode.c");
     println!("cargo:rerun-if-changed=native/videotoolbox_encode.h");
+    println!("cargo:rerun-if-changed=native/coreaudio_output.c");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     println!("cargo:rerun-if-env-changed=SDKROOT");
     let target = std::env::var("TARGET").expect("Cargo target is required");
     let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output is required"));
-    let archive = output.join("libmondrian_videotoolbox.a");
+    let archive = output.join("libmondrian_media_macos.a");
     let mut objects = Vec::new();
-    for name in ["videotoolbox", "videotoolbox_encode"] {
+    for name in ["videotoolbox", "videotoolbox_encode", "coreaudio_output"] {
         let object = output.join(format!("{name}.o"));
         let mut compiler = Command::new("xcrun");
         compiler
             .args([
                 "--sdk", "macosx", "clang", "-target", &target, "-std=c11", "-O2", "-fPIC",
-                "-Wall", "-Wextra", "-Werror", "-c",
+                "-Wall", "-Wextra", "-Werror", "-fblocks", "-c",
             ])
             .arg(format!("native/{name}.c"))
             .arg("-o")
@@ -159,11 +165,18 @@ fn build_videotoolbox() {
             .status()
             .expect("execute macOS archiver")
             .success(),
-        "archive VideoToolbox adapter"
+        "archive macOS media adapters"
     );
     println!("cargo:rustc-link-search=native={}", output.display());
-    println!("cargo:rustc-link-lib=static=mondrian_videotoolbox");
-    for framework in ["CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"] {
+    println!("cargo:rustc-link-lib=static=mondrian_media_macos");
+    for framework in [
+        "CoreFoundation",
+        "CoreMedia",
+        "CoreVideo",
+        "VideoToolbox",
+        "CoreAudio",
+        "AudioToolbox",
+    ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

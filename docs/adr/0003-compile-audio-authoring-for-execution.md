@@ -24,6 +24,13 @@ borrows only that owner's main role; it neither starts a DSP scope nor resumes
 processing to keep the connection alive. The main borrow ends before exclusive
 lifecycle commands execute. Its actual allocations retain the original grant.
 
+Playback's owner retirement queue gives the receipt of a successful retained
+restart its own worker lane. The receipt must release its exact old Plan and
+scratch before the original producer settles the new Session and admits fresh
+PCM. An evicted renderer may still be waiting for another plugin process to
+exit. Both lanes share the pending-owner limit, fault reporting and shutdown
+join, so project shutdown still accounts for each owner and process.
+
 VST3 capability comes from the internal lifecycle that guards its real role
 split, rather than a facade's cached processing flag. CLAP initially permits a
 Stopped processing handle for its existing Ready/first-signal contract; a
@@ -153,9 +160,12 @@ future Off/End events cannot finance current voice or record admission.
 
 Root/Session window admission accounts for every priming and requested call,
 subtracts the prepared stage's input-signal delay once, and checks all occurrences
-before destination clearing, media access or DSP. Cold Note entry currently
-requires public origin zero; nested Note entry and destructive state/reconfiguration
-are explicitly refused. Inputs and copied Ends use the existing processor call.
+before destination clearing, media access or DSP. Forward nested scores use the
+child sample coordinate and the owning Sequence's transport. Parent priming and
+public requests admit the full required child cache fills before processing.
+Each nested placement retains its own Session, voice ledger and native binding
+under the installed root claim. Inputs and copied Ends use the existing processor
+call. Nested generated Note routes have a separate admission boundary.
 Unrecoverable partial delivery or rejected output poisons that owner rather than
 allowing a retry. Continuing parameter handoff prevalidates the unchanged score
 and every bound peer, then publishes the new existing lease origin under the
@@ -171,6 +181,289 @@ and can take quadratic work; this foundation grants no RT/performance scope.
 IPC15, full CLAP offer 5 and independent Note probe 2 reject older shapes;
 CLAP remains explicitly NativeEnd/16 channels. VST3/canonical Note admission
 is unchanged.
+
+VST3 offers each acknowledged active input with a nonzero channel count.
+The authored key keeps the native bus ordinal within the pinned definition.
+The prepared slot maps back to that ordinal when the adapter writes
+`Event.busIndex`. Inactive and zero-channel rows remain in the probe census
+so the stopped owner can reject topology drift. Event output routing is
+still outside this Note input contract.
+
+Windows, Ubuntu and Apple Silicon pass the two-bus native Note oracle with
+literal per-bus PCM and owner settlement. The gate uses the fixture's
+`MONDRIAN_VST3_ORACLE_DEFAULT_AUX_EVENT` setting before load. The portable
+mda DX10 3.8.0.0 regression also passes on all three. On Windows, the separate
+44.1 kHz legacy test passes fixed 256-frame calls and stays silent with the
+31/225/127/129 pattern on both the prior Product and the candidate. A direct
+checked SDK comparison reproduces the difference over 512 samples at 44.1 kHz
+with the same captured state and Note On at sample 127. This holds with no
+author parameter writes, first-call writes and every-call writes. On fixed
+calls DX10 wrote 258 nonzero samples in the first block and marked both
+channels silent. The SDK now derives output silence from the cleared native
+buffer and preserves those samples. The first audible sample is 127 in all
+three write modes after the fix. The nonuniform case exposes Note On at
+31 + 96 with the same PPQ, and the native buffer already contains zero PCM.
+An independent host built with Steinberg's SDK 3.8.0 reproduces the same
+raw silence on Windows, Ubuntu and Apple Silicon. Fresh instances restore
+the captured default state and receive the same Note On at 127. The
+31/225/127/129 and 31/225/256 patterns stay silent through sample 511,
+while 256/256 and 127/129/256 produce their first nonzero sample at 127.
+The latter delivers the Note at local offset zero after a silent block.
+The DX10 SDK 3.8.0 slicer consumes an event exactly at the end of a
+16-sample slice, while the synth processes events only before that slice ends.
+This accounts for the irregular test's local offset 96. The unmodified DX10
+also returned silent raw PCM on macOS and Ubuntu when the App's Stop/Play
+restart delivered an On at local offset 1920 in a 3840-frame block, even on
+a direct DX10 track. Mondrian preserves the authored sample in both cases.
+
+The output policy passes the SDK and Audio suites and four normal Product
+native gates on Windows, Ubuntu and Apple Silicon, including the two-bus
+oracle and mda DX10 project reload.
+
+VST3 retains native output events in the adapter. The collector validates
+each event against its native process window before translating offsets to
+the caller's block and checks the bus against the live activation table.
+A zero-frame parameter flush accepts offset zero. Native ABI tests on all
+three platforms cover invalid offsets and absent or inactive output buses.
+An active auxiliary bus keeps its original ordinal even across an inactive
+bus. The product has yet to route the event stream through its Audio graph.
+The borrowed VST3 processing role can collect one complete caller block
+into reserved output storage. Each native chunk contributes in order.
+An invalid event, a rejected native write, or insufficient capacity
+invalidates the whole batch, including earlier chunks. This gives a
+future graph edge the original block-relative offsets without relying
+on the asynchronous polling queue, which can evict old events.
+The parent validates main and auxiliary PCM and the copied Note End prefix
+before handing either to a block consumer. A bad PCM reply leaves the
+caller output and completion observations untouched and retires the
+already-consumed process operation.
+The shared audio block can reserve a generated Note region independently
+of the input and Note End regions. Its count commits only on successful
+worker processing. The parent validates the complete copied prefix before
+offering it to the caller as a batch. Notes carry the original output port
+ordinal and sample offset and can retain a key-addressed ID of -1. The
+cross-process test covers different block sizes, empty output and refusing
+the entire result after an overflow. The VST3 worker writes Note On and Off
+to this region when preparation reserves it and the producer has an active
+event output bus. The visitor writes provisional events and the worker commits
+them with PCM. Preparation retains the active output keys, native ordinals
+and channel counts. Before publishing PCM or the event batch, the parent
+validates the complete batch against those addresses. Source IDs stay signed.
+Only -1 denotes a key address, so VST3's reserved negative IDs also survive
+transport. CLAP uses the same generated event region.
+
+The buffer carries a single performance-event stream containing Note and
+channel-wide messages. Channel controls have a native port, group, channel
+and sample offset but no Note identity. They travel through the existing
+routing, delay, ordering and bounded storage, while the voice ledger handles
+only Note events. This supports controller and bank/program sequences without
+inventing voice IDs or operating a separate scheduler. Raw MIDI integer
+precision travels with the message. The receiving CLAP adapter selects its
+admitted dialect and lowers banked MIDI 2.0 program changes to ordered bank
+select and program messages when needed. All expanded events reserve typed
+storage before processing. VST3 maps supported incoming controls through
+IMidiMapping into the original bounded parameter queue. The control-thread
+assignment cache is borrowed immutably by DSP; an exact assignment-change
+restart invalidates it. Explicit canonical parameter lanes retain authority
+over incoming mapped events. Empty author lanes permit native control.
+Unit/program-list routing and live remapping of held voices remain separate.
+
+The Sequence owns generated Note routes alongside PCM and sidechains. Endpoints
+reference existing channel-rack processor IDs and definition-owned port keys.
+Cross-rack edges participate in the same stage cycle check as PCM and sidechains.
+An edge within one rack must follow existing processor order. Persistence and
+Sequence duplication preserve endpoint bindings. Compilation selects the
+transitive Note dependencies of the requested Program Output alongside PCM
+and sidechains. Note-only sources retain their producing stage without adding
+a PCM route, including during Solo. An unrelated output remains executable.
+Preparation binds each selected edge to the actual output ordinal and target
+input slot. Cross-rack edges join the existing execution order. The latency
+solver aligns the consumer's input clock to its latest source and records the
+difference from each producer's input clock. Generated event offsets refer to
+the producer's processing window. The Session host reserves a bounded
+generated-event buffer, stages producer batches, and merges due events at the
+destination's window before DSP. The destination's existing ledger owns both
+authored and generated voices. Generated Off resolves the oldest unmatched On
+on the same route and address, with signed producer IDs preserved. Entry clears
+pending generated events. The same audio Runtime and actual Product workers
+pass Stochas 1.4.0 into SDK 3.8.0 mda DX10 on Windows, Ubuntu and Apple Silicon.
+At 48 kHz and fixed 256-frame calls, routed PCM matches direct Note input in
+both processing modes. The test repeats entry at origin and seeks past the
+cross-block Off. The fixture uses opaque plugin configuration without saved
+parameter references. On all three platforms the actual Export queue also
+writes a 24,000-frame stereo PCM24 stem whose decoded PCM matches direct DX10
+input sample for sample. The gate checks the stem manifest and child settlement.
+The App gate exercises 48 kHz stereo output through WASAPI, ALSA and
+CoreAudio with zero observed underruns. It verifies release, Seek, Stop/Play,
+failed preparation and shutdown. Its note times use the adjacent sample to
+avoid the DX10 slicer defect described above.
+
+The isolated CLAP metadata query reads both directions on an inactive,
+state-restored instance. Native IDs are scoped to direction and independent of
+ABI index and display name. This query publishes facts only. The processing
+adapter must bind those IDs again on its own restored instance before activation;
+the Session continues to own routing, delivery time and downstream note pairing.
+The Product metadata gate passes on Windows, Ubuntu and Apple Silicon.
+
+CLAP processing offers select input, output or both on one restored instance.
+The prepared output key includes the stable native ID; the active roster binds
+it to the current ABI index and the admitted native CLAP or MIDI 1.0 dialect.
+An output roster change requires a new prepared route. Callbacks copy concrete
+notes into the existing bounded IPC block, and the Session owns ordering and
+voice pairing. Cold state restoration may request an actual inactive parameter
+flush. The existing source validates and retires that private batch before the
+restored parameter census. Later runtime requests retain their normal ownership.
+
+A CLAP Note-only processor has zero native PCM ports, and the worker passes
+the exact scheduled frame extent with empty SDK buffer lists. The rack PCM
+passes through unchanged, while Notes use the existing bounded IPC region and
+Session ledger. Native Note input pairing retires on the successful Off block
+for this geometry. Generated notes keep their independent downstream lifetime.
+Admission currently requires zero native processing latency because the rack
+PCM does not receive a native delay.
+Note Lab 1.0.0 and SDK 3.8.0 DX10 pass a 1,025-note stream in 251-frame
+blocks on Windows, Ubuntu and Apple Silicon. The Session repeats the entry
+in realtime and offline modes, compares its mixed PCM to the direct note
+reference, and verifies that the nonzero dry track survives the insert.
+The real Export queue also matches a 24,000-frame stereo PCM24 stem
+against direct DX10 output after Note Lab transposes the authored note
+by three semitones, retaining the original On and Off sample positions.
+The same routed Note Lab and DX10 chain passes App device playback at
+48 kHz stereo on WASAPI, ALSA and CoreAudio. The gate checks held and released
+output, a seek into a held note, a superseding seek after release, Stop/Play,
+a rejected preparation and archive reopen with a fresh authoring session.
+The archived routes, transposition and native states survive reopen. Device
+callbacks advance without underruns and the native workers settle. The
+device check uses signal/silence windows. The PCM24 export is the exact
+pitch and timing comparison.
+
+Windows parent-side timing of this device gate attributed three successful
+isolated Seek graph builds (465–519 ms). The two native contract resolves
+accounted for 246–274 ms and the two processing-worker launches for 190–271
+ms. Within the worker launches, process spawn through authenticated connection
+took 149–220 ms per pair and the Ready exchanges took 39–53 ms. The measured
+factory construction and remaining graph work together took under 2 ms per
+build. The native children were ordinary Product binaries. This diagnostic
+uses the test build and covers the delay before source installation, not a
+release latency target. Reducing cold work must preserve superseded PCM retirement, the author
+binding, binary identity, and independently verified native configuration.
+
+Alternating Product and temporary audio-only executables through the same
+App device gate isolates the worker image. Both images call the same four
+CLAP/VST3 entrypoints. Across six seeks per image, median source installation
+on Windows was 494 to 345 ms with test-profile workers and 484 to 321 ms with
+Release workers from the same checkout. The Apple Silicon test-profile
+comparison was 181 to 109 ms. Those rounds pass held/release, Seek, archive,
+and process settlement. The host is an App test executable with physical
+audio and headless video.
+
+The editor now resolves `mondrian-audio-worker` beside the Product. Both
+executables dispatch the same CLAP/VST3 worker modes. Direct development builds
+of only the editor can use its private modes. The package verifier requires
+the sibling and starts it under the packaged loader environment. Windows,
+Ubuntu and Apple Silicon staging with test-profile binaries passes that
+check and the real 48 kHz Note Lab to DX10 device gate through the staged
+companion. The macOS check uses the bundle's normal dependency rewrite and
+signature verification. The named companion test-profile comparison gives
+127.9 to 95.2 ms on Ubuntu and 174.2 to 89.1 ms on Apple Silicon across six
+seeks per image.
+
+Local staging with Release editor and companion binaries also passes
+`mondrian --verify-runtime` on Windows x64, Ubuntu x64 and Apple Silicon.
+Using each staged companion, the App test host passes Note Lab to DX10 at
+48 kHz with zero underruns and settles all owned processes. It also opens,
+closes and reopens real CLAP and VST3 Rack editors in the idle workflow.
+Windows and Apple Silicon use Surge XT Effects CLAP and Surge XT VST3.
+Ubuntu uses Ring Out CLAP and SDK AGain VST3 under private X11 and Openbox.
+This covers local Release loader closure and the named device and editor
+scenarios. Hosted release artifacts and broader desktop/input coverage
+remain open.
+Ubuntu exposed an extra PCM generation after Seek in the audio-only
+experiment. The reproducer used callback 396 to predict when PCM would
+become audible. Callback 397 completed before output activation, and 398
+was the first to consume the already-trimmed PCM. The 512-frame shift at
+48 kHz gave a 10.64 ms phase error plus 10.69 ms of uncertainty. Playback
+correctly kept Synthetic authority and Media reprimed the same device
+stream, with zero underruns. Media binds the chosen prefix to the next
+callback using one atomic word for callback entry order, active admission, and
+the active block claim. The control thread performs the trim. If a callback
+wins while it trims, the output stays inactive and reports exactly how far
+the queue advanced. The retry rounds cumulative positions once at the physical
+sample rate and never discards the same prefix twice. The callback takes no
+lock and does no extra queue traversal. The handoff threshold is unchanged.
+The two deterministic regressions cover a callback advancing before the
+trim and another advancing during a rate-converted trim. Windows, Ubuntu,
+and Apple Silicon pass the Media and App playback suites and the real Note
+Lab and SeqVerse device gates. Ubuntu additionally passes eight Note Lab
+runs per worker image with the original no-extra-generation and no-underrun
+assertions.
+
+SeqVerse 1.1.0 MIDI 1.0 output routes to SDK 3.8.0 mda DX10 in the Product
+Session on Windows, Ubuntu and Apple Silicon. At 48 kHz, with 251-frame blocks,
+both processing modes and two origin entries match 20,331 frames of direct
+DX10 PCM driven by the notes observed in the SeqVerse reference host.
+The actual Export queue also matches the direct DX10 reference sample for
+sample in a 24,000-frame stereo PCM24 stem on all three platforms. This
+fixture uses a quarter of 24,004 samples so the independently observed
+positive Note offsets avoid the DX10 slicer edge. Manifest and settlement
+checks pass for both the CLAP and VST3 routed stem cases.
+
+The first negotiated device stream preserves the currently prepared entry for
+stateful PCM. Media renders any needed prefix from that entry and uses its
+existing bounded clock trim before device activation. A later device recovery
+still enters at the current authority. This preserves generated notes and
+effect history when initial device negotiation completes after Play.
+The SeqVerse chain passes Play, Seek and Stop/Play in the headless video
+fixture with a 48 kHz stereo WASAPI, ALSA or CoreAudio device. The Program
+meter verifies note and silence windows, and native callbacks verify device
+advancement with zero underruns in this scenario.
+The real project archive restores the same routed AudioProgram and native
+states into a new authoring session, then reproduces the note and silence
+windows on each device with zero underruns.
+
+Stochas 1.4.0 passes the adapter's MIDI Thru gate at 48 kHz on Windows x64,
+Ubuntu x64 and Apple Silicon. A 137-frame caller block splits into 64, 64 and
+9 samples.
+The rediscovered On and Off keep offsets 65 and 136 on the output bus in
+two successive blocks. Stochas emits both with the valid VST3 sentinel
+note ID of -1, so a future graph route must handle key-addressed output.
+Windows and Apple Silicon use published binaries. Ubuntu 24.04 uses a
+local build of the publisher's unmodified bd4e22c source archive, since
+the published Linux binary requires glibc 2.43 and Ubuntu has 2.39.
+
+The product-worker gate passes on the same three platforms. It checks those
+offsets, the matching silent PCM block, an empty next block and child settlement. A fresh VST3 state may
+request parameter ID remapping while restoring its opaque configuration.
+The initial handoff may retire that exact request only when the host has
+no authored parameter references and the live parameter census matches the
+admitted descriptors. Saved references still require actual ID migration.
+
+CLAP binds each admitted stable Note input to its native index and
+encoding during preparation and stopped rescan. The shared Note contract
+continues to own pairing and completion. CLAP Note uses the native Note ID
+and End callback. MIDI 1 and MIDI 2 use the same key-addressed completion
+rule. When a port offers both raw encodings without CLAP Note, its raw
+preference selects the encoding. The native ABI scan and state restore test
+binds two such ports with opposite preferences in the same instance.
+MIDI 2 emits one UMP Channel Voice message per Note On or Off, with
+group zero, attribute type zero and 16-bit velocity. The event converter
+retains the existing sample offsets and bounded typed storage.
+
+The three desktop platforms pass the typed UMP conversion, the normal
+Product with an owned MIDI 2-only port at native index 1, and the PCM24
+stem path with an audible zero-velocity Note On, exact Note Off decay and
+a settled worker. Existing MIDI 1, mixed Note and stopped rescan cases
+also pass. In each platform's frozen PCM24 Export, the same stable port
+switches from MIDI 1 to MIDI 2 during a stopped rescan. The
+exported PCM matches the reference for an Off after restart, an Off at an earlier block
+boundary, and the exclusive export cutoff of a held note. Published third-party
+MIDI 2 interoperability remains open. The unmodified awva Electric Piano
+0.1.0 (plug-in source 0cdd56c) passes the normal Windows x64, Ubuntu x64
+and Apple Silicon product through its negotiated CLAP Note dialect. Windows
+uses the publisher's CI build and the other two use unmodified source builds.
+Each run covers 63,488 PCM frames at 48 kHz, with an interior Note On under
+uneven block sizes, active seek, serialized Sequence reload and worker
+settlement.
 
 `AudioProgram` owns one optional validated `MusicalTimeReference`: the
 Sequence-second position of quarter-note zero, a positive quarter-note duration,
@@ -192,8 +485,43 @@ i32 bar number and i64 beat ticks. VST3 rounds the full rational bar start to
 binary64 without CLAP's integer limit and advances it at each native chunk.
 An anchored SDK meter refuses an independent signature setter. Optional validity
 follows supplied facts and each format's contract. Scope parameters retain local
-time; DSP transport retains Sequence signal time after PDC, without multiplying
-Tempo by source retiming. Selected nested musical execution remains refused.
+time. DSP transport uses the owning Sequence's signal time after PDC. Each
+nested Runtime uses the child Sequence's reference and local signal samples.
+Placement retiming selects from the child's aligned PCM. A frozen closure
+checks its selected references against the author values before binding media
+or processors.
+
+Windows and Ubuntu verified this path with the normal Product and native CLAP
+and VST3 fixtures at 48 kHz stereo. The parent and child alternated between 7/8
+at 80 BPM and an absent reference. Both direct and frozen-window Runtime builds
+matched independent PCM across offset placement, 3/2 retiming, lookahead and
+seek. This qualifies constant transport in forward, offline nested audio.
+
+Each Sequence can author ordered step tempo changes in its exact seconds domain.
+Preparation integrates the beat phase from the authored quarter-note origin
+before assigning each change to the first sample on or after its time. Changes
+that land on one sample share the final active reference and retain the beat
+phase accrued across the preceding fractional intervals. Constant tempo is
+the same model with zero changes. The optional meter stays anchored at beat zero.
+
+The Prepared Schedule owns the immutable sample-grid map. IPC29 admits it once
+per Worker and reads it on the occurrence's PDC-adjusted Sequence signal clock.
+CLAP sends the block-start transport plus sorted interior events with prepared
+storage. VST3 splits in the existing SDK chunk loop and derives ProcessContext
+and Note PPQ for each segment. The SDK rebases parameter and input Note offsets
+within each native call and returns output event offsets in the caller block.
+
+The step-tempo Runtime fixtures pass on Windows and Ubuntu with the normal
+Product at 48 kHz stereo, offline. The fixtures verify actual native beat/tempo
+fields and aligned PCM across fractional boundaries, block partitions and seek.
+The constant nested Runtime cases still pass on both. VST3 SDK owned native step
+and constant gates pass on both platforms, with separate COM checks for Note
+PPQ and offsets. Windows also passes the existing Surge XT 1.3.4 CLAP and VST3
+constant-meter Note/state/PCM regressions. The desktop dialog applies its draft
+through one existing Sequence transaction, including undo/redo. Windows software
+preroll and Windows/Ubuntu public MOV PCM24 and WAV stem export match independent
+PCM with owned CLAP and VST3 at 48 kHz stereo. Dynamic third-party response,
+physical-device step playback and step-tempo performance remain open.
 
 Meter implementation has Windows ordinary and owned-DLL SDK lifecycle/setter
 qualification; matching current-worker/native meter DSP/PCM and third-party
@@ -337,9 +665,10 @@ and Transitions. Intentional audible delay is signal-processing semantics, not
 algorithmic latency, and must not be reported to PDC merely because both use
 sample history. Sequential Rack tails are conservatively combined with checked
 arithmetic; native plugin sentinel values are normalized by the concrete
-Adapter. A latency, tail, layout, or Session-storage capability change causes
-re-preparation and controlled re-entry; it cannot mutate the live graph inside
-a block.
+Adapter. A change to latency, layout, or Session storage requires
+re-preparation and controlled re-entry. CLAP may report a new tail with a
+successful Process completion. Tail metadata changes the live occurrence's
+execution extent while preserving the prepared topology and compensation.
 
 Built-in, hosted, and test processors use the same prepared Host contract.
 Intentional audible delay reports signal history and tail without claiming
@@ -390,6 +719,12 @@ Output occurrences enter immediately because their strips execute every
 requested block. This prevents both truncated Clip tails and fake pre-Clip
 history. Edit envelopes remain after Scope processing, so their authored fade
 law may gate the Scope tail without changing processor lifetime semantics.
+
+A Scope uses the latest successfully reported tail of each live occurrence.
+An extension discovered at the old boundary consumes the remaining admitted
+samples in order on the same rack. A reduction bounds subsequent processing
+from the point of observation. An exhausted occurrence does not run solely to
+look for new tail notifications. Export length remains a consumer decision.
 
 ## Consequences
 

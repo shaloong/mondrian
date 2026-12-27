@@ -183,6 +183,28 @@ impl Default for ProxyGenerationState {
 }
 
 impl ProxyGenerationState {
+    pub(super) fn presentation(
+        &self,
+        key: &ProxyGenerationKey,
+    ) -> super::ProxyGenerationPresentation {
+        use super::ProxyGenerationPresentation;
+        if let Some(attempt_id) = self.active_by_key.get(key)
+            && let Some(attempt) = self.pending.get(attempt_id)
+            && attempt.generation == self.generation
+        {
+            return match attempt.phase {
+                ProxyAttemptPhase::Queued => ProxyGenerationPresentation::Queued,
+                ProxyAttemptPhase::Running if attempt.resource_yield_requested => {
+                    ProxyGenerationPresentation::Yielding
+                }
+                ProxyAttemptPhase::Running => ProxyGenerationPresentation::Running,
+            };
+        }
+        self.failures.get(key).map_or(ProxyGenerationPresentation::Idle, |retained| {
+            ProxyGenerationPresentation::Failed(retained.failure.detail.clone())
+        })
+    }
+
     pub(super) fn remove_failure(&mut self, key: &ProxyGenerationKey) {
         self.failures.remove(key);
         self.failure_lru.retain(|candidate| candidate != key);

@@ -42,6 +42,176 @@ fn program(
 }
 
 #[test]
+#[ignore = "requires normal Product and MONDRIAN_OPENFX_RECTANGLE_BINARY=official Rectangle.ofx.bundle binary"]
+fn official_rectangle_defaults_use_project_geometry_in_direct_and_authored_graph_execution() {
+    use mondrian_app::openfx_effect::register_selected_openfx_generator;
+    use mondrian_app::openfx_host::{describe_openfx_generator, OpenFxSpatialDefaults};
+    use mondrian_core::ImageSampling;
+    use mondrian_effects::EffectProjectGeometry;
+
+    let binary = PathBuf::from(
+        std::env::var_os("MONDRIAN_OPENFX_RECTANGLE_BINARY").expect("official Rectangle reference"),
+    );
+    let inspection = inspect_openfx_binary(product_executable(), &binary).unwrap();
+    let identifier = "uk.co.thefoundry.GeneratorExample";
+    let description =
+        describe_openfx_generator(product_executable(), &inspection, identifier).unwrap();
+    let kind =
+        register_selected_openfx_generator(product_executable(), &inspection, identifier).unwrap();
+    let format = EffectValueFormat::new(
+        EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        ColorFrameAlpha::StraightFloat,
+    );
+    let extent = EffectFrameExtent::new(20, 10);
+    for geometry in [
+        EffectProjectGeometry::new(40, 20, SampleAspectRatio::new(2, 1).unwrap()).unwrap(),
+        EffectProjectGeometry::new(30, 16, SampleAspectRatio::new(3, 2).unwrap()).unwrap(),
+    ] {
+        let effect = instantiate_effect_node_with_project_geometry(kind.clone(), geometry).unwrap();
+        let canonical = geometry.canonical_size();
+        // This test deliberately qualifies the pinned SDK's .4/.6 defaults.
+        // Project dimensions, PAR, output raster and density are explicit inputs;
+        // no application default or observed output supplies the expected values.
+        for (name, seed) in [("corner1", 0.4), ("corner2", 0.6)] {
+            let native = description.parameters.iter().find(|p| p.name == name).unwrap();
+            assert_eq!(
+                native.default_value,
+                OpenFxParameterValue::Double2([seed; 2])
+            );
+            assert_eq!(
+                native.spatial_defaults,
+                Some(OpenFxSpatialDefaults::Normalised)
+            );
+            let mut properties = effect
+                .properties
+                .iter()
+                .filter(|(_, p)| p.descriptor.display_name == native.label);
+            let id = properties.next().unwrap().1.descriptor.parameter_id();
+            assert!(properties.next().is_none());
+            assert_eq!(
+                effect.evaluate_parameter(id, TimelineTime::ZERO),
+                Some(PropertyValue::DoubleVec2(canonical.map(|v| v * seed)))
+            );
+        }
+        let author = serde_json::to_value(&effect).unwrap();
+        let prepared = program(&effect, geometry).unwrap();
+        let mut bank = EffectExecutionSession::new(EffectExecutionSessionConfig {
+            max_processor_instances: 1,
+            max_processor_bytes: 512 * 1024 * 1024,
+            ..EffectExecutionSessionConfig::uncached(512 * 1024 * 1024)
+        });
+        let mut direct = OpenFxFilterSession::prepare_generator(
+            product_executable(),
+            &inspection,
+            identifier,
+            extent.width(),
+            extent.height(),
+            format,
+            geometry,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let worker = direct.worker_process_id();
+        #[cfg(target_os = "linux")]
+        assert_selected_product_worker_image(worker);
+        let mut direct_owner = None;
+        let mut graph_owner = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for (frame, scale) in [
+                (0, [Rational::new(1, 2); 2]),
+                (6, [Rational::new(1, 1); 2]),
+                (3, [Rational::new(3, 4), Rational::new(1, 2)]),
+            ] {
+                let sampling =
+                    ImageSampling::new(SampleAspectRatio::new(2, 1).unwrap(), scale).unwrap();
+                let graph = prepared.evaluate(TimelineTime::new(frame, 24).unwrap()).unwrap();
+                assert!(graph.node_profiles().keys().all(|id| !matches!(
+                    graph.graph().node(*id).unwrap().kind,
+                    EffectGraphNodeKind::Source
+                )));
+                let check_pixels = |output: &mondrian_effects::EffectFloatFrame| {
+                    assert_eq!(output.extent(), extent);
+                    assert_eq!(output.sampling(), sampling);
+                    assert_eq!(output.format().alpha(), ColorFrameAlpha::PremultipliedFloat);
+                    let [sx, sy] = scale.map(|r| r.to_f64());
+                    let par = sampling.sample_aspect_ratio().to_f64();
+                    let [x1, x2] = [0.4, 0.6].map(|v| (v * canonical[0] * sx / par) as i32);
+                    let [y1, y2] = [0.4, 0.6].map(|v| (v * canonical[1] * sy) as i32);
+                    for (i, pixel) in output.pixels().iter().enumerate() {
+                        let x = i as i32 % extent.width() as i32;
+                        let y = extent.height() as i32 - 1 - i as i32 / extent.width() as i32;
+                        let alpha = if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                            1.0_f32
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(
+                            pixel.map(f32::to_bits),
+                            [0.0_f32, 0.0, 0.0, alpha].map(f32::to_bits)
+                        );
+                    }
+                };
+                let timing = OpenFxRenderTiming {
+                    frame: frame as f64,
+                    frame_rate: 24.0,
+                    first_frame: 0.0,
+                    last_frame: 12.0,
+                };
+                // Empty bindings leave the native constructor's original defaults
+                // untouched, independently of canonical author initialization.
+                check_pixels(
+                    &direct.generate(&timing, sampling, &BTreeMap::new(), &mut || Ok(())).unwrap(),
+                );
+                let receipt = direct.take_feedback().unwrap();
+                let observed = (receipt.owner, receipt.snapshot.native_owner());
+                if let Some(expected) = direct_owner {
+                    assert_eq!(observed, expected);
+                }
+                direct_owner = Some(observed);
+                assert_eq!(direct.worker_process_id(), worker);
+                let mut control = EffectProcessorControl::uncancelled();
+                check_pixels(
+                    &bank
+                        .generate_compiled_rgba_f32(
+                            extent,
+                            format,
+                            sampling,
+                            &graph,
+                            0,
+                            &mut control,
+                        )
+                        .unwrap(),
+                );
+                let feedback = control.take_feedback().unwrap();
+                assert_eq!(feedback.len(), 1);
+                let receipt = feedback.iter().next().unwrap();
+                let observed = (
+                    receipt.feedback.owner,
+                    receipt.feedback.origin,
+                    receipt.feedback.snapshot.native_owner(),
+                );
+                if let Some(expected) = graph_owner {
+                    assert_eq!(observed, expected);
+                }
+                graph_owner = Some(observed);
+                assert_eq!(bank.diagnostics().processor_instances, 1);
+                assert_eq!(bank.diagnostics().cache_entries, 0);
+            }
+        }));
+        let cleanup = direct.shutdown();
+        bank.retire_processor_resources();
+        assert_eq!(bank.diagnostics().processor_instances, 0);
+        drop(bank);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.expect("original native defaults owner must settle");
+        assert_eq!(serde_json::to_value(&effect).unwrap(), author);
+    }
+}
+
+#[test]
 #[ignore = "requires rebuilt parent, native-v12 Product, GeneratorProbe spatial_defaults and a fresh action log"]
 fn contextual_generator_graph_preserves_owner_defaults_animation_reset_and_schema_admission() {
     assert_eq!(

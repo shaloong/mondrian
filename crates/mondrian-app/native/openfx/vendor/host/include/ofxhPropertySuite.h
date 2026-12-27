@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 #include <algorithm>
 #include <sstream>
 
@@ -181,7 +182,8 @@ namespace OFX {
         std::string  _name;                     ///< name of this property
         TypeEnum     _type;                     ///< type of this property
         int          _dimension;                ///< the fixed dimension of this property
-        bool         _pluginReadOnly;           ///< set is forbidden through suite: value may still change between get() calls
+        enum class PluginWriteAccess { Writable, ReadOnly, ReassertOnly };
+        PluginWriteAccess _pluginWriteAccess;
         std::vector<NotifyHook *> _notifyHooks; ///< hooks to call whenever the property is set
         GetHook                  *_getHook;     ///< if we are not storing props locally, they are stored via fetching from here
         int _maximumDimension = 0;             ///< optional host-owned write bound, zero means unchanged/unbounded
@@ -204,10 +206,15 @@ namespace OFX {
         }
 
         /// is it read only?
-        bool getPluginReadOnly() const {return _pluginReadOnly; }
+        bool getPluginReadOnly() const { return _pluginWriteAccess != PluginWriteAccess::Writable; }
 
-        /// change the state of readonlyness
-        void setPluginReadOnly(bool v) {_pluginReadOnly = v;}
+        void setPluginReadOnly(bool value) {
+          _pluginWriteAccess = value ? PluginWriteAccess::ReadOnly : PluginWriteAccess::Writable;
+        }
+
+        // Allow the suite to acknowledge a fixed scalar string or double without writing.
+        void allowPluginReassertion();
+        bool canPluginReassert() const { return _pluginWriteAccess == PluginWriteAccess::ReassertOnly; }
 
         /// Bound variable action output before a foreign setter can grow it.
         /// This does not change its visible dimension or make it fixed-size.
@@ -218,7 +225,7 @@ namespace OFX {
         bool writeLimitExceeded() const { return _writeLimitExceeded; }
 
         /// override this to return a clone of the property
-        virtual Property *deepCopy() = 0;
+        virtual std::unique_ptr<Property> deepCopy() const = 0;
 
         /// get the name of this property
         const std::string &getName()
@@ -298,8 +305,8 @@ namespace OFX {
 
         PropertyTemplate(const PropertyTemplate<T> &pt);
 
-        PropertyTemplate<T> *deepCopy() {
-          return new PropertyTemplate(*this);
+        std::unique_ptr<Property> deepCopy() const override {
+          return std::make_unique<PropertyTemplate<T>>(*this);
         }
 
         virtual ~PropertyTemplate()
@@ -331,19 +338,19 @@ namespace OFX {
         void getValueNRaw(APIType *value, int count) const;
 
         /// set one value
-        void setValue(const Type &value, int index=0);
+        virtual void setValue(const Type &value, int index=0);
 
         /// set multiple values
-        void setValueN(const APIType *value, int count);
+        virtual void setValueN(const APIType *value, int count);
 
         /// reset
-        void reset();
+        void reset() override;
 
         /// get the size of the vector
-        int getDimension() const;
+        int getDimension() const override;
 
         /// return the value as a string
-        inline std::string getStringValue(int idx) {
+        inline std::string getStringValue(int idx) override {
           return castToString(_value[idx]);
         }
       };
@@ -367,7 +374,7 @@ namespace OFX {
       static const PropSpec propSpecEnd = {0, eNone, 0, false, 0};
 
       /// A std::map of properties by name
-      typedef std::map<std::string, Property *> PropertyMap;
+      using PropertyMap = std::map<std::string, std::unique_ptr<Property>>;
 
 
       //................................................................................
@@ -428,8 +435,8 @@ namespace OFX {
         /// add one new property
         void createProperty(const PropSpec &s);
 
-        /// add one new property
-        void addProperty(Property *prop);
+        /// Transfer ownership and return a borrow from this set.
+        Property *addProperty(std::unique_ptr<Property> prop);
 
         /// set the chained property set
         void setChainedSet(Set *s) {_chainedSet = s;}

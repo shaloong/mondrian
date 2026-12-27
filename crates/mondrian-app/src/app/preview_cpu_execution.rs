@@ -68,6 +68,18 @@ impl From<mondrian_effects::EffectFloatFrameError> for PreviewCpuExecutionError 
 }
 
 impl PreviewCpuExecutionError {
+    pub(crate) fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
+        match self {
+            Self::TimelineComposite(TimelineCompositeError::FloatEffect {
+                reason: EffectFloatExecutionError::CustomProcessor(error),
+            })
+            | Self::TimelineComposite(TimelineCompositeError::EncodedEffect(error)) => {
+                error.exclusive_instance_wait()
+            }
+            _ => None,
+        }
+    }
+
     /// Borrow the actual canonical bank disposition without parsing text.
     pub(crate) fn processor_blocked(
         &self,
@@ -85,11 +97,12 @@ impl PreviewCpuExecutionError {
 
     /// Project this execution error into the shared terminal Preview contract.
     pub(crate) fn unavailability(&self) -> PreviewUnavailability {
-        if self.processor_blocked().is_some() {
+        if let Some(origin) = self.exclusive_instance_wait() {
             return PreviewUnavailability::blocked(
                 PreviewOutputStage::TimelineComposite,
                 self.to_string(),
-            );
+            )
+            .with_exclusive_instance_wait(Some(origin));
         }
         match self {
             Self::AuxiliaryRegistration { .. } => PreviewUnavailability::blocked(
@@ -148,6 +161,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
     match error {
         TimelineCompositeError::EffectDomainBlocked { .. } => true,
         TimelineCompositeError::LegacyRgba8WorkingCompositeForbidden { .. } => true,
+        TimelineCompositeError::EncodedEffect(EffectExecutionError::FloatInput { error }) => {
+            float_execution_is_blocked(error)
+        }
         TimelineCompositeError::EncodedEffect(error) => matches!(
             error,
             EffectExecutionError::ColorDomainConversionRequired { .. }
@@ -162,111 +178,98 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
                 | EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded { .. }
                 | EffectExecutionError::AuxiliaryRequiresFloat32
         ),
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::UnsupportedNode { reason, .. },
-        } => !matches!(
-            reason,
-            EffectFloatUnsupportedReason::ColorDomainTransitionFailed { .. }
-        ),
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::ExecutionContract(_),
-        } => true,
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::AuxiliaryInput(_),
-        } => true,
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::CustomProcessor(error),
-        } => matches!(
-            error,
-            EffectExecutionError::CustomProcessorUnavailable { .. }
-                | EffectExecutionError::ProcessorUserBlocked { .. }
-                | EffectExecutionError::ImageScaleNotAdmitted { .. }
-                | EffectExecutionError::InputUnavailable { .. }
-        ),
-        TimelineCompositeError::FloatEffect {
-            reason:
-                EffectFloatExecutionError::MaskRasterFailed { .. }
-                | EffectFloatExecutionError::GlassFailed { .. }
-                | EffectFloatExecutionError::VideoCollage(_),
-        } => true,
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::MaskPathStroke(error),
-        } => match error {
-            MaskPathStrokeError::InvalidControl { .. }
-            | MaskPathStrokeError::InvalidGeometry { .. }
-            | MaskPathStrokeError::BudgetExceeded { .. }
-            | MaskPathStrokeError::DabPhaseLimitExceeded => true,
-            MaskPathStrokeError::Canceled
-            | MaskPathStrokeError::AllocationFailed { .. }
-            | MaskPathStrokeError::RegionOutsideExtent
-            | MaskPathStrokeError::InvalidPixelBuffer => false,
-        },
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::ParticleSystem(error),
-        } => match error {
-            mondrian_effects::particle_system::ParticleError::InvalidControl(_)
-            | mondrian_effects::particle_system::ParticleError::Time(_)
-            | mondrian_effects::particle_system::ParticleError::IndexBudget => true,
-            mondrian_effects::particle_system::ParticleError::InvalidRaster
-            | mondrian_effects::particle_system::ParticleError::Allocation => false,
-        },
-        TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Paint(error) } => {
-            !matches!(
-                error,
-                mondrian_effects::paint::PaintRasterError::InvalidFrame
-            )
-        }
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::Liquify(error),
-        } => !matches!(error, mondrian_effects::liquify::LiquifyError::InvalidGrid),
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::DeadPixelFixer(error),
-        } => !matches!(
-            error,
-            mondrian_effects::dead_pixel_fixer::DeadPixelFixerError::InvalidRaster
-        ),
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::AutoCorrect(error),
-        } => !matches!(
-            error,
-            AutoCorrectError::NonFinite(_) | AutoCorrectError::OutOfRange(_)
-        ),
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::ShadowHighlight(error),
-        } => matches!(error, ShadowHighlightError::TemporalWindowRequired),
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::PaintBucket(_),
-        } => false,
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::PixelPolly(_),
-        } => false,
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::BallAction(_),
-        } => false,
-        TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Plasma(_) } => {
-            false
-        }
-        TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Vegas(_) } => {
-            false
-        }
-        TimelineCompositeError::FloatEffect {
-            reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
-        } => true,
-        TimelineCompositeError::FloatEffect {
-            reason:
-                EffectFloatExecutionError::FrameContract(
-                    mondrian_effects::EffectFloatFrameError::ConsumerNotAdmitted { .. },
-                ),
-        } => true,
-        TimelineCompositeError::FloatEffect {
-            reason:
-                EffectFloatExecutionError::FrameContract(_)
-                | EffectFloatExecutionError::Stopped { .. }
-                | EffectFloatExecutionError::MissingOutput { .. },
-        } => false,
+        TimelineCompositeError::FloatEffect { reason } => float_execution_is_blocked(reason),
         TimelineCompositeError::MediaFrameContractMismatch { .. }
         | TimelineCompositeError::MediaFrameStorageLengthMismatch { .. } => false,
         TimelineCompositeError::CpuWorkingSet(_) => true,
+    }
+}
+
+fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
+    // Follow the original input cause without allocating or growing the stack
+    // with nested graph depth. The waiting provider is not the failed input.
+    loop {
+        match error {
+            EffectFloatExecutionError::CustomProcessor(EffectExecutionError::FloatInput {
+                error: input,
+            }) => error = input,
+            EffectFloatExecutionError::UnsupportedNode { reason, .. } => {
+                return !matches!(
+                    reason,
+                    EffectFloatUnsupportedReason::ColorDomainTransitionFailed { .. }
+                );
+            }
+            EffectFloatExecutionError::ExecutionContract(_)
+            | EffectFloatExecutionError::MaskRasterFailed { .. }
+            | EffectFloatExecutionError::FrameContract(
+                mondrian_effects::EffectFloatFrameError::ConsumerNotAdmitted { .. },
+            ) => return true,
+            EffectFloatExecutionError::CustomProcessor(error) => {
+                return matches!(
+                    error,
+                    EffectExecutionError::CustomProcessorUnavailable { .. }
+                        | EffectExecutionError::ProcessorUserBlocked { .. }
+                        | EffectExecutionError::ImageScaleNotAdmitted { .. }
+                        | EffectExecutionError::InputUnavailable { .. }
+                )
+            }
+            EffectFloatExecutionError::AuxiliaryInput(error) => {
+                return matches!(
+                    error,
+                    EffectExecutionError::ColorDomainConversionRequired { .. }
+                        | EffectExecutionError::ColorDomainBlocked { .. }
+                        | EffectExecutionError::InvalidColorDomainPlan
+                        | EffectExecutionError::CustomProcessorUnavailable { .. }
+                        | EffectExecutionError::ProcessorUserBlocked { .. }
+                        | EffectExecutionError::ImageScaleNotAdmitted { .. }
+                        | EffectExecutionError::InputUnavailable { .. }
+                        | EffectExecutionError::AuxiliaryFrameMissing { .. }
+                        | EffectExecutionError::InvalidAuxiliaryFrame { .. }
+                        | EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded { .. }
+                        | EffectExecutionError::AuxiliaryRequiresFloat32
+                )
+            }
+            EffectFloatExecutionError::GlassFailed { .. } => return true,
+            EffectFloatExecutionError::MaskPathStroke(reason) => {
+                return matches!(
+                    reason,
+                    MaskPathStrokeError::InvalidGeometry { .. }
+                        | MaskPathStrokeError::InvalidControl { .. }
+                        | MaskPathStrokeError::BudgetExceeded { .. }
+                        | MaskPathStrokeError::DabPhaseLimitExceeded
+                        | MaskPathStrokeError::RegionOutsideExtent
+                )
+            }
+            EffectFloatExecutionError::ParticleSystem(reason) => {
+                return matches!(
+                    reason,
+                    mondrian_effects::particle_system::ParticleError::InvalidControl(_)
+                        | mondrian_effects::particle_system::ParticleError::Time(_)
+                        | mondrian_effects::particle_system::ParticleError::IndexBudget
+                )
+            }
+            EffectFloatExecutionError::AutoCorrect(AutoCorrectError::TemporalWindowRequired)
+            | EffectFloatExecutionError::ShadowHighlight(
+                ShadowHighlightError::TemporalWindowRequired,
+            ) => return true,
+            EffectFloatExecutionError::OcioColorSpaceTransform(_)
+            | EffectFloatExecutionError::AutoCorrect(_)
+            | EffectFloatExecutionError::ShadowHighlight(_)
+            | EffectFloatExecutionError::PaintBucket(_)
+            | EffectFloatExecutionError::PixelPolly(_)
+            | EffectFloatExecutionError::BallAction(_)
+            | EffectFloatExecutionError::Plasma(_)
+            | EffectFloatExecutionError::Vegas(_)
+            | EffectFloatExecutionError::Paint(_)
+            | EffectFloatExecutionError::Liquify(_)
+            | EffectFloatExecutionError::DeadPixelFixer(_)
+            | EffectFloatExecutionError::VideoCollage(_) => return false,
+            EffectFloatExecutionError::FrameContract(_)
+            | EffectFloatExecutionError::ImageSupport(_)
+            | EffectFloatExecutionError::Stopped { .. }
+            | EffectFloatExecutionError::MissingOutput { .. }
+            | EffectFloatExecutionError::WorkingSetBudgetExceeded { .. } => return false,
+        }
     }
 }
 
@@ -299,9 +302,10 @@ pub(crate) struct PreviewWorkingCompositeOutput {
     pub(crate) execution_durations: PreviewCpuExecutionDurations,
 }
 
-enum PreviewWorkingElement {
+enum PreviewWorkingElement<'a> {
     SolidColor(TimelineSolidColorLayer),
     Adjustment(TimelineAdjustmentLayer),
+    RegisteredTransition(&'a mondrian_renderer::TimelineRegisteredTransitionPlan),
     Media {
         frame_index: usize,
         opacity: f32,
@@ -361,6 +365,7 @@ pub(crate) fn composite_resolved_preview_working(
         scratch,
         control,
         None,
+        None,
     )
 }
 
@@ -373,6 +378,7 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
     scratch: &mut TimelineCompositeScratch,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
+    observe: Option<&mut mondrian_renderer::timeline_composite::TimelineCompositeLayerObserver<'_>>,
 ) -> Result<PreviewWorkingCompositeOutput, PreviewCpuExecutionError> {
     preview_processor_checkpoint(control)?;
     let working_prepare_started_at = Instant::now();
@@ -437,6 +443,9 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
             ResolvedPreviewElement::Adjustment(layer) => {
                 working_elements.push(PreviewWorkingElement::Adjustment(layer.clone()));
             }
+            ResolvedPreviewElement::RegisteredTransition { plan, .. } => {
+                working_elements.push(PreviewWorkingElement::RegisteredTransition(plan));
+            }
             ResolvedPreviewElement::Media {
                 frame,
                 opacity,
@@ -500,6 +509,11 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
             PreviewWorkingElement::Adjustment(layer) => {
                 TimelineCompositeElement::Adjustment(layer.clone())
             }
+            PreviewWorkingElement::RegisteredTransition(plan) => {
+                TimelineCompositeElement::RegisteredTransition(
+                    plan.composite_layer(plan.output_alpha()),
+                )
+            }
             PreviewWorkingElement::Media {
                 frame_index,
                 opacity,
@@ -529,21 +543,22 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
         .collect();
     let working_prepare_us = duration_us(working_prepare_started_at.elapsed());
     let cpu_composite_started_at = Instant::now();
-    let composite = mondrian_renderer::composite_timeline_elements_color_frame_with_inputs(
-        width,
-        height,
-        &elements,
-        TimelineCompositeOptions::default(),
-        TimelineEffectColorRuntime::new(
-            color_context.engine(),
-            color_context.working_color_space(),
-            sampling,
-        )
-        .with_auxiliary_inputs(&auxiliary_sets),
-        scratch,
-        control,
-        inputs,
-    )?;
+    let composite =
+        mondrian_renderer::timeline_composite::composite_timeline_elements_color_frame_observed(
+            width,
+            height,
+            &elements,
+            TimelineCompositeOptions::default(),
+            TimelineEffectColorRuntime::new(
+                color_context.engine(),
+                color_context.working_color_space(),
+                sampling,
+            ),
+            scratch,
+            control,
+            inputs,
+            observe,
+        )?;
     let cpu_composite_us = duration_us(cpu_composite_started_at.elapsed());
     Ok(PreviewWorkingCompositeOutput {
         frame: composite.frame,
@@ -1016,6 +1031,56 @@ mod tests {
             );
             assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
             assert_eq!(unavailable.code(), "preview.blocked.timeline_composite");
+        }
+    }
+
+    #[test]
+    fn upstream_float_cause_preserves_disposition_in_both_error_paths() {
+        let frame_bytes = std::mem::size_of::<[f32; 4]>();
+        for (cause, disposition) in [
+            (
+                EffectFloatExecutionError::WorkingSetBudgetExceeded {
+                    required_bytes: frame_bytes,
+                    budget_bytes: frame_bytes - 1,
+                },
+                PreviewUnavailabilityDisposition::Failed,
+            ),
+            (
+                EffectFloatExecutionError::CustomProcessor(
+                    EffectExecutionError::CustomProcessorUnavailable {
+                        key: "missing.upstream.definition".to_owned(),
+                    },
+                ),
+                PreviewUnavailabilityDisposition::Blocked,
+            ),
+            (
+                EffectFloatExecutionError::MissingOutput {
+                    node_id: mondrian_effects::EffectGraphNodeId(7),
+                },
+                PreviewUnavailabilityDisposition::Failed,
+            ),
+        ] {
+            for depth in [0, 2] {
+                let reason = (0..depth).fold(cause.clone(), |error, _| {
+                    EffectFloatExecutionError::CustomProcessor(EffectExecutionError::FloatInput {
+                        error: Box::new(error),
+                    })
+                });
+                for error in [
+                    TimelineCompositeError::FloatEffect { reason: reason.clone() },
+                    TimelineCompositeError::EncodedEffect(EffectExecutionError::FloatInput {
+                        error: Box::new(reason),
+                    }),
+                ] {
+                    let unavailable =
+                        PreviewCpuExecutionError::TimelineComposite(error).unavailability();
+                    assert_eq!(unavailable.disposition(), disposition);
+                    assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+                    if disposition == PreviewUnavailabilityDisposition::Blocked {
+                        assert!(unavailable.detail().contains("missing.upstream.definition"));
+                    }
+                }
+            }
         }
     }
 

@@ -23,7 +23,7 @@ fn compatible(old: &CompiledAudioProgram, next: &CompiledAudioProgram) -> bool {
         && old.output.input_trim_db.to_bits() == next.output.input_trim_db.to_bits()
         && old.output.pre_fader == next.output.pre_fader
         && old.output.post_fader == next.output.post_fader
-        && old.musical_time_reference == next.musical_time_reference
+        && old.musical_timeline == next.musical_timeline
         && old.output_id == next.output_id
         && old.contributions == next.contributions
         && old.processing_scopes == next.processing_scopes

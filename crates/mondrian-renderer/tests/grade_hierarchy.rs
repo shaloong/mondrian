@@ -238,6 +238,7 @@ fn composite_grade_plan(plan: &TimelineRenderPlan) -> Vec<[f32; 4]> {
             TimelineRenderPlanElement::TimelineGrade(grade) => {
                 elements.push(TimelineCompositeElement::Adjustment(
                     TimelineAdjustmentLayer {
+                        processor_input_plan: None,
                         effect_graph: Arc::clone(&grade.effect_graph),
                         opacity: 1.0,
                         blend_policy: mondrian_effects::EffectPassBlendPolicy::Mix,

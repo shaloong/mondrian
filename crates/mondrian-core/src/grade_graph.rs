@@ -7,8 +7,8 @@
 use crate::effect_data::EffectNode;
 use crate::{
     AuthoringFootprint, AuthoringFootprintCollector, AuthoringFootprintError, AuthoringList,
-    BlendMode, EffectId, GradeDefinitionId, GradeGraphNodeId, GradeVersionId, MondrianError,
-    Result, ShotMatchEvidence,
+    BlendMode, GradeDefinitionId, GradeGraphNodeId, GradeVersionId, MondrianError, Result,
+    ShotMatchEvidence,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -154,8 +154,7 @@ impl GradeGraph {
                 GradeGraphNodeKind::Input => {}
                 GradeGraphNodeKind::Effect { input, effect } => {
                     *input = remap(*input)?;
-                    effect.id = EffectId::new();
-                    effect.properties.fork_author_identities();
+                    effect.fork_author_identities();
                 }
                 GradeGraphNodeKind::Parallel { inputs, .. } => {
                     for input in inputs {

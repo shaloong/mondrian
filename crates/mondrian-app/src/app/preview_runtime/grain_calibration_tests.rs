@@ -583,6 +583,7 @@ fn verify_dual_grain_viewer(
                 output_height: extent,
                 output_precision: ViewerGpuOutputPrecision::Encoded8,
                 display_calibration: None,
+                presentation_backdrop: None,
                 program_scopes: None,
                 signal_monitoring: None,
             },

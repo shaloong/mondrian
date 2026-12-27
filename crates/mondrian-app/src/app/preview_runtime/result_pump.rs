@@ -96,6 +96,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             needs_follow_up_poll: false,
             frame_delivery_candidates,
             processor_feedback: None,
+            completed_preparation_feedback: None,
             processor_progress: None,
             native_gui_actions: Default::default(),
         }
@@ -435,8 +436,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                             .borrow_mut()
                             .observe_failure(result.access_mode, reason);
                     }
-                    let terminal_failure =
-                        result.failure_reason == Some(MediaPreviewFailureReason::DecodeError);
+                    // A retry of the same source sample in this generation
+                    // cannot improve a spent forward-work budget. Scrub
+                    // adaptation applies to subsequent demands; settling or
+                    // changing the cursor rotates the generation.
+                    let terminal_failure = matches!(
+                        result.failure_reason,
+                        Some(
+                            MediaPreviewFailureReason::DecodeError
+                                | MediaPreviewFailureReason::ForwardDecodeBudgetExhausted
+                        )
+                    );
                     if let (
                         Some(generation),
                         Some(
@@ -460,18 +470,22 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     if completed_after_playback_deadline {
                         continue;
                     }
-                    if completion.should_cache() && terminal_failure {
+                    // Failure is evidence about one attempt, not immutable
+                    // source content. An obsolete producer may retain valid
+                    // pixels, but cannot poison a newer demand with its error.
+                    if terminal_failure && let Some(generation) = authoritative_failure_generation {
                         let failure = PreviewUnavailability::failed(
                             PreviewOutputStage::MediaDecode,
                             result.error.unwrap_or_else(|| {
                                 "Source decoder failed without an explanation".to_owned()
                             }),
                         );
-                        self.frame_store.borrow_mut().remember_failure(result.key, failure);
+                        self.frame_store
+                            .borrow_mut()
+                            .remember_failure(result.key, generation, failure);
                     }
-                    // Publish the current failure once. Adaptive failures may
-                    // retry through a changed decode policy; deterministic
-                    // generation-scoped failures are retained above, so the
+                    // Publish the current failure once. Generation-scoped
+                    // terminal failures are retained above, so the
                     // media Adapter projects Unavailable instead of submitting
                     // the same work on every repaint.
                     outcome.visible_change |= presentation_current;

@@ -21,6 +21,7 @@ members = [
     "crates/mondrian-broadcast",
     "crates/mondrian-audio",
     "crates/mondrian-app",
+    "crates/mondrian-extension-runtime",
     "crates/mondrian-editor-state",
     "crates/mondrian-ui-core",
     "crates/mondrian-ui-theme",
@@ -95,6 +96,8 @@ unic-langid      = "0.9.6"
 sys-locale       = "0.3"
 toml             = "0.8"
 sha2             = "0.10"
+blake3           = "1.8.7"
+ed25519-dalek    = { version = "3.0", default-features = false, features = ["fast"] }
 
 # ---- 日志 / 追踪 ----
 tracing          = "0.1"
@@ -122,7 +125,7 @@ rayon             = "1"
 
 # ---- ID / 时间 ----
 uuid             = { version = "1",    features = ["v4", "serde"] }
-chrono           = { version = "0.4",  features = ["serde"] }
+jiff             = { version = "1.1", features = ["serde"] }
 
 # ---- Unicode ----
 unicode-segmentation = "1"
@@ -165,7 +168,7 @@ windows = { version = "0.62", features = [
 ] }
 
 # ---- 网络 / AI API ----
-reqwest          = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
+reqwest          = { version = "0.12", features = ["json", "stream", "rustls-tls-native-roots"], default-features = false }
 url              = "2"
 
 # ---- 文件 / 路径 ----
@@ -176,7 +179,7 @@ memmap2          = "0.9.11"
 clap-sys = { path = "vendor/clap-sys" }
 clack-host       = { path = "vendor/clack/host" }
 clack-plugin     = { path = "vendor/clack/plugin" }
-clack-extensions = { path = "vendor/clack/extensions", features = ["clack-host", "audio-ports", "audio-ports-config", "note-ports", "latency", "tail", "state", "params", "render", "thread-check", "log", "gui", "timer"] }
+clack-extensions = { path = "vendor/clack/extensions", features = ["clack-host", "audio-ports", "audio-ports-config", "note-ports", "latency", "tail", "state", "params", "render", "thread-check", "log", "gui", "timer", "posix-fd"] }
 # Canonical ABI package; the root patch pins its immutable source.
 vst3 = { path = "vendor/vst3-sdk" }
 vst3-host = { path = "vendor/vst3-host", default-features = false }
@@ -189,8 +192,8 @@ image            = { version = "0.25", default-features = false, features = ["pn
 base64           = "0.22"
 roxmltree        = "0.20"
 sha1             = "0.10"
-# Preserve the archive codec set instead of enabling new ZIP defaults implicitly.
-zip              = { version = "9.1.3", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "time", "zstd"] }
+# Signed runtime bundles support stored and deflated entries on all platforms.
+zip              = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd             = "0.14.3"
 
 [patch.crates-io]

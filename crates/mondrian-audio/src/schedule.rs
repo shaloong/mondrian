@@ -4,7 +4,7 @@ mod host_output_fader;
 mod native_author;
 #[cfg(test)]
 pub(crate) use prepared_notes::{PreparedNoteEvent, PreparedNoteTarget};
-pub(crate) use prepared_notes::{PreparedNotePhase, PreparedNoteScore};
+pub(crate) use prepared_notes::{PreparedNotePhase, PreparedNoteScore, ScheduledNoteEvent};
 mod prepared_notes;
 pub(crate) use native_author::processor;
 pub(crate) use prepared_notes::requested_note_lowering_peak_bytes;
@@ -15,6 +15,7 @@ use crate::plan::{
     AudioRenderContract, CompiledAudioContribution, CompiledAudioGraph, CompiledAudioProgram,
     CompiledChannelStrip, CompiledProcessingScope, CompiledRack, CompiledTransition,
 };
+use crate::processor_host::native_reprepare::RepreparePortMatch;
 use crate::processor_host::{
     default_processor_resolver, prepare_processor_factory, PreparedProcessorFactoryBinding,
 };
@@ -35,6 +36,19 @@ use mondrian_timeline::audio::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Resource facts derived from the selected adapter's stopped port observation.
+pub(crate) struct RepreparePortBound<'a> {
+    pub(crate) processor_scratch_bytes: usize,
+    pub(crate) auxiliary_input_buses: usize,
+    pub(crate) auxiliary_input_channels: usize,
+    pub(crate) outputs: Option<ReprepareOutputPortBound<'a>>,
+}
+
+pub(crate) struct ReprepareOutputPortBound<'a> {
+    pub(crate) layouts: &'a [AudioChannelLayout],
+    pub(crate) metadata_bytes: usize,
+}
 
 /// Instance-specific source facts supplied after media and child plans resolve.
 ///
@@ -116,13 +130,17 @@ impl AudioPreparationDependencies {
                 })
             }
             crate::CompiledAudioSource::NestedOutput { .. } => {
-                Err(AudioCompileError::InvalidPreparedGraph(format!(
-                    "nested contribution {} has no prepared child-output dependency",
-                    contribution.edit_id
-                )))
+                Err(missing_child_output(contribution))
             }
         }
     }
+}
+
+fn missing_child_output(contribution: &CompiledAudioContribution) -> AudioCompileError {
+    AudioCompileError::InvalidPreparedGraph(format!(
+        "nested contribution {} has no prepared child-output dependency",
+        contribution.edit_id
+    ))
 }
 
 pub(crate) fn resolve_channel_mapping(
@@ -182,16 +200,22 @@ pub struct PreparedAudioScheduleSummary {
     pub processor_auxiliary_bus_count: usize,
     /// All additional outputs plus referenced raw Main snapshots.
     pub processor_output_buffer_count: usize,
+    /// Sum of the native widths of all saved processor outputs.
+    pub processor_output_channels: usize,
     /// Largest auxiliary-bus set exposed by one processor occurrence.
     pub maximum_processor_auxiliary_buses: usize,
     /// Largest sum of auxiliary channel widths presented to one processor.
     pub maximum_processor_auxiliary_channels: usize,
     /// Largest connected nonidentity auxiliary width; zero needs no mix scratch.
     pub maximum_sidechain_mix_channels: usize,
+    /// Largest destination width of a connected sidechain, including identity bindings.
+    pub maximum_sidechain_channels: usize,
     /// Enabled typed sidechain bindings materialized per processor occurrence.
     pub sidechain_binding_count: usize,
     /// Unique Track/Bus ports snapshotted for downstream sidechain consumers.
     pub sidechain_source_count: usize,
+    /// Sum of the widths of the source snapshots used by sidechain bindings.
+    pub sidechain_source_channels: usize,
     /// Contribution-local Transition bindings.
     pub transition_binding_count: usize,
     /// Validated automation curves lowered into the schedule.
@@ -272,7 +296,7 @@ impl PreparedAudioPlan {
         }
         let rate = AudioSampleRate::new(self.contract.sample_rate)
             .map_err(|_| AudioCompileError::InvalidRenderContract)?;
-        let notes = ProjectedNoteScore::project(&program.note_lanes, rate)?
+        let notes = ProjectedNoteScore::project_program(&program, rate)?
             .resolve_targets(program.as_ref())?
             .bind(&self.schedule.processors, rate)?;
         if notes.is_empty() {
@@ -401,15 +425,12 @@ impl PreparedAudioPlan {
         native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
     ) -> Result<Self, AudioCompileError> {
         contract.validate()?;
-        program.graph().admit_musical_transport(program.musical_time_reference)?;
-        crate::processor::musical_tempo(program.musical_time_reference)
-            .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))?;
         // Preserve the accepted allocation-free endpoint/error precedence until
         // Note preparation has its actual preallocation grant and runtime gate.
         validate_selected_note_preparation(program.as_ref(), contract.sample_rate)?;
         let rate = AudioSampleRate::new(contract.sample_rate)
             .map_err(|_| AudioCompileError::InvalidRenderContract)?;
-        let projected_notes = ProjectedNoteScore::project(&program.note_lanes, rate)?;
+        let projected_notes = ProjectedNoteScore::project_program(&program, rate)?;
         // No runtime Note permission is granted by IR/port preparation. Keep
         // the original typed refusal before ANY factory until Root connects
         // whole-root admission, actual Hosted ledger and capacity charges.
@@ -469,7 +490,7 @@ impl PreparedAudioPlan {
                 }
             }
         }
-        if index >= self.schedule.processors.len() || !self.schedule.notes.is_empty() {
+        if index >= self.schedule.processors.len() {
             return Err(AudioCompileError::InvalidPreparedGraph(
                 "restart Plan is outside the fixed root domain".to_owned(),
             ));
@@ -489,14 +510,27 @@ impl PreparedAudioPlan {
                 contribution.source_requires_state_entry,
             )?;
         }
-        Self::prepare_with_dependencies(
-            Arc::clone(&self.program),
-            self.contract,
-            self.kernel_backend,
-            &dependencies,
-            &Retained { old: &self.schedule, selected: index, replacement },
-            None,
-        )
+        let resolver = Retained { old: &self.schedule, selected: index, replacement };
+        if self.schedule.notes.is_empty() {
+            Self::prepare_with_dependencies(
+                Arc::clone(&self.program),
+                self.contract,
+                self.kernel_backend,
+                &dependencies,
+                &resolver,
+                None,
+            )
+        } else {
+            let mut plan = Self::prepare_admitted_notes(
+                Arc::clone(&self.program),
+                self.contract,
+                &dependencies,
+                &resolver,
+                None,
+            )?;
+            plan.kernel_backend = self.kernel_backend;
+            Ok(plan)
+        }
     }
 
     // Caller retains the fully formed Plan before any of these fallible checks.
@@ -504,29 +538,27 @@ impl PreparedAudioPlan {
         &self,
         next: &Self,
         index: usize,
-        inputs: Option<&crate::ClapAudioInputProposal>,
+        ports: Option<RepreparePortMatch<'_>>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
     ) -> Result<(), AudioCompileError> {
         for (slot, (old, prepared)) in
             self.schedule.processors.iter().zip(&next.schedule.processors).enumerate()
         {
+            let change = if slot == index { ports } else { None };
+            let expected_notes = if slot == index {
+                notes.unwrap_or(old.factory.note_inputs())
+            } else {
+                old.factory.note_inputs()
+            };
             if old.occurrence != prepared.occurrence
                 || old.parameter_ids != prepared.parameter_ids
-                || if slot == index
-                    && let Some(inputs) = inputs
-                {
-                    !inputs.matches_reconfigured_inputs(
-                        old.factory.auxiliary_inputs(),
-                        prepared.factory.auxiliary_inputs(),
-                    )
-                } else {
-                    old.factory.auxiliary_inputs() != prepared.factory.auxiliary_inputs()
-                }
-                || old.factory.auxiliary_outputs() != prepared.factory.auxiliary_outputs()
-                || old.factory.note_inputs() != prepared.factory.note_inputs()
+                || old.factory.reprepare_port_scratch(&prepared.factory, change)
+                    != Some(prepared.factory.contract().session_scratch_bytes())
+                || expected_notes != prepared.factory.note_inputs()
                 || (slot != index && old.factory.contract() != prepared.factory.contract())
             {
                 return Err(AudioCompileError::InvalidPreparedGraph(
-                    "restart changed fixed processor schema or ports".to_owned(),
+                    "restart changed fixed processor schema, ports or scratch".to_owned(),
                 ));
             }
         }
@@ -538,52 +570,194 @@ impl PreparedAudioPlan {
         Ok(())
     }
 
+    pub(crate) fn validate_native_reprepare_port_routes(
+        &self,
+        index: usize,
+        retains_input: impl Fn(&str) -> bool,
+        retains_output: impl Fn(&str) -> bool,
+    ) -> Result<(), AudioCompileError> {
+        use mondrian_timeline::audio::AudioProcessorOutputPort;
+        let processor = self.schedule.processors.get(index).ok_or_else(|| {
+            AudioCompileError::InvalidPreparedGraph("restart processor is absent".to_owned())
+        })?;
+        let instance_id = processor.occurrence.instance_id;
+        for route in &self.program.sidechain_routes {
+            if route.processor_id == instance_id && !retains_input(&route.bus_key) {
+                return Err(AudioCompileError::InvalidPreparedGraph(format!(
+                    "native restart removed routed processor input {}",
+                    route.bus_key
+                )));
+            }
+        }
+        for source in self
+            .program
+            .routes
+            .iter()
+            .map(|route| &route.source)
+            .chain(self.program.sidechain_routes.iter().map(|route| &route.source))
+        {
+            if let AudioRouteSource::ProcessorOutput {
+                processor_id,
+                port: AudioProcessorOutputPort::Auxiliary { bus_key },
+            } = source
+                && *processor_id == instance_id
+                && !retains_output(bus_key)
+            {
+                return Err(AudioCompileError::InvalidPreparedGraph(format!(
+                    "native restart removed routed processor output {bus_key}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     // A policy bound before PDC allocation: original node topology bounds all
     // liveness slots; the original Render Contract bounds the delay-line bytes.
     // This can conservatively refuse a wide contract under a smaller Root grant.
     pub(crate) fn native_reprepare_session_bound(
         &self,
         index: usize,
-        inputs: Option<&crate::ClapAudioInputProposal>,
+        ports: Option<RepreparePortBound<'_>>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
     ) -> Result<AudioSessionResourceFootprint, AudioResourceFootprintError> {
         let mut summary = self.schedule.summary;
-        if let Some(proposal) = inputs {
-            let old = self
+        let mut output_metadata_bytes = self.schedule.output_metadata_bytes()?;
+        if let Some(ports) = ports {
+            let processor = self
                 .schedule
                 .processors
                 .get(index)
-                .ok_or(AudioResourceFootprintError::ExtentOverflow)?
-                .factory
-                .auxiliary_inputs();
-            summary.processor_session_scratch_bytes = proposal
-                .isolated_scratch_bytes(
-                    summary.processor_session_scratch_bytes,
-                    self.contract.max_block_frames,
-                    old,
-                )
                 .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
-            let channels = proposal
-                .ports()
-                .filter(|p| !p.is_main)
-                .try_fold(0_usize, |n, p| {
-                    n.checked_add(p.channel_layout.channel_count())
-                })
+            let old = &processor.factory;
+            summary.processor_session_scratch_bytes = summary
+                .processor_session_scratch_bytes
+                .checked_sub(old.contract().session_scratch_bytes())
+                .and_then(|total| total.checked_add(ports.processor_scratch_bytes))
                 .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
             summary.maximum_processor_auxiliary_channels =
-                summary.maximum_processor_auxiliary_channels.max(channels);
-            // Existing bindings may change from identity to Mono/Stereo mix.
-            summary.maximum_sidechain_mix_channels = summary.maximum_sidechain_mix_channels.max(2);
+                summary.maximum_processor_auxiliary_channels.max(ports.auxiliary_input_channels);
+            summary.maximum_processor_auxiliary_buses =
+                summary.maximum_processor_auxiliary_buses.max(ports.auxiliary_input_buses);
+            let overflow = AudioResourceFootprintError::ExtentOverflow;
+            let mut maximum_source_channels = self
+                .schedule
+                .sidechain_sources
+                .iter()
+                .map(|source| source.channel_layout(self.contract.channel_layout).channel_count())
+                .max()
+                .unwrap_or(0);
+            if let Some(outputs) = ports.outputs {
+                let new_count = outputs.layouts.len();
+                let old_outputs = old.auxiliary_outputs();
+                let added = new_count.saturating_sub(old_outputs.buses.len());
+                summary.processor_output_buffer_count = summary
+                    .processor_output_buffer_count
+                    .checked_add(added)
+                    .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+                let descriptors = added
+                    .checked_mul(std::mem::size_of::<PreparedProcessorOutputBus>())
+                    .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+                output_metadata_bytes = output_metadata_bytes
+                    .checked_add(descriptors)
+                    // Prepared factory owns its table; the schedule also stores route keys.
+                    .and_then(|bytes| bytes.checked_add(outputs.metadata_bytes.checked_mul(2)?))
+                    .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+                let new_channels =
+                    checked_sum(outputs.layouts.iter().map(|layout| layout.channel_count()))?;
+                summary.processor_output_channels = summary
+                    .processor_output_channels
+                    .checked_sub(old_outputs.channel_count())
+                    .and_then(|channels| channels.checked_add(new_channels))
+                    .ok_or(overflow)?;
+                if let Some(width) =
+                    outputs.layouts.iter().map(|layout| layout.channel_count()).max()
+                {
+                    maximum_source_channels = maximum_source_channels.max(width);
+                    let route_count = self
+                        .schedule
+                        .routes
+                        .iter()
+                        .filter(|route| {
+                            route
+                                .processor_output
+                                .is_some_and(|source| source.processor_slot == index)
+                        })
+                        .count();
+                    let coefficients = PreparedAudioChannelMixer::coefficient_reservation_bytes(
+                        width,
+                        self.contract.channel_count(),
+                    )
+                    .ok_or(overflow)?;
+                    output_metadata_bytes = checked_sum([
+                        output_metadata_bytes,
+                        checked_product([route_count, coefficients])?,
+                    ])?;
+                    let affected = self
+                        .schedule
+                        .sidechain_sources
+                        .iter()
+                        .filter(|source| {
+                            source
+                                .processor_output
+                                .is_some_and(|output| output.processor_slot == index)
+                        })
+                        .count();
+                    summary.sidechain_source_channels = checked_sum([
+                        summary.sidechain_source_channels,
+                        checked_product([affected, width])?,
+                    ])?;
+                }
+            }
+            if summary.sidechain_binding_count != 0 {
+                // A retained route can acquire a mixer when either endpoint changes.
+                let destination_width =
+                    summary.maximum_sidechain_channels.max(ports.auxiliary_input_channels);
+                summary.maximum_sidechain_channels = destination_width;
+                summary.maximum_sidechain_mix_channels = destination_width;
+                let coefficients = PreparedAudioChannelMixer::coefficient_reservation_bytes(
+                    maximum_source_channels,
+                    destination_width,
+                )
+                .ok_or(overflow)?;
+                output_metadata_bytes = checked_sum([
+                    output_metadata_bytes,
+                    checked_product([summary.sidechain_binding_count, coefficients])?,
+                ])?;
+            }
         }
         summary.scratch_slot_count = summary.node_count;
         summary.compensation_delay_samples =
             self.contract.compensation_delay_scratch_budget_bytes / std::mem::size_of::<f32>();
-        let mut bound = session_resource_footprint(
-            self.contract,
-            summary,
-            self.schedule.output_metadata_bytes()?,
-        )?;
+        let mut bound = session_resource_footprint(self.contract, summary, output_metadata_bytes)?;
         bound.prepared_logical_bytes = Self::requested_base_logical_bytes(&self.program)
             .map_err(|_| AudioResourceFootprintError::ExtentOverflow)?;
+        if !self.schedule.notes.is_empty() {
+            let note = self.program.retained_note_storage_request()?;
+            let lowering = requested_note_lowering_peak_bytes(
+                note.lanes,
+                note.events,
+                note.key_bytes,
+                note.expression_points,
+                note.modulation_curves,
+            )
+            .map_err(|_| AudioResourceFootprintError::ExtentOverflow)?;
+            bound.prepared_logical_bytes = bound
+                .prepared_logical_bytes
+                .checked_add(note.compiler_bytes)
+                .and_then(|bytes| bytes.checked_add(lowering))
+                .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+        }
+        if self.schedule.has_note_inputs() {
+            bound.fixed_resident_bytes = bound
+                .fixed_resident_bytes
+                .checked_add(
+                    crate::processor_host::PreparedProcessorHost::note_storage_bytes_with_replacement(
+                        &self.schedule,
+                        notes.map(|notes| (index, notes)),
+                    )?,
+                )
+                .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+        }
         Ok(bound)
     }
 
@@ -591,51 +765,32 @@ impl PreparedAudioPlan {
     /// Include VST even without Some so its cold refusal precedes dependency IO.
     /// Other formats keep their original refusal family.
     pub(crate) fn has_native_note_targets(program: &CompiledAudioProgram) -> bool {
+        let graph = program.graph();
         program.note_lanes.iter().filter(|lane| !lane.notes.is_empty()).any(|lane| {
-            program.track_channels.get(&lane.target.track_id).is_some_and(|channel| {
-                channel
-                    .strip
-                    .pre_fader
-                    .processors
-                    .iter()
-                    .chain(&channel.strip.post_fader.processors)
-                    .any(|processor| {
-                        processor.instance_id == lane.target.processor_id
-                            && matches!(
-                                &processor.definition,
-                                AudioProcessorDefinitionRef::Clap { .. }
-                                    | AudioProcessorDefinitionRef::Vst3 { .. }
-                            )
-                    })
+            graph.note_target_processor(&lane.target).is_some_and(|processor| {
+                matches!(
+                    &processor.definition,
+                    AudioProcessorDefinitionRef::Clap { .. }
+                        | AudioProcessorDefinitionRef::Vst3 { .. }
+                )
             })
         })
     }
 
     /// Preflight every selected native Note target before dependency/factory IO.
-    /// Runtime also requires direct root, no window/precompiled, and the original
-    /// ledger receipt. This is not an execution permit or installed ownership.
-    pub(crate) fn validate_admitted_root_note_preparation(
+    /// Each Runtime occurrence requires its original prospective ledger receipt,
+    /// including measured cached Note storage for a frozen/windowed closure.
+    /// This is not an execution permit or installed ownership.
+    pub(crate) fn validate_admitted_note_preparation(
         program: &CompiledAudioProgram,
         contract: AudioRenderContract,
     ) -> Result<(), AudioCompileError> {
         contract.validate()?;
         validate_selected_note_endpoints(program, contract.sample_rate)?;
-        let first =
-            program.note_lanes.iter().find(|lane| !lane.notes.is_empty()).ok_or_else(|| {
-                AudioCompileError::InvalidPreparedGraph(
-                    "admitted root Note preparation requires a nonempty score".to_owned(),
-                )
-            })?;
-        if program.contributions().iter().any(|contribution| {
-            matches!(
-                contribution.source,
-                crate::CompiledAudioSource::NestedOutput { .. }
-            )
-        }) {
-            return Err(AudioCompileError::NoteExecutionNotSupported {
-                lane_id: first.id,
-                processor_id: first.target.processor_id,
-            });
+        if program.note_lanes.iter().all(|lane| lane.notes.is_empty()) {
+            return Err(AudioCompileError::InvalidPreparedGraph(
+                "admitted Note preparation requires a nonempty score".to_owned(),
+            ));
         }
         for lane in program.note_lanes.iter().filter(|lane| !lane.notes.is_empty()) {
             let target = program.track_channels.get(&lane.target.track_id).and_then(|channel| {
@@ -656,7 +811,7 @@ impl PreparedAudioPlan {
             if !target.is_some_and(|processor| {
                 prepared_notes::admits_note_format(
                     &processor.definition,
-                    program.musical_time_reference,
+                    program.musical_timeline.is_some(),
                 )
             }) {
                 return Err(AudioCompileError::NoteExecutionNotSupported {
@@ -668,19 +823,19 @@ impl PreparedAudioPlan {
         Ok(())
     }
 
-    /// Private direct-root consumer. Original public preparation keeps both
-    /// Unsupported guards; only the existing ledger builder calls this route.
-    pub(crate) fn prepare_admitted_root_notes(
+    /// Private Runtime consumer. Standalone Plan preparation keeps its
+    /// existing Note refusal; a closure occurrence takes the ledger path.
+    pub(crate) fn prepare_admitted_notes(
         program: Arc<CompiledAudioProgram>,
         contract: AudioRenderContract,
         dependencies: &AudioPreparationDependencies,
         processor_resolver: &dyn AudioProcessorResolver,
         native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
     ) -> Result<Self, AudioCompileError> {
-        Self::validate_admitted_root_note_preparation(&program, contract)?;
+        Self::validate_admitted_note_preparation(&program, contract)?;
         let rate = AudioSampleRate::new(contract.sample_rate)
             .map_err(|_| AudioCompileError::InvalidRenderContract)?;
-        let requested_notes = ProjectedNoteScore::project(&program.note_lanes, rate)?
+        let requested_notes = ProjectedNoteScore::project_program(&program, rate)?
             .resolve_targets(program.as_ref())?;
         let schedule = PreparedAudioSchedule::build(
             program.as_ref(),
@@ -736,8 +891,17 @@ impl PreparedAudioPlan {
     ) -> Result<usize, AudioCompileError> {
         let shape = PreparedLogicalShape::requested_graph(graph)
             .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))?;
-        prepared_logical_bytes_for_shape(shape)
-            .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))
+        let base = prepared_logical_bytes_for_shape(shape)
+            .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))?;
+        let route_bytes = generated_note_route_logical_bytes(graph.note_routes)
+            .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))?;
+        base.checked_add(route_bytes)
+            .and_then(|base| program_tempo_storage(graph.musical_timeline, base))
+            .ok_or_else(|| {
+                AudioCompileError::InvalidPreparedGraph(
+                    "prepared tempo or route storage overflow".into(),
+                )
+            })
     }
 
     /// Calculate the allocation envelope before constructing a mutable Session.
@@ -752,9 +916,13 @@ impl PreparedAudioPlan {
             self.schedule.summary,
             self.schedule.output_metadata_bytes()?,
         )?;
+        let graph = self.program.graph();
         footprint.prepared_logical_bytes = footprint
             .prepared_logical_bytes
-            .checked_add(route_output_key_bytes(self.program.graph())?)
+            .checked_add(route_output_key_bytes(graph)?)
+            .and_then(|bytes| {
+                bytes.checked_add(generated_note_route_logical_bytes(graph.note_routes).ok()?)
+            })
             .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
         footprint.prepared_logical_bytes = footprint
             .prepared_logical_bytes
@@ -764,6 +932,16 @@ impl PreparedAudioPlan {
             .prepared_logical_bytes
             .checked_add(self.program.compiled_note_payload_bytes()?)
             .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+        if let Some(timeline) = &self.schedule.musical_timeline {
+            footprint.prepared_logical_bytes = footprint
+                .prepared_logical_bytes
+                .checked_add(
+                    timeline
+                        .change_storage_bytes()
+                        .ok_or(AudioResourceFootprintError::ExtentOverflow)?,
+                )
+                .ok_or(AudioResourceFootprintError::ExtentOverflow)?;
+        }
         footprint.fixed_resident_bytes = footprint
             .fixed_resident_bytes
             .checked_add(
@@ -781,6 +959,16 @@ impl PreparedAudioPlan {
     /// Whether Sessions must enter a continuity epoch before rendering.
     pub fn requires_state_entry(&self) -> bool {
         self.schedule.summary.requires_state_entry
+    }
+}
+
+fn program_tempo_storage(
+    timeline: Option<&mondrian_core::MusicalTimeline>,
+    base: usize,
+) -> Option<usize> {
+    match timeline {
+        Some(timeline) => base.checked_add(timeline.prepared_change_storage_bytes()?),
+        None => Some(base),
     }
 }
 
@@ -1068,7 +1256,7 @@ fn session_resource_footprint(
         checked_sum([
             checked_product([
                 contract.max_block_frames,
-                channels.max(summary.maximum_sidechain_mix_channels),
+                summary.maximum_sidechain_channels,
                 std::mem::size_of::<f32>(),
             ])?,
             checked_product([
@@ -1084,8 +1272,8 @@ fn session_resource_footprint(
     let render_scratch_bytes = checked_sum([
         node_buffers,
         checked_product([
-            summary.sidechain_source_count,
-            block_samples,
+            summary.sidechain_source_channels,
+            contract.max_block_frames,
             std::mem::size_of::<f32>(),
         ])?,
         source_frames,
@@ -1098,8 +1286,8 @@ fn session_resource_footprint(
             std::mem::size_of::<Vec<f32>>(),
         ])?,
         checked_product([
-            summary.processor_output_buffer_count,
-            block_samples,
+            summary.processor_output_channels,
+            contract.max_block_frames,
             std::mem::size_of::<f32>(),
         ])?,
         processor_sidechain_lanes,
@@ -1153,7 +1341,9 @@ fn checked_product<const N: usize>(
     })
 }
 
-fn checked_sum<const N: usize>(values: [usize; N]) -> Result<usize, AudioResourceFootprintError> {
+fn checked_sum(
+    values: impl IntoIterator<Item = usize>,
+) -> Result<usize, AudioResourceFootprintError> {
     values.into_iter().try_fold(0_usize, |sum, value| {
         sum.checked_add(value).ok_or(AudioResourceFootprintError::ExtentOverflow)
     })
@@ -1161,7 +1351,7 @@ fn checked_sum<const N: usize>(values: [usize; N]) -> Result<usize, AudioResourc
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedAudioSchedule {
-    pub(crate) musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    pub(crate) musical_timeline: Option<mondrian_core::PreparedMusicalTimeline>,
     pub(crate) notes: PreparedNoteScore,
     pub(crate) nodes: Vec<PreparedNode>,
     pub(crate) execution_order: Vec<(usize, AudioChannelSignalStage)>,
@@ -1172,6 +1362,7 @@ pub(crate) struct PreparedAudioSchedule {
     pub(crate) processor_output_buses: Vec<PreparedProcessorOutputBus>,
     pub(crate) sidechain_bindings: Vec<PreparedSidechainBinding>,
     pub(crate) sidechain_sources: Vec<PreparedSidechainSource>,
+    pub(crate) generated_note_routes: Vec<PreparedGeneratedNoteRoute>,
     pub(crate) scopes: Vec<CompiledProcessingScope>,
     pub(crate) transitions: Vec<PreparedTransitionBinding>,
     pub(crate) output_slot: usize,
@@ -1228,16 +1419,7 @@ fn automation_summary(
         parameter_lane_count = parameter_lane_count
             .checked_add(processor.parameter_curves.len())
             .ok_or_else(overflow)?;
-        let events =
-            processor.parameter_curves.iter().flatten().try_fold(0_usize, |count, curve| {
-                count
-                    .checked_add(if curve.is_constant() {
-                        1
-                    } else {
-                        contract.max_block_frames
-                    })
-                    .ok_or_else(overflow)
-            })?;
+        let events = processor.maximum_parameter_events(contract.max_block_frames)?;
         maximum_parameter_events = maximum_parameter_events.max(events);
     }
     Ok(PreparedAutomationSummary {
@@ -1276,6 +1458,7 @@ pub(crate) struct PreparedRoute {
     pub(crate) destination_slot: usize,
     pub(crate) source_port: AudioChannelStripOutputPort,
     pub(crate) processor_output: Option<PreparedProcessorOutputSource>,
+    pub(crate) channel_mixer: Option<PreparedAudioChannelMixer>,
     pub(crate) constant_gain: Option<f32>,
     pub(crate) gain_automation: Option<PreparedAutomationCurve>,
     pub(crate) compensation_delay_frames: usize,
@@ -1290,8 +1473,6 @@ pub(crate) struct PreparedContribution {
     pub(crate) channel_mixer: PreparedAudioChannelMixer,
     pub(crate) sequence_start_sample: i64,
     pub(crate) sequence_end_sample: i64,
-    /// Exclusive end of causal execution, or `None` for an infinite tail.
-    pub(crate) execution_end_sample: Option<i64>,
     pub(crate) constant_scope_gain: Option<f32>,
     pub(crate) constant_edit_gain_pan: Option<(f32, f64)>,
     pub(crate) scope_input_automation: Option<PreparedAutomationCurve>,
@@ -1303,6 +1484,24 @@ pub(crate) struct PreparedContribution {
     pub(crate) compensation_delay_frames: usize,
 }
 
+impl PreparedContribution {
+    /// Half-open execution end after the aligned source and rack latency.
+    /// The outer Option reflects arithmetic validity, the inner one an infinite extent.
+    pub(crate) fn execution_end(&self, tail: AudioProcessorTail) -> Option<Option<i64>> {
+        let tail_frames = match tail {
+            AudioProcessorTail::None => 0,
+            AudioProcessorTail::Finite(frames) => frames,
+            AudioProcessorTail::Infinite => return Some(None),
+        };
+        let extension = self
+            .source_algorithmic_latency_frames
+            .checked_add(self.scope_rack.algorithmic_latency_frames)?
+            .checked_add(tail_frames)?;
+        let end = self.sequence_end_sample.checked_add(i64::try_from(extension).ok()?)?;
+        Some(Some(end))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedRack {
     pub(crate) processors: Range<usize>,
@@ -1312,8 +1511,18 @@ pub(crate) struct PreparedRack {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PreparedGeneratedNoteRoute {
+    pub(crate) source_processor: usize,
+    pub(crate) target_processor: usize,
+    pub(crate) source_port: u16,
+    pub(crate) target_port: u16,
+    pub(crate) delay_frames: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedProcessor {
     pub(crate) occurrence: AudioProcessorOccurrence,
+    /// Processing lane identities in compiled parameter map key order.
     pub(crate) parameter_ids: Vec<ParameterId>,
     pub(crate) parameter_curves: Vec<Option<PreparedAutomationCurve>>,
     pub(crate) owner_time_offset: TimelineTime,
@@ -1322,7 +1531,43 @@ pub(crate) struct PreparedProcessor {
     pub(crate) auxiliary_buses: Range<usize>,
     pub(crate) output_buses: Range<usize>,
     pub(crate) main_output_buffer: Option<usize>,
+    pub(crate) routes_generated_notes: bool,
     pub(crate) factory: PreparedProcessorFactoryBinding,
+}
+
+impl PreparedProcessor {
+    /// A main-bus insert owns its contiguous input slice. Clip clocks,
+    /// auxiliary buffers and note delivery still need a common graph span.
+    pub(crate) fn can_split_loop_locally(&self) -> bool {
+        !self.routes_generated_notes
+            && !matches!(
+                self.occurrence.owner,
+                AudioProcessorOccurrenceOwner::Contribution { .. }
+            )
+            && self.auxiliary_buses.is_empty()
+            && self.output_buses.is_empty()
+            && self.main_output_buffer.is_none()
+            && self.factory.note_inputs().ports.is_empty()
+    }
+
+    fn maximum_parameter_events(
+        &self,
+        max_block_frames: usize,
+    ) -> Result<usize, AudioCompileError> {
+        self.parameter_curves.iter().flatten().try_fold(0_usize, |count, curve| {
+            count
+                .checked_add(if curve.is_constant() {
+                    1
+                } else {
+                    max_block_frames
+                })
+                .ok_or_else(|| {
+                    AudioCompileError::InvalidPreparedGraph(
+                        "prepared parameter-event extent overflowed".to_owned(),
+                    )
+                })
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1331,8 +1576,6 @@ pub(crate) struct PreparedProcessorAuxiliaryBus {
     pub(crate) channel_layout: AudioChannelLayout,
     /// Channel prefix within this processor's packed auxiliary set.
     pub(crate) channel_offset: usize,
-    /// Equal-layout routes keep the original direct path and allocate no matrix.
-    pub(crate) channel_mixer: Option<PreparedAudioChannelMixer>,
     pub(crate) bindings: Range<usize>,
 }
 
@@ -1347,6 +1590,8 @@ impl PreparedProcessorAuxiliaryBus {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedSidechainBinding {
     pub(crate) source_buffer_slot: usize,
+    pub(crate) source_channels: usize,
+    pub(crate) channel_mixer: Option<PreparedAudioChannelMixer>,
     pub(crate) constant_gain: Option<f32>,
     pub(crate) gain_automation: Option<PreparedAutomationCurve>,
     pub(crate) compensation_delay_frames: usize,
@@ -1359,16 +1604,24 @@ pub(crate) struct PreparedSidechainSource {
     pub(crate) processor_output: Option<PreparedProcessorOutputSource>,
 }
 
+impl PreparedSidechainSource {
+    pub(crate) fn channel_layout(&self, main_layout: AudioChannelLayout) -> AudioChannelLayout {
+        self.processor_output.map_or(main_layout, |output| output.channel_layout)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedProcessorOutputBus {
     pub(crate) bus_key: String,
     pub(crate) buffer_slot: usize,
+    pub(crate) channel_layout: AudioChannelLayout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PreparedProcessorOutputSource {
     pub(crate) processor_slot: usize,
     pub(crate) buffer_slot: usize,
+    pub(crate) channel_layout: AudioChannelLayout,
 }
 
 /// One author curve lowered into exact sample-grid event spans.
@@ -1425,7 +1678,7 @@ impl PreparedAutomationCurve {
             owner_time_offset,
             segments,
             constant_value,
-            constant: curve.keyframes.len() <= 1,
+            constant: crate::processor_parameters::parameter_curve_is_constant(curve),
         })
     }
 
@@ -1477,6 +1730,15 @@ pub(crate) enum PreparedTransitionDirection {
 }
 
 impl PreparedAudioSchedule {
+    pub(crate) fn has_note_inputs(&self) -> bool {
+        !self.notes.is_empty() || !self.generated_note_routes.is_empty()
+    }
+
+    pub(crate) fn processor_has_note_input(&self, slot: usize) -> bool {
+        self.notes.targets().iter().any(|target| target.processor_slot == slot)
+            || self.generated_note_routes.iter().any(|route| route.target_processor == slot)
+    }
+
     fn visit_output_descriptor_storage<'a>(
         &'a self,
         visitor: &mut dyn FnMut(
@@ -1487,6 +1749,13 @@ impl PreparedAudioSchedule {
         visitor(Storage::complete(&self.processor_output_buses)?)?;
         for bus in &self.processor_output_buses {
             visitor(Storage::complete(&bus.bus_key)?)?;
+        }
+        for mixer in self.routes.iter().filter_map(|route| route.channel_mixer.as_ref()).chain(
+            self.sidechain_bindings
+                .iter()
+                .filter_map(|binding| binding.channel_mixer.as_ref()),
+        ) {
+            visitor(mixer.coefficient_storage()?)?;
         }
         Ok(())
     }
@@ -1522,11 +1791,26 @@ impl PreparedAudioSchedule {
         requested_notes: prepared_notes::RequestedNoteScore,
         native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
     ) -> Result<Self, AudioCompileError> {
+        // Only a Runtime with resolved child outputs can prepare a nested
+        // program. Check before any factory, regardless of the musical reference.
+        if let Some(contribution) = program.contributions().iter().find(|contribution| {
+            matches!(
+                contribution.source,
+                crate::CompiledAudioSource::NestedOutput { .. }
+            ) && !dependencies.sources.contains_key(&contribution.edit_id)
+        }) {
+            return Err(missing_child_output(contribution));
+        }
         let sample_rate = AudioSampleRate::new(contract.sample_rate).map_err(|error| {
             AudioCompileError::InvalidPreparedGraph(format!(
                 "invalid prepared Evaluation Grid: {error}"
             ))
         })?;
+        let musical_timeline = program
+            .musical_timeline()
+            .map(|timeline| timeline.prepare(sample_rate))
+            .transpose()
+            .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))?;
         let track_count = program.track_channels.len();
         let bus_count = program.bus_order.len();
         let mut nodes = Vec::with_capacity(track_count.saturating_add(bus_count).saturating_add(1));
@@ -1545,10 +1829,11 @@ impl PreparedAudioSchedule {
                 TimelineTime::ZERO,
                 sample_rate,
                 contract,
-                program.musical_time_reference,
+                musical_timeline.as_ref(),
                 native_child_settlement,
                 processor_resolver,
                 &requested_notes,
+                &program.note_routes,
                 &mut processors,
             )?;
             let post_rack = prepare_rack(
@@ -1558,10 +1843,11 @@ impl PreparedAudioSchedule {
                 TimelineTime::ZERO,
                 sample_rate,
                 contract,
-                program.musical_time_reference,
+                musical_timeline.as_ref(),
                 native_child_settlement,
                 processor_resolver,
                 &requested_notes,
+                &program.note_routes,
                 &mut processors,
             )?;
             nodes.push(PreparedNode {
@@ -1598,10 +1884,11 @@ impl PreparedAudioSchedule {
                 TimelineTime::ZERO,
                 sample_rate,
                 contract,
-                program.musical_time_reference,
+                musical_timeline.as_ref(),
                 native_child_settlement,
                 processor_resolver,
                 &requested_notes,
+                &program.note_routes,
                 &mut processors,
             )?;
             let post_rack = prepare_rack(
@@ -1611,10 +1898,11 @@ impl PreparedAudioSchedule {
                 TimelineTime::ZERO,
                 sample_rate,
                 contract,
-                program.musical_time_reference,
+                musical_timeline.as_ref(),
                 native_child_settlement,
                 processor_resolver,
                 &requested_notes,
+                &program.note_routes,
                 &mut processors,
             )?;
             nodes.push(PreparedNode {
@@ -1643,10 +1931,11 @@ impl PreparedAudioSchedule {
             TimelineTime::ZERO,
             sample_rate,
             contract,
-            program.musical_time_reference,
+            musical_timeline.as_ref(),
             native_child_settlement,
             processor_resolver,
             &requested_notes,
+            &program.note_routes,
             &mut processors,
         )?;
         let post_rack = prepare_rack(
@@ -1656,10 +1945,11 @@ impl PreparedAudioSchedule {
             TimelineTime::ZERO,
             sample_rate,
             contract,
-            program.musical_time_reference,
+            musical_timeline.as_ref(),
             native_child_settlement,
             processor_resolver,
             &requested_notes,
+            &program.note_routes,
             &mut processors,
         )?;
         nodes.push(PreparedNode {
@@ -1821,10 +2111,11 @@ impl PreparedAudioSchedule {
                 scope_time_offset,
                 sample_rate,
                 contract,
-                program.musical_time_reference,
+                musical_timeline.as_ref(),
                 native_child_settlement,
                 processor_resolver,
                 &requested_notes,
+                &program.note_routes,
                 &mut processors,
             )?;
             let volume_automation = prepare_optional_curve(
@@ -1838,45 +2129,6 @@ impl PreparedAudioSchedule {
                 sample_rate,
             )?;
             let source = dependencies.source(&semantic, contract.channel_layout)?;
-            let intrinsic_algorithmic_latency_frames = source
-                .algorithmic_latency_frames
-                .checked_add(scope_rack.algorithmic_latency_frames)
-                .ok_or_else(|| {
-                    AudioCompileError::InvalidPreparedGraph(format!(
-                        "Contribution {} total algorithmic latency overflowed",
-                        semantic.edit_id
-                    ))
-                })?;
-            let execution_extension_frames = match scope_rack.tail {
-                AudioProcessorTail::None => Some(intrinsic_algorithmic_latency_frames),
-                AudioProcessorTail::Finite(tail_frames) => Some(
-                    intrinsic_algorithmic_latency_frames.checked_add(tail_frames).ok_or_else(
-                        || {
-                            AudioCompileError::InvalidPreparedGraph(format!(
-                                "Contribution {} execution extent overflowed",
-                                semantic.edit_id
-                            ))
-                        },
-                    )?,
-                ),
-                AudioProcessorTail::Infinite => None,
-            };
-            let execution_end_sample = execution_extension_frames
-                .map(|extension_frames| {
-                    let extension_samples = i64::try_from(extension_frames).map_err(|_| {
-                        AudioCompileError::InvalidPreparedGraph(format!(
-                            "Contribution {} execution extent cannot fit the Evaluation Grid",
-                            semantic.edit_id
-                        ))
-                    })?;
-                    sequence_end_sample.checked_add(extension_samples).ok_or_else(|| {
-                        AudioCompileError::InvalidPreparedGraph(format!(
-                            "Contribution {} execution end overflowed the Evaluation Grid",
-                            semantic.edit_id
-                        ))
-                    })
-                })
-                .transpose()?;
             contributions.push(PreparedContribution {
                 source_algorithmic_latency_frames: source.algorithmic_latency_frames,
                 source_requires_state_entry: source.requires_state_entry,
@@ -1888,7 +2140,6 @@ impl PreparedAudioSchedule {
                 transitions: transition_start..transition_end,
                 sequence_start_sample,
                 sequence_end_sample,
-                execution_end_sample,
                 constant_scope_gain,
                 constant_edit_gain_pan,
                 scope_input_automation,
@@ -1908,8 +2159,18 @@ impl PreparedAudioSchedule {
             node.contributions = start..contribution_cursor;
         }
 
-        let mut processor_output_buses = Vec::new();
+        let auxiliary_output_count = processors.iter().try_fold(0_usize, |count, processor| {
+            count
+                .checked_add(processor.factory.auxiliary_outputs().buses.len())
+                .ok_or_else(|| {
+                    AudioCompileError::InvalidPreparedGraph(
+                        "output descriptor extent overflowed".to_owned(),
+                    )
+                })
+        })?;
+        let mut processor_output_buses = Vec::with_capacity(auxiliary_output_count);
         let mut processor_output_buffer_count = 0_usize;
+        let mut processor_output_channels = 0_usize;
         for processor in &mut processors {
             let start = processor_output_buses.len();
             for bus in &processor.factory.auxiliary_outputs().buses {
@@ -1920,13 +2181,26 @@ impl PreparedAudioSchedule {
                             "output buffer extent overflowed".to_owned(),
                         )
                     })?;
-                processor_output_buses
-                    .push(PreparedProcessorOutputBus { bus_key: bus.bus_key.clone(), buffer_slot });
+                processor_output_channels = processor_output_channels
+                    .checked_add(bus.channel_layout.channel_count())
+                    .ok_or_else(|| {
+                        AudioCompileError::InvalidPreparedGraph(
+                            "output channel extent overflowed".into(),
+                        )
+                    })?;
+                processor_output_buses.push(PreparedProcessorOutputBus {
+                    bus_key: bus.bus_key.clone(),
+                    buffer_slot,
+                    channel_layout: bus.channel_layout,
+                });
             }
             processor.output_buses = start..processor_output_buses.len();
             if program.routes.iter().map(|route| &route.source).chain(program.sidechain_routes.iter().map(|route| &route.source)).any(|source| matches!(source,
                 AudioRouteSource::ProcessorOutput { processor_id, port: mondrian_timeline::audio::AudioProcessorOutputPort::Main } if *processor_id == processor.occurrence.instance_id)) {
                 processor.main_output_buffer = Some(processor_output_buffer_count);
+                processor_output_channels = processor_output_channels
+                    .checked_add(contract.channel_count())
+                    .ok_or_else(|| AudioCompileError::InvalidPreparedGraph("output channel extent overflowed".into()))?;
                 processor_output_buffer_count = processor_output_buffer_count.checked_add(1)
                     .ok_or_else(|| AudioCompileError::InvalidPreparedGraph("output buffer extent overflowed".to_owned()))?;
             }
@@ -1936,7 +2210,13 @@ impl PreparedAudioSchedule {
             .routes
             .iter()
             .map(|route| {
-                prepared_source(&route.source, &nodes, &processors, &processor_output_buses)
+                prepared_source(
+                    &route.source,
+                    &nodes,
+                    &processors,
+                    &processor_output_buses,
+                    contract.channel_layout,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut routes = Vec::with_capacity(program.routes.len());
@@ -1975,6 +2255,10 @@ impl PreparedAudioSchedule {
                         destination_slot,
                         source_port,
                         processor_output: source.processor_output,
+                        channel_mixer: route_mixer(
+                            source.channel_layout(contract.channel_layout),
+                            contract.channel_layout,
+                        )?,
                         constant_gain: gain_automation
                             .is_none()
                             .then(|| crate::dsp::db_to_linear(route.gain_db)),
@@ -1986,7 +2270,9 @@ impl PreparedAudioSchedule {
             node.incoming = start..routes.len();
         }
 
-        let execution_order = prepared_execution_order(program, &nodes)?;
+        let mut generated_note_routes =
+            bind_generated_note_routes(&program.note_routes, &processors)?;
+        let execution_order = prepared_execution_order(program, &nodes, &generated_note_routes)?;
         let stage_positions = execution_order
             .iter()
             .enumerate()
@@ -1999,6 +2285,7 @@ impl PreparedAudioSchedule {
         let mut matched_sidechain_routes = BTreeSet::new();
         let mut maximum_processor_auxiliary_channels = 0;
         let mut maximum_sidechain_mix_channels = 0;
+        let mut maximum_sidechain_channels = 0;
         for processor_index in 0..processors.len() {
             let processor = &processors[processor_index];
             let auxiliary_contract = processor.factory.auxiliary_inputs().clone();
@@ -2015,6 +2302,7 @@ impl PreparedAudioSchedule {
                         &nodes,
                         &processors,
                         &processor_output_buses,
+                        contract.channel_layout,
                     )?;
                     let source_slot = source.node_slot;
                     let source_port = source.port;
@@ -2047,11 +2335,7 @@ impl PreparedAudioSchedule {
                         .entry((source_slot, source_port, source.processor_output))
                         .or_insert_with(|| {
                             let slot = sidechain_sources.len();
-                            sidechain_sources.push(PreparedSidechainSource {
-                                node_slot: source_slot,
-                                port: source_port,
-                                processor_output: source.processor_output,
-                            });
+                            sidechain_sources.push(source);
                             slot
                         });
                     let gain_automation = prepare_optional_curve(
@@ -2059,8 +2343,18 @@ impl PreparedAudioSchedule {
                         TimelineTime::ZERO,
                         sample_rate,
                     )?;
+                    let source_layout = source.channel_layout(contract.channel_layout);
+                    let channel_mixer = route_mixer(source_layout, bus.channel_layout)?;
+                    maximum_sidechain_channels =
+                        maximum_sidechain_channels.max(bus.channel_layout.channel_count());
+                    if channel_mixer.is_some() {
+                        maximum_sidechain_mix_channels =
+                            maximum_sidechain_mix_channels.max(bus.channel_layout.channel_count());
+                    }
                     sidechain_bindings.push(PreparedSidechainBinding {
                         source_buffer_slot,
+                        source_channels: source_layout.channel_count(),
+                        channel_mixer,
                         constant_gain: gain_automation
                             .is_none()
                             .then(|| crate::dsp::db_to_linear(route.gain_db)),
@@ -2068,19 +2362,6 @@ impl PreparedAudioSchedule {
                         compensation_delay_frames: 0,
                     });
                     matched_sidechain_routes.insert(route.id);
-                }
-                let channel_mixer = if bus.channel_layout == contract.channel_layout {
-                    None
-                } else {
-                    Some(PreparedAudioChannelMixer::new(resolve_channel_mapping(
-                        &AudioComponentChannelMapping::Standard,
-                        contract.channel_layout,
-                        bus.channel_layout,
-                    )?))
-                };
-                if channel_mixer.is_some() && binding_start != sidechain_bindings.len() {
-                    maximum_sidechain_mix_channels =
-                        maximum_sidechain_mix_channels.max(bus.channel_layout.channel_count());
                 }
                 let channel_offset = auxiliary_channels;
                 auxiliary_channels = auxiliary_channels
@@ -2094,7 +2375,6 @@ impl PreparedAudioSchedule {
                     bus_key: bus.bus_key,
                     channel_layout: bus.channel_layout,
                     channel_offset,
-                    channel_mixer,
                     bindings: binding_start..sidechain_bindings.len(),
                 });
             }
@@ -2123,6 +2403,7 @@ impl PreparedAudioSchedule {
             bindings: &mut sidechain_bindings,
             sources: &sidechain_sources,
             execution_order: &execution_order,
+            note_routes: &mut generated_note_routes,
             output_slot,
         })
         .map_err(|reason| AudioCompileError::InvalidPreparedGraph(reason.to_owned()))?;
@@ -2261,6 +2542,7 @@ impl PreparedAudioSchedule {
             route_count: routes.len(),
             processor_auxiliary_bus_count: processor_auxiliary_buses.len(),
             processor_output_buffer_count,
+            processor_output_channels,
             maximum_processor_auxiliary_buses: processors
                 .iter()
                 .map(|processor| processor.auxiliary_buses.len())
@@ -2268,8 +2550,19 @@ impl PreparedAudioSchedule {
                 .unwrap_or(0),
             maximum_processor_auxiliary_channels,
             maximum_sidechain_mix_channels,
+            maximum_sidechain_channels,
             sidechain_binding_count: sidechain_bindings.len(),
             sidechain_source_count: sidechain_sources.len(),
+            sidechain_source_channels: sidechain_sources
+                .iter()
+                .try_fold(0_usize, |sum, source| {
+                    sum.checked_add(source.channel_layout(contract.channel_layout).channel_count())
+                })
+                .ok_or_else(|| {
+                    AudioCompileError::InvalidPreparedGraph(
+                        "sidechain source extent overflowed".into(),
+                    )
+                })?,
             transition_binding_count: transitions.len(),
             automation_curve_count: automation.curve_count,
             automation_event_span_count: automation.span_count,
@@ -2285,6 +2578,7 @@ impl PreparedAudioSchedule {
                 .map(|binding| binding.compensation_delay_frames)
                 .fold(latency.maximum_compensation_frames, usize::max),
             requires_state_entry: !notes.is_empty()
+                || !generated_note_routes.is_empty()
                 || latency.output_algorithmic_latency_frames > 0
                 || latency.maximum_compensation_frames > 0
                 || sidechain_bindings.iter().any(|binding| binding.compensation_delay_frames > 0)
@@ -2296,9 +2590,9 @@ impl PreparedAudioSchedule {
                     node.pre_rack.requires_state_entry || node.post_rack.requires_state_entry
                 }),
         };
-        Ok(Self {
+        let schedule = Self {
             notes,
-            musical_time_reference: program.musical_time_reference,
+            musical_timeline,
             nodes,
             execution_order,
             routes,
@@ -2308,11 +2602,31 @@ impl PreparedAudioSchedule {
             processor_output_buses,
             sidechain_bindings,
             sidechain_sources,
+            generated_note_routes,
             scopes,
             transitions,
             output_slot,
             summary,
-        })
+        };
+        if schedule.has_note_inputs() {
+            let required_bytes =
+                crate::processor_host::PreparedProcessorHost::note_storage_bytes(&schedule)
+                    .ok()
+                    .and_then(|notes| processor_session_scratch_bytes.checked_add(notes))
+                    .ok_or_else(|| {
+                        AudioCompileError::InvalidPreparedGraph(
+                            "combined processor and Note Session scratch capacity overflowed"
+                                .to_owned(),
+                        )
+                    })?;
+            if required_bytes > contract.processor_session_scratch_budget_bytes {
+                return Err(AudioCompileError::ProcessorScratchBudgetExceeded {
+                    required_bytes,
+                    budget_bytes: contract.processor_session_scratch_budget_bytes,
+                });
+            }
+        }
+        Ok(schedule)
     }
 }
 
@@ -2349,11 +2663,29 @@ fn source_channel(
     }
 }
 
+fn route_mixer(
+    source: AudioChannelLayout,
+    destination: AudioChannelLayout,
+) -> Result<Option<PreparedAudioChannelMixer>, AudioCompileError> {
+    if source == destination {
+        return Ok(None);
+    }
+    AudioChannelMixMatrix::standard(source, destination)
+        .map(PreparedAudioChannelMixer::new)
+        .map(Some)
+        .map_err(|error| {
+            AudioCompileError::InvalidPreparedGraph(format!(
+                "Route channel mapping is unavailable: {error}"
+            ))
+        })
+}
+
 fn prepared_source(
     source: &AudioRouteSource,
     nodes: &[PreparedNode],
     processors: &[PreparedProcessor],
     outputs: &[PreparedProcessorOutputBus],
+    main_layout: AudioChannelLayout,
 ) -> Result<PreparedSidechainSource, AudioCompileError> {
     let (origin, port) = source_channel(source, nodes)?;
     let invalid = || {
@@ -2376,21 +2708,22 @@ fn prepared_source(
             })
             .ok_or_else(invalid)?;
         let processor = &processors[processor_slot];
-        let buffer_slot = match port {
-            mondrian_timeline::audio::AudioProcessorOutputPort::Main => {
-                processor.main_output_buffer.ok_or_else(invalid)?
-            }
+        let (buffer_slot, channel_layout) = match port {
+            mondrian_timeline::audio::AudioProcessorOutputPort::Main => (
+                processor.main_output_buffer.ok_or_else(invalid)?,
+                main_layout,
+            ),
             mondrian_timeline::audio::AudioProcessorOutputPort::Auxiliary { bus_key } => {
-                outputs
+                let bus = outputs
                     .get(processor.output_buses.clone())
                     .ok_or_else(invalid)?
                     .iter()
                     .find(|bus| bus.bus_key == *bus_key)
-                    .ok_or_else(invalid)?
-                    .buffer_slot
+                    .ok_or_else(invalid)?;
+                (bus.buffer_slot, bus.channel_layout)
             }
         };
-        Some(PreparedProcessorOutputSource { processor_slot, buffer_slot })
+        Some(PreparedProcessorOutputSource { processor_slot, buffer_slot, channel_layout })
     } else {
         None
     };
@@ -2464,9 +2797,86 @@ fn prepared_main_path_order(
     Ok(order)
 }
 
+fn generated_note_route_logical_bytes(
+    routes: &[mondrian_timeline::audio::AudioProcessorNoteRoute],
+) -> Result<usize, AudioResourceFootprintError> {
+    let row_bytes = std::mem::size_of::<mondrian_timeline::audio::AudioProcessorNoteRoute>()
+        + std::mem::size_of::<PreparedGeneratedNoteRoute>();
+    routes.iter().try_fold(0_usize, |bytes, route| {
+        bytes
+            .checked_add(row_bytes)
+            .and_then(|bytes| bytes.checked_add(route.output_port_key.len()))
+            .and_then(|bytes| bytes.checked_add(route.input_port_key.len()))
+            .ok_or(AudioResourceFootprintError::ExtentOverflow)
+    })
+}
+
+fn bind_generated_note_routes(
+    routes: &[mondrian_timeline::audio::AudioProcessorNoteRoute],
+    processors: &[PreparedProcessor],
+) -> Result<Vec<PreparedGeneratedNoteRoute>, AudioCompileError> {
+    let mut bound = Vec::with_capacity(routes.len());
+    if routes.is_empty() {
+        return Ok(bound);
+    }
+    let slots = processors
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, processor)| {
+            (!matches!(
+                processor.occurrence.owner,
+                AudioProcessorOccurrenceOwner::Contribution { .. }
+            ))
+            .then_some((processor.occurrence.instance_id, slot))
+        })
+        .collect::<BTreeMap<_, _>>();
+    for route in routes {
+        let invalid = |detail| {
+            AudioCompileError::InvalidPreparedGraph(format!("Note route {}: {detail}", route.id))
+        };
+        let source_processor = *slots
+            .get(&route.source_id)
+            .ok_or_else(|| invalid("source processor is absent"))?;
+        let target_processor = *slots
+            .get(&route.target_id)
+            .ok_or_else(|| invalid("target processor is absent"))?;
+        let outputs = processors[source_processor]
+            .factory
+            .generated_note_outputs()?
+            .ok_or_else(|| invalid("source has no generated Note outputs"))?;
+        outputs.port_extents()?;
+        if outputs.capacity != crate::AUDIO_GENERATED_NOTES_PER_BLOCK {
+            return Err(invalid("source did not retain the prepared output grant"));
+        }
+        let source = outputs
+            .ports
+            .iter()
+            .find(|port| port.port_key == route.output_port_key)
+            .ok_or_else(|| invalid("specified output port is absent"))?;
+        let (target_slot, _) = processors[target_processor]
+            .factory
+            .note_inputs()
+            .ports
+            .iter()
+            .enumerate()
+            .find(|(_, port)| port.port_key == route.input_port_key)
+            .ok_or_else(|| invalid("specified input port is absent"))?;
+        bound.push(PreparedGeneratedNoteRoute {
+            source_processor,
+            target_processor,
+            source_port: source.native_index,
+            target_port: target_slot as u16,
+            delay_frames: 0,
+        });
+    }
+    bound.sort_by_key(|route| route.target_processor);
+    Ok(bound)
+}
+
 fn prepared_execution_order(
     program: &CompiledAudioProgram,
     nodes: &[PreparedNode],
+    note_routes: &[PreparedGeneratedNoteRoute],
 ) -> Result<Vec<(usize, AudioChannelSignalStage)>, AudioCompileError> {
     let slots = nodes
         .iter()
@@ -2546,6 +2956,36 @@ fn prepared_execution_order(
         }
         outgoing.entry(source_stage(&route.source)?).or_default().extend(targets);
     }
+    let stage_of = |processor| {
+        nodes
+            .iter()
+            .enumerate()
+            .find_map(|(slot, node)| {
+                if node.pre_rack.processors.contains(&processor) {
+                    Some((slot, AudioChannelSignalStage::PreFader))
+                } else if node.post_rack.processors.contains(&processor) {
+                    Some((slot, AudioChannelSignalStage::PostFader))
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                AudioCompileError::InvalidPreparedGraph(
+                    "Note route is outside the prepared channel racks".to_owned(),
+                )
+            })
+    };
+    for route in note_routes {
+        let source = stage_of(route.source_processor)?;
+        let target = stage_of(route.target_processor)?;
+        if source != target {
+            outgoing.entry(source).or_default().insert(target);
+        } else if route.source_processor >= route.target_processor {
+            return Err(AudioCompileError::InvalidPreparedGraph(
+                "Note route contradicts the prepared rack order".to_owned(),
+            ));
+        }
+    }
     let mut indegree = outgoing
         .keys()
         .copied()
@@ -2575,7 +3015,7 @@ fn prepared_execution_order(
     }
     if order.len() != outgoing.len() {
         return Err(AudioCompileError::InvalidPreparedGraph(
-            "main/sidechain stage dependency cycle".to_owned(),
+            "audio stage dependency cycle".to_owned(),
         ));
     }
     Ok(order)
@@ -2633,10 +3073,11 @@ fn prepare_rack(
     owner_time_offset: TimelineTime,
     sample_rate: AudioSampleRate,
     contract: AudioRenderContract,
-    musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    musical_timeline: Option<&mondrian_core::PreparedMusicalTimeline>,
     native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
     processor_resolver: &dyn AudioProcessorResolver,
     requested_notes: &prepared_notes::RequestedNoteScore,
+    note_routes: &[mondrian_timeline::audio::AudioProcessorNoteRoute],
     destination: &mut Vec<PreparedProcessor>,
 ) -> Result<PreparedRack, AudioCompileError> {
     let start = destination.len();
@@ -2647,13 +3088,24 @@ fn prepare_rack(
             owner,
             insertion,
         };
+        // Only strip occurrences can bind generated Note edges. Keep the
+        // same decision for output capacity, capture and loop boundaries.
+        let routes_generated_notes =
+            !matches!(owner, AudioProcessorOccurrenceOwner::Contribution { .. })
+                && note_routes.iter().any(|route| route.source_id == occurrence.instance_id);
         let factory = prepare_processor_factory(
             processor_resolver,
             processor,
             occurrence,
             contract,
-            requested_notes.requests_input_for(occurrence),
-            musical_time_reference,
+            requested_notes.requests_input_for(occurrence)
+                || note_routes.iter().any(|route| route.target_id == occurrence.instance_id),
+            if routes_generated_notes {
+                crate::AUDIO_GENERATED_NOTES_PER_BLOCK
+            } else {
+                0
+            },
+            musical_timeline,
             native_child_settlement,
         )?;
         let processor_algorithmic_latency_frames = factory.contract().algorithmic_latency_frames();
@@ -2692,6 +3144,7 @@ fn prepare_rack(
             auxiliary_buses: 0..0,
             output_buses: 0..0,
             main_output_buffer: None,
+            routes_generated_notes,
             factory,
         });
         algorithmic_latency_frames = algorithmic_latency_frames
@@ -2703,9 +3156,16 @@ fn prepare_rack(
             })?;
     }
     let prepared = &destination[start..];
-    let tail = prepared.iter().try_fold(AudioProcessorTail::None, |accumulated, processor| {
-        accumulate_sequential_tail(accumulated, processor.factory.contract().tail())
-    })?;
+    let tail = prepared
+        .iter()
+        .try_fold(AudioProcessorTail::None, |accumulated, processor| {
+            accumulate_sequential_tail(accumulated, processor.factory.contract().tail())
+        })
+        .ok_or_else(|| {
+            AudioCompileError::InvalidPreparedGraph(
+                "processor rack tail extent overflowed".to_owned(),
+            )
+        })?;
     Ok(PreparedRack {
         processors: start..destination.len(),
         algorithmic_latency_frames,
@@ -2716,21 +3176,17 @@ fn prepare_rack(
     })
 }
 
-fn accumulate_sequential_tail(
+pub(crate) fn accumulate_sequential_tail(
     accumulated: AudioProcessorTail,
     next: AudioProcessorTail,
-) -> Result<AudioProcessorTail, AudioCompileError> {
+) -> Option<AudioProcessorTail> {
     match (accumulated, next) {
         (AudioProcessorTail::Infinite, _) | (_, AudioProcessorTail::Infinite) => {
-            Ok(AudioProcessorTail::Infinite)
+            Some(AudioProcessorTail::Infinite)
         }
-        (AudioProcessorTail::None, tail) | (tail, AudioProcessorTail::None) => Ok(tail),
+        (AudioProcessorTail::None, tail) | (tail, AudioProcessorTail::None) => Some(tail),
         (AudioProcessorTail::Finite(left), AudioProcessorTail::Finite(right)) => {
-            left.checked_add(right).map(AudioProcessorTail::Finite).ok_or_else(|| {
-                AudioCompileError::InvalidPreparedGraph(
-                    "processor rack tail extent overflowed".to_owned(),
-                )
-            })
+            left.checked_add(right).map(AudioProcessorTail::Finite)
         }
     }
 }
@@ -2872,6 +3328,7 @@ mod prospective_prepared_plan_parity_tests {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: "owned-shape-metadata-control".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             },
             parameters: BTreeMap::from([
@@ -2973,7 +3430,7 @@ mod prospective_prepared_plan_parity_tests {
         let transition_range = TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE)
             .expect("fixture transition range");
         let program = CompiledAudioProgram {
-            musical_time_reference: None,
+            musical_timeline: None,
             output_id: output,
             transitions: vec![
                 CompiledTransition {
@@ -3033,6 +3490,7 @@ mod prospective_prepared_plan_parity_tests {
                 gain_db: 0.0,
                 gain_automation: Some(curve(ROUTE_GAIN_DB_PARAMETER_ID, 3)),
             }],
+            note_routes: Vec::new(),
             note_lanes: Vec::new(),
         };
         Fixture {
@@ -3136,6 +3594,35 @@ mod prospective_prepared_plan_parity_tests {
             },
         )
         .expect("actual schedule preparation, metadata only")
+    }
+
+    #[test]
+    fn restart_plan_checks_admitted_scratch_before_session_allocation() {
+        let fixture = fixture();
+        let plan = prepare(&fixture, None, &Arc::new(Calls::default()));
+        let index = plan
+            .schedule
+            .processors
+            .iter()
+            .position(|row| row.occurrence.instance_id == fixture.auxiliary_processor_id)
+            .expect("selected processor");
+        let selected = &plan.schedule.processors[index].factory;
+        let scratch = selected.contract().session_scratch_bytes();
+        let matches = |before: &PreparedProcessorFactoryBinding,
+                       after: &PreparedProcessorFactoryBinding| {
+            assert!(std::ptr::eq(before, selected) && std::ptr::eq(after, selected));
+            Some(scratch)
+        };
+        plan.validate_native_reprepare_plan(&plan, index, Some(&matches), None)
+            .expect("only the selected processor needs a port transition check");
+        let wrong_extent = |_: &PreparedProcessorFactoryBinding,
+                            _: &PreparedProcessorFactoryBinding| {
+            scratch.checked_add(1)
+        };
+        assert!(matches!(
+            plan.validate_native_reprepare_plan(&plan, index, Some(&wrong_extent), None),
+            Err(AudioCompileError::InvalidPreparedGraph(_))
+        ));
     }
 
     #[test]

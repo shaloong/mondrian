@@ -23,7 +23,10 @@ struct StateEntryRecord {
     index: usize,
     lease: crate::AudioNativeProcessorOwnerLease,
     old_object: crate::NativeAudioObjectObservation,
-    source: Option<crate::NativeAudioAuthorStateEntrySource>,
+    source: Option<(
+        crate::NativeAudioAuthorStateEntrySource,
+        crate::NativeConfigurationFormat,
+    )>,
     preparation: Option<crate::NativeAudioAuthorStateEntryReceipt>,
     binding: Option<crate::NativeAudioObjectBindReceipt>,
     address: crate::AudioNativeProcessorAddress,
@@ -226,7 +229,7 @@ impl PreparedProcessorHost {
             if observed.object != Some(object) {
                 return Err(AudioNativeOwnerError::OwnerUnavailable.into());
             }
-            if observed.pending_reprepare.is_some() || observed.editor_cleanup.is_some() {
+            if observed.editor_cleanup.is_some() {
                 return Err(pending(lease, Reason::PendingCallbacks));
             }
             let author = observed
@@ -237,7 +240,50 @@ impl PreparedProcessorHost {
                 .source
                 .validate()
                 .map_err(|reason| pending(lease, Reason::DeliveryRefused(reason)))?;
-            if !author.source.closed_empty() {
+            let affected =
+                context.affected && canonical_peer(instance.occurrence, context.proposal);
+            let format = if affected {
+                let canonical =
+                    crate::schedule::processor(context.next_plan.program(), instance.occurrence)
+                        .map_err(|_| AudioNativeOwnerError::OwnerUnavailable)?;
+                let format = match &canonical.definition {
+                    mondrian_timeline::audio::AudioProcessorDefinitionRef::Vst3 { .. } => {
+                        crate::NativeConfigurationFormat::Vst3ComponentAndController
+                    }
+                    mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap { .. } => {
+                        crate::NativeConfigurationFormat::ClapState
+                    }
+                    _ => return Err(pending(lease, Reason::UnsupportedSource)),
+                };
+                if canonical.opaque_state.as_deref()
+                    != context.proposal.state().map(|bytes| bytes.as_ref())
+                {
+                    return Err(AudioNativeOwnerError::OwnerUnavailable.into());
+                }
+                Some(format)
+            } else {
+                None
+            };
+            // CLAP retains the selected callback prefix in its original source until
+            // acknowledgement. A complete terminal prefix can enter preparation,
+            // but any newer callback, open edit or pending flush still holds it.
+            // The concrete worker independently checks the exact retained prefix.
+            let selected_clap =
+                selected && format == Some(crate::NativeConfigurationFormat::ClapState);
+            if observed.pending_reprepare.is_some()
+                && !(selected_clap
+                    && matches!(observed.pending_reprepare, Some(crate::NativeObservedRequest::Cohort(cohort))
+                    if cohort.request == mondrian_core::NativeAudioReprepareRequest::ClapRestart && !cohort.exhausted()))
+            {
+                return Err(pending(lease, Reason::PendingCallbacks));
+            }
+            let selected_clap_prefix = selected_clap
+                && context.proposal.terminal()
+                && author.source.revision() == context.proposal.revision()
+                && author.source.boundaries_closed()
+                && author.source.pending_dsp_feedback_values() == 0
+                && !author.source.parameter_flush_pending();
+            if !author.source.closed_empty() && !selected_clap_prefix {
                 return Err(pending(lease, Reason::PendingCallbacks));
             }
             match &author.delivery {
@@ -256,24 +302,8 @@ impl PreparedProcessorHost {
                 crate::NativeAudioAuthorDeliveryState::Preserved if !selected => {}
                 _ => return Err(pending(lease, Reason::OutstandingDelivery)),
             }
-            let affected =
-                context.affected && canonical_peer(instance.occurrence, context.proposal);
-            let source = if affected {
-                let canonical =
-                    crate::schedule::processor(context.next_plan.program(), instance.occurrence)
-                        .map_err(|_| AudioNativeOwnerError::OwnerUnavailable)?;
-                if !matches!(
-                    &canonical.definition,
-                    mondrian_timeline::audio::AudioProcessorDefinitionRef::Vst3 { .. }
-                ) {
-                    return Err(pending(lease, Reason::UnsupportedSource));
-                }
-                if canonical.opaque_state.as_deref()
-                    != context.proposal.state().map(|bytes| bytes.as_ref())
-                {
-                    return Err(AudioNativeOwnerError::OwnerUnavailable.into());
-                }
-                Some(if selected {
+            let source = if let Some(format) = format {
+                let source = if selected {
                     crate::NativeAudioAuthorStateEntrySource::SelectedTerminal {
                         revision: NonZeroU64::new(context.proposal.revision())
                             .ok_or(AudioNativeOwnerError::OwnerUnavailable)?,
@@ -282,7 +312,8 @@ impl PreparedProcessorHost {
                     crate::NativeAudioAuthorStateEntrySource::CanonicalPeer {
                         revision: author.source.revision(),
                     }
-                })
+                };
+                Some((source, format))
             } else {
                 None
             };
@@ -327,7 +358,7 @@ impl PreparedProcessorHost {
                 binding: record.lease.binding(),
                 expected_object: record.old_object,
             };
-            let object = if let Some(source) = record.source {
+            let object = if let Some((source, format)) = record.source {
                 let bytes =
                     context.proposal.state().ok_or(AudioNativeOwnerError::OwnerUnavailable)?;
                 let outcome =
@@ -336,8 +367,7 @@ impl PreparedProcessorHost {
                             crate::NativeAudioAuthorStateEntryRequest {
                                 binding: prior,
                                 source,
-                                format:
-                                    crate::NativeConfigurationFormat::Vst3ComponentAndController,
+                                format,
                                 configuration: bytes.as_ref(),
                             },
                         )
@@ -346,6 +376,7 @@ impl PreparedProcessorHost {
                     crate::NativeAudioAuthorStateEntryOutcome::Prepared(receipt)
                         if receipt.source_binding() == prior
                             && receipt.source() == source
+                            && receipt.format() == format
                             && receipt.configuration_bytes() == bytes.len() =>
                     {
                         receipt
@@ -498,6 +529,9 @@ impl PreparedProcessorHost {
                 let instance = &mut self.instances[record.index];
                 instance.native_binding =
                     NativeHostedBinding::Installed { lease, object: binding.object() };
+                if let Some(receipt) = record.preparation {
+                    instance.observed_tail = Some(receipt.observed_tail());
+                }
                 if let Some(retained) = &mut instance.native_author_outstanding {
                     retained.install_state_entry(lease.editor_target(), record.preparation);
                 }

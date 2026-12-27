@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 
 namespace P = OFX::Host::Property;
@@ -41,8 +42,33 @@ void check(const OfxPropertySuiteV1& suite, OfxPropertySetHandle set,
            const char* name, Get get, GetN getN, T sentinel, T expected,
            int dimension, Hook* hook) {
   int reported = -1;
+  require(suite.propGetDimension(nullptr, name, &reported) == kOfxStatErrBadHandle &&
+          reported == -1, name, "null property-set handle keeps output");
+  require(suite.propGetDimension(set, nullptr, &reported) == kOfxStatErrUnknown &&
+          reported == -1, name, "null name keeps dimension output");
+  require(suite.propGetDimension(set, name, nullptr) == kOfxStatErrValue,
+          name, "dimension needs a return location");
+  require(suite.propReset(set, nullptr) == kOfxStatErrUnknown,
+          name, "null reset name");
   require(suite.propGetDimension(set,name,&reported)==kOfxStatOK && reported==dimension,
           name,"actual dimension");
+  T bad_name = sentinel;
+  require(get(set, nullptr, 0, &bad_name) == kOfxStatErrUnknown &&
+          bad_name == sentinel, name, "null scalar name keeps output");
+  const int before_null_output = hook ? hook->calls : 0;
+  if (dimension > 0) {
+    require(get(set, name, 0, nullptr) == kOfxStatErrValue,
+            name, "scalar needs a return location");
+    require(getN(set, name, 1, nullptr) == kOfxStatErrValue,
+            name, "positive count needs return storage");
+  }
+  require(getN(set, name, INT_MIN, nullptr) == kOfxStatErrBadIndex &&
+          getN(set, name, dimension + 1, nullptr) == kOfxStatErrBadIndex,
+          name, "invalid count precedes output access");
+  require(getN(set, name, 0, nullptr) == kOfxStatOK,
+          name, "empty array needs no storage");
+  require(!hook || hook->calls == before_null_output, name,
+          "empty or rejected output never reads values through hook");
   for (int index : {-1,dimension}) {
     T value = sentinel;
     const int calls = hook ? hook->calls : 0;
@@ -60,6 +86,8 @@ void check(const OfxPropertySuiteV1& suite, OfxPropertySetHandle set,
   }
   std::array<T,4> values{sentinel,sentinel,sentinel,sentinel};
   const auto before = values;
+  require(getN(set, nullptr, 1, values.data()) == kOfxStatErrUnknown &&
+          values == before, name, "null array name keeps output");
   require(getN(set,name,0,values.data())==kOfxStatOK && values==before,name,"empty read");
   for (int count=1; count<=dimension; ++count) {
     values.fill(sentinel);
@@ -84,10 +112,10 @@ int main() {
     Hook hook;
     P::Set owner, chained;
     // Host construction is the only writer; getters are called across the API.
-    owner.addProperty(new P::Int("int",dynamic?0:2,false,7));
-    owner.addProperty(new P::Double("double",dynamic?0:2,false,.5));
-    owner.addProperty(new P::String("string",dynamic?0:2,false,"hook"));
-    owner.addProperty(new P::Pointer("pointer",dynamic?0:2,false,nullptr));
+    owner.addProperty(std::make_unique<P::Int>("int",dynamic?0:2,false,7));
+    owner.addProperty(std::make_unique<P::Double>("double",dynamic?0:2,false,.5));
+    owner.addProperty(std::make_unique<P::String>("string",dynamic?0:2,false,"hook"));
+    owner.addProperty(std::make_unique<P::Pointer>("pointer",dynamic?0:2,false,nullptr));
     if (dynamic && dimension) {
       for (int i=0; i<2; ++i) {
         owner.setIntProperty("int",7,i); owner.setDoubleProperty("double",.5,i);
@@ -107,7 +135,7 @@ int main() {
   }
   {
     P::Set owner;
-    owner.addProperty(new P::Double("bounded", 0, false, 0));
+    owner.addProperty(std::make_unique<P::Double>("bounded", 0, false, 0));
     auto* bounded = owner.fetchProperty("bounded");
     bounded->setMaximumDimension(2);
     const double values[]{.25, .5, .75};

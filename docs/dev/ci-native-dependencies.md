@@ -23,6 +23,8 @@ on 8.x. This fixes the ABI major, not the complete native package identity;
 release runtime/license admission still applies. The existing Homebrew GPL build
 is not asserted to satisfy a different product distribution license profile.
 
+The macOS test job sets `CARGO_PROFILE_TEST_STRIP=none`. This keeps Rust proc-macros loadable when Apple dyld rejects a misaligned LINKEDIT string pool after stripping.
+
 Media uses `AV_PROFILE_*`, present in the minimum supported FFmpeg 6.1 headers,
 for ProRes/DNxHR probe mapping. Removed `FF_PROFILE_*` compatibility aliases are
 not part of the supported build contract. The profile mapping regression covers

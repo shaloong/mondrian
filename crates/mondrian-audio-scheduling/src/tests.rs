@@ -14,6 +14,7 @@ struct State {
     register_error: Option<u32>,
     priority_error: Option<u32>,
     revert_errors: std::collections::VecDeque<u32>,
+    inherited_policy_error: bool,
 }
 
 #[derive(Clone)]
@@ -26,27 +27,45 @@ impl Mock {
             register_error: None,
             priority_error: None,
             revert_errors: Default::default(),
+            inherited_policy_error: false,
         })))
     }
 }
 impl Backend for Mock {
+    type Registration = usize;
     fn current_thread(&self) -> Result<u32, AudioThreadSchedulingError> {
         Ok(self.0.borrow().current)
     }
-    fn register(&self, task: RealtimeAudioTask) -> Result<(usize, u32), u32> {
+    fn register(&self, task: RealtimeAudioTask) -> Result<usize, u32> {
         let mut state = self.0.borrow_mut();
         state.calls.push(Call::Register(task));
-        state.register_error.map_or(Ok((73, 5)), Err)
+        state.register_error.map_or(Ok(73), Err)
     }
-    fn priority(&self, handle: usize, value: i32) -> Result<(), u32> {
+    fn priority(&self, handle: usize, value: i32) -> Result<NativeAudioThreadScheduling, u32> {
         let mut state = self.0.borrow_mut();
         state.calls.push(Call::Priority(handle, value));
-        state.priority_error.map_or(Ok(()), Err)
+        state.priority_error.map_or(
+            Ok(NativeAudioThreadScheduling::WindowsMmcss {
+                task_index: 5,
+                relative_priority: value,
+            }),
+            Err,
+        )
     }
-    fn revert(&self, handle: usize) -> Result<(), u32> {
+    fn revert(&self, handle: usize) -> Result<(), AudioThreadSchedulingError> {
         let mut state = self.0.borrow_mut();
         state.calls.push(Call::Revert(handle));
-        state.revert_errors.pop_front().map_or(Ok(()), Err)
+        if state.inherited_policy_error {
+            return Err(AudioThreadSchedulingError::InheritedPolicyChanged {
+                expected_policy: 17,
+                expected_priority: 23,
+                actual_policy: 19,
+                actual_priority: 29,
+            });
+        }
+        state.revert_errors.pop_front().map_or(Ok(()), |code| {
+            Err(AudioThreadSchedulingError::RestoreRefused { code })
+        })
     }
 }
 
@@ -63,7 +82,7 @@ fn scheduling_producer_native_calls_and_confirmed_exit_preserve_exact_entry() {
         let lease = Lease::enter(backend.clone(), RealtimeAudioThreadRole::PlaybackProducer)
             .expect("admit");
         assert_eq!(lease.evidence.native_thread_id(), 37);
-        assert_eq!(lease.evidence.task_index(), 5);
+        assert_eq!(lease.evidence.task_index(), Some(5));
         assert_eq!(
             backend.0.borrow().calls,
             [
@@ -245,7 +264,7 @@ fn scheduling_actual_windows_dedicated_thread_entry_exit_and_reentry() {
             windows_sys::Win32::System::Threading::GetCurrentThreadId()
         });
         assert_eq!(entry.task(), RealtimeAudioTask::ProAudio);
-        assert_eq!(entry.relative_priority(), 1);
+        assert_eq!(entry.relative_priority(), Some(1));
         assert_eq!(lease.finish().expect("actual revert").registration(), entry);
         RealtimeAudioThreadLease::enter(RealtimeAudioThreadRole::PlaybackProducer)
             .expect("actual reentry")
@@ -254,11 +273,90 @@ fn scheduling_actual_windows_dedicated_thread_entry_exit_and_reentry() {
     });
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 #[test]
 fn scheduling_unsupported_platform_has_no_ordinary_realtime_success() {
     assert!(matches!(
         RealtimeAudioThreadLease::enter(RealtimeAudioThreadRole::NativeDsp),
         Err(AudioThreadSchedulingError::UnsupportedPlatform)
     ));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn scheduling_actual_posix_scope_keeps_inherited_policy_and_never_claims_mmcss() {
+    fresh(|| {
+        let original = PosixScheduling::observe().expect("actual inherited POSIX policy");
+        for role in [
+            RealtimeAudioThreadRole::NativeDsp,
+            RealtimeAudioThreadRole::PlaybackProducer,
+        ] {
+            let lease = RealtimeAudioThreadLease::enter(role).expect("native POSIX scope");
+            let entry = lease.evidence();
+            assert_eq!(entry.role(), role);
+            assert_eq!(
+                entry.native_thread_id(),
+                NativeBackend.current_thread().unwrap()
+            );
+            assert_ne!(entry.native_thread_id(), 0);
+            assert_eq!(entry.task_index(), None);
+            assert_eq!(entry.relative_priority(), None);
+            assert_eq!(
+                entry.scheduling(),
+                NativeAudioThreadScheduling::PosixInherited {
+                    policy: original.policy,
+                    priority: original.priority,
+                }
+            );
+            assert!(matches!(
+                RealtimeAudioThreadLease::enter(role),
+                Err(AudioThreadSchedulingError::RoleAlreadyActive)
+            ));
+            assert_eq!(
+                lease.finish().expect("confirm inherited policy").registration(),
+                entry
+            );
+            assert!(PosixScheduling::observe().is_ok_and(|actual| actual == original));
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn inherited_policy_confirmation_refuses_each_changed_native_field() {
+    let expected = PosixScheduling { policy: 17, priority: 23 };
+    assert!(expected.confirm(expected).is_ok());
+    for actual in [
+        PosixScheduling { policy: 19, priority: 23 },
+        PosixScheduling { policy: 17, priority: 29 },
+        PosixScheduling { policy: 19, priority: 29 },
+    ] {
+        assert_eq!(
+            expected.confirm(actual),
+            Err(AudioThreadSchedulingError::InheritedPolicyChanged {
+                expected_policy: expected.policy,
+                expected_priority: expected.priority,
+                actual_policy: actual.policy,
+                actual_priority: actual.priority,
+            })
+        );
+    }
+}
+
+#[test]
+fn inherited_policy_exit_failure_remains_sticky_after_drop_recheck() {
+    fresh(|| {
+        let backend = Mock::new();
+        let lease = Lease::enter(backend.clone(), RealtimeAudioThreadRole::NativeDsp).unwrap();
+        backend.0.borrow_mut().inherited_policy_error = true;
+        assert!(matches!(
+            lease.finish(),
+            Err(AudioThreadSchedulingError::InheritedPolicyChanged { .. })
+        ));
+        assert!(THREAD_ROLE.with(|state| state.get().restore_unconfirmed));
+        assert!(matches!(
+            Lease::enter(backend, RealtimeAudioThreadRole::NativeDsp),
+            Err(AudioThreadSchedulingError::PreviousRestoreUnconfirmed)
+        ));
+    });
 }

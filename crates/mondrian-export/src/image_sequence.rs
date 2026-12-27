@@ -8,10 +8,11 @@
 use crate::artifact_identity::sha256_file;
 use crate::frame_contract::ExportFrameContract;
 use crate::preset::{ExportAlphaMode, ImageSequenceFormat};
-use mondrian_core::{ColorSpace, ExecutionCancellationToken, Rational};
+use mondrian_core::{ColorSpace, ExecutionCancellationToken, Rational, SampleAspectRatio};
 use mondrian_media::FfmpegCommand as Command;
+use mondrian_renderer::TimelineCpuVisualExecutionLease;
 use serde::{Deserialize, Serialize};
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -23,8 +24,8 @@ pub(crate) const FRAME_FILE_DIGITS: usize = 8;
 pub(crate) enum ImageSequenceEncoderAdapter {
     /// One supervised FFmpeg image2 process consumes the rendered frame pipe.
     FfmpegImage2,
-    /// The Rust TIFF encoder consumes exact Float32 frames one at a time.
-    NativeTiffFloat,
+    /// Encode each rendered frame directly in the staging directory.
+    NativeFrame,
 }
 
 /// Complete execution contract for one still-image representation.
@@ -39,13 +40,19 @@ pub(crate) struct ImageSequenceEncodingContract {
 ///
 /// Alpha changes channel presence at the encoder, but never changes scalar
 /// precision or the renderer-side four-channel staging contract.
-pub(crate) const fn image_sequence_frame_contract(
+pub(crate) fn image_sequence_frame_contract(
     format: ImageSequenceFormat,
+    output_pixel_format: &str,
 ) -> ExportFrameContract {
     match format {
         ImageSequenceFormat::Png8 => ExportFrameContract::EncodedRgba8Unorm,
         ImageSequenceFormat::Png16 | ImageSequenceFormat::Dpx16 | ImageSequenceFormat::Tiff16 => {
             ExportFrameContract::EncodedRgba16Unorm
+        }
+        ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
+            if output_pixel_format == "gbrpf32le" =>
+        {
+            ExportFrameContract::FloatMasterRgb32
         }
         ImageSequenceFormat::OpenExrHalf
         | ImageSequenceFormat::OpenExrFloat
@@ -59,77 +66,32 @@ pub(crate) fn resolve_image_sequence_encoding(
     alpha_mode: ExportAlphaMode,
 ) -> Result<ImageSequenceEncodingContract, &'static str> {
     let alpha = alpha_mode == ExportAlphaMode::Preserve;
-    let contract = match format {
-        ImageSequenceFormat::Png8 => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: if alpha { "rgba" } else { "rgb24" },
-            adapter: ImageSequenceEncoderAdapter::FfmpegImage2,
-        },
-        ImageSequenceFormat::Png16 => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: if alpha { "rgba64be" } else { "rgb48be" },
-            adapter: ImageSequenceEncoderAdapter::FfmpegImage2,
-        },
-        ImageSequenceFormat::OpenExrHalf => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: if alpha { "gbrapf32le" } else { "gbrpf32le" },
-            adapter: ImageSequenceEncoderAdapter::FfmpegImage2,
-        },
-        ImageSequenceFormat::OpenExrFloat => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: if alpha { "gbrapf32le" } else { "gbrpf32le" },
-            adapter: ImageSequenceEncoderAdapter::FfmpegImage2,
-        },
-        ImageSequenceFormat::Dpx16 if !alpha => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: "rgb48be",
-            adapter: ImageSequenceEncoderAdapter::FfmpegImage2,
-        },
+    use ImageSequenceEncoderAdapter::{FfmpegImage2, NativeFrame};
+    let (output_pixel_format, adapter) = match format {
+        ImageSequenceFormat::Png8 => (if alpha { "rgba" } else { "rgb24" }, FfmpegImage2),
+        ImageSequenceFormat::Png16 => (if alpha { "rgba64be" } else { "rgb48be" }, FfmpegImage2),
+        ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat => {
+            (if alpha { "gbrapf32le" } else { "gbrpf32le" }, NativeFrame)
+        }
+        ImageSequenceFormat::Dpx16 if !alpha => ("rgb48be", FfmpegImage2),
         ImageSequenceFormat::Dpx16 => {
             return Err("DPX 16-bit master does not preserve alpha in this product contract");
         }
-        ImageSequenceFormat::Tiff16 => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: if alpha { "rgba64le" } else { "rgb48le" },
-            adapter: ImageSequenceEncoderAdapter::FfmpegImage2,
-        },
-        ImageSequenceFormat::TiffFloat => ImageSequenceEncodingContract {
-            frame: image_sequence_frame_contract(format),
-            output_pixel_format: if alpha {
+        ImageSequenceFormat::Tiff16 => (if alpha { "rgba64le" } else { "rgb48le" }, FfmpegImage2),
+        ImageSequenceFormat::TiffFloat => (
+            if alpha {
                 "rgbaf32-native"
             } else {
                 "rgbf32-native"
             },
-            adapter: ImageSequenceEncoderAdapter::NativeTiffFloat,
-        },
+            NativeFrame,
+        ),
     };
-    Ok(contract)
-}
-
-/// Validate representation-specific numeric limits before encoder admission.
-pub(crate) fn validate_image_sequence_frame_samples(
-    format: ImageSequenceFormat,
-    frame_contract: ExportFrameContract,
-    frame_bytes: &[u8],
-) -> Result<(), String> {
-    if format != ImageSequenceFormat::OpenExrHalf {
-        return Ok(());
-    }
-    let rgba = frame_contract
-        .to_rgba_f32(frame_bytes)
-        .map_err(|error| format!("cannot inspect OpenEXR Half source frame: {error}"))?;
-    let half_max = half::f16::MAX.to_f32();
-    if let Some((component_index, _)) = rgba
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(component_index, value)| component_index % 4 != 3 && value.abs() > half_max)
-    {
-        return Err(format!(
-            "OpenEXR Half RGB component {component_index} exceeds the finite Half range"
-        ));
-    }
-    Ok(())
+    Ok(ImageSequenceEncodingContract {
+        frame: image_sequence_frame_contract(format, output_pixel_format),
+        output_pixel_format,
+        adapter,
+    })
 }
 
 /// Immutable expectations for one complete image-sequence deliverable.
@@ -140,6 +102,7 @@ pub(crate) struct ImageSequenceValidationContract {
     pub width: u32,
     pub height: u32,
     pub frame_rate: Rational,
+    pub sample_aspect_ratio: SampleAspectRatio,
     pub color_space: ColorSpace,
     pub alpha_mode: ExportAlphaMode,
 }
@@ -192,20 +155,18 @@ pub(crate) fn ffmpeg_frame_pattern(directory: &Path, format: ImageSequenceFormat
     ))
 }
 
-/// OpenEXR stores associated RGB; renderer staging remains straight alpha.
-/// Explicit conversion makes FFmpeg 6/7 and 8 produce the same file samples.
-pub(crate) fn image_sequence_alpha_filter(
+/// Alpha-bearing OpenEXR uses associated RGB from staging through publication.
+pub(crate) fn image_sequence_uses_associated_alpha(
     format: ImageSequenceFormat,
-    pixel_format: &str,
-) -> Option<&'static str> {
-    (matches!(
+    frame: ExportFrameContract,
+) -> bool {
+    matches!(
         format,
         ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
-    ) && pixel_format == "gbrapf32le")
-        .then_some("format=gbrapf32le,premultiply=inplace=1")
+    ) && frame == ExportFrameContract::FloatMasterRgba32
 }
 
-/// Add only the format-owned FFmpeg encoder options.
+/// Configure the FFmpeg encoder for an image sequence it owns.
 pub(crate) fn apply_ffmpeg_image_encoder_args(
     command: &mut Command,
     format: ImageSequenceFormat,
@@ -215,23 +176,8 @@ pub(crate) fn apply_ffmpeg_image_encoder_args(
         ImageSequenceFormat::Png8 | ImageSequenceFormat::Png16 => {
             command.arg("-c:v").arg("png").arg("-compression_level").arg("6");
         }
-        ImageSequenceFormat::OpenExrHalf => {
-            command
-                .arg("-c:v")
-                .arg("exr")
-                .arg("-compression")
-                .arg("zip16")
-                .arg("-format")
-                .arg("half");
-        }
-        ImageSequenceFormat::OpenExrFloat => {
-            command
-                .arg("-c:v")
-                .arg("exr")
-                .arg("-compression")
-                .arg("zip16")
-                .arg("-format")
-                .arg("float");
+        ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat => {
+            return Err("OpenEXR is owned by the native image encoder Adapter");
         }
         ImageSequenceFormat::Dpx16 => {
             command.arg("-c:v").arg("dpx");
@@ -245,6 +191,275 @@ pub(crate) fn apply_ffmpeg_image_encoder_args(
     }
     command.arg("-pix_fmt").arg(output_pixel_format);
     Ok(())
+}
+
+/// Encode exactly one already-prepared image at a new staged frame path.
+/// The owning attempt discards the staging tree if an issued write fails.
+pub(crate) fn write_native_image_sequence_frame(
+    path: &Path,
+    contract: ImageSequenceValidationContract,
+    frame_contract: ExportFrameContract,
+    frame_bytes: &[u8],
+    cancel: &ExecutionCancellationToken,
+    cpu: &TimelineCpuVisualExecutionLease,
+) -> Result<(), String> {
+    match contract.format {
+        ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat => {
+            write_native_exr_frame(path, contract, frame_contract, frame_bytes, cancel, cpu)
+        }
+        ImageSequenceFormat::TiffFloat => write_native_tiff_float_frame(
+            path,
+            contract.width,
+            contract.height,
+            contract.alpha_mode,
+            frame_contract,
+            frame_bytes,
+        ),
+        _ => Err("FFmpeg image format entered the native frame encoder".to_owned()),
+    }
+}
+
+fn exr_chromaticities(
+    color_space: ColorSpace,
+) -> Result<exr::meta::attribute::Chromaticities, String> {
+    use exr::{math::Vec2, meta::attribute::Chromaticities};
+
+    let [red, green, blue, white] = color_space
+        .scene_linear_chromaticities()
+        .ok_or_else(|| format!("no OpenEXR chromaticities available for {color_space:?}"))?
+        .xy()
+        .map(|[x, y]| Vec2(x, y));
+    Ok(Chromaticities { red, green, blue, white })
+}
+
+fn exr_frame_rate(frame_rate: Rational) -> Result<exr::meta::attribute::Rational, String> {
+    if frame_rate.num <= 0 || frame_rate.den <= 0 {
+        return Err("OpenEXR frame rate must be positive".to_owned());
+    }
+    let rate = frame_rate.reduce();
+    let num = i32::try_from(rate.num).map_err(|_| "OpenEXR frame-rate numerator exceeds i32")?;
+    let den = u32::try_from(rate.den).map_err(|_| "OpenEXR frame-rate denominator exceeds u32")?;
+    Ok((num, den))
+}
+
+/// A scanline source backed by the Export job's already packed Float32 plane.
+#[derive(Clone, Copy)]
+struct ExrFloatPlane<'a> {
+    width: usize,
+    little_endian_samples: &'a [[u8; 4]],
+}
+
+impl<'writer> exr::image::write::samples::WritableSamples<'writer> for ExrFloatPlane<'_> {
+    fn sample_type(&self) -> exr::meta::attribute::SampleType {
+        exr::meta::attribute::SampleType::F32
+    }
+
+    fn infer_level_modes(&self) -> (exr::meta::attribute::LevelMode, exr::math::RoundingMode) {
+        (
+            exr::meta::attribute::LevelMode::Singular,
+            exr::math::RoundingMode::Down,
+        )
+    }
+
+    type Writer = Self;
+
+    fn create_samples_writer(&'writer self, _: &exr::meta::header::Header) -> Self {
+        *self
+    }
+}
+
+impl exr::image::write::samples::SamplesWriter for ExrFloatPlane<'_> {
+    fn extract_line(&self, line: exr::block::lines::LineRefMut<'_>) {
+        let start = line.location.position.y() * self.width + line.location.position.x();
+        let source = &self.little_endian_samples[start..start + line.location.sample_count];
+        let (destination, remainder) = line.value.as_chunks_mut::<4>();
+        debug_assert!(remainder.is_empty());
+        // The EXR writer takes native-endian samples before compression.
+        #[cfg(target_endian = "little")]
+        destination.copy_from_slice(source);
+        #[cfg(target_endian = "big")]
+        for (destination, source) in destination.iter_mut().zip(source) {
+            *destination = u32::from_le_bytes(*source).to_ne_bytes();
+        }
+    }
+}
+
+fn write_native_exr_frame(
+    path: &Path,
+    contract: ImageSequenceValidationContract,
+    frame_contract: ExportFrameContract,
+    frame_bytes: &[u8],
+    cancel: &ExecutionCancellationToken,
+    cpu: &TimelineCpuVisualExecutionLease,
+) -> Result<(), String> {
+    use exr::meta::header::ImageAttributes;
+    use exr::prelude::{
+        AnyChannel, AnyChannels, ChannelDescription, Encoding, Image, IntegerBounds, Layer,
+        LayerAttributes, SampleType, SpecificChannels, Vec2,
+    };
+
+    let size = Vec2(contract.width as usize, contract.height as usize);
+    let pixels = size
+        .width()
+        .checked_mul(size.height())
+        .filter(|&count| count != 0)
+        .ok_or_else(|| "invalid OpenEXR frame dimensions".to_owned())?;
+    let preserve_alpha = contract.alpha_mode == ExportAlphaMode::Preserve;
+    let expected_frame = if preserve_alpha {
+        ExportFrameContract::FloatMasterRgba32
+    } else {
+        ExportFrameContract::FloatMasterRgb32
+    };
+    let (samples, remainder) = frame_bytes.as_chunks::<4>();
+    if frame_contract != expected_frame
+        || !remainder.is_empty()
+        || pixels.checked_mul(if preserve_alpha { 4 } else { 3 }) != Some(samples.len())
+    {
+        return Err("OpenEXR frame does not match its planar Float32 contract".to_owned());
+    }
+
+    let sample_type = if contract.format == ImageSequenceFormat::OpenExrHalf {
+        let half_max = half::f16::MAX.to_f32();
+        if samples[..3 * pixels]
+            .iter()
+            .any(|&sample| !(-half_max..=half_max).contains(&f32::from_le_bytes(sample)))
+        {
+            return Err("OpenEXR RGB contains a sample outside the finite Half range".to_owned());
+        }
+        SampleType::F16
+    } else {
+        SampleType::F32
+    };
+    let mut image = ImageAttributes::new(IntegerBounds::from_dimensions(size));
+    image.chromaticities = Some(exr_chromaticities(contract.color_space)?);
+    image.pixel_aspect = contract.sample_aspect_ratio.to_f64() as f32;
+    let layer = LayerAttributes {
+        frames_per_second: Some(exr_frame_rate(contract.frame_rate)?),
+        ..LayerAttributes::default()
+    };
+
+    let mut file = BufWriter::new(CancellableExrFile {
+        file: std::fs::File::create_new(path)
+            .map_err(|error| format!("cannot create OpenEXR frame {}: {error}", path.display()))?,
+        cancel,
+    });
+    let encoding = Encoding::SMALL_LOSSLESS;
+    let result = if sample_type == SampleType::F32 {
+        // FloatMaster already owns G, B, R, and optional A planes. Deliver
+        // their scanlines directly in EXR's alphabetical channel order.
+        let channel = |name, plane| {
+            AnyChannel::new(
+                name,
+                ExrFloatPlane {
+                    width: size.width(),
+                    little_endian_samples: &samples[plane * pixels..(plane + 1) * pixels],
+                },
+            )
+        };
+        let mut channels = AnyChannels {
+            list: [channel("B", 1), channel("G", 0), channel("R", 2)].into_iter().collect(),
+        };
+        if preserve_alpha {
+            channels.list.insert(0, channel("A", 3));
+        }
+        let image = Image::new(image, Layer::new(size, layer, encoding, channels));
+        write_exr_blocks(&image, &mut file, pixels, cancel, cpu)
+    } else {
+        let make_channel = |name| ChannelDescription::named(name, SampleType::F16);
+        let rgb = SpecificChannels::build()
+            .with_channel_details::<f32>(make_channel("R"))
+            .with_channel_details::<f32>(make_channel("G"))
+            .with_channel_details::<f32>(make_channel("B"));
+        let get_rgb = |index| {
+            (
+                f32::from_le_bytes(samples[2 * pixels + index]),
+                f32::from_le_bytes(samples[index]),
+                f32::from_le_bytes(samples[pixels + index]),
+            )
+        };
+        if preserve_alpha {
+            let channels =
+                rgb.with_channel_details::<f32>(make_channel("A")).with_pixel_fn(|Vec2(x, y)| {
+                    let index = y * size.width() + x;
+                    let (r, g, b) = get_rgb(index);
+                    (r, g, b, f32::from_le_bytes(samples[3 * pixels + index]))
+                });
+            let image = Image::new(image, Layer::new(size, layer, encoding, channels));
+            write_exr_blocks(&image, &mut file, pixels, cancel, cpu)
+        } else {
+            let channels = rgb.with_pixel_fn(|Vec2(x, y)| get_rgb(y * size.width() + x));
+            let image = Image::new(image, Layer::new(size, layer, encoding, channels));
+            write_exr_blocks(&image, &mut file, pixels, cancel, cpu)
+        }
+    };
+    result.map_err(|error| format!("cannot encode OpenEXR frame {}: {error}", path.display()))?;
+    file.flush()
+        .map_err(|error| format!("cannot finish OpenEXR frame {}: {error}", path.display()))
+}
+
+fn write_exr_blocks<'image, L: exr::image::write::layers::WritableLayers<'image>>(
+    image: &'image exr::image::Image<L>,
+    file: &mut (impl Write + Seek),
+    pixels: usize,
+    cancel: &ExecutionCancellationToken,
+    cpu: &TimelineCpuVisualExecutionLease,
+) -> exr::error::UnitResult {
+    use exr::block::{self, writer::ChunksWriter, UncompressedBlock};
+    use exr::image::write::layers::LayersWriter;
+
+    let headers = image.layer_data.infer_headers(&image.attributes);
+    let layers = image.layer_data.create_writer(&headers);
+    block::write(file, headers, true, |meta, writer| {
+        let headers = &meta.headers;
+        cpu.try_for_each_ordered(
+            pixels,
+            block::enumerate_ordered_header_block_indices(headers),
+            |(slot, index)| {
+                if cancel.is_canceled() {
+                    return Err(io::Error::other("OpenEXR encoding canceled").into());
+                }
+                let data = layers.extract_uncompressed_block(headers, index);
+                UncompressedBlock { index, data }
+                    .compress_to_chunk(headers)
+                    .map(|chunk| (slot, chunk))
+            },
+            |(slot, chunk)| writer.write_chunk(slot, chunk),
+        )
+    })
+}
+
+/// Abort the synchronous per-frame writer at the next compressed block write.
+struct CancellableExrFile<'a> {
+    file: std::fs::File,
+    cancel: &'a ExecutionCancellationToken,
+}
+
+impl CancellableExrFile<'_> {
+    fn check_cancel(&self) -> io::Result<()> {
+        if self.cancel.is_canceled() {
+            return Err(io::Error::other("OpenEXR encoding canceled"));
+        }
+        Ok(())
+    }
+}
+
+impl Write for CancellableExrFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check_cancel()?;
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check_cancel()?;
+        self.file.flush()
+    }
+}
+
+impl Seek for CancellableExrFile<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.check_cancel()?;
+        self.file.seek(pos)
+    }
 }
 
 /// Encode one exact Float32 TIFF frame without an integer or RGBA8 seam.
@@ -262,7 +477,7 @@ pub(crate) fn write_native_tiff_float_frame(
     let rgba = frame_contract
         .to_rgba_f32(frame_bytes)
         .map_err(|error| format!("cannot unpack TIFF Float32 frame: {error}"))?;
-    let file = std::fs::File::create(path).map_err(|error| {
+    let file = std::fs::File::create_new(path).map_err(|error| {
         format!(
             "cannot create TIFF Float32 frame {}: {error}",
             path.display()
@@ -300,6 +515,7 @@ pub(crate) fn validate_and_write_manifest(
     directory: &Path,
     contract: ImageSequenceValidationContract,
     cancel: &ExecutionCancellationToken,
+    cpu: &TimelineCpuVisualExecutionLease,
 ) -> Result<(), String> {
     let expected_count = usize::try_from(contract.frame_count)
         .map_err(|_| "image-sequence frame count exceeds addressable memory".to_owned())?;
@@ -329,7 +545,7 @@ pub(crate) fn validate_and_write_manifest(
                 "image-sequence object is not a regular file: {file_name}"
             ));
         }
-        validate_frame_decode(&path, contract)?;
+        validate_frame_decode(&path, contract, cancel, cpu)?;
         frames.push(ImageSequenceFrameManifest {
             index,
             file_name,
@@ -353,10 +569,7 @@ pub(crate) fn validate_and_write_manifest(
         alpha_mode: contract.alpha_mode,
         alpha_association: if contract.alpha_mode != ExportAlphaMode::Preserve {
             "opaque"
-        } else if matches!(
-            contract.format,
-            ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
-        ) {
+        } else if image_sequence_uses_associated_alpha(contract.format, encoding.frame) {
             "premultiplied"
         } else {
             "straight"
@@ -374,6 +587,8 @@ pub(crate) fn validate_and_write_manifest(
 fn validate_frame_decode(
     path: &Path,
     contract: ImageSequenceValidationContract,
+    cancel: &ExecutionCancellationToken,
+    cpu: &TimelineCpuVisualExecutionLease,
 ) -> Result<(), String> {
     if contract.format == ImageSequenceFormat::Dpx16 {
         return validate_dpx16_frame(path, contract);
@@ -382,10 +597,7 @@ fn validate_frame_decode(
         contract.format,
         ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
     ) {
-        validate_exr_channel_storage(path, contract)?;
-        exr::prelude::read_all_flat_layers_from_file(path)
-            .map_err(|error| format!("cannot decode OpenEXR frame {}: {error}", path.display()))?;
-        return Ok(());
+        return validate_native_exr_frame(path, contract, cancel, cpu);
     }
     if matches!(
         contract.format,
@@ -517,27 +729,102 @@ fn validate_tiff_frame(
     Ok(())
 }
 
+fn validate_native_exr_frame(
+    path: &Path,
+    contract: ImageSequenceValidationContract,
+    cancel: &ExecutionCancellationToken,
+    cpu: &TimelineCpuVisualExecutionLease,
+) -> Result<(), String> {
+    use exr::block::{self, reader::ChunksReader};
+
+    let decode_error = |error| format!("cannot decode OpenEXR frame {}: {error}", path.display());
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open OpenEXR frame {}: {error}", path.display()))?;
+    let reader = block::read(BufReader::new(file), true).map_err(decode_error)?;
+    validate_exr_channel_storage(path, contract, reader.headers())?;
+    // Read chunks in file order and decode at most one per admitted worker.
+    // Only the validated block index survives decompression.
+    let remaining: std::collections::HashSet<_> =
+        block::enumerate_ordered_header_block_indices(reader.headers())
+            .map(|(_, index)| index)
+            .collect();
+    let remaining = parking_lot::Mutex::new(remaining);
+    let mut chunks = reader.filter_chunks(true, |_, _, _| true).map_err(decode_error)?;
+    let metadata = chunks.meta_data().clone();
+    let chunks = std::iter::from_fn(|| {
+        if cancel.is_canceled() {
+            return None;
+        }
+        chunks.next()
+    });
+    let pixels = (contract.width as usize).saturating_mul(contract.height as usize);
+    // Only coverage matters here. A slow ZIP block need not hold up the
+    // next reads. Never hold the coverage lock during I/O or decompression.
+    cpu.try_for_each_unordered(pixels, chunks, |chunk| {
+        if cancel.is_canceled() {
+            return Err("image-sequence validation cancelled".to_owned());
+        }
+        let index = block::UncompressedBlock::decompress_chunk(
+            chunk.map_err(decode_error)?,
+            &metadata,
+            true,
+        )
+        .map_err(decode_error)?
+        .index;
+        if !remaining.lock().remove(&index) {
+            return Err(format!(
+                "unexpected OpenEXR pixel block: {}",
+                path.display()
+            ));
+        }
+        Ok(())
+    })?;
+    if cancel.is_canceled() {
+        return Err("image-sequence validation cancelled".to_owned());
+    }
+    if !remaining.into_inner().is_empty() {
+        return Err(format!(
+            "OpenEXR frame is missing pixel blocks: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn validate_exr_channel_storage(
     path: &Path,
     contract: ImageSequenceValidationContract,
+    headers: &[exr::meta::header::Header],
 ) -> Result<(), String> {
-    use exr::prelude::{MetaData, SampleType};
+    use exr::prelude::SampleType;
 
-    let metadata = MetaData::read_from_file(path, true)
-        .map_err(|error| format!("cannot read OpenEXR metadata {}: {error}", path.display()))?;
-    if metadata.headers.len() != 1 {
+    let [header] = headers else {
         return Err(format!(
             "OpenEXR master must contain exactly one layer: {}",
             path.display()
         ));
-    }
-    let header = &metadata.headers[0];
+    };
     if header.layer_size.width() != contract.width as usize
         || header.layer_size.height() != contract.height as usize
     {
         return Err(format!(
             "OpenEXR data window does not match export raster: {}",
             path.display()
+        ));
+    }
+    if header.shared_attributes.chromaticities != Some(exr_chromaticities(contract.color_space)?) {
+        return Err(format!(
+            "OpenEXR chromaticities do not match {:?}: {}",
+            contract.color_space,
+            path.display(),
+        ));
+    }
+    if header.shared_attributes.pixel_aspect != contract.sample_aspect_ratio.to_f64() as f32
+        || header.own_attributes.frames_per_second != Some(exr_frame_rate(contract.frame_rate)?)
+    {
+        return Err(format!(
+            "OpenEXR picture metadata does not match export sample aspect ratio or frame rate: {}",
+            path.display(),
         ));
     }
     let expected_sample = match contract.format {
@@ -650,8 +937,15 @@ fn validate_dpx16_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mondrian_renderer::{TimelineCompositeScratch, TimelineCpuExecutionPolicy};
     use std::io::Write;
     use std::process::Stdio;
+
+    fn cpu_execution(workers: usize) -> TimelineCpuVisualExecutionLease {
+        let mut scratch = TimelineCompositeScratch::default();
+        scratch.reconfigure_cpu_execution(TimelineCpuExecutionPolicy::new(workers, 1));
+        scratch.cpu_visual_execution_lease()
+    }
 
     fn contract(frame_count: u64) -> ImageSequenceValidationContract {
         ImageSequenceValidationContract {
@@ -660,8 +954,65 @@ mod tests {
             width: 4,
             height: 3,
             frame_rate: Rational::FPS_25,
+            sample_aspect_ratio: SampleAspectRatio::SQUARE,
             color_space: ColorSpace::Srgb,
             alpha_mode: ExportAlphaMode::Preserve,
+        }
+    }
+
+    #[test]
+    fn native_staged_frame_has_exactly_one_writer() {
+        let cpu = cpu_execution(1);
+        let cancel = ExecutionCancellationToken::new();
+        for format in [
+            ImageSequenceFormat::OpenExrHalf,
+            ImageSequenceFormat::OpenExrFloat,
+            ImageSequenceFormat::TiffFloat,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let contract = ImageSequenceValidationContract {
+                format,
+                color_space: ColorSpace::LinearRec709,
+                ..contract(1)
+            };
+            let frame = resolve_image_sequence_encoding(format, contract.alpha_mode).unwrap().frame;
+            let path = directory.path().join(frame_file_name(0, format));
+            let pixel_count = (contract.width * contract.height) as usize;
+            let pixels = [0.25, 0.75].map(|red| {
+                let rgba = [red, 0.0, 0.0, 1.0].repeat(pixel_count);
+                frame.pack_rgba_f32(&rgba).unwrap()
+            });
+            let start = std::sync::Barrier::new(2);
+            let encode = |bytes: &[u8]| {
+                start.wait();
+                write_native_image_sequence_frame(&path, contract, frame, bytes, &cancel, &cpu)
+            };
+            let winner = std::thread::scope(|scope| {
+                let first = scope.spawn(|| encode(&pixels[0]));
+                let second = encode(&pixels[1]);
+                match (first.join().unwrap(), second) {
+                    (Ok(()), Err(error)) if error.contains("cannot create") => 0,
+                    (Err(error), Ok(())) if error.contains("cannot create") => 1,
+                    outcomes => panic!("{format:?} expected one creator, got {outcomes:?}"),
+                }
+            });
+            validate_frame_decode(&path, contract, &cancel, &cpu).unwrap();
+
+            let control = tempfile::tempdir().unwrap();
+            let expected = control.path().join(frame_file_name(0, format));
+            write_native_image_sequence_frame(
+                &expected,
+                contract,
+                frame,
+                &pixels[winner],
+                &cancel,
+                &cpu,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                std::fs::read(&expected).unwrap()
+            );
         }
     }
 
@@ -678,6 +1029,7 @@ mod tests {
             directory.path(),
             contract(2),
             &ExecutionCancellationToken::new(),
+            &cpu_execution(1),
         )
         .expect("complete sequence should validate");
 
@@ -703,6 +1055,7 @@ mod tests {
             directory.path(),
             contract(1),
             &ExecutionCancellationToken::new(),
+            &cpu_execution(1),
         )
         .expect_err("extra objects must invalidate sequence completeness");
         assert!(error.contains("expected exactly 1 frames"));
@@ -722,6 +1075,7 @@ mod tests {
             directory.path(),
             contract(1),
             &ExecutionCancellationToken::new(),
+            &cpu_execution(1),
         )
         .expect_err("corrupt frame must fail independent decode");
         assert!(error.contains("not PNG") || error.contains("decode"));
@@ -730,6 +1084,7 @@ mod tests {
     fn assert_extended_float_samples_survive(
         path: &Path,
         format: ImageSequenceFormat,
+        alpha_mode: ExportAlphaMode,
         expected: [f32; 4],
     ) {
         let (actual_samples, tolerance) = match format {
@@ -750,7 +1105,16 @@ mod tests {
                         .unwrap_or_else(|| panic!("empty OpenEXR {name} channel"))
                 };
                 (
-                    [sample("R"), sample("G"), sample("B"), sample("A")],
+                    [
+                        sample("R"),
+                        sample("G"),
+                        sample("B"),
+                        if alpha_mode == ExportAlphaMode::Preserve {
+                            sample("A")
+                        } else {
+                            1.
+                        },
+                    ],
                     if format == ImageSequenceFormat::OpenExrHalf {
                         1.0e-3
                     } else {
@@ -772,10 +1136,11 @@ mod tests {
             _ => return,
         };
 
-        let expected = if matches!(
-            format,
-            ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
-        ) {
+        let expected = if alpha_mode == ExportAlphaMode::Preserve
+            && matches!(
+                format,
+                ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
+            ) {
             [
                 expected[0] * expected[3],
                 expected[1] * expected[3],
@@ -799,6 +1164,14 @@ mod tests {
             (ImageSequenceFormat::Png16, ExportAlphaMode::Preserve),
             (ImageSequenceFormat::OpenExrHalf, ExportAlphaMode::Preserve),
             (ImageSequenceFormat::OpenExrFloat, ExportAlphaMode::Preserve),
+            (
+                ImageSequenceFormat::OpenExrHalf,
+                ExportAlphaMode::FlattenBlack,
+            ),
+            (
+                ImageSequenceFormat::OpenExrFloat,
+                ExportAlphaMode::FlattenBlack,
+            ),
             (ImageSequenceFormat::Dpx16, ExportAlphaMode::FlattenBlack),
             (ImageSequenceFormat::Tiff16, ExportAlphaMode::Preserve),
             (ImageSequenceFormat::TiffFloat, ExportAlphaMode::Preserve),
@@ -809,11 +1182,50 @@ mod tests {
         ];
 
         for (format, alpha_mode) in cases {
+            let mut rgba = rgba;
+            if alpha_mode == ExportAlphaMode::FlattenBlack
+                && matches!(
+                    format,
+                    ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
+                )
+            {
+                rgba[1] = 0.2345679;
+                rgba[3] = 1.;
+            }
             let directory = tempfile::tempdir().expect("temporary image master directory");
             let path = directory.path().join(frame_file_name(0, format));
             let encoding = resolve_image_sequence_encoding(format, alpha_mode)
                 .expect("representation should resolve");
-            let bytes = encoding.frame.pack_rgba_f32(&rgba).expect("pack exact master frame");
+            let bytes = if image_sequence_uses_associated_alpha(format, encoding.frame) {
+                ExportFrameContract::pack_associated_gbra_f32(
+                    &rgba,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                )
+            } else {
+                encoding.frame.pack_rgba_f32(&rgba)
+            }
+            .expect("pack exact master frame");
+            let contract = ImageSequenceValidationContract {
+                format,
+                frame_count: 1,
+                width: 2,
+                height: 1,
+                frame_rate: Rational::new(24_000, 1_001),
+                sample_aspect_ratio: SampleAspectRatio::new(4, 3).unwrap(),
+                color_space: match (format, alpha_mode) {
+                    (ImageSequenceFormat::OpenExrHalf, ExportAlphaMode::Preserve) => {
+                        ColorSpace::AcesCg
+                    }
+                    (ImageSequenceFormat::OpenExrHalf, _) => ColorSpace::Aces2065_1,
+                    (ImageSequenceFormat::OpenExrFloat, ExportAlphaMode::Preserve) => {
+                        ColorSpace::LinearRec2020
+                    }
+                    (ImageSequenceFormat::OpenExrFloat, _) => ColorSpace::LinearP3D65,
+                    (ImageSequenceFormat::Png16, _) => ColorSpace::Srgb,
+                    _ => ColorSpace::LinearRec709,
+                },
+                alpha_mode,
+            };
             match encoding.adapter {
                 ImageSequenceEncoderAdapter::FfmpegImage2 => {
                     let mut command =
@@ -831,11 +1243,6 @@ mod tests {
                         .arg("2x1")
                         .arg("-i")
                         .arg("pipe:0");
-                    if let Some(filter) =
-                        image_sequence_alpha_filter(format, encoding.output_pixel_format)
-                    {
-                        command.args(["-vf", filter]);
-                    }
                     apply_ffmpeg_image_encoder_args(
                         &mut command,
                         format,
@@ -865,32 +1272,59 @@ mod tests {
                         String::from_utf8_lossy(&output.stderr)
                     );
                 }
-                ImageSequenceEncoderAdapter::NativeTiffFloat => {
-                    write_native_tiff_float_frame(&path, 2, 1, alpha_mode, encoding.frame, &bytes)
-                        .expect("native TIFF Float32 encoding");
+                ImageSequenceEncoderAdapter::NativeFrame => {
+                    write_native_image_sequence_frame(
+                        &path,
+                        contract,
+                        encoding.frame,
+                        &bytes,
+                        &ExecutionCancellationToken::new(),
+                        &cpu_execution(1),
+                    )
+                    .expect("native image encoding");
                 }
             }
 
             validate_frame_decode(
                 &path,
-                ImageSequenceValidationContract {
-                    format,
-                    frame_count: 1,
-                    width: 2,
-                    height: 1,
-                    frame_rate: Rational::FPS_25,
-                    color_space: if matches!(format, ImageSequenceFormat::Png16) {
-                        ColorSpace::Srgb
-                    } else {
-                        ColorSpace::LinearRec709
-                    },
-                    alpha_mode,
-                },
+                contract,
+                &ExecutionCancellationToken::new(),
+                &cpu_execution(1),
             )
             .unwrap_or_else(|error| panic!("{format:?} validation failed: {error}"));
+            if matches!(
+                format,
+                ImageSequenceFormat::OpenExrHalf | ImageSequenceFormat::OpenExrFloat
+            ) {
+                use exr::prelude::{MetaData, Vec2};
+                let metadata = MetaData::read_from_file(&path, true).unwrap();
+                let chromaticities = metadata.headers[0].shared_attributes.chromaticities.unwrap();
+                let (expected_primary, expected_white) = match contract.color_space {
+                    ColorSpace::AcesCg => (Vec2(0.713, 0.293), Vec2(0.32168, 0.33767)),
+                    ColorSpace::Aces2065_1 => (Vec2(0.7347, 0.2653), Vec2(0.32168, 0.33767)),
+                    ColorSpace::LinearRec2020 => (Vec2(0.708, 0.292), Vec2(0.3127, 0.3290)),
+                    ColorSpace::LinearP3D65 => (Vec2(0.680, 0.320), Vec2(0.3127, 0.3290)),
+                    _ => unreachable!("test declares a non-default EXR color space"),
+                };
+                assert_eq!(chromaticities.red, expected_primary);
+                assert_eq!(chromaticities.white, expected_white);
+                if contract.color_space == ColorSpace::Aces2065_1 {
+                    assert_eq!(chromaticities.blue, Vec2(0.0001, -0.077));
+                }
+                let wrong = ImageSequenceValidationContract {
+                    color_space: ColorSpace::LinearRec709,
+                    ..contract
+                };
+                assert!(
+                    validate_exr_channel_storage(&path, wrong, &metadata.headers)
+                        .unwrap_err()
+                        .contains("chromaticities")
+                );
+            }
             assert_extended_float_samples_survive(
                 &path,
                 format,
+                alpha_mode,
                 [rgba[0], rgba[1], rgba[2], rgba[3]],
             );
         }
@@ -908,6 +1342,139 @@ mod tests {
     }
 
     #[test]
+    fn float_exr_preserves_planar_samples_across_zip_blocks() {
+        use exr::{image::FlatSamples, prelude::read_all_flat_layers_from_file};
+
+        let width = 5;
+        // ZIP scanline blocks contain 16 rows. Exercise a partial final block.
+        let height = 33;
+        let pixel_count = width * height;
+        let serial = cpu_execution(1);
+        let parallel = cpu_execution(2);
+        for alpha_mode in [ExportAlphaMode::Preserve, ExportAlphaMode::FlattenBlack] {
+            let directory = tempfile::tempdir().unwrap();
+            let format = ImageSequenceFormat::OpenExrFloat;
+            let contract = ImageSequenceValidationContract {
+                format,
+                frame_count: 1,
+                width: width as u32,
+                height: height as u32,
+                frame_rate: Rational::new(25, 1),
+                sample_aspect_ratio: SampleAspectRatio::SQUARE,
+                color_space: ColorSpace::LinearRec709,
+                alpha_mode,
+            };
+            let frame = resolve_image_sequence_encoding(format, alpha_mode).unwrap().frame;
+            let names = if alpha_mode == ExportAlphaMode::Preserve {
+                &["G", "B", "R", "A"][..]
+            } else {
+                &["G", "B", "R"][..]
+            };
+            let value = |plane: usize, pixel: usize| {
+                if plane == 3 {
+                    (pixel % 9) as f32 / 8.0
+                } else {
+                    (pixel as f32 - 71.0) / 16.0 + plane as f32
+                }
+            };
+            let packed: Vec<_> = (0..names.len())
+                .flat_map(|plane| {
+                    (0..pixel_count).flat_map(move |pixel| value(plane, pixel).to_le_bytes())
+                })
+                .collect();
+            let path = directory.path().join(format!("source-{alpha_mode:?}.exr"));
+            let control = directory.path().join("serial.exr");
+            let cancel = ExecutionCancellationToken::new();
+            write_native_image_sequence_frame(&control, contract, frame, &packed, &cancel, &serial)
+                .unwrap();
+            write_native_image_sequence_frame(&path, contract, frame, &packed, &cancel, &parallel)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&control).unwrap(),
+                std::fs::read(&path).unwrap()
+            );
+            validate_native_exr_frame(&path, contract, &cancel, &parallel).unwrap();
+            let image = read_all_flat_layers_from_file(path).unwrap();
+            let [layer] = image.layer_data.as_slice() else {
+                panic!("expected one scanline image");
+            };
+            assert_eq!(layer.channel_data.list.len(), names.len());
+            for (plane, name) in names.iter().enumerate() {
+                let channel = layer
+                    .channel_data
+                    .list
+                    .iter()
+                    .find(|channel| channel.name.to_string() == *name)
+                    .unwrap();
+                let FlatSamples::F32(samples) = &channel.sample_data else {
+                    panic!("expected native Float32 {name} samples");
+                };
+                assert_eq!(samples.len(), pixel_count);
+                for (pixel, sample) in samples.iter().enumerate() {
+                    assert_eq!(
+                        sample.to_bits(),
+                        value(plane, pixel).to_bits(),
+                        "{name} sample {pixel}"
+                    );
+                }
+            }
+            cancel.cancel();
+            let error = write_native_image_sequence_frame(
+                &directory.path().join("canceled.exr"),
+                contract,
+                frame,
+                &packed,
+                &cancel,
+                &parallel,
+            )
+            .unwrap_err();
+            assert!(error.contains("canceled"), "{error}");
+        }
+    }
+
+    #[test]
+    fn open_exr_staging_rejects_truncated_pixel_data_before_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let contract = ImageSequenceValidationContract {
+            format: ImageSequenceFormat::OpenExrFloat,
+            width: 8,
+            height: 33,
+            frame_count: 1,
+            frame_rate: Rational::new(24, 1),
+            sample_aspect_ratio: SampleAspectRatio::SQUARE,
+            color_space: ColorSpace::LinearRec709,
+            alpha_mode: ExportAlphaMode::Preserve,
+        };
+        let cancel = ExecutionCancellationToken::new();
+        let path = directory.path().join(frame_file_name(0, contract.format));
+        let cpu = cpu_execution(2);
+        let pixels =
+            vec![0; contract.width as usize * contract.height as usize * 4 * size_of::<f32>()];
+        write_native_image_sequence_frame(
+            &path,
+            contract,
+            ExportFrameContract::FloatMasterRgba32,
+            &pixels,
+            &cancel,
+            &cpu,
+        )
+        .unwrap();
+        validate_frame_decode(&path, contract, &cancel, &cpu).unwrap();
+
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(bytes - 1)
+            .unwrap();
+        let error =
+            validate_and_write_manifest(directory.path(), contract, &cancel, &cpu).unwrap_err();
+        assert!(error.contains("cannot decode OpenEXR frame"), "{error}");
+        assert!(!directory.path().join(MANIFEST_FILE_NAME).exists());
+    }
+
+    #[test]
     fn open_exr_half_rejects_finite_rgb_outside_half_range_before_encoding() {
         let encoding = resolve_image_sequence_encoding(
             ImageSequenceFormat::OpenExrHalf,
@@ -918,12 +1485,25 @@ mod tests {
             .frame
             .pack_rgba_f32(&[half::f16::MAX.to_f32() * 2.0, 0.0, 0.0, 1.0])
             .expect("Float32 seam accepts finite source");
-        let error = validate_image_sequence_frame_samples(
-            ImageSequenceFormat::OpenExrHalf,
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(frame_file_name(0, ImageSequenceFormat::OpenExrHalf));
+        let contract = ImageSequenceValidationContract {
+            format: ImageSequenceFormat::OpenExrHalf,
+            width: 1,
+            height: 1,
+            color_space: ColorSpace::LinearRec709,
+            ..contract(1)
+        };
+        let error = write_native_image_sequence_frame(
+            &path,
+            contract,
             encoding.frame,
             &bytes,
+            &ExecutionCancellationToken::new(),
+            &cpu_execution(1),
         )
         .expect_err("Half encoder admission must reject unrepresentable RGB");
-        assert!(error.contains("component 0"));
+        assert!(error.contains("finite Half range"));
+        assert!(!path.exists());
     }
 }

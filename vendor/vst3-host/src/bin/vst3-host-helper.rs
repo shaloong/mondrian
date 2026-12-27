@@ -585,12 +585,16 @@ fn handle(
                 Err(e) => err("SendNoteExpression", e),
             }
         }),
-        // Note: the public API enumerates bus 0 / channel 0 (the conventional MPE bus); the
-        // bus/channel carried by the command is currently always (0, 0) from the client.
-        HostCommand::NoteExpressions { bus: _, channel: _ } => {
-            with(plugin, |p| match p.note_expressions() {
+        HostCommand::NoteExpressions { bus, channel } => {
+            with(plugin, |p| match p.note_expressions_for(bus, channel) {
                 Ok(expressions) => HostResponse::NoteExpressions { expressions },
                 Err(e) => err("NoteExpressions", e),
+            })
+        }
+        HostCommand::NoteExpressionRevision => {
+            with(plugin, |p| match p.note_expression_revision() {
+                Ok(revision) => HostResponse::NoteExpressionRevision { revision },
+                Err(error) => err("NoteExpressionRevision", error),
             })
         }
         HostCommand::SelectProgram {

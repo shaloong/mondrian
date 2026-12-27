@@ -1,9 +1,10 @@
 //! VST3 plugin wrapper with safe API
+use crate::internal::sdk_enum_i32;
 
 use crate::{
     audio::{
         AudioBuffers, AudioBusLayout, AudioLevels, BusAudioBuffers, BusDirection,
-        NativeEventBusRole,
+        NativeEventBusRole, ProcessTempoChange,
     },
     error::{Error, Result},
     midi::{
@@ -14,6 +15,13 @@ use crate::{
 };
 use crossbeam_queue::ArrayQueue;
 use std::sync::{Arc, Mutex};
+
+/// Inspect at most the queued count observed at entry. Concurrent refills do
+/// not extend a poll; another reader can finish it early. The iterator adds no
+/// allocation or lock and leaves the producer's overflow policy unchanged.
+pub(crate) fn queued_output_prefix<T>(queue: &ArrayQueue<T>) -> impl Iterator<Item = T> + '_ {
+    (0..queue.len()).map_while(move |_| queue.pop()).fuse()
+}
 
 /// A `Send` + `Sync` handle for draining the MIDI a plugin emits (arpeggiators, MPE, MIDI
 /// thru, …) without locking the audio thread.
@@ -36,25 +44,22 @@ impl OutputMidiConsumer {
         Self { queue }
     }
 
-    /// Pop the oldest emitted event, or `None` if none are queued. Lock-free.
+    /// Pop the oldest MIDI-compatible event, skipping other owned event types.
+    /// Inspects at most the queued count observed at entry, so concurrent output
+    /// cannot increase this call's item budget. Queue overflow and other readers
+    /// can change which entries are observed. Lock-free.
     pub fn pop(&self) -> Option<MidiEvent> {
-        while let Some(event) = self.queue.pop() {
-            if let Some(midi) = event.to_midi() {
-                return Some(midi);
-            }
-        }
-        None
+        queued_output_prefix(&self.queue).find_map(|event| event.to_midi())
     }
 
-    /// Drain all currently queued events in emission order into a `Vec`. Lock-free pops; the
+    /// Drain up to the entry queued count in emission order into a `Vec`. Lock-free pops; the
     /// returned `Vec` allocates on the calling thread (intended for a UI/control thread, not
-    /// the audio thread — use [`pop`](Self::pop) in a loop to stay allocation-free).
+    /// the audio thread — use [`pop`](Self::pop) with a caller-defined iteration budget
+    /// to avoid the host `Vec` allocation).
     pub fn drain(&self) -> Vec<MidiEvent> {
-        let mut out = Vec::new();
-        while let Some(event) = self.pop() {
-            out.push(event);
-        }
-        out
+        queued_output_prefix(&self.queue)
+            .filter_map(|event| event.to_midi())
+            .collect()
     }
 }
 
@@ -74,13 +79,10 @@ impl OutputEventConsumer {
         self.queue.pop()
     }
 
-    /// Drain all currently queued events in emission order.
+    /// Drain up to the entry queued count in emission order. Concurrent arrivals
+    /// do not extend this poll.
     pub fn drain(&self) -> Vec<PluginEvent> {
-        let mut out = Vec::new();
-        while let Some(event) = self.pop() {
-            out.push(event);
-        }
-        out
+        queued_output_prefix(&self.queue).collect()
     }
 }
 
@@ -107,7 +109,8 @@ pub struct PluginInfo {
     pub has_midi_input: bool,
     /// Whether the plugin produces MIDI output
     pub has_midi_output: bool,
-    /// Whether the plugin has a GUI
+    /// Editor availability observed at eager load. For a deferred load,
+    /// query [`Plugin::has_editor`] when editor capability is needed.
     pub has_gui: bool,
 }
 
@@ -576,28 +579,30 @@ pub struct ContextMenuItem {
 impl ContextMenuItem {
     /// Whether this entry is a separator.
     pub fn is_separator(&self) -> bool {
-        self.flags & vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsSeparator as i32 != 0
+        self.flags & sdk_enum_i32(vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsSeparator)
+            != 0
     }
 
     /// Whether this entry is disabled.
     pub fn is_disabled(&self) -> bool {
-        self.flags & vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsDisabled as i32 != 0
+        self.flags & sdk_enum_i32(vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsDisabled) != 0
     }
 
     /// Whether this entry is checked.
     pub fn is_checked(&self) -> bool {
-        self.flags & vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsChecked as i32 != 0
+        self.flags & sdk_enum_i32(vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsChecked) != 0
     }
 
     /// Whether this entry begins a logical group.
     pub fn is_group_start(&self) -> bool {
-        let group_start = vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsGroupStart as i32;
+        let group_start =
+            sdk_enum_i32(vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsGroupStart);
         self.flags & group_start == group_start
     }
 
     /// Whether this entry ends a logical group.
     pub fn is_group_end(&self) -> bool {
-        let group_end = vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsGroupEnd as i32;
+        let group_end = sdk_enum_i32(vst3::Steinberg::Vst::IContextMenuItem_::Flags_::kIsGroupEnd);
         self.flags & group_end == group_end
     }
 }
@@ -830,6 +835,13 @@ pub enum RestartSourceError {
 pub struct RestartFlags(i32);
 
 impl RestartFlags {
+    /// The raw VST3 flag requesting that the host refresh parameter values.
+    pub const PARAM_VALUES_CHANGED: i32 = vst3::Steinberg::Vst::RestartFlags_::kParamValuesChanged;
+
+    /// The raw VST3 flag requesting remapping of saved host parameter IDs.
+    pub const PARAM_ID_MAPPING_CHANGED: i32 =
+        vst3::Steinberg::Vst::RestartFlags_::kParamIDMappingChanged;
+
     /// Wrap the raw VST3 `RestartFlags` bitmask.
     pub(crate) fn from_bits(bits: i32) -> Self {
         Self(bits)
@@ -851,7 +863,7 @@ impl RestartFlags {
 
     /// `kParamValuesChanged`: parameter *values* changed (e.g. a preset was loaded).
     pub fn param_values_changed(self) -> bool {
-        self.has(vst3::Steinberg::Vst::RestartFlags_::kParamValuesChanged)
+        self.has(Self::PARAM_VALUES_CHANGED)
     }
 
     /// `kReloadComponent`: the component must be recreated by the outer host.
@@ -1120,10 +1132,45 @@ impl<'a> PluginEditorControl<'a> {
     pub fn take_restart_flags(&mut self) -> Result<RestartFlags> {
         self.internal.take_restart_flags()
     }
-    /// Apply processor-to-controller display updates on the actual control thread.
+    /// Apply the entry prefix of processor-to-controller updates on control.
+    /// Updates arriving during this turn remain for a later service call.
     /// This does not turn processor output or host-authored automation into an edit.
     pub fn service_controller(&mut self) -> Result<()> {
         self.internal.service_controller()
+    }
+    /// Consume the processor's bounded output parameter prefix and update
+    /// the native controller display on its owning thread. These values are
+    /// execution feedback and are never delivered as host-authored edits.
+    pub fn service_output_parameter_feedback(&mut self) -> Result<()> {
+        self.internal.service_output_parameter_feedback()
+    }
+    /// Acknowledge unit notifications after observing the program directory.
+    /// Call only when the host has no separate consumer for those notices.
+    pub fn acknowledge_observed_unit_notifications(&self) -> Result<()> {
+        self.internal.acknowledge_observed_unit_notifications()
+    }
+    /// Observe the connected controller's Note Expression revision.
+    pub fn note_expression_revision(&self) -> Result<Option<u64>> {
+        self.internal.note_expression_revision()
+    }
+    /// Retain the observed Note Expression change in the restart cohort after
+    /// the host has determined that an installed route capability changed.
+    pub fn retain_note_expression_restart(&self, revision: u64) -> Result<bool> {
+        self.internal.retain_note_expression_restart(revision)
+    }
+    /// Read Note Expression declarations on the UI owner of a live split.
+    /// The processor role is neither accessed nor stopped by this query.
+    pub fn note_expressions_for(
+        &self,
+        bus: i32,
+        channel: i16,
+    ) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
+        self.internal.note_expressions(bus, channel)
+    }
+    /// Observe the existing controller mirror without consuming or servicing it.
+    /// A successful service turn does not imply this queue is empty.
+    pub fn pending_controller_parameter_input(&self) -> Result<bool> {
+        self.internal.pending_controller_parameter_input()
     }
     /// Project a host-owned constant to this controller only, before opening its
     /// view. This never queues a DSP parameter or consumes controller callbacks.
@@ -1228,6 +1275,68 @@ pub enum PendingParameterFlushOutcome {
     Refused(PendingParameterFlushRefusal),
 }
 
+/// Existing VST3 callback state for PCM admission through a scoped processing role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeControllerSourceSnapshot {
+    /// The complete current author callback and DSP feedback status.
+    pub source: NativeEditorEventSourceStatus,
+    /// Whether the bounded controller synchronization queue still has work.
+    pub controller_sync_pending: bool,
+}
+
+/// A program-list selection delivered through its native discrete parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramChangeTarget {
+    /// Processor parameter that selects this unit's program.
+    pub param_id: u32,
+    /// Number of programs in the associated native list.
+    pub program_count: u32,
+}
+
+impl ProgramChangeTarget {
+    /// Program indices are normalized over the actual program list.
+    pub fn normalized(self, program: u32) -> Option<f64> {
+        if program >= self.program_count {
+            return None;
+        }
+        Some(if self.program_count == 1 {
+            0.0
+        } else {
+            f64::from(program) / f64::from(self.program_count - 1)
+        })
+    }
+}
+
+/// A bounded, immutable snapshot of IUnitInfo event-bus/channel routing. The
+/// product reads one snapshot for a complete block containing Program Change.
+#[derive(Clone)]
+pub struct ProgramChangeRoutes {
+    rows: [[ProgramChangeTarget; 16]; crate::audio::MAX_NATIVE_EVENT_BUSES],
+}
+
+impl ProgramChangeRoutes {
+    /// An empty snapshot for plugins without an admitted program list.
+    pub fn empty() -> Self {
+        Self {
+            rows: [[ProgramChangeTarget {
+                param_id: 0,
+                program_count: 0,
+            }; 16]; crate::audio::MAX_NATIVE_EVENT_BUSES],
+        }
+    }
+    pub(crate) fn set(&mut self, bus: usize, channel: usize, target: ProgramChangeTarget) {
+        self.rows[bus][channel] = target;
+    }
+    /// Return the program selector for this native event input bus and channel.
+    pub fn target(&self, bus: i32, channel: i16) -> Option<ProgramChangeTarget> {
+        let target = *self
+            .rows
+            .get(usize::try_from(bus).ok()?)?
+            .get(usize::try_from(channel).ok()?)?;
+        (target.program_count != 0).then_some(target)
+    }
+}
+
 /// Disjoint processing storage for the same component as a scoped editor role.
 /// This role cannot reach IEditController, IPlugView or component lifecycle calls.
 pub struct PluginAudioProcessing<'a> {
@@ -1235,10 +1344,42 @@ pub struct PluginAudioProcessing<'a> {
 }
 
 impl PluginAudioProcessing<'_> {
+    /// Resolve a controller through the current prepared IMidiMapping cache.
+    /// This query uses only borrowed processing storage and never calls the native controller.
+    pub fn checked_midi_cc_to_parameter(
+        &self,
+        bus: i32,
+        channel: i16,
+        cc: u16,
+    ) -> Result<Option<u32>> {
+        if cc > 130 {
+            return Err(Error::InvalidParameter(
+                "MIDI controller number exceeds 130".to_owned(),
+            ));
+        }
+        self.internal.checked_midi_cc_to_parameter(bus, channel, cc)
+    }
+    /// Capture the current program routing once at a signal-block boundary.
+    pub fn program_change_routes(&self) -> Result<ProgramChangeRoutes> {
+        self.internal.program_change_routes()
+    }
+    /// Read the same component handler's Note Expression version without calling the controller.
+    pub fn note_expression_revision(&self) -> Option<u64> {
+        self.internal.note_expression_revision()
+    }
     /// Requested layout of this complete concrete SDK processing-role Box.
     /// This excludes borrowed/shared storage already owned by the Plugin.
     pub fn allocation_layout(&self) -> std::alloc::Layout {
         std::alloc::Layout::for_value(self.internal.as_ref())
+    }
+    /// Snapshot the existing host-side restart cohort without calling the controller.
+    pub fn pending_restart_cohort(&self) -> Option<RestartCohort> {
+        self.internal.pending_restart_cohort()
+    }
+    /// Read callback state and deferred controller input without invoking the editor.
+    /// An absent snapshot means a publisher owns the source and preflight must wait.
+    pub fn try_controller_source_snapshot(&self) -> Result<Option<NativeControllerSourceSnapshot>> {
+        self.internal.try_controller_source_snapshot()
     }
     /// Publish the existing signal timeline contract for the next DSP block.
     pub fn set_process_timeline_context(
@@ -1266,6 +1407,11 @@ impl PluginAudioProcessing<'_> {
     /// The next reconfigure/timeline installation must supply the fact again.
     pub fn set_process_playing(&mut self, playing: bool) -> Result<()> {
         self.internal.set_process_playing(playing)
+    }
+    /// Mark the next ProcessContext as cycling, optionally with quarter-note bounds.
+    /// Apply after installing the timeline for the block.
+    pub fn set_process_cycle(&mut self, music: Option<[f64; 2]>) -> Result<()> {
+        self.internal.set_process_cycle(music)
     }
     /// Queue one finite normalized parameter at a valid nonnegative sample offset.
     /// Controller presentation is deferred to the main role; this never calls it.
@@ -1295,6 +1441,9 @@ impl PluginAudioProcessing<'_> {
     /// Validate and process one complete window with a bounded ordered Note batch.
     /// Total frames may span multiple prepared native blocks. No controller is called.
     /// No pending legacy event may be mixed into this operation.
+    /// Scalar Note Expression values require the enabled controller interface.
+    /// The caller owns live Note IDs and validates each value against the
+    /// current per-bus, per-channel controller declaration.
     pub fn process_bus_audio_with_note_events(
         &mut self,
         buffers: &mut BusAudioBuffers,
@@ -1302,6 +1451,64 @@ impl PluginAudioProcessing<'_> {
     ) -> Result<()> {
         self.internal
             .process_bus_audio_with_note_events(buffers, events)
+    }
+
+    /// Process a nonempty block with an optional checked Note batch and ordered tempo changes.
+    ///
+    /// Install the sample-zero reference with
+    /// [`Self::set_process_musical_timeline_context`]. Change offsets are strictly increasing
+    /// within the block interior. Each change supplies the absolute reference for the
+    /// next native chunk. Note and parameter offsets are relative to the caller's block.
+    pub fn process_bus_audio_with_tempo_changes(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+    ) -> Result<()> {
+        self.internal
+            .process_bus_audio_with_tempo_changes(buffers, notes, changes, None)
+    }
+
+    /// Process a block and capture its native output events in caller-owned storage.
+    ///
+    /// The previous contents are cleared. Capacity is fixed by the caller.
+    /// A failure clears all events from this block, including completed chunks.
+    /// Native processing and PCM that already occurred are not rolled back.
+    /// Captured events are delivered only to this buffer.
+    pub fn process_bus_audio_with_output_events(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        output: &mut Vec<PluginEvent>,
+    ) -> Result<()> {
+        output.clear();
+        let result =
+            self.process_bus_audio_visiting_output_events(buffers, notes, changes, &mut |event| {
+                if output.len() == output.capacity() {
+                    return false;
+                }
+                output.push(event);
+                true
+            });
+        if result.is_err() {
+            output.clear();
+        }
+        result
+    }
+
+    /// Visit output events as they leave their native processing chunk.
+    /// Treat visits as provisional until the whole block returns success.
+    /// A false return stops processing with an output capacity error.
+    pub fn process_bus_audio_visiting_output_events(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> Result<()> {
+        self.internal
+            .process_bus_audio_with_tempo_changes(buffers, notes, changes, Some(output))
     }
 
     /// Process existing per-bus buffers using the same canonical DSP implementation.
@@ -1323,6 +1530,20 @@ pub(crate) trait PluginEditorRole {
     fn pending_restart_cohort(&self) -> Result<Option<RestartCohort>>;
     fn take_restart_flags(&mut self) -> Result<RestartFlags>;
     fn service_controller(&mut self) -> Result<()>;
+    fn service_output_parameter_feedback(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn acknowledge_observed_unit_notifications(&self) -> Result<()> {
+        Ok(())
+    }
+    fn note_expression_revision(&self) -> Result<Option<u64>>;
+    fn retain_note_expression_restart(&self, revision: u64) -> Result<bool>;
+    fn note_expressions(
+        &self,
+        bus: i32,
+        channel: i16,
+    ) -> Result<Vec<crate::midi::NoteExpressionInfo>>;
+    fn pending_controller_parameter_input(&self) -> Result<bool>;
     fn project_controller_parameter(
         &mut self,
         id: u32,
@@ -1349,6 +1570,32 @@ pub(crate) trait PluginEditorRole {
 }
 
 pub(crate) trait PluginProcessingRole: Send {
+    fn program_change_routes(&self) -> Result<ProgramChangeRoutes> {
+        Err(Error::InterfaceNotConsumed(
+            crate::PluginInterface::UnitInfo,
+        ))
+    }
+    fn checked_midi_cc_to_parameter(
+        &self,
+        _bus: i32,
+        _channel: i16,
+        _cc: u16,
+    ) -> Result<Option<u32>> {
+        Err(Error::InterfaceNotConsumed(
+            crate::PluginInterface::MidiMapping,
+        ))
+    }
+    fn note_expression_revision(&self) -> Option<u64> {
+        None
+    }
+    fn try_controller_source_snapshot(&self) -> Result<Option<NativeControllerSourceSnapshot>> {
+        Err(Error::Other(
+            "DSP author source observation is unsupported".to_owned(),
+        ))
+    }
+    fn pending_restart_cohort(&self) -> Option<RestartCohort> {
+        None
+    }
     fn set_process_timeline_context(
         &mut self,
         context: crate::audio::ProcessTimelineContext,
@@ -1367,6 +1614,11 @@ pub(crate) trait PluginProcessingRole: Send {
             "processing-role transport activity is unsupported".to_owned(),
         ))
     }
+    fn set_process_cycle(&mut self, _music: Option<[f64; 2]>) -> Result<()> {
+        Err(Error::Other(
+            "processing-role cycle metadata is unsupported".to_owned(),
+        ))
+    }
     fn queue_parameter_at(&mut self, id: u32, value: f64, sample_offset: i32) -> Result<()>;
     fn flush_pending_parameter_changes(&mut self) -> Result<PendingParameterFlushOutcome> {
         Ok(PendingParameterFlushOutcome::Refused(
@@ -1382,6 +1634,17 @@ pub(crate) trait PluginProcessingRole: Send {
     ) -> Result<()> {
         Err(Error::NativeEvent(
             crate::error::NativeEventError::UnsupportedBackend,
+        ))
+    }
+    fn process_bus_audio_with_tempo_changes(
+        &mut self,
+        _buffers: &mut BusAudioBuffers,
+        _notes: Option<&[PluginEvent]>,
+        _changes: &[ProcessTempoChange],
+        _output: Option<&mut dyn FnMut(PluginEvent) -> bool>,
+    ) -> Result<()> {
+        Err(Error::MusicalTime(
+            crate::error::MusicalTimeError::UnsupportedBackend,
         ))
     }
 }
@@ -1439,6 +1702,11 @@ pub(crate) trait PluginInternal: Send {
         ))
     }
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()>;
+    fn set_process_cycle(&mut self, _music: Option<[f64; 2]>) -> Result<()> {
+        Err(Error::Other(
+            "process cycle metadata is unsupported".to_owned(),
+        ))
+    }
     /// Schedule a parameter change at a sample offset within the next process block.
     /// Defaults to a block-start change (ignores the offset) for implementations that don't
     /// support sample-accurate scheduling.
@@ -1512,6 +1780,7 @@ pub(crate) trait PluginInternal: Send {
     fn observe_audio_buses_bounded<'a>(
         &self,
         _frame: &'a mut crate::audio::AudioBusQueryFrame,
+        _titles: Option<&mut crate::audio::AudioBusTitleVisitor<'_>>,
     ) -> std::result::Result<
         crate::audio::AudioBusObservationRef<'a>,
         crate::audio::AudioBusObservationError,
@@ -1554,6 +1823,29 @@ pub(crate) trait PluginInternal: Send {
             crate::error::NativeEventError::UnsupportedBackend,
         ))
     }
+    /// Supply an ordered tempo window through the native chunk processor.
+    fn process_bus_audio_with_tempo_changes(
+        &mut self,
+        _buffers: &mut BusAudioBuffers,
+        _notes: Option<&[PluginEvent]>,
+        _changes: &[ProcessTempoChange],
+    ) -> Result<()> {
+        Err(Error::MusicalTime(
+            crate::error::MusicalTimeError::UnsupportedBackend,
+        ))
+    }
+    fn process_bus_audio_visiting_output_events(
+        &mut self,
+        _buffers: &mut BusAudioBuffers,
+        _notes: Option<&[PluginEvent]>,
+        _changes: &[ProcessTempoChange],
+        _output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> Result<()> {
+        Err(Error::NativeEvent(
+            crate::error::NativeEventError::UnsupportedBackend,
+        ))
+    }
+
     /// Process buffers while preserving VST3 bus boundaries.
     fn process_buses(&mut self, _buffers: &mut BusAudioBuffers) -> Result<()> {
         Err(Error::Other(
@@ -1747,12 +2039,29 @@ pub(crate) trait PluginInternal: Send {
             "processor input observation is unavailable".to_owned(),
         ))
     }
+    /// Non-consuming full-owner observation of the existing controller queue.
+    fn pending_controller_parameter_input(&self) -> Result<bool> {
+        Err(Error::Other(
+            "controller input observation is unavailable".to_owned(),
+        ))
+    }
+    fn initial_parameter_source(
+        &self,
+        _cohort: RestartCohort,
+        _saved_references_absent: bool,
+    ) -> std::result::Result<
+        NativeEditorEventSourceStatus,
+        crate::initial_parameter_input::InitialParameterHandoffError,
+    > {
+        Err(crate::initial_parameter_input::InitialParameterHandoffError::Unsupported)
+    }
     fn handoff_initial_parameter_input(
         &mut self,
         _cohort: RestartCohort,
         _source: NativeEditorEventSourceStatus,
         _values: &[crate::initial_parameter_input::InitialParameterValue],
         _grant: crate::initial_parameter_input::InitialParameterStorage,
+        _saved_references_absent: bool,
     ) -> std::result::Result<(), crate::initial_parameter_input::InitialParameterHandoffError> {
         Err(crate::initial_parameter_input::InitialParameterHandoffError::Unsupported)
     }
@@ -1807,6 +2116,15 @@ pub(crate) trait PluginInternal: Send {
     /// A non-consuming local callback snapshot; remote adapters may be unavailable.
     fn pending_restart_cohort(&self) -> Option<RestartCohort> {
         None
+    }
+
+    /// Pure read of the same owner's presentation revision.
+    fn audio_bus_title_revision(&self) -> Option<u64> {
+        None
+    }
+
+    fn note_expression_revision(&self) -> Result<Option<u64>> {
+        Ok(None)
     }
 
     /// Coherent local witness; remote/default backends never synthesize one.
@@ -1952,17 +2270,56 @@ pub(crate) trait PluginInternal: Send {
     fn checked_midi_cc_to_parameter(&self, bus: i32, channel: i16, cc: u16) -> Result<Option<u32>> {
         checked_legacy_midi_mapping(cc, || self.midi_cc_to_parameter(bus, channel, cc))
     }
+    fn program_change_routes(&mut self) -> Result<ProgramChangeRoutes> {
+        Err(Error::InterfaceNotConsumed(
+            crate::PluginInterface::UnitInfo,
+        ))
+    }
     /// Serialize the plugin's current state to an opaque byte blob.
     fn save_state(&self) -> Result<Vec<u8>> {
         Err(Error::Other(
             "state save/restore is not supported".to_string(),
         ))
     }
-    /// Reactivate the retained component at the unchanged setup without starting DSP.
     fn reactivate_configuration_stopped(
         &mut self,
     ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
+        self.deactivate_configuration_stopped()?;
+        self.activate_configuration_stopped()
+    }
+
+    fn deactivate_configuration_stopped(
+        &mut self,
+    ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
         Err(crate::configuration_capture::ConfigurationCaptureError::Unavailable)
+    }
+
+    fn activate_configuration_stopped(
+        &mut self,
+    ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
+        Err(crate::configuration_capture::ConfigurationCaptureError::Unavailable)
+    }
+
+    fn confirm_retained_bus_arrangements(
+        &mut self,
+        _inputs: &[crate::audio::SpeakerArrangement],
+        _outputs: &[crate::audio::SpeakerArrangement],
+    ) -> Result<()> {
+        Err(Error::Other(
+            "retained audio bus negotiation is unavailable".into(),
+        ))
+    }
+
+    fn replace_stopped_audio_buffers(
+        &mut self,
+        _caller: &mut BusAudioBuffers,
+        _inputs: &[crate::audio::SpeakerArrangement],
+        _outputs: &[crate::audio::SpeakerArrangement],
+        _replacement_grant: usize,
+    ) -> Result<usize> {
+        Err(Error::ProcessingResources(
+            crate::error::ProcessingResourceError::UnsupportedBackend,
+        ))
     }
 
     /// Capture configuration through fixed buffers while processing is stopped.
@@ -2493,6 +2850,15 @@ impl Plugin {
             .set_playing(playing)
     }
 
+    /// Mark the next ProcessContext as cycling, optionally with quarter-note bounds.
+    /// Apply after installing the timeline for the block.
+    pub fn set_process_cycle(&mut self, music: Option<[f64; 2]>) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or(Error::NotProcessing)?
+            .set_process_cycle(music)
+    }
+
     /// Enumerate the plugin's units and their program lists (`IUnitInfo`).
     ///
     /// Returns an empty list for plugins that don't implement `IUnitInfo`. The root unit (id
@@ -2710,6 +3076,14 @@ impl Plugin {
             .as_ref()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_owned()))?
             .checked_midi_cc_to_parameter(bus, channel, cc)
+    }
+
+    /// Capture an admitted program-routing snapshot on this owner.
+    pub fn program_change_routes(&mut self) -> Result<ProgramChangeRoutes> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_owned()))?
+            .program_change_routes()
     }
 
     /// Get a parameter value by ID
@@ -2934,14 +3308,38 @@ impl Plugin {
             .send_note_expression(id, kind, value, sample_offset)
     }
 
-    /// Enumerate the per-note expression dimensions the plugin advertises for the given event
-    /// bus / channel (defaults: bus 0, channel 0), via `INoteExpressionController`. Empty if the
-    /// plugin doesn't implement it.
+    /// Enumerate the expressions for event input bus 0, channel 0.
     pub fn note_expressions(&self) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
+        self.note_expressions_for(0, 0)
+    }
+
+    /// Read the connected controller's expressions for one native event input
+    /// bus and channel. Run on the control thread while processing is stopped.
+    /// An absent optional controller interface yields an empty list.
+    pub fn note_expressions_for(
+        &self,
+        bus: i32,
+        channel: i16,
+    ) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
+        if bus < 0 || channel < 0 {
+            return Err(Error::Other(
+                "negative Note Expression bus or channel".into(),
+            ));
+        }
         self.internal
             .as_ref()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
-            .note_expressions(0, 0)
+            .note_expressions(bus, channel)
+    }
+
+    /// Controller metadata generation for this loaded instance. Compare before
+    /// and after reading multiple channels and discard results across a change.
+    /// Call from the control plane. An isolated instance queries its helper.
+    pub fn note_expression_revision(&self) -> Result<Option<u64>> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .note_expression_revision()
     }
 
     /// Start audio processing
@@ -2999,7 +3397,8 @@ impl Plugin {
     /// Query actual-component audio roles and names in native bus-index order.
     ///
     /// Call on the component's owning thread, outside processing, after restoring
-    /// the selected class state. The query allocates only during preparation.
+    /// the selected class state. Before the first setup, reported channel counts
+    /// describe the native declaration and may differ from the DSP buffer bounds.
     pub fn native_audio_bus_info(&self) -> Result<crate::audio::NativeAudioBusInfoSet> {
         self.internal
             .as_ref()
@@ -3068,7 +3467,27 @@ impl Plugin {
                     "Plugin not initialized".to_owned(),
                 ))
             })?
-            .observe_audio_buses_bounded(frame)
+            .observe_audio_buses_bounded(frame, None)
+    }
+
+    /// Observe titles and geometry on the control owner between DSP calls.
+    /// The visitor collects provisional titles. Publish them only after the full scan succeeds.
+    pub fn observe_audio_bus_titles_bounded<'a>(
+        &self,
+        frame: &'a mut crate::audio::AudioBusQueryFrame,
+        visitor: &mut crate::audio::AudioBusTitleVisitor<'_>,
+    ) -> std::result::Result<
+        crate::audio::AudioBusObservationRef<'a>,
+        crate::audio::AudioBusObservationError,
+    > {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| {
+                crate::audio::AudioBusObservationError::Metadata(Error::Other(
+                    "Plugin not initialized".to_owned(),
+                ))
+            })?
+            .observe_audio_buses_bounded(frame, Some(visitor))
     }
 
     /// Return every audio bus's current channel count and activation state.
@@ -3095,9 +3514,11 @@ impl Plugin {
             .and_then(|value| value.processing_resource_bounds());
         if let Some(bounds) = bounds {
             bounds.frames(block_size)?;
+            let layout = self.audio_bus_layout()?;
             crate::audio::processing_resources::caller_buffers(
                 bounds,
-                &self.audio_bus_layout()?,
+                &layout.inputs,
+                &layout.outputs,
                 block_size,
                 self.sample_rate,
             )
@@ -3124,12 +3545,7 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .process_buses(buffers)?;
-        if let Ok(mut levels) = self.audio_levels.lock() {
-            levels.update_from_bus_buffers(&buffers.outputs);
-            if let Some(ref callback) = self.audio_callback {
-                callback(&levels);
-            }
-        }
+        self.publish_bus_audio_levels(buffers);
         Ok(())
     }
 
@@ -3151,13 +3567,37 @@ impl Plugin {
                 crate::error::NativeEventError::UnsupportedBackend,
             ))?
             .process_bus_audio_with_note_events(buffers, events)?;
+        self.publish_bus_audio_levels(buffers);
+        Ok(())
+    }
+
+    /// Process a nonempty bus block with an optional checked Note batch and tempo changes.
+    ///
+    /// The same sample-zero reference, ordered offsets and native chunk rules as
+    /// [`PluginAudioProcessing::process_bus_audio_with_tempo_changes`] apply.
+    pub fn process_bus_audio_with_tempo_changes(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+    ) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or(Error::MusicalTime(
+                crate::error::MusicalTimeError::UnsupportedBackend,
+            ))?
+            .process_bus_audio_with_tempo_changes(buffers, notes, changes)?;
+        self.publish_bus_audio_levels(buffers);
+        Ok(())
+    }
+
+    fn publish_bus_audio_levels(&self, buffers: &BusAudioBuffers) {
         if let Ok(mut levels) = self.audio_levels.lock() {
             levels.update_from_bus_buffers(&buffers.outputs);
             if let Some(ref callback) = self.audio_callback {
                 callback(&levels);
             }
         }
-        Ok(())
     }
 
     /// Get current output levels.
@@ -3170,6 +3610,23 @@ impl Plugin {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Visit provisional output events from one complete in-process block.
+    /// A receiver commits them only after this call succeeds.
+    pub fn process_bus_audio_visiting_output_events(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or(Error::NotProcessing)?
+            .process_bus_audio_visiting_output_events(buffers, notes, changes, output)?;
+        self.publish_bus_audio_levels(buffers);
+        Ok(())
     }
 
     /// Read the existing backend's host processing lifecycle record.
@@ -3413,6 +3870,16 @@ impl Plugin {
             .pending_processor_parameter_input()
     }
 
+    /// Read the existing deferred controller queue on its control thread.
+    /// This neither borrows an editor role nor services native setters or author
+    /// callbacks. Empty controller input is independent of pending DSP input.
+    pub fn pending_controller_parameter_input(&self) -> Result<bool> {
+        self.internal
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_owned()))?
+            .pending_controller_parameter_input()
+    }
+
     /// Move an intact initial-only Value/rescan prefix into the input COM queue.
     /// Markers are consumed with their exact cohort, without making points from
     /// queried current values. A previously drained source is conservatively
@@ -3436,7 +3903,43 @@ impl Plugin {
         self.internal
             .as_mut()
             .ok_or(crate::initial_parameter_input::InitialParameterHandoffError::Unsupported)?
-            .handoff_initial_parameter_input(cohort, source, values, grant)
+            .handoff_initial_parameter_input(cohort, source, values, grant, false)
+    }
+
+    /// Check the intact initial source before invoking reentrant controller
+    /// getters. No lock or reservation survives this call. Pass the returned
+    /// status to the matching handoff, which checks it again before commit.
+    /// Set `saved_references_absent` only if no saved IDs require migration.
+    pub fn initial_parameter_source(
+        &self,
+        cohort: RestartCohort,
+        saved_references_absent: bool,
+    ) -> std::result::Result<
+        NativeEditorEventSourceStatus,
+        crate::initial_parameter_input::InitialParameterHandoffError,
+    > {
+        self.internal
+            .as_ref()
+            .ok_or(crate::initial_parameter_input::InitialParameterHandoffError::Unsupported)?
+            .initial_parameter_source(cohort, saved_references_absent)
+    }
+
+    /// Commit the initial handoff when the host has no saved parameter references.
+    ///
+    /// The caller must establish the same fresh-instance lifecycle and current
+    /// parameter census as [Self::handoff_initial_parameter_input]. A request
+    /// to migrate saved parameter IDs has no targets in this operation.
+    pub fn handoff_initial_parameter_input_without_saved_references(
+        &mut self,
+        cohort: RestartCohort,
+        source: NativeEditorEventSourceStatus,
+        values: &[crate::initial_parameter_input::InitialParameterValue],
+        grant: crate::initial_parameter_input::InitialParameterStorage,
+    ) -> std::result::Result<(), crate::initial_parameter_input::InitialParameterHandoffError> {
+        self.internal
+            .as_mut()
+            .ok_or(crate::initial_parameter_input::InitialParameterHandoffError::Unsupported)?
+            .handoff_initial_parameter_input(cohort, source, values, grant, true)
     }
 
     /// Copy one complete source and its pending controller-to-DSP feedback on
@@ -3533,14 +4036,20 @@ impl Plugin {
             .and_then(|inner| inner.native_editor_attachment_owner())
     }
 
-    /// Observe the exact local callback cohort without servicing plugin code.
+    /// Observe the exact local non-title callback cohort without servicing plugin code.
     ///
     /// `None` means this adapter has no local native cohort authority. The result
-    /// preserves repeated callbacks and unknown bits; it is not a state checkpoint.
+    /// preserves repeated callbacks and unknown bits; title-only notices have
+    /// their own presentation revision.
     pub fn pending_restart_cohort(&self) -> Option<RestartCohort> {
         self.internal
             .as_ref()
             .and_then(|inner| inner.pending_restart_cohort())
+    }
+
+    /// Current title revision from the local component handler.
+    pub fn audio_bus_title_revision(&self) -> Option<u64> {
+        self.internal.as_ref()?.audio_bus_title_revision()
     }
 
     /// Capture coherent local source/cohort/retirement facts for exact flags 4 or 16.
@@ -3654,6 +4163,7 @@ impl Plugin {
     }
 
     /// Take every event the plugin has emitted, preserving SysEx and all VST3 event variants.
+    /// Each sample offset is relative to the caller's processing block that produced it.
     pub fn take_output_events(&self) -> Vec<crate::midi::OutputEvent> {
         self.internal
             .as_ref()
@@ -3675,7 +4185,7 @@ impl Plugin {
         self.internal.as_ref().and_then(|i| i.output_event_handle())
     }
 
-    /// Apply the retained component's desired configuration at a legal activation boundary.
+    /// Activate the prepared component, cycling activation if it is already active.
     ///
     /// The component control owner checks every lifecycle result. This operation
     /// preserves the applied ProcessSetup and returns activated but stopped.
@@ -3689,6 +4199,63 @@ impl Plugin {
             .as_mut()
             .ok_or(crate::configuration_capture::ConfigurationCaptureError::Unavailable)?
             .reactivate_configuration_stopped()
+    }
+
+    /// Stop DSP and deactivate the prepared component on its control thread.
+    pub fn deactivate_configuration_stopped(
+        &mut self,
+    ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
+        self.internal
+            .as_mut()
+            .ok_or(crate::configuration_capture::ConfigurationCaptureError::Unavailable)?
+            .deactivate_configuration_stopped()
+    }
+
+    /// Activate the retained, inactive setup after validating its native routing.
+    pub fn activate_configuration_stopped(
+        &mut self,
+    ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
+        self.internal
+            .as_mut()
+            .ok_or(crate::configuration_capture::ConfigurationCaptureError::Unavailable)?
+            .activate_configuration_stopped()
+    }
+
+    /// Reassert the routing of an inactive component with retained process buffers.
+    ///
+    /// Completion includes a normal native decline. The caller must read the
+    /// resulting bus metadata and verify the prepared routes before activation.
+    pub fn confirm_retained_bus_arrangements(
+        &mut self,
+        inputs: &[crate::audio::SpeakerArrangement],
+        outputs: &[crate::audio::SpeakerArrangement],
+    ) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_owned()))?
+            .confirm_retained_bus_arrangements(inputs, outputs)
+    }
+
+    /// Replace the SDK and caller PCM buffers for preapproved masks on an inactive
+    /// component with unchanged processing setup, bus indices and activation.
+    ///
+    /// The caller must account for the existing buffer set and admit the additional
+    /// quote from [crate::audio::ProcessingResourceBounds::stopped_audio_replacement_bytes].
+    /// This checks the current native geometry and leaves both old buffer sets
+    /// intact on failure. Returns the exact bytes of the new audio owners.
+    /// Further routing verification and activation belong to
+    /// the control-thread caller.
+    pub fn replace_stopped_audio_buffers(
+        &mut self,
+        caller: &mut BusAudioBuffers,
+        inputs: &[crate::audio::SpeakerArrangement],
+        outputs: &[crate::audio::SpeakerArrangement],
+        replacement_grant: usize,
+    ) -> Result<usize> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_owned()))?
+            .replace_stopped_audio_buffers(caller, inputs, outputs, replacement_grant)
     }
 
     /// Capture stopped native configuration within a state and byte-buffer grant.
@@ -3763,6 +4330,7 @@ impl Plugin {
     ///
     /// The plugin is told this is a project/session restore ([`StateContext::Project`]). Use
     /// [`Self::load_state_with_context`] when the bytes came from a preset file instead.
+    /// With deferred loading, a restore before the first setup leaves preparation to the caller.
     pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
         self.internal
             .as_mut()
@@ -4523,6 +5091,7 @@ mod public_surface_tests {
         assert!(!plugin.is_processing());
         assert!(!plugin.can_split_editor_processing());
         assert!(plugin.borrow_editor_control().is_err());
+        assert!(plugin.pending_controller_parameter_input().is_err());
         assert!(plugin.split_editor_processing().is_err());
         assert_eq!(
             plugin.capture_restart_source_witness(),
@@ -4826,6 +5395,52 @@ mod public_surface_tests {
 }
 
 #[cfg(test)]
+mod queued_output_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn poll_does_not_consume_replenished_suffix() {
+        let initial = [10, 20, 30];
+        let queue = ArrayQueue::new(initial.len());
+        for value in initial {
+            queue.push(value).unwrap();
+        }
+        // A finite producer makes the old empty-until-drained loop fail
+        // deterministically, without a timing threshold or hanging test.
+        let mut replenishments = initial.len() + 1;
+        let observed: Vec<_> = queued_output_prefix(&queue)
+            .inspect(|value| {
+                if replenishments != 0 {
+                    queue.push(*value + 100).unwrap();
+                    replenishments -= 1;
+                }
+            })
+            .collect();
+        assert_eq!(observed, initial);
+        assert_eq!(replenishments, 1);
+        assert_eq!(
+            queued_output_prefix(&queue).collect::<Vec<_>>(),
+            initial.map(|v| v + 100)
+        );
+        assert_eq!(queued_output_prefix(&queue).next(), None);
+    }
+
+    #[test]
+    fn a_poll_that_observes_empty_never_resumes_into_later_data() {
+        let queue = ArrayQueue::new(2);
+        queue.push(1).unwrap();
+        queue.push(2).unwrap();
+        let mut prefix = queued_output_prefix(&queue);
+        assert_eq!(queue.pop(), Some(1));
+        assert_eq!(queue.pop(), Some(2));
+        assert_eq!(prefix.next(), None);
+        queue.push(3).unwrap();
+        assert_eq!(prefix.next(), None);
+        assert_eq!(queued_output_prefix(&queue).collect::<Vec<_>>(), [3]);
+    }
+}
+
+#[cfg(test)]
 mod output_midi_consumer_tests {
     use super::*;
 
@@ -4865,6 +5480,49 @@ mod output_midi_consumer_tests {
         .join()
         .unwrap();
         assert_eq!(consumer.pop(), Some(note(64)));
+    }
+
+    #[test]
+    fn legacy_poll_keeps_its_filter_and_fifo_across_calls() {
+        let queue = Arc::new(ArrayQueue::new(3));
+        let consumer = OutputMidiConsumer::from_queue(queue.clone());
+        queue
+            .push(PluginEvent::sysex(vec![0xf0, 0x7d, 0xf7]))
+            .unwrap();
+        queue.push(note(60).into()).unwrap();
+        queue
+            .push(PluginEvent::sysex(vec![0xf0, 0x7e, 0xf7]))
+            .unwrap();
+        assert_eq!(consumer.pop(), Some(note(60)));
+        queue.push(note(61).into()).unwrap();
+        assert_eq!(consumer.drain(), [note(61)]);
+        assert_eq!(consumer.pop(), None);
+    }
+
+    #[test]
+    fn owned_poll_preserves_complete_payload_and_event_coordinates() {
+        let expected = [
+            PluginEvent::sysex(vec![0xf0, 0x7d, 1, 0xf7]).at(11),
+            PluginEvent {
+                bus_index: 2,
+                sample_offset: 23,
+                ppq_position: 3.5,
+                flags: 1,
+                data: PluginEventData::NoteExpressionValue {
+                    type_id: 7,
+                    note_id: 61,
+                    value: 0.25,
+                },
+            },
+            PluginEvent::from(note(64)).at(31),
+        ];
+        let queue = Arc::new(ArrayQueue::new(expected.len()));
+        for event in &expected {
+            queue.push(event.clone()).unwrap();
+        }
+        let consumer = OutputEventConsumer::from_queue(queue);
+        assert_eq!(consumer.drain(), expected);
+        assert_eq!(consumer.pop(), None);
     }
 }
 

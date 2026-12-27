@@ -135,7 +135,7 @@ fn attach_retained(
     state.ready = Some(object);
     state.handle = Some(RetainedHandle(Some(handle)));
     drop(state);
-    worker.before_drop_test_hook = Some(Box::new(move |worker| {
+    worker.drop_test_hook = Some(DropTestHook::Before(Box::new(move |worker| {
         let child_producer_registered = worker.process.settlement_producer.is_some();
         let before = worker.process.state;
         let mut cleanup = CleanupObservation {
@@ -165,7 +165,7 @@ fn attach_retained(
         state.child_producer_registered = child_producer_registered;
         // Return to the SAME original SupervisedAudioWorker::Drop and then
         // ProcessOwner::Drop. No fake Settled assignment or second state machine.
-    }));
+    })));
     Ok(())
 }
 
@@ -196,8 +196,9 @@ impl AudioOutputAdapter for NoDevice {
     fn activate_after_discard(
         &self,
         _: RealtimeAudioOutputQuiescenceToken,
-        _: usize,
-    ) -> Result<(), RealtimeAudioOutputControlError> {
+        _: mondrian_media::RealtimeAudioOutputActivation,
+    ) -> Result<mondrian_media::RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError>
+    {
         Err(RealtimeAudioOutputControlError::OutputUnavailable)
     }
     fn buffered_frames(&self) -> usize {

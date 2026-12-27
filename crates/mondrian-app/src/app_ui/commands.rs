@@ -10,6 +10,7 @@ use mondrian_editor_state::Action;
 use mondrian_ui_core::shortcut::ShortcutBinding;
 use mondrian_ui_core::types::{KeyCode, Modifiers};
 
+use crate::app::product_action::TimelineTrimPayloadEdge;
 use crate::app::ui_actions::{
     app_shell_about_action, app_shell_cancel_portable_package_export_action,
     app_shell_export_portable_package_dialog_action, app_shell_gallery_capture_current_action,
@@ -17,7 +18,12 @@ use crate::app::ui_actions::{
     app_shell_new_project_dialog_action, app_shell_open_project_dialog_action,
     app_shell_preferences_action, app_shell_project_settings_action, app_shell_quit_action,
     app_shell_save_project_as_dialog_action, app_shell_sequence_settings_action,
-    timeline_create_basic_title_action,
+    timeline_clear_in_out_points_action, timeline_create_basic_title_action,
+    timeline_extract_range_action, timeline_lift_range_action, timeline_link_selected_clips_action,
+    timeline_roll_selected_cut_to_playhead_action, timeline_set_selected_clips_enabled_action,
+    timeline_slide_selected_clips_action, timeline_slip_selected_clips_action,
+    timeline_trim_selected_clips_to_playhead_action, timeline_unlink_selected_clips_action,
+    viewer_cycle_zoom_action,
 };
 
 /// Stable command descriptor consumed by menus, shortcuts, and preferences.
@@ -60,8 +66,71 @@ pub enum AppUiCommandCategory {
     Timeline,
     /// Playback and playhead navigation commands.
     Transport,
+    /// User-assigned bindings to public extension menu entries.
+    Extensions,
     /// Product help and metadata commands.
     Help,
+}
+
+/// Extension-compatible built-in actions. Focus/workspace actions may be
+/// composed before the one final effect; other actions must be terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtensionPolicy {
+    Prefix,
+    Session,
+    Edit,
+}
+
+pub(super) fn extension_policy(id: &str) -> Option<ExtensionPolicy> {
+    use ExtensionPolicy::*;
+    Some(match id {
+        "workspace.editing"
+        | "workspace.color"
+        | "workspace.audio"
+        | "workspace.compositing"
+        | "panel.assets"
+        | "panel.viewer"
+        | "panel.timeline"
+        | "panel.inspector"
+        | "panel.effects"
+        | "panel.node_graph"
+        | "panel.export" => Prefix,
+
+        "transport.shuttle_stop"
+        | "transport.shuttle_reverse"
+        | "transport.shuttle_forward"
+        | "transport.go_to_start"
+        | "transport.go_to_end"
+        | "transport.step_back"
+        | "transport.step_forward"
+        | "edit.select_all"
+        | "edit.deselect_all"
+        | "viewer.cycle_zoom" => Session,
+
+        "file.import_media"
+        | "timeline.split_at_playhead"
+        | "timeline.mark_in"
+        | "timeline.mark_out"
+        | "edit.duplicate"
+        | "edit.delete_selection"
+        | "edit.ripple_delete_selection"
+        | "timeline.create_basic_title"
+        | "timeline.link_selection"
+        | "timeline.unlink_selection"
+        | "timeline.enable_selection"
+        | "timeline.disable_selection"
+        | "timeline.trim_in_to_playhead"
+        | "timeline.trim_out_to_playhead"
+        | "timeline.roll_cut_to_playhead"
+        | "timeline.slip_source_earlier"
+        | "timeline.slip_source_later"
+        | "timeline.slide_earlier"
+        | "timeline.slide_later"
+        | "timeline.clear_in_out"
+        | "timeline.lift_range"
+        | "timeline.extract_range" => Edit,
+        _ => return None,
+    })
 }
 
 /// Return the descriptor table for built-in app UI commands.
@@ -332,6 +401,132 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             action_mark_out,
         ),
         command(
+            "timeline.link_selection",
+            "链接片段",
+            "链接片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_link_selected_clips_action,
+        ),
+        command(
+            "timeline.unlink_selection",
+            "取消链接片段",
+            "取消链接片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_unlink_selected_clips_action,
+        ),
+        command(
+            "timeline.enable_selection",
+            "启用选中片段",
+            "启用选中片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_enable_selection,
+        ),
+        command(
+            "timeline.disable_selection",
+            "禁用选中片段",
+            "禁用选中片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_disable_selection,
+        ),
+        command(
+            "timeline.trim_in_to_playhead",
+            "将入点修剪至播放头",
+            "将入点修剪至播放头",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_trim_in_to_playhead,
+        ),
+        command(
+            "timeline.trim_out_to_playhead",
+            "将出点修剪至播放头",
+            "将出点修剪至播放头",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_trim_out_to_playhead,
+        ),
+        command(
+            "timeline.roll_cut_to_playhead",
+            "滚动剪切点至播放头",
+            "滚动剪切点至播放头",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_roll_selected_cut_to_playhead_action,
+        ),
+        command(
+            "timeline.slip_source_earlier",
+            "源窗口前移一帧",
+            "源窗口前移一帧",
+            AppUiCommandCategory::Timeline,
+            Some(ShortcutBinding::new(
+                KeyCode::Left,
+                Modifiers { alt: true, ..Modifiers::none() },
+            )),
+            action_slip_source_earlier,
+        ),
+        command(
+            "timeline.slip_source_later",
+            "源窗口后移一帧",
+            "源窗口后移一帧",
+            AppUiCommandCategory::Timeline,
+            Some(ShortcutBinding::new(
+                KeyCode::Right,
+                Modifiers { alt: true, ..Modifiers::none() },
+            )),
+            action_slip_source_later,
+        ),
+        command(
+            "timeline.slide_earlier",
+            "滑动剪辑向前一帧",
+            "滑动剪辑向前一帧",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_slide_earlier,
+        ),
+        command(
+            "timeline.slide_later",
+            "滑动剪辑向后一帧",
+            "滑动剪辑向后一帧",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_slide_later,
+        ),
+        command(
+            "timeline.clear_in_out",
+            "清除入点和出点",
+            "清除入点和出点",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_clear_in_out_points_action,
+        ),
+        command(
+            "timeline.lift_range",
+            "移除范围（Lift）",
+            "移除范围（Lift）",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_lift_range_action,
+        ),
+        command(
+            "timeline.extract_range",
+            "提取范围（Extract）",
+            "提取范围（Extract）",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_extract_range_action,
+        ),
+        command(
+            "viewer.cycle_zoom",
+            "切换监视器缩放",
+            "切换监视器缩放",
+            AppUiCommandCategory::View,
+            None,
+            viewer_cycle_zoom_action,
+        ),
+        command(
             "transport.go_to_start",
             "跳到开始",
             "跳到开始",
@@ -389,8 +584,8 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
         ),
         command(
             "workspace.editing",
-            "编辑工作区",
-            "编辑",
+            "基础工作区",
+            "基础",
             AppUiCommandCategory::Workspace,
             Some(ShortcutBinding::new(KeyCode::Digit1, ctrl_alt())),
             action_workspace_editing,
@@ -413,19 +608,11 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
         ),
         command(
             "workspace.compositing",
-            "合成工作区",
-            "合成",
+            "特效工作区",
+            "特效",
             AppUiCommandCategory::Workspace,
             Some(ShortcutBinding::new(KeyCode::Digit4, ctrl_alt())),
             action_workspace_compositing,
-        ),
-        command(
-            "workspace.export",
-            "导出工作区",
-            "导出",
-            AppUiCommandCategory::Workspace,
-            Some(ShortcutBinding::new(KeyCode::Digit5, ctrl_alt())),
-            action_workspace_export,
         ),
         command(
             "panel.assets",
@@ -481,7 +668,7 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             "导出设置...",
             AppUiCommandCategory::Window,
             Some(ShortcutBinding::new(KeyCode::X, ctrl_alt())),
-            action_focus_export,
+            action_open_export,
         ),
         command(
             "app.about",
@@ -601,6 +788,30 @@ fn action_mark_in() -> Action {
 fn action_mark_out() -> Action {
     Action::MarkOutAtPlayhead
 }
+fn action_enable_selection() -> Action {
+    timeline_set_selected_clips_enabled_action(true)
+}
+fn action_disable_selection() -> Action {
+    timeline_set_selected_clips_enabled_action(false)
+}
+fn action_trim_in_to_playhead() -> Action {
+    timeline_trim_selected_clips_to_playhead_action(TimelineTrimPayloadEdge::In)
+}
+fn action_trim_out_to_playhead() -> Action {
+    timeline_trim_selected_clips_to_playhead_action(TimelineTrimPayloadEdge::Out)
+}
+fn action_slip_source_earlier() -> Action {
+    timeline_slip_selected_clips_action(-1)
+}
+fn action_slip_source_later() -> Action {
+    timeline_slip_selected_clips_action(1)
+}
+fn action_slide_earlier() -> Action {
+    timeline_slide_selected_clips_action(-1)
+}
+fn action_slide_later() -> Action {
+    timeline_slide_selected_clips_action(1)
+}
 fn action_go_to_start() -> Action {
     Action::GoToStart
 }
@@ -634,9 +845,6 @@ fn action_workspace_audio() -> Action {
 fn action_workspace_compositing() -> Action {
     Action::SwitchWorkspace(WorkspacePreset::Compositing)
 }
-fn action_workspace_export() -> Action {
-    Action::SwitchWorkspace(WorkspacePreset::Export)
-}
 fn action_focus_assets() -> Action {
     Action::FocusPanel(PanelKind::Assets)
 }
@@ -655,8 +863,8 @@ fn action_focus_effects() -> Action {
 fn action_focus_node_graph() -> Action {
     Action::FocusPanel(PanelKind::NodeGraph)
 }
-fn action_focus_export() -> Action {
-    Action::FocusPanel(PanelKind::Export)
+fn action_open_export() -> Action {
+    crate::app_ui::panels::DetailPage::Overview.action()
 }
 fn action_about() -> Action {
     app_shell_about_action()

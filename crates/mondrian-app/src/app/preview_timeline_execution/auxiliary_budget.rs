@@ -154,6 +154,7 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                     &value.effect_graph,
                     nested_domain(closure, node, value.placement, canvas, &value.effect_graph)?,
                 )?,
+                TimelineRenderPlanElement::RegisteredTransition(_) => {}
                 TimelineRenderPlanElement::CrossDissolve(value) => {
                     for input in [&value.left, &value.right] {
                         match input {
@@ -324,7 +325,7 @@ fn effect_input_domain(
         TimelineRenderPlanElement::BasicTitle(title) => {
             let request = preview_timeline_title_request(
                 node.materialization_contract(),
-                title,
+                &title.title,
                 resolution,
                 node.color_context().working_color_space(),
             );
@@ -402,7 +403,7 @@ fn title_domain(
     }
     let request = preview_timeline_title_request(
         node.materialization_contract(),
-        title,
+        &title.title,
         node.execution_resolution(),
         node.color_context().working_color_space(),
     );

@@ -17,10 +17,10 @@ pub(super) struct PreparedPlanReservation {
 }
 
 impl AudioRuntimeAdmissionLedger {
-    /// Consume the existing direct-root accounting receipt through actual Plan
-    /// preparation, then complete the sole closure ledger before Session create.
-    /// The caller checks root/window/precompiled scope before dependency IO.
-    pub(super) fn prepare_admitted_root_notes(
+    /// Consume the occurrence's accounting receipt through Plan preparation,
+    /// then complete the sole closure ledger before Session creation. Cached
+    /// and windowed occurrences use the same lowering and completion checks.
+    pub(super) fn prepare_admitted_notes(
         &mut self,
         reservation: PreparedPlanReservation,
         program: std::sync::Arc<crate::CompiledAudioProgram>,
@@ -32,7 +32,7 @@ impl AudioRuntimeAdmissionLedger {
         if reservation.output_id != program.output_id() {
             return Err(AudioRuntimeBuildError::StaleResourceAdmission);
         }
-        let plan = std::sync::Arc::new(crate::PreparedAudioPlan::prepare_admitted_root_notes(
+        let plan = std::sync::Arc::new(crate::PreparedAudioPlan::prepare_admitted_notes(
             program,
             contract,
             dependencies,
@@ -43,9 +43,9 @@ impl AudioRuntimeAdmissionLedger {
         Ok(plan)
     }
 
-    /// Admit only the direct unwindowed compiler's nonempty selected Note family.
     /// B0 and all four lowering phases use their existing consumers; Ac is the
-    /// compiler's checked request. The receipt still belongs to this ledger.
+    /// fresh compiler's checked request or the cached owner's measured payload.
+    /// The receipt still belongs to this sole closure ledger.
     pub(super) fn reserve_compiled_note_plan(
         &mut self,
         sequence_id: SequenceId,
@@ -58,6 +58,8 @@ impl AudioRuntimeAdmissionLedger {
             notes.lanes,
             notes.events,
             notes.key_bytes,
+            notes.expression_points,
+            notes.modulation_curves,
         )?;
         let requested = base
             .checked_add(notes.compiler_bytes)
@@ -68,6 +70,23 @@ impl AudioRuntimeAdmissionLedger {
                 output_id,
             })?;
         self.reserve_prepared_plan(sequence_id, output_id, requested)
+    }
+
+    /// Observe the already retained frozen Program without allocating or creating
+    /// a second Note payload. Lowering requests use executable lengths; Ac also
+    /// includes spare capacities and keys in empty lanes retained by the cache.
+    pub(super) fn reserve_cached_note_plan(
+        &mut self,
+        sequence_id: SequenceId,
+        program: &crate::CompiledAudioProgram,
+    ) -> Result<PreparedPlanReservation, AudioRuntimeBuildError> {
+        let overflow = || AudioRuntimeBuildError::ResourceExtentOverflow {
+            category: AudioRuntimeResourceCategory::PreparedLogicalBytes,
+            sequence_id,
+            output_id: program.output_id(),
+        };
+        let request = program.retained_note_storage_request().map_err(|_| overflow())?;
+        self.reserve_compiled_note_plan(sequence_id, program.output_id(), program.graph(), request)
     }
 
     pub(super) fn reserve_prepared_plan(

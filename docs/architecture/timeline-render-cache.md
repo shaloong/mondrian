@@ -39,7 +39,7 @@ includes Sequence field order. The later field prefilter/weave and encoded scan
 tags are delivery work and remain outside this pre-Program-Output Store.
 
 `mondrian-render-cache` accepts only that opaque resolved identity plus the
-physical artifact envelope: exact output extent, lossless RGBA32F format, and
+physical artifact envelope of exact output extent, image sampling, lossless RGBA32F format, and
 the Core alpha-format admission set. Actual artifact association must be admitted by that identity. There is no public partial builder or raw-digest
 constructor. Program Output, authored Preview codec/format, monitor/ICC,
 Scopes, signal warnings, scheduling, and author revision are excluded because
@@ -55,27 +55,69 @@ of clearing unrelated cache entries.
 
 ## Artifact and Store
 
-Artifact schema version 2 stores independent little-endian RGBA32F frames compressed losslessly
-with Zstandard. The header binds the complete key, dimensions, decoded and
-compressed lengths, format/actual-alpha contracts, and SHA-256 over actual alpha, working color space, extent and decoded Float bits. Changing an admitted actual alpha tag without rewriting the checksum is corruption.
-Reads enforce both compressed and decoded byte limits before accepting pixels;
-truncation, checksum mismatch, identity mismatch and decompression overflow
-fail closed. Publication and decode also verify that payload dimensions match
-the extent carried by the typed identity envelope. One corrupt content address
-is removed locally.
+Artifact schema 3 (`MNDRC003`) stores little-endian RGBA32F compressed with
+Zstandard. The header binds the key, format and lengths. The checksum covers
+actual alpha association, working color space, extent, image sampling and decoded
+Float bits. Both directions validate the physical envelope and byte limits.
+A corrupt artifact is rejected even when local removal fails.
 
-Canonical identity schema 3 lives in the independent `timeline-render-v3`
-Store namespace. Canonical encodings are domain-separated, length-delimited and covered
-by a golden digest test; future pixel-algorithm changes must bump the render
-semantics epoch or namespace. The golden digest uses current render-semantics
-epoch 3 and the exact alpha-admission bitmap. Its expected bytes were separately
-recomputed from the documented domain/length/value encoding; no older identity
-reader is introduced.
+Three versions serve different purposes. The `timeline-render-v3` directory groups
+the physical artifacts. The `mondrian.timeline-render-cache.identity.v8` domain
+invalidates earlier placement math. The resolved visual epoch versions upstream
+pixel semantics. Changing pixel math must rotate the relevant identity even
+when the binary layout stays the same.
 
-Complete bytes are published through `mondrian-storage`'s sibling temporary
-file and typed durable atomic-publication boundary. The Store uses two-level
-digest fan-out, scans only its versioned owned namespace, and enforces an LRU
-compressed-byte budget. It never writes into `.mdp`.
+Publication uses `mondrian-storage`'s durable sibling replacement. The Store
+indexes only `aa/bb/<digest>.mrc` where `aabb` is the start of the lowercase
+digest. Startup reconstructs order from modification time with path as a tie
+breaker. Hits update recency in memory only. Eviction charges compressed bytes,
+skips a locked file for the rest of that pass and keeps its charge until
+removal or a confirmed miss. The budget can be exceeded while removal is
+blocked. Cache contents never enter `.mdp`.
+
+## Disk policy and maintenance
+
+The editor chooses one machine-local preview store at startup. Default roots
+are `%LOCALAPPDATA%\Mondrian\cache` on Windows, `~/Library/Caches/Mondrian` on
+macOS and `$XDG_CACHE_HOME/Mondrian/cache` on Linux (use `~/.cache` when XDG
+is absent or relative). A missing absolute root disables this optional cache.
+The working directory is never used as a fallback. Project proxy locations
+and the in-memory frame store have separate owners and budgets.
+
+Preferences displays the current store, occupancy and hit/miss counters. Saved
+policy edits take effect at next startup. Online clear runs on the existing
+cache worker, under the store's writer ownership, and reports its own terminal
+result. Active Preview may repopulate cleared entries.
+
+Run the following CLI commands with the editor closed. The configure example
+uses the platform default path, a 20 GiB logical budget and 2 GiB of reserved
+free space. Replace `default` with a quoted absolute directory to move future
+writes. A path change leaves the previous directory untouched.
+
+```text
+mondrian --preview-cache status
+mondrian --preview-cache configure default 20 2
+mondrian --preview-cache clear
+mondrian --preview-cache reset
+```
+
+The editor reads `preview-cache.json` under the app data directory. Configure
+and reset publish the policy atomically for the next startup. Capacity and
+reserve use whole GiB, with positive capacity and a nonnegative reserve.
+Malformed settings leave the cache unavailable until corrected or reset.
+Status reports the effective policy and compressed artifact bytes. Clear
+removes only recognized artifacts in the current versioned namespace.
+It leaves directories, the writer lock, unknown files and other versions
+alone. A running writer excludes other writers and offline cleanup, not
+read-only status. If cleanup fails it can be partial. Check status again.
+
+Writes check available space for a complete temporary sibling before
+replacement. A low-space decision skips publication without clearing the
+store. Eviction makes room for the final compressed charge before writing,
+crediting a replaced artifact once. Locked entries count toward the budget.
+Space checks are snapshots, not guarantees against other writers on the
+volume or filesystem overhead. A failed cache operation leaves ordinary
+rendering available.
 
 ## Concurrency and Preview Adapter
 

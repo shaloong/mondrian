@@ -506,16 +506,16 @@ impl RealtimeAudioOutputManager {
         handle.is_quiescent(token)
     }
 
-    /// Atomically trim an exact prefix and activate callback PCM consumption.
+    /// Trim an exact prefix and activate only for the requested callback boundary.
     pub fn activate_after_discard(
         &self,
         token: RealtimeAudioOutputQuiescenceToken,
-        frames: usize,
-    ) -> Result<(), RealtimeAudioOutputControlError> {
+        activation: crate::RealtimeAudioOutputActivation,
+    ) -> Result<crate::RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError> {
         let Some(handle) = &self.handle else {
             return Err(RealtimeAudioOutputControlError::OutputUnavailable);
         };
-        handle.activate_after_discard(token, frames)
+        handle.activate_after_discard(token, activation)
     }
 
     /// Return PCM frames currently queued on the current stream.

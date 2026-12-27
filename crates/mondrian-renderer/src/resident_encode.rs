@@ -395,6 +395,7 @@ mod windows_impl {
         max_slots: usize,
         poisoned_sources: Vec<GpuResidentEncoderInputLease>,
         poisoned_destinations: Vec<D3D12ResidentEncodeInputFrame>,
+        // Owns the renderer runtime through the last raw COM resource above.
         pub(super) encoder_device_root: RendererHwAccelDeviceContext,
         pub(super) diagnostics: D3D12ResidentEncodeAdapterDiagnostics,
     }
@@ -441,9 +442,10 @@ mod windows_impl {
                 .map_err(|error| create_error("CreateFence(video_done)", error))?;
             let completion_fence = unsafe { raw_device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
                 .map_err(|error| create_error("CreateFence(completion)", error))?;
-            let encoder_device_root = RendererHwAccelDeviceContext::from_d3d12_device(
-                raw_device.clone(),
-            )
+            // SAFETY: raw_device came from the HAL of this exact wgpu device.
+            let encoder_device_root = unsafe {
+                RendererHwAccelDeviceContext::from_d3d12_device(raw_device.clone(), device.clone())
+            }
             .map_err(|error| ResidentEncodeAdapterCreateError::MediaDeviceRoot {
                 reason: error.to_string(),
             })?;

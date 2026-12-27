@@ -44,6 +44,12 @@ pub use signal::{
     ReferenceOutputSignalError,
 };
 
+#[cfg(any(
+    test,
+    all(windows, any(feature = "native-aja", feature = "native-decklink"))
+))]
+mod native_shutdown;
+
 #[cfg(all(windows, feature = "native-aja"))]
 mod native_aja;
 #[cfg(all(windows, feature = "native-aja"))]

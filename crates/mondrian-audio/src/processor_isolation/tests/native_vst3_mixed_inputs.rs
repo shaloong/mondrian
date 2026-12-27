@@ -1,4 +1,4 @@
-//! Owned native DLL + canonical DAG controls; no third-party or RT grant.
+//! Owned native binary + canonical DAG controls; no third-party or RT grant.
 use super::*;
 use crate::{
     compile_audio_program, AudioCompileRequest, AudioContinuityEpoch, AudioPcmSource,
@@ -38,25 +38,34 @@ impl AudioPcmSource for Source {
 }
 
 #[test]
-#[ignore = "requires matching Product and rebuilt VST3 sidechain modes10/11 under native Job"]
+#[ignore = "requires matching Product and rebuilt VST3 mixed/cold-notice sidechain under native supervision"]
 fn installed_vst3_mixed_inputs_preserve_native_state_layout_and_dag_pcm() {
     let helper = PathBuf::from(std::env::var_os("MONDRIAN_VST3_TEST_HELPER").unwrap());
     let plugin = PathBuf::from(std::env::var_os("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN").unwrap());
     let catalog =
         Arc::new(DiscoveredVst3AudioProcessorSpecResolver::discover(helper, [plugin]).unwrap());
     assert_eq!(catalog.descriptors().len(), 1);
-    for (port_mode, layout, input_layouts, output_weights) in [
+    for (port_mode, layout, input_layouts, output_weights, latency) in [
         (
             10,
             AudioChannelLayout::Stereo,
             [AudioChannelLayout::Mono, AudioChannelLayout::Stereo],
             [2.875, 4.0],
+            3,
         ),
         (
             11,
             AudioChannelLayout::Mono,
             [AudioChannelLayout::Stereo, AudioChannelLayout::Mono],
             [2.125, 0.0],
+            3,
+        ),
+        (
+            19,
+            AudioChannelLayout::Stereo,
+            [AudioChannelLayout::Mono, AudioChannelLayout::Stereo],
+            [2.875, 4.0],
+            7,
         ),
     ] {
         for rate in [44_100, 48_000] {
@@ -164,7 +173,7 @@ fn installed_vst3_mixed_inputs_preserve_native_state_layout_and_dag_pcm() {
                     )
                     .unwrap(),
                 );
-                assert_eq!(plan.public_output_lookahead_frames(), 3);
+                assert_eq!(plan.public_output_lookahead_frames(), latency);
                 let mut session = AudioRenderSession::new(plan).unwrap();
                 for (epoch, start, parts) in [
                     (1, 0, vec![4, 4, 4]),

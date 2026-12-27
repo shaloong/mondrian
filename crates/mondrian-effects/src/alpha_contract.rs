@@ -82,7 +82,8 @@ impl EffectAlphaContract {
                 EffectAlphaOutputContract::Negotiated(formats) => !formats.is_empty(),
             }
     }
-    /// Formats covered by a zero-input producer's output storage declaration.
+    /// Explicit output-staging formats, independent of an entering image.
+    /// Used by zero-input sources and by named-image providers alike.
     pub const fn source_outputs(self) -> ColorFrameAlphaFormats {
         match self.output {
             EffectAlphaOutputContract::Preserve => ColorFrameAlphaFormats::NONE,
@@ -93,6 +94,14 @@ impl EffectAlphaContract {
     /// Validate an exact zero-input output association.
     pub const fn admits_source_output(self, output: ColorFrameAlpha) -> bool {
         self.is_valid_source() && self.source_outputs().contains(output)
+    }
+    /// Named images have input admission but no single entering association
+    /// from which an output could implicitly be preserved.
+    pub const fn is_valid_named(self) -> bool {
+        self.is_valid() && !self.source_outputs().is_empty()
+    }
+    pub const fn admits_named_output(self, output: ColorFrameAlpha) -> bool {
+        self.is_valid_named() && self.source_outputs().contains(output)
     }
     /// Validate the exact output against the retained declaration and input.
     pub const fn admits_output(self, input: ColorFrameAlpha, output: ColorFrameAlpha) -> bool {

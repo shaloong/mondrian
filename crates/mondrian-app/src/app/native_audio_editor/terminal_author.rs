@@ -77,15 +77,46 @@ fn member(
     author: &AuthoringSession,
     proposal: &NativeAudioAuthorProposal,
 ) -> Result<NativeAudioTerminalAuthorMember> {
-    let target = proposal.target();
-    if !proposal.terminal()
-        || target.root_plan != target.local_plan
-        || target.root_session != target.local_session
-    {
+    if !proposal.terminal() {
         return Err(failure(
-            "headless author requires a terminal direct-root prefix",
+            "headless terminal author requires a terminal prefix",
         ));
     }
+    let (sequence, owner, processor) = headless_author_target(author, proposal)?;
+    Ok(NativeAudioTerminalAuthorMember {
+        owner,
+        processor_id: processor.id,
+        expected_definition: processor.definition.clone(),
+        update: author_projection::project_update(
+            sequence, owner, processor, None, proposal, None,
+        )?,
+        completion: proposal.completion(),
+    })
+}
+
+/// The gesture spans binding and PCM-epoch changes on its retained occurrence.
+fn same_windowless_author_occurrence(
+    previous: NativeAudioEditorTarget,
+    current: NativeAudioEditorTarget,
+) -> bool {
+    previous.root_plan == current.root_plan
+        && previous.root_session == current.root_session
+        && previous.local_plan == current.local_plan
+        && previous.local_session == current.local_session
+        && previous.instance == current.instance
+        && previous.owner == current.owner
+        && previous.insertion == current.insertion
+}
+
+fn headless_author_target<'a>(
+    author: &'a AuthoringSession,
+    proposal: &NativeAudioAuthorProposal,
+) -> Result<(
+    &'a mondrian_timeline::Sequence,
+    NativeAudioAuthorOwner,
+    &'a mondrian_timeline::audio::AudioProcessorInstance,
+)> {
+    let target = proposal.target();
     let rack = match target.insertion {
         Insertion::PreFader => AudioChannelStripRack::PreFader,
         Insertion::PostFader => AudioChannelStripRack::PostFader,
@@ -113,15 +144,7 @@ fn member(
     let processor =
         inspect_native_audio_authoring(sequence, &address, target.instance, &processor.definition)
             .map_err(failure)?;
-    Ok(NativeAudioTerminalAuthorMember {
-        owner,
-        processor_id: target.instance,
-        expected_definition: processor.definition.clone(),
-        update: author_projection::project_update(
-            sequence, owner, processor, None, proposal, None,
-        )?,
-        completion: proposal.completion(),
-    })
+    Ok((sequence, owner, processor))
 }
 
 impl AppState {
@@ -132,6 +155,7 @@ impl AppState {
         renderer_id: AudioPcmRendererMaterializationId,
         generation: u64,
         proposal: NativeAudioAuthorProposal,
+        observed_at: Instant,
     ) -> Result<()> {
         if matches!(&self.native_audio_author_work, Some(NativeAudioAuthorWork::Terminal(work))
             if matches!(work.phase, Phase::Finished) && work.members.iter().any(|p| p.same_retained_proposal(&proposal)))
@@ -140,18 +164,36 @@ impl AppState {
         }
         let terminal = matches!(self.native_audio_author_work, Some(NativeAudioAuthorWork::Terminal(ref w)) if w.blocks_source_replacement());
         let legacy_busy = matches!(self.native_audio_author_work, Some(NativeAudioAuthorWork::Single(ref w)) if w.blocks_source_replacement());
-        if !terminal && (self.native_audio_editor.is_some() || legacy_busy || !proposal.terminal())
+        if !terminal
+            && self
+                .native_audio_author_work
+                .as_ref()
+                .and_then(NativeAudioAuthorWork::single)
+                .is_some_and(|work| work.headless_target.is_some())
         {
-            return self.observe_native_audio_author_proposal(proposal);
+            return self.observe_headless_native_audio_prefix(generation, proposal, observed_at);
+        }
+        let surface_owns_proposal = self.native_audio_editor.as_ref().is_some_and(|surface| {
+            surface.payload.sequence_id == proposal.sequence()
+                && surface.locator.matches_target(proposal.target())
+                && (surface.target.is_some() || surface.queued.is_some())
+        });
+        if !terminal && (surface_owns_proposal || legacy_busy) {
+            return self.observe_native_audio_author_proposal_at(proposal, observed_at);
+        }
+        if !terminal && !proposal.terminal() {
+            return self.observe_headless_native_audio_prefix(generation, proposal, observed_at);
         }
         if generation != self.audio_playback_snapshot().generation {
             return Ok(());
         }
         let author =
             self.authoring.as_ref().ok_or_else(|| failure("native author Session closed"))?;
-        if self.active_sequence().is_none_or(|s| s.id != proposal.sequence()) {
-            return Err(failure("native author active Sequence changed"));
-        }
+        let renderer = self.capture_headless_author_source()?;
+        let playback_root =
+            self.native_author_playback_root(proposal.sequence()).ok_or_else(|| {
+                failure("native author Sequence is outside the installed playback graph")
+            })?;
         if terminal {
             let Some(NativeAudioAuthorWork::Terminal(work)) = &mut self.native_audio_author_work
             else {
@@ -160,10 +202,7 @@ impl AppState {
             if work.group.session_id() != author.session_id()
                 || work.group.sequence_id() != proposal.sequence()
                 || work.renderer_id != renderer_id
-                || !self
-                    .native_audio_renderer
-                    .as_ref()
-                    .is_some_and(|r| Weak::ptr_eq(r, &work.renderer))
+                || !Weak::ptr_eq(&renderer, &work.renderer)
             {
                 return Err(failure(
                     "terminal author delivery belongs to another Source",
@@ -177,7 +216,7 @@ impl AppState {
             ) {
                 // An already acknowledged anchor is correlation only. Late
                 // suffixes remain outstanding at the original Runtime.
-                return self.retry_native_audio_terminal_author();
+                return self.retry_native_audio_terminal_author(|| observed_at);
             }
             if !work.members.iter().any(|p| p.same_retained_proposal(&proposal)) {
                 let anchor = work.members[0].target();
@@ -202,21 +241,12 @@ impl AppState {
             // Pure canonical admission. Audio checks the actual native pin,
             // retained objects/frontier and Preserved policy before publication.
             let first = member(author, &proposal)?;
-            let renderer = self
-                .native_audio_renderer
-                .as_ref()
-                .ok_or_else(|| failure("native author captured Source retired"))?
-                .clone();
-            // Match the actual slot before any upgrade; a stale Weak probe
-            // must never make the UI the last native renderer owner.
-            let actual: Weak<dyn mondrian_media::AudioPcmRenderer> = renderer.clone();
-            if !self.audio_playback.matches_source_weak(&actual) {
-                return Err(failure(
-                    "native author captured renderer is not the Media Source",
-                ));
-            }
             let author = self.authoring.as_mut().expect("admitted Session");
-            let group = author.begin_native_audio_terminal_group(proposal.sequence(), first)?;
+            let group = author.begin_native_audio_playback_terminal_group(
+                playback_root,
+                proposal.sequence(),
+                first,
+            )?;
             // Retain the real group before compilation or queue admission can fail.
             self.native_audio_author_work = Some(NativeAudioAuthorWork::Terminal(Box::new(
                 TerminalAuthorWork {
@@ -228,12 +258,83 @@ impl AppState {
                 },
             )));
         }
-        self.retry_native_audio_terminal_author()
+        self.retry_native_audio_terminal_author(|| observed_at)
+    }
+
+    fn capture_headless_author_source(&self) -> Result<Weak<TimelineAudioPcmRenderer>> {
+        let renderer = self
+            .native_audio_renderer
+            .as_ref()
+            .ok_or_else(|| failure("native author captured Source retired"))?;
+        // Match the actual slot before any upgrade; a stale Weak probe
+        // must never make the UI the last native renderer owner.
+        let actual: Weak<dyn mondrian_media::AudioPcmRenderer> = renderer.clone();
+        if !self.audio_playback.matches_source_weak(&actual) {
+            return Err(failure(
+                "native author captured renderer is not the Media Source",
+            ));
+        }
+        Ok(renderer.clone())
+    }
+
+    fn observe_headless_native_audio_prefix(
+        &mut self,
+        generation: u64,
+        proposal: NativeAudioAuthorProposal,
+        observed_at: Instant,
+    ) -> Result<()> {
+        if generation != self.audio_playback_snapshot().generation {
+            return Ok(());
+        }
+        let captured = self.capture_headless_author_source()?;
+        let playback_root =
+            self.native_author_playback_root(proposal.sequence()).ok_or_else(|| {
+                failure("native author Sequence is outside the installed playback graph")
+            })?;
+        let work = self.native_audio_author_work.as_ref().and_then(NativeAudioAuthorWork::single);
+        if let Some(work) = work.filter(|work| work.blocks_source_replacement()) {
+            // Media admitted the new proposal against the current installed claim.
+            // That claim is checked again when queuing work, independently of
+            // the author transaction's retained occurrence.
+            if !work
+                .headless_target
+                .is_some_and(|target| same_windowless_author_occurrence(target, proposal.target()))
+                || self.authoring_session_id() != Some(work.session_id)
+                || work.sequence_id != proposal.sequence()
+                || !Weak::ptr_eq(&work.renderer, &captured)
+            {
+                return Err(failure(
+                    "native author prefix belongs to another captured owner",
+                ));
+            }
+        }
+        if self.retry_native_audio_author_prefix(&proposal)? {
+            return Ok(());
+        }
+        let author =
+            self.authoring.as_ref().ok_or_else(|| failure("native author Session closed"))?;
+        let (sequence, owner, processor) = headless_author_target(author, &proposal)?;
+        let update =
+            author_projection::project_update(sequence, owner, processor, None, &proposal, None)?;
+        let definition = processor.definition.clone();
+        self.admit_native_audio_author_update(
+            proposal,
+            owner,
+            definition,
+            captured,
+            update,
+            Some(playback_root),
+            observed_at,
+        )
     }
 
     /// Retry only a retained host candidate or the original Media resume key.
     /// No post-publication path builds another request or author candidate.
-    pub(in crate::app) fn retry_native_audio_terminal_author(&mut self) -> Result<()> {
+    /// Sample the clock only when a prepared candidate reaches publication.
+    pub(in crate::app) fn retry_native_audio_terminal_author(
+        &mut self,
+        observe_at: impl FnOnce() -> Instant,
+    ) -> Result<()> {
         let Some(NativeAudioAuthorWork::Terminal(work)) = &mut self.native_audio_author_work else {
             return Ok(());
         };
@@ -278,7 +379,7 @@ impl AppState {
         match &mut work.phase {
             Phase::Preparing(candidate) => {
                 if candidate.prepared_key.is_some() {
-                    return self.publish_native_audio_terminal_candidate();
+                    return self.publish_native_audio_terminal_candidate(observe_at());
                 }
                 if candidate.admission.is_some() {
                     return Ok(());
@@ -295,7 +396,7 @@ impl AppState {
                             program: Arc::new(
                                 mondrian_audio::compile_audio_program(
                                     sequence,
-                                    renderer.native_author_compile_request(output.id),
+                                    renderer.native_author_compile_request(sequence.id, output.id),
                                 )
                                 .map_err(failure)?,
                             ),
@@ -330,7 +431,7 @@ impl AppState {
         Ok(())
     }
 
-    fn publish_native_audio_terminal_candidate(&mut self) -> Result<()> {
+    fn publish_native_audio_terminal_candidate(&mut self, observed_at: Instant) -> Result<()> {
         let Some(NativeAudioAuthorWork::Terminal(work)) = &mut self.native_audio_author_work else {
             return Ok(());
         };
@@ -358,9 +459,9 @@ impl AppState {
         // this phase/group and resumes only the original producer-owned Work.
         work.phase = Phase::Published { key, queued: false };
         if let Some(commit) = commit {
-            self.consume_native_audio_authoring_commit(commit)?;
+            self.consume_native_audio_authoring_commit(commit, observed_at)?;
         }
-        self.retry_native_audio_terminal_author()
+        self.retry_native_audio_terminal_author(|| observed_at)
     }
 
     pub(in crate::app) fn observe_native_audio_terminal_prepared(
@@ -369,6 +470,7 @@ impl AppState {
         generation: u64,
         proposal: NativeAudioAuthorProposal,
         key: AudioPcmNativeAuthorResumeKey,
+        observed_at: Instant,
     ) -> Result<()> {
         let Some(NativeAudioAuthorWork::Terminal(work)) = &mut self.native_audio_author_work else {
             return Ok(());
@@ -391,7 +493,7 @@ impl AppState {
                 return Ok(());
             }
             candidate.prepared_key = Some(key);
-            self.publish_native_audio_terminal_candidate()?;
+            self.publish_native_audio_terminal_candidate(observed_at)?;
         }
         Ok(())
     }
@@ -403,6 +505,7 @@ impl AppState {
         proposal: NativeAudioAuthorProposal,
         key: AudioPcmNativeAuthorResumeKey,
         status: AudioPcmNativeAuthorTerminalBatchStatus,
+        observed_at: Instant,
     ) -> Result<bool> {
         let Some(NativeAudioAuthorWork::Terminal(work)) = &mut self.native_audio_author_work else {
             return Ok(false);
@@ -440,7 +543,8 @@ impl AppState {
         match (&mut work.phase, status) {
             (
                 Phase::Preparing(candidate),
-                AudioPcmNativeAuthorTerminalBatchStatus::Refused(reason),
+                status @ (AudioPcmNativeAuthorTerminalBatchStatus::Refused(_)
+                | AudioPcmNativeAuthorTerminalBatchStatus::AwaitingSource { .. }),
             ) if !parked => {
                 // No canonical publication occurred. This completed Prepare
                 // cannot resume; Media retains retirement custody and credit.
@@ -455,10 +559,10 @@ impl AppState {
                 let attempted_members = candidate.submitted;
                 work.phase = Phase::Collecting { attempted_members };
                 tracing::debug!(
-                    ?reason,
+                    ?status,
                     "terminal native frontier awaits additional real members"
                 );
-                self.retry_native_audio_terminal_author()?;
+                self.retry_native_audio_terminal_author(|| observed_at)?;
             }
             (
                 Phase::Published { .. },
@@ -479,7 +583,7 @@ impl AppState {
                 } else {
                     Phase::PublishedWorkUnavailable
                 };
-                self.retry_native_audio_terminal_author()?;
+                self.retry_native_audio_terminal_author(|| observed_at)?;
             }
             _ => {}
         }

@@ -4,16 +4,20 @@
 //! values. With signed i64 sample/zero numerators, positive i64 denominators
 //! and duration numerator, and a nonzero u32 rate, the numerator needs at most
 //! 190 bits and denominator at most 158 bits. Constant meter projection needs
-//! at most 207 bits. Four fixed limbs suffice; no general bigint is required.
+//! at most 207 bits. A signed rational bar anchor adds at most 64 bits.
+//! Five fixed limbs cover both paths, including binary64 rounding scratch.
 
+use super::ProcessMeter;
 use std::cmp::Ordering;
 
+const LIMBS: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Wide([u64; 4]);
+struct Wide([u64; LIMBS]);
 
 impl Wide {
     fn from_u128(value: u128) -> Self {
-        Self([value as u64, (value >> 64) as u64, 0, 0])
+        Self([value as u64, (value >> 64) as u64, 0, 0, 0])
     }
 
     fn product(left: u128, right: u64) -> Self {
@@ -21,11 +25,11 @@ impl Wide {
         // The product of two u64 values plus the preceding high carry fits
         // u128: (2^64-1)^2 + (2^64-2) < 2^128.
         let high = (left >> 64) * u128::from(right) + (low >> 64);
-        Self([low as u64, high as u64, (high >> 64) as u64, 0])
+        Self([low as u64, high as u64, (high >> 64) as u64, 0, 0])
     }
 
     fn is_zero(self) -> bool {
-        self.0 == [0; 4]
+        self.0 == [0; LIMBS]
     }
 
     fn bits(self) -> u32 {
@@ -48,15 +52,15 @@ impl Wide {
     }
 
     fn shift_left(self, shift: u32) -> Self {
-        debug_assert!(self.is_zero() || self.bits() + shift <= 256);
+        debug_assert!(self.is_zero() || self.bits() + shift <= (LIMBS * 64) as u32);
         let words = (shift / 64) as usize;
         let bits = shift % 64;
-        let mut result = [0; 4];
+        let mut result = [0; LIMBS];
         for (index, limb) in self.0.into_iter().enumerate() {
             let destination = index + words;
-            if destination < 4 {
+            if destination < LIMBS {
                 result[destination] |= limb << bits;
-                if bits != 0 && destination + 1 < 4 {
+                if bits != 0 && destination + 1 < LIMBS {
                     result[destination + 1] |= limb >> (64 - bits);
                 }
             }
@@ -66,7 +70,7 @@ impl Wide {
 
     fn subtract(self, other: Self) -> Self {
         debug_assert!(self.compare(other) != Ordering::Less);
-        let mut result = [0; 4];
+        let mut result = [0; LIMBS];
         let mut borrow = false;
         for (index, result) in result.iter_mut().enumerate() {
             let (difference, first) = self.0[index].overflowing_sub(other.0[index]);
@@ -78,9 +82,8 @@ impl Wide {
         Self(result)
     }
 
-    // All meter products are at most 207 bits, below this fixed scratch width.
     fn multiply(self, factor: u64) -> Self {
-        let mut result = [0; 4];
+        let mut result = [0; LIMBS];
         let mut carry = 0_u128;
         for (target, limb) in result.iter_mut().zip(self.0) {
             let product = u128::from(limb) * u128::from(factor) + carry;
@@ -92,7 +95,7 @@ impl Wide {
     }
 
     fn add(self, other: Self) -> Self {
-        let mut result = [0; 4];
+        let mut result = [0; LIMBS];
         let mut carry = 0_u128;
         for (index, target) in result.iter_mut().enumerate() {
             let sum = u128::from(self.0[index]) + u128::from(other.0[index]) + carry;
@@ -104,6 +107,10 @@ impl Wide {
     }
 
     fn remainder(self, denominator: Self) -> Self {
+        if let ([numerator, 0, 0, 0, 0], [denominator, 0, 0, 0, 0]) = (self.0, denominator.0) {
+            return Self::from_u128(u128::from(numerator % denominator));
+        }
+
         let mut remainder = Self::from_u128(0);
         for bit in (0..self.bits() as usize).rev() {
             remainder = remainder.shift_left(1);
@@ -127,6 +134,16 @@ fn nearest_even(numerator: Wide, denominator: Wide, negative: bool) -> f64 {
         // Mathematical zero has no authored negative-zero sign.
         return 0.0;
     }
+    // Both casts are exact through 2^53 inclusive. Binary64 division then
+    // performs the sole rounding step, as in the wide path below.
+    const MAX_EXACT_INTEGER: u64 = 1 << 53;
+    if let ([numerator, 0, 0, 0, 0], [denominator, 0, 0, 0, 0]) = (numerator.0, denominator.0) {
+        if numerator <= MAX_EXACT_INTEGER && denominator <= MAX_EXACT_INTEGER {
+            let value = numerator as f64 / denominator as f64;
+            return if negative { -value } else { value };
+        }
+    }
+
     let mut exponent = numerator.bits() as i32 - denominator.bits() as i32;
     let smaller = if exponent >= 0 {
         numerator.compare(denominator.shift_left(exponent as u32)) == Ordering::Less
@@ -149,7 +166,7 @@ fn nearest_even(numerator: Wide, denominator: Wide, negative: bool) -> f64 {
     debug_assert!(remainder.compare(normalized_denominator) == Ordering::Less);
     // The leading normalized bit is exactly one. Generate its following 52
     // bits with long division, maintaining 0 <= remainder < denominator.
-    // The normalized divisor is <=207 bits, hence 2*remainder is <=208 bits.
+    // The normalized divisor fits below the top bit, leaving room to double.
     let mut significand = 1_u64;
     for _ in 0..52 {
         remainder = remainder.shift_left(1);
@@ -212,9 +229,9 @@ pub(super) fn tempo(duration_numerator: i64, duration_denominator: i64) -> f64 {
     )
 }
 
-/// Exact Euclidean bar floor, then one binary64 rounding. A quotient is never
-/// narrowed to CLAP's i32 bar number: VST3 has no corresponding integer field.
-#[allow(clippy::too_many_arguments)]
+/// Exact Euclidean bar floor relative to the meter origin, followed by one
+/// binary64 rounding of the absolute project PPQ of that bar start.
+/// Reference and meter scalars are validated by `ProcessMusicalReference`.
 pub(super) fn bar_start(
     sample: i64,
     rate: u32,
@@ -222,38 +239,76 @@ pub(super) fn bar_start(
     zero_denominator: i64,
     duration_numerator: i64,
     duration_denominator: i64,
-    meter_numerator: u16,
-    meter_denominator: u16,
+    meter: ProcessMeter,
 ) -> Option<f64> {
-    if rate == 0
-        || zero_denominator <= 0
-        || duration_numerator <= 0
-        || duration_denominator <= 0
-        || meter_numerator == 0
-        || meter_denominator == 0
-    {
+    if rate == 0 {
         return None;
     }
     let difference = i128::from(sample) * i128::from(zero_denominator)
         - i128::from(zero_numerator) * i128::from(rate);
-    let numerator = Wide::product(difference.unsigned_abs(), duration_denominator as u64)
-        .multiply(u64::from(meter_denominator));
-    let denominator = Wide::product(
+    let beat_numerator = Wide::product(difference.unsigned_abs(), duration_denominator as u64);
+    let beat_denominator = Wide::product(
         u128::from(rate) * zero_denominator as u128,
         duration_numerator as u64,
     );
-    let bar_divisor = denominator.multiply(4 * u64::from(meter_numerator));
+    let (origin_numerator, origin_denominator) = meter.origin;
+    // Express beat and origin over a single exact denominator before subtraction.
+    let (displacement, negative, origin, common_denominator) = if origin_numerator == 0 {
+        (
+            beat_numerator,
+            difference < 0,
+            Wide::from_u128(0),
+            beat_denominator,
+        )
+    } else {
+        let origin = beat_denominator.multiply(origin_numerator.unsigned_abs());
+        let (displacement, negative) = signed_sum(
+            beat_numerator.multiply(origin_denominator as u64),
+            difference < 0,
+            origin,
+            origin_numerator > 0,
+        );
+        (
+            displacement,
+            negative,
+            origin,
+            beat_denominator.multiply(origin_denominator as u64),
+        )
+    };
+    let meter_denominator = u64::from(meter.signature.1);
+    let numerator = displacement.multiply(meter_denominator);
+    let bar_divisor = common_denominator.multiply(4 * u64::from(meter.signature.0));
     let remainder = numerator.remainder(bar_divisor);
-    let start = if difference < 0 && !remainder.is_zero() {
+    let relative_start = if negative && !remainder.is_zero() {
         numerator.add(bar_divisor.subtract(remainder))
     } else {
         numerator.subtract(remainder)
     };
+    // Restore the absolute bar start before rounding, including cancellation.
+    let (start, negative) = signed_sum(
+        relative_start,
+        negative,
+        origin.multiply(meter_denominator),
+        origin_numerator < 0,
+    );
     Some(nearest_even(
         start,
-        denominator.multiply(u64::from(meter_denominator)),
-        difference < 0,
+        common_denominator.multiply(meter_denominator),
+        negative,
     ))
+}
+
+fn signed_sum(left: Wide, left_negative: bool, right: Wide, right_negative: bool) -> (Wide, bool) {
+    if right.is_zero() {
+        return (left, left_negative);
+    }
+    if left_negative == right_negative {
+        (left.add(right), left_negative)
+    } else if left.compare(right) == Ordering::Less {
+        (right.subtract(left), right_negative)
+    } else {
+        (left.subtract(right), left_negative)
+    }
 }
 
 #[cfg(test)]
@@ -294,7 +349,79 @@ mod tests {
             ),
             (99_317, 44_100, 713, 7, 3, 4, 5, 7, 0xc060_c924_9249_2492),
         ] {
-            assert_eq!(bar_start(s, r, a, b, c, d, n, e).unwrap().to_bits(), bits);
+            assert_eq!(
+                bar_start(
+                    s,
+                    r,
+                    a,
+                    b,
+                    c,
+                    d,
+                    ProcessMeter {
+                        signature: (n, e),
+                        origin: (0, 1)
+                    }
+                )
+                .unwrap()
+                .to_bits(),
+                bits
+            );
+        }
+    }
+
+    #[test]
+    fn nonzero_meter_origin_preserves_exact_floor_and_full_width_projection() {
+        use crate::audio::ProcessMusicalReference;
+
+        let near = ProcessMusicalReference::new(-(i64::MAX >> 1), 1 << 62, 1, 1)
+            .unwrap()
+            .with_meter_anchor(7, 8, (1, 1))
+            .unwrap();
+        assert_eq!(near.quarter_notes_at(0, 48_000).unwrap(), 1.0);
+        assert_eq!(near.bar_start_at(0, 48_000).unwrap(), Some(-2.5));
+
+        let signed = ProcessMusicalReference::new(0, 1, 1, 1).unwrap();
+        assert!(signed.with_meter_anchor(7, 8, (1, 0)).is_err());
+        assert_eq!(
+            signed
+                .with_meter_anchor(7, 8, (-1, 3))
+                .unwrap()
+                .bar_start_at(0, 48_000)
+                .unwrap(),
+            Some(-1.0 / 3.0),
+        );
+
+        // Independent exact rational goldens. The products for these inputs
+        // exceed four 64-bit limbs even though the rounded result fits binary64.
+        let limit = i64::MAX;
+        for (sample, zero, signature, origin, expected) in [
+            (
+                i64::MIN,
+                limit,
+                (65_535, 65_521),
+                limit - 3,
+                0xc5d0_0000_0030_0000,
+            ),
+            (
+                limit,
+                -limit,
+                (65_521, 65_535),
+                -limit + 3,
+                0x45d0_0000_0030_0000,
+            ),
+        ] {
+            let reference = ProcessMusicalReference::new(zero, limit - 1, 1, limit - 2)
+                .unwrap()
+                .with_meter_anchor(signature.0, signature.1, (origin, limit - 4))
+                .unwrap();
+            assert_eq!(
+                reference
+                    .bar_start_at(sample, u32::MAX)
+                    .unwrap()
+                    .unwrap()
+                    .to_bits(),
+                expected,
+            );
         }
     }
 
@@ -315,6 +442,25 @@ mod tests {
                 let actual = quarter_notes(0, 1, zero, denominator, 1, 1).unwrap();
                 assert_eq!(actual.to_bits(), bits | (u64::from(negative) << 63));
             }
+        }
+    }
+
+    #[test]
+    fn integer_division_fast_path_preserves_the_first_inexact_operands() {
+        let limit = 1_i64 << 53;
+        // Binary64 goldens from exact rational division. Casting either
+        // operand above the limit before dividing changes the last bit.
+        for (numerator, denominator, bits) in [
+            (limit, 3, 0x4325_5555_5555_5555),
+            (limit + 1, 3, 0x4325_5555_5555_5556),
+            (limit, limit + 1, 0x3fef_ffff_ffff_ffff),
+        ] {
+            assert_eq!(
+                quarter_notes(numerator, 1, 0, 1, denominator, 1)
+                    .unwrap()
+                    .to_bits(),
+                bits,
+            );
         }
     }
 
@@ -405,12 +551,15 @@ mod tests {
     #[test]
     fn anchored_music_wide_arithmetic_carries_and_borrows_across_limb_boundaries() {
         let value = Wide::product(u128::MAX, u64::MAX);
-        assert_eq!(value, Wide([1, u64::MAX, u64::MAX - 1, 0]));
+        assert_eq!(value, Wide([1, u64::MAX, u64::MAX - 1, 0, 0]));
         assert_eq!(
-            Wide([0, 0, 1, 0]).subtract(Wide([1, 0, 0, 0])),
-            Wide([u64::MAX, u64::MAX, 0, 0])
+            Wide([0, 0, 1, 0, 0]).subtract(Wide([1, 0, 0, 0, 0])),
+            Wide([u64::MAX, u64::MAX, 0, 0, 0])
         );
-        assert_eq!(Wide::from_u128(1).shift_left(127), Wide([0, 1 << 63, 0, 0]));
+        assert_eq!(
+            Wide::from_u128(1).shift_left(127),
+            Wide([0, 1 << 63, 0, 0, 0])
+        );
         assert_eq!(Wide::from_u128(1).shift_left(190).bits(), 191);
     }
 }

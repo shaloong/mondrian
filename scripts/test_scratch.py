@@ -1,0 +1,44 @@
+"""Regression checks for scripts/cargo_test.py. Run with python scripts/test_scratch.py."""
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from unittest.mock import patch
+
+from cargo_test import main, run_tests
+
+
+class ScratchTests(unittest.TestCase):
+    def test_cargo_receives_the_complete_invocation(self):
+        args = ["-p", "mondrian-app", "--all-targets", "-j1", "--", "--test-threads=1"]
+        with patch("cargo_test.subprocess.run") as run:
+            run.return_value.returncode = 13
+            self.assertEqual(main(args), 13)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], ["cargo", "test", *args])
+
+    def test_owns_exactly_one_tree_even_on_failure(self):
+        with tempfile.TemporaryDirectory() as parent:
+            sentinel = Path(parent, "mdt-existing")
+            sentinel.write_bytes(b"unrelated")
+            for code in (0, 7):
+                with self.subTest(code=code):
+                    status = run_tests([sys.executable, "-c", """
+import os, pathlib, sys, tempfile
+root = pathlib.Path(tempfile.gettempdir())
+assert root.parent.resolve() == pathlib.Path(sys.argv[1]).resolve()
+assert all(pathlib.Path(os.environ[key]).resolve() == root.resolve()
+           for key in ("TMPDIR", "TMP", "TEMP"))
+(root / "runtime").mkdir()
+(root / "runtime" / "project.mdp").write_bytes(b"fixture")
+sys.exit(int(sys.argv[2]))
+""", parent, str(code)], parent=parent)
+                    self.assertEqual(status, code)
+                    self.assertEqual(list(Path(parent).iterdir()), [sentinel])
+                    self.assertEqual(sentinel.read_bytes(), b"unrelated")
+
+
+if __name__ == "__main__":
+    unittest.main()

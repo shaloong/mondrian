@@ -16,7 +16,8 @@ use mondrian_export::preset::{
     TimelineExportRange, TimelineExportSnapshot,
 };
 use mondrian_export::queue::{
-    ExportCancelOutcome, ExportJobSnapshot, ExportQueueDiagnostics, JobStatus, RenderJob,
+    ExportAdmissionError, ExportCancelOutcome, ExportJobSnapshot, ExportQueueDiagnostics,
+    JobStatus, RenderJob,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,10 +62,18 @@ pub struct TimelineExportDraft {
     pub range: TimelineExportRange,
     /// User-entered output file path.
     pub output_path: String,
+    /// One-shot authority bound to the requesting Project session and destination.
+    replacement_authorization: Option<ExportReplacementAuthorization>,
     /// Validated immutable ANC selected explicitly for this export draft.
     pub ancillary: Option<ImportedAncillaryProgram>,
     /// Explicit external PSE installation and matching regulatory QC profile.
     pub regulatory_pse: Option<ImportedRegulatoryPseConfiguration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportReplacementAuthorization {
+    session_id: AuthoringSessionId,
+    output_path: String,
 }
 
 impl Default for TimelineExportDraft {
@@ -76,9 +85,17 @@ impl Default for TimelineExportDraft {
             selected_sequence_id: None,
             range: TimelineExportRange::SequenceInOut,
             output_path: String::new(),
+            replacement_authorization: None,
             ancillary: None,
             regulatory_pse: None,
         }
+    }
+}
+
+impl TimelineExportDraft {
+    /// Replacement is available only for an explicitly entered direct-file route.
+    pub fn can_replace_output(&self) -> bool {
+        !self.output_path.trim().is_empty() && self.preset.supports_replace_existing()
     }
 }
 
@@ -146,6 +163,9 @@ impl AppState {
         let extension_changed = self.rewrite_export_draft_extension_for(&next);
         self.export_draft.selected_builtin_preset = preset;
         self.export_draft.preset = next;
+        if extension_changed || !self.export_draft.can_replace_output() {
+            self.export_draft.replacement_authorization = None;
+        }
         changed || extension_changed
     }
 
@@ -160,6 +180,9 @@ impl AppState {
         let changed = self.export_draft.preset != preset;
         let extension_changed = self.rewrite_export_draft_extension_for(&preset);
         self.export_draft.preset = preset;
+        if extension_changed || !self.export_draft.can_replace_output() {
+            self.export_draft.replacement_authorization = None;
+        }
         changed || extension_changed
     }
 
@@ -208,6 +231,48 @@ impl AppState {
             return false;
         }
         self.export_draft.output_path = output_path;
+        self.export_draft.replacement_authorization = None;
+        true
+    }
+
+    /// Whether the current author session and output draft admit replacement.
+    pub fn can_replace_export_output(&self) -> bool {
+        self.authoring_session_id().is_some() && self.export_draft.can_replace_output()
+    }
+
+    /// An old project/session or destination cannot authorize a new submission.
+    pub fn export_draft_output_policy(&self) -> ExportOutputPolicy {
+        let valid = self.export_draft.replacement_authorization.as_ref().is_some_and(|approval| {
+            Some(approval.session_id) == self.authoring_session_id()
+                && approval.output_path == self.export_draft.output_path
+                && self.export_draft.can_replace_output()
+        });
+        if valid {
+            ExportOutputPolicy::OverwriteExisting
+        } else {
+            ExportOutputPolicy::CreateNew
+        }
+    }
+
+    /// Explicit approval of replacement for one submission in the current Project.
+    pub fn set_export_draft_output_policy(&mut self, policy: ExportOutputPolicy) -> bool {
+        if self.export_draft_output_policy() == policy {
+            return false;
+        }
+        if policy == ExportOutputPolicy::CreateNew {
+            self.export_draft.replacement_authorization = None;
+            return true;
+        }
+        let Some(session_id) = self.authoring_session_id() else {
+            return false;
+        };
+        if !self.export_draft.can_replace_output() {
+            return false;
+        }
+        self.export_draft.replacement_authorization = Some(ExportReplacementAuthorization {
+            session_id,
+            output_path: self.export_draft.output_path.clone(),
+        });
         true
     }
 
@@ -224,12 +289,13 @@ impl AppState {
             }
         };
         let output_path = config.output_path.display().to_string();
+        // The worker can freeze the attempt's grant as soon as enqueue wakes it.
+        // Apply the current projection before publication, then account for the
+        // new queued demand after enqueue.
+        let _ = self.refresh_internal_execution_resource_decision();
         let job_id = self.render_queue.enqueue(RenderJob::new(config)).map_err(|error| {
             let reason = error.to_string();
-            self.set_status_hint(
-                AppMessage::new("status-export-failed").with_text("reason", reason.clone()),
-                true,
-            );
+            self.set_status_hint(export_admission_status(&error), true);
             export_error("enqueue_timeline_export", reason)
         })?;
         let _ = self.refresh_internal_execution_resource_decision();
@@ -238,10 +304,29 @@ impl AppState {
         Ok(job_id)
     }
 
+    fn export_authoring_block(&self) -> Option<&'static str> {
+        // Preview can consume draft controls while their originating native
+        // interaction still owns the decision to commit or cancel.
+        if self.native_viewer_parameter_gesture().is_some() {
+            return Some("请先结束或取消 OpenFX 监视器参数编辑，再导出");
+        }
+        if self
+            .authoring
+            .as_ref()
+            .is_some_and(|session| session.has_pending_native_authoring())
+        {
+            return Some("请等待原生音频插件确认当前参数与状态，再导出");
+        }
+        None
+    }
+
     pub(crate) fn build_timeline_export_config(
         &self,
         request: TimelineExportRequest,
     ) -> std::result::Result<ExportConfig, String> {
+        if let Some(reason) = self.export_authoring_block() {
+            return Err(reason.to_owned());
+        }
         if request.output_path.as_os_str().is_empty() {
             return Err("请指定输出路径".to_owned());
         }
@@ -280,9 +365,35 @@ impl AppState {
         })
     }
 
+    /// Retry the original frozen export input through ordinary queue admission.
+    pub fn retry_export_job(
+        &mut self,
+        job_id: JobId,
+        output_path: Option<PathBuf>,
+    ) -> Result<JobId> {
+        let _ = self.refresh_internal_execution_resource_decision();
+        let result = self.render_queue.retry(job_id, output_path).map_err(|error| {
+            let reason = error.to_string();
+            self.set_status_hint(export_admission_status(&error), true);
+            export_error("retry_export_job", reason)
+        });
+        let _ = self.refresh_internal_execution_resource_decision();
+        if result.is_ok() {
+            self.set_status_hint(AppMessage::new("status-export-queued"), false);
+        }
+        result
+    }
+
     /// Lightweight export snapshots for UI and Headless observers.
     pub fn export_jobs_snapshot(&self) -> Vec<ExportJobSnapshot> {
         self.render_queue.list_jobs()
+    }
+
+    /// Sample status-bar progress independently of retained export history.
+    pub(crate) fn unfinished_export_progress(
+        &self,
+    ) -> Option<mondrian_export::queue::UnfinishedExportProgress> {
+        self.render_queue.unfinished_progress()
     }
 
     /// Request cancellation without exposing queue internals to UI actions.
@@ -534,7 +645,7 @@ fn resolve_export_media_dependencies(
                 source_video_stream: primary_video.cloned(),
                 video_stream_index: primary_video.map(|video| video.index),
                 picture_source_extent: primary_video.and_then(|video| {
-                    export_picture_source_extent(&asset.kind, video.duration, video.total_frames)
+                    export_picture_source_extent(&asset.kind, video.duration, video.exact_duration)
                 }),
                 source_resolution: primary_video
                     .map(|video| Resolution { width: video.width, height: video.height }),
@@ -552,7 +663,7 @@ fn resolve_export_media_dependencies(
 pub(super) fn export_picture_source_extent(
     asset_kind: &AssetKind,
     stream_duration: Option<std::time::Duration>,
-    _total_frames: Option<u64>,
+    exact_duration: Option<mondrian_core::TimelineTime>,
 ) -> Option<mondrian_timeline::PictureSourceExtent> {
     if matches!(asset_kind, AssetKind::StillImage) {
         return Some(mondrian_timeline::PictureSourceExtent::Still);
@@ -560,12 +671,61 @@ pub(super) fn export_picture_source_extent(
     if !matches!(asset_kind, AssetKind::Video) {
         return None;
     }
-    let duration = stream_duration.filter(|duration| !duration.is_zero())?;
-    let nanoseconds = i64::try_from(duration.as_nanos()).ok()?;
-    let duration = mondrian_core::TimelineTime::new(nanoseconds, 1_000_000_000).ok()?;
+    let duration = match exact_duration {
+        Some(duration) if duration > mondrian_core::TimelineTime::ZERO => duration,
+        Some(_) => return None,
+        None => {
+            // Older snapshots retain their conservative nanosecond handle
+            // bound. This compatibility path is not evidence of the complete
+            // produced-image domain; fresh probes carry exact stream time.
+            let duration = stream_duration.filter(|duration| !duration.is_zero())?;
+            let nanoseconds = i64::try_from(duration.as_nanos()).ok()?;
+            mondrian_core::TimelineTime::new(nanoseconds, 1_000_000_000).ok()?
+        }
+    };
     let range =
         mondrian_core::TimelineTimeRange::new(mondrian_core::TimelineTime::ZERO, duration).ok()?;
     Some(mondrian_timeline::PictureSourceExtent::TimelineRange(range))
+}
+
+fn export_admission_status(error: &ExportAdmissionError) -> AppMessage {
+    let reason = match error {
+        ExportAdmissionError::OutputAlreadyExists { path } => {
+            AppMessage::new("export-admission-output-exists")
+                .with_text("path", path.display().to_string())
+        }
+        ExportAdmissionError::OutputPathBusy { path } => {
+            AppMessage::new("export-admission-output-busy")
+                .with_text("path", path.display().to_string())
+        }
+        ExportAdmissionError::InvalidOutputPath { path } => {
+            AppMessage::new("export-admission-output-invalid")
+                .with_text("path", path.display().to_string())
+        }
+        ExportAdmissionError::CapacityExceeded { capacity } => {
+            AppMessage::new("export-admission-capacity").with_count("capacity", *capacity)
+        }
+        ExportAdmissionError::RetryUnavailable { job_id } => {
+            AppMessage::new("export-admission-retry-unavailable")
+                .with_text("job", job_id.to_string())
+        }
+        ExportAdmissionError::QueueShutdown => AppMessage::new("export-admission-queue-shutdown"),
+        ExportAdmissionError::GenerationExhausted => {
+            AppMessage::new("export-admission-generation-exhausted")
+        }
+        ExportAdmissionError::InvalidDelivery { detail } => {
+            AppMessage::new("export-admission-invalid-delivery").with_text("detail", detail.clone())
+        }
+        ExportAdmissionError::WorkerUnavailable { detail } => {
+            AppMessage::new("export-admission-worker-unavailable")
+                .with_text("detail", detail.clone())
+        }
+        ExportAdmissionError::RegulatoryPseNotRun { reason } => {
+            AppMessage::new("export-admission-pse-not-run")
+                .with_text("detail", format!("{reason:?}"))
+        }
+    };
+    AppMessage::new("status-export-failed").with_message("reason", reason)
 }
 
 fn export_error(step_id: &'static str, reason: String) -> MondrianError {
@@ -599,12 +759,13 @@ mod tests {
             },
             publication: ExportPublicationState::Published,
             diagnostics: ExportJobDiagnostics::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             started_at: None,
-            completed_at: Some(chrono::Utc::now()),
+            completed_at: Some(jiff::Timestamp::now()),
             terminal_evidence: None,
             artifact_publication: None,
             executed: true,
+            can_retry: false,
         };
         state.observe_export_terminal_jobs(&[job.clone()]);
         state.observe_export_terminal_jobs(&[job.clone()]);
@@ -665,11 +826,238 @@ mod tests {
     use mondrian_timeline::{clip::Clip, sequence::Sequence};
 
     #[test]
+    fn export_picture_source_extent_preserves_fractional_stream_end() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fractional-picture-end.mp4");
+        let frames = 3_u32;
+        let fps = 9_u32;
+        let output = mondrian_media::ffmpeg_command()
+            .unwrap()
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=s=16x16:r={fps}"))
+            .arg("-frames:v")
+            .arg(frames.to_string())
+            .args(["-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+            .arg("-video_track_timescale")
+            .arg((fps * 1_000).to_string())
+            .arg("-movie_timescale")
+            .arg((fps * 1_000).to_string())
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // MOV edit lists use the movie clock, not only the video-track clock.
+        // Prove the file itself retains the intended end before testing the
+        // host's projection; a muxer-rounded file is a different oracle.
+        let raw = mondrian_media::ffprobe_command()
+            .unwrap()
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=time_base,duration_ts",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            raw.status.success(),
+            "{}",
+            String::from_utf8_lossy(&raw.stderr)
+        );
+        let native: serde_json::Value = serde_json::from_slice(&raw.stdout).unwrap();
+        assert_eq!(
+            native["streams"][0]["duration_ts"].as_i64(),
+            Some(i64::from(frames * 1_000))
+        );
+        let expected_time_base = format!("1/{}", fps * 1_000);
+        assert_eq!(
+            native["streams"][0]["time_base"].as_str(),
+            Some(expected_time_base.as_str())
+        );
+        let probe = mondrian_media::probe_media_info(&path).unwrap();
+        let video = probe.primary_video().unwrap();
+        let expected_duration =
+            mondrian_core::TimelineTime::new(i64::from(frames), i64::from(fps)).unwrap();
+        let expected = mondrian_core::TimelineTimeRange::new(
+            mondrian_core::TimelineTime::ZERO,
+            expected_duration,
+        )
+        .unwrap();
+        assert_eq!(
+            export_picture_source_extent(&AssetKind::Video, video.duration, video.exact_duration),
+            Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                expected
+            )),
+            "the actual selected stream's final image period must not be shortened to nanoseconds"
+        );
+        let path = path.canonicalize().unwrap();
+        let fingerprint = mondrian_media::MediaFileFingerprint::capture(&path);
+        let library = AssetLibrary::open(root.path().join("library")).unwrap();
+        let candidate =
+            mondrian_assets::AssetMediaProbeCandidate::new(path, fingerprint, probe).unwrap();
+        let asset = library.commit_media_probe(candidate, None).unwrap();
+        let preview_asset = library.get_asset(asset).unwrap().unwrap();
+        let mut state = AppState::default();
+        state.test_set_asset_library(Some(library));
+        let mut sequence = Sequence::new("Exact selected stream capture");
+        // The native media clock is independent of the Sequence's supported
+        // evaluation grid. Keep the Sequence's valid settings, without asserting
+        // or copying any incidental product frame-rate default.
+        sequence.settings.resolution = Resolution { width: 16, height: 16 };
+        let input_color = sequence
+            .settings
+            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+            .unwrap()
+            .media_input(true);
+        let proxy_config = mondrian_media::ProxyConfig {
+            cache_dir: root.path().join("proxy"),
+            ..Default::default()
+        };
+        use crate::app::preview_media_source::{
+            resolve_preview_media_source, PreviewMediaSourceOutcome, PreviewMediaSourceRequest,
+        };
+        let PreviewMediaSourceOutcome::Ready(preview) =
+            resolve_preview_media_source(PreviewMediaSourceRequest {
+                asset: &preview_asset,
+                color_space_override: Some(mondrian_core::ColorSpace::Rec709),
+                alpha_interpretation: mondrian_core::timeline_data::AlphaInterpretation::Straight,
+                picture_overrides: Default::default(),
+                source_sample: mondrian_core::SourceSampleTarget::covering(
+                    mondrian_core::TimelineTime::ZERO,
+                ),
+                input_color: &input_color,
+                prefer_proxy: false,
+                request_missing_proxy_generation: false,
+                proxy_config: &proxy_config,
+                proxy_color: None,
+                hardware_admission: Default::default(),
+                cpu_working_required: true,
+                representation_quality: mondrian_media::PreviewRepresentationQuality::Full,
+            })
+        else {
+            panic!("actual admitted video must resolve in Preview");
+        };
+        assert_eq!(
+            preview.key.original_picture,
+            Some(crate::app::preview_access_mode::PreviewPictureSource {
+                fingerprint,
+                video_stream_index: preview.key.decode.source().video_stream_index(),
+                extent: Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                    expected
+                )),
+            },)
+        );
+        sequence.video_tracks.clear();
+        let mut track = mondrian_timeline::Track::new_video("Source");
+        let frame_time = mondrian_core::TimelineTime::new(1, i64::from(fps)).unwrap();
+        let cut = frame_time.checked_scale(mondrian_core::TimeScale::new(2, 1).unwrap()).unwrap();
+        let left = Clip::new(asset, mondrian_core::TimelineTime::ZERO, cut).unwrap();
+        let mut right = Clip::new(asset, cut, frame_time).unwrap();
+        right.set_constant_source_time_map(cut, mondrian_core::TimeScale::ONE).unwrap();
+        sequence
+            .video_transitions
+            .push(mondrian_timeline::VideoTransition::cross_dissolve(
+                left.id,
+                right.id,
+                mondrian_core::TimelineTimeRange::new(
+                    frame_time,
+                    expected_duration.checked_sub(frame_time).unwrap(),
+                )
+                .unwrap(),
+            ));
+        track.add_clip(left).unwrap();
+        track.add_clip(right).unwrap();
+        sequence.video_tracks.push(track);
+        let snapshot = capture_timeline_export_snapshot(
+            &state,
+            sequence.clone(),
+            vec![sequence],
+            TimelineExportRange::EntireSequence,
+            false,
+        )
+        .unwrap();
+        let dependency = &snapshot.media[&asset];
+        assert_eq!(dependency.source_fingerprint, fingerprint);
+        assert_eq!(
+            dependency.source_video_stream.as_ref().unwrap().exact_duration,
+            Some(expected_duration)
+        );
+        assert_eq!(
+            dependency.picture_source_extent,
+            Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                expected
+            )),
+            "Asset persistence and actual frozen Export capture must retain the native boundary"
+        );
+        let validate = |media: &_| {
+            mondrian_export::validate_timeline_export_execution_snapshot(
+                &snapshot.sequence,
+                &snapshot.sequences,
+                &snapshot.color_environment,
+                TimelineExportRange::EntireSequence,
+                false,
+                snapshot.prepared_execution().unwrap(),
+                media,
+            )
+        };
+        validate(&snapshot.media)
+            .expect("real source extent must admit both hidden endpoint handles");
+        let mut legacy_media = snapshot.media.clone();
+        let dependency = legacy_media.get_mut(&asset).unwrap();
+        let stream = dependency.source_video_stream.as_mut().unwrap();
+        stream.exact_duration = None;
+        dependency.picture_source_extent =
+            export_picture_source_extent(&AssetKind::Video, stream.duration, None);
+        let Some(mondrian_timeline::PictureSourceExtent::TimelineRange(legacy)) =
+            dependency.picture_source_extent
+        else {
+            panic!("legacy conservative source bound");
+        };
+        assert!(
+            legacy.end().unwrap() < expected.end().unwrap(),
+            "fixture must expose the nanosecond projection loss"
+        );
+        assert!(matches!(validate(&legacy_media), Err(
+            mondrian_export::TimelineExportDependencyError::TransitionSourceHandles(
+                mondrian_timeline::VideoTransitionSourceHandleValidationError::InsufficientSourceHandles { .. }
+            )
+        )), "the same frozen closure must refuse the shorter legacy source evidence");
+    }
+
+    #[test]
+    fn exact_picture_extent_owns_admission_and_invalid_evidence_cannot_fall_back() {
+        use mondrian_core::{TimelineTime, TimelineTimeRange};
+        let legacy = Some(std::time::Duration::from_nanos(333_333_333));
+        let exact = TimelineTime::new(1, 3).unwrap();
+        assert_eq!(
+            export_picture_source_extent(&AssetKind::Video, legacy, Some(exact)),
+            Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                TimelineTimeRange::new(TimelineTime::ZERO, exact).unwrap()
+            ))
+        );
+        for invalid in [TimelineTime::ZERO, TimelineTime::new(-1, 3).unwrap()] {
+            assert_eq!(
+                export_picture_source_extent(&AssetKind::Video, legacy, Some(invalid)),
+                None,
+                "invalid exact facts must not be hidden by an older display duration"
+            );
+        }
+    }
+
+    #[test]
     fn still_authority_comes_from_asset_kind_not_one_frame_movie_count() {
         let one_frame_duration = std::time::Duration::from_millis(40);
-        let movie =
-            export_picture_source_extent(&AssetKind::Video, Some(one_frame_duration), Some(1))
-                .expect("one-frame Movie has finite picture time");
+        let movie = export_picture_source_extent(&AssetKind::Video, Some(one_frame_duration), None)
+            .expect("one-frame Movie has finite picture time");
         let expected_duration = mondrian_core::TimelineTime::new(40, 1_000).expect("40 ms");
         assert_eq!(
             movie,
@@ -682,11 +1070,11 @@ mod tests {
             )
         );
         assert_eq!(
-            export_picture_source_extent(&AssetKind::StillImage, None, Some(1)),
+            export_picture_source_extent(&AssetKind::StillImage, None, None),
             Some(mondrian_timeline::PictureSourceExtent::Still)
         );
         assert_eq!(
-            export_picture_source_extent(&AssetKind::Video, None, Some(1)),
+            export_picture_source_extent(&AssetKind::Video, None, None),
             None,
             "one-frame Movie without selected-stream duration must fail closed"
         );
@@ -1137,6 +1525,251 @@ mod tests {
         .expect_err("recursive nesting must fail closed");
 
         assert!(error.contains("cycle"));
+    }
+
+    #[test]
+    #[ignore = "exercises production image export and decodes the actual retry artifact"]
+    fn retry_export_action_renders_frozen_sequence_to_selected_new_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("cancelled.pngseq");
+        let retry_output = dir.path().join("retried.pngseq");
+        let mut state = AppState::new();
+        state.test_set_asset_library(Some(
+            AssetLibrary::open(dir.path().join("library")).unwrap(),
+        ));
+        let mut original = Sequence::new("frozen red");
+        original.settings.resolution = Resolution { width: 16, height: 16 };
+        let asset = AssetId::new();
+        let tb = original.time_base();
+        original.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    asset,
+                    mondrian_core::Color::from_rgba8(255, 0, 0, 255),
+                    tt(0, tb),
+                    tt(2, tb),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.test_set_sequence(Some(original));
+        let config = state
+            .build_timeline_export_config(TimelineExportRequest {
+                preset: ExportPreset::png_sequence(),
+                sequence_id: None,
+                range: TimelineExportRange::EntireSequence,
+                output_path: output.clone(),
+                output_policy: ExportOutputPolicy::CreateNew,
+                broadcast_qc: None,
+                regulatory_pse: None,
+                frozen_ancillary: None,
+            })
+            .unwrap();
+        state.render_queue.set_dispatch_enabled(false);
+        let original_job = state.render_queue.enqueue(RenderJob::new(config)).unwrap();
+        assert_eq!(
+            state.cancel_export_job(original_job),
+            ExportCancelOutcome::Requested
+        );
+        assert!(state.render_queue.can_retry(original_job));
+
+        let mut changed = Sequence::new("later author draft");
+        changed.settings.resolution = Resolution { width: 16, height: 16 };
+        let tb = changed.time_base();
+        changed.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    AssetId::new(),
+                    mondrian_core::Color::from_rgba8(0, 0, 255, 255),
+                    tt(0, tb),
+                    tt(2, tb),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.test_set_sequence(Some(changed));
+        let author = state.project_author_generation();
+        state
+            .dispatch_action(crate::app::ui_actions::export_retry_action(
+                original_job,
+                Some(retry_output.clone()),
+            ))
+            .expect("public retry action");
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let terminal = loop {
+            state.poll_export_queue();
+            if let Some(job) = state
+                .export_jobs_snapshot()
+                .into_iter()
+                .find(|job| job.id != original_job && job.status.is_terminal())
+            {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < timeout,
+                "retry did not settle: {:?}",
+                state.export_jobs_snapshot()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            matches!(terminal.status, JobStatus::Completed),
+            "{terminal:?}"
+        );
+        assert_eq!(
+            terminal.publication,
+            mondrian_export::queue::ExportPublicationState::Published
+        );
+        assert!(!terminal.can_retry);
+        assert_eq!(state.project_author_generation(), author);
+        assert!(!output.exists());
+        assert!(retry_output.join("manifest.json").is_file());
+        let frames = std::fs::read_dir(&retry_output)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 2);
+        for frame in frames {
+            let bytes = std::fs::read(frame).unwrap();
+            let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (16, 16));
+            let [r, g, b, a] = decoded.get_pixel(8, 8).0;
+            assert!(
+                r > g && r > b && a == 255,
+                "expected frozen red author input, got {:?}",
+                (r, g, b, a)
+            );
+        }
+        assert!(state
+            .render_queue
+            .shutdown_and_wait(std::time::Duration::from_secs(2))
+            .all_resources_released());
+    }
+
+    #[test]
+    fn replacement_authority_tracks_destination_and_single_file_artifact() {
+        let mut state = AppState::new();
+        state.set_export_draft_preset(ExportPreset::h264_aac_sdr_1080p());
+        state.test_set_sequence(Some(Sequence::new("First project")));
+        assert!(!state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        assert!(state.set_export_draft_output_path("first.mp4"));
+        assert!(state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        let first = state.authoring_session_id();
+        state.test_set_sequence(None);
+        state.test_set_sequence(Some(Sequence::new("Second project")));
+        assert_ne!(state.authoring_session_id(), first);
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        assert!(state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        assert!(state.set_export_draft_output_path("second.mp4"));
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        assert!(state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+        assert!(state.set_export_draft_preset(ExportPreset::png_sequence()));
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        assert!(!state.export_draft.can_replace_output());
+        assert!(!state.set_export_draft_output_policy(ExportOutputPolicy::OverwriteExisting));
+    }
+
+    #[test]
+    #[ignore = "requires production H.264/AAC encoders and validates one-shot real file replacement"]
+    fn explicit_one_shot_export_replacement_publishes_valid_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("replace.mp4");
+        std::fs::write(&output, b"preexisting output").unwrap();
+        let mut state = AppState::new();
+        state.test_set_asset_library(Some(
+            AssetLibrary::open(dir.path().join("library")).unwrap(),
+        ));
+        let mut sequence = Sequence::new("replacement stimulus");
+        sequence.settings.resolution = Resolution { width: 32, height: 32 };
+        let tb = sequence.time_base();
+        sequence.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    AssetId::new(),
+                    mondrian_core::Color::from_rgba8(32, 128, 220, 255),
+                    tt(0, tb),
+                    tt(3, tb),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.test_set_sequence(Some(sequence));
+        let mut preset = ExportPreset::h264_aac_sdr_1080p();
+        preset.resolution = Some(mondrian_export::preset::Resolution { width: 32, height: 32 });
+        state.set_export_draft_preset(preset);
+        state.set_export_draft_range(TimelineExportRange::EntireSequence);
+        state.set_export_draft_output_path(output.to_string_lossy());
+        assert!(state.enqueue_current_export_draft().is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"preexisting output");
+        let (message, is_error) = state.status_hint().expect("destination rejection");
+        assert!(*is_error);
+        let Some(crate::app::AppMessageValue::Message(reason)) = message.args.get("reason") else {
+            panic!("expected a language-neutral destination rejection")
+        };
+        assert_eq!(reason.id, "export-admission-output-exists");
+        state
+            .dispatch_action(crate::app::ui_actions::export_edit_draft_action(
+                crate::app::product_action::ExportDraftEdit::OutputPolicy(
+                    ExportOutputPolicy::OverwriteExisting,
+                ),
+            ))
+            .unwrap();
+        let job = state.enqueue_current_export_draft().unwrap();
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let terminal = loop {
+            state.poll_export_queue();
+            if let Some(job) = state
+                .export_jobs_snapshot()
+                .into_iter()
+                .find(|snapshot| snapshot.id == job && snapshot.status.is_terminal())
+            {
+                break job;
+            }
+            assert!(
+                std::time::Instant::now() < timeout,
+                "replacement did not settle: {:?}",
+                state.export_jobs_snapshot()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            matches!(terminal.status, JobStatus::Completed),
+            "{terminal:?}"
+        );
+        assert_eq!(
+            terminal.output_policy,
+            ExportOutputPolicy::OverwriteExisting
+        );
+        let artifact = std::fs::read(&output).unwrap();
+        assert_ne!(artifact, b"preexisting output");
+        let probe =
+            mondrian_media::probe_media_info(&output).expect("read actual replacement media");
+        assert!(probe.primary_video().is_some());
+        assert!(
+            state.enqueue_current_export_draft().is_err(),
+            "authority must not survive submission"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), artifact);
+        assert!(state
+            .render_queue
+            .shutdown_and_wait(std::time::Duration::from_secs(2))
+            .all_resources_released());
     }
 
     #[test]

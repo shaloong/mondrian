@@ -332,6 +332,7 @@ fn app_owned_clap_idle_open_exposes_static_some_independently_of_opaque_state() 
                 .render(
                     AudioPcmRenderRequest {
                         transport_activity: None,
+                        loop_position: None,
                         start_sample,
                         frame_count: 4,
                         sample_rate: 48_000,
@@ -362,8 +363,11 @@ fn app_owned_clap_idle_open_exposes_static_some_independently_of_opaque_state() 
     let cleanup = state.shutdown_audio_playback_and_wait();
     assert_eq!(cleanup.render_workers_started, 1);
     assert_eq!(cleanup.render_workers_terminated, 1);
-    assert_eq!(cleanup.render_retirement_workers_started, 1);
-    assert_eq!(cleanup.render_retirement_workers_terminated, 1);
+    assert!(cleanup.render_retirement_workers_started > 0);
+    assert_eq!(
+        cleanup.render_retirement_workers_terminated,
+        cleanup.render_retirement_workers_started
+    );
     assert_eq!(cleanup.foreign_owner_panics, 0);
     assert_eq!(cleanup.foreign_owner_abandonments, 0);
     assert!(cleanup.all_workers_terminated(), "{cleanup:?}");

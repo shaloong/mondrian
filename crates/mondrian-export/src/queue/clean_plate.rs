@@ -167,6 +167,7 @@ fn reduce_one(
             node.color_context().clone(),
             intent,
             Some(input),
+            None,
         )
     };
     let current_closure = prepare(context, current)?;

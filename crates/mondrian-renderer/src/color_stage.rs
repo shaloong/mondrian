@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::color_transform::OutputAlphaPolicy;
 use crate::ocio_gpu::{
     OcioGpuWgpuRenderPassRecorder, OcioGpuWgpuRenderPassTarget, OcioGpuWgpuWrapperBindGroup,
 };
@@ -358,6 +359,7 @@ pub struct RenderOutputColorBoundary {
     tone_map: bool,
     /// Color engine selected for this output boundary.
     engine: ColorEngine,
+    preserve_linear_association: bool,
 }
 
 impl RenderOutputColorBoundary {
@@ -379,6 +381,33 @@ impl RenderOutputColorBoundary {
     /// Project-owned color engine pinned into this boundary.
     pub const fn engine(&self) -> &ColorEngine {
         &self.engine
+    }
+
+    /// Keep associated samples at a float output when the resolved
+    /// scene-linear transform can carry them without unassociating.
+    pub fn with_linear_association_preserved(mut self) -> Self {
+        self.preserve_linear_association = true;
+        self
+    }
+
+    fn float_alpha_policy(&self) -> OutputAlphaPolicy {
+        if self.preserve_linear_association {
+            OutputAlphaPolicy::PreserveLinearAssociation
+        } else {
+            OutputAlphaPolicy::StraightCoverage
+        }
+    }
+
+    pub(crate) fn gpu_accepts_input_alpha(
+        &self,
+        input: ColorFrameDescriptor,
+        encoding: ColorFrameEncoding,
+    ) -> bool {
+        let mut transform = self.transform();
+        if encoding == ColorFrameEncoding::EncodedFloat {
+            transform.output_alpha_policy = self.float_alpha_policy();
+        }
+        transform.gpu_output_alpha(input, encoding).is_ok()
     }
 
     /// Explicit OCIO display/view binding, when authored by the Program intent.
@@ -408,6 +437,7 @@ impl RenderOutputColorBoundary {
             display_view,
             tone_map,
             engine,
+            preserve_linear_association: false,
         })
     }
 
@@ -419,6 +449,7 @@ impl RenderOutputColorBoundary {
             display_view: None,
             tone_map,
             engine,
+            preserve_linear_association: false,
         }
     }
 
@@ -436,6 +467,7 @@ impl RenderOutputColorBoundary {
             display_view: Some(RenderOcioDisplayView::new(display, view)),
             tone_map,
             engine,
+            preserve_linear_association: false,
         }
     }
 
@@ -447,6 +479,7 @@ impl RenderOutputColorBoundary {
             display_view: None,
             tone_map,
             engine,
+            preserve_linear_association: false,
         }
     }
 
@@ -470,6 +503,7 @@ impl RenderOutputColorBoundary {
             display_view: Some(RenderOcioDisplayView::new(display, view)),
             tone_map,
             engine,
+            preserve_linear_association: false,
         }
     }
 
@@ -485,6 +519,7 @@ impl RenderOutputColorBoundary {
             display_view: None,
             tone_map,
             engine,
+            preserve_linear_association: false,
         }
     }
 
@@ -2891,9 +2926,19 @@ impl<'a> RenderOutputColorBoundaryPlanner<'a> {
         frame: &CpuColorFrame,
         boundary: &RenderOutputColorBoundary,
     ) -> Result<RenderOutputColorBoundaryStagePlan, RenderColorTransformError> {
-        let stage_plan = self
-            .stage_planner
-            .plan_output_transform_float(frame.descriptor(), &boundary.transform())?;
+        self.plan_float_with_alpha(frame, boundary, boundary.float_alpha_policy())
+    }
+
+    fn plan_float_with_alpha(
+        &mut self,
+        frame: &CpuColorFrame,
+        boundary: &RenderOutputColorBoundary,
+        alpha: OutputAlphaPolicy,
+    ) -> Result<RenderOutputColorBoundaryStagePlan, RenderColorTransformError> {
+        let mut transform = boundary.transform();
+        transform.output_alpha_policy = alpha;
+        let stage_plan =
+            self.stage_planner.plan_output_transform_float(frame.descriptor(), &transform)?;
         Ok(RenderOutputColorBoundaryStagePlan { boundary: boundary.clone(), stage_plan })
     }
 
@@ -2918,7 +2963,7 @@ impl<'a> RenderOutputColorBoundaryPlanner<'a> {
         boundary: &RenderOutputColorBoundary,
         output_texture_format: GpuColorFrameTextureFormat,
     ) -> Result<RenderOutputColorBoundaryStagePlan, RenderColorTransformError> {
-        let transform = boundary.transform();
+        let mut transform = boundary.transform();
         let stage_plan = match output_texture_format {
             GpuColorFrameTextureFormat::Rgba8Unorm => {
                 self.stage_planner.plan_output_transform(descriptor, &transform)?
@@ -2929,6 +2974,7 @@ impl<'a> RenderOutputColorBoundaryPlanner<'a> {
                 });
             }
             GpuColorFrameTextureFormat::Rgba16Float | GpuColorFrameTextureFormat::Rgba32Float => {
+                transform.output_alpha_policy = boundary.float_alpha_policy();
                 self.stage_planner.plan_output_transform_float(descriptor, &transform)?
             }
         };
@@ -3521,34 +3567,9 @@ impl RenderGpuOutputStageResourcePlan {
         output: GpuColorFrameResource<R>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        if input.handle() != &self.input {
-            return Err(
-                RenderGpuOutputStageMaterializeError::InputResourceMismatch {
-                    expected: Box::new(self.input.clone()),
-                    actual: Box::new(input.handle().clone()),
-                },
-            );
-        }
-        if output.handle() != &self.output {
-            return Err(
-                RenderGpuOutputStageMaterializeError::OutputResourceMismatch {
-                    expected: Box::new(self.output.clone()),
-                    actual: Box::new(output.handle().clone()),
-                },
-            );
-        }
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        table
-            .insert(input)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        table
-            .insert(output)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        Ok(RenderGpuOutputStageMaterializedResources {
-            input: self.input.clone(),
-            output: self.output.clone(),
-        })
+        let stage = ColorStageBindings { input: &self.input, output: &self.output };
+        stage.validate(table, Some(input.handle()), output.handle())?;
+        stage.publish(table, Some(input), output)
     }
 
     /// Upload/allocate this stage's wgpu resources and insert them into a resource table.
@@ -3570,30 +3591,14 @@ impl RenderGpuOutputStageResourcePlan {
         resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        let output = resource_pool.map_or_else(
-            || GpuColorFrameUploader::allocate(device, &self.output_allocation),
-            |pool| pool.acquire(device, &self.output_allocation),
-        );
-        if let Some(input_upload) = &self.input_upload {
-            let input = resource_pool.map_or_else(
-                || GpuColorFrameUploader::upload(device, queue, input_upload),
-                |pool| GpuColorFrameUploader::upload_with_pool(device, queue, input_upload, pool),
-            );
-            self.insert_resources(table, input, output)
-        } else {
-            table
-                .get(&self.input)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            table
-                .insert(output)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            Ok(RenderGpuOutputStageMaterializedResources {
-                input: self.input.clone(),
-                output: self.output.clone(),
-            })
-        }
+        ColorStageBindings { input: &self.input, output: &self.output }.materialize(
+            device,
+            queue,
+            table,
+            resource_pool,
+            self.input_upload.as_ref(),
+            &self.output_allocation,
+        )
     }
 
     /// Build a schedulable color pass for these materialized frame handles.
@@ -3921,30 +3926,14 @@ impl RenderGpuInputStageResourcePlan {
         resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        let output = resource_pool.map_or_else(
-            || GpuColorFrameUploader::allocate(device, &self.output_allocation),
-            |pool| pool.acquire(device, &self.output_allocation),
-        );
-        if let Some(input_upload) = &self.input_upload {
-            let input = resource_pool.map_or_else(
-                || GpuColorFrameUploader::upload(device, queue, input_upload),
-                |pool| GpuColorFrameUploader::upload_with_pool(device, queue, input_upload, pool),
-            );
-            self.insert_resources(table, input, output)
-        } else {
-            table
-                .get(&self.input)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            table
-                .insert(output)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            Ok(RenderGpuOutputStageMaterializedResources {
-                input: self.input.clone(),
-                output: self.output.clone(),
-            })
-        }
+        ColorStageBindings { input: &self.input, output: &self.output }.materialize(
+            device,
+            queue,
+            table,
+            resource_pool,
+            self.input_upload.as_ref(),
+            &self.output_allocation,
+        )
     }
 
     /// Insert already-materialized resources into a GPU color frame resource table.
@@ -3955,34 +3944,9 @@ impl RenderGpuInputStageResourcePlan {
         output: GpuColorFrameResource<R>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        if input.handle() != &self.input {
-            return Err(
-                RenderGpuOutputStageMaterializeError::InputResourceMismatch {
-                    expected: Box::new(self.input.clone()),
-                    actual: Box::new(input.handle().clone()),
-                },
-            );
-        }
-        if output.handle() != &self.output {
-            return Err(
-                RenderGpuOutputStageMaterializeError::OutputResourceMismatch {
-                    expected: Box::new(self.output.clone()),
-                    actual: Box::new(output.handle().clone()),
-                },
-            );
-        }
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        table
-            .insert(input)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        table
-            .insert(output)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        Ok(RenderGpuOutputStageMaterializedResources {
-            input: self.input.clone(),
-            output: self.output.clone(),
-        })
+        let stage = ColorStageBindings { input: &self.input, output: &self.output };
+        stage.validate(table, Some(input.handle()), output.handle())?;
+        stage.publish(table, Some(input), output)
     }
 
     /// Build a schedulable color pass for these materialized frame handles.
@@ -4131,6 +4095,11 @@ pub enum RenderGpuInputStageResourcePlanError {
 /// Error returned when planned GPU output stage resources cannot be materialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderGpuOutputStageMaterializeError {
+    /// An executable transform cannot overwrite its sampled input.
+    AliasedFrames {
+        /// Frame identity shared by both roles.
+        id: GpuColorFrameId,
+    },
     /// The provided input resource does not match the planned input handle.
     InputResourceMismatch {
         /// Expected planned handle.
@@ -4991,6 +4960,25 @@ pub fn execute_cpu_output_boundary_float_with_session(
 ) -> Result<RenderOutputColorBoundaryFloat, RenderColorTransformError> {
     let mut planner = RenderOutputColorBoundaryPlanner::cpu_only();
     let plan = planner.plan_float(frame, boundary)?;
+    execute_cpu_float_output_plan(frame, plan, session)
+}
+
+fn execute_cpu_viewer_program_output(
+    frame: &CpuColorFrame,
+    boundary: &RenderOutputColorBoundary,
+    session: &mut crate::RenderCpuColorExecutionSession,
+) -> Result<RenderOutputColorBoundaryFloat, RenderColorTransformError> {
+    let mut planner = RenderOutputColorBoundaryPlanner::cpu_only();
+    let plan =
+        planner.plan_float_with_alpha(frame, boundary, OutputAlphaPolicy::AssociatedOverBlack)?;
+    execute_cpu_float_output_plan(frame, plan, session)
+}
+
+fn execute_cpu_float_output_plan(
+    frame: &CpuColorFrame,
+    plan: RenderOutputColorBoundaryStagePlan,
+    session: &mut crate::RenderCpuColorExecutionSession,
+) -> Result<RenderOutputColorBoundaryFloat, RenderColorTransformError> {
     let output = CpuRenderColorStageExecutor::output_transform_float_with_session(
         frame,
         &plan.stage_plan,
@@ -5067,8 +5055,7 @@ pub fn execute_cpu_program_monitor_boundary_rgba8_with_session(
 ) -> Result<RenderProgramMonitorBoundaryRgba8, RenderColorTransformError> {
     validate_program_monitor_boundary(frame, program_boundary, adaptation)?;
 
-    let program_output =
-        execute_cpu_output_boundary_float_with_session(frame, program_boundary, session)?;
+    let program_output = execute_cpu_viewer_program_output(frame, program_boundary, session)?;
     let mut stage_diagnostics = program_output.stage_diagnostics;
     let (monitor_frame, monitor_color_diagnostics) = if adaptation.requires_pass() {
         let result = crate::CpuColorTransformExecutor::monitor_adaptation_float_with_session(
@@ -5228,7 +5215,7 @@ fn execute_cpu_program_monitor_presentation_float_with_session(
         color_diagnostics: program_color_diagnostics,
         mut stage_diagnostics,
         output_descriptor: program_output_descriptor,
-    } = execute_cpu_output_boundary_float_with_session(frame, program_boundary, session)?;
+    } = execute_cpu_viewer_program_output(frame, program_boundary, session)?;
     // Only a Program Output classification tap needs the pre-monitor raster.
     // Retaining it for ordinary presentation defeats the consuming monitor
     // path's Arc::try_unwrap and forces an otherwise unused full-frame copy.
@@ -5300,14 +5287,14 @@ fn validate_program_monitor_boundary(
 }
 
 fn quantize_encoded_float_frame_rgba8(frame: &crate::CpuEncodedFloatColorFrame) -> Vec<u8> {
-    crate::cpu_quantization::quantize_rgba8(&frame.rgba_f32().data)
+    mondrian_core::rgba8_quantization::quantize_rgba8(&frame.rgba_f32().data)
 }
 
 impl<'a> RenderColorStagePlanner<'a> {
     /// Plan one CPU working-identity conversion with explicit alpha admission.
     ///
-    /// This is a CPU complete-value consumer. GPU planning continues to require
-    /// its concrete normalized-straight format before any GPU processor runs.
+    /// CPU and GPU use the same linear-association proof for working-space
+    /// conversion. Other transforms require representable straight coverage.
     pub fn plan_cpu_working_to_working(
         &self,
         input: ColorFrameDescriptor,
@@ -5317,7 +5304,7 @@ impl<'a> RenderColorStagePlanner<'a> {
         if input.domain != ColorFrameDomain::Working {
             return Err(RenderColorTransformError::UnsupportedInputDomain { domain: input.domain });
         }
-        let source = input.color_space.working().ok_or(
+        input.color_space.working().ok_or(
             RenderColorTransformError::UnsupportedWorkingIdentity { identity: input.color_space },
         )?;
         if input.residency != ColorFrameResidency::Cpu
@@ -5327,11 +5314,8 @@ impl<'a> RenderColorStagePlanner<'a> {
                 reason: "CPU working conversion requires a CPU LinearFloat value",
             });
         }
-        let alpha = if source == destination || input.alpha == crate::ColorFrameAlpha::Opaque {
-            input.alpha
-        } else {
-            crate::ColorFrameAlpha::StraightCoverage
-        };
+        let alpha =
+            crate::color_transform::working_conversion_output_alpha(input, destination, &engine);
         let output = ColorFrameDescriptor { color_space: destination.into(), alpha, ..input };
         let transform = RenderInputTransform::to_working(destination, false, engine);
         Ok(RenderColorStagePlan {
@@ -5370,10 +5354,11 @@ impl<'a> RenderColorStagePlanner<'a> {
         if input.domain != ColorFrameDomain::Source {
             return Err(RenderColorTransformError::UnsupportedInputDomain { domain: input.domain });
         }
-        crate::color_transform::require_straight_compatible_color_alpha(input)?;
-
         match self.mode {
-            RenderColorStageMode::CpuOnly => Ok(self.cpu_input_stage(input, transform)),
+            RenderColorStageMode::CpuOnly => {
+                transform.validate_input_alpha(input)?;
+                Ok(self.cpu_input_stage(input, transform))
+            }
             RenderColorStageMode::PreferGpu => {
                 let plan = self.gpu_planner()?.plan_input_to_working(input, transform)?;
                 Ok(Self::gpu_stage_plan(plan))
@@ -5390,10 +5375,6 @@ impl<'a> RenderColorStagePlanner<'a> {
         if input.domain != ColorFrameDomain::Working {
             return Err(RenderColorTransformError::UnsupportedInputDomain { domain: input.domain });
         }
-        if self.mode == RenderColorStageMode::PreferGpu {
-            crate::color_transform::require_straight_compatible_color_alpha(input)?;
-        }
-
         match self.mode {
             RenderColorStageMode::CpuOnly => Ok(self.cpu_output_stage(input, transform)),
             RenderColorStageMode::PreferGpu => {
@@ -5413,10 +5394,6 @@ impl<'a> RenderColorStagePlanner<'a> {
         if input.domain != ColorFrameDomain::Working {
             return Err(RenderColorTransformError::UnsupportedInputDomain { domain: input.domain });
         }
-        if self.mode == RenderColorStageMode::PreferGpu {
-            crate::color_transform::require_straight_compatible_color_alpha(input)?;
-        }
-
         match self.mode {
             RenderColorStageMode::CpuOnly => Ok(self.cpu_output_stage_with_encoding(
                 input,
@@ -5489,10 +5466,10 @@ impl<'a> RenderColorStagePlanner<'a> {
             domain: transform.output_domain,
             encoding,
             residency: ColorFrameResidency::Cpu,
-            alpha: if input.alpha == crate::ColorFrameAlpha::Opaque {
-                input.alpha
+            alpha: if encoding == ColorFrameEncoding::EncodedFloat {
+                transform.float_output_alpha(input)
             } else {
-                crate::ColorFrameAlpha::StraightCoverage
+                crate::color_transform::coverage_output_alpha(input)
             },
         };
         RenderColorStagePlan {
@@ -5833,6 +5810,91 @@ fn planned_gpu_transform_readback(
         }),
         transform,
     })
+}
+
+// Executable input and output transforms have the same publication rules.
+// Passthrough bypasses materialization and may reuse the original frame.
+struct ColorStageBindings<'a> {
+    input: &'a GpuColorFrameHandle,
+    output: &'a GpuColorFrameHandle,
+}
+
+impl ColorStageBindings<'_> {
+    fn validate<R>(
+        &self,
+        table: &GpuColorFrameResourceTable<R>,
+        upload: Option<&GpuColorFrameHandle>,
+        output: &GpuColorFrameHandle,
+    ) -> Result<(), RenderGpuOutputStageMaterializeError> {
+        use RenderGpuOutputStageMaterializeError as Error;
+        if self.input.id() == self.output.id() {
+            return Err(Error::AliasedFrames { id: self.input.id() });
+        }
+        if let Some(input) = upload {
+            if input != self.input {
+                return Err(Error::InputResourceMismatch {
+                    expected: Box::new(self.input.clone()),
+                    actual: Box::new(input.clone()),
+                });
+            }
+            validate_materialization_table_slot(table, self.input)?;
+        } else {
+            // No upload means an upstream stage must already own this input.
+            table.get(self.input).map_err(Error::ResourceTable)?;
+        }
+        if output != self.output {
+            return Err(Error::OutputResourceMismatch {
+                expected: Box::new(self.output.clone()),
+                actual: Box::new(output.clone()),
+            });
+        }
+        validate_materialization_table_slot(table, self.output)
+    }
+
+    fn materialize(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
+        pool: Option<&GpuColorFrameWgpuResourcePool>,
+        upload: Option<&GpuColorFrameUploadPlan>,
+        allocation: &GpuColorFrameAllocationPlan,
+    ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
+    {
+        self.validate(table, upload.map(|plan| &plan.handle), &allocation.handle)?;
+        let output = pool.map_or_else(
+            || GpuColorFrameUploader::allocate(device, allocation),
+            |pool| pool.acquire(device, allocation),
+        );
+        let input = upload.map(|plan| match pool {
+            Some(pool) => GpuColorFrameUploader::upload_with_pool(device, queue, plan, pool),
+            None => GpuColorFrameUploader::upload(device, queue, plan),
+        });
+        self.publish(table, input, output)
+    }
+
+    // Validation established distinct IDs and compatible slots. The caller
+    // holds exclusive access to the table from that check through both inserts.
+    fn publish<R>(
+        &self,
+        table: &mut GpuColorFrameResourceTable<R>,
+        input: Option<GpuColorFrameResource<R>>,
+        output: GpuColorFrameResource<R>,
+    ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
+    {
+        if let Some(input) = input {
+            table
+                .insert(input)
+                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
+        }
+        table
+            .insert(output)
+            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
+        Ok(RenderGpuOutputStageMaterializedResources {
+            input: self.input.clone(),
+            output: self.output.clone(),
+        })
+    }
 }
 
 fn validate_materialization_table_slot<R>(
@@ -6940,58 +7002,239 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a real GPU with Float32 working and output textures"]
+    async fn associated_hdr_working_and_program_output_stay_gpu_resident_between_boundaries() {
+        ensure_mondrian_default_ocio_loaded().expect("default OCIO config");
+        let context = GpuContext::new().await.expect("native GPU adapter");
+        let engine = ColorEngine::mondrian_standard();
+        let pixels = vec![
+            [7.0, -3.0, 11.0, 0.0],
+            [2.0, -1.0, 0.5, -0.5],
+            [0.5, 0.75, 4.0, 1.5],
+            [0.25, 0.5, 1.25, 0.5],
+        ];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            width: 2,
+            height: 2,
+            color_space: WorkingColorSpace::LinearRec709,
+            alpha: crate::ColorFrameAlpha::PremultipliedFloat,
+            data: pixels.clone(),
+        });
+        let boundary =
+            RenderOutputColorBoundary::export(ColorSpace::LinearRec2020, false, engine.clone())
+                .with_linear_association_preserved();
+        let mut cpu_session = crate::RenderCpuColorExecutionSession::new(2);
+        let cpu_nested = execute_cpu_working_transform_with_session(
+            &frame,
+            WorkingColorSpace::AcesCg,
+            engine.clone(),
+            &mut cpu_session,
+        )
+        .expect("CPU associated working transform oracle");
+        let expected = execute_cpu_output_boundary_float_with_session(
+            &cpu_nested.result.frame,
+            &boundary,
+            &mut cpu_session,
+        )
+        .expect("CPU associated float output oracle");
+
+        let mut runtime = RenderGpuOutputBoundaryRuntime::with_first_frame_id(1_500).unwrap();
+        let uploaded = runtime
+            .upload_wgpu_working_frame(&context.device, &context.queue, &frame)
+            .unwrap();
+        assert_eq!(uploaded.stage_diagnostics.upload_stages, 1);
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("associated-working-and-export"),
+        });
+        let exact = RenderIntermediateColorTransform {
+            output_identity: OcioColorSpaceIdentity::Working(WorkingColorSpace::AcesCg),
+            output_domain: ColorFrameDomain::Working,
+            output_encoding: ColorFrameEncoding::LinearFloat,
+            engine: engine.clone(),
+        };
+        let nested = runtime
+            .record_wgpu_intermediate_color_transform_owned_backend(
+                &exact,
+                &uploaded.output,
+                product_gpu_working_texture_format(),
+                "associated-nested-working",
+                RenderColorTransformGpuOptions::default(),
+                RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
+                    device: &context.device,
+                    queue: &context.queue,
+                    encoder: &mut encoder,
+                    load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                },
+            )
+            .expect("native nested GPU working transform");
+        assert_eq!(nested.stage_diagnostics.gpu_color_stages, 1);
+        assert_eq!(nested.stage_diagnostics.upload_stages, 0);
+        assert_eq!(nested.stage_diagnostics.readback_stages, 0);
+        assert_eq!(
+            nested.materialized.output.descriptor().alpha,
+            frame.descriptor().alpha
+        );
+
+        let output = runtime
+            .record_wgpu_output_boundary_gpu_frame_owned_backend(
+                &boundary,
+                &nested.materialized.output,
+                GpuColorFrameTextureFormat::Rgba32Float,
+                RenderColorTransformGpuOptions {
+                    output_residency: ColorFrameResidency::Cpu,
+                    ..RenderColorTransformGpuOptions::default()
+                },
+                RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
+                    device: &context.device,
+                    queue: &context.queue,
+                    encoder: &mut encoder,
+                    load_op: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                },
+            )
+            .expect("native associated GPU float Program Output");
+        assert_eq!(output.stage_diagnostics.upload_stages, 0);
+        assert_eq!(output.stage_diagnostics.readback_stages, 1);
+        assert_eq!(
+            output.materialized.output.descriptor().alpha,
+            frame.descriptor().alpha
+        );
+        let readback_plan =
+            GpuColorFrameReadbackPlan::encoded_rgba32float(output.materialized.output.clone())
+                .unwrap();
+        context.queue.submit(std::iter::once(encoder.finish()));
+        let readback = output.readback_buffer.as_ref().expect("one final Float32 readback");
+        let mapped = map_readback_buffer(&context.device, readback);
+        let actual = readback_plan.unpack_mapped_rgba32float(&mapped).unwrap();
+        readback.unmap();
+        assert_eq!(actual.len(), pixels.len() * 4);
+        let expected = expected.frame.rgba_f32().data.as_flattened();
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 2e-5, "{actual} != {expected}");
+        }
+        for (pixel, result) in pixels.iter().zip(actual.chunks_exact(4)) {
+            assert_eq!(pixel[3].to_bits(), result[3].to_bits());
+        }
+        assert!(actual[..3].iter().any(|value| value.abs() > 1.0));
+        // A non-linear effect-domain transform does not qualify for this path.
+        let mut cache = OcioGpuShaderCache::default();
+        let mut planner = RenderColorTransformGpuPlanner::new(
+            &mut cache,
+            RenderColorTransformGpuOptions::default(),
+        );
+        assert!(matches!(
+            planner.plan_identity_transform(
+                uploaded.output.descriptor(),
+                &RenderIntermediateColorTransform {
+                    output_identity: OcioColorSpaceIdentity::Color(ColorSpace::Rec709),
+                    output_domain: ColorFrameDomain::Effect,
+                    output_encoding: ColorFrameEncoding::EncodedFloat,
+                    engine,
+                }
+            ),
+            Err(RenderColorTransformError::UnsupportedInputAlpha { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn gpu_input_stage_runtime_accepts_scene_linear_float_source_on_real_wgpu_device() {
         ensure_mondrian_default_ocio_loaded().expect("default OCIO config");
         let Ok(context) = GpuContext::new().await else {
             eprintln!("skipping real wgpu float input stage test: no GPU adapter available");
             return;
         };
-        let source = CpuSourceColorFrame::LinearFloat(LinearFloatSource::new(
-            2,
-            1,
-            ColorSpace::LinearRec2020,
-            vec![-0.25, 0.18, 2.0, 1.0, 4.0, 0.5, -1.0, 0.25],
-        ));
-        let transform = RenderInputTransform::to_working(
-            WorkingColorSpace::LinearRec709,
-            false,
-            ColorEngine::mondrian_standard(),
-        );
-        let mut runtime =
-            RenderGpuOutputBoundaryRuntime::with_first_frame_id(1_325).expect("GPU output runtime");
-        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mondrian-test-gpu-float-input-stage"),
-        });
+        let mut straight = [0.0; 8];
+        for associated in [false, true] {
+            let samples = vec![-0.25, 0.18, 2.0, 0.0, 4.0, 0.5, -1.0, 0.25];
+            let frame = LinearFloatSource::new(2, 1, ColorSpace::LinearRec2020, samples);
+            let source = CpuSourceColorFrame::LinearFloat(if associated {
+                frame.with_associated_alpha()
+            } else {
+                frame
+            });
+            let transform = RenderInputTransform::to_working(
+                WorkingColorSpace::LinearRec709,
+                false,
+                ColorEngine::mondrian_standard(),
+            );
+            let mut runtime = RenderGpuOutputBoundaryRuntime::with_first_frame_id(1_325)
+                .expect("GPU output runtime");
+            let mut encoder =
+                context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mondrian-test-gpu-float-input-stage"),
+                });
 
-        let record = runtime
-            .record_wgpu_input_stage_owned_backend(
-                &transform,
-                &source,
-                RenderColorTransformGpuOptions::default(),
-                RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
-                    device: &context.device,
-                    queue: &context.queue,
-                    encoder: &mut encoder,
-                    load_op: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            let record = runtime
+                .record_wgpu_input_stage_owned_backend(
+                    &transform,
+                    &source,
+                    RenderColorTransformGpuOptions::default(),
+                    RenderGpuOutputBoundaryRuntimeOwnedBackendContext {
+                        device: &context.device,
+                        queue: &context.queue,
+                        encoder: &mut encoder,
+                        load_op: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    },
+                )
+                .expect("scene-linear float GPU input stage should record");
+            let output = runtime.frame_table().get(&record.materialized.output).unwrap();
+            let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mondrian-test-gpu-linear-source-readback"),
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &output.resource().texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            )
-            .expect("scene-linear float GPU input stage should record");
-        context.queue.submit(std::iter::once(encoder.finish()));
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d { width: 2, height: 1, depth_or_array_layers: 1 },
+            );
+            context.queue.submit(std::iter::once(encoder.finish()));
+            let mapped = map_readback_buffer(&context.device, &readback);
+            let actual = bytemuck::cast_slice::<u8, f32>(&mapped[..32]);
+            readback.unmap();
+            assert_eq!(actual[3].to_bits(), 0.0f32.to_bits());
+            assert_eq!(actual[7].to_bits(), 0.25f32.to_bits());
+            assert!(actual[..3].iter().any(|channel| *channel > 1.0));
+            if associated {
+                for (actual, expected) in actual.iter().zip(straight.iter()) {
+                    assert!((actual - expected).abs() < 1.0e-5, "{actual} != {expected}");
+                }
+            } else {
+                straight.copy_from_slice(actual);
+            }
 
-        assert_eq!(
-            record.materialized.input.texture_format(),
-            GpuColorFrameTextureFormat::Rgba32Float
-        );
-        assert_eq!(
-            record.materialized.input.descriptor().encoding,
-            ColorFrameEncoding::LinearFloat
-        );
-        assert_eq!(
-            record.materialized.output.texture_format(),
-            GpuColorFrameTextureFormat::Rgba32Float
-        );
-        assert_eq!(record.stage_diagnostics.upload_stages, 1);
-        assert_eq!(record.stage_diagnostics.gpu_color_stages, 1);
+            assert_eq!(
+                record.materialized.output.descriptor().alpha,
+                source.descriptor().alpha
+            );
+            assert_eq!(
+                record.materialized.input.texture_format(),
+                GpuColorFrameTextureFormat::Rgba32Float
+            );
+            assert_eq!(
+                record.materialized.input.descriptor().encoding,
+                ColorFrameEncoding::LinearFloat
+            );
+            assert_eq!(
+                record.materialized.output.texture_format(),
+                GpuColorFrameTextureFormat::Rgba32Float
+            );
+            assert_eq!(record.stage_diagnostics.upload_stages, 1);
+            assert_eq!(record.stage_diagnostics.gpu_color_stages, 1);
+        }
     }
 
     #[tokio::test]
@@ -8890,6 +9133,66 @@ mod tests {
     }
 
     #[test]
+    fn executable_color_stages_reject_aliases_before_either_write() {
+        let mut table = GpuColorFrameResourceTable::new();
+        let mut source = executable_gpu_input_stage_resources(1);
+        source.output = source.input.clone();
+        let err = source
+            .insert_resources(
+                &mut table,
+                GpuColorFrameResource::new(source.input.clone(), "source"),
+                GpuColorFrameResource::new(source.output.clone(), "output"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RenderGpuOutputStageMaterializeError::AliasedFrames { id: source.input.id() }
+        );
+        assert!(table.is_empty());
+
+        let mut display = executable_gpu_output_stage_resources(1);
+        display.output = GpuColorFrameHandle::new(
+            display.input.id(),
+            display.output.descriptor(),
+            display.output.texture_format(),
+            "conflicting output",
+        )
+        .unwrap();
+        assert_eq!(display.input.id(), display.output.id());
+        let err = display
+            .insert_resources(
+                &mut table,
+                GpuColorFrameResource::new(display.input.clone(), "working"),
+                GpuColorFrameResource::new(display.output.clone(), "display"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RenderGpuOutputStageMaterializeError::AliasedFrames { id: display.input.id() }
+        );
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn resident_color_input_must_exist_before_allocating_output() {
+        let plan = executable_gpu_input_stage_resources(1);
+        let stage = ColorStageBindings { input: &plan.input, output: &plan.output };
+        let mut table = GpuColorFrameResourceTable::new();
+        assert!(matches!(stage.validate(&table, None, &plan.output),
+            Err(RenderGpuOutputStageMaterializeError::ResourceTable(
+                GpuColorFrameResourceTableError::MissingFrame { id }
+            )) if id == plan.input.id()));
+        table
+            .insert(GpuColorFrameResource::new(plan.input.clone(), "resident"))
+            .unwrap();
+        assert!(matches!(
+            stage.validate(&table, None, &plan.input),
+            Err(RenderGpuOutputStageMaterializeError::OutputResourceMismatch { .. })
+        ));
+        stage.validate(&table, None, &plan.output).unwrap();
+    }
+
+    #[test]
     fn gpu_output_stage_resource_plan_rejects_mismatched_materialized_input() {
         let resources = executable_gpu_output_stage_resources(610);
         let wrong_input = gpu_handle(
@@ -10037,6 +10340,51 @@ colorspaces:
             monitored.program_output_descriptor,
             baseline.program_output_descriptor
         );
+    }
+
+    #[test]
+    fn cpu_viewer_preserves_associated_light_over_black() {
+        mondrian_core::ocio::ensure_mondrian_default_ocio_loaded().unwrap();
+        let working = WorkingColorSpace::LinearRec709;
+        let space = ColorSpace::Rec709;
+        let engine = ColorEngine::mondrian_standard();
+        let boundary = RenderOutputColorBoundary::display(space, false, engine.clone());
+        let monitor = crate::RenderMonitorAdaptation::new(space, space, engine).unwrap();
+        let scene = |alpha, data| {
+            CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                alpha,
+                width: 2,
+                height: 1,
+                color_space: working,
+                data,
+            })
+        };
+        let data = vec![[0.18, 0.125, 0.05, 0.0], [0.375, -0.125, 0.25, -0.5]];
+        let expected = scene(
+            crate::ColorFrameAlpha::Opaque,
+            data.iter().copied().map(|[r, g, b, _]| [r, g, b, 1.0]).collect(),
+        );
+        let associated = scene(crate::ColorFrameAlpha::PremultipliedFloat, data);
+        let expected =
+            execute_cpu_program_monitor_boundary_rgba8(&expected, &boundary, &monitor).unwrap();
+        let actual =
+            execute_cpu_program_monitor_boundary_rgba8(&associated, &boundary, &monitor).unwrap();
+        assert_eq!(
+            actual.program_output.output_descriptor.alpha,
+            crate::ColorFrameAlpha::Opaque
+        );
+        assert_eq!(
+            actual.program_output.frame.rgba_f32().data,
+            expected.program_output.frame.rgba_f32().data
+        );
+        assert_eq!(actual.rgba, expected.rgba);
+        let presented =
+            execute_cpu_program_monitor_presentation_rgba8(&associated, &boundary, &monitor)
+                .unwrap();
+        assert_eq!(presented.rgba, expected.rgba);
+        assert!(execute_cpu_output_boundary_float(&associated, &boundary).is_err());
+        assert_eq!(associated.rgba_f32().data[0][3], 0.0);
     }
 
     #[test]

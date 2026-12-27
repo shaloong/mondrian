@@ -1799,8 +1799,10 @@ fn executor_frame(seed: usize) -> Vec<[f32; 4]> {
 }
 
 impl EffectTemporalFrameProvider for ShadowProvider {
-    fn source_identity(&self) -> EffectTemporalSourceIdentity {
-        self.identity
+    fn source_identity(
+        &self,
+    ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError> {
+        Ok(self.identity)
     }
 
     fn retained_coverage_bytes(&self) -> usize {

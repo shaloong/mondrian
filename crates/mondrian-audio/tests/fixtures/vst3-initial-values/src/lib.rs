@@ -10,8 +10,28 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::{ptr, slice};
 
-use std::thread::{self, ThreadId};
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
+
+// The host can unload this cdylib before its caller thread exits. Record
+// affinity without installing a thread-exit destructor in the fixture.
+fn thread_token() -> u64 {
+    thread_local! {
+        static TOKEN: u64 = {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+    }
+    TOKEN.with(|&token| token)
+}
+
+// The bindgen enum's signedness depends on the platform C++ ABI. VST3
+// passes these enum values through fixed signed interface fields.
+const MEDIA_AUDIO: MediaType = MediaTypes_::kAudio as MediaType;
+const MEDIA_EVENT: MediaType = MediaTypes_::kEvent as MediaType;
+const BUS_INPUT: BusDirection = BusDirections_::kInput as BusDirection;
+const BUS_OUTPUT: BusDirection = BusDirections_::kOutput as BusDirection;
+const SAMPLE_32: i32 = SymbolicSampleSizes_::kSample32 as i32;
+const SAMPLE_64: i32 = SymbolicSampleSizes_::kSample64 as i32;
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let c_string = CString::new(src).unwrap_or_else(|_| CString::default());
@@ -202,7 +222,7 @@ struct GainProcessor {
     process_calls: AtomicUsize,
     host: RefCell<Option<ComPtr<IHostApplication>>>,
     connection: RefCell<Option<ComPtr<IConnectionPoint>>>,
-    control_thread: Cell<Option<ThreadId>>,
+    control_thread: Cell<Option<u64>>,
     gain: AtomicU64,
     sample_rate: AtomicU64,
 }
@@ -243,7 +263,7 @@ impl IPluginBaseTrait for GainProcessor {
             return kInvalidArgument;
         };
         *self.host.borrow_mut() = Some(host);
-        self.control_thread.set(Some(thread::current().id()));
+        self.control_thread.set(Some(thread_token()));
         kResultOk
     }
 
@@ -256,7 +276,7 @@ impl IPluginBaseTrait for GainProcessor {
 
 impl IConnectionPointTrait for GainProcessor {
     unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             return kInvalidArgument;
         }
         let Some(other) = ComRef::from_raw(other) else {
@@ -271,7 +291,7 @@ impl IConnectionPointTrait for GainProcessor {
     }
 
     unsafe fn disconnect(&self, other: *mut IConnectionPoint) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             return kInvalidArgument;
         }
         let mut connection = self.connection.borrow_mut();
@@ -298,13 +318,13 @@ impl IComponentTrait for GainProcessor {
     }
 
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
-        if mediaType == MediaTypes_::kAudio
-            && matches!(dir, BusDirections_::kInput | BusDirections_::kOutput)
+        if mediaType == MEDIA_AUDIO
+            && matches!(dir, BUS_INPUT | BUS_OUTPUT)
         {
             1
         } else if self.deferred.enabled
-            && mediaType == MediaTypes_::kEvent
-            && dir == BusDirections_::kInput
+            && mediaType == MEDIA_EVENT
+            && dir == BUS_INPUT
         {
             1
         } else {
@@ -325,7 +345,7 @@ impl IComponentTrait for GainProcessor {
         let bus = &mut *output;
         bus.mediaType = media_type;
         bus.direction = direction;
-        bus.channelCount = if media_type == MediaTypes_::kEvent {
+        bus.channelCount = if media_type == MEDIA_EVENT {
             16
         } else {
             self.deferred.audio_channels()
@@ -360,7 +380,7 @@ impl IComponentTrait for GainProcessor {
             {
                 return self.deferred.reject(4);
             }
-            if media_type == MediaTypes_::kEvent {
+            if media_type == MEDIA_EVENT {
                 self.deferred.event_acks.fetch_add(1, Ordering::Relaxed);
                 return kResultOk;
             }
@@ -368,7 +388,7 @@ impl IComponentTrait for GainProcessor {
         }
         let bit = 1
             << (index
-                + if direction == BusDirections_::kOutput {
+                + if direction == BUS_OUTPUT {
                     8
                 } else {
                     0
@@ -448,7 +468,7 @@ impl IAudioProcessorTrait for GainProcessor {
             }
             self.deferred.arrangement_acks.fetch_add(1, Ordering::Relaxed);
         }
-        let count = self.getBusCount(MediaTypes_::kAudio, BusDirections_::kInput);
+        let count = self.getBusCount(MEDIA_AUDIO, BUS_INPUT);
         if num_ins != count || num_outs != 1 || inputs.is_null() || outputs.is_null() {
             return kResultFalse;
         }
@@ -469,9 +489,9 @@ impl IAudioProcessorTrait for GainProcessor {
         index: i32,
         arr: *mut SpeakerArrangement,
     ) -> tresult {
-        match dir as BusDirections {
-            BusDirections_::kInput => {
-                if index >= 0 && index < self.getBusCount(MediaTypes_::kAudio, dir) {
+        match dir {
+            BUS_INPUT => {
+                if index >= 0 && index < self.getBusCount(MEDIA_AUDIO, dir) {
                     *arr = if self.deferred.audio_channels() == 6 {
                         SpeakerArr::k51
                     } else {
@@ -482,7 +502,7 @@ impl IAudioProcessorTrait for GainProcessor {
                     kInvalidArgument
                 }
             }
-            BusDirections_::kOutput => {
+            BUS_OUTPUT => {
                 if index == 0 {
                     *arr = if self.deferred.audio_channels() == 6 {
                         SpeakerArr::k51
@@ -499,9 +519,9 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn canProcessSampleSize(&self, symbolic_sample_size: i32) -> tresult {
-        match symbolic_sample_size as SymbolicSampleSizes {
-            SymbolicSampleSizes_::kSample32 => kResultOk,
-            SymbolicSampleSizes_::kSample64 => kNotImplemented,
+        match symbolic_sample_size {
+            SAMPLE_32 => kResultOk,
+            SAMPLE_64 => kNotImplemented,
             _ => kInvalidArgument,
         }
     }
@@ -546,7 +566,7 @@ impl IAudioProcessorTrait for GainProcessor {
         if _state == 0 {
             return kResultOk;
         }
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             return kInvalidArgument;
         }
         let Some(host) = self.host.borrow().clone() else {
@@ -584,7 +604,7 @@ impl IAudioProcessorTrait for GainProcessor {
         if data.numSamples == 0 {
             // A real parameter-only Process may omit audio buses entirely.
             // Keep the old one-bus form legal too; never dereference PCM here.
-            if data.symbolicSampleSize != SymbolicSampleSizes_::kSample32
+            if data.symbolicSampleSize != SAMPLE_32
                 || !matches!(data.numInputs, 0 | 1)
                 || !matches!(data.numOutputs, 0 | 1)
             {
@@ -625,7 +645,7 @@ impl IAudioProcessorTrait for GainProcessor {
         if data.numSamples < 0
             || data.numInputs != 1
             || data.numOutputs != 1
-            || data.symbolicSampleSize != SymbolicSampleSizes_::kSample32
+            || data.symbolicSampleSize != SAMPLE_32
             || data.inputs.is_null()
             || data.outputs.is_null()
         {
@@ -717,15 +737,65 @@ struct GainController {
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
     host: RefCell<Option<ComPtr<IHostApplication>>>,
     connection: RefCell<Option<ComPtr<IConnectionPoint>>>,
-    control_thread: Cell<Option<ThreadId>>,
+    control_thread: Cell<Option<u64>>,
 }
 
 impl Class for GainController {
     type Interfaces = (IEditController, IConnectionPoint);
 }
 
+thread_local! {
+    static EDIT_STIMULUS: Cell<*mut IComponentHandler> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// Deliver one independent edit on the fixture's actual controller thread.
+#[no_mangle]
+pub extern "C" fn MondrianFixtureEmitEditorEdit() -> tresult {
+    EDIT_STIMULUS
+        .try_with(|source| {
+            // SAFETY: replace_handler clears this thread's non-owning slot
+            // before releasing its COM reference. Hold a reference across calls.
+            let Some(handler) = (unsafe { ComRef::from_raw(source.get()) }) else {
+                return kResultFalse;
+            };
+            let handler = handler.to_com_ptr();
+            unsafe {
+                let begin = handler.beginEdit(0);
+                if begin != kResultOk {
+                    return begin;
+                }
+                let edit = handler.performEdit(0, 0.875);
+                let end = handler.endEdit(0);
+                if edit != kResultOk {
+                    edit
+                } else {
+                    end
+                }
+            }
+        })
+        .unwrap_or(kResultFalse)
+}
+
+impl Drop for GainController {
+    fn drop(&mut self) {
+        self.replace_handler(None);
+    }
+}
+
 impl GainController {
     const CID: TUID = uid(0xEC17903F, 0xF1DF4C58, 0x916B130B, 0xF5711940);
+
+    fn replace_handler(&self, handler: Option<ComPtr<IComponentHandler>>) {
+        let previous = self.handler.replace(handler);
+        let current = self.handler.borrow();
+        let _ = EDIT_STIMULUS.try_with(|source| {
+            if let Some(handler) = current.as_ref() {
+                source.set(handler.as_ptr());
+            } else if previous.as_ref().is_some_and(|handler| handler.as_ptr() == source.get()) {
+                source.set(ptr::null_mut());
+            }
+        });
+    }
 
     fn new() -> GainController {
         GainController {
@@ -773,13 +843,13 @@ impl IPluginBaseTrait for GainController {
             return kInvalidArgument;
         };
         *self.host.borrow_mut() = Some(host);
-        self.control_thread.set(Some(thread::current().id()));
+        self.control_thread.set(Some(thread_token()));
         kResultOk
     }
 
     unsafe fn terminate(&self) -> tresult {
         self.connection.borrow_mut().take();
-        self.handler.borrow_mut().take();
+        self.replace_handler(None);
         self.host.borrow_mut().take();
         self.control_thread.set(None);
         kResultOk
@@ -788,7 +858,7 @@ impl IPluginBaseTrait for GainController {
 
 impl IConnectionPointTrait for GainController {
     unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             return kInvalidArgument;
         }
         let Some(other) = ComRef::from_raw(other) else {
@@ -803,7 +873,7 @@ impl IConnectionPointTrait for GainController {
     }
 
     unsafe fn disconnect(&self, other: *mut IConnectionPoint) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             return kInvalidArgument;
         }
         let mut connection = self.connection.borrow_mut();
@@ -815,7 +885,7 @@ impl IConnectionPointTrait for GainController {
     }
 
     unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return kInvalidArgument;
         }
@@ -833,7 +903,7 @@ impl IConnectionPointTrait for GainController {
 
 impl IEditControllerTrait for GainController {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return kInvalidArgument;
         }
@@ -862,7 +932,7 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return kInvalidArgument;
         }
@@ -891,7 +961,7 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return kInvalidArgument;
         }
@@ -909,7 +979,7 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn getParameterCount(&self) -> i32 {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return -1;
         }
@@ -925,7 +995,7 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn getParameterInfo(&self, param_index: i32, info: *mut ParameterInfo) -> tresult {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return kInvalidArgument;
         }
@@ -1014,7 +1084,7 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return f64::NAN;
         }
@@ -1043,7 +1113,7 @@ impl IEditControllerTrait for GainController {
 
     unsafe fn setParamNormalized(&self, id: u32, value: f64) -> tresult {
         self.setters.set(self.setters.get() + 1);
-        if self.control_thread.get() != Some(thread::current().id()) {
+        if self.control_thread.get() != Some(thread_token()) {
             self.wrong_thread.set(true);
             return kInvalidArgument;
         }
@@ -1069,7 +1139,10 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
-        *self.handler.borrow_mut() = ComRef::from_raw(handler).map(|handler| handler.to_com_ptr());
+        if self.control_thread.get().is_some_and(|owner| owner != thread_token()) {
+            return kInvalidArgument;
+        }
+        self.replace_handler(ComRef::from_raw(handler).map(|handler| handler.to_com_ptr()));
         kResultOk
     }
 

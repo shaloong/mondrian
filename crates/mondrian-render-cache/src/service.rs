@@ -1,5 +1,6 @@
 use crate::store::{
     StoreLookupDisposition, TimelineRenderCacheStore, TimelineRenderCacheStoreError,
+    TimelineRenderCacheUsage,
 };
 use crate::{TimelineRenderCacheFrame, TimelineRenderCacheIdentity};
 use mondrian_core::WorkingColorSpace;
@@ -17,6 +18,8 @@ pub struct TimelineRenderCacheConfig {
     pub root: PathBuf,
     /// Maximum compressed bytes retained on disk.
     pub max_disk_bytes: u64,
+    /// Caller-available space to leave untouched during atomic publication.
+    pub min_free_bytes: u64,
     /// Maximum compressed or decoded bytes accepted for one artifact.
     pub max_artifact_bytes: u64,
     /// Maximum queued lookups/publications behind the active operation.
@@ -49,6 +52,7 @@ impl TimelineRenderCacheConfig {
         Ok(Self {
             root,
             max_disk_bytes,
+            min_free_bytes: 0,
             max_artifact_bytes,
             queue_capacity,
         })
@@ -194,6 +198,7 @@ enum CacheCommand {
         color_space: WorkingColorSpace,
     },
     Publish(TimelineRenderCacheFrame),
+    Clear(mpsc::SyncSender<Result<TimelineRenderCacheUsage, String>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,11 +211,30 @@ type PendingSet = Arc<Mutex<HashSet<(TimelineRenderCacheIdentity, PendingKind)>>
 
 /// Independently bounded background owner for persistent Timeline render-cache I/O.
 pub struct TimelineRenderCacheService {
+    config: TimelineRenderCacheConfig,
     commands: Option<mpsc::SyncSender<CacheCommand>>,
     results: Option<mpsc::Receiver<TimelineRenderCacheResult>>,
     pending: PendingSet,
     diagnostics: Arc<SharedDiagnostics>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Non-blocking completion of one explicitly requested cache clear.
+pub struct TimelineRenderCacheClearTicket {
+    completion: mpsc::Receiver<Result<TimelineRenderCacheUsage, String>>,
+}
+
+impl TimelineRenderCacheClearTicket {
+    /// Pending returns None, including while earlier cache commands drain.
+    pub fn try_poll(&self) -> Option<Result<TimelineRenderCacheUsage, String>> {
+        match self.completion.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("cache maintenance worker disconnected".to_owned()))
+            }
+        }
+    }
 }
 
 /// Synchronous terminal evidence for the cache service's sole worker.
@@ -257,6 +281,7 @@ impl TimelineRenderCacheService {
         notifier: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, std::io::Error> {
         let capacity = config.queue_capacity;
+        let active_config = config.clone();
         let (command_tx, command_rx) = mpsc::sync_channel(capacity);
         // The command bound covers work waiting behind the worker. One more
         // command can be executing concurrently, so every admitted operation
@@ -281,6 +306,7 @@ impl TimelineRenderCacheService {
                 );
             })?;
         Ok(Self {
+            config: active_config,
             commands: Some(command_tx),
             results: Some(result_rx),
             pending,
@@ -306,6 +332,31 @@ impl TimelineRenderCacheService {
     pub fn publish(&self, frame: TimelineRenderCacheFrame) -> TimelineRenderCacheSubmission {
         let identity = frame.identity();
         self.submit(identity, PendingKind::Publish, CacheCommand::Publish(frame))
+    }
+
+    /// The immutable policy currently owned by this worker.
+    pub fn config(&self) -> &TimelineRenderCacheConfig {
+        &self.config
+    }
+
+    /// Queue explicit maintenance through the same bounded filesystem owner.
+    /// The terminal is independent of optional Preview results and cannot be
+    /// evicted by their queue pressure.
+    pub fn request_clear(
+        &self,
+    ) -> Result<TimelineRenderCacheClearTicket, TimelineRenderCacheSubmission> {
+        let commands = self.commands.as_ref().ok_or(TimelineRenderCacheSubmission::Disconnected)?;
+        let (send, completion) = mpsc::sync_channel(1);
+        match commands.try_send(CacheCommand::Clear(send)) {
+            Ok(()) => Ok(TimelineRenderCacheClearTicket { completion }),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.diagnostics.busy_rejections.fetch_add(1, Ordering::Relaxed);
+                Err(TimelineRenderCacheSubmission::Busy)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(TimelineRenderCacheSubmission::Disconnected)
+            }
+        }
     }
 
     /// Poll one terminal without waiting.
@@ -493,7 +544,8 @@ fn cache_worker(
         config.max_disk_bytes,
         config.max_artifact_bytes,
     );
-    if let Ok(store) = &store {
+    if let Ok(store) = &mut store {
+        store.min_free_bytes = config.min_free_bytes;
         update_residency(&diagnostics, store);
     }
     while let Ok(command) = commands.recv() {
@@ -506,6 +558,23 @@ fn cache_worker(
                 let identity = frame.identity();
                 let result = execute_publication(&mut store, &frame, &diagnostics);
                 (identity, PendingKind::Publish, result)
+            }
+            CacheCommand::Clear(completion) => {
+                let result = match &mut store {
+                    Ok(store) => {
+                        let result =
+                            store.clear_owned_artifacts().map_err(|error| error.to_string());
+                        update_residency(&diagnostics, store);
+                        result
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                if result.is_err() {
+                    diagnostics.failures.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = completion.try_send(result);
+                notifier();
+                continue;
             }
         };
         lock_pending(&pending).remove(&(identity, kind));
@@ -576,16 +645,12 @@ fn execute_publication(
         diagnostics.failures.fetch_add(1, Ordering::Relaxed);
         return TimelineRenderCacheResult::Failed { identity, detail: store_error_detail(store) };
     };
-    match store.publish(frame) {
+    let result = store.publish(frame);
+    // Even a failed publication can have evicted entries while making room.
+    update_residency(diagnostics, store);
+    match result {
         Ok(publication) => {
             diagnostics.publications.fetch_add(1, Ordering::Relaxed);
-            diagnostics
-                .evicted_entries
-                .fetch_add(publication.evicted_entries, Ordering::Relaxed);
-            diagnostics
-                .evicted_bytes
-                .fetch_add(publication.evicted_bytes, Ordering::Relaxed);
-            update_residency(diagnostics, store);
             TimelineRenderCacheResult::Published {
                 identity,
                 artifact_bytes: publication.artifact_bytes,
@@ -609,6 +674,8 @@ fn store_error_detail(
 }
 
 fn update_residency(diagnostics: &SharedDiagnostics, store: &TimelineRenderCacheStore) {
+    diagnostics.evicted_entries.store(store.evicted_entries, Ordering::Relaxed);
+    diagnostics.evicted_bytes.store(store.evicted_bytes, Ordering::Relaxed);
     diagnostics.resident_entries.store(store.resident_entries(), Ordering::Relaxed);
     diagnostics.resident_bytes.store(store.resident_bytes(), Ordering::Relaxed);
 }
@@ -684,6 +751,56 @@ mod tests {
         assert_eq!(diagnostics.publications, 1);
         assert_eq!(diagnostics.hits, 1);
         assert_eq!(diagnostics.resident_entries, 1);
+    }
+
+    #[test]
+    fn clear_is_serialized_with_the_live_namespace_and_preserves_foreign_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let foreign = temp.path().join("user-file.txt");
+        std::fs::write(&foreign, b"retained").unwrap();
+        let service = service(temp.path().to_path_buf());
+        let frame = frame();
+        assert_eq!(
+            service.publish(frame.clone()),
+            TimelineRenderCacheSubmission::Scheduled
+        );
+        assert!(matches!(
+            wait_result(&service),
+            TimelineRenderCacheResult::Published { .. }
+        ));
+        let resident = service.diagnostics();
+        assert_eq!(resident.resident_entries, 1);
+        let ticket = service.request_clear().expect("live clear queued");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cleared = loop {
+            if let Some(result) = ticket.try_poll() {
+                break result.expect("clear completion");
+            }
+            assert!(Instant::now() < deadline, "clear timed out");
+            std::thread::yield_now();
+        };
+        assert_eq!(cleared.entries, resident.resident_entries);
+        assert_eq!(cleared.bytes, resident.resident_bytes);
+        assert_eq!(service.diagnostics().resident_entries, 0);
+        assert_eq!(service.diagnostics().resident_bytes, 0);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"retained");
+        assert_eq!(
+            service.lookup(frame.identity(), WorkingColorSpace::LinearRec709),
+            TimelineRenderCacheSubmission::Scheduled
+        );
+        assert!(matches!(
+            wait_result(&service),
+            TimelineRenderCacheResult::Lookup { result: TimelineRenderCacheLookup::Miss, .. }
+        ));
+        assert_eq!(
+            service.publish(frame),
+            TimelineRenderCacheSubmission::Scheduled
+        );
+        assert!(matches!(
+            wait_result(&service),
+            TimelineRenderCacheResult::Published { .. }
+        ));
+        assert!(service.shutdown_and_wait().all_workers_terminated());
     }
 
     #[test]
@@ -796,7 +913,10 @@ mod tests {
             })
             .expect("blocked worker");
         entered_rx.recv().expect("worker entered");
+        let root = tempfile::tempdir().expect("tempdir");
         let service = TimelineRenderCacheService {
+            config: TimelineRenderCacheConfig::new(root.path().to_owned(), 1_048_576, 1_048_576, 2)
+                .expect("config"),
             commands: Some(command_tx),
             results: Some(result_rx),
             pending: Arc::new(Mutex::new(HashSet::new())),

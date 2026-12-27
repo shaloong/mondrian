@@ -86,7 +86,9 @@ fn caption_format(path: &Path) -> Option<CaptionSourceFormat> {
 impl AppState {
     /// Inexpensive current-draft readiness using Export's shared selection resolver.
     pub fn can_enqueue_export_draft(&self) -> bool {
-        if self.export_draft.output_path.trim().is_empty() {
+        if self.export_authoring_block().is_some()
+            || self.export_draft.output_path.trim().is_empty()
+        {
             return false;
         }
         let Some(sequence) = self
@@ -127,12 +129,14 @@ impl AppState {
             .filter(|id| self.sequence_by_id(*id).is_some())
             .or(self.active_sequence_id())
             .or(self.default_sequence_id());
+        let output_policy = self.export_draft_output_policy();
+        self.export_draft.replacement_authorization = None;
         let request = super::TimelineExportRequest {
             preset: self.export_draft.preset.clone(),
             sequence_id,
             range: self.export_draft.range,
             output_path: self.export_draft.output_path.trim().into(),
-            output_policy: mondrian_export::preset::ExportOutputPolicy::CreateNew,
+            output_policy,
             broadcast_qc: self
                 .export_draft
                 .regulatory_pse

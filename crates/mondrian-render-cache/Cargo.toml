@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+lru = "0.18"
 mondrian-core = { workspace = true }
 mondrian-storage = { workspace = true }
 sha2 = { workspace = true }

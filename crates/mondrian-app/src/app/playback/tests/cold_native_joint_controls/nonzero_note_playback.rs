@@ -68,9 +68,12 @@ impl AudioOutputAdapter for RecordingOutput {
     fn activate_after_discard(
         &self,
         token: mondrian_media::RealtimeAudioOutputQuiescenceToken,
-        frames: usize,
-    ) -> Result<(), mondrian_media::RealtimeAudioOutputControlError> {
-        self.original.activate_after_discard(token, frames)
+        activation: mondrian_media::RealtimeAudioOutputActivation,
+    ) -> Result<
+        mondrian_media::RealtimeAudioOutputActivationOutcome,
+        mondrian_media::RealtimeAudioOutputControlError,
+    > {
+        self.original.activate_after_discard(token, activation)
     }
     fn buffered_frames(&self) -> usize {
         self.original.buffered_frames()
@@ -213,9 +216,9 @@ fn app_owned_vst3_first_nonzero_note_playback_enqueues_literal_pcm() {
         .pre_fader
         .processors
         .push(instance);
-    sequence.audio_program.musical_time_reference = Some(
+    sequence.audio_program.set_constant_musical_time_reference(Some(
         MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap()).unwrap(),
-    );
+    ));
     // S2000: held, On==S, Off==S and completely past. Velocities are independent
     // dyadics; native Main produces L=v/2 and R=-L/2 with exact paired Offs.
     for (key, on, off, velocity) in [
@@ -240,6 +243,11 @@ fn app_owned_vst3_first_nonzero_note_playback_enqueues_literal_pcm() {
                 key,
                 on_velocity: velocity,
                 off_velocity: 0.125,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
     }
@@ -427,9 +435,9 @@ fn clap_note_playback_case() -> (
         .pre_fader
         .processors
         .push(instance);
-    sequence.audio_program.musical_time_reference = Some(
+    sequence.audio_program.set_constant_musical_time_reference(Some(
         MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap()).unwrap(),
-    );
+    ));
     // The second CLAP port's native ID is 0x80000017, not ordinal1's ID1.
     // With S2000: held, On==S, Off==S and completely past. Zero velocity is
     // a real held voice in this fixed independent native oracle.
@@ -455,6 +463,11 @@ fn clap_note_playback_case() -> (
                 key,
                 on_velocity: velocity,
                 off_velocity: 0.25,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
     }
@@ -607,6 +620,7 @@ fn run_app_nonzero_note_playback_with_continuation(
             .render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample: 2_000,
                     frame_count: 4,
                     sample_rate: 48_000,
@@ -764,6 +778,7 @@ fn run_app_nonzero_note_playback_with_continuation(
             .render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample: 2_008,
                     frame_count: 4,
                     sample_rate: 48_000,
@@ -955,16 +970,15 @@ fn clap_author_source_closed(renderer: &TimelineAudioPcmRenderer, generation: u6
     {
         None => false,
         Some(Ok(())) => true,
-        Some(Err(Error::Pending { target, reason }))
-            if matches!(
-                reason,
+        Some(Err(Error::Pending {
+            target,
+            reason:
                 Hold::PendingCallbacks
-                    | Hold::PendingParameterObservations
-                    | Hold::DspFeedbackPending
-                    | Hold::OutstandingDelivery
-                    | Hold::OpenBoundary
-            ) =>
-        {
+                | Hold::PendingParameterObservations
+                | Hold::DspFeedbackPending
+                | Hold::OutstandingDelivery
+                | Hold::OpenBoundary,
+        })) => {
             let current = owner(renderer).editor_target();
             assert_eq!(
                 (
@@ -1319,6 +1333,9 @@ fn continue_clap_author_windows(
                             }
                             Status::Refused(reason) => {
                                 panic!("actual terminal author refused: {reason:?}")
+                            }
+                            Status::AwaitingSource { target } => {
+                                panic!("single-owner terminal batch awaited {target:?}")
                             }
                         }
                     }

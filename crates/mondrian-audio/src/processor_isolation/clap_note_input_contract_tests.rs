@@ -1,6 +1,9 @@
 //! Owned raw ABI controls for negotiation and callback source/lifecycle only.
 #![deny(unsafe_op_in_unsafe_fn)]
+use super::super::clap_worker::{activate_clap, deactivate_clap};
 use super::*;
+use crate::processor_isolation::clap_worker::parameter_allocation_tests::assert_no_host_allocations;
+use clack_extensions::state::PluginState;
 use clap_sys::*;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr};
@@ -46,7 +49,11 @@ unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
     unsafe { drop(Box::from_raw((*plugin).plugin_data.cast::<Owned>())) };
 }
 unsafe extern "C" fn activate(plugin: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
-    unsafe { owned(plugin) }.active.set(true);
+    let owner = unsafe { owned(plugin) };
+    owner.active.set(true);
+    if owner.mode.get() == 9 {
+        unsafe { rescan(owner, RESCAN_ALL) };
+    }
     true
 }
 unsafe extern "C" fn deactivate(plugin: *const clap_plugin) {
@@ -68,10 +75,10 @@ unsafe extern "C" fn count(plugin: *const clap_plugin, input: bool) -> u32 {
     if !input {
         return 0;
     }
-    if unsafe { owned(plugin) }.mode.get() == 6 {
-        33
-    } else {
-        2
+    match unsafe { owned(plugin) }.mode.get() {
+        6 => 33,
+        14 | 15 => 3,
+        _ => 2,
     }
 }
 unsafe extern "C" fn get(
@@ -82,33 +89,62 @@ unsafe extern "C" fn get(
 ) -> bool {
     let owner = unsafe { owned(plugin) };
     owner.gets.set(owner.gets.get() + 1);
-    if !input || index >= 2 || output.is_null() || owner.mode.get() == 5 {
+    let mode = owner.mode.get();
+    if !input || index >= unsafe { count(plugin, true) } || output.is_null() || mode == 5 {
         return false;
     }
     if owner.mode.get() == 8 {
         unsafe { rescan(owner, 2) };
     }
-    let high = if owner.mode.get() == 1 {
-        index == 0
-    } else {
-        index == 1
-    };
+    if owner.mode.get() == 10 {
+        unsafe { (*owner.host).request_restart.unwrap()(owner.host) };
+    }
+    let high = if mode == 1 { index == 0 } else { index == 1 };
     let mut raw = clap_note_port_info {
         id: if high { 0x8000_0017 } else { 0 },
-        supported_dialects: if owner.mode.get() == 3 && index == 1 {
+        supported_dialects: if owner.mode.get() == 12
+            || owner.mode.get() == 3 && index == 1
+            || owner.mode.get() == 11 && index == 0
+        {
             2
         } else {
             0x8000_0001
         },
         preferred_dialect: if owner.mode.get() == 2 && index == 1 {
             0x8000_0000
+        } else if owner.mode.get() == 12 || owner.mode.get() == 11 && index == 0 {
+            2
         } else {
             1
         },
         name: [0; 256],
     };
-    if owner.mode.get() == 4 {
-        raw.id = 0;
+    match mode {
+        4 => raw.id = 0,
+        13 => {
+            raw.supported_dialects |= MIDI1_DIALECT;
+            raw.preferred_dialect = MIDI1_DIALECT;
+        }
+        14 | 15 if index == 0 => {
+            raw.id = 42;
+            let dialect = if mode == 14 {
+                clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_MIDI_MPE as u32
+            } else {
+                NATIVE_CLAP_DIALECT
+            };
+            raw.supported_dialects = dialect;
+            raw.preferred_dialect = dialect;
+        }
+        14 | 15 => raw.id = if index == 1 { 0 } else { 0x8000_0017 },
+        16 => {
+            raw.supported_dialects = MIDI1_DIALECT | MIDI2_DIALECT;
+            raw.preferred_dialect = if index == 0 {
+                MIDI2_DIALECT
+            } else {
+                MIDI1_DIALECT
+            };
+        }
+        _ => {}
     }
     raw.name[0] = b'A' as c_char;
     unsafe { output.write(raw) };
@@ -256,7 +292,7 @@ fn actual_abi_restored_scan_keeps_unsigned_ids_indices_and_retires_only_exact_st
         .note_ports
         .snapshot()
         .pending()));
-    let binding = scan(&mut instance, offered_limits(), None, false).unwrap();
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
     assert_eq!(
         binding
             .contract
@@ -280,7 +316,10 @@ fn actual_abi_restored_scan_keeps_unsigned_ids_indices_and_retires_only_exact_st
         .snapshot()
         .pending()));
     let (host, raw) = ports(&mut instance);
-    assert_eq!(unsafe { (*raw).supported_dialects.unwrap()(host) }, 1);
+    assert_eq!(
+        unsafe { (*raw).supported_dialects.unwrap()(host) },
+        SUPPORTED_DIALECTS
+    );
     assert_eq!(binding.contract.limits, offered_limits());
 }
 
@@ -290,7 +329,7 @@ fn actual_abi_bad_ports_refuse_without_compressing_or_retiring_pending_source() 
         let mut instance = instance(true);
         restore(&mut instance, mode);
         assert!(
-            scan(&mut instance, offered_limits(), None, false).is_err(),
+            scan(&mut instance, offered_limits(), true, false).is_err(),
             "mode {mode}"
         );
         assert!(instance.access_shared_handler(|shared| shared
@@ -309,50 +348,270 @@ fn actual_abi_bad_ports_refuse_without_compressing_or_retiring_pending_source() 
 }
 
 #[test]
-fn actual_restored_reordered_ports_mismatch_keeps_full_scan_cohort_pending() {
-    let mut instance = instance(true);
-    let original = scan(&mut instance, offered_limits(), None, false).unwrap();
-    restore(&mut instance, 1);
-    assert!(negotiate_restored(&mut instance, &original.contract).is_err());
+fn note_only_native_input_retires_after_off_without_switching_dialect() {
+    let mut actual = instance(true);
+    restore(&mut actual, 11);
+    let binding = scan(&mut actual, offered_limits(), true, true).unwrap();
     assert_eq!(
-        instance.access_shared_handler(|shared| shared.services.note_ports.snapshot().flags()),
-        1
+        binding.contract.ports[0].completion,
+        AudioNoteCompletionPolicy::SuccessfulKeyOffBlock
     );
-    assert_eq!(original.contract.ports[0].native_id, 0);
+    assert_eq!(
+        binding.contract.ports[1].completion,
+        AudioNoteCompletionPolicy::SuccessfulOffBlock
+    );
+    assert_eq!(binding.ports().routes[1].dialect, ClapNoteDialect::Native);
+    assert_eq!(binding.contract.limits.output_ends, 0);
+    assert_eq!(binding.contract.limits.live_voices, 0);
+    assert!(validate_clap_completion(&binding.contract, false).is_err());
+
+    let mut restored = instance(true);
+    restore(&mut restored, 11);
+    negotiate_restored(&mut restored, &binding.contract, true).unwrap();
 }
 
 #[test]
-fn actual_abi_names_preserve_identity_and_all_is_legal_only_after_actual_deactivation() {
+fn actual_abi_mixed_input_dialects_keep_the_original_native_port_index() {
     let mut instance = instance(true);
-    let binding = scan(&mut instance, offered_limits(), None, false).unwrap();
-    let processor = instance
-        .activate(
-            |_, _| (),
-            clack_host::prelude::PluginAudioConfiguration {
-                sample_rate: 48_000.0,
-                min_frames_count: 1,
-                max_frames_count: 4,
-            },
-        )
-        .unwrap();
-    instance.access_shared_handler(|shared| shared.services.active.store(true, Ordering::Release));
-    let (host, raw) = ports(&mut instance);
-    unsafe { (*raw).rescan.unwrap()(host, 2) };
-    service_names(&mut instance, &binding).unwrap();
-    assert_eq!(binding.contract.ports[0].native_id, 0);
-    drop(processor); // No processing was started.
-    instance.access_shared_handler(|shared| shared.services.active.store(false, Ordering::Release));
-    instance.try_deactivate().unwrap(); // Native callback records legal ALL.
+    restore(&mut instance, 11);
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
+    let [midi, native] = binding.contract.ports.as_slice() else {
+        panic!("both supported note inputs should be admitted");
+    };
+    assert_eq!((midi.native_id, midi.native_index), (0, 0));
     assert_eq!(
-        instance.access_shared_handler(|shared| shared.services.note_ports.snapshot().flags()),
-        1
+        midi.completion,
+        AudioNoteCompletionPolicy::SuccessfulKeyOffBlock
     );
-    scan(&mut instance, offered_limits(), Some(&binding), false).unwrap();
+    assert_eq!((native.native_id, native.native_index), (0x8000_0017, 1));
+    assert_eq!(native.completion, AudioNoteCompletionPolicy::NativeEnd);
+    assert_eq!(native.port_key, "clap.note-input.2147483671");
+    assert_eq!(binding.contract.limits, offered_limits());
+
+    let mut restored = self::instance(true);
+    restore(&mut restored, 11);
+    negotiate_restored(&mut restored, &binding.contract, false).unwrap();
+
+    assert_no_host_allocations(|| revalidate_note_inputs(&mut restored, &binding, false, None))
+        .unwrap();
+    restore(&mut restored, 1);
+    assert!(revalidate_note_inputs(&mut restored, &binding, false, None).is_err());
+    assert!(restored.access_shared_handler(|shared| shared
+        .services
+        .note_ports
+        .snapshot()
+        .pending()));
+}
+
+#[test]
+fn actual_abi_midi_only_ports_admit_note_pairs_without_note_end_capacity() {
+    let mut instance = instance(true);
+    restore(&mut instance, 12);
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
+    assert_eq!(binding.contract.ports.len(), 2);
+    assert_eq!(
+        binding.contract.ports[0].completion,
+        AudioNoteCompletionPolicy::SuccessfulKeyOffBlock
+    );
+    assert_eq!(binding.contract.limits.output_ends, 0);
+    assert_eq!(binding.contract.limits.live_voices, 0);
+    assert_eq!(binding.contract.ports[1].native_index, 1);
+    let mut restored = self::instance(true);
+    restore(&mut restored, 12);
+    negotiate_restored(&mut restored, &binding.contract, false).unwrap();
+}
+
+#[test]
+fn actual_abi_raw_note_ports_follow_their_individual_preferences() {
+    let mut instance = instance(true);
+    restore(&mut instance, 16);
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
+    assert_eq!(
+        binding.ports().routes,
+        &[
+            ClapNoteRoute { index: 0, dialect: ClapNoteDialect::Midi2 },
+            ClapNoteRoute { index: 1, dialect: ClapNoteDialect::Midi1 },
+        ]
+    );
+    assert_eq!(
+        binding.contract.ports[0].completion,
+        AudioNoteCompletionPolicy::SuccessfulUmpKeyOffBlock
+    );
+    assert_eq!(
+        binding.contract.ports[1].completion,
+        AudioNoteCompletionPolicy::SuccessfulKeyOffBlock
+    );
+    assert_eq!(binding.contract.limits.output_ends, 0);
+
+    let mut restored = self::instance(true);
+    restore(&mut restored, 16);
+    let restored = negotiate_restored(&mut restored, &binding.contract, false).unwrap();
+    assert_eq!(restored.ports().routes, binding.ports().routes);
+}
+
+#[test]
+fn actual_restored_permutation_keeps_prepared_slots_and_consumes_the_scan() {
+    let mut instance = instance(true);
+    let original = scan(&mut instance, offered_limits(), true, false).unwrap();
+    restore(&mut instance, 1);
+    let restored = negotiate_restored(&mut instance, &original.contract, false).unwrap();
+    assert_eq!(restored.contract, original.contract);
+    assert_eq!(
+        restored.ports().routes.iter().map(|route| route.index).collect::<Vec<_>>(),
+        [1, 0]
+    );
     assert!(!instance.access_shared_handler(|shared| shared
         .services
         .note_ports
         .snapshot()
         .pending()));
+    assert_no_host_allocations(|| revalidate_note_inputs(&mut instance, &restored, false, None))
+        .unwrap();
+
+    restore(&mut instance, 11);
+    assert!(negotiate_restored(&mut instance, &original.contract, false).is_err());
+    assert!(instance.access_shared_handler(|shared| shared
+        .services
+        .note_ports
+        .snapshot()
+        .pending()));
+}
+
+#[test]
+fn actual_abi_names_preserve_identity_and_all_is_legal_only_after_actual_deactivation() {
+    let mut instance = instance(true);
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
+    let (processor, _) = activate_clap(
+        &mut instance,
+        note_scan_audio_configuration(),
+        0,
+        "Note callback test",
+    )
+    .unwrap();
+    let (host, raw) = ports(&mut instance);
+    unsafe { (*raw).rescan.unwrap()(host, 2) };
+    assert_no_host_allocations(|| service_names(&mut instance, &binding, None)).unwrap();
+    assert_eq!(binding.contract.ports[0].native_id, 0);
+    drop(processor); // No processing was started.
+    deactivate_clap(&mut instance).unwrap(); // Native callback records legal ALL.
+    assert_eq!(
+        instance.access_shared_handler(|shared| shared.services.note_ports.snapshot().flags()),
+        1
+    );
+    assert_no_host_allocations(|| revalidate_note_inputs(&mut instance, &binding, false, None))
+        .unwrap();
+    assert!(!instance.access_shared_handler(|shared| shared
+        .services
+        .note_ports
+        .snapshot()
+        .pending()));
+}
+
+fn note_scan_audio_configuration() -> clack_host::prelude::PluginAudioConfiguration {
+    clack_host::prelude::PluginAudioConfiguration {
+        sample_rate: 48_000.0,
+        min_frames_count: 1,
+        max_frames_count: 4,
+    }
+}
+
+#[test]
+fn actual_abi_full_note_rescan_during_activation_is_refused() {
+    let mut instance = instance(true);
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
+    unsafe { owned(instance.plugin_handle().as_raw()) }.mode.set(9);
+    let (processor, _) = activate_clap(
+        &mut instance,
+        note_scan_audio_configuration(),
+        0,
+        "Note activation test",
+    )
+    .unwrap();
+    assert!(service_names(&mut instance, &binding, None).is_err());
+    drop(processor);
+    deactivate_clap(&mut instance).unwrap();
+}
+
+#[test]
+fn actual_abi_retained_note_scan_requires_inactive_same_topology_and_exact_restart() {
+    for (mode, accepted, new_restart, indices) in [
+        (0, true, false, [0, 1]),
+        (1, true, false, [1, 0]),
+        (11, false, false, [0, 1]),
+        (13, false, false, [0, 1]),
+        (14, true, false, [1, 2]),
+        (15, false, false, [0, 1]),
+        (10, false, true, [0, 1]),
+    ] {
+        let mut instance = instance(true);
+        let mut binding = scan(&mut instance, offered_limits(), true, false).unwrap();
+        let (processor, _) = activate_clap(
+            &mut instance,
+            note_scan_audio_configuration(),
+            0,
+            "Note restart test",
+        )
+        .unwrap();
+        let (host, _) = ports(&mut instance);
+        unsafe { (*host).request_restart.unwrap()(host) };
+        let restart = instance.access_shared_handler(|host| host.control.restart_cohort());
+        assert!(restart.pending());
+        let request = super::super::NativeConfigurationControlRequest {
+            expected_cohort: super::super::NativeRequestCohort {
+                request: mondrian_core::NativeAudioReprepareRequest::ClapRestart,
+                serial: restart.serial(),
+            },
+            control_token: std::num::NonZeroU64::MIN,
+            canonical_constant_values: &[],
+            configuration_limit_bytes: 0,
+            control_buffer_grant_bytes: 0,
+        };
+        assert!(
+            revalidate_retained_note_inputs(&mut instance, &mut binding, restart, &request)
+                .is_err()
+        );
+        drop(processor);
+        deactivate_clap(&mut instance).unwrap();
+        unsafe { owned(instance.plugin_handle().as_raw()) }.mode.set(mode);
+        assert!(revalidate_note_inputs(&mut instance, &binding, false, None).is_err());
+        assert_no_host_allocations(|| service_names(&mut instance, &binding, None)).unwrap();
+        assert!(instance.access_shared_handler(|host| host
+            .services
+            .note_ports
+            .snapshot()
+            .pending()));
+        let observed =
+            revalidate_retained_note_inputs(&mut instance, &mut binding, restart, &request);
+        if new_restart {
+            assert!(observed.is_err());
+        } else {
+            let replacement = observed.unwrap();
+            assert_eq!(replacement.is_none(), accepted);
+            if mode == 13 {
+                let proposal = replacement.as_ref().unwrap();
+                assert!(proposal
+                    .ports()
+                    .all(|port| { port.channel_input == crate::AudioChannelInput::Midi1 }));
+            }
+            if mode == 15 {
+                let proposal = replacement.unwrap();
+                assert_eq!(proposal.observed_cohort, request.expected_cohort);
+                assert_eq!(
+                    proposal.ports().map(|port| port.native_id).collect::<Vec<_>>(),
+                    [42, 0, 0x8000_0017]
+                );
+            }
+        }
+        assert_eq!(
+            binding.ports().routes.iter().map(|route| route.index).collect::<Vec<_>>(),
+            indices
+        );
+        instance.access_shared_handler(|host| {
+            assert_eq!(!host.services.note_ports.snapshot().pending(), accepted);
+            assert_eq!(host.control.restart_cohort() != restart, new_restart);
+            assert!(host.control.restart_cohort().pending());
+        });
+    }
 }
 
 #[test]
@@ -404,7 +663,7 @@ fn actual_raw_callbacks_refuse_wrong_thread_active_all_unknown_bits_and_keep_sep
 #[test]
 fn actual_active_names_with_changed_native_ids_cannot_replace_binding_or_retire_source() {
     let mut instance = instance(true);
-    let binding = scan(&mut instance, offered_limits(), None, false).unwrap();
+    let binding = scan(&mut instance, offered_limits(), true, false).unwrap();
     let processor = instance
         .activate(
             |_, _| (),
@@ -421,7 +680,7 @@ fn actual_active_names_with_changed_native_ids_cannot_replace_binding_or_retire_
     unsafe { owned(instance.plugin_handle().as_raw()) }.mode.set(1);
     let (host, raw) = ports(&mut instance);
     unsafe { (*raw).rescan.unwrap()(host, 2) };
-    assert!(service_names(&mut instance, &binding).is_err());
+    assert!(service_names(&mut instance, &binding, None).is_err());
     assert_eq!(binding.contract.ports[0].native_id, 0);
     assert_eq!(
         instance.access_shared_handler(|shared| shared.services.note_ports.snapshot().flags()),
@@ -437,7 +696,7 @@ fn actual_metadata_only_instance_never_registers_host_note_capability() {
     let mut instance = instance(false);
     let (_, raw) = ports(&mut instance);
     assert!(raw.is_null());
-    let metadata = super::super::clap_note_input_metadata::inspect_loaded(
+    let metadata = super::super::clap_note_port_metadata::inspect_loaded(
         &unsafe { PluginEntry::load_from_raw(&ENTRY, c"/owned/restored-note-ports-metadata") }
             .unwrap(),
         ID.to_str().unwrap(),
@@ -448,6 +707,47 @@ fn actual_metadata_only_instance_never_registers_host_note_capability() {
     assert_eq!(metadata.host_supported_dialects, 0);
     assert_eq!(
         metadata.input_execution,
-        super::super::clap_note_input_metadata::ClapNoteExecution::Unsupported
+        super::super::clap_note_port_metadata::ClapNoteExecution::Unsupported
     );
+}
+
+#[test]
+fn stopped_roster_derives_end_capacity_from_delivery_without_changing_input_limits() {
+    use super::super::{NativeClapNoteInput, NativeClapNoteInputProposal, NativeRequestCohort};
+    use mondrian_core::NativeAudioReprepareRequest::ClapRestart;
+
+    let make = |completion| {
+        let mut proposal = NativeClapNoteInputProposal::new(
+            NativeRequestCohort { request: ClapRestart, serial: 1 },
+            std::num::NonZeroU64::MIN,
+        )
+        .unwrap();
+        proposal
+            .push(NativeClapNoteInput {
+                native_id: 17,
+                native_index: 3,
+                completion,
+                channel_input: match completion {
+                    AudioNoteCompletionPolicy::SuccessfulKeyOffBlock => {
+                        crate::AudioChannelInput::Midi1
+                    }
+                    AudioNoteCompletionPolicy::SuccessfulUmpKeyOffBlock => {
+                        crate::AudioChannelInput::Midi2
+                    }
+                    _ => crate::AudioChannelInput::Unsupported,
+                },
+            })
+            .unwrap();
+        proposal
+    };
+    let offered = offered_limits();
+    let raw = make(AudioNoteCompletionPolicy::SuccessfulKeyOffBlock)
+        .realize_contract(offered)
+        .unwrap();
+    assert_eq!(raw.limits.output_ends, 0);
+    assert_eq!(raw.limits.live_voices, 0);
+
+    let native = make(AudioNoteCompletionPolicy::NativeEnd).realize_contract(raw.limits).unwrap();
+    assert_eq!(native.limits, offered);
+    assert_eq!(native.ports[0].port_key, raw.ports[0].port_key);
 }

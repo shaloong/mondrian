@@ -3,6 +3,228 @@ use super::*;
 use std::num::NonZeroU64;
 
 #[test]
+#[ignore = "requires current Product and the large-state build of the CLAP gain fixture"]
+fn installed_clap_large_author_state_survives_discovery_and_worker_entry() {
+    let catalog = DiscoveredClapAudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_CLAP_TEST_HELPER"),
+        [native_path("MONDRIAN_CLAP_LARGE_STATE_TEST_PLUGIN")],
+    )
+    .unwrap();
+    let [descriptor] = catalog.descriptors().try_into().expect("one gain fixture");
+    for processing_mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+        let render = AudioRenderContract { processing_mode, ..test_render_contract() };
+        let fresh = catalog.create_instance(&descriptor.plugin_id, render, None).unwrap();
+        let mut state = fresh.opaque_state.as_ref().expect("actual captured state").to_vec();
+        assert!(state.len() > 64 * 1024);
+        assert!(state.len() <= crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES);
+        assert!(state[4..].iter().all(|&byte| byte == 0xa5));
+        let gain = 0.375_f32;
+        state[..4].copy_from_slice(&gain.to_le_bytes());
+        let mut invalid = state.clone();
+        *invalid.last_mut().unwrap() ^= 1;
+        assert!(catalog.create_instance(&descriptor.plugin_id, render, Some(invalid)).is_err());
+        let authored = catalog
+            .create_instance(&descriptor.plugin_id, render, Some(state.clone()))
+            .unwrap();
+        assert_eq!(
+            authored.opaque_state.as_ref().map(AsRef::as_ref),
+            Some(state.as_slice())
+        );
+        let parameter_ids: Vec<_> = authored.parameters.keys().cloned().collect();
+        assert_eq!(parameter_ids.len(), 1);
+        let factory =
+            IsolatedAudioProcessorFactory::prepare(configuration_spec(&catalog, &authored, render))
+                .unwrap();
+        let mut processor = factory.create(None).unwrap();
+        processor.enter_state(0).unwrap();
+        let mut audio = configuration_audio(&[]);
+        let empty = 0..0;
+        processor
+            .process(
+                configuration_context(0, processing_mode),
+                &mut audio,
+                AudioParameterEventBatch::new(
+                    0,
+                    4,
+                    &parameter_ids,
+                    std::slice::from_ref(&empty),
+                    &[],
+                ),
+            )
+            .unwrap();
+        assert_eq!(audio.main, [gain, -0.5 * gain].repeat(4));
+    }
+}
+
+#[test]
+#[ignore = "normal Product and native VST3 Sidechain mode13; active titles and continuous PCM"]
+fn installed_vst3_bus_title_notice_updates_the_bound_owner_without_reprepare() {
+    let helper = native_path("MONDRIAN_VST3_TEST_HELPER");
+    let binary = native_path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN");
+    let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(helper, [binary]).unwrap();
+    let class = &catalog.descriptors()[0].class_id;
+    let render = test_render_contract();
+    let authored = catalog
+        .create_instance(class, render, Some(vst3_sidechain_snapshot(0.5, 13)))
+        .unwrap();
+    let parameter_ids: Vec<_> = authored.parameters.keys().cloned().collect();
+    let spec = configuration_spec(&catalog, &authored, render);
+    let keys = auxiliary_keys(&spec);
+    let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    let mut processor = factory.create(None).unwrap();
+    processor.enter_state(0).unwrap();
+    let object = processor.native_audio_object_observation().unwrap().unwrap();
+    let binding = crate::NativeAudioObjectBindRequest {
+        binding: mondrian_core::AudioProcessorBindingId::new(),
+        expected_object: object,
+    };
+    assert!(matches!(
+        processor.bind_native_audio_object(binding).unwrap(),
+        crate::NativeAudioObjectBindOutcome::Bound(_)
+    ));
+    let initial = processor.query_native_port_names(binding, 0).unwrap().unwrap();
+    assert_eq!(initial.main_output.as_deref(), Some("Audio"));
+    assert_eq!(initial.auxiliary_inputs, factory.auxiliary_input_names());
+
+    let render_pcm = |processor: &mut dyn AudioProcessor, start| {
+        let mut audio = configuration_audio(&keys);
+        let ranges = [Range { start: 0, end: 0 }];
+        processor
+            .process(
+                configuration_context(start, render.processing_mode),
+                &mut audio,
+                AudioParameterEventBatch::new(start, 4, &parameter_ids, &ranges, &[]),
+            )
+            .unwrap();
+        assert_constant_delay(&audio.main, usize::try_from(start).unwrap(), 3);
+    };
+
+    render_pcm(&mut *processor, 0);
+    // A controller read after actual DSP asks the connected component to rename.
+    assert!(processor.query_native_parameter(binding, 0).unwrap().is_ok());
+    assert_eq!(processor.native_configuration_cohort().unwrap(), None);
+    let wrong = crate::NativeAudioObjectBindRequest {
+        binding: mondrian_core::AudioProcessorBindingId::new(),
+        ..binding
+    };
+    assert_eq!(processor.query_native_port_names(wrong, 0).unwrap(), None);
+    let updated = processor
+        .query_native_port_names(binding, initial.revision.get())
+        .unwrap()
+        .expect("new titles from the same active VST3 object");
+    assert!(updated.revision > initial.revision);
+    assert_eq!(updated.main_output.as_deref(), Some("主输出更新 🔊"));
+    assert_eq!(updated.auxiliary_inputs[0].name, "侧链更新 🎚");
+    assert_eq!(
+        updated.auxiliary_inputs.iter().map(|name| &name.bus_key).collect::<Vec<_>>(),
+        initial.auxiliary_inputs.iter().map(|name| &name.bus_key).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        processor.query_native_port_names(binding, updated.revision.get()).unwrap(),
+        None
+    );
+    render_pcm(&mut *processor, 4);
+    assert_eq!(
+        processor.native_audio_object_observation().unwrap(),
+        Some(object)
+    );
+}
+
+#[test]
+#[ignore = "requires normal Product and the native VST3 Sidechain startup-stop audit"]
+fn installed_vst3_rejected_startup_retains_native_owner_when_stop_refuses() {
+    let helper = native_path("MONDRIAN_VST3_TEST_HELPER");
+    let binary = native_path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN");
+    let audit = native_path("MONDRIAN_VST3_RETIREMENT_AUDIT");
+    assert_eq!(
+        std::env::var("MONDRIAN_VST3_RETIREMENT_REFUSAL").as_deref(),
+        Ok("startup-stop")
+    );
+    assert!(
+        audit.read_dir().unwrap().next().is_none(),
+        "exclusive native audit directory"
+    );
+    let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(helper, [binary]).unwrap();
+    let class = &catalog.descriptors()[0].class_id;
+    let render = test_render_contract();
+    let authored = catalog
+        .create_instance(class, render, Some(vst3_sidechain_snapshot(0.5, 5)))
+        .expect("stopped probe sees the original execution contract");
+    let spec = configuration_spec(&catalog, &authored, render);
+    let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    let Err(error) = factory.create(None) else {
+        panic!("changed latency after native start must prevent Ready");
+    };
+    let AudioProcessorHostError::WorkerFailed { operation: "startup", detail } = error else {
+        panic!("expected an isolated Worker startup rejection: {error}");
+    };
+    assert!(
+        detail.contains("VST3 latency or tail changed since contract probe"),
+        "{detail}"
+    );
+    let receipts: Vec<_> = audit.read_dir().unwrap().map(|entry| entry.unwrap().path()).collect();
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected one rejected native Worker: {receipts:?}");
+    };
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), "start\nstop\n");
+}
+
+#[test]
+#[ignore = "requires normal Product and the native VST3 Sidechain retirement audit"]
+fn installed_vst3_reconfigure_refusal_prevents_more_native_lifecycle_calls() {
+    let helper = native_path("MONDRIAN_VST3_TEST_HELPER");
+    let binary = native_path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN");
+    let audit = native_path("MONDRIAN_VST3_RETIREMENT_AUDIT");
+    assert!(audit.is_dir());
+    let (phase, prefix) = match std::env::var("MONDRIAN_VST3_RETIREMENT_REFUSAL").as_deref() {
+        Ok("stop") => ("StopProcessing", "stop\n"),
+        Ok("deactivate") => ("Deactivate", "stop\ndeactivate\n"),
+        _ => panic!("expected a native stop or deactivate refusal"),
+    };
+    let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(helper, [binary]).unwrap();
+    let class = &catalog.descriptors()[0].class_id;
+    let mode = AudioProcessingMode::Offline;
+    let render = AudioRenderContract { processing_mode: mode, ..test_render_contract() };
+    let authored = catalog
+        .create_instance(class, render, Some(vst3_sidechain_snapshot(0.5, 5)))
+        .unwrap();
+    let ids: Vec<_> = authored.parameters.keys().cloned().collect();
+    let spec = configuration_spec(&catalog, &authored, render);
+    let keys = auxiliary_keys(&spec);
+    let exits = super::super::supervisor::RetainedWorkerExits::default();
+    let mut factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    Arc::get_mut(&mut factory).unwrap().retained_create_test_hook =
+        Some(exits.observe_natural_exit_hook());
+    let mut processor = factory.create(None).unwrap();
+    let pid = processor.native_audio_object_observation().unwrap().unwrap().process_id().get();
+    let receipt = audit.join(format!("{pid}.audit"));
+    assert!(!receipt.exists(), "exclusive native retirement witness");
+    let cohort = trigger_vst3_configuration(&mut *processor, &keys, &ids, mode, Some(0.5));
+    let error = processor
+        .service_native_configuration(NativeConfigurationControlRequest {
+            expected_cohort: cohort,
+            control_token: NonZeroU64::new(17).unwrap(),
+            canonical_constant_values: &[Some(0.5)],
+            configuration_limit_bytes: 128 * 1024,
+            control_buffer_grant_bytes: 1024 * 1024,
+        })
+        .expect_err("a refused lifecycle cannot publish a replacement configuration");
+    assert!(error.to_string().contains(phase), "{error}");
+    assert!(matches!(
+        processor.native_configuration_cohort(),
+        Err(AudioProcessorHostError::PoisonedInstance)
+    ));
+    drop(processor);
+    let status = exits.take(pid).settled_status();
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), prefix);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "observe the original child's own failure exit"
+    );
+}
+
+#[test]
 #[ignore = "fresh production helper and owned VST3 modes5/6; typed control must produce a real retained candidate"]
 fn installed_vst3_retained_configuration_candidate_uses_actual_component_profile() {
     let helper = native_path("MONDRIAN_VST3_TEST_HELPER");
@@ -96,6 +318,307 @@ fn installed_vst3_retained_configuration_candidate_uses_actual_component_profile
                 .create_instance(class, render, Some(candidate.configuration.clone()))
                 .expect("real restored seed probe");
             assert_fresh_candidate(&catalog, &fresh, render, candidate.observed_contract);
+        }
+    }
+}
+
+#[test]
+#[ignore = "normal Product and actual VST3 controller notifications during state restore and activation"]
+fn installed_vst3_cold_configuration_preserves_newer_same_bit_notice() {
+    let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_VST3_TEST_HELPER"),
+        [native_path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .expect("cold configuration catalog");
+    let render = test_render_contract();
+    let instance = catalog
+        .create_instance(
+            &catalog.descriptors()[0].class_id,
+            render,
+            Some(vst3_sidechain_snapshot(0.5, 20)),
+        )
+        .expect("restored mono detector");
+    let spec = configuration_spec(&catalog, &instance, render);
+    assert_eq!(
+        spec.auxiliary_inputs.buses[0].channel_layout,
+        AudioChannelLayout::Mono
+    );
+    let mut processor = IsolatedAudioProcessorFactory::prepare(spec).unwrap().create(None).unwrap();
+    let cohort = processor
+        .native_configuration_cohort()
+        .expect("same native object")
+        .expect("callback emitted during activation must still be pending");
+    assert_eq!(
+        cohort.request,
+        mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 2 | 8 }
+    );
+    assert_eq!(
+        cohort.serial, 2,
+        "one callback at restore, one at activation"
+    );
+    assert_eq!(
+        processor.enter_state(0),
+        Err(AudioProcessorHostError::ReprepareRequired(
+            crate::NativeObservedRequest::Cohort(cohort)
+        ))
+    );
+}
+
+#[test]
+#[ignore = "normal Product and native VST3 Sidechain activation-latency fixture"]
+fn installed_vst3_activation_latency_is_observed_before_first_signal() {
+    qualify_unchanged_vst3_latency(30);
+}
+
+#[test]
+#[ignore = "normal Product and VST3 sidechain fixture with a first-process latency request"]
+fn installed_vst3_first_process_latency_reuses_activation_once_then_reloads_on_seek() {
+    qualify_unchanged_vst3_latency(31);
+}
+
+fn qualify_unchanged_vst3_latency(profile: u32) {
+    let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_VST3_TEST_HELPER"),
+        [native_path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .unwrap();
+    for processing_mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+        let render = AudioRenderContract { processing_mode, ..test_render_contract() };
+        let authored = catalog
+            .create_instance(
+                &catalog.descriptors()[0].class_id,
+                render,
+                Some(vst3_sidechain_snapshot(0.5, profile)),
+            )
+            .unwrap();
+        let spec = configuration_spec(&catalog, &authored, render);
+        let latency = spec.plugin_execution_contract.algorithmic_latency_frames();
+        assert!(latency > 0);
+        let keys = auxiliary_keys(&spec);
+        let ids: Vec<_> = authored.parameters.keys().cloned().collect();
+        let mut processor =
+            IsolatedAudioProcessorFactory::prepare(spec).unwrap().create(None).unwrap();
+        let original = processor.native_audio_object_observation().unwrap().unwrap();
+        let cohort = match profile {
+            30 => processor.native_configuration_cohort().unwrap().expect("activation notice"),
+            31 => trigger_vst3_configuration(&mut *processor, &keys, &ids, processing_mode, None),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            cohort.request,
+            mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 8 }
+        );
+        let outcome = processor
+            .service_native_configuration(NativeConfigurationControlRequest {
+                expected_cohort: cohort,
+                control_token: NonZeroU64::new(1).unwrap(),
+                canonical_constant_values: &vec![None; ids.len()],
+                configuration_limit_bytes: 128 * 1024,
+                control_buffer_grant_bytes: 1024 * 1024,
+            })
+            .unwrap();
+        let NativeConfigurationControlOutcome::ReadyForInstall(candidate) = outcome else {
+            panic!("unchanged latency capture: {outcome:?}");
+        };
+        assert_eq!(
+            candidate.observed_contract.algorithmic_latency_frames(),
+            latency
+        );
+        let ticket = NativeConfigurationSeedTicket::from_candidate(&candidate);
+        let staged = processor
+            .stage_native_configuration_seed(NativeConfigurationSeedRequest {
+                ticket,
+                configuration: &candidate.configuration,
+                seed_capacity_grant_bytes: 128 * 1024,
+            })
+            .unwrap();
+        assert!(matches!(
+            staged,
+            NativeConfigurationSeedOutcome::Accepted(_)
+        ));
+        assert_eq!(
+            processor.commit_native_configuration_seed(ticket).unwrap(),
+            staged
+        );
+        processor.enter_state(0).unwrap();
+        assert_eq!(
+            processor.native_audio_object_observation().unwrap(),
+            Some(original)
+        );
+        assert_eq!(processor.native_configuration_cohort().unwrap(), None);
+        for start in [0, 4, 8] {
+            let mut audio = configuration_audio(&keys);
+            processor
+                .process(
+                    configuration_context(start, processing_mode),
+                    &mut audio,
+                    AudioParameterEventBatch::new(
+                        start,
+                        4,
+                        &ids,
+                        std::slice::from_ref(&(0..0)),
+                        &[],
+                    ),
+                )
+                .unwrap();
+            assert_constant_delay(&audio.main, start as usize, latency);
+        }
+        assert_eq!(processor.preflight_reprepare().unwrap(), None);
+        if profile == 31 {
+            processor.enter_state(0).expect("ordinary seek after consuming the restart");
+            let next = processor.native_audio_object_observation().unwrap().unwrap();
+            assert_eq!(next.process_id(), original.process_id());
+            assert!(next.object_serial() > original.object_serial());
+        }
+    }
+}
+
+#[test]
+#[ignore = "current Product and native VST3 sidechain with controller-issued I/O restart"]
+fn installed_vst3_io_restart_negotiates_before_activation_or_refuses() {
+    let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_VST3_TEST_HELPER"),
+        [native_path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .expect("I/O restart catalog");
+    let class = &catalog.descriptors()[0].class_id;
+    for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+        let render = AudioRenderContract { processing_mode: mode, ..test_render_contract() };
+        for (fixture, flags, succeeds) in [(14, 2 | 8, true), (15, 2, false), (21, 2 | 8, true)] {
+            let authored = catalog
+                .create_instance(class, render, Some(vst3_sidechain_snapshot(0.5, fixture)))
+                .expect("old stereo sidechain");
+            let ids: Vec<_> = authored.parameters.keys().cloned().collect();
+            let spec = configuration_spec(&catalog, &authored, render);
+            let keys = auxiliary_keys(&spec);
+            let factory =
+                IsolatedAudioProcessorFactory::prepare(spec).expect("I/O restart factory");
+            let mut processor = factory.create(None).expect("old stereo owner");
+            let object = processor.native_audio_object_observation().unwrap();
+            let cohort =
+                trigger_vst3_configuration_flags(&mut *processor, &keys, &ids, mode, None, flags);
+            let token = NonZeroU64::MIN;
+            let request = || NativeConfigurationControlRequest {
+                expected_cohort: cohort,
+                control_token: token,
+                canonical_constant_values: &[None],
+                configuration_limit_bytes: 128 * 1024,
+                control_buffer_grant_bytes: 1024 * 1024,
+            };
+            let result = processor
+                .service_native_configuration(request())
+                .expect("I/O configuration outcome");
+            assert_blocked_retained(&mut *processor, &keys, 8, mode);
+            if fixture == 21 {
+                let NativeConfigurationControlOutcome::AudioPortsChanged(proposal) = result else {
+                    panic!("inactive VST3 Aux width observation was refused: {result:?}");
+                };
+                let observed: Vec<_> = proposal
+                    .auxiliary_inputs()
+                    .map(|port| (port.native_id, port.channel_layout))
+                    .collect();
+                assert_eq!(
+                    observed,
+                    [
+                        (1, AudioChannelLayout::Mono),
+                        (2, AudioChannelLayout::Stereo)
+                    ]
+                );
+                let bound =
+                    native_audio_port_buffer_reservation(&proposal, render.max_block_frames)
+                        .unwrap();
+                let mut buffers = NativeAudioPortBufferRequest {
+                    proposal,
+                    max_block_frames: render.max_block_frames,
+                    buffer_grant_bytes: bound - 1,
+                };
+                assert_eq!(
+                    processor.stage_native_audio_port_buffers(buffers).unwrap(),
+                    NativeAudioPortBufferOutcome::Refused(
+                        NativeConfigurationRefusal::BufferGrantExceeded
+                    ),
+                );
+                buffers.buffer_grant_bytes = bound;
+                let NativeAudioPortBufferOutcome::Staged(buffers) =
+                    processor.stage_native_audio_port_buffers(buffers).unwrap()
+                else {
+                    panic!("VST3 replacement buffers were refused");
+                };
+                assert!(buffers.allocated_bytes > 0 && buffers.allocated_bytes <= bound);
+                let mut mapping = NativeAudioPortMappingRequest {
+                    basis: crate::NativeAudioPortMappingBasis::Pcm(buffers),
+                    channel_layout: render.channel_layout,
+                    parameter_lane_count: ids.len(),
+                    parameter_event_capacity: factory.spec.parameter_event_capacity,
+                    note_event_capacity: factory.spec.note_input_contract.limits.input_events,
+                    note_end_capacity: factory.spec.note_input_contract.limits.output_ends,
+                    auxiliary_output_channels: factory.spec.auxiliary_outputs.channel_count(),
+                    mapping_grant_bytes: 0,
+                };
+                mapping.mapping_grant_bytes =
+                    native_audio_port_mapping_reservation(mapping).unwrap();
+                assert!(matches!(
+                    processor.stage_native_audio_port_mapping(mapping).unwrap(),
+                    NativeAudioPortMappingOutcome::Staged(_)
+                ));
+                let NativeConfigurationControlOutcome::ReadyForInstall(candidate) =
+                    processor.service_native_configuration(request()).unwrap()
+                else {
+                    panic!("VST3 updated audio contract was refused");
+                };
+                assert_eq!(processor.native_audio_object_observation().unwrap(), object);
+                assert_candidate(
+                    &candidate,
+                    cohort,
+                    token,
+                    NativeConfigurationFormat::Vst3ComponentAndController,
+                );
+                let identity = NativeConfigurationSeedTicket::from_candidate(&candidate);
+                let rebound = factory
+                    .with_native_reprepare_configuration(
+                        identity,
+                        &candidate.configuration,
+                        Some(&proposal),
+                        None,
+                        None,
+                        &mut |_| {},
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    rebound.auxiliary_input_contract().buses[0].channel_layout,
+                    AudioChannelLayout::Mono
+                );
+                drop(processor);
+                rebound.create(None).unwrap().enter_state(0).unwrap();
+                continue;
+            }
+            if succeeds {
+                let NativeConfigurationControlOutcome::ReadyForInstall(candidate) = result else {
+                    panic!("negotiable stereo graph must produce a candidate: {result:?}");
+                };
+                assert_candidate(
+                    &candidate,
+                    cohort,
+                    token,
+                    NativeConfigurationFormat::Vst3ComponentAndController,
+                );
+                let fresh = catalog
+                    .create_instance(class, render, Some(candidate.configuration.clone()))
+                    .expect("restore the negotiated seed");
+                assert_fresh_candidate(&catalog, &fresh, render, candidate.observed_contract);
+            } else {
+                assert_eq!(
+                    result,
+                    NativeConfigurationControlOutcome::CapabilityRefused(
+                        NativeConfigurationRefusal::MetadataChanged
+                    )
+                );
+                assert_eq!(
+                    processor.native_configuration_cohort().unwrap(),
+                    Some(cohort)
+                );
+            }
         }
     }
 }
@@ -206,7 +729,10 @@ fn installed_clap_retained_configuration_candidate_captures_actual_activated_pro
             token,
             NativeConfigurationFormat::ClapState,
         );
-        assert_eq!(candidate.configuration, clap_configuration(7, true));
+        assert_eq!(
+            candidate.configuration,
+            clap_project_configuration_after_restart()
+        );
         assert_blocked_retained(&mut *processor, &keys, 12, mode);
         let repeated = processor
             .service_native_configuration(NativeConfigurationControlRequest {
@@ -234,6 +760,615 @@ fn installed_clap_retained_configuration_candidate_captures_actual_activated_pro
             assert_fresh_candidate(&catalog, &fresh, render, candidate.observed_contract);
         }
     }
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode37; cold reopen from a captured auxiliary input roster"]
+fn installed_clap_auxiliary_input_reprepare_factory_reopens_captured_roster() {
+    let catalog = DiscoveredClapAudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_CLAP_TEST_HELPER"),
+        [native_path("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .unwrap();
+    let render = test_render_contract();
+    let mut state = vec![37];
+    state.extend_from_slice(&0.5_f32.to_le_bytes());
+    let authored = catalog
+        .create_instance("org.mondrian.fixture.sidechain", render, Some(state))
+        .unwrap();
+    let factory =
+        IsolatedAudioProcessorFactory::prepare(configuration_spec(&catalog, &authored, render))
+            .unwrap();
+    let (mut worker, _, cohort) = trigger_clap_configuration(&catalog, &authored, render);
+    let request = || NativeConfigurationControlRequest {
+        expected_cohort: cohort,
+        control_token: NonZeroU64::new(19).unwrap(),
+        canonical_constant_values: &[],
+        configuration_limit_bytes: 64 * 1024,
+        control_buffer_grant_bytes: 64 * 1024,
+    };
+    let (proposal, candidate) = capture_clap_port_change(&mut *worker, &factory, render, request);
+    assert_eq!(candidate.configuration[0], 38);
+    let seed = NativeConfigurationSeedTicket::from_candidate(&candidate);
+    let mut peak = 0;
+    let rebound = factory
+        .with_native_reprepare_configuration(
+            seed,
+            &candidate.configuration,
+            Some(&proposal),
+            candidate.input_port_names.as_ref(),
+            None,
+            &mut |bytes| peak = peak.max(bytes),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        peak <= factory
+            .native_reprepare_factory_bound(
+                seed,
+                candidate.configuration.len(),
+                Some(&proposal),
+                None
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        rebound
+            .auxiliary_input_names()
+            .into_iter()
+            .map(|name| (name.bus_key, name.name))
+            .collect::<Vec<_>>(),
+        [
+            ("clap.audio-input.19".to_owned(), "附加探测".to_owned()),
+            ("clap.audio-input.11".to_owned(), "压缩探测 🙂".to_owned()),
+            ("clap.audio-input.7".to_owned(), "备用探测".to_owned()),
+        ],
+    );
+    drop(worker);
+    rebound.create(None).unwrap().enter_state(0).unwrap();
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP surround sidechain rescan fixture"]
+fn installed_clap_surround_rescan_keeps_native_owner_and_speaker_pcm() {
+    let catalog = DiscoveredClapAudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_CLAP_TEST_HELPER"),
+        [native_path("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .unwrap();
+    let render = AudioRenderContract {
+        channel_layout: AudioChannelLayout::Surround51Side,
+        ..test_render_contract()
+    };
+    let mut state = vec![51];
+    state.extend_from_slice(&0.5_f32.to_le_bytes());
+    let authored = catalog
+        .create_instance("org.mondrian.fixture.sidechain", render, Some(state))
+        .unwrap();
+    let spec = configuration_spec(&catalog, &authored, render);
+    let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    let mut worker = factory.create(None).unwrap();
+    let object = worker.native_audio_object_observation().unwrap().unwrap();
+    assert_ne!(object.process_id().get(), std::process::id());
+    worker.enter_state(0).unwrap();
+    assert_surround_rescan_pcm(&mut *worker, render, 0, false);
+    let cohort = worker.native_configuration_cohort().unwrap().unwrap();
+    assert_eq!(
+        cohort.request,
+        mondrian_core::NativeAudioReprepareRequest::ClapRestart
+    );
+    let request = || NativeConfigurationControlRequest {
+        expected_cohort: cohort,
+        control_token: NonZeroU64::MIN,
+        canonical_constant_values: &[],
+        configuration_limit_bytes: 64 * 1024,
+        control_buffer_grant_bytes: 64 * 1024,
+    };
+    let (proposal, candidate) = capture_clap_port_change(&mut *worker, &factory, render, request);
+    let main = proposal.inputs().next().unwrap();
+    assert!(main.is_main);
+    assert_eq!(main.channel_layout, render.channel_layout);
+    assert_eq!(
+        proposal.auxiliary_inputs().map(|port| port.native_id).collect::<Vec<_>>(),
+        [19, 11, 7],
+    );
+    assert_eq!(candidate.configuration[0], 52);
+    let ticket = NativeConfigurationSeedTicket::from_candidate(&candidate);
+    let NativeConfigurationSeedOutcome::Accepted(staged) = worker
+        .stage_native_configuration_seed(NativeConfigurationSeedRequest {
+            ticket,
+            configuration: &candidate.configuration,
+            seed_capacity_grant_bytes: 64 * 1024,
+        })
+        .unwrap()
+    else {
+        panic!("surround configuration seed was refused");
+    };
+    assert_eq!(
+        worker.commit_native_configuration_seed(ticket).unwrap(),
+        NativeConfigurationSeedOutcome::Accepted(staged),
+    );
+    assert_eq!(
+        worker.native_audio_object_observation().unwrap(),
+        Some(object)
+    );
+    worker.enter_state(4).unwrap();
+    assert_surround_rescan_pcm(&mut *worker, render, 4, true);
+    assert!(worker.preflight_reprepare().unwrap().is_none());
+}
+
+fn assert_surround_rescan_pcm(
+    worker: &mut dyn AudioProcessor,
+    render: AudioRenderContract,
+    start: i64,
+    extended: bool,
+) {
+    // Every speaker and frame has a distinct source value. The fixture's
+    // native lane gain becomes this sequence in canonical speaker order.
+    let main: Vec<f32> = (1..=24).map(|value| (start + value) as f32 / 32.0).collect();
+    let routed_sample = if extended { 0.375 } else { 0.25 };
+    let routed_input = [routed_sample; 8];
+    let inputs = [
+        AudioProcessorInputBus {
+            bus_key: "clap.audio-input.19",
+            channel_layout: AudioChannelLayout::Mono,
+            frames: 4,
+            interleaved: &[0.75; 4],
+        },
+        AudioProcessorInputBus {
+            bus_key: "clap.audio-input.11",
+            channel_layout: AudioChannelLayout::Stereo,
+            frames: 4,
+            interleaved: &routed_input,
+        },
+        AudioProcessorInputBus {
+            bus_key: "clap.audio-input.7",
+            channel_layout: AudioChannelLayout::Stereo,
+            frames: 4,
+            interleaved: &[-0.5; 8],
+        },
+    ];
+    let mut audio = PortRescanAudio {
+        layout: render.channel_layout,
+        main: main.clone(),
+        inputs: &inputs[usize::from(!extended)..],
+    };
+    let context = AudioProcessorProcessContext::new(
+        AudioRenderRequest {
+            transport_activity: None,
+            start_sample: start,
+            frames: 4,
+        },
+        AudioSampleRate::new(render.sample_rate).unwrap(),
+        render.channel_layout,
+        render.processing_mode,
+        AudioKernelBackend::ScalarReference,
+    );
+    worker
+        .process(
+            context,
+            &mut audio,
+            AudioParameterEventBatch::new(start, 4, &[], &[], &[]),
+        )
+        .unwrap();
+    let gains = [3.0, 6.0, 2.0, 4.0, 5.0, 1.0];
+    let expected: Vec<_> = main
+        .iter()
+        .zip(gains.into_iter().cycle())
+        .map(|(value, gain)| value * gain + routed_sample)
+        .collect();
+    assert_eq!(audio.main, expected);
+}
+
+struct PortRescanAudio<'a> {
+    layout: AudioChannelLayout,
+    main: Vec<f32>,
+    inputs: &'a [AudioProcessorInputBus<'a>],
+}
+
+impl AudioProcessorAudioIo for PortRescanAudio<'_> {
+    fn main_layout(&self) -> AudioChannelLayout {
+        self.layout
+    }
+    fn frames(&self) -> usize {
+        self.main.len() / self.layout.channel_count()
+    }
+    fn main_interleaved(&mut self) -> &mut [f32] {
+        &mut self.main
+    }
+    fn auxiliary_input(&self, key: &str) -> Option<AudioProcessorInputBus<'_>> {
+        self.inputs.iter().copied().find(|bus| bus.bus_key == key)
+    }
+    fn main_and_auxiliary_input(
+        &mut self,
+        key: &str,
+    ) -> Option<AudioProcessorMainAndInputBuses<'_>> {
+        let auxiliary = self.inputs.iter().copied().find(|bus| bus.bus_key == key)?;
+        Some(AudioProcessorMainAndInputBuses {
+            main_layout: self.layout,
+            frames: self.frames(),
+            main_interleaved: &mut self.main,
+            auxiliary,
+        })
+    }
+}
+
+fn capture_clap_port_change<'a>(
+    worker: &mut dyn AudioProcessor,
+    factory: &IsolatedAudioProcessorFactory,
+    render: AudioRenderContract,
+    request: impl Fn() -> NativeConfigurationControlRequest<'a>,
+) -> (NativeAudioPortProposal, NativeConfigurationCandidate) {
+    let observed = worker.service_native_configuration(request()).unwrap();
+    let NativeConfigurationControlOutcome::AudioPortsChanged(proposal) = observed else {
+        panic!("CLAP inactive port observation was refused: {observed:?}");
+    };
+    let NativeAudioPortBufferOutcome::Staged(buffers) = worker
+        .stage_native_audio_port_buffers(NativeAudioPortBufferRequest {
+            proposal,
+            max_block_frames: render.max_block_frames,
+            buffer_grant_bytes: native_audio_port_buffer_reservation(
+                &proposal,
+                render.max_block_frames,
+            )
+            .unwrap(),
+        })
+        .unwrap()
+    else {
+        panic!("CLAP port buffers were refused");
+    };
+    let mut mapping = NativeAudioPortMappingRequest {
+        basis: crate::NativeAudioPortMappingBasis::Pcm(buffers),
+        channel_layout: render.channel_layout,
+        parameter_lane_count: factory.spec.parameter_ids.len(),
+        parameter_event_capacity: factory.spec.parameter_event_capacity,
+        note_event_capacity: factory.spec.note_input_contract.limits.input_events,
+        note_end_capacity: factory.spec.note_input_contract.limits.output_ends,
+        auxiliary_output_channels: factory.spec.auxiliary_outputs.channel_count(),
+        mapping_grant_bytes: 0,
+    };
+    mapping.mapping_grant_bytes = native_audio_port_mapping_reservation(mapping).unwrap();
+    assert!(matches!(
+        worker.stage_native_audio_port_mapping(mapping).unwrap(),
+        NativeAudioPortMappingOutcome::Staged(_)
+    ));
+    let NativeConfigurationControlOutcome::ReadyForInstall(candidate) =
+        worker.service_native_configuration(request()).unwrap()
+    else {
+        panic!("CLAP updated configuration could not be captured");
+    };
+    (proposal, candidate)
+}
+
+#[test]
+#[ignore = "normal Product worker and upstream Steppe Script Player with an isolated script library"]
+fn steppe_clap_script_reload_preserves_owner_and_updates_sidechain_pcm() {
+    use crate::tests::steppe_reprepare::{write_steppe_script, STEPPE_PLUGIN_ID};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    let script = PathBuf::from(
+        std::env::var_os("MONDRIAN_STEPPE_SCRIPT").expect("explicit isolated Player script"),
+    );
+    let plugin = native_path("MONDRIAN_STEPPE_CLAP");
+    let helper = native_path("MONDRIAN_CLAP_TEST_HELPER");
+    for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+        write_steppe_script(&script, false).unwrap();
+        let render = AudioRenderContract { processing_mode: mode, ..test_render_contract() };
+        let catalog =
+            DiscoveredClapAudioProcessorSpecResolver::discover(helper.clone(), [plugin.clone()])
+                .unwrap();
+        let authored = catalog.create_instance(STEPPE_PLUGIN_ID, render, None).unwrap();
+        let spec = configuration_spec(&catalog, &authored, render);
+        assert!(spec.auxiliary_inputs.buses.is_empty());
+        let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+        let mut worker = factory.create(None).unwrap();
+        let owner = worker.native_audio_object_observation().unwrap().unwrap();
+        assert_ne!(owner.process_id().get(), std::process::id());
+        worker.enter_state(0).unwrap();
+        let parameter_ids = &factory.spec.parameter_ids;
+        assert!(
+            !parameter_ids.is_empty(),
+            "the script declares a native-owned Trim parameter"
+        );
+        assert_steppe_route_pcm(&mut *worker, mode, 0, false, parameter_ids);
+
+        const STATE_LIMIT: usize = 64 * 1024;
+        let native_constants = vec![None; parameter_ids.len()];
+        let control_grant = STATE_LIMIT + std::mem::size_of_val(native_constants.as_slice());
+        for (next, start) in [(true, 4), (false, 8)] {
+            write_steppe_script(&script, next).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let cohort = loop {
+                if let Some(cohort) = worker.native_configuration_cohort().unwrap() {
+                    break cohort;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the Player must request a restart"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            };
+            assert_eq!(
+                cohort.request,
+                mondrian_core::NativeAudioReprepareRequest::ClapRestart
+            );
+            let request = || NativeConfigurationControlRequest {
+                expected_cohort: cohort,
+                control_token: NonZeroU64::new(start as u64).unwrap(),
+                canonical_constant_values: &native_constants,
+                configuration_limit_bytes: STATE_LIMIT,
+                control_buffer_grant_bytes: control_grant,
+            };
+            let (proposal, candidate) =
+                capture_clap_port_change(&mut *worker, &factory, render, request);
+            let main_input = proposal.inputs().next().expect("stable Main input");
+            assert!(main_input.is_main);
+            assert_eq!(main_input.native_id, 0);
+            assert_eq!(main_input.channel_layout, AudioChannelLayout::Stereo);
+            let sidechain: Vec<_> = proposal
+                .auxiliary_inputs()
+                .map(|port| (port.native_id, port.channel_layout))
+                .collect();
+            if next {
+                assert_eq!(sidechain, [(1, AudioChannelLayout::Stereo)]);
+            } else {
+                assert!(sidechain.is_empty());
+            }
+            let ticket = NativeConfigurationSeedTicket::from_candidate(&candidate);
+            let staged = worker
+                .stage_native_configuration_seed(NativeConfigurationSeedRequest {
+                    ticket,
+                    configuration: &candidate.configuration,
+                    seed_capacity_grant_bytes: candidate.configuration.len(),
+                })
+                .unwrap();
+            assert!(
+                matches!(staged, NativeConfigurationSeedOutcome::Accepted(_)),
+                "{staged:?}"
+            );
+            assert_eq!(
+                worker.commit_native_configuration_seed(ticket).unwrap(),
+                staged
+            );
+            assert_eq!(
+                worker.native_audio_object_observation().unwrap(),
+                Some(owner)
+            );
+            worker.enter_state(start).unwrap();
+            assert_steppe_route_pcm(&mut *worker, mode, start, next, parameter_ids);
+            assert!(worker.preflight_reprepare().unwrap().is_none());
+        }
+    }
+}
+
+fn assert_steppe_route_pcm(
+    worker: &mut dyn AudioProcessor,
+    mode: AudioProcessingMode,
+    start: i64,
+    with_sidechain: bool,
+    parameter_ids: &[mondrian_core::ParameterId],
+) {
+    let ranges = vec![0..0; parameter_ids.len()];
+    let main = [0.5, -0.25].repeat(4);
+    let key = [0.125, -0.25].repeat(4);
+    let input = [AudioProcessorInputBus {
+        bus_key: "clap.audio-input.1",
+        channel_layout: AudioChannelLayout::Stereo,
+        frames: 4,
+        interleaved: &key,
+    }];
+    let mut io = PortRescanAudio {
+        layout: AudioChannelLayout::Stereo,
+        main,
+        inputs: if with_sidechain { &input } else { &[] },
+    };
+    worker
+        .process(
+            configuration_context(start, mode),
+            &mut io,
+            AudioParameterEventBatch::new(start, 4, parameter_ids, &ranges, &[]),
+        )
+        .unwrap();
+    let frame = if with_sidechain {
+        [0.375, -0.375]
+    } else {
+        [0.25, -0.125]
+    };
+    assert_eq!(io.main, frame.repeat(4));
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode43; software PCM and live names on the same hosted object"]
+fn installed_clap_active_port_names_update_without_restarting_dsp() {
+    for (mode, expected, input_names, initial_outputs) in [
+        (
+            43,
+            2.625,
+            &[
+                ("clap.audio-input.11", "侧链更新 🔊"),
+                ("clap.audio-input.7", "备用探测"),
+            ][..],
+            ["Main", "分轨"],
+        ),
+        (44, 1.0, &[][..], ["Main", "分轨"]),
+        (45, 1.0, &[][..], ["静态主输出", "静态分轨"]),
+    ] {
+        assert_live_clap_port_names(mode, expected, input_names, initial_outputs);
+    }
+}
+
+fn assert_live_clap_port_names(
+    mode: u8,
+    expected: f32,
+    input_names: &[(&str, &str)],
+    initial_outputs: [&str; 2],
+) {
+    let catalog = DiscoveredClapAudioProcessorSpecResolver::discover(
+        native_path("MONDRIAN_CLAP_TEST_HELPER"),
+        [native_path("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .unwrap();
+    let render = test_render_contract();
+    let mut state = vec![mode];
+    state.extend_from_slice(&0.5_f32.to_le_bytes());
+    let authored = catalog
+        .create_instance("org.mondrian.fixture.sidechain", render, Some(state))
+        .unwrap();
+    let spec = configuration_spec(&catalog, &authored, render);
+    let keys = auxiliary_keys(&spec);
+    let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    let cold = factory.auxiliary_input_names();
+    let cold_main = if mode == 43 { "主输入" } else { "Main" };
+    assert_eq!(factory.main_input_name().as_deref(), Some(cold_main));
+    assert_eq!(cold.len(), input_names.len());
+    if let Some(first) = cold.first() {
+        assert_eq!(first.name, "压缩探测 🙂");
+    }
+    let mut processor = factory.create(None).unwrap();
+    processor.enter_state(0).unwrap();
+    let object = processor
+        .poll_native_observations(crate::NativeAudioObservationConsumption::Preserve)
+        .unwrap()
+        .object
+        .unwrap();
+    let binding = crate::NativeAudioObjectBindRequest {
+        binding: mondrian_core::AudioProcessorBindingId::new(),
+        expected_object: object,
+    };
+    assert!(matches!(
+        processor.bind_native_audio_object(binding).unwrap(),
+        crate::NativeAudioObjectBindOutcome::Bound(_)
+    ));
+    let initial = processor
+        .query_native_port_names(binding, 0)
+        .unwrap()
+        .expect("initial names of the exact activated child");
+    assert_eq!(initial.auxiliary_inputs, cold);
+    assert_eq!(initial.main_input.as_deref(), Some(cold_main));
+    assert_eq!(initial.main_output.as_deref(), Some(initial_outputs[0]));
+    assert_eq!(initial.auxiliary_outputs.len(), 1);
+    assert_eq!(initial.auxiliary_outputs[0].bus_key, "clap.audio-output.11");
+    assert_eq!(initial.auxiliary_outputs[0].name, initial_outputs[1]);
+    assert_eq!(
+        processor.query_native_port_names(binding, initial.revision.get()).unwrap(),
+        None
+    );
+    struct Io {
+        inputs: NativeSidechainAudioIo,
+        output: [f32; 8],
+    }
+    impl AudioProcessorAudioIo for Io {
+        fn main_layout(&self) -> AudioChannelLayout {
+            self.inputs.main_layout()
+        }
+        fn frames(&self) -> usize {
+            self.inputs.frames()
+        }
+        fn main_interleaved(&mut self) -> &mut [f32] {
+            self.inputs.main_interleaved()
+        }
+        fn auxiliary_input(&self, key: &str) -> Option<AudioProcessorInputBus<'_>> {
+            self.inputs.auxiliary_input(key)
+        }
+        fn main_and_auxiliary_input(
+            &mut self,
+            key: &str,
+        ) -> Option<AudioProcessorMainAndInputBuses<'_>> {
+            self.inputs.main_and_auxiliary_input(key)
+        }
+        fn auxiliary_output(&mut self, key: &str) -> Option<crate::AudioProcessorOutputBus<'_>> {
+            (key == "clap.audio-output.11").then_some(crate::AudioProcessorOutputBus {
+                bus_key: "clap.audio-output.11",
+                channel_layout: AudioChannelLayout::Stereo,
+                frames: self.output.len() / 2,
+                interleaved: &mut self.output,
+            })
+        }
+    }
+    let block = render.max_block_frames;
+    let render_pcm = |processor: &mut dyn AudioProcessor, start| {
+        let mut audio = Io {
+            inputs: configuration_audio(&keys),
+            output: [f32::NAN; 8],
+        };
+        processor
+            .process(
+                configuration_context(start, render.processing_mode),
+                &mut audio,
+                AudioParameterEventBatch::new(start, block, &[], &[], &[]),
+            )
+            .unwrap();
+        for (offset, frame) in audio.inputs.main.chunks_exact(2).enumerate() {
+            let value = if start + (offset as i64) < 3 {
+                0.0
+            } else {
+                expected
+            };
+            assert_eq!(
+                frame,
+                [value, -value * 0.5],
+                "Main PCM under active name rescan"
+            );
+        }
+        assert_eq!(
+            audio.output.as_slice(),
+            audio.inputs.main.as_slice(),
+            "separate auxiliary output PCM"
+        );
+    };
+    render_pcm(&mut *processor, 0);
+    let wrong = crate::NativeAudioObjectBindRequest {
+        binding: mondrian_core::AudioProcessorBindingId::new(),
+        ..binding
+    };
+    assert_eq!(processor.query_native_port_names(wrong, 0).unwrap(), None);
+    let update = processor.query_native_port_names(binding, initial.revision.get()).unwrap();
+    if mode == 45 {
+        assert!(update.is_none());
+        assert_eq!(
+            processor.query_native_port_names(binding, 0).unwrap(),
+            Some(initial)
+        );
+    } else {
+        let update = update.expect("active names update from this exact child");
+        let main = if mode == 43 {
+            "主输入更新 🎙"
+        } else {
+            cold_main
+        };
+        assert_eq!(update.main_input.as_deref(), Some(main));
+        assert_eq!(
+            update
+                .auxiliary_inputs
+                .iter()
+                .map(|name| (name.bus_key.as_str(), name.name.as_str()))
+                .collect::<Vec<_>>(),
+            input_names,
+        );
+        assert_eq!(update.main_output.as_deref(), Some("主输出更新 🔊"));
+        assert_eq!(
+            update
+                .auxiliary_outputs
+                .iter()
+                .map(|name| (name.bus_key.as_str(), name.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("clap.audio-output.11", "分轨更新 🎚")],
+        );
+        assert_eq!(
+            processor.query_native_port_names(binding, update.revision.get()).unwrap(),
+            None
+        );
+    }
+    render_pcm(&mut *processor, block as i64);
+    assert!(processor.preflight_reprepare().unwrap().is_none());
+    assert_eq!(
+        processor
+            .poll_native_observations(crate::NativeAudioObservationConsumption::Preserve)
+            .unwrap()
+            .object,
+        Some(object)
+    );
 }
 
 #[test]
@@ -324,6 +1459,12 @@ fn clap_configuration(mode: u8, restarted: bool) -> Vec<u8> {
     state.push(u8::from(restarted));
     state
 }
+
+fn clap_project_configuration_after_restart() -> Vec<u8> {
+    let mut state = clap_configuration(7, true);
+    state.push(b'P');
+    state
+}
 fn configuration_spec(
     resolver: &impl IsolatedAudioProcessorSpecResolver,
     authored: &mondrian_timeline::audio::AudioProcessorInstance,
@@ -359,7 +1500,7 @@ fn configuration_audio(keys: &[String]) -> NativeSidechainAudioIo {
 fn configuration_context(
     start_sample: i64,
     mode: AudioProcessingMode,
-) -> AudioProcessorProcessContext {
+) -> AudioProcessorProcessContext<'static> {
     AudioProcessorProcessContext::new(
         AudioRenderRequest { transport_activity: None, start_sample, frames: 4 },
         AudioSampleRate::new(48_000).expect("sample rate"),
@@ -405,9 +1546,20 @@ fn trigger_vst3_configuration(
     mode: AudioProcessingMode,
     explicit_value: Option<f64>,
 ) -> NativeRequestCohort {
+    trigger_vst3_configuration_flags(processor, keys, ids, mode, explicit_value, 8)
+}
+
+fn trigger_vst3_configuration_flags(
+    processor: &mut dyn AudioProcessor,
+    keys: &[String],
+    ids: &[ParameterId],
+    mode: AudioProcessingMode,
+    explicit_value: Option<f64>,
+    flags: u32,
+) -> NativeRequestCohort {
     let events = explicit_value.map(|value| AudioParameterEvent { sample_offset: 0, value });
     let events = events.as_slice();
-    let restart = mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 8 };
+    let restart = mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags };
     processor.enter_state(0).expect("old epoch");
     for start in [0, 4] {
         let mut audio = configuration_audio(keys);
@@ -659,13 +1811,18 @@ fn installed_vst3_configuration_seed_commit_preserves_new_profile_on_fresh_enter
         let old_contract = factory.execution_contract();
         let old_payload = factory.spec.preparation_payload.clone();
         let bound = factory
-            .native_reprepare_factory_bound(ticket, candidate.configuration.len(), None)
+            .native_reprepare_factory_bound(ticket, candidate.configuration.len(), None, None)
             .expect("real flags8 candidate has a finite Factory bound");
         let mut peak = 0;
         let next = factory
-            .with_native_reprepare_configuration(ticket, &candidate.configuration, None, &mut |n| {
-                peak = peak.max(n)
-            })
+            .with_native_reprepare_configuration(
+                ticket,
+                &candidate.configuration,
+                None,
+                None,
+                None,
+                &mut |n| peak = peak.max(n),
+            )
             .expect("actual VST3 execution-only Factory rebind")
             .expect("flags8 component/controller format is supported");
         assert_eq!(next.execution_contract().algorithmic_latency_frames(), 7);
@@ -862,7 +2019,10 @@ fn installed_clap_configuration_seed_commit_preserves_new_profile_on_fresh_enter
         let NativeConfigurationControlOutcome::ReadyForInstall(candidate) = result else {
             panic!("actual candidate: {result:?}");
         };
-        assert_eq!(candidate.configuration, clap_configuration(7, true));
+        assert_eq!(
+            candidate.configuration,
+            clap_project_configuration_after_restart()
+        );
         assert_candidate(
             &candidate,
             cohort,

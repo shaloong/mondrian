@@ -11,7 +11,7 @@ use crate::app::notifications::{
     AppNotification, AppNotificationFeed, AppNotificationId, AppNotificationSeverity,
 };
 use crate::app_ui::localization::{AppUiLocale, Localizer};
-use crate::app_ui::shell::elide_text_to_width;
+use mondrian_ui_widgets::elide_text_to_width;
 
 const MAX_VISIBLE_TOASTS: usize = 2;
 const TOAST_WIDTH: f32 = 392.0;

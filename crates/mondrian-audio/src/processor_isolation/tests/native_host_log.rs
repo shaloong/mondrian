@@ -221,6 +221,8 @@ fn installed_clap_host_log_whole_root_projects_exact_source_and_original_pcm_on_
         let render = AudioRenderContract {
             max_block_frames: 16,
             processing_mode: mode,
+            processor_session_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
             ..test_render_contract()
         };
         let mut state = vec![10];

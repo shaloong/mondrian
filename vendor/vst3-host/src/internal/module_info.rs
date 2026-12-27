@@ -4,6 +4,7 @@ use crate::discovery::{
 };
 use crate::error::{Error, Result};
 use crate::internal::com_implementations::{create_memory_stream_with_metadata, StreamStateType};
+use crate::internal::utils::{bundle_directory, has_vst3_extension};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -173,8 +174,7 @@ fn bundle_root(path: &Path) -> Option<&Path> {
     if path.is_dir() {
         Some(path)
     } else {
-        path.ancestors()
-            .find(|ancestor| ancestor.extension() == Some(std::ffi::OsStr::new("vst3")))
+        bundle_directory(path)
     }
 }
 
@@ -183,12 +183,16 @@ pub(crate) fn discover_snapshots(
     current_class_id: &str,
 ) -> Result<Vec<PluginSnapshot>> {
     let class_id = normalize_uid("current class id", current_class_id)?;
-    let bundle = bundle_root(path).ok_or_else(|| {
-        Error::PluginNotFound(format!(
+    let Some(bundle) = bundle_root(path) else {
+        if has_vst3_extension(path) {
+            // A standalone VST3 binary has no bundle snapshot directory.
+            return Ok(Vec::new());
+        }
+        return Err(Error::PluginNotFound(format!(
             "could not locate VST3 bundle for {}",
             path.display()
-        ))
-    })?;
+        )));
+    };
     let snapshot_directory = bundle.join("Contents/Resources/Snapshots");
     let entries = match std::fs::read_dir(&snapshot_directory) {
         Ok(entries) => entries,
@@ -419,7 +423,7 @@ fn validate(raw: RawModuleInfo, source: PathBuf) -> Result<Option<ModuleInfo>> {
     let mut classes = Vec::with_capacity(raw.classes.len());
     let bundle = source
         .ancestors()
-        .find(|ancestor| ancestor.extension() == Some(std::ffi::OsStr::new("vst3")))
+        .find(|ancestor| has_vst3_extension(ancestor))
         .map(Path::to_path_buf);
     for (index, class) in raw.classes.into_iter().enumerate() {
         let prefix = format!("Classes[{index}]");
@@ -594,9 +598,9 @@ fn validate_compatibility(
         let mut old_class_ids = Vec::with_capacity(mapping.old_class_ids.len());
         for (old_index, old) in mapping.old_class_ids.into_iter().enumerate() {
             let old_class_id = normalize_uid(&format!("{prefix}.Old[{old_index}]"), &old)?;
-            if old_class_id == new_class_id {
-                return invalid(format!("{prefix}.Old contains its own replacement id"));
-            }
+            // An unchanged class may advertise its current ID as compatible.
+            // Resolution prefers exact current classes and never follows chains;
+            // retain identity entries in the same duplicate/conflict accounting.
             if !entry_seen.insert(old_class_id.clone()) {
                 return invalid(format!("{prefix}.Old duplicates {old_class_id}"));
             }
@@ -1054,9 +1058,13 @@ continued', 'Factory Info': { URL: 'https://example.test/a//b',
 
     impl TempBundle {
         fn new() -> Self {
+            Self::with_extension("vst3")
+        }
+
+        fn with_extension(extension: &str) -> Self {
             let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "vst3-host-snapshot-test-{}-{id}.vst3",
+                "vst3-host-snapshot-test-{}-{id}.{extension}",
                 std::process::id()
             ));
             std::fs::create_dir_all(path.join("Contents/Resources/Snapshots"))
@@ -1166,6 +1174,87 @@ continued', 'Factory Info': { URL: 'https://example.test/a//b',
     }
 
     #[test]
+    fn moduleinfo_identity_compatibility_preserves_current_and_legacy_resolution() {
+        // SDK3.8.0's unmodified mda module declares an unchanged class in both
+        // New and Old alongside genuine migrations. This is one-step metadata,
+        // not a graph to traverse recursively. The IDs here are owned fixtures.
+        let info = validate(
+            raw_module(vec![RawCompatibility {
+                new_class_id: CURRENT_UID.to_lowercase(),
+                old_class_ids: vec![CURRENT_UID.to_lowercase(), OLD_UID.to_lowercase()],
+            }]),
+            PathBuf::from("moduleinfo.json"),
+        )
+        .expect("identity compatibility must not reject the complete module")
+        .expect("present");
+        assert_eq!(info.compatibility.len(), 1);
+        assert_eq!(info.compatibility[0].new_class_id, CURRENT_UID);
+        assert_eq!(info.replaced_class_ids(CURRENT_UID), [CURRENT_UID, OLD_UID]);
+        assert_eq!(
+            info.resolve_class_id(&CURRENT_UID.to_lowercase()),
+            Some(CURRENT_UID)
+        );
+        assert_eq!(
+            info.resolve_class_id(&OLD_UID.to_lowercase()),
+            Some(CURRENT_UID)
+        );
+        assert_eq!(
+            info.resolve_class_id("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            None
+        );
+
+        let factory = json5_compatibility_factory(
+            r#"[{ New: '00112233445566778899aabbccddeeff',
+                  Old: ['00112233445566778899aabbccddeeff',
+                        'ffeeddccbbaa99887766554433221100',], },]"#,
+        );
+        let mappings = read_factory_compatibility(&factory)
+            .expect("the same identity contract applies to the native interface");
+        assert_eq!(mappings, info.compatibility);
+        assert_eq!(
+            resolve_factory_audio_class_id(&factory, &mappings, CURRENT_UID).unwrap(),
+            CURRENT_UID
+        );
+        assert_eq!(
+            resolve_factory_audio_class_id(&factory, &mappings, OLD_UID).unwrap(),
+            CURRENT_UID
+        );
+        assert!(resolve_factory_audio_class_id(
+            &factory,
+            &mappings,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn moduleinfo_identity_compatibility_retains_duplicate_and_conflict_refusals() {
+        let duplicate = validate(
+            raw_module(vec![RawCompatibility {
+                new_class_id: CURRENT_UID.to_string(),
+                old_class_ids: vec![CURRENT_UID.to_string(), CURRENT_UID.to_lowercase()],
+            }]),
+            PathBuf::from("moduleinfo.json"),
+        )
+        .unwrap_err();
+        assert!(duplicate.to_string().contains("Old duplicates"));
+
+        let mut conflicting = raw_module(vec![
+            RawCompatibility {
+                new_class_id: CURRENT_UID.to_string(),
+                old_class_ids: vec![CURRENT_UID.to_string()],
+            },
+            RawCompatibility {
+                new_class_id: OLD_UID.to_string(),
+                old_class_ids: vec![CURRENT_UID.to_lowercase()],
+            },
+        ]);
+        conflicting.classes.push(raw_class(OLD_UID));
+        let conflict = validate(conflicting, PathBuf::from("moduleinfo.json")).unwrap_err();
+        assert!(conflict.to_string().contains("maps to both"));
+    }
+
+    #[test]
     fn rejects_invalid_or_conflicting_compatibility() {
         let invalid_uid = validate(
             raw_module(vec![RawCompatibility {
@@ -1219,6 +1308,30 @@ continued', 'Factory Info': { URL: 'https://example.test/a//b',
         assert!(snapshots[1]
             .path
             .ends_with(format!("{CURRENT_UID}_snapshot_2.0x.png")));
+    }
+
+    #[test]
+    fn explicit_vst3_binary_uses_its_containing_bundle_resources() {
+        let bundle = TempBundle::with_extension("VST3");
+
+        let contents = bundle.0.join("Contents");
+        let metadata = contents.join("Resources/moduleinfo.json");
+        std::fs::write(&metadata, include_bytes!("../../test-data/moduleinfo.json")).unwrap();
+        let snapshot = contents
+            .join("Resources/Snapshots")
+            .join(format!("{CURRENT_UID}_snapshot.png"));
+        std::fs::write(&snapshot, []).unwrap();
+        let executable = contents.join("MacOS/module.vst3");
+        std::fs::create_dir(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+
+        for selection in [&bundle.0, &executable] {
+            let info = read(selection).unwrap().expect("bundle moduleinfo");
+            assert_eq!(info.source, metadata);
+            let snapshots = discover_snapshots(selection, CURRENT_UID).unwrap();
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].path, snapshot);
+        }
     }
 
     #[test]

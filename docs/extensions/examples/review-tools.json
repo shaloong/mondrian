@@ -1,0 +1,78 @@
+{
+  "api": 1,
+  "id": "studio.review-tools",
+  "revision": 1,
+  "commands": [
+    {
+      "id": "review",
+      "title": "Open review workspace",
+      "steps": [
+        "workspace.color",
+        "panel.viewer"
+      ],
+      "menus": [
+        "view",
+        "assets"
+      ]
+    },
+    {
+      "id": "back",
+      "title": "Back 12 frames",
+      "steps": [
+        {
+          "offset_frames": -12
+        }
+      ],
+      "when": "sequence"
+    },
+    {
+      "id": "next",
+      "title": "Forward 12 frames",
+      "steps": [
+        {
+          "offset_frames": 12
+        }
+      ],
+      "when": "sequence"
+    }
+  ],
+  "windows": [
+    {
+      "id": "toolbox",
+      "title": "Review tools",
+      "buttons": [
+        "review",
+        "back",
+        "next"
+      ],
+      "menus": [
+        "window",
+        "assets"
+      ]
+    }
+  ],
+  "translations": [
+    {
+      "target": "studio.review-tools",
+      "locale": "zh-CN",
+      "labels": [
+        {
+          "key": "review",
+          "text": "打开审片工作区"
+        },
+        {
+          "key": "back",
+          "text": "后退 12 帧"
+        },
+        {
+          "key": "next",
+          "text": "前进 12 帧"
+        },
+        {
+          "key": "toolbox",
+          "text": "审片工具"
+        }
+      ]
+    }
+  ]
+}

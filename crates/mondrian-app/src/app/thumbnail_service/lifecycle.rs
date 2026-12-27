@@ -6,8 +6,8 @@ use std::thread::JoinHandle;
 #[derive(Default)]
 pub(super) struct ThumbnailLifecycle {
     prepared: Option<(
-        mpsc::Receiver<ThumbnailJob>,
-        mpsc::SyncSender<ThumbnailResult>,
+        mpsc::Receiver<ThumbnailWork>,
+        mpsc::SyncSender<ThumbnailWorkResult>,
     )>,
     pub(super) worker: Option<JoinHandle<()>>,
     pub(super) attempted: bool,
@@ -18,8 +18,8 @@ pub(super) struct ThumbnailLifecycle {
 
 impl ThumbnailLifecycle {
     pub(super) fn prepared(
-        jobs: mpsc::Receiver<ThumbnailJob>,
-        results: mpsc::SyncSender<ThumbnailResult>,
+        jobs: mpsc::Receiver<ThumbnailWork>,
+        results: mpsc::SyncSender<ThumbnailWorkResult>,
     ) -> Self {
         Self { prepared: Some((jobs, results)), ..Self::default() }
     }
@@ -128,14 +128,26 @@ impl AssetThumbnailService {
         }
     }
 
-    pub(super) fn send_job(&self, job: ThumbnailJob) -> ThumbnailDispatchOutcome {
+    pub(super) fn send_work(
+        &self,
+        work: ThumbnailWork,
+    ) -> Result<(), mpsc::TrySendError<ThumbnailWork>> {
         match self.jobs.lock().as_ref() {
-            Some(jobs) => match jobs.try_send(job) {
-                Ok(()) => ThumbnailDispatchOutcome::Sent,
-                Err(mpsc::TrySendError::Full(job)) => ThumbnailDispatchOutcome::Full(job),
-                Err(mpsc::TrySendError::Disconnected(job)) => ThumbnailDispatchOutcome::Closed(job),
-            },
-            None => ThumbnailDispatchOutcome::Closed(job),
+            Some(jobs) => jobs.try_send(work),
+            None => Err(mpsc::TrySendError::Disconnected(work)),
+        }
+    }
+
+    pub(super) fn send_job(&self, job: ThumbnailJob) -> ThumbnailDispatchOutcome {
+        match self.send_work(ThumbnailWork::Decode(Box::new(job))) {
+            Ok(()) => ThumbnailDispatchOutcome::Sent,
+            Err(mpsc::TrySendError::Full(ThumbnailWork::Decode(job))) => {
+                ThumbnailDispatchOutcome::Full(*job)
+            }
+            Err(mpsc::TrySendError::Disconnected(ThumbnailWork::Decode(job))) => {
+                ThumbnailDispatchOutcome::Closed(*job)
+            }
+            Err(_) => unreachable!("only a decode request was sent"),
         }
     }
 
@@ -158,6 +170,7 @@ impl AssetThumbnailService {
             state.pending.clear();
             state.deferred.clear();
             state.active.clear();
+            state.sources.clear();
             state.cache.clear();
             state.cache_lru.clear();
             state.cached_bytes = 0;
@@ -201,7 +214,8 @@ impl AssetThumbnailService {
             deferred_requests: state.deferred.len(),
             cached_bytes: state.cached_bytes,
             publication_revoked: activity.publication_revoked,
-            active_requests_remaining: usize::from(activity.current.is_some()),
+            active_requests_remaining: usize::from(activity.current.is_some())
+                + usize::from(self.dispatch_gate.observing_source.load(Ordering::Acquire)),
             awaiting_publication_remaining: activity.awaiting_publication.len(),
         };
         lifecycle.receipt = Some(receipt);

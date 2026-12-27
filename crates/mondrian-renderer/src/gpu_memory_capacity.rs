@@ -156,6 +156,7 @@ mod tests {
     #[test]
     #[ignore = "manual Linux Vulkan qualification; requires a physical GPU adapter"]
     fn active_vulkan_device_reports_physical_device_local_capacity() {
+        let _gpu_permit = crate::context::TestGpuContextPermit::acquire();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -187,6 +188,7 @@ mod windows_tests {
     #[test]
     #[ignore = "manual Windows DX12 qualification; requires a physical GPU adapter"]
     fn active_dx12_device_reports_dedicated_video_memory() {
+        let _gpu_permit = crate::context::TestGpuContextPermit::acquire();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()

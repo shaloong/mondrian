@@ -593,9 +593,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     );
 }
 
-@fragment
-fn fs_opaque_normal(in: VsOut) -> @location(0) vec4<f32> {
-    let source_position = source_coordinate(in.position.xy);
+fn ordinary_layer_with_coverage(position: vec2<f32>) -> vec4<f32> {
+    let source_position = source_coordinate(position);
     var layer_px: vec4<f32>;
     if (uniforms.source_kind == 1u) {
         layer_px = select(vec4<f32>(0.0), uniforms.solid_color, source_inside(source_position));
@@ -606,6 +605,25 @@ fn fs_opaque_normal(in: VsOut) -> @location(0) vec4<f32> {
     layer_px = apply_effects(layer_px, effect_position);
     let coverage = clamp(layer_px.a * clamp(uniforms.opacity, 0.0, 1.0), 0.0, 1.0);
     return vec4<f32>(layer_px.rgb, coverage);
+}
+
+@fragment
+fn fs_opaque_normal(in: VsOut) -> @location(0) vec4<f32> {
+    return ordinary_layer_with_coverage(in.position.xy);
+}
+
+@fragment
+fn fs_normal_over_opaque_base(in: VsOut) -> @location(0) vec4<f32> {
+    let layer = ordinary_layer_with_coverage(in.position.xy);
+    if (layer.a >= 1.0) {
+        return vec4<f32>(layer.rgb, 1.0);
+    }
+    // The base is already the exact output-sized opaque accumulator.
+    let base = textureLoad(accum_tex, vec2<i32>(floor(in.position.xy)), 0);
+    if (layer.a <= 0.0) {
+        return base;
+    }
+    return vec4<f32>(layer.rgb * layer.a + base.rgb * (1.0 - layer.a), 1.0);
 }
 
 fn source_coordinate(dst_center: vec2<f32>) -> vec2<f32> {
@@ -3938,10 +3956,16 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             let exposure = exp2(clamp(effect.params.x, -4.0, 4.0));
             let contrast = clamp(effect.params.y, 0.0, 3.0);
             let saturation = clamp(effect.params.z, 0.0, 3.0);
-            let pivot = vec3<f32>(0.18);
-            var rgb = (pixel.rgb * exposure - pivot) * contrast + pivot;
-            let luma = dot(rgb, effect.color.xyz);
-            pixel = vec4<f32>(vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * saturation, pixel.a);
+            var rgb = pixel.rgb * exposure;
+            if (contrast != 1.0) {
+                let pivot = vec3<f32>(0.18);
+                rgb = (rgb - pivot) * contrast + pivot;
+            }
+            if (saturation != 1.0) {
+                let luma = vec3<f32>(dot(rgb, effect.color.xyz));
+                rgb = luma + (rgb - luma) * saturation;
+            }
+            pixel = vec4<f32>(rgb, pixel.a);
         } else if (effect.header.x == 2u) {
             let intensity = clamp(effect.params.x, 0.0, 1.0);
             if (intensity > 0.0001 && pixel.a > 0.0) {
@@ -5609,6 +5633,8 @@ pub enum GpuCompositingBlockerReason {
     EffectRequiresCpu,
     /// The layer has a transform the GPU compositor cannot sample correctly.
     UnsupportedTransform,
+    /// Composition requires the exact CPU extended-alpha algebra.
+    AlphaRequiresCpu,
     /// A source frame is not already GPU-resident and uploads were disallowed.
     FrameNotGpuResident,
     /// A lowered spatial effect chain cannot run on the GPU for this layer.
@@ -5623,6 +5649,7 @@ impl GpuCompositingBlockerReason {
         match self {
             Self::EffectRequiresCpu => "effect_requires_cpu",
             Self::UnsupportedTransform => "unsupported_transform",
+            Self::AlphaRequiresCpu => "alpha_requires_cpu",
             Self::FrameNotGpuResident => "frame_not_gpu_resident",
             Self::SpatialChainUnsupported => "spatial_chain_unsupported",
             Self::GpuUnavailable => "gpu_unavailable",
@@ -5636,6 +5663,7 @@ impl GpuCompositingBlockerReason {
                 "Effect graph requires CPU execution or has no GPU shader lowering"
             }
             Self::UnsupportedTransform => "Transform cannot be represented by GPU compositor",
+            Self::AlphaRequiresCpu => "Timeline working alpha requires exact CPU composition",
             Self::FrameNotGpuResident => "Frame requires CPU-to-GPU upload before compositing",
             Self::SpatialChainUnsupported => {
                 "Spatial effect chain has no GPU execution for this layer"
@@ -6061,6 +6089,7 @@ pub struct GpuFrameCompositor {
     adjustment_mix_pipeline: OnceLock<wgpu::RenderPipeline>,
     temporal_grain_pipeline: OnceLock<crate::temporal_grain_gpu::TemporalGrainPipeline>,
     opaque_normal_pipeline: wgpu::RenderPipeline,
+    seeded_normal_pipeline: wgpu::RenderPipeline,
     matte_mix_pipeline: wgpu::RenderPipeline,
     matte_mix_texture_layout: wgpu::BindGroupLayout,
     layer_texture_layout: wgpu::BindGroupLayout,
@@ -6222,40 +6251,9 @@ impl GpuFrameCompositor {
             ],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian_gpu_working_compositor_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: product_gpu_working_texture_format().to_wgpu(),
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let opaque_normal_pipeline =
+        let composite_pipeline = |label, entry_point, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mondrian_gpu_working_compositor_opaque_normal_pipeline"),
+                label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -6265,22 +6263,11 @@ impl GpuFrameCompositor {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_opaque_normal"),
+                    entry_point: Some(entry_point),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: product_gpu_working_texture_format().to_wgpu(),
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -6295,7 +6282,31 @@ impl GpuFrameCompositor {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            });
+            })
+        };
+        let pipeline =
+            composite_pipeline("mondrian_gpu_working_compositor_pipeline", "fs_main", None);
+        let opaque_normal_pipeline = composite_pipeline(
+            "mondrian_gpu_working_compositor_opaque_normal_pipeline",
+            "fs_opaque_normal",
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+        );
+        let seeded_normal_pipeline = composite_pipeline(
+            "mondrian_gpu_working_compositor_normal_over_opaque_base",
+            "fs_normal_over_opaque_base",
+            None,
+        );
         let matte_mix_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mondrian_gpu_matte_mix_shader"),
             source: wgpu::ShaderSource::Wgsl(GPU_MATTE_MIX_SHADER.into()),
@@ -6411,6 +6422,7 @@ impl GpuFrameCompositor {
             adjustment_mix_pipeline: OnceLock::new(),
             temporal_grain_pipeline: OnceLock::new(),
             opaque_normal_pipeline,
+            seeded_normal_pipeline,
             matte_mix_pipeline,
             matte_mix_texture_layout,
             layer_texture_layout,
@@ -6485,7 +6497,6 @@ impl GpuFrameCompositor {
         resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
         request: GpuCompositeRequest<'_>,
     ) -> Result<GpuCompositeRecord, GpuCompositeError> {
-        validate_request(&request)?;
         self.record_layers(
             device,
             queue,
@@ -6694,7 +6705,10 @@ impl GpuFrameCompositor {
             (0..request.layers.len()).any(|index| spatial_chain_at(index).is_some());
         // A spatial chain changes coverage in ways the passthrough fast path
         // cannot prove, so it must never fire while a chain is attached.
-        if !has_spatial_plan && let Some(output) = single_layer_gpu_passthrough(request) {
+        let passthrough =
+            if has_spatial_plan { None } else { single_layer_gpu_passthrough(request) };
+        validate_request_with_passthrough(request, passthrough)?;
+        if let Some(output) = passthrough {
             table.get(output).map_err(GpuCompositeError::ResourceTable)?;
             return Ok(GpuCompositeRecord {
                 output: output.clone(),
@@ -6728,7 +6742,7 @@ impl GpuFrameCompositor {
                 footprint
             })
             .collect::<Vec<_>>();
-        let execution = GpuCompositeExecutionPlanner::plan(
+        let mut execution = GpuCompositeExecutionPlanner::plan(
             width,
             height,
             &footprints,
@@ -6743,8 +6757,23 @@ impl GpuFrameCompositor {
             residency: ColorFrameResidency::Gpu,
             alpha: composite_output_alpha(request, |index| spatial_chain_at(index).is_some()),
         };
-        let opaque_normal_accumulator =
-            can_use_opaque_normal_accumulator(request, &execution, has_spatial_plan);
+        // For a full-canvas two-layer composite, the immutable identity base
+        // already contains the exact accumulator pixels. Sample it directly
+        // while writing the upper layer to a distinct output texture.
+        let seeded_base_handle = full_canvas_composite_base(request, &execution).cloned();
+        if seeded_base_handle.is_some() {
+            let base = execution.layers.remove(0);
+            let diagnostics = &mut execution.diagnostics;
+            diagnostics.render_passes = diagnostics.render_passes.saturating_sub(1);
+            diagnostics.tile_draws = diagnostics.tile_draws.saturating_sub(base.tiles.len() as u64);
+            diagnostics.shaded_pixels =
+                diagnostics.shaded_pixels.saturating_sub(base.damage.pixel_count());
+            diagnostics.avoided_shader_pixels = diagnostics
+                .logical_full_frame_shader_pixels
+                .saturating_sub(diagnostics.shaded_pixels);
+        }
+        let opaque_normal_accumulator = seeded_base_handle.is_none()
+            && can_use_opaque_normal_accumulator(request, &execution, has_spatial_plan);
         let target_a = create_working_resource(
             device,
             ids,
@@ -6752,7 +6781,7 @@ impl GpuFrameCompositor {
             "gpu-composite-accum-a",
             resource_pool,
         )?;
-        let target_b = if opaque_normal_accumulator {
+        let target_b = if opaque_normal_accumulator || seeded_base_handle.is_some() {
             None
         } else {
             Some(create_working_resource(
@@ -6806,19 +6835,6 @@ impl GpuFrameCompositor {
         for (pass_index, layer_execution) in execution.layers.iter().enumerate() {
             let index = layer_execution.input_index;
             let layer = &request.layers[index];
-            let (accum, dst) = if opaque_normal_accumulator {
-                (&target_a, &target_a)
-            } else if src_is_a {
-                (
-                    &target_a,
-                    target_b.as_ref().expect("ping-pong target must exist"),
-                )
-            } else {
-                (
-                    target_b.as_ref().expect("ping-pong target must exist"),
-                    &target_a,
-                )
-            };
             let (layer_binding, source_kind, solid_color, mut source_size) = match layer.source {
                 GpuCompositeLayerSource::CpuFrame(frame) => {
                     uploaded_cpu_layers = true;
@@ -6973,6 +6989,26 @@ impl GpuFrameCompositor {
             } else {
                 layer_binding
             };
+            let seeded_base = seeded_base_handle
+                .as_ref()
+                .map(|handle| table.get(handle))
+                .transpose()
+                .map_err(GpuCompositeError::ResourceTable)?;
+            let (accum, dst) = if let Some(base) = seeded_base {
+                (base, &target_a)
+            } else if opaque_normal_accumulator {
+                (&target_a, &target_a)
+            } else if src_is_a {
+                (
+                    &target_a,
+                    target_b.as_ref().expect("ping-pong target must exist"),
+                )
+            } else {
+                (
+                    target_b.as_ref().expect("ping-pong target must exist"),
+                    &target_a,
+                )
+            };
             let inv_transform = invert_affine(transform)
                 .filter(|values| values.iter().all(|value| value.is_finite()))
                 .ok_or(GpuCompositeError::Blocked {
@@ -7027,6 +7063,11 @@ impl GpuFrameCompositor {
                         layer.effect_plan,
                         if opaque_normal_accumulator {
                             &self.opaque_normal_pipeline
+                        } else if seeded_base_handle.is_some()
+                            && layer.blend_policy
+                                == mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal)
+                        {
+                            &self.seeded_normal_pipeline
                         } else {
                             &self.pipeline
                         },
@@ -7078,24 +7119,25 @@ impl GpuFrameCompositor {
                     wgpu::LoadOp::Load
                 }),
             )?;
-            if !opaque_normal_accumulator {
+            if !opaque_normal_accumulator && seeded_base_handle.is_none() {
                 src_is_a = !src_is_a;
             }
         }
 
-        let (output_resource, retained_resource) = if opaque_normal_accumulator {
-            (target_a, None)
-        } else if src_is_a {
-            (
-                target_a,
-                Some(target_b.expect("ping-pong target must exist")),
-            )
-        } else {
-            (
-                target_b.expect("ping-pong target must exist"),
-                Some(target_a),
-            )
-        };
+        let (output_resource, retained_resource) =
+            if opaque_normal_accumulator || seeded_base_handle.is_some() {
+                (target_a, None)
+            } else if src_is_a {
+                (
+                    target_a,
+                    Some(target_b.expect("ping-pong target must exist")),
+                )
+            } else {
+                (
+                    target_b.expect("ping-pong target must exist"),
+                    Some(target_a),
+                )
+            };
         if let Some(processed) = adjustment_processed {
             table.insert(processed).map_err(GpuCompositeError::ResourceTable)?;
         }
@@ -9754,20 +9796,42 @@ fn single_layer_gpu_passthrough<'a>(
     if contributing_layers.next().is_some() {
         return None;
     }
+    identity_gpu_layer(request, layer)
+}
+
+fn identity_gpu_layer<'a>(
+    request: &GpuCompositeRequest<'a>,
+    layer: &GpuCompositeLayer<'a>,
+) -> Option<&'a GpuColorFrameHandle> {
     let GpuCompositeLayerSource::GpuFrame(handle) = layer.source else {
         return None;
     };
     let descriptor = handle.descriptor();
-    // Straight coverage must still composite over transparent black at exact zero alpha.
-    let preserves_pixels = layer.opacity.clamp(0.0, 1.0) == 1.0
-        && layer.blend_policy == mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal)
-        && is_identity_transform(layer.transform)
-        && layer.effect_plan.is_none_or(CompiledEffectGpuPlan::is_identity)
-        && descriptor.alpha == ColorFrameAlpha::Opaque
+    // An associated layer over transparent black retains its stored light
+    // and alpha. Straight coverage still needs to canonicalize hidden RGB.
+    let preserves_pixels = preserves_single_layer_geometry(
+        layer.opacity,
+        layer.blend_policy,
+        layer.transform,
+        layer.effect_plan,
+    ) && (descriptor.alpha == ColorFrameAlpha::Opaque
+        || descriptor.alpha.is_premultiplied())
         && descriptor.width == request.width
         && descriptor.height == request.height
         && handle.texture_format() == product_gpu_working_texture_format();
     preserves_pixels.then_some(handle)
+}
+
+pub(crate) fn preserves_single_layer_geometry(
+    opacity: f32,
+    blend_policy: mondrian_effects::EffectPassBlendPolicy,
+    transform: [f32; 6],
+    plan: Option<&CompiledEffectGpuPlan>,
+) -> bool {
+    opacity == 1.0
+        && blend_policy == mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal)
+        && is_identity_transform(transform)
+        && plan.is_none_or(CompiledEffectGpuPlan::is_identity)
 }
 
 fn adjustment_output_alpha(
@@ -10719,6 +10783,13 @@ fn effect_uniforms_for_ops(
 }
 
 fn validate_request(request: &GpuCompositeRequest<'_>) -> Result<(), GpuCompositeError> {
+    validate_request_with_passthrough(request, None)
+}
+
+fn validate_request_with_passthrough(
+    request: &GpuCompositeRequest<'_>,
+    passthrough: Option<&GpuColorFrameHandle>,
+) -> Result<(), GpuCompositeError> {
     if request.width == 0 || request.height == 0 {
         return Err(GpuCompositeError::EmptyExtent {
             width: request.width,
@@ -10795,7 +10866,10 @@ fn validate_request(request: &GpuCompositeRequest<'_>) -> Result<(), GpuComposit
                     alpha: actual.alpha,
                 },
             };
-            require_straight_compatible_alpha(actual.alpha)?;
+            if !matches!(layer.source, GpuCompositeLayerSource::GpuFrame(handle) if Some(handle) == passthrough)
+            {
+                require_straight_compatible_alpha(actual.alpha)?;
+            }
             if actual != expected {
                 return Err(GpuCompositeError::SourceDescriptorMismatch { expected, actual });
             }
@@ -11069,6 +11143,35 @@ fn layer_establishes_opaque_canvas(
         }
         GpuCompositeLayerSource::CpuDataTexture(_) | GpuCompositeLayerSource::Adjustment => false,
     }
+}
+
+/// Prove that two full-canvas passes can use the already-materialized
+/// first source as an immutable accumulator. Partial overlays keep the
+/// existing damage/preservation and in-place Normal paths.
+fn full_canvas_composite_base<'a>(
+    request: &GpuCompositeRequest<'a>,
+    execution: &crate::gpu_composite_execution::GpuCompositeExecutionPlan,
+) -> Option<&'a GpuColorFrameHandle> {
+    let [base, overlay] = execution.layers.as_slice() else {
+        return None;
+    };
+    let canvas = GpuCompositeRect {
+        x: 0,
+        y: 0,
+        width: request.width,
+        height: request.height,
+    };
+    if base.damage != canvas
+        || overlay.damage != canvas
+        || matches!(
+            request.layers[overlay.input_index].source,
+            GpuCompositeLayerSource::Adjustment
+        )
+    {
+        return None;
+    }
+    let handle = identity_gpu_layer(request, &request.layers[base.input_index])?;
+    (handle.descriptor().alpha == ColorFrameAlpha::Opaque).then_some(handle)
 }
 
 fn can_use_opaque_normal_accumulator(
@@ -12851,11 +12954,243 @@ mod tests {
         assert_eq!(single_layer_gpu_passthrough(&request), None);
     }
 
+    #[tokio::test]
+    async fn associated_gpu_layer_reuses_exact_identity_without_blend() {
+        let Ok(context) = crate::GpuContext::new().await else {
+            return;
+        };
+        let compositor = GpuFrameCompositor::new(&context.device).unwrap();
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let mut table = GpuColorFrameResourceTable::new();
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+
+        for alpha in [
+            ColorFrameAlpha::PremultipliedCoverage,
+            ColorFrameAlpha::PremultipliedFloat,
+        ] {
+            let frame = CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                alpha,
+                width: 2,
+                height: 1,
+                data: vec![[4.0, -1.0, 0.125, 0.0], [0.25, 0.5, 2.0, 0.5]],
+                color_space: WorkingColorSpace::LinearRec709,
+            });
+            let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+                ids.allocate().unwrap(),
+                &frame,
+                product_gpu_working_texture_format(),
+                "associated-passthrough-input",
+            )
+            .unwrap();
+            let resident = GpuColorFrameUploader::upload(&context.device, &context.queue, &upload);
+            let handle = resident.handle().clone();
+            table.insert(resident).unwrap();
+            let layer = GpuCompositeLayer {
+                source: GpuCompositeLayerSource::GpuFrame(&handle),
+                opacity: 1.0,
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                effect_plan: None,
+                frame_seed: 0,
+            };
+            let mut record = |layers: &[GpuCompositeLayer<'_>]| {
+                compositor.record(
+                    &context.device,
+                    &context.queue,
+                    &mut encoder,
+                    &mut ids,
+                    &mut table,
+                    None,
+                    GpuCompositeRequest {
+                        width: 2,
+                        height: 1,
+                        working_color_space: WorkingColorSpace::LinearRec709,
+                        layers,
+                    },
+                )
+            };
+
+            let result = record(&[layer]).expect("identity consumes no associated pixel data");
+            assert_eq!(result.output, handle);
+            assert_eq!(result.diagnostics.gpu_passthrough_frames, 1);
+            assert_eq!(result.diagnostics.execution.render_passes, 0);
+
+            let changed_opacity = GpuCompositeLayer { opacity: 0.5, ..layer };
+            let translated =
+                GpuCompositeLayer { transform: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0], ..layer };
+            for layers in [
+                &[changed_opacity][..],
+                &[translated][..],
+                &[layer, layer][..],
+            ] {
+                assert!(matches!(
+                    record(layers),
+                    Err(GpuCompositeError::InputNotStraightCompatibleAlpha { actual }) if actual == alpha
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_canvas_gpu_base_reuse_preserves_blending_and_ownership() {
+        let Ok(context) = crate::GpuContext::new().await else {
+            return;
+        };
+        let working = WorkingColorSpace::LinearRec709;
+        let width = 4;
+        let height = 1;
+        let base = CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::Opaque,
+            width,
+            height,
+            data: vec![
+                [2.0, -0.5, 0.125, 1.0],
+                [0.25, 0.75, 1.5, 1.0],
+                [0.5, 0.2, 0.9, 1.0],
+                [0.0, 0.3, 0.8, 1.0],
+            ],
+            color_space: working,
+        });
+        let overlay = CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            width,
+            height,
+            data: vec![
+                [4.0, 0.2, 0.0, 0.0],
+                [-0.2, 0.4, 0.25, 0.25],
+                [0.8, 0.9, 1.2, 0.5],
+                [1.0, 0.0, 0.5, 1.0],
+            ],
+            color_space: working,
+        });
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let mut table = GpuColorFrameResourceTable::new();
+        let mut upload = |frame: &CpuColorFrame| {
+            let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+                ids.allocate().unwrap(),
+                frame,
+                product_gpu_working_texture_format(),
+                "composite-base-reuse-input",
+            )
+            .unwrap();
+            let resource = GpuColorFrameUploader::upload(&context.device, &context.queue, &upload);
+            let handle = resource.handle().clone();
+            table.insert(resource).unwrap();
+            handle
+        };
+        let base_handle = upload(&base);
+        let overlay_handle = upload(&overlay);
+        let base_layer = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::GpuFrame(&base_handle),
+            opacity: 1.0,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_plan: None,
+            frame_seed: 0,
+        };
+
+        for (blend_mode, opacity) in [
+            (BlendMode::Normal, 1.0),
+            (BlendMode::Normal, 0.6),
+            (BlendMode::Multiply, 0.75),
+        ] {
+            let overlay_layer = GpuCompositeLayer {
+                source: GpuCompositeLayerSource::GpuFrame(&overlay_handle),
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(blend_mode),
+                opacity,
+                ..base_layer
+            };
+            let reference_base = GpuCompositeLayer {
+                source: GpuCompositeLayerSource::CpuFrame(&base),
+                ..base_layer
+            };
+            let layers = [base_layer, overlay_layer];
+            let reference = [reference_base, overlay_layer];
+            let request = |layers| GpuCompositeRequest {
+                width,
+                height,
+                working_color_space: working,
+                layers,
+            };
+            let (actual, diagnostics) =
+                readback_gpu_composite_request(&context, request(&layers), &mut ids, &mut table);
+            let (expected, reference_diagnostics) =
+                readback_gpu_composite_request(&context, request(&reference), &mut ids, &mut table);
+            assert_eq!(diagnostics.execution.render_passes, 1);
+            assert_eq!(
+                diagnostics.execution.shaded_pixels,
+                u64::from(width * height)
+            );
+            assert_eq!(
+                diagnostics.execution.avoided_shader_pixels,
+                u64::from(width * height)
+            );
+            assert_eq!(diagnostics.gpu_native_composites, 1);
+            assert_eq!(reference_diagnostics.execution.render_passes, 2);
+            assert_eq!(actual.len(), (width * height) as usize);
+            assert_eq!(actual.len(), expected.len());
+            for (pixel, expected) in actual.iter().zip(expected.iter()) {
+                for channel in 0..4 {
+                    assert!(
+                        (pixel[channel] - expected[channel]).abs() < 2.0e-6,
+                        "{pixel:?} != {expected:?}"
+                    );
+                }
+            }
+            // Recording the composite must never repurpose either imported source texture.
+            assert!(table.get(&base_handle).is_ok());
+            assert!(table.get(&overlay_handle).is_ok());
+        }
+        let (base_after, diagnostics) = readback_gpu_composite_request(
+            &context,
+            GpuCompositeRequest {
+                width,
+                height,
+                working_color_space: working,
+                layers: &[base_layer],
+            },
+            &mut ids,
+            &mut table,
+        );
+        assert_eq!(diagnostics.gpu_passthrough_frames, 1);
+        assert_eq!(
+            base_after,
+            [
+                [2.0, -0.5, 0.125, 1.0],
+                [0.25, 0.75, 1.5, 1.0],
+                [0.5, 0.2, 0.9, 1.0],
+                [0.0, 0.3, 0.8, 1.0]
+            ]
+        );
+        let partial = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::GpuFrame(&overlay_handle),
+            transform: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+            ..base_layer
+        };
+        let (_, diagnostics) = readback_gpu_composite_request(
+            &context,
+            GpuCompositeRequest {
+                width,
+                height,
+                working_color_space: working,
+                layers: &[base_layer, partial],
+            },
+            &mut ids,
+            &mut table,
+        );
+        assert_eq!(diagnostics.execution.render_passes, 2);
+        assert_eq!(diagnostics.opaque_normal_single_accumulator_composites, 1);
+    }
+
     #[test]
     fn gpu_compositing_blocker_codes_are_stable() {
         let reasons = [
             GpuCompositingBlockerReason::EffectRequiresCpu,
             GpuCompositingBlockerReason::UnsupportedTransform,
+            GpuCompositingBlockerReason::AlphaRequiresCpu,
             GpuCompositingBlockerReason::FrameNotGpuResident,
             GpuCompositingBlockerReason::GpuUnavailable,
             GpuCompositingBlockerReason::SpatialChainUnsupported,
@@ -13263,6 +13598,58 @@ mod tests {
                 actual: crate::ColorFrameAlpha::PremultipliedCoverage,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn gpu_exposure_preserves_low_rgb_channels_alongside_hdr_highlights() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan,
+            EffectGraphBuilderState, EffectRenderOp,
+        };
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping GPU exposure test: no GPU adapter available");
+            return;
+        };
+        // All inputs and expected outputs are exactly representable, even in Half.
+        let space = WorkingColorSpace::LinearRec709;
+        let sample = [1.0 / 8192.0, 4096.0, -1.0 / 16384.0, 1.0];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width: 4,
+            height: 4,
+            color_space: space,
+            data: vec![sample; 16],
+        });
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ColorAdjust {
+            exposure: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            working_color_space: space,
+        });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let plan = lower_effect_graph_to_gpu_plan(&graph).unwrap();
+        let layer = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::CpuFrame(&frame),
+            opacity: 1.0,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_plan: Some(&plan),
+            frame_seed: 0,
+        };
+        let actual = readback_test_composite(&context, &[layer]);
+        assert_eq!(actual.len(), frame.rgba_f32().data.len());
+        for pixel in actual {
+            for channel in 0..3 {
+                let expected = sample[channel] * 2.0;
+                assert!(
+                    (pixel[channel] - expected).abs() <= expected.abs() * 1.0e-5,
+                    "channel {channel}: {pixel:?} vs {expected}"
+                );
+            }
+            assert_eq!(pixel[3], sample[3]);
+        }
     }
 
     #[tokio::test]
@@ -22126,9 +22513,25 @@ mod tests {
         height: u32,
         working_color_space: WorkingColorSpace,
     ) -> (Vec<[f32; 4]>, GpuCompositingDiagnostics) {
-        let compositor = GpuFrameCompositor::new(&context.device).expect("GPU compositor");
         let mut ids = GpuColorFrameIdAllocator::new(1).expect("frame id allocator");
         let mut table = GpuColorFrameResourceTable::new();
+        readback_gpu_composite_request(
+            context,
+            GpuCompositeRequest { width, height, working_color_space, layers },
+            &mut ids,
+            &mut table,
+        )
+    }
+
+    fn readback_gpu_composite_request(
+        context: &crate::GpuContext,
+        request: GpuCompositeRequest<'_>,
+        ids: &mut GpuColorFrameIdAllocator,
+        mut table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
+    ) -> (Vec<[f32; 4]>, GpuCompositingDiagnostics) {
+        let width = request.width;
+        let height = request.height;
+        let compositor = GpuFrameCompositor::new(&context.device).expect("GPU compositor");
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("mondrian-test-gpu-point-effect-parity"),
         });
@@ -22137,10 +22540,10 @@ mod tests {
                 &context.device,
                 &context.queue,
                 &mut encoder,
-                &mut ids,
-                &mut table,
+                ids,
+                table,
                 None,
-                GpuCompositeRequest { width, height, working_color_space, layers },
+                request,
             )
             .expect("record GPU effect composite");
         let diagnostics = record.diagnostics;

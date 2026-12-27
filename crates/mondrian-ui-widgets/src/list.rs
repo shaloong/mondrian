@@ -372,7 +372,11 @@ impl Widget for ListRow {
                 &self.label,
                 font_size,
                 Point::new(text_clip.x, self.bounds.y + 5.0),
-                tokens.foreground,
+                if self.selected {
+                    tokens.primary_foreground
+                } else {
+                    tokens.foreground
+                },
             );
             ctx.pop_clip();
         }
@@ -399,6 +403,7 @@ mod tests {
         clips: Vec<Rect>,
         clip_pops: usize,
         texts: Vec<String>,
+        text_colors: Vec<mondrian_core::Color>,
     }
 
     impl DrawCommandEncoder for PaintRecorder {
@@ -426,14 +431,38 @@ mod tests {
             text: &str,
             _font_size: f32,
             _position: Point,
-            _color: mondrian_core::Color,
+            color: mondrian_core::Color,
         ) {
+            self.text_colors.push(color);
             self.texts.push(text.into());
         }
 
         fn push_translate(&mut self, _offset: glam::Vec2) {}
 
         fn pop_transform(&mut self) {}
+    }
+
+    #[test]
+    fn selected_row_uses_primary_foreground() {
+        for preset in [ThemePreset::Dark, ThemePreset::Light] {
+            let theme = preset.build();
+            let row = ListRow {
+                id: WidgetId::new(),
+                label: "Selected".into(),
+                selected: true,
+                hovered: false,
+                bounds: Rect::new(0.0, 0.0, 200.0, 28.0),
+                row_height: 28.0,
+            };
+            let mut encoder = PaintRecorder::default();
+            row.paint(&mut PaintContext {
+                pixels_per_point: 1.0,
+                encoder: &mut encoder,
+                theme: &theme,
+                clip_rect: row.bounds,
+            });
+            assert_eq!(encoder.text_colors, [theme.colors.primary_foreground]);
+        }
     }
 
     fn event_ctx<'a>(

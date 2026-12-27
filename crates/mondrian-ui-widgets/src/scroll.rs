@@ -7,9 +7,10 @@ mod model;
 mod paint;
 
 use glam::Vec2;
+pub use model::ScrollAxes;
 use model::{
-    clamp_scroll_offset, finite_nonnegative, normalized_content_size, ScrollAxes,
-    ScrollViewVisualTokens, ScrollbarAxis, ScrollbarLayout, ScrollbarMetrics,
+    clamp_scroll_offset, finite_nonnegative, normalized_content_size, ScrollViewVisualTokens,
+    ScrollbarAxis, ScrollbarLayout, ScrollbarMetrics,
 };
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{
@@ -73,6 +74,12 @@ impl ScrollView {
 
     pub fn scroll_offset(&self) -> Vec2 {
         self.scroll_offset
+    }
+
+    /// Swap contents and clamp the existing position to the new scroll range.
+    pub fn replace_child(&mut self, child: Box<dyn Widget>) {
+        self.child = Some(child);
+        self.layout(self.bounds);
     }
 
     fn viewport_rect(&self) -> Rect {
@@ -246,7 +253,7 @@ impl ScrollView {
         self.clamp_scroll_offset();
         let changed = (self.scroll_offset.x - old).abs() > 0.01;
         if changed {
-            self.layout_child();
+            self.reposition_child();
         }
         changed
     }
@@ -257,7 +264,7 @@ impl ScrollView {
         self.clamp_scroll_offset();
         let changed = (self.scroll_offset.y - old).abs() > 0.01;
         if changed {
-            self.layout_child();
+            self.reposition_child();
         }
         changed
     }
@@ -283,6 +290,13 @@ impl ScrollView {
 
     fn child_bounds(&self) -> Rect {
         self.scrollbar_layout().child_bounds()
+    }
+
+    fn reposition_child(&mut self) {
+        let bounds = self.child_bounds();
+        if let Some(child) = &mut self.child {
+            child.layout_after_scroll(bounds);
+        }
     }
 
     fn layout_child(&mut self) {
@@ -544,7 +558,7 @@ impl Widget for ScrollView {
                 {
                     return EventResult::Handled;
                 }
-                let changed = if modifiers.shift {
+                let changed = if modifiers.shift || self.axes == ScrollAxes::Horizontal {
                     self.set_scroll_x(self.scroll_offset.x + *delta)
                 } else {
                     self.set_scroll_y(self.scroll_offset.y + *delta)
@@ -831,8 +845,7 @@ mod tests {
         fn pop_transform(&mut self) {}
     }
 
-    // ── Tests (unchanged) ──────────────────────────────────────────────────────────
-    // NOTE: test bodies kept verbatim; only type imports updated.
+    // ── Tests ────────────────────────────────────────────────────────────────────
 
     #[test]
     fn scroll_view_new_has_zero_offset() {
@@ -843,7 +856,8 @@ mod tests {
     #[test]
     fn scroll_view_visual_tokens_follow_theme_spacing() {
         let mut theme = ThemePreset::Dark.build();
-        theme.spacing.timeline_scrollbar_size = 12.0;
+        theme.spacing.scrollbar_gutter = 12.0;
+        theme.spacing.timeline_scrollbar_size = 24.0;
         theme.spacing.border_emphasis = 3.0;
         theme.spacing.icon_size = 18.0;
         theme.spacing.xs = 5.0;
@@ -1017,7 +1031,9 @@ mod tests {
     #[test]
     fn scroll_view_paints_scrollbars_inside_own_bounds_clip() {
         let child = Spacer::new(400.0, 400.0);
-        let mut sv = ScrollView::new(Some(Box::new(child))).with_axes(ScrollAxes::Both);
+        let mut sv = ScrollView::new(Some(Box::new(child)))
+            .with_scrollbar_width(8.0)
+            .with_axes(ScrollAxes::Both);
         sv.layout(Rect::new(40.0, 50.0, 120.0, 90.0));
 
         let mut encoder = RecordingEncoder::default();
@@ -1081,7 +1097,7 @@ mod tests {
             last_mouse_down,
             last_layout: Rc::clone(&last_layout),
         };
-        let mut sv = ScrollView::new(Some(Box::new(child)));
+        let mut sv = ScrollView::new(Some(Box::new(child))).with_scrollbar_width(8.0);
 
         sv.layout(Rect::new(20.0, 30.0, 300.0, 200.0));
 
@@ -1103,7 +1119,9 @@ mod tests {
             last_mouse_down,
             last_layout: Rc::clone(&last_layout),
         };
-        let mut sv = ScrollView::new(Some(Box::new(child))).with_axes(ScrollAxes::Horizontal);
+        let mut sv = ScrollView::new(Some(Box::new(child)))
+            .with_scrollbar_width(8.0)
+            .with_axes(ScrollAxes::Horizontal);
 
         sv.layout(Rect::new(20.0, 30.0, 300.0, 200.0));
 
@@ -1142,7 +1160,7 @@ mod tests {
             id: WidgetId::new(),
             last_constraint_width: Rc::clone(&last_constraint_width),
         };
-        let mut sv = ScrollView::new(Some(Box::new(child)));
+        let mut sv = ScrollView::new(Some(Box::new(child))).with_scrollbar_width(8.0);
 
         sv.layout(Rect::new(0.0, 0.0, 120.0, 80.0));
 
@@ -1178,7 +1196,7 @@ mod tests {
             id: WidgetId::new(),
             constraint_widths: Rc::clone(&constraint_widths),
         };
-        let sv = ScrollView::new(Some(Box::new(child)));
+        let sv = ScrollView::new(Some(Box::new(child))).with_scrollbar_width(8.0);
 
         let measured =
             sv.measure(LayoutConstraint { min: Size::ZERO, max: Size::new(120.0, 80.0) });
@@ -1307,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_view_horizontal_axis_shift_wheel_updates_x_and_relayouts_child() {
+    fn scroll_view_horizontal_axis_accepts_both_plain_and_shift_wheel() {
         let last_mouse_down = Rc::new(RefCell::new(None));
         let last_layout = Rc::new(RefCell::new(None));
         let child = RecordingChild {
@@ -1316,7 +1334,9 @@ mod tests {
             last_mouse_down,
             last_layout: Rc::clone(&last_layout),
         };
-        let mut sv = ScrollView::new(Some(Box::new(child))).with_axes(ScrollAxes::Horizontal);
+        let mut sv = ScrollView::new(Some(Box::new(child)))
+            .with_scrollbar_width(8.0)
+            .with_axes(ScrollAxes::Horizontal);
         sv.layout(Rect::new(20.0, 30.0, 300.0, 200.0));
 
         let mut f = DummyFocus;
@@ -1341,6 +1361,15 @@ mod tests {
             Some(Rect::new(-20.0, 30.0, 800.0, 192.0))
         );
         assert!(ctx.requests.repaint);
+        sv.event(
+            &UiEvent::MouseWheel {
+                delta: 40.0,
+                position: Point::new(40.0, 50.0),
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(sv.scroll_offset(), Vec2::new(80.0, 0.0));
     }
 
     #[test]
@@ -1477,7 +1506,7 @@ mod tests {
             last_mouse_down: Rc::clone(&last_mouse_down),
             last_layout: Rc::clone(&last_layout),
         };
-        let mut sv = ScrollView::new(Some(Box::new(child)));
+        let mut sv = ScrollView::new(Some(Box::new(child))).with_scrollbar_width(8.0);
         sv.layout(Rect::new(20.0, 30.0, 300.0, 300.0));
         assert_eq!(
             *last_layout.borrow(),

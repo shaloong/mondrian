@@ -1,26 +1,66 @@
 //! Bounded named zero-PCM control frames, separate from realtime block transport.
 
+use super::native_audio_port_proposal::CLAP_PORT_NAME_BYTES;
 use super::native_configuration_control::*;
 use super::protocol::{MAX_WORKER_DETAIL_BYTES, PROTOCOL_VERSION};
+use super::NativeAudioPortNameRows;
 use crate::{AudioProcessorExecutionContract, AudioProcessorTail};
-use mondrian_core::NativeAudioReprepareRequest;
+use mondrian_core::audio_layout::AudioSpeakerSet;
+use mondrian_core::{AudioChannelLayout, NativeAudioReprepareRequest};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"MANC");
 const MAX_LANES: usize = 4096;
-const MAX_STATE: usize = 128 * 1024;
+const MAX_STATE: usize = crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES;
 const MAX_BUFFER_GRANT: usize = 1024 * 1024;
 const REQUEST_SIZE: usize = 40;
 // Private tag14 requests carry one canonical (ownership tag, scalar bits) pair
 // for every admitted lane. This wire extent is independent of Rust Option Layout.
 const VALUE_WIRE_SIZE: usize = 16;
-const READY_SIZE: usize = 112;
+const READY_BASE_SIZE: usize = 112;
+pub(super) const VST3_TUNING_WIRE_BYTES: usize = 2 * crate::AUDIO_NOTE_INPUT_PORTS;
+const READY_SIZE: usize = READY_BASE_SIZE + VST3_TUNING_WIRE_BYTES;
 // Fixed inline observation; no native metadata-sized allocation in either peer.
-pub(super) const INPUT_PROPOSAL_SIZE: usize = 24 + super::clap_audio_input_proposal::MAX_PORTS * 12;
+const PORT_ROW_SIZE: usize = 16;
+const PORT_ROWS_SIZE: usize = super::native_audio_port_proposal::MAX_PORTS * PORT_ROW_SIZE;
+pub(super) const PORT_PROPOSAL_SIZE: usize = 20 + 2 * (4 + PORT_ROWS_SIZE);
+const NOTE_PROPOSAL_SIZE: usize = 24 + 12 * crate::AUDIO_NOTE_INPUT_PORTS;
+const COMBINED_PROPOSAL_SIZE: usize = NOTE_PROPOSAL_SIZE + PORT_PROPOSAL_SIZE;
+const CLAP_PORT_NAMES_WIRE_LIMIT: usize =
+    NativeAudioPortNameRows::max_wire_bytes(CLAP_PORT_NAME_BYTES);
 
 fn invalid(detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail)
+}
+
+pub(super) fn put_vst3_tuning_channels(
+    bytes: &mut [u8],
+    request: NativeAudioReprepareRequest,
+    channels: Option<[u16; crate::AUDIO_NOTE_INPUT_PORTS]>,
+) -> io::Result<()> {
+    if request.includes_vst3_note_expression_change() != channels.is_some() {
+        return Err(invalid("restart request and VST3 tuning census differ"));
+    }
+    for (target, mask) in bytes.chunks_exact_mut(2).zip(channels.unwrap_or_default()) {
+        target.copy_from_slice(&mask.to_le_bytes());
+    }
+    Ok(())
+}
+
+pub(super) fn get_vst3_tuning_channels(
+    bytes: &[u8],
+    request: NativeAudioReprepareRequest,
+) -> io::Result<Option<[u16; crate::AUDIO_NOTE_INPUT_PORTS]>> {
+    if request.includes_vst3_note_expression_change() {
+        return Ok(Some(std::array::from_fn(|index| {
+            u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]])
+        })));
+    }
+    if bytes.iter().any(|&byte| byte != 0) {
+        return Err(invalid("unexpected VST3 tuning census"));
+    }
+    Ok(None)
 }
 fn u32_at(bytes: &[u8], offset: usize) -> io::Result<u32> {
     Ok(u32::from_le_bytes(
@@ -51,6 +91,24 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+// Zero is Mono. Nonzero values are complete canonical named speaker sets.
+pub(super) fn encode_native_port_layout(layout: AudioChannelLayout) -> io::Result<u64> {
+    match layout {
+        AudioChannelLayout::Mono => Ok(0),
+        AudioChannelLayout::Speakers(speakers) => Ok(speakers.bits()),
+        AudioChannelLayout::Discrete(_) => Err(invalid("unsupported native port layout")),
+    }
+}
+
+pub(super) fn decode_native_port_layout(bits: u64) -> io::Result<AudioChannelLayout> {
+    if bits == 0 {
+        return Ok(AudioChannelLayout::Mono);
+    }
+    AudioSpeakerSet::from_bits(bits)
+        .map(AudioChannelLayout::Speakers)
+        .ok_or_else(|| invalid("unknown native port proposal speaker bits"))
+}
+
 fn put_request(
     bytes: &mut [u8],
     offset: usize,
@@ -59,6 +117,7 @@ fn put_request(
     let (kind, flags) = match request {
         NativeAudioReprepareRequest::Vst3Restart { flags } if flags != 0 => (1, flags),
         NativeAudioReprepareRequest::ClapRestart => (2, 0),
+        NativeAudioReprepareRequest::Vst3ObservedLatencyChange => (3, 0),
         _ => return Err(invalid("empty VST3 cohort")),
     };
     put_u32(bytes, offset, kind);
@@ -70,6 +129,7 @@ fn get_request(bytes: &[u8], offset: usize) -> io::Result<NativeAudioReprepareRe
     match (u32_at(bytes, offset)?, u32_at(bytes, offset + 4)?) {
         (1, flags) if flags != 0 => Ok(NativeAudioReprepareRequest::Vst3Restart { flags }),
         (2, 0) => Ok(NativeAudioReprepareRequest::ClapRestart),
+        (3, 0) => Ok(NativeAudioReprepareRequest::Vst3ObservedLatencyChange),
         _ => Err(invalid("invalid native cohort ABI/flags")),
     }
 }
@@ -361,14 +421,100 @@ pub(super) enum ControlReply {
     Outcome(NativeConfigurationControlOutcome),
     Failed(String),
 }
-pub(super) fn encode_input_proposal(
-    proposal: super::ClapAudioInputProposal,
-) -> io::Result<[u8; INPUT_PROPOSAL_SIZE]> {
+pub(super) fn encode_port_proposal(
+    proposal: super::NativeAudioPortProposal,
+) -> io::Result<[u8; PORT_PROPOSAL_SIZE]> {
+    if !proposal.is_clap() && proposal.outputs().len() == 0 {
+        return Err(invalid("VST3 port proposal has no primary output"));
+    }
     // Validate everything before publishing even the response header.
     let mut checked =
-        super::ClapAudioInputProposal::new(proposal.observed_cohort, proposal.control_token)
+        super::NativeAudioPortProposal::new(proposal.observed_cohort, proposal.control_token)
             .map_err(invalid)?;
-    let mut bytes = [0; INPUT_PROPOSAL_SIZE];
+    let mut bytes = [0; PORT_PROPOSAL_SIZE];
+    put_u64(&mut bytes, 0, proposal.control_token.get());
+    put_cohort(&mut bytes, 8, proposal.observed_cohort)?;
+    let (input_bytes, output_bytes) = bytes[20..].split_at_mut(4 + PORT_ROWS_SIZE);
+    encode_ports(input_bytes, proposal.inputs(), |port| checked.push(port))?;
+    encode_ports(output_bytes, proposal.outputs(), |port| {
+        checked.push_output(port)
+    })?;
+    Ok(bytes)
+}
+
+fn encode_ports<'a>(
+    bytes: &mut [u8],
+    ports: impl ExactSizeIterator<Item = &'a super::NativeAudioPort>,
+    mut push: impl FnMut(super::NativeAudioPort) -> Result<(), &'static str>,
+) -> io::Result<()> {
+    put_u32(bytes, 0, ports.len() as u32);
+    for (index, port) in ports.enumerate() {
+        push(*port).map_err(invalid)?;
+        let offset = 4 + index * PORT_ROW_SIZE;
+        put_u32(bytes, offset, port.native_id);
+        put_u32(bytes, offset + 4, u32::from(port.is_main));
+        put_u64(
+            bytes,
+            offset + 8,
+            encode_native_port_layout(port.channel_layout)?,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn decode_port_proposal(
+    bytes: &[u8; PORT_PROPOSAL_SIZE],
+) -> io::Result<super::NativeAudioPortProposal> {
+    let token = NonZeroU64::new(u64_at(bytes, 0)?)
+        .ok_or_else(|| invalid("empty native port proposal token"))?;
+    let cohort = get_cohort(bytes, 8)?;
+    let mut proposal = super::NativeAudioPortProposal::new(cohort, token).map_err(invalid)?;
+    let (input_bytes, output_bytes) = bytes[20..].split_at(4 + PORT_ROWS_SIZE);
+    decode_ports(input_bytes, |port| proposal.push(port))?;
+    decode_ports(output_bytes, |port| proposal.push_output(port))?;
+    if !proposal.is_clap() && proposal.outputs().len() == 0 {
+        return Err(invalid("VST3 port proposal has no primary output"));
+    }
+    Ok(proposal)
+}
+
+fn decode_ports(
+    bytes: &[u8],
+    mut push: impl FnMut(super::NativeAudioPort) -> Result<(), &'static str>,
+) -> io::Result<()> {
+    let count = u32_at(bytes, 0)? as usize;
+    if count > super::native_audio_port_proposal::MAX_PORTS
+        || bytes[4 + count * PORT_ROW_SIZE..].iter().any(|&byte| byte != 0)
+    {
+        return Err(invalid(
+            "invalid native port proposal count or reserved rows",
+        ));
+    }
+    for index in 0..count {
+        let offset = 4 + index * PORT_ROW_SIZE;
+        let is_main = match u32_at(bytes, offset + 4)? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("unknown native port proposal role")),
+        };
+        push(super::NativeAudioPort {
+            native_id: u32_at(bytes, offset)?,
+            channel_layout: decode_native_port_layout(u64_at(bytes, offset + 8)?)?,
+            is_main,
+        })
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn encode_note_proposal(
+    proposal: super::NativeClapNoteInputProposal,
+) -> io::Result<[u8; NOTE_PROPOSAL_SIZE]> {
+    use crate::AudioNoteCompletionPolicy::*;
+    let mut checked =
+        super::NativeClapNoteInputProposal::new(proposal.observed_cohort, proposal.control_token)
+            .map_err(invalid)?;
+    let mut bytes = [0; NOTE_PROPOSAL_SIZE];
     put_u64(&mut bytes, 0, proposal.control_token.get());
     put_cohort(&mut bytes, 8, proposal.observed_cohort)?;
     put_u32(&mut bytes, 20, proposal.ports().len() as u32);
@@ -376,68 +522,191 @@ pub(super) fn encode_input_proposal(
         checked.push(*port).map_err(invalid)?;
         let offset = 24 + index * 12;
         put_u32(&mut bytes, offset, port.native_id);
-        put_u32(
-            &mut bytes,
-            offset + 4,
-            if port.channel_layout == mondrian_core::AudioChannelLayout::Mono {
-                1
-            } else {
-                2
-            },
-        );
-        put_u32(&mut bytes, offset + 8, u32::from(port.is_main));
+        put_u32(&mut bytes, offset + 4, u32::from(port.native_index));
+        let rule = match port.completion {
+            NativeEnd => 1,
+            SuccessfulKeyOffBlock => 2,
+            SuccessfulOffBlock => 3,
+            SuccessfulUmpKeyOffBlock => 4,
+        };
+        let controls = match port.channel_input {
+            crate::AudioChannelInput::Unsupported => 0,
+            crate::AudioChannelInput::Midi1 => 1,
+            crate::AudioChannelInput::Midi2 => 2,
+            crate::AudioChannelInput::Midi1And2 => 3,
+            crate::AudioChannelInput::Vst3Mapped => {
+                return Err(invalid("invalid CLAP channel delivery"))
+            }
+        };
+        put_u32(&mut bytes, offset + 8, rule | (controls << 8));
     }
     Ok(bytes)
 }
 
-pub(super) fn decode_input_proposal(
-    bytes: &[u8; INPUT_PROPOSAL_SIZE],
-) -> io::Result<super::ClapAudioInputProposal> {
+fn decode_note_proposal(
+    bytes: &[u8; NOTE_PROPOSAL_SIZE],
+    request: &NativeConfigurationControlRequest<'_>,
+) -> io::Result<super::NativeClapNoteInputProposal> {
     let token = NonZeroU64::new(u64_at(bytes, 0)?)
-        .ok_or_else(|| invalid("empty CLAP input proposal token"))?;
+        .ok_or_else(|| invalid("empty CLAP Note proposal token"))?;
     let cohort = get_cohort(bytes, 8)?;
-    let mut proposal = super::ClapAudioInputProposal::new(cohort, token).map_err(invalid)?;
+    if token != request.control_token || cohort != request.expected_cohort {
+        return Err(invalid("CLAP Note proposal identity mismatch"));
+    }
+    decode_note_rows(bytes, cohort, token)
+}
+
+fn decode_note_rows(
+    bytes: &[u8; NOTE_PROPOSAL_SIZE],
+    cohort: NativeRequestCohort,
+    token: NonZeroU64,
+) -> io::Result<super::NativeClapNoteInputProposal> {
+    use crate::AudioNoteCompletionPolicy::*;
+    let mut proposal = super::NativeClapNoteInputProposal::new(cohort, token).map_err(invalid)?;
     let count = u32_at(bytes, 20)? as usize;
-    if count > super::clap_audio_input_proposal::MAX_PORTS
+    if count > crate::AUDIO_NOTE_INPUT_PORTS
         || bytes[24 + count * 12..].iter().any(|&byte| byte != 0)
     {
-        return Err(invalid(
-            "invalid CLAP input proposal count or reserved rows",
-        ));
+        return Err(invalid("invalid CLAP Note proposal count or reserved rows"));
     }
     for index in 0..count {
         let offset = 24 + index * 12;
-        let layout = match u32_at(bytes, offset + 4)? {
-            1 => mondrian_core::AudioChannelLayout::Mono,
-            2 => mondrian_core::AudioChannelLayout::Stereo,
-            _ => return Err(invalid("unknown CLAP input proposal layout")),
-        };
-        let is_main = match u32_at(bytes, offset + 8)? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("unknown CLAP input proposal role")),
-        };
+        let rule = u32_at(bytes, offset + 8)?;
+        if rule & !0xffff != 0 {
+            return Err(invalid("invalid CLAP Note proposal flags"));
+        }
         proposal
-            .push(super::ClapAudioInputPort {
+            .push(super::NativeClapNoteInput {
                 native_id: u32_at(bytes, offset)?,
-                channel_layout: layout,
-                is_main,
+                native_index: u16::try_from(u32_at(bytes, offset + 4)?)
+                    .map_err(|_| invalid("invalid CLAP Note proposal index"))?,
+                completion: match rule & 0xff {
+                    1 => NativeEnd,
+                    2 => SuccessfulKeyOffBlock,
+                    3 => SuccessfulOffBlock,
+                    4 => SuccessfulUmpKeyOffBlock,
+                    _ => return Err(invalid("invalid CLAP Note proposal completion")),
+                },
+                channel_input: match rule >> 8 {
+                    0 => crate::AudioChannelInput::Unsupported,
+                    1 => crate::AudioChannelInput::Midi1,
+                    2 => crate::AudioChannelInput::Midi2,
+                    3 => crate::AudioChannelInput::Midi1And2,
+                    _ => return Err(invalid("invalid CLAP channel delivery")),
+                },
             })
             .map_err(invalid)?;
     }
     Ok(proposal)
 }
 
+pub(super) fn write_note_stage_request(
+    writer: &mut impl Write,
+    proposal: super::NativeClapNoteInputProposal,
+    grant: usize,
+) -> io::Result<()> {
+    writer.write_all(&encode_note_proposal(proposal)?)?;
+    writer.write_all(&(grant as u64).to_le_bytes())?;
+    writer.flush()
+}
+
+pub(super) fn read_note_stage_request(
+    reader: &mut impl Read,
+) -> io::Result<(super::NativeClapNoteInputProposal, usize)> {
+    let mut bytes = [0; NOTE_PROPOSAL_SIZE];
+    let mut grant = [0; 8];
+    reader.read_exact(&mut bytes)?;
+    reader.read_exact(&mut grant)?;
+    let token = NonZeroU64::new(u64_at(&bytes, 0)?)
+        .ok_or_else(|| invalid("empty CLAP Note stage token"))?;
+    let proposal = decode_note_rows(&bytes, get_cohort(&bytes, 8)?, token)?;
+    let grant = usize::try_from(u64::from_le_bytes(grant))
+        .map_err(|_| invalid("CLAP Note stage grant exceeds usize"))?;
+    Ok((proposal, grant))
+}
+
+pub(super) fn write_note_stage_reply(
+    writer: &mut impl Write,
+    outcome: &Result<Result<usize, NativeConfigurationRefusal>, crate::AudioProcessorHostError>,
+) -> io::Result<()> {
+    match outcome {
+        Ok(Ok(bytes)) => {
+            write_header(writer, 0, 8)?;
+            writer.write_all(&(*bytes as u64).to_le_bytes())?;
+        }
+        Ok(Err(refusal)) => {
+            write_header(writer, 2, 4)?;
+            writer.write_all(&refusal_tag(*refusal).to_le_bytes())?;
+        }
+        Err(error) => return write_reply(writer, ControlReply::Failed(error.to_string())),
+    }
+    writer.flush()
+}
+
+pub(super) fn read_note_stage_reply(
+    reader: &mut impl Read,
+    grant: usize,
+) -> io::Result<Result<usize, NativeConfigurationRefusal>> {
+    match read_header(reader)? {
+        (0, 8) => {
+            let mut bytes = [0; 8];
+            reader.read_exact(&mut bytes)?;
+            let bytes = usize::try_from(u64::from_le_bytes(bytes))
+                .map_err(|_| invalid("CLAP Note stage receipt exceeds usize"))?;
+            if bytes > grant {
+                return Err(invalid("CLAP Note stage receipt exceeds grant"));
+            }
+            Ok(Ok(bytes))
+        }
+        (2, 4) => {
+            let mut bytes = [0; 4];
+            reader.read_exact(&mut bytes)?;
+            Ok(Err(refusal_from_tag(u32::from_le_bytes(bytes))?))
+        }
+        (3, extent) if extent <= MAX_WORKER_DETAIL_BYTES => {
+            let mut bytes = vec![0; extent];
+            reader.read_exact(&mut bytes)?;
+            Err(io::Error::other(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ))
+        }
+        _ => Err(invalid("invalid CLAP Note stage reply")),
+    }
+}
+
 pub(super) fn write_reply(writer: &mut impl Write, reply: ControlReply) -> io::Result<()> {
     match reply {
-        ControlReply::Outcome(NativeConfigurationControlOutcome::ClapAudioInputsChanged(
-            proposal,
-        )) => {
-            let bytes = encode_input_proposal(proposal)?;
-            write_header(writer, 4, INPUT_PROPOSAL_SIZE)?;
+        ControlReply::Outcome(NativeConfigurationControlOutcome::AudioPortsChanged(proposal)) => {
+            let bytes = encode_port_proposal(proposal)?;
+            write_header(writer, 4, PORT_PROPOSAL_SIZE)?;
             writer.write_all(&bytes)?;
         }
+        ControlReply::Outcome(NativeConfigurationControlOutcome::ClapNoteInputsChanged {
+            notes,
+            audio,
+        }) => {
+            let notes_bytes = encode_note_proposal(notes)?;
+            if let Some(audio) = audio {
+                if audio.observed_cohort != notes.observed_cohort
+                    || audio.control_token != notes.control_token
+                {
+                    return Err(invalid("CLAP port proposals have different identities"));
+                }
+                let audio_bytes = encode_port_proposal(audio)?;
+                write_header(writer, 5, COMBINED_PROPOSAL_SIZE)?;
+                writer.write_all(&notes_bytes)?;
+                writer.write_all(&audio_bytes)?;
+            } else {
+                write_header(writer, 5, NOTE_PROPOSAL_SIZE)?;
+                writer.write_all(&notes_bytes)?;
+            }
+        }
         ControlReply::Outcome(NativeConfigurationControlOutcome::ReadyForInstall(candidate)) => {
+            let names = candidate.input_port_names.as_ref();
+            if names.is_some() && candidate.format != NativeConfigurationFormat::ClapState {
+                return Err(invalid("only CLAP may report inactive input names"));
+            }
+            let names = names.map_or(&[][..], NativeAudioPortNameRows::encoded);
             if candidate.configuration.len() > MAX_STATE
                 || candidate.buffers.configuration_capacity_bytes
                     != candidate.configuration.capacity()
@@ -447,6 +716,11 @@ pub(super) fn write_reply(writer: &mut impl Write, reply: ControlReply) -> io::R
                 ));
             }
             let mut bytes = [0; READY_SIZE];
+            put_vst3_tuning_channels(
+                &mut bytes[READY_BASE_SIZE..],
+                candidate.serviced_cohort.request,
+                candidate.vst3_tuning_channels,
+            )?;
             put_u64(&mut bytes, 0, candidate.control_token.get());
             put_cohort(&mut bytes, 8, candidate.serviced_cohort)?;
             put_u32(
@@ -490,8 +764,14 @@ pub(super) fn write_reply(writer: &mut impl Write, reply: ControlReply) -> io::R
                 candidate.buffers.configuration_capacity_bytes as u64,
             );
             put_u64(&mut bytes, 88, candidate.configuration.len() as u64);
-            write_header(writer, 0, READY_SIZE + candidate.configuration.len())?;
+            put_u32(&mut bytes, 96, names.len() as u32);
+            write_header(
+                writer,
+                0,
+                READY_SIZE + candidate.configuration.len() + names.len(),
+            )?;
             writer.write_all(&bytes)?;
+            writer.write_all(names)?;
             writer.write_all(&candidate.configuration)?;
         }
         ControlReply::Outcome(NativeConfigurationControlOutcome::StillPending(cohort)) => {
@@ -526,25 +806,51 @@ pub(super) fn read_reply(
 ) -> io::Result<ControlReply> {
     let (status, extent) = read_header(reader)?;
     match (status, extent) {
-        (4, INPUT_PROPOSAL_SIZE) => {
-            let mut bytes = [0; INPUT_PROPOSAL_SIZE];
+        (5, NOTE_PROPOSAL_SIZE | COMBINED_PROPOSAL_SIZE) => {
+            let mut bytes = [0; NOTE_PROPOSAL_SIZE];
             reader.read_exact(&mut bytes)?;
-            let proposal = decode_input_proposal(&bytes)?;
+            let notes = decode_note_proposal(&bytes, request)?;
+            let audio = if extent == COMBINED_PROPOSAL_SIZE {
+                let mut bytes = [0; PORT_PROPOSAL_SIZE];
+                reader.read_exact(&mut bytes)?;
+                let proposal = decode_port_proposal(&bytes)?;
+                if proposal.observed_cohort != notes.observed_cohort
+                    || proposal.control_token != notes.control_token
+                {
+                    return Err(invalid("CLAP port proposals have different identities"));
+                }
+                Some(proposal)
+            } else {
+                None
+            };
+            Ok(ControlReply::Outcome(
+                NativeConfigurationControlOutcome::ClapNoteInputsChanged { notes, audio },
+            ))
+        }
+        (4, PORT_PROPOSAL_SIZE) => {
+            let mut bytes = [0; PORT_PROPOSAL_SIZE];
+            reader.read_exact(&mut bytes)?;
+            let proposal = decode_port_proposal(&bytes)?;
             if proposal.control_token != request.control_token
                 || proposal.observed_cohort != request.expected_cohort
             {
-                return Err(invalid("CLAP input proposal identity mismatch"));
+                return Err(invalid("native port proposal identity mismatch"));
             }
             Ok(ControlReply::Outcome(
-                NativeConfigurationControlOutcome::ClapAudioInputsChanged(proposal),
+                NativeConfigurationControlOutcome::AudioPortsChanged(proposal),
             ))
         }
         (0, extent)
-            if extent >= READY_SIZE && extent <= READY_SIZE + request.configuration_limit_bytes =>
+            if (READY_SIZE
+                ..=READY_SIZE + request.configuration_limit_bytes + CLAP_PORT_NAMES_WIRE_LIMIT)
+                .contains(&extent) =>
         {
             let mut bytes = [0; READY_SIZE];
             reader.read_exact(&mut bytes)?;
-            if bytes[36..40] != [0; 4] || bytes[52..56] != [0; 4] || bytes[96..] != [0; 16] {
+            if bytes[36..40] != [0; 4]
+                || bytes[52..56] != [0; 4]
+                || bytes[100..READY_BASE_SIZE] != [0; 12]
+            {
                 return Err(invalid("noncanonical native control reserved fields"));
             }
             let token = NonZeroU64::new(u64_at(&bytes, 0)?)
@@ -553,10 +859,14 @@ pub(super) fn read_reply(
             if token != request.control_token || cohort != request.expected_cohort {
                 return Err(invalid("native candidate identity mismatch"));
             }
+            let vst3_tuning_channels =
+                get_vst3_tuning_channels(&bytes[READY_BASE_SIZE..], cohort.request)?;
             let format = match (u32_at(&bytes, 20)?, cohort.request) {
-                (1, NativeAudioReprepareRequest::Vst3Restart { .. }) => {
-                    NativeConfigurationFormat::Vst3ComponentAndController
-                }
+                (
+                    1,
+                    NativeAudioReprepareRequest::Vst3Restart { .. }
+                    | NativeAudioReprepareRequest::Vst3ObservedLatencyChange,
+                ) => NativeConfigurationFormat::Vst3ComponentAndController,
                 (2, NativeAudioReprepareRequest::ClapRestart) => {
                     NativeConfigurationFormat::ClapState
                 }
@@ -587,7 +897,12 @@ pub(super) fn read_reply(
                 configuration_capacity_bytes: usize_at(&bytes, 80)?,
             };
             let used = usize_at(&bytes, 88)?;
-            if used != extent - READY_SIZE
+            let names_extent = usize::try_from(u32_at(&bytes, 96)?)
+                .map_err(|_| invalid("input name extent exceeds address space"))?;
+            if used > request.configuration_limit_bytes
+                || names_extent > CLAP_PORT_NAMES_WIRE_LIMIT
+                || (names_extent != 0 && format != NativeConfigurationFormat::ClapState)
+                || used.checked_add(names_extent) != Some(extent - READY_SIZE)
                 || used > buffers.configuration_capacity_bytes
                 || buffers
                     .peak_bytes()
@@ -598,6 +913,15 @@ pub(super) fn read_reply(
                 ));
             }
             // Allocate only after all fixed facts and body extents have been validated.
+            let input_port_names = if names_extent == 0 {
+                None
+            } else {
+                Some(NativeAudioPortNameRows::read(
+                    reader,
+                    names_extent,
+                    CLAP_PORT_NAME_BYTES,
+                )?)
+            };
             let mut configuration = Vec::new();
             configuration
                 .try_reserve_exact(used)
@@ -615,10 +939,12 @@ pub(super) fn read_reply(
                     serviced_cohort: cohort,
                     control_token: token,
                     observed_contract,
+                    vst3_tuning_channels,
                     format,
                     configuration,
                     buffers,
                     parent_configuration_capacity_bytes,
+                    input_port_names,
                 }),
             ))
         }
@@ -655,9 +981,9 @@ pub(super) fn read_reply(
 }
 
 #[cfg(test)]
-mod input_proposal_tests {
+mod port_proposal_tests {
     use super::*;
-    use crate::{ClapAudioInputPort, ClapAudioInputProposal};
+    use crate::{NativeAudioPort, NativeAudioPortProposal};
     use mondrian_core::AudioChannelLayout;
 
     fn request() -> NativeConfigurationControlRequest<'static> {
@@ -671,26 +997,34 @@ mod input_proposal_tests {
         }
     }
 
-    fn encoded() -> (Vec<u8>, ClapAudioInputProposal) {
+    fn encoded(layout: AudioChannelLayout) -> (Vec<u8>, NativeAudioPortProposal) {
         let request = request();
         let mut proposal =
-            ClapAudioInputProposal::new(request.expected_cohort, request.control_token).unwrap();
+            NativeAudioPortProposal::new(request.expected_cohort, request.control_token).unwrap();
         for (id, main, layout) in [
-            (0, true, AudioChannelLayout::Stereo),
+            (0, true, layout),
             (u32::MAX - 1, false, AudioChannelLayout::Mono),
         ] {
             proposal
-                .push(ClapAudioInputPort {
+                .push(NativeAudioPort {
                     native_id: id,
                     is_main: main,
                     channel_layout: layout,
                 })
                 .unwrap();
         }
+        for (native_id, is_main, channel_layout) in [
+            (0, true, layout),
+            (u32::MAX - 1, false, AudioChannelLayout::Surround51Back),
+        ] {
+            proposal
+                .push_output(NativeAudioPort { native_id, is_main, channel_layout })
+                .unwrap();
+        }
         let mut bytes = Vec::new();
         write_reply(
             &mut bytes,
-            ControlReply::Outcome(NativeConfigurationControlOutcome::ClapAudioInputsChanged(
+            ControlReply::Outcome(NativeConfigurationControlOutcome::AudioPortsChanged(
                 proposal,
             )),
         )
@@ -700,16 +1034,25 @@ mod input_proposal_tests {
 
     #[test]
     fn inactive_proposal_roundtrips_exact_identity_order_and_unsigned_ids() {
-        let (bytes, original) = encoded();
-        let mut input = bytes.as_slice();
-        let ControlReply::Outcome(NativeConfigurationControlOutcome::ClapAudioInputsChanged(
-            decoded,
-        )) = read_reply(&mut input, &request()).unwrap()
-        else {
-            panic!("input proposal");
-        };
-        assert!(input.is_empty());
-        assert_eq!(decoded, original);
+        for layout in [
+            AudioChannelLayout::Mono,
+            AudioChannelLayout::Stereo,
+            AudioChannelLayout::Surround51Side,
+            AudioChannelLayout::Surround51Back,
+            AudioChannelLayout::Surround71,
+        ] {
+            let (bytes, original) = encoded(layout);
+            let mut input = bytes.as_slice();
+            let ControlReply::Outcome(NativeConfigurationControlOutcome::AudioPortsChanged(
+                decoded,
+            )) = read_reply(&mut input, &request()).unwrap()
+            else {
+                panic!("input proposal");
+            };
+            assert!(input.is_empty());
+            assert_eq!(decoded, original);
+        }
+        let (bytes, _) = encoded(AudioChannelLayout::Stereo);
         let mut another = request();
         another.control_token = NonZeroU64::new(10).unwrap();
         assert!(read_reply(&mut bytes.as_slice(), &another).is_err());
@@ -719,18 +1062,49 @@ mod input_proposal_tests {
     }
 
     #[test]
-    fn malformed_input_proposals_fail_without_native_sized_allocations() {
-        let (bytes, _) = encoded();
+    fn vst3_proposal_roundtrips_surround_main_and_stereo_sidechain() {
+        let request = NativeAudioReprepareRequest::Vst3Restart { flags: 1 << 1 };
+        let cohort = NativeRequestCohort::new(1, request).unwrap();
+        let mut proposal = NativeAudioPortProposal::new(cohort, NonZeroU64::MIN).unwrap();
+        let main = NativeAudioPort {
+            native_id: 0,
+            is_main: true,
+            channel_layout: AudioChannelLayout::Surround71,
+        };
+        proposal.push(main).unwrap();
+        proposal.push_output(main).unwrap();
+        proposal
+            .push(NativeAudioPort {
+                native_id: 1,
+                is_main: false,
+                channel_layout: AudioChannelLayout::Stereo,
+            })
+            .unwrap();
+        assert_eq!(
+            decode_port_proposal(&encode_port_proposal(proposal).unwrap()).unwrap(),
+            proposal
+        );
+    }
+
+    #[test]
+    fn malformed_port_proposals_fail_without_native_sized_allocations() {
+        let (bytes, _) = encoded(AudioChannelLayout::Stereo);
+        let input_count = 16 + 20;
+        let first_input = input_count + 4;
+        let second_input = first_input + PORT_ROW_SIZE;
+        let output_count = first_input + PORT_ROWS_SIZE;
         for (offset, value) in [
             (4, PROTOCOL_VERSION - 1),
-            (12, (INPUT_PROPOSAL_SIZE - 1) as u32),
-            (16 + 20, 33),         // count before any row indexing
-            (16 + 24, u32::MAX),   // reserved native ID
-            (16 + 24 + 4, 99),     // unknown semantic layout
-            (16 + 24 + 12, 0),     // duplicate ID
-            (16 + 24 + 12 + 8, 1), // Main at native index1
-            (16 + 24 + 8, 7),      // unknown role bits
-            (16 + 24 + 24, 1),     // nonzero unused row
+            (12, (PORT_PROPOSAL_SIZE - 1) as u32),
+            (input_count, 33),
+            (first_input, u32::MAX),           // reserved native ID
+            (first_input + 12, 1),             // unknown speaker bit
+            (second_input, 0),                 // duplicate ID
+            (second_input + 4, 1),             // Main at native index 1
+            (first_input + 4, 7),              // unknown role bits
+            (second_input + PORT_ROW_SIZE, 1), // nonzero unused row
+            (output_count, 33),
+            (output_count + 4 + 4, 0), // first output must be Main
         ] {
             let mut invalid = bytes.clone();
             put_u32(&mut invalid, offset, value);
@@ -897,6 +1271,9 @@ mod tests {
         };
         let mut configuration = Vec::with_capacity(16);
         configuration.extend_from_slice(&[7, 1]);
+        let mut names = NativeAudioPortNameRows::new();
+        names.push_native_name("  扩展 🙂  ".as_bytes());
+        names.push_native_name(b"\xff");
         let candidate = NativeConfigurationCandidate {
             serviced_cohort: cohort,
             control_token: request.control_token,
@@ -917,6 +1294,8 @@ mod tests {
                 configuration_capacity_bytes: 16,
             },
             parent_configuration_capacity_bytes: 0,
+            input_port_names: Some(names),
+            vst3_tuning_channels: None,
         };
         let mut bytes = Vec::new();
         write_reply(
@@ -932,6 +1311,26 @@ mod tests {
             panic!("ready candidate");
         };
         assert_eq!(decoded.configuration, [7, 1]);
+        let names = decoded.input_port_names.unwrap();
+        let mut proposal =
+            super::super::NativeAudioPortProposal::new(cohort, request.control_token).unwrap();
+        for (native_id, is_main) in [(0, true), (19, false), (11, false)] {
+            proposal
+                .push(super::super::NativeAudioPort {
+                    native_id,
+                    channel_layout: mondrian_core::AudioChannelLayout::Stereo,
+                    is_main,
+                })
+                .unwrap();
+        }
+        let realized = names.realize(&proposal).unwrap();
+        assert_eq!(realized.len(), 1);
+        assert_eq!(realized[0].bus_key, "clap.audio-input.19");
+        assert_eq!(realized[0].name, "扩展 🙂");
+        let mut malformed = bytes.clone();
+        malformed[16 + READY_SIZE + 3] = 255;
+        assert!(read_reply(&mut malformed.as_slice(), &request).is_err());
+        assert!(read_reply(&mut &bytes[..bytes.len() - 1], &request).is_err());
         assert_eq!(decoded.buffers.configuration_capacity_bytes, 16);
         assert_eq!(
             decoded.parent_configuration_capacity_bytes,
@@ -1010,5 +1409,72 @@ mod observed_request_contracts {
         );
         assert_eq!(decode_observed_request(&bytes).unwrap(), observed);
         assert_eq!(decode_observed_request(&[0; 16]).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod note_proposal_tests {
+    use super::*;
+
+    #[test]
+    fn note_proposal_requires_exact_identity_unique_ports_and_known_delivery() {
+        let request = NativeConfigurationControlRequest {
+            expected_cohort: super::super::NativeRequestCohort {
+                request: NativeAudioReprepareRequest::ClapRestart,
+                serial: 3,
+            },
+            control_token: NonZeroU64::MIN,
+            canonical_constant_values: &[],
+            configuration_limit_bytes: 0,
+            control_buffer_grant_bytes: 0,
+        };
+        let mut proposal = super::super::NativeClapNoteInputProposal::new(
+            request.expected_cohort,
+            request.control_token,
+        )
+        .unwrap();
+        // A complete empty census is a meaningful removal, not missing data.
+        assert_eq!(
+            decode_note_proposal(&encode_note_proposal(proposal).unwrap(), &request).unwrap(),
+            proposal
+        );
+        for (native_id, native_index, completion) in [
+            (0, 1, crate::AudioNoteCompletionPolicy::NativeEnd),
+            (
+                0x8000_0017,
+                3,
+                crate::AudioNoteCompletionPolicy::SuccessfulKeyOffBlock,
+            ),
+            (4, 4, crate::AudioNoteCompletionPolicy::SuccessfulOffBlock),
+            (
+                5,
+                5,
+                crate::AudioNoteCompletionPolicy::SuccessfulUmpKeyOffBlock,
+            ),
+        ] {
+            proposal
+                .push(super::super::NativeClapNoteInput {
+                    native_id,
+                    native_index,
+                    completion,
+                    channel_input: match completion {
+                        crate::AudioNoteCompletionPolicy::SuccessfulKeyOffBlock => {
+                            crate::AudioChannelInput::Midi1
+                        }
+                        crate::AudioNoteCompletionPolicy::SuccessfulUmpKeyOffBlock => {
+                            crate::AudioChannelInput::Midi2
+                        }
+                        _ => crate::AudioChannelInput::Unsupported,
+                    },
+                })
+                .unwrap();
+        }
+        let frame = encode_note_proposal(proposal).unwrap();
+        assert_eq!(decode_note_proposal(&frame, &request).unwrap(), proposal);
+        for (offset, value) in [(0, 9), (36, 0), (40, 1), (44, 5), (72, 1)] {
+            let mut altered = frame;
+            put_u32(&mut altered, offset, value);
+            assert!(decode_note_proposal(&altered, &request).is_err());
+        }
     }
 }

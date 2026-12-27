@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERR
 pub struct NativeVideoAdapterLuid(u64);
 
 impl NativeVideoAdapterLuid {
-    pub(super) fn from_windows(value: LUID) -> Self {
+    pub(crate) fn from_windows(value: LUID) -> Self {
         Self((u64::from(value.HighPart as u32) << 32) | u64::from(value.LowPart))
     }
 

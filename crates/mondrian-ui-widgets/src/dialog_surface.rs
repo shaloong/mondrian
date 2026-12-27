@@ -77,8 +77,11 @@ impl DialogSurface {
 
     /// Compute the centered card rectangle inside the available bounds.
     pub fn card_rect(&self, bounds: Rect) -> Rect {
-        let width = bounds.width.clamp(self.min_size.width, self.preferred_size.width);
-        let height = bounds.height.clamp(self.min_size.height, self.preferred_size.height);
+        // A preferred minimum cannot make the footer inaccessible when a
+        // display change reduces the entire viewport below that minimum.
+        let width = bounds.width.max(0.0).min(self.preferred_size.width.max(self.min_size.width));
+        let height =
+            bounds.height.max(0.0).min(self.preferred_size.height.max(self.min_size.height));
         Rect::new(
             bounds.x + (bounds.width - width) * 0.5,
             bounds.y + (bounds.height - height) * 0.5,
@@ -111,10 +114,31 @@ impl DialogSurface {
         paint_popover_shadow(ctx, card, visual.card_radius);
     }
 
+    /// Separate the action row from scrolling or editable content.
+    pub fn paint_action_divider(&self, card: Rect, actions_top: f32, ctx: &mut PaintContext) {
+        let spacing = &ctx.theme.spacing;
+        let y = actions_top - spacing.md;
+        if y > card.y && y < card.y + card.height {
+            ctx.encoder.draw_line(
+                mondrian_ui_core::Point::new(card.x, y),
+                mondrian_ui_core::Point::new(card.x + card.width, y),
+                spacing.border_standard,
+                ctx.theme.colors.border,
+            );
+        }
+    }
+
     /// Paint the card fill with rounded corners on top of previously
     /// painted content (sidebar, etc).
     pub fn paint_card(&self, card: Rect, ctx: &mut PaintContext) {
         let visual = DialogSurfaceVisualTokens::from_theme(ctx.theme);
+        if self.border_width > 0.0 {
+            ctx.encoder.draw_rect(
+                card.inset(-self.border_width, -self.border_width),
+                ctx.theme.colors.border,
+                visual.card_radius + self.border_width,
+            );
+        }
         ctx.encoder.draw_rect(card, ctx.theme.colors.popover, visual.card_radius);
     }
 }
@@ -177,12 +201,12 @@ mod tests {
     }
 
     #[test]
-    fn card_rect_expands_to_minimum_when_bounds_are_smaller() {
+    fn card_rect_stays_in_view_when_bounds_are_smaller_than_minimum() {
         let surface = DialogSurface::new(Size::new(320.0, 240.0), Size::new(520.0, 390.0));
 
         let card = surface.card_rect(Rect::new(10.0, 20.0, 200.0, 100.0));
 
-        assert_eq!(card, Rect::new(-50.0, -50.0, 320.0, 240.0));
+        assert_eq!(card, Rect::new(10.0, 20.0, 200.0, 100.0));
     }
 
     #[test]
@@ -246,13 +270,13 @@ mod tests {
             )
         );
         assert_eq!(
-            recorder.commands[4],
+            recorder.commands[5],
             PaintCommand::Rect(
                 Rect::new(10.0, 20.0, 50.0, 40.0),
                 theme.colors.popover,
                 visual.card_radius,
             )
         );
-        assert_eq!(recorder.commands.len(), 5);
+        assert_eq!(recorder.commands.len(), 6);
     }
 }

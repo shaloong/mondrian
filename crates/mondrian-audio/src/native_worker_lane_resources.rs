@@ -12,6 +12,11 @@ use std::alloc::Layout;
 pub const SCOPED_NATIVE_READER_STACK_BYTES: usize = 2 * 1024 * 1024;
 /// Requested reservation for the one scoped native DSP stack.
 pub const SCOPED_NATIVE_DSP_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const NATIVE_EDITOR_RELAY_STACK_BYTES: usize = 2 * 1024 * 1024;
+const NATIVE_EDITOR_RETAINED_TITLE_BYTES: usize = mondrian_core::NATIVE_AUDIO_EDITOR_TITLE_BYTES;
+const NATIVE_EDITOR_RETAINED_BYTES: usize = NATIVE_EDITOR_RETAINED_TITLE_BYTES
+    + size_of::<crate::native_audio_editor::NativeEditorOpenReceipt>()
+    + size_of::<Option<crate::NativeAudioEditorOpenRequest>>();
 
 /// A fixed known storage owner in one scoped native main/DSP implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +25,8 @@ pub enum NativeWorkerLaneStorageKind {
     AdapterResident,
     /// Persistent scalar Note conversion element storage, separate from its header.
     AdapterNoteInput,
+    /// Adapter parameter indexing and successful-value evidence backings.
+    AdapterParameters,
     /// Main-owned command and reply acknowledgement slots.
     ReaderSlots,
     /// Main-owned job, completion and readiness slots.
@@ -107,6 +114,14 @@ pub enum NativeWorkerLaneResourceError {
     /// The checked sum of known additional requests overflowed.
     #[error("native lane known resource request overflowed")]
     ExtentOverflow,
+    /// Actual adapter parameter backings exceed their admitted aggregate ceiling.
+    #[error("native adapter parameter backing exceeds {prepared:?}: observed {observed:?}")]
+    ParameterBackingCapacityExceeded {
+        /// Aggregate prepared byte ceiling and maximum required alignment.
+        prepared: NativeHostBufferLayout,
+        /// Actual aggregate Vec capacities and required alignment.
+        observed: NativeHostBufferLayout,
+    },
     /// An actual fixed owner does not match its measured preparation layout.
     #[error("native lane {owner:?} actual layout {observed:?} differs from prepared {prepared:?}")]
     FixedOwnerChanged {
@@ -141,9 +156,11 @@ pub struct NativeWorkerLaneResourceProfile {
     owners: NativeWorkerLaneOwnedLayouts,
     control: NativeWorkerControlOverlapLayout,
     adapter_note_input_storage: NativeHostBufferLayout,
+    adapter_parameter_storage: NativeHostBufferLayout,
     processor_input_vector_bytes: usize,
     processor_input_com_payload_bytes: usize,
     processing_audio_buffer_peak_bytes: usize,
+    editor_open_relay: bool,
     known_storage_limit_bytes: usize,
     additional_session_reservation_bytes: usize,
 }
@@ -179,12 +196,50 @@ impl NativeWorkerLaneResourceProfile {
             owners,
             control,
             adapter_note_input_storage: NativeHostBufferLayout { bytes: 0, alignment: 1 },
+            adapter_parameter_storage: NativeHostBufferLayout { bytes: 0, alignment: 1 },
             processor_input_vector_bytes: 0,
             processor_input_com_payload_bytes: 0,
             processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
             known_storage_limit_bytes: bytes,
             additional_session_reservation_bytes,
         })
+    }
+
+    /// Reserve the relay and the title that stays live after Begin is acknowledged.
+    /// The ingress may then decode another payload under decoded_input.
+    pub(crate) fn with_editor_open_relay(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, NativeWorkerLaneResourceError> {
+        if enabled == self.editor_open_relay {
+            return Ok(self);
+        }
+        let reservation = NATIVE_EDITOR_RETAINED_BYTES + NATIVE_EDITOR_RELAY_STACK_BYTES;
+        let apply = |total: usize, delta| {
+            if enabled {
+                total.checked_add(delta)
+            } else {
+                total.checked_sub(delta)
+            }
+            .ok_or(NativeWorkerLaneResourceError::ExtentOverflow)
+        };
+        self.known_storage_limit_bytes =
+            apply(self.known_storage_limit_bytes, NATIVE_EDITOR_RETAINED_BYTES)?;
+        self.additional_session_reservation_bytes =
+            apply(self.additional_session_reservation_bytes, reservation)?;
+        self.editor_open_relay = enabled;
+        Ok(self)
+    }
+
+    pub(crate) const fn editor_open_relay(self) -> bool {
+        self.editor_open_relay
+    }
+
+    pub(crate) fn permits_editor_open_overlap(self, retained: NativeHostBufferLayout) -> bool {
+        self.editor_open_relay
+            && retained.alignment == 1
+            && retained.bytes <= NATIVE_EDITOR_RETAINED_TITLE_BYTES
     }
 
     /// Reserve one adapter-owned Note conversion backing. The Vec header is
@@ -231,6 +286,55 @@ impl NativeWorkerLaneResourceProfile {
                 prepared,
                 observed,
             });
+        }
+        Ok(())
+    }
+
+    /// Reserve distinct adapter parameter index/evidence Vec backings. Headers
+    /// remain part of AdapterResident; SDK input queues are charged separately.
+    /// This aggregate is a ceiling because the author can select fewer lanes.
+    pub fn with_adapter_parameter_storage(
+        mut self,
+        layout: NativeHostBufferLayout,
+    ) -> Result<Self, NativeWorkerLaneResourceError> {
+        validate_layout(NativeWorkerLaneStorageKind::AdapterParameters, layout)?;
+        let known = self
+            .known_storage_limit_bytes
+            .checked_sub(self.adapter_parameter_storage.bytes)
+            .and_then(|bytes| bytes.checked_add(layout.bytes))
+            .ok_or(NativeWorkerLaneResourceError::ExtentOverflow)?;
+        let reserved = self
+            .additional_session_reservation_bytes
+            .checked_sub(self.adapter_parameter_storage.bytes)
+            .and_then(|bytes| bytes.checked_add(layout.bytes))
+            .ok_or(NativeWorkerLaneResourceError::ExtentOverflow)?;
+        self.known_storage_limit_bytes = known;
+        self.additional_session_reservation_bytes = reserved;
+        self.adapter_parameter_storage = layout;
+        Ok(self)
+    }
+
+    /// Aggregate byte ceiling and maximum required alignment, not one allocation.
+    pub const fn adapter_parameter_storage(self) -> NativeHostBufferLayout {
+        self.adapter_parameter_storage
+    }
+
+    /// Admit actual capacities before native loading/Ready. A subset of the
+    /// writable lane inventory may require fewer bytes, never greater alignment.
+    pub fn admit_adapter_parameter_storage(
+        self,
+        observed: NativeHostBufferLayout,
+    ) -> Result<(), NativeWorkerLaneResourceError> {
+        validate_layout(NativeWorkerLaneStorageKind::AdapterParameters, observed)?;
+        let prepared = self.adapter_parameter_storage;
+        if observed.bytes > prepared.bytes || !prepared.alignment.is_multiple_of(observed.alignment)
+        {
+            return Err(
+                NativeWorkerLaneResourceError::ParameterBackingCapacityExceeded {
+                    prepared,
+                    observed,
+                },
+            );
         }
         Ok(())
     }
@@ -319,12 +423,18 @@ impl NativeWorkerLaneResourceProfile {
         self.known_storage_limit_bytes
     }
 
-    /// Combined explicit requested reservation of the reader and DSP stacks.
+    /// Combined explicit requested reservation of the native worker stacks.
     ///
     /// These are `Builder::stack_size` requests, not observed RSS, committed
     /// pages, kernel/thread bookkeeping or a portable guard-page measurement.
     pub const fn requested_stack_reservation_bytes(self) -> usize {
-        SCOPED_NATIVE_READER_STACK_BYTES + SCOPED_NATIVE_DSP_STACK_BYTES
+        SCOPED_NATIVE_READER_STACK_BYTES
+            + SCOPED_NATIVE_DSP_STACK_BYTES
+            + if self.editor_open_relay {
+                NATIVE_EDITOR_RELAY_STACK_BYTES
+            } else {
+                0
+            }
     }
 
     /// Additional requested ceiling for the existing Session scratch contract.
@@ -361,6 +471,15 @@ impl NativeWorkerLaneResourceProfile {
                 });
             }
         }
+        self.admit_control_overlap(control)
+    }
+
+    /// Per-command payloads can change while the same scoped lane is alive.
+    /// Fixed storage is checked against its concrete owners at scope entry.
+    pub(crate) fn admit_control_overlap(
+        &self,
+        control: NativeWorkerControlOverlapLayout,
+    ) -> Result<(), NativeWorkerLaneResourceError> {
         for ((kind, prepared), (_, observed)) in
             control_layouts(self.control).into_iter().zip(control_layouts(control))
         {
@@ -442,6 +561,69 @@ fn control_layouts(
 mod note_backing_tests {
     use super::*;
 
+    #[test]
+    fn parameter_backing_is_independent_replaceable_and_checks_actual_capacity() {
+        let base = profile();
+        let layout = Layout::array::<u64>(7).unwrap();
+        let backing = NativeHostBufferLayout { bytes: layout.size(), alignment: layout.align() };
+        let prepared = base.with_adapter_parameter_storage(backing).unwrap();
+        assert_eq!(prepared.adapter_parameter_storage(), backing);
+        assert_eq!(
+            prepared.known_storage_limit_bytes(),
+            base.known_storage_limit_bytes() + backing.bytes
+        );
+        assert_eq!(
+            prepared.additional_session_reservation_bytes(),
+            base.additional_session_reservation_bytes() + backing.bytes
+        );
+        assert_eq!(
+            prepared.adapter_note_input_storage(),
+            base.adapter_note_input_storage()
+        );
+        assert_eq!(
+            prepared.processor_input_storage(),
+            base.processor_input_storage()
+        );
+        assert_eq!(
+            prepared.with_adapter_parameter_storage(backing).unwrap(),
+            prepared
+        );
+        let smaller = NativeHostBufferLayout { bytes: layout.size() - layout.align(), ..backing };
+        prepared.admit_adapter_parameter_storage(smaller).unwrap();
+        prepared.admit_adapter_parameter_storage(backing).unwrap();
+        assert!(matches!(
+            prepared.admit_adapter_parameter_storage(NativeHostBufferLayout {
+                bytes: backing.bytes + 1,
+                ..backing
+            }),
+            Err(NativeWorkerLaneResourceError::ParameterBackingCapacityExceeded { .. })
+        ));
+        assert!(matches!(
+            prepared.admit_adapter_parameter_storage(NativeHostBufferLayout {
+                bytes: 0,
+                alignment: backing.alignment * 2
+            }),
+            Err(NativeWorkerLaneResourceError::ParameterBackingCapacityExceeded { .. })
+        ));
+        assert!(prepared
+            .with_adapter_parameter_storage(NativeHostBufferLayout { bytes: 0, alignment: 0 })
+            .is_err());
+        let removed = prepared
+            .with_adapter_parameter_storage(base.adapter_parameter_storage())
+            .unwrap();
+        assert_eq!(removed, base);
+        let full = base
+            .with_processor_input_storage(
+                usize::MAX - base.additional_session_reservation_bytes(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            full.with_adapter_parameter_storage(backing),
+            Err(NativeWorkerLaneResourceError::ExtentOverflow)
+        );
+    }
+
     fn profile() -> NativeWorkerLaneResourceProfile {
         let zero = NativeHostBufferLayout { bytes: 0, alignment: 1 };
         NativeWorkerLaneResourceProfile::scoped_main_dsp(
@@ -462,6 +644,85 @@ mod note_backing_tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn command_admission_checks_each_payload_without_reobserving_fixed_owners() {
+        use NativeWorkerLaneStorageKind::{DecodedInput, ReplyStorage, StagedSeed};
+        let fixed = profile().owning_layouts();
+        let limit = NativeHostBufferLayout { bytes: 64, alignment: 8 };
+        let control = NativeWorkerControlOverlapLayout {
+            decoded_input: limit,
+            reply_storage: limit,
+            staged_seed: limit,
+        };
+        let profile = NativeWorkerLaneResourceProfile::scoped_main_dsp(fixed, control).unwrap();
+        profile.admit_control_overlap(control).unwrap();
+        for owner in [DecodedInput, ReplyStorage, StagedSeed] {
+            for observed in [
+                NativeHostBufferLayout { bytes: limit.bytes + 1, ..limit },
+                NativeHostBufferLayout { alignment: limit.alignment * 2, ..limit },
+            ] {
+                let mut actual = control;
+                match owner {
+                    DecodedInput => actual.decoded_input = observed,
+                    ReplyStorage => actual.reply_storage = observed,
+                    StagedSeed => actual.staged_seed = observed,
+                    _ => unreachable!(),
+                }
+                let expected = Err(NativeWorkerLaneResourceError::ControlCapacityExceeded {
+                    owner,
+                    prepared: limit,
+                    observed,
+                });
+                assert_eq!(profile.admit_control_overlap(actual), expected);
+                assert_eq!(profile.admit_observed_lane_owners(fixed, actual), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn editor_relay_charges_retained_title_separately_from_decoded_input_and_stack() {
+        let base = profile();
+        let relay = base.with_editor_open_relay(true).unwrap();
+        let title = NativeHostBufferLayout {
+            bytes: NATIVE_EDITOR_RETAINED_TITLE_BYTES,
+            alignment: 1,
+        };
+        assert!(!base.permits_editor_open_overlap(title));
+        assert!(relay.permits_editor_open_overlap(title));
+        assert!(!relay.permits_editor_open_overlap(NativeHostBufferLayout {
+            bytes: title.bytes + 1,
+            ..title
+        }));
+        assert!(
+            !relay.permits_editor_open_overlap(NativeHostBufferLayout { alignment: 8, ..title })
+        );
+        assert_eq!(base.control_overlap(), relay.control_overlap());
+        assert_eq!(
+            relay.known_storage_limit_bytes() - base.known_storage_limit_bytes(),
+            NATIVE_EDITOR_RETAINED_BYTES
+        );
+        assert_eq!(
+            relay.requested_stack_reservation_bytes() - base.requested_stack_reservation_bytes(),
+            NATIVE_EDITOR_RELAY_STACK_BYTES,
+        );
+        assert_eq!(
+            relay.additional_session_reservation_bytes()
+                - base.additional_session_reservation_bytes(),
+            NATIVE_EDITOR_RETAINED_BYTES + NATIVE_EDITOR_RELAY_STACK_BYTES,
+        );
+        assert_eq!(relay.with_editor_open_relay(true).unwrap(), relay);
+        assert_eq!(relay.with_editor_open_relay(false).unwrap(), base);
+        let saturated = base
+            .with_processing_audio_buffer_peak_bytes(
+                usize::MAX - base.additional_session_reservation_bytes(),
+            )
+            .unwrap();
+        assert!(matches!(
+            saturated.with_editor_open_relay(true),
+            Err(NativeWorkerLaneResourceError::ExtentOverflow)
+        ));
     }
 
     #[test]

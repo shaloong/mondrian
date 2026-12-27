@@ -28,11 +28,12 @@ fn clamp_output_channels(reported: i32) -> usize {
 /// Native load preparation policy, independent of processing resource limits.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PluginLoadPreparation {
-    /// Preserve the legacy eager default activation, arrangement echo and setup.
+    /// Discover editor capability and eagerly prepare the default processing configuration.
     #[default]
     Eager,
-    /// Initialize/connect the same native owner, then prepare only through an
-    /// explicit state/mode/reconfigure/start operation using its current shape.
+    /// Initialize and connect the native owner without preparing its default buses.
+    /// State may be restored before the first arrangement, mode, reconfigure or start operation.
+    /// Editor capability is queried explicitly after loading.
     Deferred,
 }
 
@@ -455,8 +456,6 @@ impl Vst3Host {
             self.config.time_sig_numerator,
             self.config.time_sig_denominator,
             output_channels,
-            self.helper_path.clone(),
-            self.response_timeout,
             self.auto_recover_plugins,
             self.auto_recover_max_retries,
         );
@@ -545,7 +544,7 @@ impl Vst3HostBuilder {
     }
 
     /// Select eager legacy preparation or explicit deferred native preparation.
-    /// Deferred loading performs no default bus ACK, arrangement echo or setup.
+    /// Deferred loading performs no editor probe, default bus ACK, arrangement echo or setup.
     pub fn load_preparation(mut self, preparation: PluginLoadPreparation) -> Self {
         self.load_preparation = preparation;
         self

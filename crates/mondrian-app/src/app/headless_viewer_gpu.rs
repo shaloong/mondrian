@@ -923,13 +923,13 @@ impl HeadlessViewerGpuAdapter {
                         | native_import_timing_features,
                     ..wgpu::DeviceDescriptor::default()
                 };
-                let (device, queue) = pollster::block_on(
-                    mondrian_renderer::request_device_with_native_video_support(
-                        &adapter,
-                        &descriptor,
-                    ),
-                )
+                let context = pollster::block_on(mondrian_renderer::GpuContext::open_on(
+                    &adapter,
+                    &descriptor,
+                ))
                 .map_err(|error| HeadlessViewerGpuError::Device(error.to_string()))?;
+                let device = (*context.device).clone();
+                let queue = (*context.queue).clone();
                 let device_local_memory_bytes =
                     mondrian_renderer::query_gpu_device_memory_capacity(&device)
                         .map(mondrian_renderer::GpuDeviceMemoryCapacity::device_local_bytes);
@@ -967,10 +967,8 @@ impl HeadlessViewerGpuAdapter {
                     )
                 });
                 startup.as_mut().expect("created progress guard").install_runtime(
-                    ViewerGpuExecutionRuntime::new_with_native_import_gpu_timing_policy(
-                        &adapter, &device, &queue, policy,
-                    )
-                    .map_err(HeadlessViewerGpuError::from)?,
+                    ViewerGpuExecutionRuntime::new_on_context(&context, policy)
+                        .map_err(HeadlessViewerGpuError::from)?,
                 );
                 observe_stage(HeadlessGpuStartupStage::RendererCreated)?;
                 Ok(Self {
@@ -1204,6 +1202,10 @@ impl HeadlessViewerGpuAdapter {
         self.runtime.install_cpu_yuv_upload_waker(move || waker());
     }
 
+    pub(crate) fn effect_frontier_device(&self) -> Option<mondrian_renderer::NativeEffectFrontier> {
+        self.runtime.effect_frontier_device()
+    }
+
     /// Native import support exposed to the preview scheduling Adapter.
     pub(crate) fn native_import_support(&self) -> GpuNativeDecodedFrameImportSupport {
         self.runtime.native_import_support()
@@ -1394,6 +1396,7 @@ impl HeadlessViewerGpuAdapter {
                 false,
             ),
             display_calibration: None,
+            presentation_backdrop: None,
             program_scopes: None,
             signal_monitoring: None,
         };
@@ -1495,7 +1498,18 @@ impl HeadlessViewerGpuAdapter {
             return Err(HeadlessViewerGpuError::DeviceGenerationTerminal(terminal));
         }
         progress_permit.arm_native_completion_wake(&self.queue);
-        let submission = self.queue.submit(std::iter::once(encoder.finish()));
+        let submission = match record.submit_commands(&self.queue, encoder.finish()) {
+            Ok(submission) => submission,
+            Err(error) => {
+                if let (Some(ring), Some(token)) = (&mut self.timestamp_ring, timestamp_token) {
+                    let _ = ring.abandon_frame(token);
+                }
+                drop(presentation_lease);
+                drop(record);
+                self.runtime.clear_frame_resources();
+                return Err(HeadlessViewerGpuError::Submit(error));
+            }
+        };
         let heterogeneous_submission = record.assert_adapter_submission(submission.clone());
         let native_import_gpu_timing_receipt = native_import_gpu_timing_receipt
             .map(|receipt| self.native_import_gpu_timing.bind_receipt(receipt));
@@ -2035,6 +2049,14 @@ impl HeadlessViewerGpuAdapter {
         self.submission_lifecycle.is_at_capacity()
     }
 
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub(crate) fn destroy_device_for_test(&self) {
+        self.device.destroy();
+    }
+
     /// Typed terminal state of this concrete device generation.
     pub(crate) fn device_generation_terminal(&self) -> Option<ViewerGpuDeviceGenerationTerminal> {
         self.device_progress.generation_terminal()
@@ -2393,6 +2415,8 @@ pub(crate) enum HeadlessViewerGpuError {
     Backpressure(String),
     #[error("headless Viewer GPU recording failed: {0}")]
     Record(String),
+    #[error("headless Viewer GPU submission failed: {0}")]
+    Submit(#[source] ViewerGpuExecutionError),
     #[error(transparent)]
     NativeImportRetirement(#[from] GpuNativeDecodedFrameImportError),
     #[error("headless Viewer GPU execution exceeded its caller's monotonic deadline")]

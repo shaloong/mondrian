@@ -22,6 +22,43 @@ pub enum NativeOutputError {
     StoragePoisoned,
     /// The output owner's active extent is inconsistent with its retained pool.
     InvalidOwner,
+    /// A native event's offset cannot be represented in the caller's block.
+    EventOffsetOverflow,
+    /// A native event lies outside the process call that produced it.
+    EventOffsetOutOfBlock {
+        /// The offset written by the native processor, relative to this chunk.
+        offset: i32,
+        /// Audio frames in this native call, or zero for a parameter flush.
+        frames: usize,
+    },
+    /// A native event names a bus outside the active output topology.
+    EventBusNotActive {
+        /// The output bus ordinal written by the native processor.
+        bus_index: i32,
+    },
+    /// An exact block sink cannot retain all of the native output events.
+    EventCapacity,
+    /// The native processor attempted an event that the output list rejected.
+    EventRejected,
+    /// Native parameter output exceeded the admitted lane or point arena.
+    ParameterCapacity,
+    /// Native parameter output contained an invalid ID, value or sample offset.
+    ParameterRejected,
+}
+
+/// Allocation-free parameter input and controller-coherence refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeParameterError {
+    /// A normalized value is nonfinite or outside the native zero-to-one range.
+    InvalidValue,
+    /// An offset precedes the pending processor block.
+    InvalidSampleOffset,
+    /// The original bounded DSP parameter input is full.
+    InputCapacity,
+    /// The original controller mirror cannot retain another accepted value.
+    ControllerCapacity,
+    /// Accepted controller mirrors still precede a coherent observation.
+    ControllerPending,
 }
 
 /// Fixed, allocation-free refusals for the bounded native event API.
@@ -125,6 +162,13 @@ pub enum MusicalTimeError {
     /// Compatibility refusal retained from the initial pure-audio anchored API.
     /// Explicit checked Note batches now project PPQ; legacy event ingress does not.
     EventInputUnsupported,
+    /// An interior change requires the host to supply an initial reference.
+    MissingInitialReference,
+    /// The indexed change is outside the block interior or out of order.
+    InvalidChangeOffset {
+        /// Position in the supplied change list.
+        index: usize,
+    },
 }
 
 /// Allocation-free refusals for the opt-in host processing-buffer family.
@@ -146,7 +190,9 @@ pub enum ProcessingResourceError {
     AllocationFailed,
     /// Actual retained capacity exceeded the qualified exact request.
     AllocationExtent,
-    /// The standalone SDK isolation wire does not carry this policy.
+    /// The grant cannot cover the incoming audio buffers during replacement.
+    ReplacementGrant,
+    /// The backend or instance has no bounded processing-buffer policy.
     UnsupportedBackend,
 }
 
@@ -261,6 +307,10 @@ pub enum Error {
     /// An uncollected native output owner cannot be silently overwritten.
     #[error("native output operation failed: {0:?}")]
     NativeOutput(NativeOutputError),
+
+    /// A normalized parameter could not be admitted to its existing owners.
+    #[error("native parameter input failed: {0:?}")]
+    NativeParameter(NativeParameterError),
 
     /// Other errors
     #[error("{0}")]

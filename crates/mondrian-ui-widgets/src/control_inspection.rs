@@ -8,6 +8,10 @@ pub(crate) struct ControlInspectionIdentity {
 }
 
 impl ControlInspectionIdentity {
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
     pub(crate) fn set_key(&mut self, key: Option<String>) {
         self.key = key.filter(|key| !key.is_empty());
     }

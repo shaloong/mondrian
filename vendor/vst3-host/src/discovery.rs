@@ -1,4 +1,5 @@
 //! VST3 plugin discovery functionality
+use crate::internal::sdk_enum_i32;
 
 use crate::{error::Result, plugin::PluginInfo};
 use serde::{Deserialize, Serialize};
@@ -85,12 +86,12 @@ pub struct PluginSnapshot {
     pub path: PathBuf,
 }
 
-/// A `moduleinfo.json` class-id migration from one or more retired ids to a current id.
+/// A `moduleinfo.json` declaration of ids compatible with a current class.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClassCompatibility {
     /// Current replacement class id.
     pub new_class_id: String,
-    /// Retired class ids replaced by [`Self::new_class_id`].
+    /// Compatible previous ids; an unchanged class may include [`Self::new_class_id`].
     pub old_class_ids: Vec<String>,
 }
 
@@ -107,7 +108,7 @@ pub struct ModuleInfo {
     pub factory: ModuleFactoryInfo,
     /// Classes declared by the module.
     pub classes: Vec<ModuleClassInfo>,
-    /// Replacement mappings for retired class ids.
+    /// Plugin-declared compatibility mappings, including identity declarations.
     pub compatibility: Vec<ClassCompatibility>,
 }
 
@@ -128,7 +129,7 @@ impl ModuleInfo {
         })
     }
 
-    /// Return the retired class ids replaced by `current_class_id`.
+    /// Return the compatible class ids, possibly including `current_class_id` itself.
     pub fn replaced_class_ids(&self, current_class_id: &str) -> &[String] {
         self.compatibility
             .iter()
@@ -163,31 +164,15 @@ pub fn get_plugin_compatibility(path: &Path) -> Result<Vec<ClassCompatibility>> 
         return Ok(module_info.compatibility);
     }
 
-    use vst3::{ComPtr, Steinberg::Vst::IHostApplication, Steinberg::*};
+    use vst3::{ComPtr, Steinberg::*};
     unsafe {
-        // Declared first so it outlives the module and factory — see `get_plugin_info` for
-        // why `setHostContext` makes this ordering load-bearing.
-        let host_app = crate::internal::com_implementations::create_host_application();
-        let host_ctx = host_app.to_com_ptr::<IHostApplication>();
-        let context = host_ctx
-            .as_ref()
-            .map(|pointer| pointer.as_ptr() as *mut FUnknown)
-            .unwrap_or(ptr::null_mut());
-
+        // The loader binds stable factory services before any class query.
         let module = crate::internal::module_loader::load_module(path)?;
         let factory_ptr = module.get_factory()?;
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!(
-                    "IPluginFactory3::setHostContext failed during compatibility discovery: \
-                     {result:#x}"
-                );
-            }
-        }
+
         crate::internal::module_info::read_factory_compatibility(&factory)
     }
 }
@@ -401,11 +386,8 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
     use vst3::{ComPtr, Interface, Steinberg::Vst::*, Steinberg::*};
 
     unsafe {
-        // Declared before the module and factory so it drops *after* them: locals drop in
-        // reverse declaration order, and `IPluginFactory3::setHostContext` stores this pointer
-        // in a module-global without an addRef (the SDK's `CPluginFactory` keeps it in
-        // `gPluginContext`). Releasing the host application before the module unloads would
-        // leave that global dangling for the rest of the plugin's teardown.
+        // This per-scan instance context outlives native class teardown and
+        // stays separate from the loader-owned stable factory context.
         let host_app = crate::internal::com_implementations::create_host_application();
         let host_ctx = host_app.to_com_ptr::<IHostApplication>();
         let context = host_ctx
@@ -422,12 +404,6 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!("IPluginFactory3::setHostContext failed during discovery: {result:#x}");
-            }
-        }
 
         // Get factory info
         let mut factory_info: PFactoryInfo = std::mem::zeroed();
@@ -510,12 +486,18 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
                         component.initialize(context);
 
                         // Get bus counts
-                        audio_inputs = component.getBusCount(kAudio as i32, kInput as i32) as u32;
-                        audio_outputs = component.getBusCount(kAudio as i32, kOutput as i32) as u32;
+                        audio_inputs = component
+                            .getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kInput))
+                            as u32;
+                        audio_outputs = component
+                            .getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kOutput))
+                            as u32;
 
                         // MIDI capability from event bus presence.
-                        has_midi_input = component.getBusCount(kEvent as i32, kInput as i32) > 0;
-                        has_midi_output = component.getBusCount(kEvent as i32, kOutput as i32) > 0;
+                        has_midi_input =
+                            component.getBusCount(sdk_enum_i32(kEvent), sdk_enum_i32(kInput)) > 0;
+                        has_midi_output =
+                            component.getBusCount(sdk_enum_i32(kEvent), sdk_enum_i32(kOutput)) > 0;
 
                         // GUI detection (lightweight). A plugin has an editor when it provides
                         // an edit controller — either the component itself implements
@@ -589,8 +571,7 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
     let info = get_plugin_info(path)?;
 
     unsafe {
-        // Declared first so it outlives the module and factory — see `get_plugin_info` for
-        // why `setHostContext` makes this ordering load-bearing.
+        // Keep per-scan instance services alive through native module teardown.
         let host_app = crate::internal::com_implementations::create_host_application();
         let host_ctx = host_app.to_com_ptr::<IHostApplication>();
         let context = host_ctx
@@ -603,15 +584,7 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
         let factory = ComPtr::<IPluginFactory>::from_raw(factory_ptr).ok_or_else(|| {
             crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
         })?;
-        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
-            let result = factory3.setHostContext(context);
-            if result != kResultOk && result != kResultTrue {
-                log::warn!(
-                    "IPluginFactory3::setHostContext failed during detailed discovery: \
-                     {result:#x}"
-                );
-            }
-        }
+
         let compatibility = match module_info.as_ref() {
             Some(module_info) => module_info.compatibility.clone(),
             None => crate::internal::module_info::read_factory_compatibility(&factory)?,
@@ -701,10 +674,10 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
                         out
                     };
 
-                    buses.audio_inputs = collect(kAudio as i32, kInput as i32);
-                    buses.audio_outputs = collect(kAudio as i32, kOutput as i32);
-                    buses.event_inputs = collect(kEvent as i32, kInput as i32);
-                    buses.event_outputs = collect(kEvent as i32, kOutput as i32);
+                    buses.audio_inputs = collect(sdk_enum_i32(kAudio), sdk_enum_i32(kInput));
+                    buses.audio_outputs = collect(sdk_enum_i32(kAudio), sdk_enum_i32(kOutput));
+                    buses.event_inputs = collect(sdk_enum_i32(kEvent), sdk_enum_i32(kInput));
+                    buses.event_outputs = collect(sdk_enum_i32(kEvent), sdk_enum_i32(kOutput));
 
                     component.terminate();
                 }
@@ -1081,38 +1054,17 @@ pub fn discover_plugins_safe(paths: &[PathBuf], timeout: Duration) -> SafeDiscov
     report
 }
 
+/// Resolve a macOS VST3 bundle or its declared binary without loading the module.
+#[cfg(target_os = "macos")]
+pub fn get_vst3_binary_path(path: &Path) -> Result<PathBuf> {
+    crate::internal::module_loader::macos::resolve_bundle(path).map(|(_, executable)| executable)
+}
+
 /// Platform-specific VST3 binary path resolution
+#[cfg(not(target_os = "macos"))]
 pub fn get_vst3_binary_path(bundle_path: &Path) -> Result<PathBuf> {
-    // If it's already pointing to the binary, use it
     if bundle_path.is_file() {
         return Ok(bundle_path.to_path_buf());
-    }
-
-    // Platform-specific VST3 bundle handling
-    #[cfg(target_os = "macos")]
-    {
-        // macOS: .vst3 bundle structure
-        if bundle_path.extension() == Some(std::ffi::OsStr::new("vst3")) {
-            let contents_path = bundle_path.join("Contents").join("MacOS");
-            if let Ok(entries) = std::fs::read_dir(&contents_path) {
-                for entry in entries.flatten() {
-                    let file_path = entry.path();
-                    if file_path.is_file() {
-                        if let Some(name) = file_path.file_name() {
-                            if let Some(name_str) = name.to_str() {
-                                // Skip hidden files and common non-binary files
-                                if !name_str.starts_with('.')
-                                    && !name_str.ends_with(".plist")
-                                    && !name_str.ends_with(".txt")
-                                {
-                                    return Ok(file_path);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[cfg(target_os = "windows")]

@@ -10,7 +10,6 @@ use std::ffi::{c_char, c_int, c_uint, c_void, OsStr};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) mod child_supervision;
@@ -19,6 +18,13 @@ use child_supervision::{wait_for_child, ChildWaitError};
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple_sha256;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use apple_sha256::ResidentSha256;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use sha2::Sha256 as ResidentSha256;
 
 /// Hidden product executable mode for native OpenFX binary inspection.
 pub const OPENFX_DISCOVERY_WORKER_ARGUMENT: &str = "--internal-openfx-discovery-v1";
@@ -31,7 +37,7 @@ const MAX_IDENTIFIER_BYTES: usize = 256;
 const IMAGE_EFFECT_API: &str = "OfxImageEffectPluginAPI";
 
 /// One exact image-effect plugin header exported from an installed OFX binary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenFxPluginDescriptor {
     /// Globally unique plugin identifier supplied by the native binary.
@@ -49,8 +55,8 @@ pub struct OpenFxPluginDescriptor {
 pub struct OpenFxBinaryInspection {
     /// Canonical native binary selected for inspection.
     pub binary_path: PathBuf,
-    /// Complete SHA-256 of that binary at the parent-side validation boundary.
-    pub binary_sha256: String,
+    binary_sha256: String,
+    binary_content: VerifiedBinaryContent,
     /// Image-effect API v1 descriptors; no render contract is implied.
     pub plugins: Vec<OpenFxPluginDescriptor>,
 }
@@ -65,6 +71,29 @@ impl OpenFxPluginDescriptor {
 }
 
 impl OpenFxBinaryInspection {
+    /// SHA-256 identity established at discovery and used by project bindings.
+    pub fn binary_sha256(&self) -> &str {
+        &self.binary_sha256
+    }
+
+    pub(crate) fn binary_content(&self) -> VerifiedBinaryContent {
+        self.binary_content
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metadata_fixture(
+        binary_path: PathBuf,
+        binary_sha256: String,
+        plugins: Vec<OpenFxPluginDescriptor>,
+    ) -> Self {
+        Self {
+            binary_path,
+            binary_sha256,
+            binary_content: VerifiedBinaryContent::empty_fixture(),
+            plugins,
+        }
+    }
+
     /// Identifier-only callers must never silently choose a major/minor version.
     pub(crate) fn unique_plugin(
         &self,
@@ -158,7 +187,7 @@ pub fn inspect_openfx_binary_with_checkpoint(
         return Err(invalid("OpenFX binary path must be absolute"));
     }
     let binary_path = resolve_openfx_binary(binary_path)?;
-    let before = sha256_file_with_checkpoint(&binary_path, checkpoint)?;
+    let (before, binary_content) = VerifiedBinaryContent::read(&binary_path, checkpoint)?;
     let directory = tempfile::tempdir()
         .map_err(|error| unavailable(format!("discovery staging failed: {error}")))?;
     let request_path = directory.path().join("request.json");
@@ -174,13 +203,10 @@ pub fn inspect_openfx_binary_with_checkpoint(
     fs::write(&request_path, request)
         .map_err(|error| unavailable(format!("request write failed: {error}")))?;
     checkpoint()?;
-    let mut child = Command::new(helper_executable)
+    let mut child = child_supervision::worker_command(helper_executable)
         .arg(OPENFX_DISCOVERY_WORKER_ARGUMENT)
         .env(REQUEST_ENV, &request_path)
         .env(RESPONSE_ENV, &response_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| unavailable(format!("worker start failed: {error}")))?;
     let deadline = Instant::now() + DEADLINE;
@@ -234,24 +260,39 @@ pub fn inspect_openfx_binary_with_checkpoint(
             .then(left.version_minor.cmp(&right.version_minor))
     });
     checkpoint()?;
-    Ok(OpenFxBinaryInspection { binary_path, binary_sha256: before, plugins })
+    Ok(OpenFxBinaryInspection {
+        binary_path,
+        binary_sha256: before,
+        binary_content,
+        plugins,
+    })
+}
+
+fn canonical_selection(selection: &Path) -> Result<PathBuf, OpenFxDiscoveryError> {
+    fs::canonicalize(selection)
+        .map_err(|error| unavailable(format!("binary path cannot be resolved: {error}")))
 }
 
 pub(crate) fn resolve_openfx_binary(selection: &Path) -> Result<PathBuf, OpenFxDiscoveryError> {
-    let selection = fs::canonicalize(selection)
-        .map_err(|error| unavailable(format!("binary path cannot be resolved: {error}")))?;
+    let selection = canonical_selection(selection)?;
     if selection.is_file() {
         return Ok(selection);
     }
-    if !selection.is_dir()
-        || !selection
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ofx.bundle"))
+    resolve_canonical_bundle(&selection)
+}
+
+/// Native actions receive a bundle root even when discovery started from a file.
+pub(crate) fn resolve_openfx_bundle(bundle: &Path) -> Result<PathBuf, OpenFxDiscoveryError> {
+    resolve_canonical_bundle(&canonical_selection(bundle)?)
+}
+
+fn resolve_canonical_bundle(selection: &Path) -> Result<PathBuf, OpenFxDiscoveryError> {
+    if !selection
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ofx.bundle"))
     {
-        return Err(invalid(
-            "OpenFX selection must be a binary or .ofx.bundle directory",
-        ));
+        return Err(invalid("OpenFX requires a .ofx.bundle directory"));
     }
     let architecture = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => "Win64",
@@ -261,6 +302,7 @@ pub(crate) fn resolve_openfx_binary(selection: &Path) -> Result<PathBuf, OpenFxD
         ("macos", _) => "MacOS",
         _ => return Err(invalid("OpenFX bundle architecture is unsupported")),
     };
+    // Opening the native directory also verifies the root is a directory.
     let native_dir = selection.join("Contents").join(architecture);
     let mut binary = None;
     for entry in fs::read_dir(&native_dir)
@@ -289,7 +331,7 @@ pub(crate) fn resolve_openfx_binary(selection: &Path) -> Result<PathBuf, OpenFxD
     let binary = fs::canonicalize(binary).map_err(|error| {
         unavailable(format!("OpenFX bundle binary cannot be resolved: {error}"))
     })?;
-    if !binary.starts_with(&selection) || !binary.is_file() {
+    if !binary.starts_with(selection) || !binary.is_file() {
         return Err(invalid(
             "OpenFX bundle binary escapes the selected directory",
         ));
@@ -516,10 +558,255 @@ pub(crate) fn sha256_file_with_checkpoint<E: From<OpenFxDiscoveryError>>(
     path: &Path,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<String, E> {
-    checkpoint()?;
-    let mut file = File::open(path)
-        .map_err(|error| unavailable(format!("OpenFX binary cannot be read: {error}")))?;
     let mut digest = Sha256::new();
+    read_binary_chunks(path, checkpoint, |bytes| digest.update(bytes))?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+/// Runtime content digest of the exact bytes identified by discovery's SHA-256.
+/// When deriving a second digest, both cover the same chunks of one open file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "algorithm",
+    content = "digest",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum VerifiedBinaryContent {
+    Sha256([u8; 32]),
+    Blake3([u8; 32]),
+}
+
+/// One admission read. A suspended startup keeps its original open file and
+/// the digest of every completed chunk. This state never caches a path match.
+pub(crate) struct BinaryContentRead {
+    file: File,
+    digest: BinaryContentDigest,
+    bytes_read: u64,
+}
+
+enum BinaryContentDigest {
+    Sha256(ResidentSha256),
+    Blake3(Box<blake3::Hasher>),
+}
+
+impl BinaryContentRead {
+    pub(crate) fn start(
+        path: &Path,
+        expected: VerifiedBinaryContent,
+    ) -> Result<Self, OpenFxDiscoveryError> {
+        Self::from_file(open_binary(path)?, expected)
+    }
+
+    pub(crate) fn from_file(
+        file: File,
+        expected: VerifiedBinaryContent,
+    ) -> Result<Self, OpenFxDiscoveryError> {
+        let digest = match expected {
+            VerifiedBinaryContent::Sha256(_) => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let digest = ResidentSha256::new()
+                    .ok_or_else(|| unavailable("OpenFX SHA-256 context allocation failed"))?;
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let digest = ResidentSha256::new();
+                BinaryContentDigest::Sha256(digest)
+            }
+            VerifiedBinaryContent::Blake3(_) => BinaryContentDigest::Blake3(Box::default()),
+        };
+        Ok(Self { file, digest, bytes_read: 0 })
+    }
+
+    pub(crate) fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn into_file(self) -> File {
+        self.file
+    }
+
+    pub(crate) fn complete<E: From<OpenFxDiscoveryError>>(
+        &mut self,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<VerifiedBinaryContent, E> {
+        self.complete_observing(checkpoint, |_| {})
+    }
+
+    fn complete_observing<E: From<OpenFxDiscoveryError>>(
+        &mut self,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+        mut observe: impl FnMut(&[u8]),
+    ) -> Result<VerifiedBinaryContent, E> {
+        scan_binary_chunks(&mut self.file, checkpoint, |bytes| {
+            self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
+            match &mut self.digest {
+                BinaryContentDigest::Sha256(digest) => digest.update(bytes),
+                BinaryContentDigest::Blake3(digest) => {
+                    digest.update(bytes);
+                }
+            }
+            observe(bytes);
+        })?;
+        Ok(match &self.digest {
+            BinaryContentDigest::Sha256(digest) => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let bytes = digest.digest();
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let bytes = digest.clone().finalize().into();
+                VerifiedBinaryContent::Sha256(bytes)
+            }
+            BinaryContentDigest::Blake3(digest) => {
+                VerifiedBinaryContent::Blake3(*digest.finalize().as_bytes())
+            }
+        })
+    }
+}
+
+/// The bank reserves the full length before offering this slot. Build it only
+/// from the very chunks whose digest matched. Each later check still opens
+/// the selected path anew and reads it through EOF, including on rebinding.
+#[derive(Debug)]
+pub(crate) struct BinaryReference {
+    expected: VerifiedBinaryContent,
+    len: usize,
+    bytes: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl BinaryReference {
+    #[cfg(test)]
+    pub(crate) fn is_populated(&self) -> bool {
+        self.bytes.get().is_some()
+    }
+
+    pub(crate) fn new(expected: VerifiedBinaryContent, len: usize) -> Self {
+        Self { expected, len, bytes: Default::default() }
+    }
+
+    pub(crate) fn matches<E: From<OpenFxDiscoveryError>>(
+        &self,
+        expected: VerifiedBinaryContent,
+        path: &Path,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.expected != expected {
+            return expected.matches_with_checkpoint(path, checkpoint);
+        }
+        if let Some(reference) = self.bytes.get() {
+            let mut remaining = Some(reference.as_slice());
+            read_binary_chunks(path, checkpoint, |chunk| {
+                remaining = remaining.and_then(|tail| tail.strip_prefix(chunk));
+            })?;
+            return Ok(remaining == Some(&[]));
+        }
+        checkpoint()?;
+        let mut reader = BinaryContentRead::start(path, expected)?;
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(self.len).is_err() || copy.capacity() != self.len {
+            return Ok(reader.complete(checkpoint)? == expected);
+        }
+        let digest = reader.complete_observing(checkpoint, |chunk| {
+            if chunk.len() <= self.len - copy.len() {
+                copy.extend_from_slice(chunk);
+            }
+        })?;
+        if digest == expected && reader.bytes_read() == self.len as u64 {
+            let _ = self.bytes.set(copy);
+        }
+        Ok(digest == expected)
+    }
+}
+
+impl VerifiedBinaryContent {
+    #[cfg(test)]
+    pub(crate) fn empty_fixture() -> Self {
+        Self::Blake3(*blake3::hash(&[]).as_bytes())
+    }
+
+    fn read<E: From<OpenFxDiscoveryError>>(
+        path: &Path,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(String, Self), E> {
+        let mut sha256 = Sha256::new();
+        let mut blake3 = (!prefer_apple_hardware_sha256()).then(blake3::Hasher::new);
+        read_binary_chunks(path, checkpoint, |bytes| {
+            sha256.update(bytes);
+            if let Some(digest) = &mut blake3 {
+                digest.update(bytes);
+            }
+        })?;
+        let sha256 = sha256.finalize();
+        let identity = format!("{sha256:x}");
+        let content = match blake3 {
+            Some(digest) => Self::Blake3(*digest.finalize().as_bytes()),
+            None => Self::Sha256(sha256.into()),
+        };
+        Ok((identity, content))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matches(&self, path: &Path) -> Result<bool, OpenFxDiscoveryError> {
+        self.matches_with_checkpoint(path, &mut || Ok(()))
+    }
+
+    pub(crate) fn matches_with_checkpoint<E: From<OpenFxDiscoveryError>>(
+        &self,
+        path: &Path,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        checkpoint()?;
+        Ok(BinaryContentRead::start(path, *self)?.complete(checkpoint)? == *self)
+    }
+}
+
+// On Apple Silicon, retain the catalog's SHA-256 as the resident identity.
+// Both the discovery and resident digest implementations use hardware SHA-2.
+fn prefer_apple_hardware_sha256() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        std::arch::is_aarch64_feature_detected!("sha2")
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+fn read_binary_chunks<E: From<OpenFxDiscoveryError>>(
+    path: &Path,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+    update: impl FnMut(&[u8]),
+) -> Result<(), E> {
+    checkpoint()?;
+    scan_binary_chunks(&mut open_binary(path)?, checkpoint, update)
+}
+
+pub(crate) fn open_binary(path: &Path) -> Result<File, OpenFxDiscoveryError> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path may have changed since selection. Open without waiting for
+        // a stream peer, then validate the actual object behind the handle.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .read(true)
+        .open(path)
+        .map_err(|error| unavailable(format!("OpenFX binary cannot be read: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| unavailable(format!("OpenFX binary type cannot be read: {error}")))?;
+    if !metadata.is_file() {
+        return Err(invalid("OpenFX binary must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn scan_binary_chunks<E: From<OpenFxDiscoveryError>>(
+    file: &mut File,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+    mut update: impl FnMut(&[u8]),
+) -> Result<(), E> {
     let mut buffer = [0u8; 64 * 1024];
     loop {
         checkpoint()?;
@@ -529,9 +816,9 @@ pub(crate) fn sha256_file_with_checkpoint<E: From<OpenFxDiscoveryError>>(
         if count == 0 {
             break;
         }
-        digest.update(&buffer[..count]);
+        update(&buffer[..count]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(())
 }
 
 pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, OpenFxDiscoveryError> {
@@ -559,6 +846,21 @@ fn unavailable(reason: impl Into<String>) -> OpenFxDiscoveryError {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_native_directory(bundle: &Path) -> Option<PathBuf> {
+    let architecture = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "Win64",
+        ("windows", "x86") => "Win32",
+        ("linux", "x86_64") => "Linux-x86-64",
+        ("linux", "x86") => "Linux-x86",
+        ("macos", _) => "MacOS",
+        _ => return None,
+    };
+    let native = bundle.join("Contents").join(architecture);
+    fs::create_dir_all(&native).expect("native directory");
+    Some(native)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -570,11 +872,11 @@ mod tests {
             version_major: major,
             version_minor: minor,
         };
-        let mut inspection = OpenFxBinaryInspection {
-            binary_path: PathBuf::from("must-not-load.ofx"),
-            binary_sha256: "a".repeat(64),
-            plugins: vec![plugin(2, 0), plugin(3, 0), plugin(1, 0)],
-        };
+        let mut inspection = OpenFxBinaryInspection::metadata_fixture(
+            PathBuf::from("must-not-load.ofx"),
+            "a".repeat(64),
+            vec![plugin(2, 0), plugin(3, 0), plugin(1, 0)],
+        );
         assert!(inspection.unique_plugin("test.versioned").is_err());
         for major in [1, 2, 3] {
             inspection.require_plugin(&plugin(major, 0)).unwrap();
@@ -620,6 +922,160 @@ mod tests {
     }
 
     #[test]
+    fn resident_content_is_bound_to_discovery_and_reads_complete_binary_on_recheck() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("binary.ofx");
+        let mut bytes = vec![0x5a; 128 * 1024 + 13];
+        fs::write(&binary, &bytes).unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let read = || {
+            VerifiedBinaryContent::read(&binary, &mut || Ok::<_, OpenFxDiscoveryError>(())).unwrap()
+        };
+        let (discovered, content) = read();
+        assert_eq!(discovered, sha256);
+        assert!(content.matches(&binary).unwrap());
+
+        let mut checks = 0;
+        let interrupted = content.matches_with_checkpoint(&binary, &mut || {
+            checks += 1;
+            if checks == 3 {
+                Err(OpenFxDiscoveryError::Canceled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(interrupted, Err(OpenFxDiscoveryError::Canceled)));
+
+        // Change the last, partial block without changing length.
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&binary, &bytes).unwrap();
+        assert!(!content.matches(&binary).unwrap());
+        assert_ne!(read().0, discovered);
+    }
+
+    #[test]
+    fn binary_reference_only_publishes_a_complete_authenticated_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("module.ofx");
+        let bytes = vec![0x41; 128 * 1024 + 19];
+        let mut changed = bytes.clone();
+        changed[64 * 1024] ^= 1;
+        let other = VerifiedBinaryContent::Blake3(*blake3::hash(&changed).as_bytes());
+        for expected in [
+            VerifiedBinaryContent::Sha256(Sha256::digest(&bytes).into()),
+            VerifiedBinaryContent::Blake3(*blake3::hash(&bytes).as_bytes()),
+        ] {
+            let reference = BinaryReference::new(expected, bytes.len());
+            let check = |identity| {
+                reference
+                    .matches(identity, &path, &mut || Ok::<_, OpenFxDiscoveryError>(()))
+                    .unwrap()
+            };
+            let cancel = || {
+                let mut checkpoints = 0;
+                let result = reference.matches(expected, &path, &mut || {
+                    checkpoints += 1;
+                    if checkpoints == 3 {
+                        Err(OpenFxDiscoveryError::Canceled)
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(matches!(result, Err(OpenFxDiscoveryError::Canceled)));
+            };
+            fs::write(&path, &changed).unwrap();
+            assert!(!check(expected));
+            fs::write(&path, &bytes).unwrap();
+            cancel();
+            assert!(reference.bytes.get().is_none());
+            assert!(check(expected));
+            assert_eq!(reference.bytes.get().unwrap(), &bytes);
+            cancel();
+            assert!(check(expected));
+            assert!(!check(other));
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, &changed).unwrap();
+            assert!(!check(expected));
+            assert!(check(other));
+            fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(!check(expected));
+            fs::write(&path, [&bytes[..], &[0]].concat()).unwrap();
+            assert!(!check(expected));
+            fs::write(&path, &bytes).unwrap();
+            assert!(check(expected));
+        }
+    }
+
+    #[test]
+    fn binary_reader_requires_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("candidate.ofx");
+        fs::write(&binary, b"binary contents").unwrap();
+        let file = open_binary(&binary).unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        assert!(open_binary(root.path()).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // The live File owns this descriptor throughout the flag query.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            assert_ne!(flags & libc::O_NONBLOCK, 0);
+        }
+    }
+
+    #[test]
+    fn interrupted_content_scan_resumes_the_same_reader_and_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("binary.ofx");
+        let original = vec![0x5a; 128 * 1024 + 13];
+        let algorithms = [
+            VerifiedBinaryContent::Sha256(Sha256::digest(&original).into()),
+            VerifiedBinaryContent::Blake3(*blake3::hash(&original).as_bytes()),
+        ];
+        for expected in algorithms {
+            for change_tail in [false, true] {
+                fs::write(&binary, &original).unwrap();
+                let mut reader = BinaryContentRead::start(&binary, expected).unwrap();
+                let mut checks = 0;
+                let interrupted = reader.complete(&mut || {
+                    checks += 1;
+                    if checks == 3 {
+                        Err(OpenFxDiscoveryError::Canceled)
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(matches!(interrupted, Err(OpenFxDiscoveryError::Canceled)));
+                if change_tail {
+                    use std::io::{Seek, SeekFrom, Write};
+                    let mut writer = fs::OpenOptions::new().write(true).open(&binary).unwrap();
+                    writer.seek(SeekFrom::End(-1)).unwrap();
+                    writer.write_all(&[0x5b]).unwrap();
+                }
+                let mut remaining_checks = 0;
+                let actual = reader
+                    .complete(&mut || {
+                        remaining_checks += 1;
+                        Ok::<(), OpenFxDiscoveryError>(())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    remaining_checks, 2,
+                    "only the tail and EOF are still unread"
+                );
+                assert_eq!(actual == expected, !change_tail);
+                assert_eq!(
+                    reader.complete(&mut || Ok::<(), OpenFxDiscoveryError>(())).unwrap(),
+                    actual,
+                    "reading the digest preserves the state at EOF"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn descriptor_contract_rejects_controls_and_duplicates() {
         assert!(valid_identifier("org.openfx.Basic"));
         assert!(!valid_identifier("bad identifier"));
@@ -640,23 +1096,24 @@ mod tests {
     fn bundle_resolution_requires_one_native_binary_for_this_architecture() {
         let root = tempfile::tempdir().expect("bundle fixture");
         let bundle = root.path().join("Basic.ofx.bundle");
-        let architecture = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("windows", "x86_64") => "Win64",
-            ("windows", "x86") => "Win32",
-            ("linux", "x86_64") => "Linux-x86-64",
-            ("linux", "x86") => "Linux-x86",
-            ("macos", _) => "MacOS",
-            _ => return,
+        let Some(native) = fixture_native_directory(&bundle) else {
+            return;
         };
-        let native = bundle.join("Contents").join(architecture);
-        fs::create_dir_all(&native).expect("native directory");
         let first = native.join("Basic.ofx");
         fs::write(&first, b"fixture").expect("first binary");
+        let canonical = fs::canonicalize(&first).expect("canonical");
+        assert_eq!(resolve_openfx_binary(&first).unwrap(), canonical);
+        assert!(resolve_openfx_bundle(&first).is_err());
+        assert_eq!(resolve_openfx_bundle(&bundle).unwrap(), canonical);
         assert_eq!(
             resolve_openfx_binary(&bundle).expect("one binary"),
-            fs::canonicalize(&first).expect("canonical")
+            canonical
         );
         fs::write(native.join("Other.ofx"), b"fixture").expect("second binary");
+        assert!(matches!(
+            resolve_openfx_bundle(&bundle),
+            Err(OpenFxDiscoveryError::Invalid(_))
+        ));
         assert!(matches!(
             resolve_openfx_binary(&bundle),
             Err(OpenFxDiscoveryError::Invalid(_))

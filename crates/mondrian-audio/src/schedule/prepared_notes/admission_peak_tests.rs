@@ -22,17 +22,20 @@ fn peak_includes_all_four_actual_phase_row_types_and_one_event_key_payload() {
         + event_bytes
         + keys;
     assert_eq!(
-        requested_note_lowering_peak_bytes(lanes, events, keys).unwrap(),
+        requested_note_lowering_peak_bytes(lanes, events, keys, 0, 0).unwrap(),
         expected
     );
-    assert_eq!(requested_note_lowering_peak_bytes(0, 0, 0).unwrap(), 0);
+    assert_eq!(
+        requested_note_lowering_peak_bytes(0, 0, 0, 0, 0).unwrap(),
+        0
+    );
 }
 
 #[test]
 fn peak_checks_independent_row_event_and_key_extents_without_allocations() {
     for (lanes, events, keys) in [(usize::MAX, 0, 0), (0, usize::MAX, 0), (1, 0, usize::MAX)] {
         assert_eq!(
-            requested_note_lowering_peak_bytes(lanes, events, keys),
+            requested_note_lowering_peak_bytes(lanes, events, keys, 0, 0),
             Err(AudioCompileError::NoteEventCountOverflow)
         );
     }

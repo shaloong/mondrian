@@ -17,7 +17,8 @@ pub enum PanelKind {
     Mixer,
     Effects,
     NodeGraph,
-    Export,
+    /// Stable contribution identity, independent of installation and tab order.
+    Extension(uuid::Uuid),
 }
 
 impl PanelKind {
@@ -31,7 +32,7 @@ impl PanelKind {
             Self::Mixer => "音频混音器",
             Self::Effects => "效果",
             Self::NodeGraph => "节点图",
-            Self::Export => "导出",
+            Self::Extension(_) => "扩展",
         }
     }
 
@@ -45,11 +46,12 @@ impl PanelKind {
             Self::Mixer => "mixer",
             Self::Effects => "effects",
             Self::NodeGraph => "node_graph",
-            Self::Export => "export",
+            Self::Extension(_) => "extension",
         }
     }
 
-    pub const ALL: [Self; 9] = [
+    /// Built-in panels. Dynamic contributions are enumerated by the workbench.
+    pub const ALL: [Self; 8] = [
         Self::Viewer,
         Self::Scopes,
         Self::Timeline,
@@ -58,7 +60,6 @@ impl PanelKind {
         Self::Mixer,
         Self::Effects,
         Self::NodeGraph,
-        Self::Export,
     ];
 }
 
@@ -70,29 +71,24 @@ pub enum WorkspacePreset {
     Color,
     Audio,
     Compositing,
-    Export,
+    /// Automatically captured, unnamed rearrangement of the current workbench.
     Custom,
+    /// User-named layout, resolved by the app shell.
+    Named(uuid::Uuid),
 }
 
 impl WorkspacePreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Editing,
         Self::Color,
         Self::Audio,
         Self::Compositing,
-        Self::Export,
         Self::Custom,
     ];
 
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Editing => "编辑",
-            Self::Color => "调色",
-            Self::Audio => "音频",
-            Self::Compositing => "合成",
-            Self::Export => "导出",
-            Self::Custom => "自定义",
-        }
+    /// Whether the selection uses a persisted layout rather than a generated preset.
+    pub const fn is_custom_layout(self) -> bool {
+        matches!(self, Self::Custom | Self::Named(_))
     }
 }
 
@@ -120,8 +116,8 @@ mod tests {
     #[test]
     fn workspace_preset_contract_is_unique_and_serializable() {
         assert_eq!(WorkspacePreset::default(), WorkspacePreset::Editing);
-        for preset in WorkspacePreset::ALL {
-            assert!(!preset.display_name().is_empty());
+        let named = WorkspacePreset::Named(uuid::Uuid::new_v4());
+        for preset in WorkspacePreset::ALL.into_iter().chain([named]) {
             let encoded = serde_json::to_string(&preset).expect("serialize workspace preset");
             assert_eq!(
                 serde_json::from_str::<WorkspacePreset>(&encoded)

@@ -1202,14 +1202,12 @@ pub struct PreviewDecodeAccessModeProfile {
     pub temporal_approximation_frames: u64,
     /// Decode results that used keyframe-before exact seek semantics.
     pub keyframe_seek_strategy_frames: u64,
-    /// Decode results that used bounded any-frame low-latency seek semantics.
-    pub bounded_any_seek_strategy_frames: u64,
+    /// Decode results that used bounded keyframe low-latency seek semantics.
+    pub bounded_keyframe_seek_strategy_frames: u64,
     /// Largest forward session reuse window reported by this access mode.
     pub forward_reuse_frame_window_max: u64,
     /// Largest forward scan budget reported by this access mode.
     pub forward_decode_budget_frames_max: u64,
-    /// Largest bounded-any seek window reported by this access mode.
-    pub any_seek_window_ms_max: u64,
     /// Decode results that reused an existing access-mode-local session.
     pub session_reused_frames: u64,
     /// Decode results that opened a new access-mode-local session.
@@ -1470,9 +1468,9 @@ impl PreviewDecodeAccessModeProfile {
                 self.keyframe_seek_strategy_frames =
                     self.keyframe_seek_strategy_frames.saturating_add(1);
             }
-            PreviewDecodeSeekStrategy::BoundedAnyFrame => {
-                self.bounded_any_seek_strategy_frames =
-                    self.bounded_any_seek_strategy_frames.saturating_add(1);
+            PreviewDecodeSeekStrategy::BoundedKeyframe => {
+                self.bounded_keyframe_seek_strategy_frames =
+                    self.bounded_keyframe_seek_strategy_frames.saturating_add(1);
             }
         }
         self.forward_reuse_frame_window_max = self
@@ -1481,8 +1479,6 @@ impl PreviewDecodeAccessModeProfile {
         self.forward_decode_budget_frames_max = self
             .forward_decode_budget_frames_max
             .max(u64::from(diagnostics.forward_decode_budget_frames));
-        self.any_seek_window_ms_max =
-            self.any_seek_window_ms_max.max(diagnostics.any_seek_window_ms);
         match work_class {
             PreviewDecodeWorkClass::SessionOpened => {
                 self.session_opened_frames = self.session_opened_frames.saturating_add(1);
@@ -2141,7 +2137,7 @@ pub enum PreviewDecodeBottleneck {
 }
 
 /// Schema version for preview decode performance reports.
-pub const PREVIEW_DECODE_PERFORMANCE_REPORT_SCHEMA_VERSION: u32 = 39;
+pub const PREVIEW_DECODE_PERFORMANCE_REPORT_SCHEMA_VERSION: u32 = 40;
 
 /// Default steady-state Preview decode budget.
 pub const PREVIEW_DECODE_DEFAULT_SLOW_FRAME_BUDGET_US: u64 = 50_000;

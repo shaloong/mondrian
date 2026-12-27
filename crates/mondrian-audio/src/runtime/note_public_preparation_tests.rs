@@ -1,7 +1,7 @@
 //! Refusal/order controls for the new CLAP family, never native/DSP evidence.
 use super::*;
 use crate::compiler::observe_note_materialization;
-use crate::AudioCompileError;
+use crate::{compile_audio_program, AudioCompileError};
 use mondrian_core::{AudioNoteId, AudioNoteLaneId, AudioProcessorInstanceId, AuthoringList};
 use mondrian_timeline::audio::{
     AudioNote, AudioNoteLane, AudioNoteTarget, AudioProcessorDefinitionRef, AudioProcessorInstance,
@@ -33,6 +33,7 @@ fn score() -> Sequence {
         definition: AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.preparation.refuses".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         },
         bypassed: false,
@@ -65,6 +66,11 @@ fn score() -> Sequence {
             key: 60,
             on_velocity: 1.0,
             off_velocity: 0.0,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
     sequence
@@ -204,24 +210,25 @@ fn mixed_clap_and_builtin_targets_refuse_before_any_factory() {
     assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
 }
 #[test]
-fn clap_root_nested_contribution_refuses_before_child_or_factory() {
+fn clap_root_missing_nested_sequence_refuses_before_factory() {
     let mut sequence = score();
+    let missing = SequenceId::new();
     sequence
         .add_nested_audio_clip(
             sequence.audio_tracks[0].id,
-            Clip::new_nested_sequence(SequenceId::new(), time(0), time(32), None).unwrap(),
+            Clip::new_nested_sequence(missing, time(0), time(32), None).unwrap(),
             ProgramOutputId::new(),
         )
         .unwrap();
     let resolver = RefusingResolver::default();
     assert!(matches!(
         error(build(&sequence, &resolver, usize::MAX)),
-        AudioRuntimeBuildError::Compile(AudioCompileError::NoteExecutionNotSupported { .. })
+        AudioRuntimeBuildError::MissingNestedSequence(sequence_id) if sequence_id == missing
     ));
     assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
 }
 #[test]
-fn clap_child_refuses_before_its_factory_even_with_original_receipt() {
+fn clap_child_note_preparation_consumes_its_closure_receipt() {
     let sequence = score();
     let resolver = RefusingResolver::default();
     let mut ledger = AudioRuntimeAdmissionLedger::new(AudioRuntimeResourceGrant::unbounded());
@@ -241,12 +248,14 @@ fn clap_child_refuses_before_its_factory_even_with_original_receipt() {
     );
     assert!(matches!(
         error(result),
-        AudioRuntimeBuildError::Compile(AudioCompileError::NoteExecutionNotSupported { .. })
+        AudioRuntimeBuildError::Compile(AudioCompileError::ProcessorPreparation(
+            crate::AudioProcessorHostError::Unavailable(detail),
+        )) if detail == "owned resolver stop before create"
     ));
-    assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
 }
 #[test]
-fn clap_window_refuses_before_factory_and_does_not_gain_direct_receipt() {
+fn clap_window_uses_prospective_compiler_receipt_before_factory() {
     let sequence = score();
     let resolver = RefusingResolver::default();
     let mut ledger = AudioRuntimeAdmissionLedger::new(AudioRuntimeResourceGrant::unbounded());
@@ -267,14 +276,13 @@ fn clap_window_refuses_before_factory_and_does_not_gain_direct_receipt() {
         &mut ledger,
         None,
     );
-    assert!(matches!(
-        error(result),
-        AudioRuntimeBuildError::Compile(AudioCompileError::NoteExecutionNotSupported { .. })
-    ));
-    assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    assert!(matches!(error(result), AudioRuntimeBuildError::Compile(
+        AudioCompileError::ProcessorPreparation(crate::AudioProcessorHostError::Unavailable(detail)))
+        if detail == "owned resolver stop before create"));
+    assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
 }
 #[test]
-fn clap_precompiled_arc_keeps_guard_and_does_not_recompile_or_prepare_factory() {
+fn clap_precompiled_arc_admits_measured_payload_before_note_lowering_or_factory() {
     let sequence = score();
     let range = TimelineTimeRange::new(time(0), time(32)).unwrap();
     let closure = crate::compile_audio_dependency_closure(&sequence, &[], None, range).unwrap();
@@ -288,11 +296,128 @@ fn clap_precompiled_arc_keeps_guard_and_does_not_recompile_or_prepare_factory() 
     });
     assert!(matches!(
         error(result),
-        AudioRuntimeBuildError::Compile(AudioCompileError::NoteExecutionNotSupported { .. })
+        AudioRuntimeBuildError::ResourceGrantExceeded {
+            category: AudioRuntimeResourceCategory::PreparedLogicalBytes,
+            granted: 0,
+            ..
+        }
     ));
     assert_eq!(
         (requests, owners, resolver.0.load(Ordering::SeqCst)),
         (0, 0, 0)
     );
     assert!(Arc::ptr_eq(closure.root_program(), &original));
+}
+
+#[test]
+fn native_window_and_cached_grants_refuse_one_byte_short_before_materialization_or_io() {
+    #[derive(Default)]
+    struct MissingMedia(AtomicUsize);
+    impl AudioMediaResolver for MissingMedia {
+        fn resolve(
+            &self,
+            _: AssetId,
+            _: AudioSourceComponentId,
+            _: u32,
+        ) -> Result<ResolvedAudioSource, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("owned selected media stop before factory".to_owned())
+        }
+    }
+    for vst3 in [false, true] {
+        let mut sequence = score();
+        if vst3 {
+            let target_track = sequence.audio_program.note_lanes[0].target.track_id;
+            sequence
+                .audio_program
+                .track_channels
+                .get_mut(&target_track)
+                .unwrap()
+                .strip
+                .pre_fader
+                .processors[0]
+                .definition = AudioProcessorDefinitionRef::Vst3 {
+                class_id: "owned.window.admission".into(),
+                vendor: None,
+                schema_version: 1,
+                binary_sha256: Some([9; 32]),
+            };
+            sequence.audio_program.set_constant_musical_time_reference(Some(
+                mondrian_core::MusicalTimeReference::new(
+                    time(-3),
+                    mondrian_core::TimelineTime::new(1, 2).unwrap(),
+                )
+                .unwrap(),
+            ));
+        }
+        sequence
+            .add_media_audio_clip(
+                sequence.audio_tracks[0].id,
+                Clip::new(AssetId::new(), time(0), time(64)).unwrap(),
+                AudioSourceComponentId::primary(),
+            )
+            .unwrap();
+        let range = TimelineTimeRange::new(time(1), time(32)).unwrap();
+        let closure = crate::compile_audio_dependency_closure(&sequence, &[], None, range).unwrap();
+        let original = Arc::clone(closure.root_program());
+        for cached in [false, true] {
+            let resolver = RefusingResolver::default();
+            let media = MissingMedia::default();
+            let build = |logical| {
+                AudioProgramRuntime::build_inner(
+                    &sequence,
+                    &[],
+                    &media,
+                    &resolver,
+                    contract(),
+                    None,
+                    Some(DependencyWindow::from_half_open(range).unwrap()),
+                    cached.then_some(&closure),
+                    &mut BTreeSet::new(),
+                    0,
+                    &mut AudioRuntimeAdmissionLedger::new(AudioRuntimeResourceGrant::new(
+                        usize::MAX,
+                        usize::MAX,
+                        logical,
+                    )),
+                    None,
+                )
+            };
+            let (low, requests, owners) = observe_note_materialization(|| build(0));
+            let g = match error(low) {
+                AudioRuntimeBuildError::ResourceGrantExceeded {
+                    category: AudioRuntimeResourceCategory::PreparedLogicalBytes,
+                    required,
+                    granted: 0,
+                    ..
+                } => required,
+                other => panic!("expected prospective Native Note refusal: {other:?}"),
+            };
+            assert_eq!(
+                (requests, owners, resolver.0.load(Ordering::SeqCst)),
+                (0, 0, 0)
+            );
+            assert_eq!(media.0.load(Ordering::SeqCst), 0);
+            let (low, requests, owners) = observe_note_materialization(|| build(g - 1));
+            assert!(
+                matches!(error(low), AudioRuntimeBuildError::ResourceGrantExceeded {
+                category: AudioRuntimeResourceCategory::PreparedLogicalBytes, required, granted, ..
+            } if required == g && granted == g - 1)
+            );
+            assert_eq!(
+                (requests, owners, resolver.0.load(Ordering::SeqCst)),
+                (0, 0, 0)
+            );
+            assert_eq!(media.0.load(Ordering::SeqCst), 0);
+            let (exact, requests, owners) = observe_note_materialization(|| build(g));
+            assert!(
+                matches!(error(exact), AudioRuntimeBuildError::Media { reason, .. }
+                if reason == "owned selected media stop before factory")
+            );
+            assert_eq!((requests, owners), if cached { (0, 0) } else { (1, 1) });
+            assert_eq!(media.0.load(Ordering::SeqCst), 1);
+            assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+            assert!(Arc::ptr_eq(closure.root_program(), &original));
+        }
+    }
 }

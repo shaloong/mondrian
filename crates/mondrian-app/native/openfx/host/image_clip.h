@@ -20,9 +20,9 @@ namespace MondrianOpenFx {
   {
   protected :
     const FrameState& _frame;
-    OfxRGBAColourF *_data; // Borrowed only for this legal action.
   public :
-    explicit FrameImage(FilterClipInstance &clip, OfxTime t, int view = 0);
+    FrameImage(FilterClipInstance &clip, const SourceFrameView& source,
+               size_t sourceIndex, const OfxRectI& bounds);
     ~FrameImage();
   };
 
@@ -30,17 +30,23 @@ namespace MondrianOpenFx {
   protected:
     FilterEffectInstance *_effect;
     std::string       _name;
-    bool _outputFetched;
+    enum class OutputInitialization { None, Window, Full };
+    OutputInitialization _outputInitialization = OutputInitialization::None;
+    void initializeOutput(const OfxRectI& bounds);
+    bool resolveCpuSource(OfxTime time, const OfxRectD* region, SourceFrameView& source,
+                          size_t& index, OfxRectI& bounds) const;
     std::mutex _outputFetchMutex;
 
   public:
     FilterClipInstance(FilterEffectInstance* effect, OFX::Host::ImageEffect::ClipDescriptor* desc);
 
     virtual ~FilterClipInstance();
-    bool outputFetched() const { return _outputFetched; }
+    bool outputFetched() const { return _outputInitialization != OutputInitialization::None; }
     const FrameState& frameState() const;
-    void beginFrame();
+    void resetOutputInitialization();
     bool isOutput() const { return _name == "Output"; }
+    // Warm only the invocation's original Source arena. No suite image is loaned.
+    void prefetchSource(OfxTime time, const OfxRectD* region) const;
 
     /// Get the Raw Unmapped Pixel Depth from the host
     ///

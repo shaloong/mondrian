@@ -817,6 +817,7 @@ mod tests {
                 definition: AudioProcessorDefinitionRef::Clap {
                     plugin_id: "org.mondrian.test.continuous".into(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: None,
                 },
                 bypassed: false,

@@ -1,0 +1,28 @@
+{
+  "api": 1,
+  "id": "studio.shots",
+  "revision": 1,
+  "clip_actions": ["inset", "restore"],
+  "commands": [
+    {
+      "id": "inset",
+      "title": "Half size, 80% opacity",
+      "steps": [{"set": {"scale": [0.5, 0.5]}}, {"set": {"opacity": 0.8}}]
+    },
+    {
+      "id": "restore",
+      "title": "Full size and opacity",
+      "steps": [{"set": {"scale": [1, 1]}}, {"set": {"opacity": 1}}]
+    }
+  ],
+  "windows": [
+    {"id": "shots", "title": "Shot tools", "dock": true, "buttons": ["inset", "restore"], "menus": ["window"]}
+  ],
+  "translations": [
+    {"target": "studio.shots", "locale": "zh-CN", "labels": [
+      {"key": "shots", "text": "镜头工具"},
+      {"key": "inset", "text": "缩小到一半，80% 不透明度"},
+      {"key": "restore", "text": "原始尺寸，完全不透明"}
+    ]}
+  ]
+}

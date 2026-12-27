@@ -1,10 +1,9 @@
 //! Bounded persistent FFmpeg child-process sessions for decoded source windows.
 
 use super::{
-    audio_frame_timestamp, canceled_audio_decode, mapping::identity_pan_filter,
-    AudioSourceIdentity, AudioWindowDecoder, AudioWindowDecoderDiagnostics,
-    AudioWindowDecoderShutdownEvidence, AudioWindowDecoderShutdownSignal,
-    AUDIO_SOURCE_DECODER_SESSION_CAPACITY_MAX,
+    audio_frame_timestamp, canceled_audio_decode, mapping::source_pan_filter, AudioSourceIdentity,
+    AudioWindowDecoder, AudioWindowDecoderDiagnostics, AudioWindowDecoderShutdownEvidence,
+    AudioWindowDecoderShutdownSignal, AUDIO_SOURCE_DECODER_SESSION_CAPACITY_MAX,
 };
 use crate::audio::AudioBuffer;
 use crate::owner_lifetime::{abandon_io_error, dispose_canonical_or_abandon_opaque_panic_payload};
@@ -1422,11 +1421,19 @@ impl DecodeSession {
     ) -> std::result::Result<Self, Box<DecodeSessionSpawnFailure>> {
         let (input_start_frame, exact_trim_frames) =
             exact_seek_partition(start_frame, key.sample_rate);
-        let pan_filter = identity_pan_filter(key.channel_layout);
+        let pan_filter = source_pan_filter(key.channel_layout).ok_or_else(|| {
+            Box::new(DecodeSessionSpawnFailure {
+                error: Box::new(MondrianError::DecodeFailed {
+                    asset_id: key.source.path.display().to_string(),
+                    reason: format!("cannot lower audio source layout {}", key.channel_layout),
+                }),
+                owner: None,
+            })
+        })?;
         let mut command = command().map_err(|error| {
             Box::new(DecodeSessionSpawnFailure { error: Box::new(error.into()), owner: None })
         })?;
-        command.arg("-v").arg("error").arg("-nostdin");
+        command.arg("-v").arg("error").arg("-nostdin").arg("-guess_layout_max").arg("0");
         if input_start_frame > 0 {
             command
                 .arg("-ss")
@@ -1450,8 +1457,6 @@ impl DecodeSession {
             .arg("pcm_f32le")
             .arg("-filter:a")
             .arg(pan_filter)
-            .arg("-ac")
-            .arg(key.channel_layout.channel_count().to_string())
             .arg("-ar")
             .arg(key.sample_rate.to_string())
             .arg("pipe:1")

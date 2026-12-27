@@ -10,6 +10,7 @@ struct Control {
     prepare_entered: AtomicBool,
     prepare_gate: AtomicBool,
     refuse_prepare: AtomicBool,
+    awaiting_source: Mutex<Option<Target>>,
     install_entered: AtomicBool,
     install_gate: AtomicBool,
     refuse_install: AtomicBool,
@@ -125,7 +126,7 @@ impl AudioPcmNativeAuthorHandoff for BatchRequest {
         &mut self,
         destination: AudioOwnerInstallationVerifier,
         cancel: &ExecutionCancellationToken,
-    ) -> Result<(), AudioPcmNativeAuthorHandoffRefusal> {
+    ) -> Result<(), AudioPcmNativeAuthorTerminalPrepareError> {
         assert!(self.prepared.is_none());
         self.control.prepares.fetch_add(1, Ordering::AcqRel);
         self.prepared = Some(Preparation(self.control.clone()));
@@ -140,10 +141,15 @@ impl AudioPcmNativeAuthorHandoff for BatchRequest {
             "bounded producer gate"
         );
         if cancel.is_canceled() {
-            return Err(AudioPcmNativeAuthorHandoffRefusal::Cancelled);
+            return Err(AudioPcmNativeAuthorHandoffRefusal::Cancelled.into());
+        }
+        if let Some(target) = *self.control.awaiting_source.lock() {
+            return Err(AudioPcmNativeAuthorTerminalPrepareError::AwaitingSource(
+                Box::new(target),
+            ));
         }
         if self.control.refuse_prepare.load(Ordering::Acquire) {
-            return Err(AudioPcmNativeAuthorHandoffRefusal::AuthorStatePending);
+            return Err(AudioPcmNativeAuthorHandoffRefusal::AuthorStatePending.into());
         }
         Ok(())
     }
@@ -320,7 +326,10 @@ fn with_case(
 fn terminal_batch_same_box_prepares_then_installs_after_one_real_resume() {
     let c = with_case(false, |p, r, t, c| {
         let producer = p.render_worker.as_ref().unwrap().thread().id();
-        let retired = p.render_retirement_worker.as_ref().unwrap().thread().id();
+        let retired = p.render_retirement_workers[RenderOwnerRetirementLane::General as usize]
+            .handle
+            .thread()
+            .id();
         let req = request(r, t, c);
         let original = req.proposal().clone();
         let submitted =
@@ -425,6 +434,54 @@ fn terminal_batch_no_cas_retry_and_partial_ack_keep_prepared_new_claim_and_fresh
             claim
         );
     });
+}
+
+#[test]
+fn incomplete_terminal_frontier_wakes_observation_only_for_blocked_pcm() {
+    for (blocks_pcm, exact_peer) in [(false, false), (true, false), (false, true), (true, true)] {
+        with_case(false, |playback, renderer, target, control| {
+            let peer = Target {
+                instance: mondrian_core::AudioProcessorInstanceId::new(),
+                ..target
+            };
+            let status = if exact_peer {
+                *control.awaiting_source.lock() = Some(peer);
+                AudioPcmNativeAuthorTerminalBatchStatus::AwaitingSource { target: peer }
+            } else {
+                control.refuse_prepare.store(true, Ordering::Release);
+                AudioPcmNativeAuthorTerminalBatchStatus::Refused(
+                    AudioPcmNativeAuthorHandoffRefusal::AuthorStatePending,
+                )
+            };
+            let first_sample = blocks_pcm.then_some(sample_position(0).sample());
+            playback.begin_native_author_hold(target, first_sample);
+            let periodic_deadline = Instant::now() + Duration::from_secs(30);
+            playback.native_observation_schedule =
+                NativeObservationSchedule::After(periodic_deadline);
+
+            playback
+                .request_native_author_terminal_batch(request(renderer, target, control))
+                .unwrap()
+                .expect("actual terminal preparation admission");
+            let generation = playback.generation;
+            wait(playback, |events| {
+                events.iter().any(|event| matches!(
+                    event,
+                    AudioPlaybackEvent::NativeAuthorTerminalBatchObserved { status: observed, .. }
+                        if *observed == status
+                ))
+            });
+            assert_eq!(playback.generation, generation);
+            assert_eq!(
+                playback.native_observation_schedule,
+                match (blocks_pcm, exact_peer) {
+                    (true, true) => NativeObservationSchedule::Observe(peer),
+                    (true, false) => NativeObservationSchedule::Ready,
+                    (false, _) => NativeObservationSchedule::After(periodic_deadline),
+                },
+            );
+        });
+    }
 }
 
 #[test]
@@ -556,7 +613,7 @@ fn terminal_batch_queued_and_active_credit_use_the_original_control_frontier() {
                 renderer: r.clone(),
                 cancellation: ExecutionCancellationToken::new(),
                 installation_generation: Some(t.installed_generation),
-                operation: NativeObservationOperation::Poll
+                operation: NativeObservationOperation::Poll(None)
             }))
             .is_ok());
         assert!(q
@@ -582,7 +639,7 @@ fn terminal_batch_queued_and_active_credit_use_the_original_control_frontier() {
             renderer: r.clone(),
             cancellation: ExecutionCancellationToken::new(),
             installation_generation: Some(t.installed_generation),
-            operation: NativeObservationOperation::Poll,
+            operation: NativeObservationOperation::Poll(None),
         }));
         assert!(matches!(rejected, Err(RenderQueuePushError::Busy(_))));
         let mut pending = q.stop();
@@ -744,9 +801,9 @@ impl AudioOutputAdapter for InstallDuringDeactivate {
     fn activate_after_discard(
         &self,
         t: RealtimeAudioOutputQuiescenceToken,
-        frames: usize,
-    ) -> Result<(), RealtimeAudioOutputControlError> {
-        self.inner.activate_after_discard(t, frames)
+        activation: crate::RealtimeAudioOutputActivation,
+    ) -> Result<crate::RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError> {
+        self.inner.activate_after_discard(t, activation)
     }
     fn buffered_frames(&self) -> usize {
         self.inner.buffered_frames()
@@ -857,7 +914,10 @@ fn terminal_batch_prepared_and_retirement_panics_poison_before_any_ui_poll() {
 fn terminal_batch_unadmitted_request_counts_and_retires_on_the_original_worker() {
     with_case(false, |p, r, t, c| {
         let (mut empty, _) = playback_with_buffered_frames(0);
-        let retired = empty.render_retirement_worker.as_ref().unwrap().thread().id();
+        let retired = empty.render_retirement_workers[RenderOwnerRetirementLane::General as usize]
+            .handle
+            .thread()
+            .id();
         assert!(!empty.request_native_author_handoff(request(r, t, c)).unwrap());
         spin_until(|| !c.request_drops.lock().is_empty());
         let evidence = empty.shutdown_and_wait();
@@ -884,7 +944,10 @@ fn terminal_batch_unadmitted_request_counts_and_retires_on_the_original_worker()
         assert!(c.request_drops.lock().is_empty());
     });
     with_case(false, |p, r, t, c| {
-        let retirement = p.render_retirement_worker.as_ref().unwrap().thread().id();
+        let retirement = p.render_retirement_workers[RenderOwnerRetirementLane::General as usize]
+            .handle
+            .thread()
+            .id();
         let carrier = RetiredRenderOwners {
             native_author_requests: VecDeque::from([request(r, t, c)]),
             ..Default::default()
@@ -915,7 +978,10 @@ fn terminal_batch_unadmitted_request_counts_and_retires_on_the_original_worker()
 #[test]
 fn terminal_batch_true_source_replacement_retires_prepared_without_clearing_published_fact() {
     with_case(false, |p, r, t, c| {
-        let retirement = p.render_retirement_worker.as_ref().unwrap().thread().id();
+        let retirement = p.render_retirement_workers[RenderOwnerRetirementLane::General as usize]
+            .handle
+            .thread()
+            .id();
         assert!(p.request_native_author_handoff(request(r, t, c)).unwrap());
         let k = key(&event(p));
         c.published.store(true, Ordering::Release);

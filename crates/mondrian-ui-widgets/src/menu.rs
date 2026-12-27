@@ -47,6 +47,8 @@ use geometry::{
     scroll_to_visible, trigger_height, trigger_rect, visible_item_count,
 };
 
+type LocalCommandHandler = Box<dyn FnMut(&str)>;
+
 /// Dropdown menu widget.
 ///
 /// Click the trigger to open a popup list. Select an item to dispatch its
@@ -57,10 +59,13 @@ pub struct Dropdown {
     inspection_identity: crate::control_inspection::ControlInspectionIdentity,
     label: String,
     items: Vec<MenuItem>,
+    local_command: Option<LocalCommandHandler>,
+    accessible_name: Option<String>,
     accessibility_ids: OnceCell<Vec<MenuAccessibilityIds>>,
     bounds: Rect,
     enabled: bool,
     open: bool,
+    release_capture_on_event: bool,
     pressed_index: Option<usize>,
     max_visible_items: usize,
     scroll_offset: f32,
@@ -77,9 +82,15 @@ pub struct Dropdown {
     hover_depth: Option<(usize, usize)>,
     overlay_viewport: Cell<Option<Rect>>,
     trigger_style: DropdownTriggerStyle,
+    compact_trigger: bool,
 }
 
 impl Dropdown {
+    /// Semantic address even while the menu owns an active interaction.
+    pub fn control_inspection_key(&self) -> Option<&str> {
+        self.inspection_identity.key()
+    }
+
     /// Address this control independently of labels, ordering and current value.
     pub fn with_control_inspection_key(mut self, key: Option<String>) -> Self {
         self.inspection_identity.set_key(key);
@@ -92,10 +103,13 @@ impl Dropdown {
             inspection_identity: crate::control_inspection::ControlInspectionIdentity::default(),
             label: label.into(),
             items,
+            local_command: None,
+            accessible_name: None,
             accessibility_ids: OnceCell::new(),
             bounds: Rect::ZERO,
             enabled: true,
             open: false,
+            release_capture_on_event: false,
             pressed_index: None,
             max_visible_items: 40,
             scroll_offset: 0.0,
@@ -107,21 +121,42 @@ impl Dropdown {
             hover_depth: None,
             overlay_viewport: Cell::new(None),
             trigger_style: DropdownTriggerStyle::Filled,
+            compact_trigger: false,
         }
     }
 
     /// Set whether the dropdown accepts input and participates in focus.
     pub fn enabled(mut self, enabled: bool) -> Self {
+        self.set_enabled(enabled);
+        self
+    }
+
+    /// Update the input availability while retaining the control identity.
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            // The setter has no EventContext. Hide the popup immediately and
+            // retire its router capture when the next event reaches this widget.
+            self.release_capture_on_event |= self.open;
             self.open = false;
             self.hover_depth = None;
             self.pressed_index = None;
             self.suppress_next_release = false;
             self.focused = false;
             self.focus_visible = false;
+            self.submenu_chain.clear();
         }
+    }
+
+    /// Route a widget-local menu item to its owner without an app action.
+    pub fn on_local_command(mut self, callback: impl FnMut(&str) + 'static) -> Self {
+        self.local_command = Some(Box::new(callback));
         self
+    }
+
+    /// Provide the field description separately from the displayed selection.
+    pub fn set_accessibility_name(&mut self, name: Option<String>) {
+        self.accessible_name = name;
     }
 
     /// Disable the dropdown.
@@ -174,6 +209,13 @@ impl Dropdown {
     /// Select the visual style for the closed trigger.
     pub fn with_trigger_style(mut self, style: DropdownTriggerStyle) -> Self {
         self.trigger_style = style;
+        self
+    }
+
+    /// Measure the closed trigger by its content in compact toolbars.
+    /// The open menu keeps the usual popup width and row layout.
+    pub fn with_compact_trigger(mut self) -> Self {
+        self.compact_trigger = true;
         self
     }
 
@@ -246,11 +288,13 @@ impl Dropdown {
     }
 
     fn preferred_trigger_width(&self) -> f32 {
-        preferred_trigger_width(&self.label, self.trigger_style)
+        preferred_trigger_width(&self.label, self.trigger_style, self.compact_trigger)
     }
 
     fn visible_item_count(&self) -> usize {
-        visible_item_count(self.items.len(), self.max_visible_items)
+        let requested = visible_item_count(self.items.len(), self.max_visible_items);
+        let height = self.menu_rect().height - MenuMetrics::current().popup_padding * 2.0;
+        requested.min((height / self.item_height()).round().max(1.0) as usize)
     }
 
     fn item_height(&self) -> f32 {
@@ -319,6 +363,7 @@ impl Dropdown {
                         children,
                         self.max_visible_items,
                         self.item_height(),
+                        self.overlay_viewport.get(),
                     );
                     if d == chain_path.len() - 1 {
                         return Some(sub);
@@ -423,6 +468,7 @@ impl Dropdown {
         suppress_next_release: bool,
     ) {
         self.open = true;
+        self.release_capture_on_event = false;
         self.hover_depth = self.first_activatable_index().map(|i| (0, i));
         self.pressed_index = None;
         self.suppress_next_release = suppress_next_release;
@@ -433,11 +479,31 @@ impl Dropdown {
 
     fn close(&mut self, ctx: &mut EventContext) {
         self.open = false;
+        self.release_capture_on_event = false;
         self.submenu_chain.clear();
         self.hover_depth = None;
         self.pressed_index = None;
         self.suppress_next_release = false;
         ctx.release_pointer_capture(self.id);
+    }
+
+    fn activate_command(&mut self, activation: MenuItemCommand, ctx: &mut EventContext) {
+        match activation {
+            MenuItemCommand::Action(action) => {
+                if self.is_command_menu() {
+                    ctx.request_menu_action(action);
+                } else {
+                    (ctx.dispatch)(action);
+                }
+            }
+            MenuItemCommand::Focused(command) => ctx.request_edit_command(command),
+            MenuItemCommand::Local(command) => {
+                if let Some(callback) = self.local_command.as_mut() {
+                    callback(&command);
+                }
+            }
+            MenuItemCommand::None => {}
+        }
     }
 }
 
@@ -453,21 +519,11 @@ fn set_checked_recursive(items: &mut [MenuItem], action: &Action, checked: bool)
     }
 }
 
-fn apply_menu_activation(activation: MenuItemCommand, ctx: &mut EventContext, command_menu: bool) {
-    match activation {
-        MenuItemCommand::Action(action) => {
-            if command_menu {
-                ctx.request_menu_action(action);
-            } else {
-                (ctx.dispatch)(action);
-            }
-        }
-        MenuItemCommand::Focused(command) => ctx.request_edit_command(command),
-        MenuItemCommand::Local(_) | MenuItemCommand::None => {}
-    }
-}
-
 impl Widget for Dropdown {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> WidgetId {
         self.id
     }
@@ -485,6 +541,9 @@ impl Widget for Dropdown {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if std::mem::take(&mut self.release_capture_on_event) {
+            ctx.release_pointer_capture(self.id);
+        }
         if matches!(event, UiEvent::FocusLost) {
             self.focused = false;
             self.focus_visible = false;
@@ -593,7 +652,7 @@ impl Widget for Dropdown {
                                     .and_then(|children| children.get(index))
                                     .and_then(menu_item_activation)
                                 {
-                                    apply_menu_activation(command, ctx, self.is_command_menu());
+                                    self.activate_command(command, ctx);
                                     self.close(ctx);
                                 }
                             }
@@ -617,7 +676,7 @@ impl Widget for Dropdown {
                             } else if let Some(activation) =
                                 menu_item_activation(&self.items[released])
                             {
-                                apply_menu_activation(activation, ctx, self.is_command_menu());
+                                self.activate_command(activation, ctx);
                                 self.close(ctx);
                             } else {
                                 self.pressed_index = None;
@@ -716,7 +775,7 @@ impl Widget for Dropdown {
                         PopupKeyOutcome::Handled => self.ensure_hover_visible(),
                         PopupKeyOutcome::Close => self.close(ctx),
                         PopupKeyOutcome::Activate(command) => {
-                            apply_menu_activation(command, ctx, self.is_command_menu());
+                            self.activate_command(command, ctx);
                             self.close(ctx);
                         }
                     }
@@ -791,7 +850,7 @@ impl Widget for Dropdown {
             self.hover_depth,
             self.scroll_offset,
             &self.overlay_viewport,
-            self.open,
+            self.enabled && self.open,
             &self.submenu_chain,
         );
     }
@@ -830,7 +889,7 @@ impl Widget for Dropdown {
         if let Some(node) = self.accessibility() {
             visitor(node);
         }
-        if self.open {
+        if self.enabled && self.open {
             let ids = self
                 .accessibility_ids
                 .get_or_init(|| MenuAccessibilityIds::for_items(&self.items));
@@ -881,12 +940,12 @@ impl Widget for Dropdown {
     fn accessibility(&self) -> Option<AccessibilityNode> {
         Some(
             AccessibilityNode::new(self.id, AccessibilityRole::Menu)
-                .with_name(self.label.clone())
+                .with_name(self.accessible_name.clone().unwrap_or_else(|| self.label.clone()))
                 .with_state(AccessibilityState {
                     focusable: self.enabled,
                     focused: self.focused,
                     disabled: !self.enabled,
-                    expanded: Some(self.open),
+                    expanded: Some(self.enabled && self.open),
                     ..AccessibilityState::default()
                 }),
         )
@@ -945,6 +1004,60 @@ mod tests {
     use mondrian_platform_core::NoopPlatformService;
     use mondrian_ui_core::widget::{DrawCommandEncoder, EventRequests, PointerCaptureRequest};
     use std::cell::RefCell;
+
+    #[test]
+    fn dropdown_disabling_retires_capture_and_does_not_reopen_old_menu() {
+        let activated = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let local = activated.clone();
+        let mut menu = Dropdown::new("Mode", vec![MenuItem::local("Draft", "draft")])
+            .on_local_command(move |command| local.borrow_mut().push(command.to_owned()));
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let platform = NoopPlatformService;
+        let mut ctx = EventContext {
+            focus: &mut focus,
+            shortcut: &mut shortcut,
+            tooltip: &mut tooltip,
+            dispatch: &|_| panic!("local item dispatched an app action"),
+            platform: &platform,
+            requests: &mut requests,
+        };
+        menu.open_menu(&mut ctx);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Capture(menu.id))
+        );
+        menu.set_enabled(false);
+        assert!(!menu.is_open());
+        menu.set_enabled(true);
+        assert!(!menu.is_open());
+        menu.event(
+            &UiEvent::MouseUp {
+                position: Point::new(0., 0.),
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Release(menu.id))
+        );
+        assert!(activated.borrow().is_empty());
+
+        menu.open_menu(&mut ctx);
+        menu.event(
+            &UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert_eq!(&*activated.borrow(), &["draft"]);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Release(menu.id))
+        );
+    }
 
     #[test]
     fn localizing_keyed_rows_keeps_open_submenu_and_focus() {
@@ -1906,6 +2019,20 @@ mod tests {
     }
 
     #[test]
+    fn compact_dropdown_trigger_does_not_shrink_popup() {
+        let mut dropdown = Dropdown::new(
+            "Cut",
+            vec![MenuItem::new("Long workspace name", Action::Copy)],
+        )
+        .with_compact_trigger();
+        let size = dropdown.measure(LayoutConstraint::LOOSE);
+        let metrics = MenuMetrics::current();
+        assert!(size.width < metrics.min_width);
+        dropdown.layout(Rect::new(0.0, 0.0, size.width, size.height));
+        assert!(dropdown.menu_rect().width >= metrics.min_width);
+    }
+
+    #[test]
     fn menu_bar_trigger_measures_as_compact_text_without_arrow_space() {
         let menu_bar_dropdown = Dropdown::new("File", vec![MenuItem::new("Open", Action::Copy)])
             .with_trigger_style(DropdownTriggerStyle::MenuBar);
@@ -1932,7 +2059,7 @@ mod tests {
             visual.popup_radius,
             theme.spacing.radius_lg.min(theme.spacing.radius_md)
         );
-        assert_eq!(visual.row_font_size, theme.typography.small.font_size);
+        assert_eq!(visual.row_font_size, theme.typography.body.font_size);
         assert_eq!(
             visual.shortcut_font_size,
             theme.typography.metadata.font_size
@@ -1962,9 +2089,11 @@ mod tests {
         };
         d.paint(&mut ctx);
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Very long trigger label that must not cover the arrow"]
+        assert_eq!(encoder.texts.len(), 1);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(
+            !prefix.is_empty()
+                && "Very long trigger label that must not cover the arrow".starts_with(prefix)
         );
         assert_eq!(encoder.triangles, 1);
         assert_eq!(encoder.clips, vec![Rect::new(8.0, 0.0, 40.0, 28.0)]);
@@ -1991,9 +2120,11 @@ mod tests {
         };
         d.paint(&mut ctx);
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Disabled trigger label that should stay clipped"]
+        assert_eq!(encoder.texts.len(), 1);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(
+            !prefix.is_empty()
+                && "Disabled trigger label that should stay clipped".starts_with(prefix)
         );
         assert_eq!(encoder.triangles, 0);
         assert_eq!(encoder.clips, vec![Rect::new(8.0, 0.0, 64.0, 28.0)]);
@@ -2138,6 +2269,25 @@ mod tests {
     }
 
     #[test]
+    fn long_menus_keep_hit_targets_inside_a_compact_viewport() {
+        let view = Rect::new(10.0, 10.0, 600.0, 230.0);
+        let parent = Rect::new(420.0, 190.0, 140.0, 28.0);
+        let entries =
+            vec![MenuItem::new("非常长的工作区名称".repeat(12), Action::SaveProject); 4];
+        let sub = geometry::submenu_rect(parent, &entries, 8, 28.0, Some(view));
+        assert!(sub.x >= view.x && sub.x + sub.width <= parent.x);
+        assert!(sub.y + sub.height <= view.y + view.height);
+        let mut d = Dropdown::new("Audio", entries.iter().cycle().take(24).cloned().collect())
+            .with_max_visible_items(24);
+        d.layout(parent);
+        d.overlay_viewport.set(Some(view));
+        assert!(d.menu_rect().width <= view.width);
+        assert!(d.max_scroll_y() > 0.0);
+        d.scroll_offset = d.max_scroll_y();
+        assert_eq!(d.item_at(d.item_rect(23).center()), Some(23));
+    }
+
+    #[test]
     fn anchored_menu_rect_ignores_invalid_viewports() {
         let anchor = Rect::new(20.0, 30.0, 120.0, 28.0);
         let expected = Rect::new(20.0, 58.0, 160.0, 80.0);
@@ -2271,10 +2421,9 @@ mod tests {
             MenuRowPaint { enabled: false, active: false, hovered: false },
         );
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Disabled option with a very long label"]
-        );
+        assert_eq!(encoder.texts.len(), 1);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(!prefix.is_empty() && "Disabled option with a very long label".starts_with(prefix));
         assert_eq!(encoder.clips, vec![Rect::new(20.0, 20.0, 44.0, 24.0)]);
         assert_eq!(encoder.clip_pops, 1);
         assert_eq!(encoder.lines, 0);
@@ -2367,10 +2516,10 @@ mod tests {
             MenuRowPaint { enabled: true, active: false, hovered: false },
         );
 
-        assert_eq!(
-            encoder.texts,
-            vec!["Save Project With Long Label", "Ctrl+S"]
-        );
+        assert_eq!(encoder.texts.len(), 2);
+        let prefix = encoder.texts[0].strip_suffix('…').expect("elided label");
+        assert!(!prefix.is_empty() && "Save Project With Long Label".starts_with(prefix));
+        assert_eq!(encoder.texts[1], "Ctrl+S");
         assert_eq!(encoder.clips.len(), 2);
         assert!(encoder.clips[0].x < encoder.clips[1].x);
         assert_eq!(encoder.clip_pops, 2);
@@ -2391,6 +2540,23 @@ mod tests {
         iconized.layout(Rect::new(0.0, 0.0, 120.0, 28.0));
 
         assert!(iconized.menu_rect().width > plain.menu_rect().width);
+    }
+
+    #[test]
+    fn checked_workspace_name_fits_inside_popup_and_icon_padding() {
+        let label = "纪录片对白精剪 · Dialogue & Music 5.1 混音";
+        let mut item = MenuItem::new(label, Action::SaveProject);
+        item.checked = Some(true);
+        let mut dropdown = Dropdown::new("Audio", vec![item]);
+        dropdown.layout(Rect::new(0.0, 0.0, 110.0, 28.0));
+        let metrics = MenuMetrics::current();
+        let lane = dropdown.menu_rect().width
+            - 2.0 * (metrics.popup_padding + metrics.row_padding_x)
+            - metrics.row_icon_size
+            - metrics.row_icon_gap;
+        assert!(
+            lane >= crate::text_metrics::measure_single_line(label, metrics.measure_font_size).0
+        );
     }
 
     #[test]

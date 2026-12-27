@@ -1,0 +1,30 @@
+{
+  "api": 1,
+  "id": "studio.media-ingest",
+  "revision": 1,
+  "optional_permissions": ["edit"],
+  "commands": [
+    {
+      "id": "import",
+      "title": "Import media into editing workspace",
+      "steps": [
+        "workspace.editing",
+        "panel.assets",
+        "file.import_media"
+      ],
+      "menus": ["assets"]
+    }
+  ],
+  "translations": [
+    {
+      "target": "studio.media-ingest",
+      "locale": "zh-CN",
+      "labels": [
+        {
+          "key": "import",
+          "text": "切换剪辑工作区并导入媒体"
+        }
+      ]
+    }
+  ]
+}

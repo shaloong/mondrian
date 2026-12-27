@@ -410,6 +410,7 @@ fn request<'a>(
         output_height: workload.height,
         output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
         display_calibration: None,
+        presentation_backdrop: None,
         program_scopes: Some(scopes),
         signal_monitoring: None,
     }

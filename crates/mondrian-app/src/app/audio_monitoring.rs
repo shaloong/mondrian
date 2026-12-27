@@ -204,7 +204,9 @@ impl super::AppState {
             payload.track_id,
             payload.soloed,
         );
-        if let Err(error) = self.refresh_audio_playback_after_program_change() {
+        if self.source_monitor().is_none()
+            && let Err(error) = self.refresh_audio_playback_after_program_change()
+        {
             self.audio_monitoring.set_track_solo(
                 session_id,
                 sequence_id,
@@ -233,14 +235,15 @@ impl super::AppState {
         self.audio_monitoring.latest_meter(session_id, sequence_id)
     }
 
-    /// Exact active Program Output to monitoring-device layout mapping.
+    /// Exact currently monitored output to device layout mapping.
     pub fn active_audio_delivery_evidence(&self) -> Option<AudioDeliveryEvidence> {
-        let (session_id, sequence_id) =
-            self.authoring_session_id().zip(self.active_sequence_id())?;
+        let (session_id, sequence_id) = self
+            .authoring_session_id()
+            .zip(self.viewer_sequence().map(|sequence| sequence.id))?;
         self.audio_monitoring.delivery_evidence(session_id, sequence_id)
     }
 
-    /// Complete active Program Output to physical monitoring-stream evidence.
+    /// Complete currently monitored output to physical monitoring-stream evidence.
     ///
     /// A stale device selection, absent stream, or layout mismatch returns no
     /// evidence instead of composing facts from different generations.
@@ -303,12 +306,15 @@ mod tests {
             contract,
             callback_consumed_frames: 0,
             active_callback_consumed_frames: 0,
+            inactive_callback_frames: 0,
             active_duration: None,
             callback_count: 0,
-            underrun_frames: 0,
+            stream_sample_rate: contract.sample_rate,
+            stream_underrun_frames: 0,
             last_callback_frames: 0,
             last_callback_playback_delay: None,
             last_callback_playback_delay_uncertainty: None,
+            last_callback_clock_offset_ns: None,
             last_callback_age: None,
             buffered_frames: 0,
             stream_failed: false,

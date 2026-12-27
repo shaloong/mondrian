@@ -140,6 +140,7 @@ pub struct VideoScopesSurface {
     id: WidgetId,
     bounds: Rect,
     textures: Option<VideoScopesTextureSet>,
+    waiting_label: String,
     settings: VideoScopesSettings,
     signal_color_space: ColorSpace,
     on_settings_changed: Option<Box<dyn Fn(VideoScopesSettings) -> Action>>,
@@ -153,11 +154,18 @@ impl VideoScopesSurface {
             id: WidgetId::new(),
             bounds: Rect::ZERO,
             textures: None,
+            waiting_label: "Waiting for signal".into(),
             settings: VideoScopesSettings::default(),
             signal_color_space: ColorSpace::Rec709,
             on_settings_changed: None,
             pressed_control: None,
         }
+    }
+
+    /// Set the localized empty state shown until a scope frame is available.
+    pub fn with_waiting_label(mut self, label: String) -> Self {
+        self.waiting_label = label;
+        self
     }
 
     /// Attach the current coherent GPU texture set.
@@ -600,15 +608,22 @@ impl Widget for VideoScopesSurface {
                 };
                 ctx.encoder.draw_external_texture(key, *rect, uv, Color::WHITE);
             }
-        } else if let Some((_, first)) = rects.first() {
+        } else {
+            let Some((_, first)) = rects.first() else {
+                return;
+            };
             let style = &ctx.theme.typography.small;
-            ctx.encoder.draw_text_box(
-                "等待 Scopes tap",
-                style.font_size,
-                Point::new(first.x + gap, first.y + gap),
-                (first.width - gap * 2.0).max(1.0),
-                ctx.theme.colors.text_tertiary,
-            );
+            let (w, h) =
+                crate::text_metrics::measure_single_line(&self.waiting_label, style.font_size);
+            if first.width >= w + 2.0 * gap && first.height >= h {
+                ctx.encoder.draw_text(
+                    &self.waiting_label,
+                    style.font_size,
+                    Point::new(first.center().x - w * 0.5, first.center().y - h * 0.5),
+                    ctx.theme.colors.text_tertiary,
+                );
+            }
+            return;
         }
         for (kind, rect) in rects {
             match kind {

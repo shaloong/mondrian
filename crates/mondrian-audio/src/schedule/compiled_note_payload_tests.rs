@@ -101,8 +101,12 @@ impl AudioProcessorFactory for Factory {
     fn note_input_contract(&self) -> AudioProcessorNoteInputContract {
         self.0.note_queries.fetch_add(1, Ordering::Relaxed);
         AudioProcessorNoteInputContract {
-            completion: crate::AudioNoteCompletionPolicy::NativeEnd,
             ports: vec![AudioProcessorNoteInputPort {
+                completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                supports_pressure: true,
+                supports_choke: true,
+                channel_input: crate::AudioChannelInput::Unsupported,
+                tuning_channels: u16::MAX,
                 channel_count: 16,
                 port_key: PORT.to_owned(),
                 native_id: 17,
@@ -195,6 +199,7 @@ fn sequence() -> (Sequence, NativeAudioEditorLocator) {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: "owned.compiled-note-policy".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: Some([1; 32]),
             },
             bypassed: false,
@@ -230,6 +235,11 @@ fn add_score(sequence: &mut Sequence, locator: NativeAudioEditorLocator) {
             key: 60,
             on_velocity: -0.0,
             off_velocity: f64::from_bits(0x3fd3_3333_3333_3335),
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
 }
@@ -257,6 +267,41 @@ fn fixture() -> (PreparedAudioPlan, NativeAudioEditorLocator, Arc<Calls>) {
     assert_eq!(calls.resolves.load(Ordering::Relaxed), 1);
     assert_eq!(calls.creates.load(Ordering::Relaxed), 0);
     (score, locator, calls)
+}
+
+#[test]
+fn note_scratch_over_budget_is_refused_during_preparation_before_factory_create() {
+    let (mut sequence, locator) = sequence();
+    add_score(&mut sequence, locator);
+    let program = Arc::new(compiled(&sequence));
+    let calls = Arc::new(Calls::default());
+    let resolver = Resolver(Arc::clone(&calls));
+    let prepare = |budget_bytes| {
+        PreparedAudioPlan::prepare_admitted_notes(
+            Arc::clone(&program),
+            AudioRenderContract {
+                processor_session_scratch_budget_bytes: budget_bytes,
+                ..contract()
+            },
+            &AudioPreparationDependencies::default(),
+            &resolver,
+            None,
+        )
+    };
+    let plan = prepare(contract().processor_session_scratch_budget_bytes).unwrap();
+    let required_bytes = plan.schedule.summary.processor_session_scratch_bytes
+        + crate::processor_host::PreparedProcessorHost::note_storage_bytes(&plan.schedule).unwrap();
+    assert!(required_bytes > plan.schedule.summary.processor_session_scratch_bytes);
+    let budget_bytes = required_bytes - 1;
+    assert!(matches!(
+        prepare(budget_bytes),
+        Err(AudioCompileError::ProcessorScratchBudgetExceeded {
+            required_bytes: actual,
+            budget_bytes: limit,
+        }) if actual == required_bytes && limit == budget_bytes
+    ));
+    assert!(prepare(required_bytes).is_ok());
+    assert_eq!(calls.creates.load(Ordering::Relaxed), 0);
 }
 
 #[test]

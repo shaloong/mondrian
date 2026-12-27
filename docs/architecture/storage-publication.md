@@ -65,7 +65,11 @@ Seam.
 The Export Image Sequence Master Module is a direct consumer. It populates one
 identity-bound sibling with deterministic numbered frames, independently proves
 every frame's file representation and decode, hashes the complete inventory,
-and durably adds manifest schema 2 before publication. The final path uses only
+and durably adds manifest schema 3 before publication. The native encoder can
+schedule completed frames for synchronization by up to four idle Storage
+workers. The directory owner joins those workers before removing or publishing
+staging, reports any synchronization failure before the namespace move, and still
+flushes the complete tree at publication. The final path uses only
 create-new publication; cancellation and ordinary encoding/validation failure
 let the owned sibling clean itself up, while a failure after the source is
 preserved for namespace publication reports that exact recoverable staging path.

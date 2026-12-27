@@ -26,12 +26,13 @@ struct MondrianOpenFxNativeDiagnostic {
   uint64_t output_clear_ns; // Nested inside plugin Render; never add to its parent.
   uint64_t output_clear_bytes;
   uint64_t output_clear_calls;
+  uint64_t output_pixel_bytes;
   uint64_t phase_ns[MONDRIAN_OPENFX_NATIVE_PHASES];
 };
 #ifdef __cplusplus
 #include <chrono>
-static_assert(sizeof(MondrianOpenFxNativeDiagnostic) == 136);
-static_assert(offsetof(MondrianOpenFxNativeDiagnostic, phase_ns) == 40);
+static_assert(sizeof(MondrianOpenFxNativeDiagnostic) == 144);
+static_assert(offsetof(MondrianOpenFxNativeDiagnostic, phase_ns) == 48);
 #include <limits>
 namespace MondrianOpenFx {
   using DiagnosticClock = std::chrono::steady_clock;

@@ -507,13 +507,49 @@ pub fn estimate_viewer_gpu_active_working_set(
     )?;
 
     estimate.spatial = estimate_spatial(request)?;
+    let associated = request.may_have_associated_composite();
+    let rasters = request.program_raster_layout(associated);
+    let program_bpp = u64::from(request.program_output_texture_format().bytes_per_pixel());
+    if associated {
+        // Each independently encoded working raster has a full-float matte.
+        for (width, height, count) in [
+            (
+                request.output_width,
+                request.output_height,
+                1 + u64::from(rasters.separate_spatial_analysis),
+            ),
+            (request.width, request.height, u64::from(rasters.full_scope)),
+        ] {
+            estimate.spatial.checked_add(
+                ViewerGpuActiveTextureDemand::checked_repeated_texture(
+                    width,
+                    height,
+                    16,
+                    count,
+                    ViewerGpuActiveWorkingSetStage::Spatial,
+                )?,
+                ViewerGpuActiveWorkingSetStage::Spatial,
+            )?;
+        }
+    }
     estimate.program_output = ViewerGpuActiveTextureDemand::checked_texture(
         request.output_width,
         request.output_height,
         u64::from(request.program_output_texture_format().bytes_per_pixel()),
         ViewerGpuActiveWorkingSetStage::ProgramOutput,
     )?;
-    if request.has_distinct_scope_raster() {
+    if rasters.separate_spatial_analysis {
+        estimate.program_output.checked_add(
+            ViewerGpuActiveTextureDemand::checked_texture(
+                request.output_width,
+                request.output_height,
+                program_bpp,
+                ViewerGpuActiveWorkingSetStage::ProgramOutput,
+            )?,
+            ViewerGpuActiveWorkingSetStage::ProgramOutput,
+        )?;
+    }
+    if rasters.full_scope {
         estimate.program_output.checked_add(
             ViewerGpuActiveTextureDemand::checked_texture(
                 request.width,
@@ -532,7 +568,7 @@ pub fn estimate_viewer_gpu_active_working_set(
             8,
             ViewerGpuActiveWorkingSetStage::MonitorAdaptation,
         )?;
-        if request.has_distinct_monitor_scope_raster() {
+        if rasters.separate_monitor_scope {
             estimate.monitor_adaptation.checked_add(
                 ViewerGpuActiveTextureDemand::checked_texture(
                     request.width,
@@ -543,6 +579,17 @@ pub fn estimate_viewer_gpu_active_working_set(
                 ViewerGpuActiveWorkingSetStage::MonitorAdaptation,
             )?;
         }
+    }
+    if rasters.separate_monitor_analysis {
+        estimate.monitor_adaptation.checked_add(
+            ViewerGpuActiveTextureDemand::checked_texture(
+                request.output_width,
+                request.output_height,
+                8,
+                ViewerGpuActiveWorkingSetStage::MonitorAdaptation,
+            )?,
+            ViewerGpuActiveWorkingSetStage::MonitorAdaptation,
+        )?;
     }
     if request.signal_monitoring.is_some() {
         let format = if request.monitor_adaptation.requires_pass() {
@@ -665,6 +712,9 @@ fn estimate_source(
                     plan,
                     input.completion.gpu_suffix(),
                 )
+                .and_then(|requirements| {
+                    requirements.with_inline_device_frontiers(&input.completion)
+                })
                 .map_err(|_| {
                     ViewerGpuActiveWorkingSetEstimateError::InvalidHeterogeneousInput {
                         reason: "heterogeneous GPU recording requirements are invalid",
@@ -1075,7 +1125,7 @@ fn estimate_display_calibration(
             ViewerGpuActiveWorkingSetStage::DisplayCalibration,
         )?;
     }
-    let edge = u64::from(calibration.lut.edge_size());
+    let edge = u64::from(calibration.edge_size());
     let lut_bytes = edge
         .checked_mul(edge)
         .and_then(|texels| texels.checked_mul(edge))
@@ -1387,6 +1437,7 @@ mod tests {
             output_height: height,
             output_precision: ViewerGpuOutputPrecision::Encoded8,
             display_calibration: None,
+            presentation_backdrop: None,
             program_scopes: None,
             signal_monitoring: None,
         })
@@ -1616,14 +1667,8 @@ mod tests {
                     output_width: 4,
                     output_height: 4,
                     output_precision,
-                    display_calibration: display_calibration.map(|lut| {
-                        crate::ViewerGpuDisplayCalibration {
-                            lut,
-                            backdrop: crate::GpuDisplayCalibrationBackdrop::solid(
-                                mondrian_core::Color::BLACK,
-                            ),
-                        }
-                    }),
+                    display_calibration,
+                    presentation_backdrop: None,
                     program_scopes: None,
                     signal_monitoring: None,
                 })
@@ -1656,6 +1701,7 @@ mod tests {
             output_height: 4,
             output_precision: ViewerGpuOutputPrecision::Encoded8,
             display_calibration: None,
+            presentation_backdrop: None,
             program_scopes: None,
             signal_monitoring: Some(signal_monitoring),
         })

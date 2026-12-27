@@ -33,13 +33,32 @@ For event routing:
 ## Commands
 
 ```bash
-cargo test --workspace
-cargo test -p mondrian-ui-widgets
-cargo test -p mondrian-ui-events
-cargo test -p mondrian-app app_ui
+python scripts/cargo_test.py --workspace
+python scripts/cargo_test.py -p mondrian-ui-widgets
+python scripts/cargo_test.py -p mondrian-ui-events
+python scripts/cargo_test.py -p mondrian-app app_ui
 ```
 
+Build the sibling worker before running App extension tests from a clean tree
+with `cargo build --locked -p mondrian-extension-runtime`. Use the same target
+directory and profile as the tests. Package checks launch the real binary.
+
+Use the Python entry point (python3 on Unix) for local and CI regression runs.
+It forwards Cargo test arguments and gives the child processes a private
+temporary directory. Normal exits and test failures reclaim the entire run
+after Cargo returns, including project fixtures shared with background workers.
+Keep reports you need outside that directory. Direct cargo test, a killed
+launcher and explicit external paths do not have this cleanup guarantee.
+Run python scripts/test_scratch.py to check isolation and exit propagation.
+
 Ignored performance smoke tests write JSONL output when their env vars are set.
+
+Run `python3 scripts/arch_metrics.py --json` from a Git checkout to inspect
+direct normal workspace dependencies across targets. A forbidden dependency
+returns a nonzero status. Renderer preparation may read an immutable Timeline
+revision. Review the boundary with frame evaluation separately. File sizes,
+literal shader includes and Rust text matches include tests and only guide
+inspection. They cannot measure test coverage or prove a shader is unused.
 
 ## Frozen plugin host lab
 
@@ -66,7 +85,8 @@ with zero failures/ignored tests plus a successful native-owner report. Existing
 evidence directories and duplicate group IDs are refused. Failed, timed-out or
 unproved settlement cannot qualify a group. Receipts keep full-standard and
 full-performance qualification false; group elapsed time is not a plugin benchmark.
-See [the sprint record](plugin-host-sprint.md) for actual controls and boundaries.
+See [native qualification](native-plugin-compatibility.md) for executed
+controls and the [sprint index](plugin-host-sprint.md) for the capability matrices.
 
 If the native runner itself hangs, the PowerShell controller preserves the
 original failure and uses one two-second observation budget after requesting

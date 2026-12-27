@@ -1,0 +1,16 @@
+{
+  "api": 1,
+  "id": "studio.paste-shots",
+  "revision": 1,
+  "commands": [{
+    "id": "paste",
+    "title": "Preview pasted shot settings…",
+    "menus": ["edit"],
+    "multiple": true,
+    "preview": true,
+    "steps": [{"paste_settings": ["scale", "opacity"]}]
+  }],
+  "translations": [{"target":"studio.paste-shots", "locale":"zh-CN", "labels":[
+    {"key":"paste", "text":"预览粘贴的镜头设置…"}
+  ]}]
+}

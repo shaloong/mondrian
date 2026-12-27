@@ -85,6 +85,7 @@ pub(super) fn response_tag(response: &WorkerResponse) -> u32 {
         WorkerResponse::CompletedWithPending(_) => 2,
         WorkerResponse::DeferredForConfiguration(_) => 3,
         WorkerResponse::NotesCompleted { .. } => 4,
+        WorkerResponse::TailChanged { .. } => 5,
     }
 }
 
@@ -164,6 +165,27 @@ impl ShutdownReport {
 
     pub(in crate::processor_isolation) fn successful(&self) -> bool {
         self.successful
+    }
+
+    #[cfg(all(test, windows))]
+    pub(in crate::processor_isolation) fn graceful_spans(&self) -> (Duration, Duration) {
+        assert!(
+            self.successful() && self.cleanup.kill.is_none(),
+            "expected original graceful shutdown: {self:?}"
+        );
+        let ack = self
+            .response_read
+            .as_ref()
+            .filter(|response| response.outcome == Ok(response_tag(&WorkerResponse::Completed)))
+            .unwrap_or_else(|| panic!("missing successful Shutdown acknowledgement: {self:?}"));
+        let exit = self
+            .exit_loop
+            .as_ref()
+            .filter(
+                |exit| matches!(exit.outcome, ChildObservation::Exited(status) if status.success()),
+            )
+            .unwrap_or_else(|| panic!("missing normal child exit: {self:?}"));
+        (ack.elapsed, exit.elapsed)
     }
 
     pub(in crate::processor_isolation) fn validation_result(

@@ -293,8 +293,22 @@ fn project_close_waits_for_previous_serial_timeline_binding() {
         assert_eq!(output.lock().queued, 0);
 
         release.release();
-        // This read is deliberately AFTER release. The request producer above
-        // never calls a Timeline getter that could lock the occupied Runtime.
+        // Wait for the serial query before the test reads the verifier under
+        // the Runtime lock. Production close uses a nonblocking lock here.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            state.poll_project_audio_close_queue().unwrap();
+            match state.project_audio_close_status_for_test() {
+                Some(Ok(mondrian_media::AudioPcmSourceCloseStatus::Pending)) => {}
+                Some(Ok(mondrian_media::AudioPcmSourceCloseStatus::Closed)) => break,
+                _ => panic!("the original serial query must succeed"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "serial source-close query did not settle"
+            );
+            std::thread::yield_now();
+        }
         let verifier = weak.upgrade().unwrap().owner_installation_verifier().unwrap();
         let claim = verifier.current_claim().expect("still installed before terminal close poll");
         assert!(verifier.validate(&claim).is_ok());

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mondrian_audio::{
     AudioProcessorResolver, AudioRuntimeResourceGrant, BuiltInAudioProcessorResolver,
 };
@@ -18,10 +18,10 @@ use mondrian_core::{
     ExecutionCancellationToken, ExecutionDeadlineStatus, ExecutionPriority,
     ExecutionTerminalDisposition, ExecutionTerminalEvidence, JobId,
 };
-use mondrian_media::AudioSourceCacheConfig;
+use mondrian_media::{AudioSourceCacheConfig, PreviewDecodeCpuBudget};
 use mondrian_renderer::{
     GpuVisualFrameExecutionResourceGrant, RenderGpuOutputExecutionResourceGrant,
-    TimelineCpuWorkingSetGrant,
+    TimelineCpuExecutionPolicy, TimelineCpuWorkingSetGrant,
 };
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ use super::{
     JobExecutionResult,
 };
 
-/// Maximum number of admitted jobs that may be pending or executing.
+/// Maximum number of pending, executing, or retained retry payloads.
 pub const EXPORT_IN_FLIGHT_CAPACITY: usize = 64;
 /// Maximum number of lightweight terminal snapshots retained without user cleanup.
 pub const EXPORT_TERMINAL_HISTORY_CAPACITY: usize = 256;
@@ -66,7 +66,10 @@ pub struct ExportExecutionResourcePolicy {
     /// can exceed a container or qualification process task grant.
     pub ffmpeg_filter_threads: usize,
     /// Maximum FFmpeg codec workers admitted for each input or output codec.
+    /// Applies to the attempt's external encoding process.
     pub ffmpeg_codec_threads: usize,
+    /// Maximum FFmpeg workers for a visual source decoder opened by this attempt.
+    pub visual_decoder_threads_per_session: usize,
     /// Maximum prepared Sequence visual programs in the frozen reachable closure.
     pub visual_program_entries: usize,
     /// Maximum aggregate conservative logical bytes for that visual closure.
@@ -79,8 +82,13 @@ pub struct ExportExecutionResourcePolicy {
     pub effect_cache_entries: usize,
     /// Aggregate retained Effect pixel/node bytes.
     pub effect_cache_bytes: usize,
-    /// Maximum transient Temporal/ROI working bytes for one frame.
+    /// Maximum simultaneously live CPU Effect working bytes for one frame.
     pub effect_working_bytes: usize,
+    /// Per-frame GPU Effect device and transfer limits.
+    pub effect_gpu_working_bytes: usize,
+    /// Maximum retained CPU working bytes for exact temporal processor media pictures.
+    /// A zero grant disables retention without restricting a valid Source request.
+    pub temporal_working_source_bytes: usize,
     /// Logical temporary backing available to simultaneous Clean Plate windows in this attempt.
     pub clean_plate_backing_bytes: u64,
     /// Maximum frame-independent native Effect instances retained by this job.
@@ -91,6 +99,13 @@ pub struct ExportExecutionResourcePolicy {
     ///
     /// This is frozen per attempt and does not shrink with cache pressure.
     pub cpu_composite_working_set: TimelineCpuWorkingSetGrant,
+    /// CPU visual worker and parallel-dispatch policy for this attempt's
+    /// compositor, native effect actions and native image encoding.
+    pub cpu_visual_execution: TimelineCpuExecutionPolicy,
+    /// Maximum bytes for one additional packed image while encoding overlaps
+    /// rendering. Zero keeps encoding synchronous. The encoder still uses
+    /// the same CPU pool and only encodes one image at a time.
+    pub image_encode_ahead_bytes: usize,
     /// Maximum retained GPU Effect plans or deterministic blockers.
     pub effect_gpu_plan_entries: usize,
     /// Conservative retained bytes for GPU Effect planning.
@@ -132,6 +147,9 @@ pub struct ExportExecutionResourcePolicy {
     pub title_font_bytes: usize,
     /// Job-local decoded-audio source cache residency.
     pub audio_source_cache: AudioSourceCacheConfig,
+    /// Permit one scoped PCM writer to overlap loudness analysis and disk
+    /// output with the next graph block. Never runs a second audio graph.
+    pub audio_pcm_write_ahead: bool,
     /// Closure-wide hard grant for the immutable attempt's Audio Runtime.
     pub audio_runtime_grant: AudioRuntimeResourceGrant,
 }
@@ -142,6 +160,8 @@ impl Default for ExportExecutionResourcePolicy {
             opportunistic_gpu_acceleration: true,
             ffmpeg_filter_threads: 1,
             ffmpeg_codec_threads: 1,
+            visual_decoder_threads_per_session: PreviewDecodeCpuBudget::default()
+                .max_decoder_threads_per_worker,
             visual_program_entries: 32,
             visual_program_bytes: 64 * 1024 * 1024,
             lut_cache_entries: 8,
@@ -149,6 +169,8 @@ impl Default for ExportExecutionResourcePolicy {
             effect_cache_entries: 32,
             effect_cache_bytes: 96 * 1024 * 1024,
             effect_working_bytes: 384 * 1024 * 1024,
+            effect_gpu_working_bytes: 384 * 1024 * 1024,
+            temporal_working_source_bytes: 64 * 1024 * 1024,
             clean_plate_backing_bytes: 32 * 1024 * 1024 * 1024,
             effect_processor_instances: 4,
             effect_processor_bytes: 192 * 1024 * 1024,
@@ -156,6 +178,8 @@ impl Default for ExportExecutionResourcePolicy {
                 max_active_bytes: 1024 * 1024 * 1024,
                 max_retained_scratch_bytes: 512 * 1024 * 1024,
             },
+            cpu_visual_execution: TimelineCpuExecutionPolicy::default(),
+            image_encode_ahead_bytes: 128 * 1024 * 1024,
             effect_gpu_plan_entries: 32,
             effect_gpu_plan_bytes: 2 * 1024 * 1024,
             heterogeneous_route_contract_entries: 32,
@@ -174,6 +198,7 @@ impl Default for ExportExecutionResourcePolicy {
             title_cache_bytes: 64 * 1024 * 1024,
             title_font_bytes: 128 * 1024 * 1024,
             audio_source_cache: AudioSourceCacheConfig::new(16, 64 * 1024 * 1024, 2),
+            audio_pcm_write_ahead: std::thread::available_parallelism().is_ok_and(|n| n.get() > 1),
             audio_runtime_grant: AudioRuntimeResourceGrant::new(
                 64,
                 768 * 1024 * 1024,
@@ -411,6 +436,17 @@ impl std::fmt::Display for ExportFailure {
     }
 }
 
+/// First nonterminal job in queue order and the total number still unfinished.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnfinishedExportProgress {
+    /// Status of the first unfinished job.
+    pub status: JobStatus,
+    /// Progress detail sampled with the status under the same queue lock.
+    pub detail: ExportProgressDetail,
+    /// Includes pending and cancelling jobs.
+    pub count: usize,
+}
+
 /// Observable lifecycle state for one admitted export job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -519,7 +555,7 @@ pub struct RenderJob {
     id: JobId,
     pub(crate) config: ExportConfig,
     pub(crate) regulatory_pse: Mutex<Option<crate::PreparedRegulatoryPseProvider>>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl RenderJob {
@@ -529,7 +565,7 @@ impl RenderJob {
             id: JobId::new(),
             config,
             regulatory_pse: Mutex::new(None),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -561,11 +597,11 @@ pub struct ExportJobSnapshot {
     /// Bounded execution diagnostics.
     pub diagnostics: ExportJobDiagnostics,
     /// Admission timestamp.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Worker-dispatch timestamp.
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     /// Authoritative terminal timestamp.
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     /// Shared terminal evidence, present only after completion.
     pub terminal_evidence: Option<ExecutionTerminalEvidence>,
     /// Deliverable publication evidence, present after an attempted
@@ -573,6 +609,9 @@ pub struct ExportJobSnapshot {
     pub artifact_publication: Option<ExportArtifactPublicationEvidence>,
     /// Whether this attempt crossed the worker execution boundary.
     pub executed: bool,
+    /// A reversible terminal attempt still owns its immutable retry input.
+    #[serde(default)]
+    pub can_retry: bool,
 }
 
 /// Structured reason why a submission was not admitted.
@@ -594,6 +633,8 @@ pub enum ExportAdmissionError {
     WorkerUnavailable { detail: String },
     /// The queue can no longer issue a unique monotonic attempt generation.
     GenerationExhausted,
+    /// The specified job no longer owns a retryable immutable input.
+    RetryUnavailable { job_id: JobId },
     /// The queue has entered its permanent shutdown state.
     QueueShutdown,
 }
@@ -628,6 +669,9 @@ impl std::fmt::Display for ExportAdmissionError {
             Self::WorkerUnavailable { detail } => formatter.write_str(detail),
             Self::GenerationExhausted => {
                 formatter.write_str("export attempt generation space is exhausted")
+            }
+            Self::RetryUnavailable { job_id } => {
+                write!(formatter, "export retry is unavailable for {job_id}")
             }
             Self::QueueShutdown => formatter.write_str("export queue has shut down"),
         }
@@ -845,9 +889,20 @@ struct ExportQueueCounters {
 struct ExportJobEntry {
     snapshot: ExportJobSnapshot,
     payload: Option<RenderJob>,
+    // The original configuration after the executor and native attempt owner
+    // have settled. No live resource grant or cancellation authority is reused.
+    retry_config: Option<Box<ExportConfig>>,
     cancellation: ExecutionCancellationToken,
     output_key: String,
     execution_yielded: bool,
+}
+
+impl ExportJobEntry {
+    fn public_snapshot(&self) -> ExportJobSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.can_retry = self.retry_config.is_some();
+        snapshot
+    }
 }
 
 #[derive(Default)]
@@ -1066,13 +1121,35 @@ impl ExportExecutionGate {
         phase: ExportProgressPhase,
         cancellation: &ExecutionCancellationToken,
     ) -> bool {
+        self.wait_at_boundary_before_yield(phase, cancellation, || Ok(())).is_ok()
+    }
+
+    /// Settle work issued before this boundary before marking the owner yielded.
+    /// The callback runs outside the queue lock and can report a terminal error.
+    pub(crate) fn wait_at_boundary_before_yield(
+        &self,
+        phase: ExportProgressPhase,
+        cancellation: &ExecutionCancellationToken,
+        before_yield: impl FnOnce() -> Result<(), JobExecutionResult>,
+    ) -> Result<(), JobExecutionResult> {
         match &self.authority {
             ExportExecutionGateAuthority::Queue { inner, job_id, generation, .. } => {
-                wait_at_queue_execution_boundary(inner, *job_id, *generation, phase, cancellation)
+                wait_at_queue_execution_boundary(
+                    inner,
+                    *job_id,
+                    *generation,
+                    phase,
+                    cancellation,
+                    before_yield,
+                )
             }
             #[cfg(test)]
             ExportExecutionGateAuthority::AlwaysOpen => {
-                phase == ExportProgressPhase::Publishing || !cancellation.is_canceled()
+                if phase == ExportProgressPhase::Publishing || !cancellation.is_canceled() {
+                    Ok(())
+                } else {
+                    Err(JobExecutionResult::Cancelled)
+                }
             }
         }
     }
@@ -1084,16 +1161,18 @@ fn wait_at_queue_execution_boundary(
     generation: u64,
     phase: ExportProgressPhase,
     cancellation: &ExecutionCancellationToken,
-) -> bool {
+    before_yield: impl FnOnce() -> Result<(), JobExecutionResult>,
+) -> Result<(), JobExecutionResult> {
+    let mut before_yield = Some(before_yield);
     let mut state = inner.state.lock();
     loop {
         let Some(index) = state.jobs.iter().position(|entry| {
             entry.snapshot.id == job_id && entry.snapshot.generation == generation
         }) else {
-            return false;
+            return Err(JobExecutionResult::Cancelled);
         };
         if state.jobs[index].snapshot.publication == ExportPublicationState::Committing {
-            return true;
+            return Ok(());
         }
         if state.jobs[index].snapshot.status.is_terminal()
             || cancellation.is_canceled()
@@ -1103,7 +1182,7 @@ fn wait_at_queue_execution_boundary(
                 state.jobs[index].execution_yielded = false;
                 inner.mark_diagnostics_changed_locked(&state);
             }
-            return false;
+            return Err(JobExecutionResult::Cancelled);
         }
         if state.dispatch_enabled {
             let entry = &mut state.jobs[index];
@@ -1121,7 +1200,13 @@ fn wait_at_queue_execution_boundary(
             } else if changed {
                 inner.mark_diagnostics_changed_locked(&state);
             }
-            return true;
+            return Ok(());
+        }
+        if let Some(settle) = before_yield.take() {
+            drop(state);
+            settle()?;
+            state = inner.state.lock();
+            continue;
         }
         if !state.jobs[index].execution_yielded {
             state.jobs[index].execution_yielded = true;
@@ -1313,6 +1398,13 @@ impl RenderQueue {
     pub fn enqueue(&self, mut job: RenderJob) -> Result<JobId, ExportAdmissionError> {
         if self.inner.shutdown.load(Ordering::Acquire) {
             return self.reject(ExportAdmissionError::QueueShutdown);
+        }
+        if job.config.output_policy == ExportOutputPolicy::OverwriteExisting
+            && !job.config.preset.supports_replace_existing()
+        {
+            return self.reject(ExportAdmissionError::InvalidDelivery {
+                detail: "directory deliverables require create-only publication".to_owned(),
+            });
         }
         if let Err(detail) = super::final_broadcast_qc::validate_admission(&job.config) {
             return self.reject(ExportAdmissionError::InvalidDelivery { detail });
@@ -1532,19 +1624,84 @@ impl RenderQueue {
             terminal_evidence: None,
             artifact_publication: None,
             executed: false,
+            can_retry: false,
         };
         state.jobs.push_back(ExportJobEntry {
             snapshot,
             payload: Some(job),
+            retry_config: None,
             cancellation: ExecutionCancellationToken::new(),
             output_key,
             execution_yielded: false,
         });
+        trim_retry_payloads(&mut state);
         state.counters.admissions = state.counters.admissions.saturating_add(1);
         self.inner.mark_jobs_changed_locked(&mut state);
         drop(state);
         self.inner.wake.notify_one();
         Ok(id)
+    }
+
+    /// Admit a fresh attempt using the original frozen execution input.
+    ///
+    /// The old attempt is claimed exactly once. Admission failures restore its
+    /// retry input while the terminal entry and heavy-payload capacity survive.
+    /// Every retry has a new job, generation and cancellation token. It always
+    /// uses create-only publication, including for a newly selected destination.
+    /// Jobs borrowing a phase-bound external provider require fresh admission
+    /// from that provider's owner and do not leave a retry payload.
+    pub fn retry(
+        &self,
+        id: JobId,
+        output_path: Option<PathBuf>,
+    ) -> Result<JobId, ExportAdmissionError> {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return self.reject(ExportAdmissionError::QueueShutdown);
+        }
+        let original = {
+            let mut state = self.inner.state.lock();
+            let original = state
+                .jobs
+                .iter_mut()
+                .find(|entry| entry.snapshot.id == id)
+                .and_then(|entry| entry.retry_config.take());
+            if original.is_some() {
+                self.inner.mark_jobs_changed_locked(&mut state);
+            }
+            original
+        };
+        let Some(original) = original else {
+            return self.reject(ExportAdmissionError::RetryUnavailable { job_id: id });
+        };
+        let mut config = (*original).clone();
+        if let Some(output_path) = output_path {
+            config.output_path = output_path;
+        }
+        config.output_policy = ExportOutputPolicy::CreateNew;
+        let outcome = self.enqueue(RenderJob::new(config));
+        if outcome.is_err() {
+            let mut state = self.inner.state.lock();
+            if !state.shutdown_requested
+                && let Some(entry) = state.jobs.iter_mut().find(|entry| entry.snapshot.id == id)
+            {
+                entry.retry_config = Some(original);
+                trim_retry_payloads(&mut state);
+                self.inner.mark_jobs_changed_locked(&mut state);
+            }
+        }
+        outcome
+    }
+
+    /// Whether an exact retry input is still retained for a terminal attempt.
+    pub fn can_retry(&self, id: JobId) -> bool {
+        !self.inner.shutdown.load(Ordering::Acquire)
+            && self
+                .inner
+                .state
+                .lock()
+                .jobs
+                .iter()
+                .any(|entry| entry.snapshot.id == id && entry.retry_config.is_some())
     }
 
     fn reject<T>(&self, error: ExportAdmissionError) -> Result<T, ExportAdmissionError> {
@@ -1555,6 +1712,22 @@ impl RenderQueue {
         Err(error)
     }
 
+    /// Read current progress without cloning paths, presets or terminal evidence.
+    pub fn unfinished_progress(&self) -> Option<UnfinishedExportProgress> {
+        let state = self.inner.state.lock();
+        let mut jobs = state
+            .jobs
+            .iter()
+            .map(|entry| &entry.snapshot)
+            .filter(|job| !job.status.is_terminal());
+        let first = jobs.next()?;
+        Some(UnfinishedExportProgress {
+            status: first.status.clone(),
+            detail: first.progress.detail,
+            count: 1 + jobs.count(),
+        })
+    }
+
     /// Return lightweight snapshots without cloning any timeline or media payload.
     pub fn list_jobs(&self) -> Vec<ExportJobSnapshot> {
         self.inner
@@ -1562,7 +1735,7 @@ impl RenderQueue {
             .lock()
             .jobs
             .iter()
-            .map(|entry| entry.snapshot.clone())
+            .map(ExportJobEntry::public_snapshot)
             .collect()
     }
 
@@ -1604,10 +1777,11 @@ impl RenderQueue {
             JobStatus::Pending => {
                 let entry = &mut state.jobs[index];
                 entry.cancellation.cancel();
-                entry.payload = None;
+                entry.retry_config =
+                    entry.payload.take().and_then(|job| retained_retry_input(job.config));
                 entry.snapshot.status = JobStatus::Cancelled;
                 entry.snapshot.publication = ExportPublicationState::NotPublished;
-                entry.snapshot.completed_at = Some(Utc::now());
+                entry.snapshot.completed_at = Some(Timestamp::now());
                 entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
                     generation: entry.snapshot.generation,
                     priority: ExecutionPriority::UserInitiated,
@@ -1735,7 +1909,7 @@ impl RenderQueue {
             cancellations: state.counters.cancellations,
             rendered_frames: state.counters.rendered_frames,
             durable_artifacts: state.counters.durable_artifacts,
-            jobs: state.jobs.iter().map(|entry| entry.snapshot.clone()).collect(),
+            jobs: state.jobs.iter().map(ExportJobEntry::public_snapshot).collect(),
             ..ExportQueueDiagnostics::default()
         };
         diagnostics.running_yield_requested = !state.dispatch_enabled
@@ -1977,13 +2151,14 @@ impl RenderQueue {
         let mut pending_cancellations = 0_u64;
         if first_request {
             for entry in &mut state.jobs {
+                entry.retry_config = None;
                 match entry.snapshot.status {
                     JobStatus::Pending => {
                         entry.cancellation.cancel();
                         entry.payload = None;
                         entry.snapshot.status = JobStatus::Cancelled;
                         entry.snapshot.publication = ExportPublicationState::NotPublished;
-                        entry.snapshot.completed_at = Some(Utc::now());
+                        entry.snapshot.completed_at = Some(Timestamp::now());
                         entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
                             generation: entry.snapshot.generation,
                             priority: ExecutionPriority::UserInitiated,
@@ -2086,7 +2261,10 @@ fn export_worker_loop(inner: Arc<RenderQueueInner>, executor: Arc<dyn ExportExec
                 ExportWorkerOutcome::Panicked
             }
         };
-        publish_terminal(&inner, job_id, generation, outcome);
+        let RenderJob { config, regulatory_pse, .. } = work.job;
+        // Do not retain the attempt's prepared external provider in history.
+        drop(regulatory_pse);
+        publish_terminal(&inner, job_id, generation, outcome, config);
     }
 }
 
@@ -2115,7 +2293,7 @@ fn take_next_pending_job(inner: &RenderQueueInner) -> Option<ExportWork> {
                     "admitted export payload was unavailable at dispatch",
                 ));
                 entry.snapshot.publication = ExportPublicationState::NotPublished;
-                entry.snapshot.completed_at = Some(Utc::now());
+                entry.snapshot.completed_at = Some(Timestamp::now());
                 entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
                     generation,
                     priority: ExecutionPriority::UserInitiated,
@@ -2130,7 +2308,7 @@ fn take_next_pending_job(inner: &RenderQueueInner) -> Option<ExportWork> {
             let resource_policy = state.resource_policy;
             let entry = &mut state.jobs[index];
             entry.snapshot.status = JobStatus::Running { phase: ExportProgressPhase::Preparing };
-            entry.snapshot.started_at = Some(Utc::now());
+            entry.snapshot.started_at = Some(Timestamp::now());
             entry.snapshot.executed = true;
             let work = ExportWork {
                 job,
@@ -2222,6 +2400,7 @@ fn publish_terminal(
     job_id: JobId,
     generation: u64,
     outcome: ExportWorkerOutcome,
+    config: ExportConfig,
 ) {
     let mut state = inner.state.lock();
     let Some(index) = state
@@ -2373,7 +2552,17 @@ fn publish_terminal(
             )
         }
     };
+    let retain_retry = !state.shutdown_requested
+        && publication == ExportPublicationState::NotPublished
+        && matches!(status, JobStatus::Cancelled | JobStatus::Failed(_));
+    let retry_config = if retain_retry {
+        retained_retry_input(config)
+    } else {
+        drop(config);
+        None
+    };
     let entry = &mut state.jobs[index];
+    entry.retry_config = retry_config;
     if matches!(status, JobStatus::Completed) {
         entry.snapshot.progress = ExportProgress::publishing(1.0);
     }
@@ -2381,7 +2570,7 @@ fn publish_terminal(
     entry.snapshot.publication = publication;
     entry.snapshot.artifact_publication = artifact_publication;
     entry.snapshot.status = status;
-    entry.snapshot.completed_at = Some(Utc::now());
+    entry.snapshot.completed_at = Some(Timestamp::now());
     entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
         generation,
         priority: ExecutionPriority::UserInitiated,
@@ -2392,6 +2581,30 @@ fn publish_terminal(
     inner.mark_jobs_changed_locked(&mut state);
     drop(state);
     inner.wake.notify_all();
+}
+
+/// A borrowed external phase authority carries its own deadline, cancellation,
+/// and live file leases. Only its caller can admit another phase with fresh
+/// authority. Release it before publishing terminal completion.
+fn retained_retry_input(config: ExportConfig) -> Option<Box<ExportConfig>> {
+    config.approved_bmx.is_none().then(|| Box::new(config))
+}
+
+/// Heavy retry inputs share the existing in-flight admission capacity. Keep
+/// lightweight terminal facts, but release the oldest retry inputs when new
+/// work needs the same ownership budget.
+fn trim_retry_payloads(state: &mut ExportQueueState) {
+    let live = state.jobs.iter().filter(|entry| !entry.snapshot.status.is_terminal()).count();
+    let available = EXPORT_IN_FLIGHT_CAPACITY.saturating_sub(live);
+    let mut retained = state.jobs.iter().filter(|entry| entry.retry_config.is_some()).count();
+    for entry in &mut state.jobs {
+        if retained <= available {
+            break;
+        }
+        if entry.retry_config.take().is_some() {
+            retained -= 1;
+        }
+    }
 }
 
 fn trim_terminal_history(state: &mut ExportQueueState) {

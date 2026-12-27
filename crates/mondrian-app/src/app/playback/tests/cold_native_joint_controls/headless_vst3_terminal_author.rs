@@ -1,14 +1,17 @@
 //! Two real owned VST3 prefixes share one App author group and Media Source.
 //! Each real four-frame Preroll window triggers mode13; output never activates.
 //! This qualifies joint author custody, not PCM samples or a physical device.
-#![cfg(windows)]
+use super::native_author_test_support::{
+    assert_export_refuses_pending_native_audio, initialize_nonzero_audio,
+    prepare_app_native_control_with_instance, ColdNativeControl,
+};
 use super::*;
 use mondrian_core::{
-    ExactAutomationCurve, ExecutionCancellationToken, NativeAudioAuthorCallback,
-    NativeAudioAuthorCompletion, NativeAudioAuthorProposal,
-    NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
-    NativeAudioEditorControlRefusal as EditorRefusal, NativeAudioEditorTarget,
-    NativeAudioParameterRescanKind, ParameterId,
+    AutomationSegmentInterpolation, ExactAutomationCurve, ExactAutomationKeyframe,
+    ExecutionCancellationToken, NativeAudioAuthorCallback, NativeAudioAuthorCompletion,
+    NativeAudioAuthorProposal, NativeAudioEditorControlIntent as Intent,
+    NativeAudioEditorControlOutcome as Outcome, NativeAudioEditorControlRefusal as EditorRefusal,
+    NativeAudioEditorTarget, NativeAudioParameterRescanKind, ParameterId,
 };
 use mondrian_media::{
     AudioPcmNativeAuthorHandoffRefusal as AuthorRefusal,
@@ -17,6 +20,8 @@ use mondrian_media::{
 use std::collections::BTreeMap;
 
 const CLASS: &str = "61921CF43A2B4A68AE5AE08241D85E22";
+const BLOCK_FRAMES: usize = 4;
+const GAIN_VALUES: [f64; 2] = [0.75, 0.5];
 
 // The existing initial-values fixture state, identical to Audio's mode13 input.
 // This constructs only owned native bytes; it never constructs a proposal/lease.
@@ -34,7 +39,7 @@ fn initial_mode13() -> Vec<u8> {
     state
 }
 
-fn actual_rescan(proposal: &NativeAudioAuthorProposal, gain: &ParameterId) -> u32 {
+fn actual_rescan(proposal: &NativeAudioAuthorProposal, gain: &ParameterId, expected: f64) -> u32 {
     assert!(proposal.terminal());
     assert_eq!(
         proposal.completion(),
@@ -50,7 +55,7 @@ fn actual_rescan(proposal: &NativeAudioAuthorProposal, gain: &ParameterId) -> u3
         panic!("one actual controller rescan, not a fabricated author update");
     };
     assert_eq!(*kind, NativeAudioParameterRescanKind::Values);
-    assert_eq!(values.as_slice(), [(gain.clone(), 0.75_f64.to_bits())]);
+    assert_eq!(values.as_slice(), [(gain.clone(), expected.to_bits())]);
     let state = proposal
         .state()
         .expect("actual same-instance component/controller save")
@@ -62,7 +67,7 @@ fn actual_rescan(proposal: &NativeAudioAuthorProposal, gain: &ParameterId) -> u3
     }
     let mut native = b"MIV1".to_vec();
     native.extend_from_slice(&1_u32.to_le_bytes());
-    native.extend_from_slice(&0.75_f64.to_le_bytes());
+    native.extend_from_slice(&expected.to_le_bytes());
     native.extend_from_slice(&13_u32.to_le_bytes());
     assert_eq!(&state[28..48], native.as_slice());
     assert_eq!(&state[52..72], native.as_slice());
@@ -80,19 +85,19 @@ fn actual_rescan(proposal: &NativeAudioAuthorProposal, gain: &ParameterId) -> u3
 }
 
 #[test]
-#[ignore = "current normal Product and owned initial-values mode13 DLL; two real App terminal owners, software Preroll only, no PCM-sample/GUI/device qualification"]
+#[ignore = "current normal Product and owned initial-values mode13 plugin; two real App terminal owners, software Preroll only, no PCM-sample/GUI/device qualification"]
 fn app_vst3_peer_terminal_author_publishes_one_frontier_and_closes_same_source() {
     run_terminal_frontiers(1);
 }
 
 #[test]
-#[ignore = "current normal Product and owned initial-values mode13 DLL; two successive real dual-owner App frontiers, software Media Preroll authority only, no PCM-sample/Engine-clock/device qualification"]
+#[ignore = "current normal Product and owned initial-values mode13 plugin; two successive real dual-owner App frontiers, software Media Preroll authority only, no PCM-sample/Engine-clock/device qualification"]
 fn app_vst3_successive_terminal_frontiers_preserve_same_source_and_native_objects() {
     run_terminal_frontiers(2);
 }
 
 fn run_terminal_frontiers(frontier_count: usize) {
-    assert!(matches!(frontier_count, 1 | 2));
+    assert!((1..=GAIN_VALUES.len()).contains(&frontier_count));
     let deadline = Instant::now() + Duration::from_secs(30);
     let material = |name| {
         let path = std::path::PathBuf::from(
@@ -114,9 +119,10 @@ fn run_terminal_frontiers(frontier_count: usize) {
         .iter()
         .any(|descriptor| descriptor.class_id == CLASS));
     let config = mondrian_media::AudioPlaybackConfig {
-        chunk_frames: 4,
-        preroll_frames: 4,
-        high_watermark_frames: 4,
+        sample_rate: audio_anchor(0).rate().hz(),
+        chunk_frames: BLOCK_FRAMES,
+        preroll_frames: BLOCK_FRAMES,
+        high_watermark_frames: BLOCK_FRAMES,
         max_in_flight: 1,
         ..mondrian_media::AudioPlaybackConfig::product_default()
     };
@@ -134,6 +140,7 @@ fn run_terminal_frontiers(frontier_count: usize) {
     };
     let gain = ParameterId::new_static("vst3.param.0");
     let mut instances = Vec::with_capacity(2);
+    let mut authored_curves = BTreeMap::new();
     for _ in 0..2 {
         let seed = initial_mode13();
         let mut instance = vst3
@@ -145,9 +152,24 @@ fn run_terminal_frontiers(frontier_count: usize) {
             seed.as_slice()
         );
         assert!(!instance.bypassed);
-        instance
-            .set_parameter_automation(ExactAutomationCurve::new(gain.clone(), 0.75).unwrap())
+        let mut curve = ExactAutomationCurve::new(gain.clone(), GAIN_VALUES[0]).unwrap();
+        if frontier_count > 1 {
+            // Mode 13 requests a rescan when a new value reaches its control
+            // setter. Supply a real step at the second PCM boundary.
+            let mut first = ExactAutomationKeyframe::linear(TimelineTime::ZERO, GAIN_VALUES[0]);
+            first.interpolation_to_next = AutomationSegmentInterpolation::Hold;
+            let boundary = TimelineTime::new(
+                i64::try_from(BLOCK_FRAMES).unwrap(),
+                i64::from(config.sample_rate),
+            )
             .unwrap();
+            curve.set_keyframe(first).unwrap();
+            curve
+                .set_keyframe(ExactAutomationKeyframe::linear(boundary, GAIN_VALUES[1]))
+                .unwrap();
+        }
+        authored_curves.insert(instance.id, curve.clone());
+        instance.set_parameter_automation(curve).unwrap();
         instances.push(instance);
     }
     let second = instances.pop().unwrap();
@@ -165,7 +187,7 @@ fn run_terminal_frontiers(frontier_count: usize) {
             first,
             move |sequence, assets, root| {
                 sequence.audio_program.outputs[0].strip.pre_fader.processors.push(second);
-                super::project_state_roundtrip::initialize_nonzero_audio(sequence, assets, root);
+                initialize_nonzero_audio(sequence, assets, root);
             },
         );
     let mut installed_verifier = None;
@@ -188,13 +210,13 @@ fn run_terminal_frontiers(frontier_count: usize) {
         let mut total_prepared = 0;
         let mut total_acknowledged = 0;
         let mut total_finished = 0;
-        for frontier in 0..frontier_count {
+        for (frontier, &expected_gain) in GAIN_VALUES[..frontier_count].iter().enumerate() {
             // The next authority is an explicit software Media Preroll request.
             // It is not Engine/device time or output consumption: keeping the
             // first four frames queued admits only the next real Continue window.
             // Never insert Idle, Suspend, clear, or a second Enter between batches.
-            let authority = audio_anchor(i64::try_from(frontier).unwrap() * 4);
-            let expected_frames = (frontier + 1) * 4;
+            let authority = audio_anchor(i64::try_from(frontier * BLOCK_FRAMES).unwrap());
+            let expected_frames = (frontier + 1) * BLOCK_FRAMES;
             let expected_end = i64::try_from(expected_frames).unwrap();
             let original_verifier = renderer.owner_installation_verifier().unwrap();
             let original_claim = original_verifier.current_claim().unwrap();
@@ -224,7 +246,14 @@ fn run_terminal_frontiers(frontier_count: usize) {
             loop {
                 assert!(
                     Instant::now() < deadline,
-                    "joint App terminal author did not close within 30s"
+                    "joint App terminal author did not close within 30s: batch={}, \
+                     priming={priming}, wanted_frames={expected_frames}, \
+                     proposals={}, prepared={prepared_count}, acknowledged={acknowledged_count}, \
+                     finished={finished_count}, rebound={}, playback={:?}",
+                    frontier + 1,
+                    members.len(),
+                    new_targets.len(),
+                    state.audio_playback_snapshot(),
                 );
                 assert!(state.native_audio_editor.is_none());
                 assert!(state.audio_playback.matches_source_weak(&erased));
@@ -293,8 +322,8 @@ fn run_terminal_frontiers(frontier_count: usize) {
                                 .rev()
                                 .find(|f| f.parameter == gain)
                                 .expect("actual Gain query");
-                            if target.continuity_epoch.is_some() {
-                                assert_eq!(fact.value_bits, Some(0.75_f64.to_bits()));
+                            if target.installed_generation != original_claim.generation() {
+                                assert_eq!(fact.value_bits, Some(expected_gain.to_bits()));
                             }
                             if prepared_count == 0 {
                                 original_verifier.validate(&original_claim).unwrap();
@@ -347,7 +376,7 @@ fn run_terminal_frontiers(frontier_count: usize) {
                             assert_eq!(target.root_session, target.local_session);
                             assert_eq!(target.installed_generation, original_claim.generation());
                             assert!(target.continuity_epoch.is_some());
-                            let process_calls = actual_rescan(proposal, &gain);
+                            let process_calls = actual_rescan(proposal, &gain, expected_gain);
                             if let Some(previous) = previous_members.get(&target.instance) {
                                 assert_eq!(
                                     target, previous_targets[&target.instance],
@@ -356,8 +385,9 @@ fn run_terminal_frontiers(frontier_count: usize) {
                                 assert!(!previous.same_retained_proposal(proposal));
                                 assert!(proposal.revision() > previous.revision());
                                 assert!(
-                                    process_calls > actual_rescan(previous, &gain),
-                                    "a second actual native process/save, not a replay of .75"
+                                    process_calls
+                                        > actual_rescan(previous, &gain, GAIN_VALUES[frontier - 1]),
+                                    "the second value comes from a later native process/save"
                                 );
                             }
                             if let Some(previous) = members.get(&target.instance) {
@@ -398,6 +428,7 @@ fn run_terminal_frontiers(frontier_count: usize) {
                                 .as_ref()
                                 .unwrap()
                                 .has_pending_native_authoring());
+                            assert_export_refuses_pending_native_audio(&mut state);
                             assert_eq!(
                                 serde_json::to_value(state.authoring.as_ref().unwrap().document())
                                     .unwrap(),
@@ -509,13 +540,9 @@ fn run_terminal_frontiers(frontier_count: usize) {
                                 .find(|p| p.id == id)
                                 .unwrap();
                             assert_eq!(
-                                current.parameters[&gain]
-                                    .automation
-                                    .as_ref()
-                                    .unwrap()
-                                    .default_value
-                                    .to_bits(),
-                                0.75_f64.to_bits()
+                                current.parameters[&gain].automation.as_ref(),
+                                Some(&authored_curves[&id]),
+                                "a native value refresh preserves the authored curve"
                             );
                             assert_eq!(
                                 current.opaque_state.as_ref().unwrap().as_slice(),
@@ -548,7 +575,7 @@ fn run_terminal_frontiers(frontier_count: usize) {
                 // This is the existing shared pump's retry tail, not a second
                 // candidate/installation driver. Busy retirement custody may persist.
                 state
-                    .retry_native_audio_terminal_author()
+                    .retry_native_audio_terminal_author(std::time::Instant::now)
                     .expect("original retained-work retry");
                 if !priming && renderer_id.is_some() && objects.len() == 2 {
                     assert_ne!(

@@ -138,6 +138,45 @@ pub fn build_batches(commands: &[DrawCommand], screen_size: (u32, u32)) -> Vec<D
                 );
                 current_batch.vertices.extend(vertices);
             }
+            DrawCommand::CheckerTiles { bounds, color, tile } => {
+                let rect = apply_transform(bounds, &transform_stack);
+                if !rect_is_visible(rect)
+                    || !color_is_finite(*color)
+                    || !tile.is_finite()
+                    || *tile <= 0.0
+                {
+                    continue;
+                }
+                let screen = pixel_to_ndc_rect(rect, sx, sy, tx, ty);
+                if !rect_is_visible(screen) {
+                    continue;
+                }
+                let [r, g, b, a] = color_to_gpu_linear(*color);
+                let mut vertices = generate_rect_vertices(
+                    screen,
+                    r,
+                    g,
+                    b,
+                    a,
+                    rect.width,
+                    rect.height,
+                    [0.0; 4],
+                    RenderMode::CheckerTiles,
+                );
+                // Use the unclipped canvas as the origin, including when zoomed.
+                for vertex in &mut vertices {
+                    vertex.tex_coord[0] *= rect.width / tile;
+                    // Quad UVs start at the NDC bottom edge, tiles at the canvas top.
+                    vertex.tex_coord[1] = (1.0 - vertex.tex_coord[1]) * rect.height / tile;
+                }
+                ensure_texture_key(
+                    &mut batches,
+                    &mut current_batch,
+                    clip_stack.last().copied(),
+                    None,
+                );
+                current_batch.vertices.extend(vertices);
+            }
             DrawCommand::SoftShadow {
                 bounds,
                 color,

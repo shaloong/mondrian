@@ -36,7 +36,7 @@ pub fn rebind_effect_project_geometry(
         };
     };
     if definition
-        .project_geometry_for_instance(effect, Some(previous))
+        .project_geometry_for_instance(&effect.params, Some(previous))
         .map_err(&invalid)?
         .is_none()
     {

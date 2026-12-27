@@ -212,7 +212,9 @@ fn observe_runtime_pcm_inner(
     let instance_id = restored.id;
     let mut sequence = Sequence::new(sequence_name);
     sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-    sequence.audio_program.musical_time_reference = musical_time_reference;
+    sequence
+        .audio_program
+        .set_constant_musical_time_reference(musical_time_reference);
     sequence
         .add_media_audio_clip(
             sequence.audio_tracks[0].id,

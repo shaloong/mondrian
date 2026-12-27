@@ -577,11 +577,8 @@ can be displayed or rebound by metadata identity, but cannot cross a local
 filesystem execution seam without explicit relinking. Display replacement
 characters never become persistence, lookup, or SDK input.
 
-Resource reference identity compares exact native spelling, including dotted
-components and separator spellings. Local `OsString` storage borrows a `Path`
-or transfers its existing buffer into `PathBuf` at the execution seam without
-copying filename units. Package inventory copies one canonical file while
-retaining every exact source coordinate for foreign-platform rebinding.
+See [Project format evolution](project-model.md#format-evolution) for native
+resource identity and portable package rebinding.
 
 ### Numeric parameter channel contracts
 
@@ -1060,16 +1057,10 @@ terminal metadata does not claim live Question, navigation, Interact or abort
 support; those still require the same owner/channel and independent gates.
 
 
-### Native pending-contract prerequisite
+### Pending audio configuration
 
-The typed Core request and exact Audio plan/Session/occurrence ticket are the
-canonical pending lifecycle contract. Session and whole-root preflight precede
-source reads, DSP, meter publication and caller output mutation. This narrow
-prerequisite exposes a default-empty processor query and prepares the Session
-gate for independent behavioral regression. Actual native IPC producers, child
-lifecycle service, candidate/PDC/resource installation, Media/Clock Master hold,
-diagnostics/editor services and device deadlines require their later consumers
-and qualification; this prerequisite alone does not implement those features.
+The [Audio preflight contract](audio-pipeline.md#native-pending-contract-prerequisite)
+binds pending changes to the exact Session and processor occurrence before DSP.
 
 ## Native visual editor address evidence
 

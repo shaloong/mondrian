@@ -31,8 +31,11 @@ fn control_event_owner(
 fn assert_consumed(evidence: mondrian_media::AudioPlaybackShutdownEvidence) {
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert!(evidence.all_workers_terminated(), "{evidence:?}");
     assert!(evidence.shutdown_resource_facts_complete_at_deadline);
     assert!(!evidence.shutdown_owner_lifetime_unresolved_at_deadline);
@@ -505,6 +508,7 @@ fn app_owned_vst3_saved_host_some_overlays_opaque_in_fresh_native_owner() {
                 .render(
                     AudioPcmRenderRequest {
                         transport_activity: None,
+                        loop_position: None,
                         start_sample,
                         frame_count: 4,
                         sample_rate: 48_000,

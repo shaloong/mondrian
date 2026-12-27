@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+large-state = []
+
 [dependencies]
 clack-plugin = { path = "../../../../../vendor/clack/plugin" }
 clack-extensions = { path = "../../../../../vendor/clack/extensions", features = ["audio-ports", "params", "state", "gui", "clack-plugin"] }

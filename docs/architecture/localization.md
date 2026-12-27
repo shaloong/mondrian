@@ -2,15 +2,13 @@
 
 ## Implementation status
 
-The App UI now has a machine-local locale preference, a General settings
-dropdown, and an immutable Fluent formatter for `zh-CN`, `en-US`, and a pseudo
-locale. The preference is stored in `app_ui_preferences.json`; switching it
-reprojects the dialog model without changing Project authoring state. System
-resolution supports English language tags and otherwise falls back to Chinese.
-Persisted product choices are exactly System, Chinese, English, and pseudo;
-unknown choices reject the preference document. The machine preference loader
-then selects its complete defaults without changing the rejected file. This
-keeps external OS-language selection separate from strict product schema admission.
+The General settings dropdown stores a machine-local choice in
+`app_ui_preferences.json`. Alongside System, Chinese, English and pseudo, a
+canonical tag can identify an installed UI language. System tries the exact
+normalized pack tag before the built-in English or Chinese fallback. A missing
+pack keeps the preference and resolves to Chinese. Malformed preferences still
+fail document validation. Changing the selection never changes project data.
+
 The initial catalogs cover the language selector, notification copy, the
 complete application menu bar, Startup screen chrome, Asset Browser chrome/cards/menus, and the Effect Browser's built-in effect names,
 categories, title, search hint, and empty state. Menu rows carry stable message IDs; locale
@@ -31,7 +29,10 @@ language switch rebuilds their labels together with cards and breadcrumbs.
 Viewer chrome is projected from the same locale snapshot, including status,
 frame count, Fit zoom, empty state, and color rejection diagnostics. The window
 retains its `Localizer` for playback-frame updates so realtime status refreshes
-do not parse catalogs on every frame. Timecode and diagnostic codes retain
+do not parse catalogs on every frame. Built-in formatters on the same thread
+share immutable message indexes by locale. Installed language packs resolve
+against the current extension snapshot whenever a new formatter is created.
+Timecode and diagnostic codes retain
 their stable representations. Free-form Preview failure details currently remain
 raw diagnostic evidence and need typed message codes before full English UI
 coverage can be claimed.
@@ -112,17 +113,15 @@ modules nor widgets query a process-global locale.
 
 Stable `ParameterSchema::message_id` and `ParameterEnumOption::message_id`
 already identify definition-owned labels. Built-in catalogs use these stable
-identities. Future Extension catalogs will use definition-owned namespaces;
-Extension manifest/catalog loading is not implemented. Missing third-party
-translations should fall back to the definition's declared default display name
-and emit a diagnostic, without changing the stable key or execution.
+identities. Third-party effect definitions retain their own display defaults.
 
-Language packs are resource-only contributions in the planned
-[Extension system](extension-system.md). Future locale discovery must replace
-the closed built-in locale list without changing the current Fluent resource
-semantics or product fallback. Loading a language pack requires no executable
-Extension runtime; namespace ownership, catalog conflicts, update/disable and
-fallback must be validated before advertising external language packs.
+[Local Extension packages](../extensions/README.md) can supply a UI language
+and translate command or tool titles. Host messages use the installed Fluent
+resource and Chinese fallback. Extension titles use package-qualified keys
+and fall back to the declared title. Duplicate providers for the same active
+locale or label are rejected. Reload replaces extension labels in place.
+Changes to the installed host catalogs take effect on restart because existing
+controls hold immutable bundles.
 
 ## Locale and formatting boundaries
 
@@ -160,7 +159,7 @@ details remain diagnostic evidence attached to a localized status prefix.
 The Node Graph projection receives the same locale snapshot for source/output
 nodes, built-in effect names, and its empty-state and selected-Clip summaries;
 node and Effect IDs remain independent of translated labels.
-The Export workspace now projects its main controls, queue state, readiness,
+The Export dialog projects its main controls, queue state, readiness,
 Dynamic HDR intent, ANC/PSE guidance, and frame/packet summaries from the
 captured locale. The Export draft, Sequence delivery intent, and queued jobs
 retain typed values and diagnostic evidence; changing locale only rebuilds
@@ -168,7 +167,7 @@ display text. Codec/profile names and exact regulatory identifiers stay as
 technical identities. Dropdown option labels and preset summaries use the same
 snapshot; summaries derive image-sequence format and color target from the
 selected preset, and distinguish audio stems from image sequences. Raw provider
-diagnostics still need localized presentation before the Export workspace can
+diagnostics still need localized presentation before the Export dialog can
 be considered fully localized.
 Inspector audio Component mapping follows the same boundary: the model's
 diagnostics and the widget's policy controls share the panel locale, while

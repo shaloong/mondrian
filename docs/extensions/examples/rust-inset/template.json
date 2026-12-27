@@ -1,0 +1,38 @@
+{
+  "api": 1,
+  "id": "studio.inset",
+  "revision": 1,
+  "commands": [
+    {
+      "id": "inset",
+      "multiple": true,
+      "title": "Review inset and fade",
+      "menus": [
+        "edit"
+      ],
+      "steps": [
+        {
+          "wasm": {
+            "fields": [
+              "scale",
+              "opacity"
+            ],
+            "source": "inset.rs"
+          }
+        }
+      ]
+    }
+  ],
+  "translations": [
+    {
+      "target": "studio.inset",
+      "locale": "zh-CN",
+      "labels": [
+        {
+          "key": "inset",
+          "text": "预览缩小并淡化"
+        }
+      ]
+    }
+  ]
+}

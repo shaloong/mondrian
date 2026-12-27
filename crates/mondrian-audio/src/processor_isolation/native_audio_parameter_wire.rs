@@ -167,8 +167,11 @@ fn read_parameters_bounded(
     maximum: usize,
     single: bool,
 ) -> io::Result<(u64, Vec<Fact>)> {
-    let revision = u64_read(reader)?;
-    if u32_read(reader)? != PARAMETER_FACT_FORMAT {
+    let mut prefix = [0_u8; 12];
+    reader.read_exact(&mut prefix)?;
+    let mut header = prefix.as_slice();
+    let revision = u64_read(&mut header)?;
+    if u32_read(&mut header)? != PARAMETER_FACT_FORMAT {
         return Err(invalid("parameter fact format"));
     }
     let count = usize::try_from(u32_read(reader)?).map_err(|_| invalid("parameter count"))?;

@@ -4,6 +4,8 @@
 //! deliberately depends on app-shell actions instead of legacy egui preference
 //! state so each preference can be migrated into a clean, typed boundary.
 
+use super::cache_preferences::{CachePreferencesModel, CachePreferencesPane};
+use super::workspace_catalog::WorkspaceLabel;
 use mondrian_core::display_contract::DisplayOutputSnapshot;
 use mondrian_core::{
     Color, DisplayCalibrationPolicy, DisplayManagementPolicy, IccRenderingIntent,
@@ -24,6 +26,7 @@ use std::path::Path;
 
 use crate::app::ui_actions::{
     app_shell_close_modal_action, app_shell_preferences_audio_output_device_changed_action,
+    app_shell_preferences_audio_output_layout_changed_action,
     app_shell_preferences_display_management_changed_action,
     app_shell_preferences_locale_changed_action,
     app_shell_preferences_refresh_audio_output_devices_action,
@@ -58,7 +61,7 @@ const NAV_BUTTON_GAP: f32 = 4.0;
 const SIDEBAR_WIDTH: f32 = 172.0;
 const SIDEBAR_PADDING: f32 = 14.0;
 const CONTENT_GAP: f32 = 16.0;
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 36.0;
 const BUTTON_WIDTH: f32 = 84.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_BOTTOM_INSET: f32 = 20.0;
@@ -74,7 +77,7 @@ const SHORTCUT_KEYCAP_PADDING_X: f32 = 8.0;
 const SHORTCUT_KEYCAP_MIN_WIDTH: f32 = 24.0;
 const SHORTCUT_KEYCAP_ACTION_GAP: f32 = 14.0;
 const SHORTCUT_CHEVRON_SIZE: f32 = 12.0;
-const PREFERENCES_INTERACTIVE_CHILD_COUNT: usize = PreferencesDialogTab::ALL.len() + 12;
+const PREFERENCES_INTERACTIVE_CHILD_COUNT: usize = PreferencesDialogTab::ALL.len() + 13;
 
 const CHEVRON_RIGHT_SVG: &str = r#"<svg viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const CHEVRON_DOWN_SVG: &str = r#"<svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
@@ -90,7 +93,7 @@ pub struct AppUiPreferencesModel {
     pub resolved_theme_preset: ThemePreset,
     pub theme_label: String,
     pub project_status: String,
-    pub workspace: String,
+    pub workspace: WorkspaceLabel,
     pub sequence_summary: String,
     pub proxy_mode: String,
     pub audio_clock: String,
@@ -98,6 +101,7 @@ pub struct AppUiPreferencesModel {
     pub audio_output_device_selection: RealtimeAudioOutputDeviceSelection,
     pub audio_output_device_label: String,
     pub audio_output_device_catalog: AudioOutputDeviceCatalogState,
+    pub audio_output_layout: mondrian_core::AudioChannelLayout,
     pub export_range: String,
     pub export_output: String,
     pub runtime_diagnostics: String,
@@ -112,6 +116,7 @@ pub struct AppUiPreferencesModel {
     pub display_engine_name: String,
     pub monitor_output_choices: Vec<MonitorOutputChoice>,
     pub display_output_snapshot: Option<DisplayOutputSnapshot>,
+    pub(crate) cache_preferences: CachePreferencesModel,
 }
 
 /// One engine-qualified monitor target offered by display preferences.
@@ -240,7 +245,7 @@ impl AppUiPreferencesModel {
             resolved_theme_preset,
             theme_label: theme_preference.display_name().to_owned(),
             project_status,
-            workspace: workspace.display_name().to_owned(),
+            workspace: WorkspaceLabel::Preset(workspace),
             sequence_summary,
             proxy_mode: enabled_label(state.should_auto_generate_proxy_for_import()),
             audio_clock: state
@@ -251,6 +256,7 @@ impl AppUiPreferencesModel {
             audio_output_device_selection,
             audio_output_device_label,
             audio_output_device_catalog,
+            audio_output_layout: super::preferences_store::default_audio_output_layout(),
             export_range: export_range_label(state.export_draft.range).to_owned(),
             export_output: if state.export_draft.output_path.trim().is_empty() {
                 "未选择".to_owned()
@@ -272,6 +278,7 @@ impl AppUiPreferencesModel {
             display_engine_name: engine.name().to_owned(),
             monitor_output_choices: monitor_output_choices(engine),
             display_output_snapshot: None,
+            cache_preferences: CachePreferencesModel::default(),
         }
     }
 }
@@ -285,7 +292,7 @@ impl Default for AppUiPreferencesModel {
             resolved_theme_preset: ThemePreset::Dark,
             theme_label: ThemePreference::System.display_name().to_owned(),
             project_status: "未打开项目".to_owned(),
-            workspace: WorkspacePreset::Editing.display_name().to_owned(),
+            workspace: WorkspaceLabel::Preset(WorkspacePreset::Editing),
             sequence_summary: "没有活动序列".to_owned(),
             proxy_mode: enabled_label(false),
             audio_clock: "Inactive".to_owned(),
@@ -293,6 +300,7 @@ impl Default for AppUiPreferencesModel {
             audio_output_device_selection: RealtimeAudioOutputDeviceSelection::SystemDefault,
             audio_output_device_label: "系统默认".to_owned(),
             audio_output_device_catalog: AudioOutputDeviceCatalogState::Loading,
+            audio_output_layout: super::preferences_store::default_audio_output_layout(),
             export_range: export_range_label(TimelineExportRange::SequenceInOut).to_owned(),
             export_output: "未选择".to_owned(),
             runtime_diagnostics: "跟踪已启用".to_owned(),
@@ -309,6 +317,7 @@ impl Default for AppUiPreferencesModel {
                 &mondrian_core::ColorEngine::mondrian_standard(),
             ),
             display_output_snapshot: None,
+            cache_preferences: CachePreferencesModel::default(),
         }
     }
 }
@@ -318,15 +327,17 @@ impl Default for AppUiPreferencesModel {
 pub enum PreferencesDialogTab {
     General,
     Media,
+    Cache,
     Display,
     Shortcuts,
     Developer,
 }
 
 impl PreferencesDialogTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Media,
+        Self::Cache,
         Self::Display,
         Self::Shortcuts,
         Self::Developer,
@@ -336,6 +347,7 @@ impl PreferencesDialogTab {
         match self {
             Self::General => pref_text(locale, "preferences-tab-general"),
             Self::Media => pref_text(locale, "preferences-tab-media"),
+            Self::Cache => pref_text(locale, "preferences-tab-cache"),
             Self::Display => pref_text(locale, "preferences-tab-display"),
             Self::Shortcuts => pref_text(locale, "preferences-tab-shortcuts"),
             Self::Developer => pref_text(locale, "preferences-tab-developer"),
@@ -346,6 +358,7 @@ impl PreferencesDialogTab {
         match self {
             Self::General => PreferencesTabPayload::General,
             Self::Media => PreferencesTabPayload::Media,
+            Self::Cache => PreferencesTabPayload::Cache,
             Self::Display => PreferencesTabPayload::Display,
             Self::Shortcuts => PreferencesTabPayload::Shortcuts,
             Self::Developer => PreferencesTabPayload::Developer,
@@ -358,6 +371,7 @@ impl From<PreferencesTabPayload> for PreferencesDialogTab {
         match value {
             PreferencesTabPayload::General => Self::General,
             PreferencesTabPayload::Media => Self::Media,
+            PreferencesTabPayload::Cache => Self::Cache,
             PreferencesTabPayload::Display => Self::Display,
             PreferencesTabPayload::Shortcuts => Self::Shortcuts,
             PreferencesTabPayload::Developer => Self::Developer,
@@ -397,6 +411,7 @@ pub struct PreferencesDialog {
     hdr_policy_group: SegmentedButtonGroup,
     select_icc_profile_button: Button,
     content_labels: Vec<Label>,
+    cache_pane: CachePreferencesPane,
     close_button: Button,
 }
 
@@ -527,6 +542,7 @@ impl PreferencesDialog {
         let calibration_dropdown = calibration_dropdown(&model);
         let icc_rendering_intent_group = icc_rendering_intent_group(&model);
         let hdr_policy_group = hdr_policy_group(&model);
+        let cache_pane = CachePreferencesPane::new(model.cache_preferences.clone(), locale);
         let mut dialog = Self {
             id: WidgetId::new(),
             active_tab,
@@ -563,7 +579,9 @@ impl PreferencesDialog {
             select_icc_profile_button: Button::new(pref_text(locale, "preferences-select-icc"))
                 .on_click(app_shell_preferences_select_display_icc_profile_action()),
             content_labels: Vec::new(),
+            cache_pane,
             close_button: Button::new(pref_text(locale, "preferences-close"))
+                .primary()
                 .on_click(app_shell_close_modal_action()),
         };
         dialog.rebuild_content();
@@ -587,6 +605,8 @@ impl PreferencesDialog {
         }
         let locale_changed = self.model.locale != model.locale;
         self.model = model;
+        self.cache_pane
+            .set_model(self.model.cache_preferences.clone(), self.model.locale);
         if locale_changed {
             self.localizer = Localizer::new(self.model.locale).ok();
             let translated = Self::with_model_and_tab(self.model.clone(), self.active_tab);
@@ -667,6 +687,19 @@ impl PreferencesDialog {
             && let Some(anchor) = self.action_menu_anchor_for(&id)
         {
             self.shortcut_actions_menu = self.shortcut_action_menu_for(&id, anchor);
+        }
+    }
+
+    pub(crate) fn set_cache_model(&mut self, model: CachePreferencesModel) {
+        let policy_changed = self.model.cache_preferences.saved != model.saved;
+        self.model.cache_preferences = model.clone();
+        self.cache_pane.set_model(model, self.model.locale);
+        if policy_changed
+            && self.active_tab == PreferencesDialogTab::Cache
+            && self.bounds.width > 0.0
+            && self.bounds.height > 0.0
+        {
+            self.layout(self.bounds);
         }
     }
 
@@ -1124,6 +1157,16 @@ impl Widget for PreferencesDialog {
             }
         }
         let content_width = content.x + content.width - content_x;
+        self.cache_pane.panel.layout(if self.active_tab == PreferencesDialogTab::Cache {
+            Rect::new(
+                content_x,
+                body_top,
+                content_width.max(0.0),
+                (list_bottom - body_top).max(0.0),
+            )
+        } else {
+            Rect::ZERO
+        });
         for (index, label) in self.content_labels.iter_mut().enumerate() {
             let y = body_top + index as f32 * ROW_HEIGHT;
             let beside_control = match self.active_tab {
@@ -1132,15 +1175,16 @@ impl Widget for PreferencesDialog {
                 PreferencesDialogTab::Display => matches!(index, 2 | 3 | 5 | 6),
                 _ => false,
             };
+            let height = label.measure(LayoutConstraint::LOOSE).height.min(ROW_HEIGHT);
             label.layout(Rect::new(
                 content_x,
-                y,
+                y + (ROW_HEIGHT - height) * 0.5,
                 if beside_control {
                     116.0
                 } else {
                     content_width.max(0.0)
                 },
-                ROW_HEIGHT,
+                height,
             ));
         }
 
@@ -1210,6 +1254,11 @@ impl Widget for PreferencesDialog {
         }
         if self.active_tab == PreferencesDialogTab::Media
             && self.audio_output_device_dropdown.event(event, ctx) == EventResult::Handled
+        {
+            return EventResult::Handled;
+        }
+        if self.active_tab == PreferencesDialogTab::Cache
+            && self.cache_pane.panel.event(event, ctx) == EventResult::Handled
         {
             return EventResult::Handled;
         }
@@ -1332,6 +1381,11 @@ impl Widget for PreferencesDialog {
     fn paint(&self, ctx: &mut PaintContext) {
         // Step 1: full card — scrim + shadow + rounded-corner popover fill
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
 
         let tokens = &ctx.theme.colors;
 
@@ -1339,7 +1393,7 @@ impl Widget for PreferencesDialog {
         // right corners square where they meet the content area.
         let sidebar = Rect::new(self.card.x, self.card.y, SIDEBAR_WIDTH, self.card.height);
         let mut sidebar_bg = tokens.foreground;
-        sidebar_bg.a = 0.012;
+        sidebar_bg.a = 0.035;
         let radius = ctx.theme.spacing.radius_lg;
         ctx.encoder.draw_rect_radii(
             sidebar,
@@ -1365,6 +1419,9 @@ impl Widget for PreferencesDialog {
         }
         if self.active_tab == PreferencesDialogTab::Media {
             self.audio_output_device_dropdown.paint(ctx);
+        }
+        if self.active_tab == PreferencesDialogTab::Cache {
+            self.cache_pane.panel.paint(ctx);
         }
         if self.active_tab == PreferencesDialogTab::Display {
             self.monitor_output_dropdown.paint(ctx);
@@ -1469,7 +1526,9 @@ impl Widget for PreferencesDialog {
     }
 
     fn accepts_text_input(&self) -> bool {
-        self.active_tab == PreferencesDialogTab::Shortcuts && self.shortcut_search.is_focused()
+        (self.active_tab == PreferencesDialogTab::Shortcuts && self.shortcut_search.is_focused())
+            || (self.active_tab == PreferencesDialogTab::Cache
+                && self.cache_pane.accepts_text_input())
     }
 
     fn visit_accessibility_nodes(
@@ -1551,7 +1610,12 @@ impl Widget for PreferencesDialog {
             return (self.active_tab == PreferencesDialogTab::Shortcuts)
                 .then_some(&self.shortcut_search as &dyn Widget);
         }
-        (index == search_index + 1).then_some(&self.close_button as &dyn Widget)
+        let cache_index = search_index + 1;
+        if index == cache_index {
+            return (self.active_tab == PreferencesDialogTab::Cache)
+                .then_some(&self.cache_pane.panel as &dyn Widget);
+        }
+        (index == cache_index + 1).then_some(&self.close_button as &dyn Widget)
     }
 
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
@@ -1618,7 +1682,12 @@ impl Widget for PreferencesDialog {
             return (self.active_tab == PreferencesDialogTab::Shortcuts)
                 .then_some(&mut self.shortcut_search as &mut dyn Widget);
         }
-        (index == search_index + 1).then_some(&mut self.close_button as &mut dyn Widget)
+        let cache_index = search_index + 1;
+        if index == cache_index {
+            return (self.active_tab == PreferencesDialogTab::Cache)
+                .then_some(&mut self.cache_pane.panel as &mut dyn Widget);
+        }
+        (index == cache_index + 1).then_some(&mut self.close_button as &mut dyn Widget)
     }
 }
 
@@ -1657,6 +1726,7 @@ fn shortcut_category_order() -> Vec<AppUiCommandCategory> {
         AppUiCommandCategory::View,
         AppUiCommandCategory::Window,
         AppUiCommandCategory::Workspace,
+        AppUiCommandCategory::Extensions,
         AppUiCommandCategory::Help,
     ]
 }
@@ -1670,6 +1740,7 @@ fn shortcut_category_label(category: AppUiCommandCategory) -> &'static str {
         AppUiCommandCategory::Workspace => "Workspace",
         AppUiCommandCategory::Timeline => "Timeline",
         AppUiCommandCategory::Transport => "Playback",
+        AppUiCommandCategory::Extensions => "Extensions",
         AppUiCommandCategory::Help => "Help",
     }
 }
@@ -1680,7 +1751,7 @@ fn normalized_search_query(query: &str) -> String {
 
 fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<ShortcutPreferenceRow> {
     let active = active_shortcuts(overrides);
-    default_shortcuts()
+    let mut rows: Vec<_> = default_shortcuts()
         .into_iter()
         .map(|default| {
             let override_entry = overrides.iter().find(|entry| entry.id == default.id);
@@ -1693,7 +1764,7 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
                         .find(|shortcut| {
                             shortcut.id != default.id && shortcut.binding == default.binding
                         })
-                        .map(|shortcut| shortcut.id.to_owned())
+                        .map(|shortcut| shortcut.id.to_string())
                 })
                 .flatten();
             let disabled = override_entry.is_some_and(|entry| entry.binding.is_none())
@@ -1703,11 +1774,11 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
                     .as_ref()
                     .map_or_else(|| "已禁用".to_owned(), |owner| format!("与 {owner} 冲突"))
             });
-            let command = command_by_id(default.id);
+            let command = command_by_id(&default.id);
             let command_title = command
                 .as_ref()
                 .map(|command| command.title.to_owned())
-                .unwrap_or_else(|| default.id.to_owned());
+                .unwrap_or_else(|| default.id.to_string());
             let category = command
                 .as_ref()
                 .map(|command| command.category)
@@ -1723,7 +1794,7 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
             )
             .to_lowercase();
             ShortcutPreferenceRow {
-                id: default.id.to_owned(),
+                id: default.id.to_string(),
                 command_title,
                 category,
                 binding_label: label,
@@ -1734,7 +1805,23 @@ fn shortcut_preference_rows(overrides: &[AppUiShortcutOverride]) -> Vec<Shortcut
                 search_text,
             }
         })
-        .collect()
+        .collect();
+    for (id, title) in super::extensions::shortcuts::entries() {
+        let shortcut = active.iter().find(|s| s.id == id);
+        let binding_label = shortcut.map(|s| s.label.clone()).unwrap_or_default();
+        rows.push(ShortcutPreferenceRow {
+            search_text: format!("{id} {title} {binding_label}").to_lowercase(),
+            category: AppUiCommandCategory::Extensions,
+            command_title: title,
+            binding_label,
+            default_binding_label: String::new(),
+            overridden: overrides.iter().any(|entry| entry.id == id),
+            disabled: shortcut.is_none(),
+            conflict_owner: None,
+            id,
+        });
+    }
+    rows
 }
 
 fn with_alpha(mut color: Color, alpha: f32) -> Color {
@@ -2074,7 +2161,12 @@ fn content_rows_for_tab(
             detail(pref_format(
                 locale,
                 "preferences-current-workspace",
-                &[("value", pref_value(locale, &model.workspace))],
+                &[(
+                    "value",
+                    model.workspace.localized(
+                        &Localizer::new(locale).expect("bundled UI catalogs must be valid"),
+                    ),
+                )],
             )),
             heading(pref_text(locale, "preferences-project")),
             detail(pref_format(
@@ -2120,7 +2212,7 @@ fn content_rows_for_tab(
             )),
         ],
         PreferencesDialogTab::Display => display_content_rows(model),
-        PreferencesDialogTab::Shortcuts => Vec::new(),
+        PreferencesDialogTab::Shortcuts | PreferencesDialogTab::Cache => Vec::new(),
         PreferencesDialogTab::Developer => vec![
             heading(pref_text(locale, "preferences-diagnostics")),
             detail(pref_format(
@@ -2506,6 +2598,9 @@ fn localized_format(localizer: Option<&Localizer>, id: &str, values: &[(&str, St
 }
 
 fn localized_shortcut_title(localizer: Option<&Localizer>, row: &ShortcutPreferenceRow) -> String {
+    if row.category == AppUiCommandCategory::Extensions {
+        return extension_title(localizer.map(Localizer::locale), row);
+    }
     let id = format!("command-{}", row.id.replace('.', "-"));
     let text = localized_text(localizer, &id);
     if text == id {
@@ -2563,13 +2658,23 @@ fn pref_value(locale: AppUiLocale, value: &str) -> String {
         "调色" => "command-workspace-color",
         "音频" => "command-workspace-audio",
         "合成" => "command-workspace-compositing",
-        "导出" => "command-workspace-export",
         _ => return value.to_owned(),
     };
     pref_text(locale, id)
 }
 
+fn extension_title(locale: Option<AppUiLocale>, row: &ShortcutPreferenceRow) -> String {
+    let owner = row.id.split_once('#').map_or(row.id.as_str(), |(owner, _)| owner);
+    let title = locale
+        .and_then(|locale| super::extensions::contribution_label(locale, &row.id))
+        .unwrap_or_else(|| row.command_title.clone());
+    format!("{title} · {owner}")
+}
+
 fn shortcut_title(locale: AppUiLocale, row: &ShortcutPreferenceRow) -> String {
+    if row.category == AppUiCommandCategory::Extensions {
+        return extension_title(Some(locale), row);
+    }
     locale_message(
         locale,
         &format!("command-{}", row.id.replace('.', "-")),
@@ -2592,6 +2697,12 @@ fn locale_message(locale: AppUiLocale, id: &str, fallback: &str) -> String {
 
 fn locale_label(model: &AppUiPreferencesModel) -> String {
     let (id, fallback) = match model.locale_preference {
+        AppUiLocalePreference::Pack(tag) => {
+            return super::extensions::languages()
+                .into_iter()
+                .find(|(id, _)| *id == tag)
+                .map_or_else(|| format!("{} (—)", tag.as_str()), |(_, label)| label)
+        }
         AppUiLocalePreference::System => ("preferences-language-system", "跟随系统"),
         AppUiLocalePreference::ZhCn => ("preferences-language-zh-cn", "简体中文"),
         AppUiLocalePreference::EnUs => ("preferences-language-en-us", "English"),
@@ -2631,6 +2742,16 @@ fn locale_items(model: &AppUiPreferencesModel) -> Vec<MenuItem> {
         )
         .checked(preference == model.locale_preference)
     })
+    .chain(
+        super::extensions::languages().into_iter().map(|(tag, name)| {
+            let preference = AppUiLocalePreference::Pack(tag);
+            MenuItem::new(
+                format!("{name} ({})", tag.as_str()),
+                app_shell_preferences_locale_changed_action(preference),
+            )
+            .checked(preference == model.locale_preference)
+        }),
+    )
     .collect()
 }
 
@@ -2690,6 +2811,27 @@ fn audio_output_device_items(model: &AppUiPreferencesModel) -> Vec<MenuItem> {
     items.push(MenuItem::new(
         pref_text(model.locale, "preferences-refresh-devices"),
         app_shell_preferences_refresh_audio_output_devices_action(),
+    ));
+    use mondrian_core::AudioChannelLayout as Layout;
+    let layouts = [
+        (Layout::Mono, "sequence-audio-mono"),
+        (Layout::Stereo, "sequence-audio-stereo"),
+        (Layout::Surround51Side, "preferences-monitoring-5-1-side"),
+        (Layout::Surround51Back, "preferences-monitoring-5-1-back"),
+        (Layout::Surround71, "preferences-monitoring-7-1"),
+    ];
+    items.push(MenuItem::submenu(
+        pref_text(model.locale, "preferences-audio-monitoring-layout"),
+        layouts
+            .into_iter()
+            .map(|(layout, label)| {
+                MenuItem::new(
+                    pref_text(model.locale, label),
+                    app_shell_preferences_audio_output_layout_changed_action(layout),
+                )
+                .checked(layout == model.audio_output_layout)
+            })
+            .collect(),
     ));
     items
 }
@@ -2900,7 +3042,8 @@ mod tests {
         let hdr_policy_index = icc_intent_index + 1;
         let select_icc_index = hdr_policy_index + 1;
         let search_index = select_icc_index + 1;
-        let close_index = search_index + 1;
+        let cache_index = search_index + 1;
+        let close_index = cache_index + 1;
         let close_id = dialog.close_button.id();
 
         assert_eq!(dialog.child_count(), PREFERENCES_INTERACTIVE_CHILD_COUNT);
@@ -2915,6 +3058,7 @@ mod tests {
         assert!(dialog.child(hdr_policy_index).is_none());
         assert!(dialog.child(select_icc_index).is_none());
         assert!(dialog.child(search_index).is_none());
+        assert!(dialog.child(cache_index).is_none());
         assert_eq!(dialog.child(close_index).map(Widget::id), Some(close_id));
         let close = dialog.child(close_index).expect("close child");
         assert!(close.can_focus());
@@ -2936,6 +3080,7 @@ mod tests {
         assert!(dialog.child(hdr_policy_index).is_none());
         assert!(dialog.child(select_icc_index).is_none());
         assert!(dialog.child(search_index).is_none());
+        assert!(dialog.child(cache_index).is_none());
         assert_eq!(dialog.child(close_index).map(Widget::id), Some(close_id));
         assert!(dialog.child(close_index).expect("close child").can_focus());
 
@@ -2951,6 +3096,7 @@ mod tests {
         assert!(dialog.child(hdr_policy_index).is_some());
         assert!(dialog.child(select_icc_index).is_some());
         assert!(dialog.child(search_index).is_none());
+        assert!(dialog.child(cache_index).is_none());
         assert_eq!(dialog.child(close_index).map(Widget::id), Some(close_id));
         assert!(dialog.child(close_index).expect("close child").can_focus());
 
@@ -2966,6 +3112,19 @@ mod tests {
         assert!(dialog.child(hdr_policy_index).is_none());
         assert!(dialog.child(select_icc_index).is_none());
         assert!(dialog.child(search_index).is_some());
+        assert!(dialog.child(cache_index).is_none());
+        assert_eq!(dialog.child(close_index).map(Widget::id), Some(close_id));
+        assert!(dialog.child(close_index).expect("close child").can_focus());
+
+        dialog.set_active_tab(PreferencesDialogTab::Cache);
+        assert_eq!(dialog.child_count(), PREFERENCES_INTERACTIVE_CHILD_COUNT);
+        for index in theme_index..cache_index {
+            assert!(dialog.child(index).is_none());
+        }
+        assert_eq!(
+            dialog.child(cache_index).map(Widget::id),
+            Some(dialog.cache_pane.panel.id())
+        );
         assert_eq!(dialog.child(close_index).map(Widget::id), Some(close_id));
         assert!(dialog.child(close_index).expect("close child").can_focus());
     }
@@ -3646,7 +3805,10 @@ mod tests {
             ThemePreset::Light,
         );
 
-        assert_eq!(model.workspace, WorkspacePreset::Color.display_name());
+        assert_eq!(
+            model.workspace,
+            WorkspaceLabel::Preset(WorkspacePreset::Color)
+        );
         assert_eq!(model.theme_preference, ThemePreference::Light);
         assert_eq!(model.resolved_theme_preset, ThemePreset::Light);
         assert_eq!(model.theme_label, ThemePreference::Light.display_name());

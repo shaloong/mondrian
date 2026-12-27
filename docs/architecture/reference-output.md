@@ -364,6 +364,12 @@ only after native owner closure is clean. The shared
 inventory does not infer evidence from filenames or expose abandoned sessions
 as completed readback. Missing hardware remains typed `NotRun`.
 
+Output and capture each supply positive shutdown evidence. The combined
+receipt adds unresolved frame and resource counts from both owners. Each
+bridge decides whether its library must stay mapped from its own native
+receipt before the journal is published. A journal failure blocks qualification
+without turning an I/O error into a native resource count.
+
 A journal receipt proves the actual closed writer contents, not that shutdown
 met a deadline. The existing phase owner applies its original shutdown deadline
 to the complete native close/join operation. A late close may retain this raw

@@ -357,19 +357,19 @@ impl AppState {
             return false;
         };
         if !self.should_auto_generate_proxy_for_import() {
-            self.set_asset_proxy_mode(asset_id, false);
+            let _ = self.set_asset_proxy_mode(asset_id, false);
             return false;
         }
         let Ok(Some(asset)) = library.get_asset(asset_id) else {
-            self.set_asset_proxy_mode(asset_id, false);
+            let _ = self.set_asset_proxy_mode(asset_id, false);
             return false;
         };
         if !matches!(asset.kind, AssetKind::Video) {
-            self.set_asset_proxy_mode(asset_id, false);
+            let _ = self.set_asset_proxy_mode(asset_id, false);
             return false;
         }
         let Some(source_path) = asset.file_path().map(Path::to_path_buf) else {
-            self.set_asset_proxy_mode(asset_id, false);
+            let _ = self.set_asset_proxy_mode(asset_id, false);
             return false;
         };
         let proxy_color = match resolve_app_state_proxy_color_contract(self, &asset) {
@@ -381,11 +381,13 @@ impl AppState {
                     path = %source_path.display(),
                     "automatic proxy generation rejected: {err}"
                 );
-                self.set_asset_proxy_mode(asset_id, false);
+                let _ = self.set_asset_proxy_mode(asset_id, false);
                 return false;
             }
         };
-        self.set_asset_proxy_mode(asset_id, true);
+        if self.set_asset_proxy_mode(asset_id, true).is_err() {
+            return false;
+        }
         match self.request_proxy_generation(
             asset_id,
             source_path,
@@ -405,7 +407,6 @@ impl AppState {
                     detail = %failure.detail,
                     "automatic proxy generation was not admitted"
                 );
-                self.set_asset_proxy_mode(asset_id, false);
                 false
             }
         }

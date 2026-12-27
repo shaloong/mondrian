@@ -6,7 +6,8 @@ use crate::meter::AudioMeterBank;
 use crate::processor_host::PreparedProcessorHost;
 use crate::schedule::{
     PreparedAudioPlan, PreparedAudioSchedule, PreparedAutomationCurve, PreparedContribution,
-    PreparedNode, PreparedNodeOrigin, PreparedTransitionBinding, PreparedTransitionDirection,
+    PreparedNode, PreparedNodeOrigin, PreparedProcessorOutputBus, PreparedTransitionBinding,
+    PreparedTransitionDirection,
 };
 use crate::AudioRenderContract;
 use crate::NativeHostAllocationOwner;
@@ -18,6 +19,24 @@ use mondrian_timeline::audio::{
     AudioChannelSignalStage, AudioChannelStripOutputPort, AudioTransitionCurve,
 };
 use std::sync::Arc;
+
+/// One prospective Session render, including priming and the exact public
+/// block partition used by a root caller or a nested cache.
+#[derive(Clone, Copy)]
+pub(crate) struct NoteRenderSpan {
+    pub(crate) public_start: i64,
+    pub(crate) execution_start: i64,
+    pub(crate) frames: usize,
+    pub(crate) priming_frames: usize,
+    pub(crate) block_frames: usize,
+    pub(crate) public_block_frames: usize,
+}
+
+pub(crate) struct NestedSourceDemand {
+    pub(crate) first: i64,
+    pub(crate) last: i64,
+    pub(crate) sample_loop: Option<mondrian_core::AudioSampleLoop>,
+}
 
 /// Pull-style source Adapter for generated contribution identities.
 pub trait AudioPcmSource {
@@ -35,6 +54,19 @@ pub trait AudioPcmSource {
         source_layout: AudioChannelLayout,
         destination: &mut [f32],
     ) -> Result<(), AudioExecutionError>;
+
+    /// Read a stateful nested source on its continuous child clock.
+    /// The range projects these positions onto the child's project timeline.
+    fn read_looped_indexed_interleaved(
+        &mut self,
+        _edit: AudioComponentEditId,
+        _source_frames: &[i64],
+        _source_layout: AudioChannelLayout,
+        _destination: &mut [f32],
+        _range: mondrian_core::AudioSampleLoop,
+    ) -> Result<(), AudioExecutionError> {
+        Err(AudioExecutionError::InvalidPreparedSchedule)
+    }
 }
 
 /// One exact block requested from a prepared Session.
@@ -47,6 +79,125 @@ pub struct AudioRenderRequest {
     pub start_sample: i64,
     /// Exact number of sample frames.
     pub frames: usize,
+}
+
+/// One graph execution span. A signal delay shifts the continuous coordinate
+/// before the authored position is projected onto a looping timeline.
+#[derive(Clone, Copy)]
+pub(crate) struct AudioExecutionBlock {
+    pub(crate) request: AudioRenderRequest,
+    pub(crate) sample_loop: Option<mondrian_core::AudioSampleLoop>,
+}
+
+impl AudioExecutionBlock {
+    pub(crate) const fn new(
+        request: AudioRenderRequest,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+    ) -> Self {
+        Self { request, sample_loop }
+    }
+
+    fn limit_for_delay(self, delay: usize) -> Result<usize, AudioExecutionError> {
+        let Some(sample_loop) = self.sample_loop else {
+            return Ok(self.request.frames);
+        };
+        let execution = subtract_signal_delay(self.request.start_sample, delay)?;
+        let remaining = sample_loop.segment_at(execution).frames_until_wrap;
+        Ok(self.request.frames.min(usize::try_from(remaining).unwrap_or(usize::MAX)))
+    }
+
+    /// The longest prefix contiguous at every shared graph clock. Plain
+    /// inserts project their delayed clocks inside the rack instead.
+    pub(crate) fn prefix(
+        mut self,
+        schedule: &PreparedAudioSchedule,
+    ) -> Result<Self, AudioExecutionError> {
+        if self.sample_loop.is_none() {
+            return Ok(self);
+        }
+        let mut frames = self.limit_for_delay(0)?;
+        let mut constrain = |delay| {
+            frames = frames.min(self.limit_for_delay(delay)?);
+            Ok::<_, AudioExecutionError>(())
+        };
+        for processor in &schedule.processors {
+            if !processor.can_split_loop_locally() {
+                constrain(processor.input_signal_delay_frames)?;
+            }
+        }
+        let mut onset_frames = self.request.frames;
+        let range = self.sample_loop.expect("loop prefix");
+        for contribution in &schedule.contributions {
+            constrain(contribution.source_algorithmic_latency_frames)?;
+            let edit_delay = contribution
+                .source_algorithmic_latency_frames
+                .checked_add(contribution.scope_rack.algorithmic_latency_frames)
+                .ok_or(AudioExecutionError::BufferTooLarge)?;
+            constrain(edit_delay)?;
+            if contribution.scope_rack.requires_state_entry {
+                // Edit controls switch from the old tail to the new occurrence
+                // at the projected input onset, after its scope latency.
+                let signal = subtract_signal_delay(self.request.start_sample, edit_delay)?;
+                let project = range.project_sample(signal);
+                if project < contribution.sequence_start_sample {
+                    let distance = project.abs_diff(contribution.sequence_start_sample);
+                    onset_frames =
+                        onset_frames.min(usize::try_from(distance).unwrap_or(usize::MAX));
+                }
+            }
+        }
+        for node in &schedule.nodes {
+            if node.fader_automation.is_some() {
+                constrain(node.latency.pre_fader_frames)?;
+            }
+        }
+        for route in &schedule.routes {
+            if route.gain_automation.is_some() {
+                let node = schedule
+                    .nodes
+                    .get(route.destination_slot)
+                    .ok_or(AudioExecutionError::InvalidPreparedSchedule)?;
+                constrain(node.latency.input_frames)?;
+            }
+        }
+        self.request.frames = frames.min(onset_frames);
+        Ok(self)
+    }
+
+    pub(crate) fn signal_request(
+        self,
+        delay: usize,
+    ) -> Result<(AudioRenderRequest, i64), AudioExecutionError> {
+        let (request, execution) = self.signal_prefix(delay)?;
+        if request.frames != self.request.frames {
+            return Err(AudioExecutionError::InvalidPreparedSchedule);
+        }
+        Ok((request, execution))
+    }
+
+    pub(crate) fn signal_prefix(
+        self,
+        delay: usize,
+    ) -> Result<(AudioRenderRequest, i64), AudioExecutionError> {
+        let execution = subtract_signal_delay(self.request.start_sample, delay)?;
+        let mut request = AudioRenderRequest { start_sample: execution, ..self.request };
+        if let Some(sample_loop) = self.sample_loop {
+            let segment = sample_loop.segment_at(execution);
+            request.start_sample = segment.project_start;
+            request.frames = request
+                .frames
+                .min(usize::try_from(segment.frames_until_wrap).unwrap_or(usize::MAX));
+        }
+        Ok((request, execution))
+    }
+
+    pub(crate) fn part(self, frames: std::ops::Range<usize>) -> Result<Self, AudioExecutionError> {
+        let start_sample = checked_advance_sample(self.request.start_sample, frames.start)?;
+        Ok(Self::new(
+            AudioRenderRequest { start_sample, frames: frames.len(), ..self.request },
+            self.sample_loop,
+        ))
+    }
 }
 
 /// Consumer-owned continuity identity. A discontinuity must use a new value.
@@ -190,6 +341,18 @@ impl RenderScratch {
     }
 }
 
+// The schedule interleaves native-width Aux slots with tapped Main slots.
+// Walk them in slot order for both allocation and each block's active extent.
+fn output_slot_channels(
+    slot: usize,
+    auxiliary: &mut std::iter::Peekable<std::slice::Iter<'_, PreparedProcessorOutputBus>>,
+    main_channels: usize,
+) -> usize {
+    auxiliary
+        .next_if(|bus| bus.buffer_slot == slot)
+        .map_or(main_channels, |bus| bus.channel_layout.channel_count())
+}
+
 /// Exclusive mutable execution state for one Playback, Export, or Audition run.
 pub struct AudioRenderSession {
     session_id: mondrian_core::AudioRenderSessionId,
@@ -211,6 +374,7 @@ pub struct AudioRenderSession {
     meter_bank: AudioMeterBank,
     meter_block_serial: u64,
     continuity: SessionContinuity,
+    execution_epoch_start: i64,
     capacity: AudioRenderCapacity,
     // Last: actual processor/delivery owners retire before this counted capability.
     native_child_settlement: Option<mondrian_core::NativeChildSettlementRegistrar>,
@@ -352,6 +516,8 @@ enum SessionContinuity {
         next_public_sample: i64,
         next_execution_sample: i64,
         alignment_primed: bool,
+        // A nonempty PCM window has committed in this continuity epoch.
+        published_pcm: bool,
     },
     Poisoned {
         epoch: AudioContinuityEpoch,
@@ -497,24 +663,47 @@ impl AudioRenderSession {
                 )
             })
             .collect::<Result<Vec<_>, AudioExecutionError>>()?;
-        let sidechain_source_buffers = (0..plan.schedule.sidechain_sources.len())
-            .map(|_| vec![0.0; samples])
-            .collect::<Vec<_>>();
-        let processor_output_buffers = (0..plan.schedule.summary.processor_output_buffer_count)
-            .map(|_| vec![0.0; samples])
-            .collect::<Vec<_>>();
+        let allocate_pcm = |channels: usize| {
+            contract
+                .max_block_frames
+                .checked_mul(channels)
+                .map(|samples| vec![0.0; samples])
+                .ok_or(AudioExecutionError::BufferTooLarge)
+        };
+        let summary = plan.schedule.summary;
+        let mut sidechain_source_buffers = Vec::with_capacity(summary.sidechain_source_count);
+        for source in &plan.schedule.sidechain_sources {
+            let layout = source.channel_layout(contract.channel_layout);
+            sidechain_source_buffers.push(allocate_pcm(layout.channel_count())?);
+        }
+        let mut auxiliary_outputs = plan.schedule.processor_output_buses.iter().peekable();
+        let mut processor_output_buffers =
+            Vec::with_capacity(summary.processor_output_buffer_count);
+        for slot in 0..summary.processor_output_buffer_count {
+            let channels =
+                output_slot_channels(slot, &mut auxiliary_outputs, contract.channel_count());
+            processor_output_buffers.push(allocate_pcm(channels)?);
+        }
+        let sidechain_source_samples = sidechain_source_buffers
+            .iter()
+            .try_fold(0_usize, |sum, pcm| sum.checked_add(pcm.capacity()))
+            .ok_or(AudioExecutionError::BufferTooLarge)?;
         let processor_output_samples = processor_output_buffers
             .iter()
             .try_fold(0_usize, |sum, pcm| sum.checked_add(pcm.capacity()))
             .ok_or(AudioExecutionError::BufferTooLarge)?;
-        if processor_output_buffers.capacity()
-            != plan.schedule.summary.processor_output_buffer_count
+        if auxiliary_outputs.peek().is_some()
+            || processor_output_buffers.capacity() != summary.processor_output_buffer_count
             || processor_output_samples
-                != plan
-                    .schedule
-                    .summary
-                    .processor_output_buffer_count
-                    .checked_mul(samples)
+                != summary
+                    .processor_output_channels
+                    .checked_mul(contract.max_block_frames)
+                    .ok_or(AudioExecutionError::BufferTooLarge)?
+            || sidechain_source_buffers.len() != summary.sidechain_source_count
+            || sidechain_source_samples
+                != summary
+                    .sidechain_source_channels
+                    .checked_mul(contract.max_block_frames)
                     .ok_or(AudioExecutionError::BufferTooLarge)?
         {
             return Err(AudioExecutionError::InvalidPreparedSchedule);
@@ -565,10 +754,7 @@ impl AudioRenderSession {
             source_scratch_samples: source_samples,
             route_gain_scratch_samples: samples,
             sidechain_source_buffers: sidechain_source_buffers.len(),
-            sidechain_source_samples: sidechain_source_buffers
-                .len()
-                .checked_mul(samples)
-                .ok_or(AudioExecutionError::BufferTooLarge)?,
+            sidechain_source_samples,
             processor_auxiliary_buses: plan.schedule.processor_auxiliary_buses.len(),
             maximum_processor_auxiliary_buses: plan
                 .schedule
@@ -611,6 +797,7 @@ impl AudioRenderSession {
                 session_id: mondrian_core::AudioRenderSessionId::new(),
                 pending_reprepare_ticket: None,
                 continuity: SessionContinuity::Unentered,
+                execution_epoch_start: 0,
                 capacity,
                 native_child_settlement: None,
             },
@@ -657,17 +844,14 @@ impl AudioRenderSession {
 
     /// Reset mutable execution history and enter one fresh continuity epoch.
     pub fn enter_state(&mut self, entry: AudioStateEntry) -> Result<(), AudioExecutionError> {
-        self.validate_vst3_note_entry(entry)?;
+        self.preflight_state_entry(entry)?;
         self.validate_note_entry_context(entry, false)?;
         self.processor_host.set_native_entry_context(None, self.native_owner_identity());
         self.preflight_native_control(true)?;
         self.enter_state_admitted(entry, None)
     }
 
-    pub(crate) fn validate_state_entry(
-        &self,
-        entry: AudioStateEntry,
-    ) -> Result<(), AudioExecutionError> {
+    fn validate_state_entry(&self, entry: AudioStateEntry) -> Result<(), AudioExecutionError> {
         let previous_epoch = match self.continuity {
             SessionContinuity::Unentered => None,
             SessionContinuity::Active { epoch, .. } | SessionContinuity::Poisoned { epoch } => {
@@ -686,8 +870,6 @@ impl AudioRenderSession {
         cancellation: Option<&ExecutionCancellationToken>,
     ) -> Result<(), AudioExecutionError> {
         let result = (|| {
-            self.validate_state_entry(entry)?;
-            self.validate_vst3_note_entry(entry)?;
             self.processor_host.validate_note_entry(entry)?;
             // Runtime may already have revoked all tree bindings. Once entry
             // is admitted, any later context/Bind failure consumes this epoch.
@@ -717,12 +899,14 @@ impl AudioRenderSession {
                 cancellation,
             )?;
             self.processor_host.ensure_note_entry_permits_consumed()?;
+            self.execution_epoch_start = entry.start_sample;
             self.continuity = SessionContinuity::Active {
                 epoch: entry.epoch,
                 transport_activity: None,
                 next_public_sample: entry.start_sample,
                 next_execution_sample: entry.start_sample,
                 alignment_primed: self.public_output_lookahead_frames() == 0,
+                published_pcm: false,
             };
             Ok(())
         })();
@@ -731,24 +915,25 @@ impl AudioRenderSession {
     }
 
     pub(crate) fn poison_note_entry(&mut self, entry: AudioStateEntry) {
-        if !self.plan.schedule.notes.is_empty() {
+        if self.plan.schedule.has_note_inputs() {
             self.continuity = SessionContinuity::Poisoned { epoch: entry.epoch };
             self.processor_host.clear_note_entry_permits();
         }
     }
 
-    pub(crate) fn validate_vst3_note_entry(
+    /// Pure checks shared by public and lazy child continuity entry.
+    pub(crate) fn preflight_state_entry(
         &self,
         entry: AudioStateEntry,
     ) -> Result<(), AudioExecutionError> {
-        if !self.plan.schedule.notes.is_empty()
+        if self.plan.schedule.has_note_inputs()
             && matches!(self.continuity, SessionContinuity::Poisoned { .. })
         {
             return Err(crate::AudioProcessorHostError::PoisonedInstance.into());
         }
         self.processor_host.validate_vst3_note_entry(self.plan.program(), entry)?;
-        if !self.plan.schedule.notes.is_empty() {
-            self.validate_state_entry(entry)?;
+        self.validate_state_entry(entry)?;
+        if self.plan.schedule.has_note_inputs() {
             self.processor_host.validate_note_cold_capacity(&self.plan.schedule, entry)?;
         }
         Ok(())
@@ -803,6 +988,13 @@ impl AudioRenderSession {
 
     pub(crate) fn native_observation_sources(&self) -> usize {
         self.processor_host.native_observation_sources()
+    }
+
+    pub(crate) fn native_observation_index(
+        &self,
+        target: mondrian_core::NativeAudioEditorTarget,
+    ) -> Option<usize> {
+        self.processor_host.native_observation_index(target)
     }
 
     pub(crate) fn poll_native_observation_at(
@@ -999,18 +1191,20 @@ impl AudioRenderSession {
         )
     }
 
-    pub(crate) fn continuing_rescan_cohort(
+    pub(crate) fn continuing_author_cohort(
         &self,
         proposal: &mondrian_core::NativeAudioAuthorProposal,
         root: crate::AudioSessionCursorIdentity,
         serial: std::num::NonZeroU64,
+        observed: Option<crate::NativeObservedRequest>,
     ) -> Result<Option<crate::NativeRequestCohort>, crate::NativeAudioAuthorAdmissionError> {
-        self.processor_host.continuing_rescan_cohort(
+        self.processor_host.continuing_author_cohort(
             proposal,
             root,
             self.native_owner_identity(),
             serial,
             self.plan.program(),
+            observed,
         )
     }
 
@@ -1108,27 +1302,77 @@ impl AudioRenderSession {
         self.processor_host.publish_parameter_native_bindings(prepared, serial)
     }
 
+    pub(crate) fn service_frozen_native_parameter_refresh(
+        &mut self,
+        target: mondrian_core::NativeAudioEditorTarget,
+        root: crate::AudioSessionCursorIdentity,
+        sequence: mondrian_core::SequenceId,
+        serial: std::num::NonZeroU64,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<(), crate::NativeAudioAuthorAdmissionError> {
+        let index = self
+            .native_observation_index(target)
+            .ok_or(crate::AudioNativeOwnerError::OwnerUnavailable)?;
+        let proposal = self
+            .poll_native_observation_at(index, root, sequence, Some(serial), cancellation)?
+            .and_then(|batch| batch.author)
+            .filter(|proposal| proposal.target() == target)
+            .ok_or(crate::NativeAudioAuthorAdmissionError::Pending {
+                target: Box::new(target),
+                reason: crate::NativeAudioAuthorHoldReason::PendingCallbacks,
+            })?;
+        self.processor_host.retains_native_author_proposal(
+            &proposal,
+            root,
+            self.native_owner_identity(),
+            serial,
+        )?;
+        self.acknowledge_parameter_native_author(
+            &proposal,
+            serial,
+            crate::processor_host::native_author::ParameterAuthorAck::FrozenRefresh,
+            cancellation,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn acknowledge_parameter_native_author(
         &mut self,
         proposal: &mondrian_core::NativeAudioAuthorProposal,
         serial: std::num::NonZeroU64,
+        admission: crate::processor_host::native_author::ParameterAuthorAck,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<mondrian_core::NativeAudioEditorTarget, crate::NativeAudioAuthorAdmissionError>
     {
-        // All fallible identity checks precede the irreversible native Ack.
-        let original = self.processor_host.parameter_author_request_cohort(proposal, serial)?;
-        let (target, observations) = self.processor_host.acknowledge_parameter_native_author(
-            proposal,
-            serial,
-            cancellation,
-        )?;
-        if let Some(original) = original
+        let (target, observations, original) =
+            self.processor_host.acknowledge_parameter_native_author(
+                &self.plan.schedule,
+                proposal,
+                serial,
+                admission,
+                cancellation,
+            )?;
+        use mondrian_core::NativeAudioReprepareRequest as Request;
+
+        // CLAP does not bind the restart to an author prefix. Only the same
+        // object's current observation supplies the independent restart.
+        let live_clap = match observations.pending_reprepare {
+            Some(crate::NativeObservedRequest::Cohort(cohort))
+                if cohort.request == Request::ClapRestart
+                    && crate::processor_host::native_author::is_clap_edit_for_restart(
+                        proposal,
+                        self.plan.program(),
+                    ) =>
+            {
+                Some(cohort)
+            }
+            _ => None,
+        };
+        if let Some(original) = original.or(live_clap)
             && original.serial != 0
             && !original.exhausted()
-            && matches!(
-                original.request,
-                mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 4 | 16 }
-            )
+            && (original.is_vst3_parameter_refresh()
+                || (original.request == Request::ClapRestart && live_clap.is_some()))
         {
             let occurrence = crate::native_runtime_owner::editor_target_address(target).occurrence;
             let epoch = match self.continuity {
@@ -1184,10 +1428,11 @@ impl AudioRenderSession {
                 .selected_record(proposal)
                 .ok_or(crate::AudioExecutionError::InvalidPreparedSchedule)?;
             let original = self
-                .continuing_rescan_cohort(
+                .continuing_author_cohort(
                     proposal,
                     prior.prior_root(),
                     proposal.target().installed_generation,
+                    Some(ticket.request),
                 )
                 .map_err(|_| crate::AudioExecutionError::InvalidPreparedSchedule)?
                 .ok_or(crate::AudioExecutionError::InvalidPreparedSchedule)?;
@@ -1223,8 +1468,10 @@ impl AudioRenderSession {
             // One Session owns one actual ticket. Find its member once; never
             // apply that one ticket to each unrelated selected native owner.
             let mut members = proposals.iter().filter(|proposal| {
-                crate::native_runtime_owner::editor_target_address(proposal.target()).occurrence
-                    == ticket.occurrence
+                proposal.target().local_session == next.current.session_id
+                    && crate::native_runtime_owner::editor_target_address(proposal.target())
+                        .occurrence
+                        == ticket.occurrence
             });
             let proposal =
                 members.next().ok_or(crate::AudioExecutionError::InvalidPreparedSchedule)?;
@@ -1235,10 +1482,11 @@ impl AudioRenderSession {
                 .selected_record(proposal)
                 .ok_or(crate::AudioExecutionError::InvalidPreparedSchedule)?;
             let original = self
-                .continuing_rescan_cohort(
+                .continuing_author_cohort(
                     proposal,
                     prior.prior_root(),
                     proposal.target().installed_generation,
+                    Some(ticket.request),
                 )
                 .map_err(|_| crate::AudioExecutionError::InvalidPreparedSchedule)?
                 .ok_or(crate::AudioExecutionError::InvalidPreparedSchedule)?;
@@ -1349,13 +1597,13 @@ impl AudioRenderSession {
         self.processor_host.native_owner_lease(address)
     }
 
-    pub(crate) fn resolve_native_editor_target(
+    pub(crate) fn find_native_owner_lease_for_locator(
         &self,
         locator: mondrian_core::NativeAudioEditorLocator,
         root: crate::AudioSessionCursorIdentity,
         installed_serial: std::num::NonZeroU64,
-    ) -> Result<Option<mondrian_core::NativeAudioEditorTarget>, crate::AudioNativeOwnerError> {
-        self.processor_host.resolve_native_editor_target(
+    ) -> Result<Option<crate::AudioNativeProcessorOwnerLease>, crate::AudioNativeOwnerError> {
+        self.processor_host.find_native_owner_lease_for_locator(
             locator,
             root,
             self.native_owner_identity(),
@@ -1382,6 +1630,56 @@ impl AudioRenderSession {
             self.native_owner_identity(),
             serial,
         )
+    }
+
+    pub(crate) fn query_native_port_names(
+        &mut self,
+        lease: crate::AudioNativeProcessorOwnerLease,
+        after_revision: u64,
+    ) -> Result<Option<crate::NativeAudioPortNames>, crate::AudioNativeOwnerError> {
+        if self.native_owner_lease(lease.address()) != Some(lease) {
+            return Err(crate::AudioNativeOwnerError::OwnerUnavailable);
+        }
+        let prepared = self
+            .plan
+            .schedule
+            .processors
+            .iter()
+            .find(|processor| processor.occurrence == lease.address().occurrence)
+            .ok_or(crate::AudioNativeOwnerError::OwnerUnavailable)?;
+        let result = self.processor_host.query_native_port_names(lease, after_revision)?;
+        if let Some(update) = &result {
+            if update.revision.get() <= after_revision {
+                return Err(crate::AudioProcessorHostError::InvalidContract(
+                    "native port names did not advance the requested revision".to_owned(),
+                )
+                .into());
+            }
+            crate::validate_auxiliary_input_names(
+                &update.auxiliary_inputs,
+                prepared.factory.auxiliary_inputs(),
+            )?;
+            if update
+                .main_output
+                .as_deref()
+                .is_some_and(|name| !crate::AudioProcessorPortName::valid_name(name))
+            {
+                return Err(crate::AudioProcessorHostError::InvalidContract(
+                    "invalid native Main output name".to_owned(),
+                )
+                .into());
+            }
+            crate::validate_auxiliary_port_names(
+                &update.auxiliary_outputs,
+                prepared
+                    .factory
+                    .auxiliary_outputs()
+                    .buses
+                    .iter()
+                    .map(|bus| bus.bus_key.as_str()),
+            )?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn query_native_parameter(
@@ -1416,7 +1714,8 @@ impl AudioRenderSession {
         &mut self,
         lease: crate::AudioNativeProcessorOwnerLease,
         title: Option<mondrian_core::NativeAudioEditorTitle>,
-    ) -> Result<crate::NativeAudioEditorOutcome, crate::AudioNativeOwnerError> {
+        deferred_open: bool,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, crate::AudioNativeOwnerError> {
         if self.native_owner_lease(lease.address()) != Some(lease) {
             return Err(crate::AudioNativeOwnerError::OwnerUnavailable);
         }
@@ -1435,7 +1734,21 @@ impl AudioRenderSession {
         } else {
             Vec::new()
         };
-        self.processor_host.control_native_editor(lease, title, values)
+        self.processor_host.control_native_editor(lease, title, values, deferred_open)
+    }
+
+    pub(crate) fn poll_native_editor_open(
+        &mut self,
+        continuation: &crate::NativeAudioEditorContinuation,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, crate::AudioNativeOwnerError> {
+        self.processor_host.poll_native_editor_open(continuation)
+    }
+
+    pub(crate) fn close_cancelled_native_editor_open(
+        &mut self,
+        continuation: &crate::NativeAudioEditorContinuation,
+    ) -> Result<crate::NativeAudioEditorOutcome, crate::AudioNativeOwnerError> {
+        self.processor_host.close_cancelled_native_editor_open(continuation)
     }
 
     /// Visit actual generated cursor facts without DSP, allocation or state changes.
@@ -1520,7 +1833,7 @@ impl AudioRenderSession {
         self.preflight_transport_activity(request)?;
         self.reject_empty_note_request(request)?;
         self.preflight_native_control(false)?;
-        self.render_into_admitted(source, request, destination, None)
+        self.render_into_admitted(source, request, destination, None, None)
     }
 
     /// A changed context cannot reuse cached or prefetched epoch-owned history.
@@ -1576,23 +1889,31 @@ impl AudioRenderSession {
             .processor_host
             .preflight_native_control(entering.then_some(self.plan.program()))?
         {
-            let continuity_epoch = match self.continuity {
-                SessionContinuity::Unentered => None,
-                SessionContinuity::Active { epoch, .. } | SessionContinuity::Poisoned { epoch } => {
-                    Some(epoch)
-                }
-            };
-            let ticket = crate::AudioProcessorReprepareTicket {
-                prepared_plan_id: self.plan.preparation_id(),
-                session_id: self.session_id,
-                occurrence,
-                continuity_epoch,
-                request,
-            };
-            self.pending_reprepare_ticket = Some(ticket);
-            return Err(AudioExecutionError::ReprepareRequired(ticket));
+            return Err(self.retain_native_reprepare(occurrence, request));
         }
         Ok(())
+    }
+
+    fn retain_native_reprepare(
+        &mut self,
+        occurrence: crate::AudioProcessorOccurrence,
+        request: crate::NativeObservedRequest,
+    ) -> AudioExecutionError {
+        let continuity_epoch = match self.continuity {
+            SessionContinuity::Unentered => None,
+            SessionContinuity::Active { epoch, .. } | SessionContinuity::Poisoned { epoch } => {
+                Some(epoch)
+            }
+        };
+        let ticket = crate::AudioProcessorReprepareTicket {
+            prepared_plan_id: self.plan.preparation_id(),
+            session_id: self.session_id,
+            occurrence,
+            continuity_epoch,
+            request,
+        };
+        self.pending_reprepare_ticket = Some(ticket);
+        AudioExecutionError::ReprepareRequired(ticket)
     }
 
     pub(crate) fn native_reprepare_lane_count(
@@ -1600,17 +1921,21 @@ impl AudioRenderSession {
         ticket: crate::AudioProcessorReprepareTicket,
     ) -> Result<usize, crate::NativeAudioReprepareError> {
         use crate::NativeAudioReprepareError as Error;
+        let matching_continuity = match self.continuity {
+            SessionContinuity::Unentered => ticket.continuity_epoch.is_none(),
+            SessionContinuity::Active { epoch, .. } => Some(epoch) == ticket.continuity_epoch,
+            SessionContinuity::Poisoned { .. } => false,
+        };
         if self.pending_reprepare_ticket != Some(ticket)
             || self.native_owner_identity()
                 != (crate::AudioSessionCursorIdentity {
                     prepared_plan_id: ticket.prepared_plan_id,
                     session_id: ticket.session_id,
                 })
-            || self.has_notes()
-            || !matches!(self.continuity, SessionContinuity::Active { epoch, .. } if Some(epoch) == ticket.continuity_epoch)
+            || !matching_continuity
         {
             return Err(Error::Admission(
-                "restart ticket is not this active root Session",
+                "restart ticket is not this root Session's current continuity",
             ));
         }
         self.plan
@@ -1648,21 +1973,30 @@ impl AudioRenderSession {
         self.processor_host.service_native_reprepare(selected, token, limit, grant)
     }
 
-    pub(crate) fn stage_native_reprepare_audio_inputs(
+    pub(crate) fn stage_reprepare_clap_note_inputs(
         &mut self,
-        selected: &crate::processor_host::native_reprepare::ReprepareSelection,
-        request: crate::ClapAudioInputBufferRequest,
-    ) -> Result<crate::ClapAudioInputBufferOutcome, crate::NativeAudioReprepareError> {
-        self.processor_host.stage_native_reprepare_audio_inputs(selected, request)
+        selection: &crate::processor_host::native_reprepare::ReprepareSelection,
+        proposal: crate::NativeClapNoteInputProposal,
+        grant: usize,
+    ) -> Result<Result<usize, crate::NativeConfigurationRefusal>, crate::NativeAudioReprepareError>
+    {
+        self.processor_host.stage_reprepare_clap_note_inputs(selection, proposal, grant)
     }
 
-    pub(crate) fn stage_native_reprepare_audio_input_mapping(
+    pub(crate) fn stage_native_reprepare_audio_ports(
         &mut self,
         selected: &crate::processor_host::native_reprepare::ReprepareSelection,
-        request: crate::ClapAudioInputMappingRequest,
-    ) -> Result<crate::ClapAudioInputMappingOutcome, crate::NativeAudioReprepareError> {
-        self.processor_host
-            .stage_native_reprepare_audio_input_mapping(selected, request)
+        request: crate::NativeAudioPortBufferRequest,
+    ) -> Result<crate::NativeAudioPortBufferOutcome, crate::NativeAudioReprepareError> {
+        self.processor_host.stage_native_reprepare_audio_ports(selected, request)
+    }
+
+    pub(crate) fn stage_native_reprepare_audio_port_mapping(
+        &mut self,
+        selected: &crate::processor_host::native_reprepare::ReprepareSelection,
+        request: crate::NativeAudioPortMappingRequest,
+    ) -> Result<crate::NativeAudioPortMappingOutcome, crate::NativeAudioReprepareError> {
+        self.processor_host.stage_native_reprepare_audio_port_mapping(selected, request)
     }
 
     /// Retained exact local ticket; other native pending markers remain unconsumed.
@@ -1671,7 +2005,76 @@ impl AudioRenderSession {
     }
 
     pub(crate) fn has_notes(&self) -> bool {
-        !self.plan.schedule.notes.is_empty()
+        self.plan.schedule.has_note_inputs()
+    }
+
+    pub(crate) fn nested_contributions(&self) -> impl Iterator<Item = &PreparedContribution> {
+        self.plan.schedule.contributions.iter().filter(|contribution| {
+            matches!(
+                contribution.semantic.source,
+                crate::CompiledAudioSource::NestedOutput { .. }
+            )
+        })
+    }
+
+    /// The forward source positions that the prospective execution span
+    /// will request. Find the first non-silent frame using the same grid
+    /// conversion as the actual contribution reader.
+    pub(crate) fn forward_source_demand(
+        &self,
+        contribution: &PreparedContribution,
+        span: NoteRenderSpan,
+        parent_loop: Option<mondrian_core::AudioSampleLoop>,
+        epoch_start: i64,
+    ) -> Result<Option<NestedSourceDemand>, AudioExecutionError> {
+        let sample_rate = AudioSampleRate::new(self.contract().sample_rate)?;
+        let end = checked_advance_sample(span.execution_start, span.frames)?;
+        let Some(parent_loop) = parent_loop else {
+            return Ok(forward_source_bounds(
+                contribution,
+                span.execution_start..end,
+                sample_rate,
+            )?
+            .map(|(first, last)| NestedSourceDemand {
+                first,
+                last,
+                sample_loop: None,
+            }));
+        };
+        let child_loop =
+            NestedSourceClock::new(contribution, parent_loop, epoch_start, sample_rate)?;
+        let mut position = span.execution_start;
+        let mut bounds = None;
+        while position < end {
+            let segment = parent_loop.segment_at(position);
+            let advance = position.abs_diff(end).min(segment.frames_until_wrap) as i64;
+            let project_end = segment
+                .project_start
+                .checked_add(advance)
+                .ok_or(AudioExecutionError::BufferTooLarge)?;
+            if let Some((first, last)) = forward_source_bounds(
+                contribution,
+                segment.project_start..project_end,
+                sample_rate,
+            )? {
+                let offset =
+                    child_loop.as_ref().map_or(Ok(0), |clock| clock.offset_at(position))?;
+                let first = first.checked_add(offset).ok_or(AudioExecutionError::BufferTooLarge)?;
+                let last = last.checked_add(offset).ok_or(AudioExecutionError::BufferTooLarge)?;
+                let first = bounds.map_or(first, |(first, _)| first);
+                bounds = Some((first, last));
+            }
+            position = position.checked_add(advance).ok_or(AudioExecutionError::BufferTooLarge)?;
+        }
+        Ok(bounds.map(|(first, last)| NestedSourceDemand {
+            first,
+            last,
+            sample_loop: child_loop.map(|clock| clock.child_loop),
+        }))
+    }
+
+    pub(crate) fn execution_epoch_start(&self) -> i64 {
+        self.execution_epoch_start
     }
 
     /// Reject an unsupported empty Note request before any native control I/O.
@@ -1691,8 +2094,9 @@ impl AudioRenderSession {
     /// Admit the entire prospective DSP window before any source, delay, meter
     /// or caller PCM changes. No IDs, records or cursors are committed here.
     pub(crate) fn preflight_note_window(
-        &mut self,
+        &self,
         request: AudioRenderRequest,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
     ) -> Result<(), AudioExecutionError> {
         if !self.has_notes() {
             return Ok(());
@@ -1702,39 +2106,80 @@ impl AudioRenderSession {
         if request.frames > contract.max_block_frames {
             return Err(AudioExecutionError::BlockTooLarge);
         }
-        checked_advance_sample(request.start_sample, request.frames)?;
-        let (execution_start, primed) = match self.continuity {
-            SessionContinuity::Unentered => return Err(AudioExecutionError::StateEntryRequired),
-            SessionContinuity::Poisoned { epoch } => {
-                return Err(AudioExecutionError::ContinuityPoisoned(epoch))
-            }
-            SessionContinuity::Active { epoch, next_public_sample, .. }
-                if next_public_sample != request.start_sample =>
-            {
-                return Err(AudioExecutionError::NonContiguousBlock {
-                    epoch,
-                    expected_start_sample: next_public_sample,
-                    actual_start_sample: request.start_sample,
-                });
-            }
-            SessionContinuity::Active { next_execution_sample, alignment_primed, .. } => {
-                (next_execution_sample, alignment_primed)
+        let span = self.prospective_note_render(
+            request.start_sample,
+            request.frames,
+            contract.max_block_frames,
+            false,
+        )?;
+        self.processor_host
+            .preflight_notes(&self.plan.schedule, span, false, sample_loop)
+    }
+
+    pub(crate) fn prospective_note_render(
+        &self,
+        public_start: i64,
+        public_frames: usize,
+        public_block_frames: usize,
+        cold: bool,
+    ) -> Result<NoteRenderSpan, AudioExecutionError> {
+        checked_advance_sample(public_start, public_frames)?;
+        let (execution_start, primed) = if cold {
+            (public_start, false)
+        } else if !self.requires_state_entry() {
+            (public_start, true)
+        } else {
+            match self.continuity {
+                SessionContinuity::Unentered => {
+                    return Err(AudioExecutionError::StateEntryRequired)
+                }
+                SessionContinuity::Poisoned { epoch } => {
+                    return Err(AudioExecutionError::ContinuityPoisoned(epoch))
+                }
+                SessionContinuity::Active { epoch, next_public_sample, .. }
+                    if next_public_sample != public_start =>
+                {
+                    return Err(AudioExecutionError::NonContiguousBlock {
+                        epoch,
+                        expected_start_sample: next_public_sample,
+                        actual_start_sample: public_start,
+                    });
+                }
+                SessionContinuity::Active { next_execution_sample, alignment_primed, .. } => {
+                    (next_execution_sample, alignment_primed)
+                }
             }
         };
-        let priming_frames = if primed || request.frames == 0 {
+        let priming_frames = if primed || public_frames == 0 {
             0
         } else {
             self.public_output_lookahead_frames()
         };
         let frames = priming_frames
-            .checked_add(request.frames)
+            .checked_add(public_frames)
             .ok_or(AudioExecutionError::BufferTooLarge)?;
-        self.processor_host.preflight_notes(
-            &self.plan.schedule,
+        checked_advance_sample(execution_start, frames)?;
+        Ok(NoteRenderSpan {
+            public_start,
             execution_start,
             frames,
             priming_frames,
-        )
+            block_frames: self.plan.contract().max_block_frames,
+            public_block_frames,
+        })
+    }
+
+    pub(crate) fn preflight_note_span(
+        &self,
+        span: NoteRenderSpan,
+        cold: bool,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+    ) -> Result<(), AudioExecutionError> {
+        if self.has_notes() {
+            self.processor_host
+                .preflight_notes(&self.plan.schedule, span, cold, sample_loop)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn render_into_admitted(
@@ -1743,12 +2188,40 @@ impl AudioRenderSession {
         request: AudioRenderRequest,
         destination: &mut [f32],
         cancellation: Option<&ExecutionCancellationToken>,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+    ) -> Result<(), AudioExecutionError> {
+        self.render_into_admitted_with_meters(
+            source,
+            request,
+            destination,
+            cancellation,
+            sample_loop,
+            true,
+        )
+    }
+
+    pub(crate) fn render_into_admitted_with_meters(
+        &mut self,
+        source: &mut impl AudioPcmSource,
+        request: AudioRenderRequest,
+        destination: &mut [f32],
+        cancellation: Option<&ExecutionCancellationToken>,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+        live_meters: bool,
     ) -> Result<(), AudioExecutionError> {
         self.preflight_transport_activity(request)?;
         self.preflight_output_shape(request, destination.len())?;
         let contract = self.plan.contract();
-        let samples = destination.len();
-        self.preflight_note_window(request)?;
+        if let Some(sample_loop) = sample_loop
+            && sample_loop.start().rate().hz() != contract.sample_rate
+        {
+            return Err(mondrian_core::AudioTimeError::RateMismatch {
+                left: sample_loop.start().rate().hz(),
+                right: contract.sample_rate,
+            }
+            .into());
+        }
+        self.preflight_note_window(request, sample_loop)?;
         destination.fill(0.0);
 
         let next_public_sample = checked_advance_sample(request.start_sample, request.frames)?;
@@ -1773,8 +2246,14 @@ impl AudioRenderSession {
                     epoch,
                     next_execution_sample,
                     alignment_primed,
+                    published_pcm,
                     ..
-                } => Some((epoch, next_execution_sample, alignment_primed)),
+                } => Some((
+                    epoch,
+                    next_execution_sample,
+                    alignment_primed,
+                    published_pcm,
+                )),
             }
         } else {
             if self.public_output_lookahead_frames() != 0 {
@@ -1782,74 +2261,110 @@ impl AudioRenderSession {
             }
             None
         };
-        if let Some((epoch, _, _)) = active {
-            // Any later `?` leaves the epoch poisoned: mutable processors or
-            // delay lines may already have consumed a prefix of this block.
+        let committed_continuity = self.continuity;
+        if let Some((epoch, ..)) = active {
+            // A failure after DSP begins can leave a partially consumed
+            // window. Only an exact retained restart can install a hold.
             self.continuity = SessionContinuity::Poisoned { epoch };
         }
 
         let mut execution_start_sample = active
-            .map_or(request.start_sample, |(_, next_execution_sample, _)| {
+            .map_or(request.start_sample, |(_, next_execution_sample, ..)| {
                 next_execution_sample
             });
-        let mut alignment_primed = active.is_none_or(|(_, _, primed)| primed);
+        let mut alignment_primed = active.is_none_or(|(_, _, primed, _)| primed);
         if !alignment_primed && request.frames > 0 {
             let mut remaining = self.public_output_lookahead_frames();
             while remaining > 0 {
                 let frames = remaining.min(contract.max_block_frames);
-                self.render_internal(
+                self.render_execution(
                     source,
-                    AudioRenderRequest {
-                        transport_activity: request.transport_activity,
-                        start_sample: execution_start_sample,
-                        frames,
-                    },
+                    AudioExecutionBlock::new(
+                        AudioRenderRequest {
+                            start_sample: execution_start_sample,
+                            frames,
+                            ..request
+                        },
+                        sample_loop,
+                    ),
                     None,
                     cancellation,
+                    committed_continuity,
+                    false,
                 )?;
                 execution_start_sample = checked_advance_sample(execution_start_sample, frames)?;
                 remaining -= frames;
+
+                if let Some((epoch, ..)) = active {
+                    self.preflight_unpublished_restart(
+                        epoch,
+                        request,
+                        execution_start_sample,
+                        remaining == 0,
+                    )?;
+                }
             }
             alignment_primed = true;
         }
-        let meter_block_serial = self
-            .meter_block_serial
-            .checked_add(1)
-            .ok_or(AudioExecutionError::MeterSerialExhausted)?;
-        self.meter_bank
-            .begin_block(meter_block_serial, request.start_sample, request.frames);
-        self.render_internal(
+        let next_execution_sample = checked_advance_sample(execution_start_sample, request.frames)?;
+        let meter_block_serial = if live_meters {
+            let serial = self
+                .meter_block_serial
+                .checked_add(1)
+                .ok_or(AudioExecutionError::MeterSerialExhausted)?;
+            let start = sample_loop.map_or(request.start_sample, |range| {
+                range.project_sample(request.start_sample)
+            });
+            self.meter_bank.begin_block(serial, start, request.frames);
+            Some(serial)
+        } else {
+            None
+        };
+        let result = self.render_execution(
             source,
-            AudioRenderRequest {
-                transport_activity: request.transport_activity,
-                start_sample: execution_start_sample,
-                frames: request.frames,
-            },
-            Some(request.start_sample),
+            AudioExecutionBlock::new(
+                AudioRenderRequest { start_sample: execution_start_sample, ..request },
+                sample_loop,
+            ),
+            Some(&mut *destination),
             cancellation,
-        )?;
-        let output_scratch = self
-            .plan
-            .schedule
-            .nodes
-            .get(self.plan.schedule.output_slot)
-            .ok_or(AudioExecutionError::InvalidPreparedSchedule)?
-            .scratch_slot;
-        destination.copy_from_slice(&self.node_buffers[output_scratch].post_mute[..samples]);
-        if !self.meter_bank.publish_completed_block() {
-            return Err(AudioExecutionError::InvalidPreparedSchedule);
+            committed_continuity,
+            live_meters,
+        );
+        if let Err(error) = result {
+            destination.fill(0.0);
+            return Err(error);
         }
-        self.meter_block_serial = meter_block_serial;
-        if let Some((epoch, _, _)) = active {
+        if request.frames > 0
+            && let Some((epoch, _, _, false)) = active
+        {
+            // A zero-lookahead plan skips priming. Its first Process reply
+            // can still invalidate the schedule before any PCM is published.
+            if let Err(error) = self.preflight_unpublished_restart(
+                epoch,
+                request,
+                next_execution_sample,
+                alignment_primed,
+            ) {
+                destination.fill(0.0);
+                return Err(error);
+            }
+        }
+        if let Some(serial) = meter_block_serial {
+            if !self.meter_bank.publish_completed_block() {
+                destination.fill(0.0);
+                return Err(AudioExecutionError::InvalidPreparedSchedule);
+            }
+            self.meter_block_serial = serial;
+        }
+        if let Some((epoch, _, _, published_pcm)) = active {
             self.continuity = SessionContinuity::Active {
                 epoch,
                 transport_activity: Some(request.transport_activity),
                 next_public_sample,
-                next_execution_sample: checked_advance_sample(
-                    execution_start_sample,
-                    request.frames,
-                )?,
+                next_execution_sample,
                 alignment_primed,
+                published_pcm: published_pcm || request.frames > 0,
             };
         } else if let SessionContinuity::Active { transport_activity, .. } = &mut self.continuity {
             // Explicitly entered stateless Sessions also retain the supplied
@@ -1859,13 +2374,89 @@ impl AudioRenderSession {
         Ok(())
     }
 
+    fn render_execution(
+        &mut self,
+        source: &mut impl AudioPcmSource,
+        block: AudioExecutionBlock,
+        mut destination: Option<&mut [f32]>,
+        cancellation: Option<&ExecutionCancellationToken>,
+        committed_continuity: SessionContinuity,
+        live_meters: bool,
+    ) -> Result<(), AudioExecutionError> {
+        let frames = block.request.frames;
+        let channels = self.plan.contract().channel_count();
+        let mut offset = 0;
+        loop {
+            let remaining = block.part(offset..frames)?;
+            let prefix = remaining.prefix(&self.plan.schedule)?;
+            let segment = prefix.request.frames;
+            let end = offset + segment;
+            match self.render_internal(source, prefix, live_meters.then_some(offset), cancellation)
+            {
+                Ok(()) => {}
+                Err(AudioExecutionError::NativeProcessorDeferred { occurrence, request }) => {
+                    // Retain the last committed epoch and cursor for the
+                    // replacement. Its ticket fences all old Session renders.
+                    self.continuity = committed_continuity;
+                    return Err(self.retain_native_reprepare(occurrence, request));
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(pcm) = &mut destination {
+                let output_slot = self.plan.schedule.output_slot;
+                let output_scratch = self
+                    .plan
+                    .schedule
+                    .nodes
+                    .get(output_slot)
+                    .ok_or(AudioExecutionError::InvalidPreparedSchedule)?
+                    .scratch_slot;
+                pcm[offset * channels..end * channels].copy_from_slice(
+                    &self.node_buffers[output_scratch].post_mute[..segment * channels],
+                );
+            }
+            if end == frames {
+                return Ok(());
+            }
+            offset = end;
+        }
+    }
+
+    fn preflight_unpublished_restart(
+        &mut self,
+        epoch: AudioContinuityEpoch,
+        request: AudioRenderRequest,
+        next_execution_sample: i64,
+        alignment_primed: bool,
+    ) -> Result<(), AudioExecutionError> {
+        if self.processor_host.observed_reprepare_after_process()?
+            && let Err(error) = self.preflight_native_control(false)
+        {
+            if matches!(error, AudioExecutionError::ReprepareRequired(_)) {
+                // The pending ticket holds this Session until installation.
+                // Keep the public frontier and record only DSP that ran.
+                self.continuity = SessionContinuity::Active {
+                    epoch,
+                    transport_activity: Some(request.transport_activity),
+                    next_public_sample: request.start_sample,
+                    next_execution_sample,
+                    alignment_primed,
+                    published_pcm: false,
+                };
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn render_internal(
         &mut self,
         source: &mut impl AudioPcmSource,
-        request: AudioRenderRequest,
-        meter_start_sample: Option<i64>,
+        block: AudioExecutionBlock,
+        meter_offset: Option<usize>,
         cancellation: Option<&ExecutionCancellationToken>,
     ) -> Result<(), AudioExecutionError> {
+        let request = block.request;
         let contract = self.plan.contract();
         if request.frames > contract.max_block_frames {
             return Err(AudioExecutionError::BlockTooLarge);
@@ -1877,8 +2468,15 @@ impl AudioRenderSession {
         let schedule = &self.plan.schedule;
         let backend = self.plan.kernel_backend();
         let sample_rate = AudioSampleRate::new(contract.sample_rate)?;
-        for output in &mut self.processor_output_buffers {
-            output[..samples].fill(0.0);
+        let mut auxiliary_outputs = schedule.processor_output_buses.iter().peekable();
+        for (slot, output) in self.processor_output_buffers.iter_mut().enumerate() {
+            let channels =
+                output_slot_channels(slot, &mut auxiliary_outputs, contract.channel_count());
+            // Allocation checked max_block_frames * channels for this exact slot.
+            output
+                .get_mut(..request.frames * channels)
+                .ok_or(AudioExecutionError::InvalidPreparedSchedule)?
+                .fill(0.0);
         }
         for &(node_slot, stage) in &schedule.execution_order {
             let node = &schedule.nodes[node_slot];
@@ -1891,7 +2489,8 @@ impl AudioRenderSession {
                         schedule,
                         node_slot,
                         source,
-                        request,
+                        block,
+                        self.execution_epoch_start,
                         sample_rate,
                         contract.channel_layout,
                         backend,
@@ -1914,7 +2513,7 @@ impl AudioRenderSession {
                         sum_prepared_route(
                             schedule,
                             route_index,
-                            request,
+                            block,
                             sample_rate,
                             contract.channel_count(),
                             backend,
@@ -1930,7 +2529,7 @@ impl AudioRenderSession {
                 stage,
                 schedule,
                 node,
-                request,
+                block,
                 contract.sample_rate,
                 contract.channel_layout,
                 backend,
@@ -1955,20 +2554,28 @@ impl AudioRenderSession {
                     .sidechain_source_buffers
                     .get_mut(*source_slot)
                     .ok_or(AudioExecutionError::InvalidPreparedSchedule)?;
+                let source_samples = request
+                    .frames
+                    .checked_mul(source.channel_layout(contract.channel_layout).channel_count())
+                    .ok_or(AudioExecutionError::BufferTooLarge)?;
                 let pcm = if let Some(output) = source.processor_output {
                     self.processor_output_buffers
                         .get(output.buffer_slot)
-                        .and_then(|pcm| pcm.get(..samples))
+                        .and_then(|pcm| pcm.get(..source_samples))
                         .ok_or(AudioExecutionError::InvalidPreparedSchedule)?
                 } else {
                     self.node_buffers[scratch_slot].port(source.port, samples)
                 };
-                destination[..samples].copy_from_slice(pcm);
+                destination
+                    .get_mut(..source_samples)
+                    .ok_or(AudioExecutionError::InvalidPreparedSchedule)?
+                    .copy_from_slice(pcm);
             }
             if stage == AudioChannelSignalStage::PostFader
-                && meter_start_sample.is_some()
+                && let Some(offset) = meter_offset
                 && !self.meter_bank.measure_target(
                     node_slot,
+                    offset,
                     &self.node_buffers[scratch_slot].post_mute[..samples],
                 )
             {
@@ -2016,7 +2623,8 @@ fn render_track_contributions(
     schedule: &PreparedAudioSchedule,
     node_slot: usize,
     source: &mut impl AudioPcmSource,
-    request: AudioRenderRequest,
+    block: AudioExecutionBlock,
+    execution_epoch_start: i64,
     sample_rate: AudioSampleRate,
     channel_layout: AudioChannelLayout,
     backend: crate::AudioKernelBackend,
@@ -2030,6 +2638,7 @@ fn render_track_contributions(
     processor_output_buffers: &mut [Vec<f32>],
     cancellation: Option<&ExecutionCancellationToken>,
 ) -> Result<(), AudioExecutionError> {
+    let (request, _) = block.signal_request(0)?;
     let channels = channel_layout.channel_count();
     let samples = request
         .frames
@@ -2045,18 +2654,25 @@ fn render_track_contributions(
         scratch.contribution_pcm[..samples].fill(0.0);
         scratch.contribution_processed[..samples].fill(0.0);
         scratch.contribution_sample_gains[..samples].fill(0.0);
-        let Some(execution_frames) = contribution_execution_frames(contribution, request)? else {
+        let tail =
+            processor_host.contribution_tail(&contribution.scope_rack, &schedule.processors)?;
+        let scope_clock = block
+            .sample_loop
+            .filter(|_| contribution.scope_rack.requires_state_entry)
+            .map(|range| LoopedClipClock::new(contribution, range, execution_epoch_start));
+        let processing_frames = |tail| {
+            if let Some(clock) = &scope_clock {
+                clock.processing_frames(block.request, contribution, tail)
+            } else {
+                contribution_execution_frames(contribution, request, tail)
+            }
+        };
+        let Some(mut execution_frames) = processing_frames(tail)? else {
             advance_silent_compensation(delay_line, track, scratch, samples)?;
             continue;
         };
-        let execution_start_sample = request
-            .start_sample
-            .checked_add(
-                i64::try_from(execution_frames.start)
-                    .map_err(|_| AudioExecutionError::BufferTooLarge)?,
-            )
-            .ok_or(AudioExecutionError::BufferTooLarge)?;
-        let execution_frame_count = execution_frames.len();
+        let contribution_block = block.part(execution_frames.clone())?;
+        let mut execution_frame_count = execution_frames.len();
         let execution_samples = execution_frame_count
             .checked_mul(channels)
             .ok_or(AudioExecutionError::BufferTooLarge)?;
@@ -2064,19 +2680,26 @@ fn render_track_contributions(
             .start
             .checked_mul(channels)
             .ok_or(AudioExecutionError::BufferTooLarge)?;
-        let execution_sample_end = execution_sample_start
+        let mut execution_sample_end = execution_sample_start
             .checked_add(execution_samples)
             .ok_or(AudioExecutionError::BufferTooLarge)?;
-        let scope_signal_start_sample = subtract_signal_delay(
-            execution_start_sample,
-            contribution.source_algorithmic_latency_frames,
-        )?;
+        let (scope_signal, _) =
+            contribution_block.signal_request(contribution.source_algorithmic_latency_frames)?;
         let edit_signal_delay_frames = contribution
             .source_algorithmic_latency_frames
             .checked_add(contribution.scope_rack.algorithmic_latency_frames)
             .ok_or(AudioExecutionError::BufferTooLarge)?;
+        let (edit_signal, edit_execution_start) =
+            contribution_block.signal_request(edit_signal_delay_frames)?;
+        let tail_origin = scope_clock
+            .as_ref()
+            .and_then(|clock| clock.input_at_or_before(edit_execution_start));
+        // Continue an old occurrence's edit envelope during its tail. The
+        // projected onset boundary hands control back to the incoming clip.
         let edit_signal_start_sample =
-            subtract_signal_delay(execution_start_sample, edit_signal_delay_frames)?;
+            tail_origin.as_ref().map_or(edit_signal.start_sample, |origin| {
+                edit_execution_start - origin.offset
+            });
 
         if prepare_source_frames(
             contribution,
@@ -2092,12 +2715,32 @@ fn render_track_contributions(
                 .checked_mul(source_layout.channel_count())
                 .ok_or(AudioExecutionError::BufferTooLarge)?;
             scratch.source_pcm[..source_samples].fill(0.0);
-            source.read_indexed_interleaved(
-                contribution.semantic.edit_id,
-                &scratch.source_frames[..request.frames],
-                source_layout,
-                &mut scratch.source_pcm[..source_samples],
-            )?;
+            let source_frames = &mut scratch.source_frames[..request.frames];
+            let source_pcm = &mut scratch.source_pcm[..source_samples];
+            let child_clock = if let Some(range) = block.sample_loop
+                && contribution.source_requires_state_entry
+            {
+                NestedSourceClock::new(contribution, range, execution_epoch_start, sample_rate)?
+            } else {
+                None
+            };
+            let edit = contribution.semantic.edit_id;
+            if let Some(clock) = child_clock {
+                let offset = clock.offset_at(block.request.start_sample)?;
+                for frame in source_frames.iter_mut().filter(|frame| **frame >= 0) {
+                    *frame =
+                        frame.checked_add(offset).ok_or(AudioExecutionError::BufferTooLarge)?;
+                }
+                source.read_looped_indexed_interleaved(
+                    edit,
+                    source_frames,
+                    source_layout,
+                    source_pcm,
+                    clock.child_loop,
+                )?;
+            } else {
+                source.read_indexed_interleaved(edit, source_frames, source_layout, source_pcm)?;
+            }
             contribution.channel_mixer.mix_into(
                 backend,
                 request.frames,
@@ -2116,7 +2759,7 @@ fn render_track_contributions(
             );
         } else {
             if let Some(curve) = &contribution.scope_input_automation {
-                fill_prepared_curve(curve, scope_signal_start_sample, sample_rate, scope_gain_db)?;
+                fill_prepared_curve(curve, scope_signal.start_sample, sample_rate, scope_gain_db)?;
             } else {
                 scope_gain_db.fill(scope.input_gain_db);
             }
@@ -2133,36 +2776,71 @@ fn render_track_contributions(
             );
         }
 
-        processor_host.process_rack(
-            &contribution.scope_rack,
-            &schedule.processors,
-            &schedule.notes,
-            &schedule.processor_auxiliary_buses,
-            &schedule.processor_output_buses,
-            processor_output_buffers,
-            &schedule.sidechain_bindings,
-            AudioRenderRequest {
-                transport_activity: request.transport_activity,
-                start_sample: execution_start_sample,
-                frames: execution_frame_count,
-            },
-            sample_rate,
-            channel_layout,
-            backend,
-            &mut scratch.contribution_processed[execution_sample_start..execution_sample_end],
-            sidechain_source_buffers,
-            sidechain_delay_lines,
-            processor_delay_lines,
-            execution_frames.start,
-            cancellation,
-        )?;
+        let mut audible_tail = tail;
+        let mut part = execution_frames.clone();
+        loop {
+            let part_sample_start = part.start * channels;
+            let part_sample_end = part.end * channels;
+            if part.start != execution_frames.start {
+                // A tail extension continues after the source interval.
+                scratch.contribution_processed[part_sample_start..part_sample_end].fill(0.0);
+            }
+            processor_host.process_rack(
+                &contribution.scope_rack,
+                &schedule.processors,
+                &schedule.notes,
+                &schedule.generated_note_routes,
+                &schedule.processor_auxiliary_buses,
+                &schedule.processor_output_buses,
+                processor_output_buffers,
+                &schedule.sidechain_bindings,
+                block.part(part.clone())?,
+                schedule.musical_timeline.as_ref(),
+                sample_rate,
+                channel_layout,
+                backend,
+                &mut scratch.contribution_processed[part_sample_start..part_sample_end],
+                sidechain_source_buffers,
+                sidechain_delay_lines,
+                processor_delay_lines,
+                part.start,
+                cancellation,
+            )?;
+            let at_block_end = part.end == request.frames;
+            if at_block_end && scope_clock.is_none() {
+                break;
+            }
+            let tail =
+                processor_host.contribution_tail(&contribution.scope_rack, &schedule.processors)?;
+            // A shorter report bounds later work. It cannot withdraw PCM
+            // from a block already admitted under the previous tail.
+            if scope_clock.is_some() && tail_end(0, tail) > tail_end(0, audible_tail) {
+                audible_tail = tail;
+            }
+            if at_block_end {
+                break;
+            }
+            let extended_end = processing_frames(tail)?.map_or(0, |frames| frames.end);
+            if extended_end <= part.end {
+                break;
+            }
+            part = part.end..extended_end;
+            execution_frames.end = extended_end;
+            execution_frame_count = execution_frames.len();
+            execution_sample_end = extended_end * channels;
+        }
+        let execution_samples = execution_sample_end - execution_sample_start;
 
         scratch.contribution_sample_gains[..execution_samples].fill(0.0);
         if let Some((gain, pan)) = contribution.constant_edit_gain_pan {
-            for frame in 0..execution_frame_count {
-                for channel in 0..channels {
-                    scratch.contribution_sample_gains[frame * channels + channel] =
-                        gain * stereo_balance_gain(channel_layout, channel, pan);
+            let mut gain_rows =
+                scratch.contribution_sample_gains[..execution_samples].chunks_exact_mut(channels);
+            if let Some(first_row) = gain_rows.next() {
+                for (channel, sample_gain) in first_row.iter_mut().enumerate() {
+                    *sample_gain = gain * stereo_balance_gain(channel_layout, channel, pan);
+                }
+                for row in gain_rows {
+                    row.copy_from_slice(first_row);
                 }
             }
         } else {
@@ -2204,7 +2882,20 @@ fn render_track_contributions(
         }
         // A compensated Scope can execute before its first authored signal
         // reaches the final processor. Its warmup must not publish pre-Clip audio.
-        if edit_signal_start_sample < contribution.sequence_start_sample {
+        if let Some(clock) = &scope_clock {
+            let audible = clock.audible_frames(
+                tail_origin.as_ref(),
+                edit_execution_start,
+                execution_frame_count,
+                audible_tail,
+            );
+            // Gap processing maintains the native clock. Discard its signal
+            // directly so even non-finite plug-in output cannot escape a gap.
+            let pcm =
+                &mut scratch.contribution_processed[execution_sample_start..execution_sample_end];
+            pcm[..audible.start * channels].fill(0.0);
+            pcm[audible.end * channels..].fill(0.0);
+        } else if edit_signal_start_sample < contribution.sequence_start_sample {
             let leading_frames = usize::try_from(
                 contribution
                     .sequence_start_sample
@@ -2256,9 +2947,145 @@ fn advance_silent_compensation(
     )
 }
 
+/// Clip input appears at project positions, but a running rack consumes a
+/// continuous clock. A recurring rack stays entered across its silent gaps.
+struct LoopedClipClock {
+    range: mondrian_core::AudioSampleLoop,
+    initial_start: i64,
+    input_end: i64,
+    repeated_start: Option<i64>,
+    first_input: Option<i64>,
+}
+
+struct ClipInputOccurrence {
+    end: i64,
+    offset: i64,
+}
+
+impl LoopedClipClock {
+    fn new(
+        contribution: &PreparedContribution,
+        range: mondrian_core::AudioSampleLoop,
+        epoch_start: i64,
+    ) -> Self {
+        let loop_in = range.start().sample();
+        let loop_out = range.end().sample();
+        let initial_start = contribution.sequence_start_sample;
+        let input_end = contribution.sequence_end_sample.min(loop_out);
+        let repeated = initial_start.max(loop_in);
+        let repeated_start = (repeated < input_end).then_some(repeated);
+        let initial = epoch_start.max(initial_start);
+        let first_input = if initial < input_end {
+            Some(initial)
+        } else if let Some(repeated) = repeated_start {
+            if epoch_start < loop_out {
+                loop_out.checked_add(repeated - loop_in)
+            } else {
+                let project = range.project_sample(epoch_start);
+                let offset = epoch_start - project;
+                if project < input_end {
+                    offset.checked_add(project.max(repeated))
+                } else {
+                    offset
+                        .checked_add(loop_out - loop_in)
+                        .and_then(|offset| offset.checked_add(repeated))
+                }
+            }
+        } else {
+            None
+        };
+        Self {
+            range,
+            initial_start,
+            input_end,
+            repeated_start,
+            first_input,
+        }
+    }
+
+    fn input_at_or_before(&self, execution: i64) -> Option<ClipInputOccurrence> {
+        let loop_out = self.range.end().sample();
+        let mut offset = 0;
+        if let Some(repeated) = self.repeated_start
+            && execution >= loop_out
+        {
+            let project = self.range.project_sample(execution);
+            offset = execution - project;
+            if project < repeated {
+                offset -= loop_out - self.range.start().sample();
+            }
+        }
+        let start = if offset == 0 {
+            self.initial_start
+        } else {
+            self.repeated_start?
+        };
+        let first = self.first_input?;
+        if start >= self.input_end || execution < start.checked_add(offset)? {
+            return None;
+        }
+        let end = self.input_end.saturating_add(offset);
+        (end > first).then_some(ClipInputOccurrence { end, offset })
+    }
+
+    fn processing_frames(
+        &self,
+        request: AudioRenderRequest,
+        contribution: &PreparedContribution,
+        tail: crate::AudioProcessorTail,
+    ) -> Result<Option<std::ops::Range<usize>>, AudioExecutionError> {
+        let Some(first) = self.first_input else {
+            return Ok(None);
+        };
+        let start = request.start_sample.max(first);
+        let mut end = checked_advance_sample(request.start_sample, request.frames)?;
+        if self.repeated_start.is_none() {
+            let latency = contribution
+                .source_algorithmic_latency_frames
+                .checked_add(contribution.scope_rack.algorithmic_latency_frames)
+                .ok_or(AudioExecutionError::BufferTooLarge)?;
+            let delayed_end = checked_advance_sample(self.input_end, latency)?;
+            end = end.min(tail_end(delayed_end, tail));
+        }
+        Ok((start < end).then(|| {
+            (start - request.start_sample) as usize..(end - request.start_sample) as usize
+        }))
+    }
+
+    fn audible_frames(
+        &self,
+        origin: Option<&ClipInputOccurrence>,
+        signal: i64,
+        frames: usize,
+        tail: crate::AudioProcessorTail,
+    ) -> std::ops::Range<usize> {
+        let (Some(first), Some(origin)) = (self.first_input, origin) else {
+            return 0..0;
+        };
+        let index = |sample: i64| {
+            usize::try_from(sample.saturating_sub(signal).max(0))
+                .unwrap_or(usize::MAX)
+                .min(frames)
+        };
+        let start = index(first);
+        start..index(tail_end(origin.end, tail)).max(start)
+    }
+}
+
+fn tail_end(input_end: i64, tail: crate::AudioProcessorTail) -> i64 {
+    match tail {
+        crate::AudioProcessorTail::None => input_end,
+        crate::AudioProcessorTail::Finite(frames) => {
+            input_end.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX))
+        }
+        crate::AudioProcessorTail::Infinite => i64::MAX,
+    }
+}
+
 fn contribution_execution_frames(
     contribution: &PreparedContribution,
     request: AudioRenderRequest,
+    tail: crate::AudioProcessorTail,
 ) -> Result<Option<std::ops::Range<usize>>, AudioExecutionError> {
     let request_frames =
         i64::try_from(request.frames).map_err(|_| AudioExecutionError::BufferTooLarge)?;
@@ -2268,7 +3095,8 @@ fn contribution_execution_frames(
         .ok_or(AudioExecutionError::BufferTooLarge)?;
     let execution_start = request.start_sample.max(contribution.sequence_start_sample);
     let execution_end = contribution
-        .execution_end_sample
+        .execution_end(tail)
+        .ok_or(AudioExecutionError::BufferTooLarge)?
         .map_or(request_end, |end| request_end.min(end));
     if execution_start >= execution_end {
         return Ok(None);
@@ -2281,6 +3109,115 @@ fn contribution_execution_frames(
         .checked_add(execution_len)
         .ok_or(AudioExecutionError::BufferTooLarge)?;
     Ok(Some(first_index..end_index))
+}
+
+/// Independent nested DSP uses its own sample grid and a monotonic cache key.
+/// Parent repeats shift by one child extent, even when read indices skip or repeat.
+struct NestedSourceClock {
+    parent_loop: mondrian_core::AudioSampleLoop,
+    child_loop: mondrian_core::AudioSampleLoop,
+    first_parent_repeat: i64,
+}
+
+impl NestedSourceClock {
+    fn new(
+        contribution: &PreparedContribution,
+        parent_loop: mondrian_core::AudioSampleLoop,
+        epoch_start: i64,
+        rate: AudioSampleRate,
+    ) -> Result<Option<Self>, AudioExecutionError> {
+        let start = parent_loop.start().sample();
+        let end = parent_loop.end().sample();
+        let Some((first, last)) = forward_source_bounds(contribution, start..end, rate)? else {
+            return Ok(None);
+        };
+        let endpoint = TimelineTime::new(
+            end.min(contribution.sequence_end_sample),
+            i64::from(rate.hz()),
+        )?;
+        let endpoint = contribution.semantic.source_time_map.map(endpoint)?;
+        let endpoint = mondrian_core::AudioSamplePosition::from_timeline_time(
+            endpoint,
+            rate,
+            mondrian_core::AudioSampleRounding::Ceil,
+        )?
+        .sample();
+        let child_end = endpoint.max(checked_advance_sample(last, 1)?);
+        let child_duration =
+            child_end.checked_sub(first).ok_or(AudioExecutionError::BufferTooLarge)?;
+        let rate_hz = i64::from(rate.hz());
+        let child_loop = mondrian_core::AudioSampleLoop::from_timeline(
+            mondrian_core::TimelineTimeRange::new(
+                TimelineTime::new(first, rate_hz)?,
+                TimelineTime::new(child_duration, rate_hz)?,
+            )?,
+            rate,
+        )?;
+        // A cold parent entry after the last initial demand starts the child
+        // on its project clock at the first repeat. No old child tape exists.
+        let first_parent_repeat = if epoch_start < end {
+            i64::from(forward_source_bounds(contribution, epoch_start..end, rate)?.is_none())
+        } else {
+            let period = end - start;
+            let cycle = 1 + (epoch_start - end) / period;
+            let project = parent_loop.project_sample(epoch_start);
+            cycle + i64::from(forward_source_bounds(contribution, project..end, rate)?.is_none())
+        };
+        Ok(Some(Self { parent_loop, child_loop, first_parent_repeat }))
+    }
+
+    fn offset_at(&self, sample: i64) -> Result<i64, AudioExecutionError> {
+        let end = self.parent_loop.end().sample();
+        if sample < end {
+            return Ok(0);
+        }
+        let repeat = 1 + (sample - end) / (end - self.parent_loop.start().sample());
+        let child_period = self.child_loop.end().sample() - self.child_loop.start().sample();
+        (repeat - self.first_parent_repeat)
+            .checked_mul(child_period)
+            .ok_or(AudioExecutionError::BufferTooLarge)
+    }
+}
+
+fn forward_source_bounds(
+    contribution: &PreparedContribution,
+    project: std::ops::Range<i64>,
+    sample_rate: AudioSampleRate,
+) -> Result<Option<(i64, i64)>, AudioExecutionError> {
+    let start = project.start.max(contribution.sequence_start_sample);
+    let end = project.end.min(contribution.sequence_end_sample);
+    if start >= end {
+        return Ok(None);
+    }
+    let source_sample = |start_sample| {
+        let mut frame = [-1];
+        prepare_source_frames(
+            contribution,
+            AudioRenderRequest { transport_activity: None, start_sample, frames: 1 },
+            sample_rate,
+            &mut frame,
+        )?;
+        Ok::<_, AudioExecutionError>(frame[0])
+    };
+    let last = source_sample(end - 1)?;
+    if last < 0 {
+        return Ok(None);
+    }
+    let first = source_sample(start)?;
+    if first >= 0 {
+        return Ok(Some((first, last)));
+    }
+    // Stateful forward contributions map negative positions to a silent prefix.
+    let (mut lo, mut hi) = (start, end - 1);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        if source_sample(mid)? < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some((source_sample(lo)?, last)))
 }
 
 fn prepare_source_frames(
@@ -2302,31 +3239,49 @@ fn prepare_source_frames(
     }
     let first_index = usize::try_from(active_start - request.start_sample)
         .map_err(|_| AudioExecutionError::BufferTooLarge)?;
-    let active_len = usize::try_from(active_end - active_start)
-        .map_err(|_| AudioExecutionError::BufferTooLarge)?;
+    let active_frames = active_end - active_start;
+    let active_len =
+        usize::try_from(active_frames).map_err(|_| AudioExecutionError::BufferTooLarge)?;
     let active_range = first_index..first_index.saturating_add(active_len);
 
     let sequence_time = TimelineTime::new(active_start, i64::from(sample_rate.hz()))?;
     let source_time = contribution.semantic.source_time_map.map(sequence_time)?;
     let scale = contribution.semantic.source_time_map.scale;
-    let boundary = contribution.semantic.source_time_map.sampling_boundary;
-    let denominator = i128::from(source_time.denominator())
-        .checked_mul(i128::from(scale.denominator()))
+    let boundary_bias = match contribution.semantic.source_time_map.sampling_boundary {
+        SourceSamplingBoundary::Covering => 0,
+        SourceSamplingBoundary::StrictPredecessor => 1,
+    };
+    let first_numerator = i128::from(source_time.numerator()) * i128::from(sample_rate.hz());
+    let first_denominator = i128::from(source_time.denominator());
+    let scale_numerator = scale.numerator();
+    let scale_denominator = scale.denominator();
+    if scale_denominator == 1 && matches!(scale_numerator, -1 | 1) {
+        // Whole-sample steps preserve the fractional phase and boundary ownership.
+        // Validate the far endpoint once before filling the contiguous output range.
+        let first = i64::try_from((first_numerator - boundary_bias).div_euclid(first_denominator))
+            .map_err(|_| AudioExecutionError::BufferTooLarge)?;
+        first
+            .checked_add((active_frames - 1) * scale_numerator)
+            .ok_or(AudioExecutionError::BufferTooLarge)?;
+        for (offset, sample) in destination[active_range.clone()].iter_mut().enumerate() {
+            *sample = first + offset as i64 * scale_numerator;
+        }
+        return Ok(Some(active_range));
+    }
+
+    let denominator = first_denominator
+        .checked_mul(i128::from(scale_denominator))
         .ok_or(AudioExecutionError::BufferTooLarge)?;
-    let mut numerator = i128::from(source_time.numerator())
-        .checked_mul(i128::from(sample_rate.hz()))
-        .and_then(|value| value.checked_mul(i128::from(scale.denominator())))
+    let mut numerator = first_numerator
+        .checked_mul(i128::from(scale_denominator))
         .ok_or(AudioExecutionError::BufferTooLarge)?;
-    let step = i128::from(scale.numerator())
-        .checked_mul(i128::from(source_time.denominator()))
+    let step = i128::from(scale_numerator)
+        .checked_mul(first_denominator)
         .ok_or(AudioExecutionError::BufferTooLarge)?;
     for frame in active_range.clone() {
-        let indexed_numerator = match boundary {
-            SourceSamplingBoundary::Covering => numerator,
-            SourceSamplingBoundary::StrictPredecessor => {
-                numerator.checked_sub(1).ok_or(AudioExecutionError::BufferTooLarge)?
-            }
-        };
+        let indexed_numerator = numerator
+            .checked_sub(boundary_bias)
+            .ok_or(AudioExecutionError::BufferTooLarge)?;
         destination[frame] = i64::try_from(indexed_numerator.div_euclid(denominator))
             .map_err(|_| AudioExecutionError::BufferTooLarge)?;
         numerator = numerator.checked_add(step).ok_or(AudioExecutionError::BufferTooLarge)?;
@@ -2337,7 +3292,7 @@ fn prepare_source_frames(
 fn sum_prepared_route(
     schedule: &PreparedAudioSchedule,
     route_index: usize,
-    request: AudioRenderRequest,
+    block: AudioExecutionBlock,
     sample_rate: AudioSampleRate,
     channels: usize,
     backend: crate::AudioKernelBackend,
@@ -2346,6 +3301,7 @@ fn sum_prepared_route(
     delay_line: &mut FixedDelayLine,
     scratch: &mut RenderScratch,
 ) -> Result<(), AudioExecutionError> {
+    let request = block.request;
     let route = schedule
         .routes
         .get(route_index)
@@ -2362,9 +3318,13 @@ fn sum_prepared_route(
             .ok_or(AudioExecutionError::InvalidPreparedSchedule)?
             .latency
             .input_frames;
-        let destination_signal_start =
-            subtract_signal_delay(request.start_sample, destination_input_delay)?;
-        fill_prepared_curve(curve, destination_signal_start, sample_rate, frame_db)?;
+        let (destination_signal, _) = block.signal_request(destination_input_delay)?;
+        fill_prepared_curve(
+            curve,
+            destination_signal.start_sample,
+            sample_rate,
+            frame_db,
+        )?;
         let gains = &mut scratch.route_gains[..samples];
         dsp::expand_frame_db_to_interleaved_gains(frame_db, channels, gains);
         Some(&gains[..])
@@ -2372,10 +3332,22 @@ fn sum_prepared_route(
         None
     };
     if let Some(output) = route.processor_output {
+        let source_samples = request
+            .frames
+            .checked_mul(output.channel_layout.channel_count())
+            .ok_or(AudioExecutionError::BufferTooLarge)?;
         let source = processor_output_buffers
             .get(output.buffer_slot)
-            .and_then(|pcm| pcm.get(..samples))
+            .and_then(|pcm| pcm.get(..source_samples))
             .ok_or(AudioExecutionError::InvalidPreparedSchedule)?;
+        let source = if let Some(mixer) = &route.channel_mixer {
+            // Contributions and route sums run serially within this Session.
+            let mapped = &mut scratch.contribution_pcm[..samples];
+            mixer.mix_into(backend, request.frames, source, mapped)?;
+            &mapped[..]
+        } else {
+            source
+        };
         let destination =
             &mut buffers[schedule.nodes[route.destination_slot].scratch_slot].input[..samples];
         return sum_route_signal(
@@ -2455,7 +3427,7 @@ fn process_strip(
     stage: AudioChannelSignalStage,
     schedule: &PreparedAudioSchedule,
     node: &PreparedNode,
-    request: AudioRenderRequest,
+    block: AudioExecutionBlock,
     sample_rate: u32,
     channel_layout: AudioChannelLayout,
     backend: crate::AudioKernelBackend,
@@ -2468,6 +3440,7 @@ fn process_strip(
     processor_output_buffers: &mut [Vec<f32>],
     cancellation: Option<&ExecutionCancellationToken>,
 ) -> Result<(), AudioExecutionError> {
+    let request = block.request;
     let channels = channel_layout.channel_count();
     let samples = request
         .frames
@@ -2485,11 +3458,13 @@ fn process_strip(
             &node.pre_rack,
             &schedule.processors,
             &schedule.notes,
+            &schedule.generated_note_routes,
             &schedule.processor_auxiliary_buses,
             &schedule.processor_output_buses,
             processor_output_buffers,
             &schedule.sidechain_bindings,
-            request,
+            block,
+            schedule.musical_timeline.as_ref(),
             sample_rate,
             channel_layout,
             backend,
@@ -2506,9 +3481,8 @@ fn process_strip(
 
     if let Some(curve) = &node.fader_automation {
         let frame_db = &mut scratch.frame_gain_db[..request.frames];
-        let fader_signal_start =
-            subtract_signal_delay(request.start_sample, node.latency.pre_fader_frames)?;
-        fill_prepared_curve(curve, fader_signal_start, sample_rate, frame_db)?;
+        let (fader_signal, _) = block.signal_request(node.latency.pre_fader_frames)?;
+        fill_prepared_curve(curve, fader_signal.start_sample, sample_rate, frame_db)?;
         dsp::expand_frame_db_to_interleaved_gains(
             frame_db,
             channels,
@@ -2532,11 +3506,13 @@ fn process_strip(
         &node.post_rack,
         &schedule.processors,
         &schedule.notes,
+        &schedule.generated_note_routes,
         &schedule.processor_auxiliary_buses,
         &schedule.processor_output_buses,
         processor_output_buffers,
         &schedule.sidechain_bindings,
-        request,
+        block,
+        schedule.musical_timeline.as_ref(),
         sample_rate,
         channel_layout,
         backend,
@@ -2711,9 +3687,16 @@ pub enum AudioExecutionError {
         expected_start_sample: i64,
         actual_start_sample: i64,
     },
-    /// Root preflight deferred before any source, DSP, meter or caller-PCM mutation.
+    /// Root preflight deferred, or native work was withheld before PCM publication.
     #[error("{0}")]
     ReprepareRequired(crate::AudioProcessorReprepareTicket),
+    /// An unpublished native block is deferred before the Session seals its ticket.
+    #[doc(hidden)]
+    #[error("native processor {occurrence:?} deferred its block for {request:?}")]
+    NativeProcessorDeferred {
+        occurrence: crate::AudioProcessorOccurrence,
+        request: crate::NativeObservedRequest,
+    },
     /// Actual native callbacks await canonical same-live Plan installation.
     /// Deferred before every source/DSP/meter/caller-PCM mutation; the current
     /// Session, sample cursor and continuity epoch remain exact and unchanged.
@@ -2762,6 +3745,40 @@ impl From<crate::AudioNativeOwnerError> for AudioExecutionError {
 impl From<mondrian_core::AutomationError> for AudioExecutionError {
     fn from(error: mondrian_core::AutomationError) -> Self {
         Self::Automation(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod native_restart_continuity_tests {
+    use super::*;
+    use crate::tests::processor_output_tests::{fixture, plan, OutputResolver};
+
+    #[test]
+    fn cold_restart_ticket_requires_the_exact_unentered_root() {
+        let sequence = fixture(mondrian_core::AudioChannelLayout::Mono);
+        let plan = Arc::new(plan(&sequence, &OutputResolver::default()).unwrap());
+        let occurrence = plan.schedule.processors[0].occurrence;
+        let lane_count = plan.schedule.processors[0].parameter_ids.len();
+        let mut session = AudioRenderSession::new(plan).unwrap();
+        let request = crate::NativeObservedRequest::RequestOnly(
+            mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 8 },
+        );
+        let AudioExecutionError::ReprepareRequired(ticket) =
+            session.retain_native_reprepare(occurrence, request)
+        else {
+            unreachable!();
+        };
+        assert_eq!(ticket.continuity_epoch, None);
+        assert_eq!(
+            session.native_reprepare_lane_count(ticket).unwrap(),
+            lane_count
+        );
+
+        let mut foreign = ticket;
+        foreign.session_id = mondrian_core::AudioRenderSessionId::new();
+        assert!(session.native_reprepare_lane_count(foreign).is_err());
+        session.continuity = SessionContinuity::Poisoned { epoch: AudioContinuityEpoch::new(1) };
+        assert!(session.native_reprepare_lane_count(ticket).is_err());
     }
 }
 
@@ -3311,20 +4328,15 @@ fn native_editor_constant_values(
             "native editor prepared parameter lane identity is invalid".to_owned(),
         )
     };
-    // The exact prepared order owns processing lanes. Validate its complete
-    // correspondence without allocating a second ID map or interpreting any
-    // adapter's canonical-ID syntax. None and keyed lanes retain their index.
+    // Preparation assigns lanes in the compiled parameter map's key order.
+    // Compare that exact order and identity in one pass, including lanes that
+    // do not project a value. A duplicated or reordered lane cannot match.
     if parameter_ids.len() != processor.parameters.len()
         || parameter_ids.len() > crate::native_audio_editor::NATIVE_EDITOR_STATIC_PARAMETER_VALUES
-        || parameter_ids.iter().enumerate().any(|(index, id)| {
-            parameter_ids[..index].contains(id)
-                || processor.parameters.get(id).is_none_or(|parameter| {
-                    parameter.schema.parameter_id != *id
-                        || parameter
-                            .automation
-                            .as_ref()
-                            .is_some_and(|curve| curve.parameter_id != *id)
-                })
+        || parameter_ids.iter().zip(&processor.parameters).any(|(id, (key, parameter))| {
+            id != key
+                || parameter.schema.parameter_id != *id
+                || parameter.automation.as_ref().is_some_and(|curve| curve.parameter_id != *id)
         })
     {
         return Err(invalid());
@@ -3344,8 +4356,7 @@ fn native_editor_constant_values(
         )
     })?;
     crate::native_audio_editor::static_parameter_value_layout(0, values.capacity())?;
-    for (lane, id) in parameter_ids.iter().enumerate() {
-        let parameter = processor.parameters.get(id).ok_or_else(invalid)?;
+    for (lane, parameter) in processor.parameters.values().enumerate() {
         let Some(curve) = parameter.automation.as_ref().filter(|curve| curve.keyframes.is_empty())
         else {
             continue;
@@ -3417,24 +4428,22 @@ mod native_editor_constant_tests {
         };
         let before = processor.clone();
         let ids: Vec<_> = processor.parameters.keys().cloned().collect();
-        // Deliberately permute the prepared order away from canonical map order.
-        // A keyed first lane and a None third lane do not compress the selection.
-        let prepared = [
-            ids[2].clone(),
-            ids[0].clone(),
-            ids[1].clone(),
-            ids[3].clone(),
-        ];
+        // Preparation enumerates the same ordered parameter map. None and
+        // keyed lanes occupy their original indices even though they send no value.
+        let prepared = ids.clone();
         assert_eq!(
             native_editor_constant_values(&processor, &prepared).unwrap(),
-            vec![(1, (-0.0_f64).to_bits()), (3, 0.25_f64.to_bits())]
+            vec![(0, (-0.0_f64).to_bits()), (3, 0.25_f64.to_bits())]
         );
         assert_eq!(
             processor, before,
             "derivation cannot manufacture Some/default ownership or rewrite opaque state"
         );
+        let mut reordered = prepared.clone();
+        reordered.swap(0, 2);
         for invalid in [
             prepared[..3].to_vec(),
+            reordered,
             vec![
                 ids[0].clone(),
                 ids[0].clone(),
@@ -3468,12 +4477,13 @@ mod native_editor_constant_tests {
         processor.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "test".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         };
         let clap_before = processor.clone();
         assert_eq!(
             native_editor_constant_values(&processor, &prepared).unwrap(),
-            vec![(1, (-0.0_f64).to_bits()), (3, 0.25_f64.to_bits())],
+            vec![(0, (-0.0_f64).to_bits()), (3, 0.25_f64.to_bits())],
             "both adapters consume the same prepared-lane static author selection"
         );
         assert_eq!(processor, clap_before);

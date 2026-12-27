@@ -23,7 +23,7 @@ fn official_basic_image_effect_header_is_discovered_in_child() {
     );
     let inspection = inspect_openfx_binary(product_executable(), &reference)
         .expect("real OpenFX descriptor from supervised child");
-    assert_eq!(inspection.binary_sha256.len(), 64);
+    assert_eq!(inspection.binary_sha256().len(), 64);
     assert!(inspection.plugins.iter().any(|plugin| {
         plugin.identifier == "uk.co.thefoundry.BasicGainPlugin" && plugin.api_version == 1
     }));

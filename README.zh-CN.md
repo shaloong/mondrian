@@ -9,7 +9,7 @@
 Mondrian 是使用 Rust 构建的原生非线性视频编辑器，提供多轨时间线、GPU 预览、色彩处理和媒体导出。
 
 > [!NOTE]
-> Mondrian 正在积极开发中。核心编辑、预览和导出管线已可运行；效果与音频接口仍会持续演进；通用 Extension 平台尚在规划中。
+> Mondrian 正在积极开发中。核心编辑、预览和导出管线已可运行，效果与音频接口仍会持续演进。[Extension API 1](docs/extensions/README.md) 支持命令、本地化、受控脚本、签名运行时提供者、原生及可选 Web 面板和经授权的编辑事务。
 
 ## 🏗️ 系统架构概览
 
@@ -53,6 +53,7 @@ Mondrian 是使用 Rust 构建的原生非线性视频编辑器，提供多轨�
 | `mondrian-ai`       | 实验性 Provider 接口与工作流 schema | serde_yaml, tokio         |
 | `mondrian-effects`  | DAG 效果图、GPU compute 加速效果、LUT 调色、滤镜、转场 | mondrian-core          |
 | `mondrian-export`   | 导出编码、渲染队列、硬件加速          | ffmpeg-next            |
+| `mondrian-extension-runtime` | 受控脚本执行、原生隔离与运行时协议 | wasmi, rquickjs |
 | `mondrian-app`      | 主程序入口、自研 UI 壳、UI 状态机、面板布局 | winit, wgpu |
 
 ## 🚀 快速开始
@@ -64,7 +65,7 @@ Mondrian 是使用 Rust 构建的原生非线性视频编辑器，提供多轨�
 - Vulkan / Metal / DirectX 12 驱动
 - Windows 11 / macOS 13+ / Ubuntu 22.04+
 
-当前发行资格面向 Windows x86_64；Linux/macOS 仍是源码构建和 CI 目标，其发行资格尚未建立。AI crate 当前提供实验性接口与工作流模型，尚无生产 Provider 或编辑器变更 Adapter。
+Windows x86_64、Linux x86_64、macOS arm64 已通过本地优化发行包和 Extension 验收。自动化公开发行资格当前面向 Windows x86_64，其他目标仍需补齐发布流程和硬件覆盖。AI crate 当前提供实验性接口与工作流模型，尚无生产 Provider 或编辑器变更 Adapter。
 
 ### 构建（Windows PowerShell）
 
@@ -96,11 +97,11 @@ cargo run -p mondrian-app
 ### 测试
 
 ```powershell
-# 运行全部测试
-cargo test --workspace
+# 通过 Python 3 运行工作区测试并自动回收本轮临时目录
+python scripts/cargo_test.py --workspace
 
 # 运行特定模块
-cargo test -p mondrian-timeline
+python scripts/cargo_test.py -p mondrian-timeline
 
 $perfRun = "target/perf/manual-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
 New-Item -ItemType Directory -Path $perfRun | Out-Null
@@ -158,7 +159,7 @@ cargo test -p mondrian-renderer golden
 | [执行资源协调](docs/architecture/execution-resource-coordination.md) | 媒体与 CPU 工作调度    |
 | [素材资产系统](docs/architecture/project-model.md)   | 跨项目复用架构    |
 | [效果系统](docs/architecture/effect-system.md)     | LUT / 滤镜 / 转场 |
-| [Extension 平台](docs/extensions/README.md) | 通用扩展、沙箱和权限规划（尚未实现） |
+| [Extension 平台](docs/extensions/README.md) | Extension API、运行时提供者、示例和验收范围 |
 | [效果扩展开发手册](docs/extensions/effects/README.md) | 当前源码级 Rust Effect SDK |
 | [导出系统](docs/architecture/professional-delivery.md)      | 渲染队列设计      |
 | [设计准则](docs/ui/design-system.md)               | UI/UX 设计基线    |

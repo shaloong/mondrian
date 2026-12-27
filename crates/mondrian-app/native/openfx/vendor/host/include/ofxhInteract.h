@@ -33,7 +33,8 @@ namespace OFX {
         eUninitialised,
         eDescribed,
         eCreated,
-        eFailed
+        eFailed,
+        eDestroyed
       };
 
       /// Descriptor for an interact. Interacts all share a single description
@@ -53,8 +54,8 @@ namespace OFX {
         /// set the main entry points
         void setEntryPoint(OfxPluginEntryPoint *entryPoint) {_entryPoint = entryPoint;}
 
-        /// call describe on this descriptor, returns true if all went well
-        bool describe(int bitDepthPerComponent, bool hasAlpha);
+        /// Describe once successfully. ErrMemory preserves the uninitialized descriptor.
+        OfxStatus describe(int bitDepthPerComponent, bool hasAlpha);
 
         /// grab a handle on the properties of this parameter for the C api
         OfxPropertySetHandle getPropHandle() {return _properties.getHandle();}
@@ -99,8 +100,12 @@ namespace OFX {
         void setKeyArgProps(int     key,
                             char*   keyString);
 
+        OfxStatus callEntry(const char *action, Property::Set *inArgs);
+
       public:
         Instance(Descriptor &desc, void *effectInstance);
+        Instance(const Instance&) = delete;
+        Instance& operator=(const Instance&) = delete;
 
         virtual ~Instance();
 
@@ -112,10 +117,6 @@ namespace OFX {
 
         /// get prop set
         const Property::Set &getProperties() const {return _properties;}
-
-        /// call the entry point in the descriptor with action and the given args
-        virtual OfxStatus callEntry(const char *action,
-                                    Property::Set *inArgs);
 
 #ifdef kOfxInteractPropViewportSize // removed in OFX 1.4
         /// hooks to kOfxInteractPropViewportSize in the property set
@@ -156,6 +157,10 @@ namespace OFX {
 
         /// call create instance
         virtual OfxStatus createInstanceAction();
+
+        /// The concrete owner must call this before destroying its state or the effect.
+        /// Dispatches at most once, including when the plugin reports an error.
+        OfxStatus destroyInstanceAction() noexcept;
 
         // interact action - kOfxInteractActionDraw
         //

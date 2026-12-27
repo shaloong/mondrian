@@ -18,6 +18,7 @@ type DockGuideQuad = [Point; 4];
 
 /// Function used by [`DockPanel`] to rebuild panel content for the active tab.
 pub type DockPanelContentFactory = dyn FnMut(PanelKind, usize) -> Box<dyn Widget>;
+type DockTabContentFactory = dyn FnMut() -> Box<dyn Widget>;
 
 /// Drop region selected when dragging one dock panel tab over another panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,11 +165,11 @@ pub struct DockPanel {
     tab_bar: DockTabBar,
     content: Box<dyn Widget>,
     content_factory: Box<DockPanelContentFactory>,
+    tab_content_factories: Vec<(PanelKind, Box<DockTabContentFactory>)>,
     on_panel_drop: Option<Rc<DockPanelDropAction>>,
     dock_hover: Option<DockPanelDockHover>,
     bounds: Rect,
     last_active: usize,
-    tab_height: f32,
 }
 
 impl DockPanel {
@@ -193,12 +194,29 @@ impl DockPanel {
             tab_bar: DockTabBar::new(tabs),
             content,
             content_factory: Box::new(content_factory),
+            tab_content_factories: Vec::new(),
             on_panel_drop: None,
             dock_hover: None,
             bounds: Rect::ZERO,
             last_active: initial_active,
-            tab_height: 32.0,
         }
+    }
+
+    /// Choose the compact shared header for a dense panel group.
+    pub fn with_compact_header(mut self, compact: bool) -> Self {
+        self.tab_bar.set_compact_header(compact);
+        self
+    }
+
+    /// Set optional trailing text for one panel tab. The shared header owns
+    /// its layout; content is supplied by the panel's product model.
+    pub fn with_header_annotation(mut self, panel: PanelKind, label: &str) -> Self {
+        self.set_header_annotation(panel, label);
+        self
+    }
+
+    pub fn set_header_annotation(&mut self, panel: PanelKind, label: &str) {
+        self.tab_bar.set_header_annotation(panel, label);
     }
 
     /// Attach an app action factory for panel-tab dock drops.
@@ -244,6 +262,22 @@ impl DockPanel {
         self.sync_active_tab();
     }
 
+    /// Supply fresh content when this tab is next activated. The current
+    /// mounted widget and its input state are left to the caller.
+    pub fn set_tab_content_factory(
+        &mut self,
+        kind: PanelKind,
+        factory: impl FnMut() -> Box<dyn Widget> + 'static,
+    ) {
+        if let Some((_, previous)) =
+            self.tab_content_factories.iter_mut().find(|(tab, _)| *tab == kind)
+        {
+            *previous = Box::new(factory);
+        } else {
+            self.tab_content_factories.push((kind, Box::new(factory)));
+        }
+    }
+
     /// Panel kind carried by the content slot.
     pub fn kind(&self) -> PanelKind {
         self.kind
@@ -257,21 +291,26 @@ impl DockPanel {
 
         self.last_active = active;
         let active_kind = self.active_panel_kind();
-        self.content = Box::new(PanelSlot::new(
-            active_kind,
-            (self.content_factory)(active_kind, active),
-        ));
+        let content = if let Some((_, factory)) =
+            self.tab_content_factories.iter_mut().find(|(tab, _)| *tab == active_kind)
+        {
+            factory()
+        } else {
+            (self.content_factory)(active_kind, active)
+        };
+        self.content = Box::new(PanelSlot::new(active_kind, content));
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
         }
     }
 
     fn content_bounds(&self) -> Rect {
+        let header = self.tab_bar.bounds().height;
         Rect::new(
             self.bounds.x,
-            self.bounds.y + self.tab_height,
+            self.bounds.y + header,
             self.bounds.width,
-            (self.bounds.height - self.tab_height).max(0.0),
+            (self.bounds.height - header).max(0.0),
         )
     }
 
@@ -397,14 +436,11 @@ impl Widget for DockPanel {
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
-        self.tab_bar
-            .layout(Rect::new(bounds.x, bounds.y, bounds.width, self.tab_height));
-        self.content.layout(Rect::new(
-            bounds.x,
-            bounds.y + self.tab_height,
-            bounds.width,
-            (bounds.height - self.tab_height).max(0.0),
-        ));
+        let header =
+            self.tab_bar.measure(LayoutConstraint::LOOSE).height.min(bounds.height.max(0.0));
+        self.tab_bar.layout(Rect::new(bounds.x, bounds.y, bounds.width, header));
+        let content = self.content_bounds();
+        self.content.layout(content);
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -736,6 +772,33 @@ mod tests {
     }
 
     #[test]
+    fn dock_header_and_content_share_one_measured_boundary() {
+        let theme = mondrian_ui_theme::current_theme();
+        for (compact, expected) in [
+            (false, theme.spacing.dock_header_height),
+            (true, theme.spacing.dock_header_compact_height),
+        ] {
+            let mut panel = DockPanel::new(PanelKind::Inspector, tabs(), |_, _| {
+                Box::new(ProbeContent::new(
+                    Rc::new(Cell::new(false)),
+                    Rc::new(Cell::new(false)),
+                ))
+            })
+            .with_compact_header(compact);
+            for height in [120.0, 12.0] {
+                let bounds = Rect::new(10.0, 20.0, 200.0, height);
+                panel.layout(bounds);
+                let header = panel.tab_bar.bounds();
+                let content = panel.content_bounds();
+                assert_eq!(header.height, expected.min(height));
+                assert_eq!(content.y, header.y + header.height);
+                assert_eq!(header.height + content.height, bounds.height);
+                assert!(content.height >= 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn dock_panel_switches_tabs_and_rebuilds_content() {
         let build_count = Rc::new(Cell::new(0));
         let laid_out = Rc::new(Cell::new(false));
@@ -771,6 +834,44 @@ mod tests {
         assert_eq!(panel.active_index(), 1);
         assert_eq!(build_count.get(), 2);
         assert!(laid_out.get());
+    }
+
+    #[test]
+    fn inactive_tab_uses_latest_content_factory_on_activation() {
+        let original = Rc::new(Cell::new(None));
+        let first_update = Rc::new(Cell::new(None));
+        let latest = Rc::new(Cell::new(None));
+        let probe = |built: Rc<Cell<Option<WidgetId>>>| {
+            let widget = ProbeContent::new(Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+            built.set(Some(widget.id()));
+            Box::new(widget) as Box<dyn Widget>
+        };
+        let mut panel = DockPanel::new(PanelKind::Assets, panel_tabs(), {
+            let original = Rc::clone(&original);
+            move |_, _| probe(Rc::clone(&original))
+        });
+        let original_id = original.get().unwrap();
+        panel.set_tab_content_factory(PanelKind::Effects, {
+            let first_update = Rc::clone(&first_update);
+            move || probe(Rc::clone(&first_update))
+        });
+        panel.set_tab_content_factory(PanelKind::Effects, {
+            let latest = Rc::clone(&latest);
+            move || probe(Rc::clone(&latest))
+        });
+        assert_eq!(panel.child(1).unwrap().child(0).unwrap().id(), original_id);
+        assert_eq!(latest.get(), None);
+        panel.set_active_index(1);
+        assert_eq!(
+            panel.child(1).unwrap().child(0).unwrap().id(),
+            latest.get().unwrap()
+        );
+        assert_eq!(first_update.get(), None);
+        panel.set_active_index(0);
+        assert_eq!(
+            panel.child(1).unwrap().child(0).unwrap().id(),
+            original.get().unwrap()
+        );
     }
 
     #[test]

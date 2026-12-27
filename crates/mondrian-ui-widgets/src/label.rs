@@ -5,7 +5,7 @@
 use glam::Vec2;
 use mondrian_core::Color;
 use mondrian_ui_core::types::*;
-use mondrian_ui_core::widget::{EventContext, PaintContext};
+use mondrian_ui_core::widget::{AccessibilityNode, AccessibilityRole, EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
 
 use crate::text_metrics::{measure_single_line, measure_text_box};
@@ -201,6 +201,20 @@ impl Widget for Label {
 
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn accessibility(&self) -> Option<AccessibilityNode> {
+        (!self.text.is_empty()).then(|| {
+            AccessibilityNode::new(self.id, AccessibilityRole::Label).with_name(self.text.clone())
+        })
+    }
+
+    fn accessibility_bounds(&self) -> Option<Rect> {
+        Some(self.bounds)
     }
 }
 
@@ -465,6 +479,23 @@ mod tests {
                 max_width: 62.0,
                 color: theme.colors.foreground,
             }]
+        );
+    }
+
+    #[test]
+    fn accessibility_reports_current_static_text_without_focus() {
+        let mut label = Label::new("Waiting");
+        label.layout(Rect::new(0., 0., 100., 30.));
+        let id = label.id();
+        label.set_text("Complete".into());
+        let node = label.accessibility().unwrap();
+        assert_eq!(node.widget_id, id);
+        assert_eq!(node.role, AccessibilityRole::Label);
+        assert_eq!(node.name.as_deref(), Some("Complete"));
+        assert!(!node.state.focusable);
+        assert_eq!(
+            label.accessibility_bounds(),
+            Some(Rect::new(0., 0., 100., 30.))
         );
     }
 

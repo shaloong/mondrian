@@ -39,11 +39,16 @@ namespace OFX {
       class OverlayInstance;
       class Instance;
       class Descriptor;
+      class Base;
 
       /// An image effect host, passed to the setHost function of all image effect plugins
       class Host : public OFX::Host::Host {
       public :
-        Host();
+        explicit Host(const void* memoryContext = nullptr,
+                      Memory::SuiteBudget::GrantScope::Acquire acquireMemory = nullptr);
+
+        // Only the owning host can turn an ABI token into a live effect.
+        virtual Base* effectFromHandle(OfxImageEffectHandle) = 0;
 
         /// fetch a suite
         virtual const void *fetchSuite(const char *suiteName, int suiteVersion);
@@ -124,11 +129,16 @@ namespace OFX {
         virtual OfxStatus flushOpenGLResources() const = 0;
 #     endif
 
-        /// override this to use your own memory instance - must inherit from memory::instance
-        virtual Memory::Instance* newMemoryInstance(size_t nBytes);
+        Memory::SuiteBudget& suiteMemoryBudget() noexcept { return _suiteBudget; }
+        Memory::Pool& imageMemoryPool() noexcept { return _imageMemory; }
+        void settleConstructionMemory() noexcept { _constructionMemory.close(); }
 
-        // return an memory::instance calls makeMemoryInstance that can be overridden
-        Memory::Instance* imageMemoryAlloc(size_t nBytes);
+      private:
+        Memory::SuiteBudget _suiteBudget;
+        // Some STL implementations allocate an empty registry node. Bind the
+        // creation grant before either suite constructs its registry.
+        Memory::SuiteBudget::GrantScope _constructionMemory;
+        Memory::Pool _imageMemory{_suiteBudget};
       };
 
       /// our global host object, set when the plugin cache is created
@@ -374,11 +384,6 @@ namespace OFX {
         /// override this to make processing abort, return 1 to abort processing
         virtual int abort();
 
-        /// override this to use your own memory instance - must inherit from memory::instance
-        virtual Memory::Instance* newMemoryInstance(size_t nBytes);
-
-        // return an memory::instance calls makeMemoryInstance that can be overridden
-        Memory::Instance* imageMemoryAlloc(size_t nBytes);
 
         /// make a clip
         virtual ClipInstance* newClipInstance(ImageEffect::Instance* plugin,
@@ -547,7 +552,9 @@ namespace OFX {
                                             bool     interactive,
                                             OfxPointD   renderScale,
                                             bool     sequentialRender,
-                                            bool     interactiveRender
+                                            bool     interactiveRender,
+                                            void*    metalQueue = nullptr,
+                                            void*    openclQueue = nullptr
                                             );
 
         virtual OfxStatus renderAction(OfxTime      time,
@@ -556,7 +563,9 @@ namespace OFX {
                                        OfxPointD   renderScale,
                                        bool     sequentialRender,
                                        bool     interactiveRender,
-                                       bool     draftRender
+                                       bool     draftRender,
+                                       void*    metalQueue = nullptr,
+                                            void*    openclQueue = nullptr
                                        );
 
         virtual OfxStatus endRenderAction(OfxTime  startFrame,
@@ -565,7 +574,9 @@ namespace OFX {
                                           bool     interactive,
                                           OfxPointD   renderScale,
                                           bool     sequentialRender,
-                                          bool     interactiveRender
+                                          bool     interactiveRender,
+                                          void*    metalQueue = nullptr,
+                                            void*    openclQueue = nullptr
                                           );
 
         /// Call the region of definition action the plugin at the given time

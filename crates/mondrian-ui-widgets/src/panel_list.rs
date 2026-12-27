@@ -285,6 +285,8 @@ pub struct PanelList {
     items: Vec<PanelListItem>,
     filter_input: Option<Box<TextInput>>,
     filter_query: String,
+    empty_label: String,
+    no_matches_label: String,
     visible_indices: Vec<usize>,
     bounds: Rect,
     viewport: Rect,
@@ -333,6 +335,8 @@ impl PanelList {
             items,
             filter_input: None,
             filter_query: String::new(),
+            empty_label: "No items".to_owned(),
+            no_matches_label: "No matches".to_owned(),
             visible_indices,
             bounds: Rect::ZERO,
             viewport: Rect::ZERO,
@@ -361,6 +365,17 @@ impl PanelList {
     /// Set a small explanatory subtitle below the title.
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.header.subtitle = subtitle.into();
+        self
+    }
+
+    /// Set host-localized copy for an empty list and an unmatched search.
+    pub fn with_empty_state_copy(
+        mut self,
+        empty: impl Into<String>,
+        no_matches: impl Into<String>,
+    ) -> Self {
+        self.empty_label = empty.into();
+        self.no_matches_label = no_matches.into();
         self
     }
 
@@ -1253,9 +1268,9 @@ impl Widget for PanelList {
         if visible.is_empty() {
             ctx.encoder.draw_text_box(
                 if self.filter_query.trim().is_empty() {
-                    "No items"
+                    &self.empty_label
                 } else {
-                    "No matches"
+                    &self.no_matches_label
                 },
                 ctx.theme.typography.small.font_size,
                 snap_point(Point::new(self.viewport.x + 8.0, self.viewport.y + 8.0)),
@@ -2718,6 +2733,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_list_uses_host_labels_with_and_without_search() {
+        let mut list = PanelList::new("Effects", Vec::new())
+            .with_filter("Search")
+            .with_empty_state_copy("空列表", "无匹配");
+        let bounds = Rect::new(0.0, 0.0, 260.0, 160.0);
+        let theme = ThemePreset::Dark.build();
+        for (query, expected) in [("", "空列表"), ("missing", "无匹配")] {
+            list.set_filter_query(query);
+            list.layout(bounds);
+            let mut encoder = RecordingEncoder::default();
+            let mut ctx = PaintContext {
+                pixels_per_point: 1.0,
+                encoder: &mut encoder,
+                theme: &theme,
+                clip_rect: bounds,
+            };
+            list.paint(&mut ctx);
+            assert!(encoder.texts.iter().any(|text| text == expected));
+        }
+    }
+
+    #[test]
     fn embedded_panel_chrome_omits_duplicate_header_and_divider() {
         let mut list = PanelList::new("Effects", vec![PanelListItem::new("Gaussian Blur")])
             .with_subtitle("Effect browser")
@@ -2738,10 +2775,8 @@ mod tests {
         assert!(!encoder.texts.iter().any(|text| text == "Effects"));
         assert!(!encoder.texts.iter().any(|text| text == "Effect browser"));
         assert_eq!(encoder.lines, 0);
-        assert!(
-            list.viewport.y < 56.0,
-            "embedded list should not reserve the full title/subtitle header"
-        );
+        assert_eq!(list.header.title_block_height(), 0.0);
+        assert_eq!(list.viewport.y, list.header.height());
     }
 
     #[test]

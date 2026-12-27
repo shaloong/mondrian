@@ -4,7 +4,7 @@
 //! editor owner, second processor or a second root-window scheduler.
 
 use super::native_worker_ingress::{FixedSlot, NativeSlotReceive, NATIVE_MAIN_SERVICE_INTERVAL};
-use super::protocol::{CommandKind, WorkerCommand};
+use super::protocol::WorkerCommand;
 use super::worker::{WorkerProcessCompletion, WorkerProcessContext};
 use super::{IsolatedAudioProcessorMainRole, IsolatedAudioProcessorWorkerSplit};
 use crate::{AudioProcessingMode, AudioProcessorHostError};
@@ -12,17 +12,37 @@ use mondrian_audio_scheduling::{
     RealtimeAudioThreadEvidence, RealtimeAudioThreadExitEvidence, RealtimeAudioThreadLease,
     RealtimeAudioThreadRole,
 };
-use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 enum NativeDspJob {
     Pcm(WorkerCommand),
     AuthorParameterFlush,
+    ObservePending,
+    ObserveEditorSource,
+}
+
+enum DspWait<'a> {
+    CompletionOnly,
+    Service {
+        main: &'a mut dyn IsolatedAudioProcessorMainRole,
+        first_due: Option<Instant>,
+    },
 }
 
 enum NativeDspCompletion {
-    Pcm(WorkerProcessCompletion),
+    Pcm {
+        block: WorkerProcessCompletion,
+        pending: Option<crate::NativeObservedRequest>,
+    },
     AuthorParameterFlush(crate::NativeAudioAuthorParameterFlushOutcome),
+    Pending(Option<crate::NativeObservedRequest>),
+    EditorSource {
+        source: Option<(crate::NativeAudioAuthorSourceStatus, bool)>,
+        pending: Option<crate::NativeObservedRequest>,
+        log_loss_reasons: u32,
+    },
 }
 
 pub(super) struct NativeProcessingSlots {
@@ -31,12 +51,12 @@ pub(super) struct NativeProcessingSlots {
     ready: FixedSlot<Result<Option<RealtimeAudioThreadEvidence>, AudioProcessorHostError>>,
 }
 
-/// Main-only dispatcher of the sole shared PCM borrow in this scope.
+/// Exclusive job/reply exchange for the sole shared PCM borrow in this scope.
 /// The inflight flag is a transport exclusion rule, not author/runtime authority.
 pub(super) struct NativeDspDispatch<'a> {
     jobs: &'a FixedSlot<NativeDspJob>,
     completed: &'a FixedSlot<Result<NativeDspCompletion, AudioProcessorHostError>>,
-    inflight: Cell<bool>,
+    inflight: AtomicBool,
     scheduling_entry: Option<RealtimeAudioThreadEvidence>,
 }
 
@@ -47,67 +67,131 @@ impl NativeDspDispatch<'_> {
         self.scheduling_entry
     }
 
-    pub(super) fn submit(&self, command: WorkerCommand) -> Result<(), AudioProcessorHostError> {
-        if command.kind != CommandKind::Process {
+    pub(super) fn process(
+        &self,
+        command: WorkerCommand,
+        main: Option<(&mut dyn IsolatedAudioProcessorMainRole, Instant)>,
+    ) -> Result<
+        (
+            WorkerProcessCompletion,
+            Option<crate::NativeObservedRequest>,
+        ),
+        AudioProcessorHostError,
+    > {
+        if !command.kind.is_process() {
             return Err(failed("only a Process command may enter the DSP role"));
         }
-        if self.inflight.get() {
-            return Err(failed("shared PCM already has an outstanding DSP block"));
+        let wait = match main {
+            Some((main, due)) => DspWait::Service { main, first_due: Some(due) },
+            None => DspWait::CompletionOnly,
+        };
+        match self.exchange(NativeDspJob::Pcm(command), wait)? {
+            NativeDspCompletion::Pcm { block, pending } => Ok((block, pending)),
+            _ => Err(failed("control completion cannot publish PCM")),
         }
-        self.jobs.publish(NativeDspJob::Pcm(command))?;
-        self.inflight.set(true);
-        Ok(())
     }
 
-    pub(super) fn submit_author_flush(&self) -> Result<(), AudioProcessorHostError> {
-        if self.inflight.get() {
-            return Err(failed("native DSP job already owns the completion slot"));
-        }
-        self.jobs.publish(NativeDspJob::AuthorParameterFlush)?;
-        self.inflight.set(true);
-        Ok(())
-    }
-
-    pub(super) fn complete_author_flush(
+    pub(super) fn flush_author(
         &self,
         main: &mut dyn IsolatedAudioProcessorMainRole,
     ) -> Result<crate::NativeAudioAuthorParameterFlushOutcome, AudioProcessorHostError> {
-        match self.receive_completion(main)? {
+        let wait = DspWait::Service { main, first_due: None };
+        match self.exchange(NativeDspJob::AuthorParameterFlush, wait)? {
             NativeDspCompletion::AuthorParameterFlush(outcome) => Ok(outcome),
-            NativeDspCompletion::Pcm(_) => {
-                Err(failed("PCM completion cannot settle an author control job"))
-            }
+            _ => Err(failed("unexpected completion for an author control job")),
         }
     }
 
-    pub(super) fn complete(
+    pub(super) fn observe_pending(
         &self,
-        main: &mut dyn IsolatedAudioProcessorMainRole,
-    ) -> Result<WorkerProcessCompletion, AudioProcessorHostError> {
-        match self.receive_completion(main)? {
-            NativeDspCompletion::Pcm(completion) => Ok(completion),
-            NativeDspCompletion::AuthorParameterFlush(_) => {
-                Err(failed("author control completion cannot publish PCM"))
-            }
+    ) -> Result<Option<crate::NativeObservedRequest>, AudioProcessorHostError> {
+        match self.exchange(NativeDspJob::ObservePending, DspWait::CompletionOnly)? {
+            NativeDspCompletion::Pending(pending) => Ok(pending),
+            _ => Err(failed(
+                "unexpected completion for a pending request observation",
+            )),
         }
     }
 
-    /// Await the actual completion while continuing the same main role's service.
-    /// UI/pending observations cannot truncate an already admitted root window.
-    fn receive_completion(
+    pub(super) fn observe_editor_source(
         &self,
-        main: &mut dyn IsolatedAudioProcessorMainRole,
+        object: crate::NativeAudioObjectObservation,
+        delivery: &crate::NativeAudioAuthorDeliveryState,
+    ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
+        use crate::{
+            NativeAudioAuthorDeliveryState as Delivery, NativeAudioAuthorRefusal as Refusal,
+        };
+        let NativeDspCompletion::EditorSource { source, pending, log_loss_reasons } =
+            self.exchange(NativeDspJob::ObserveEditorSource, DspWait::CompletionOnly)?
+        else {
+            return Err(failed(
+                "unexpected completion for an editor source observation",
+            ));
+        };
+        let (source, controller_pending) = source.unwrap_or((
+            crate::NativeAudioAuthorSourceStatus {
+                revision: 0,
+                pending_events: 0,
+                pending_state_dirty_only: false,
+                pending_parameter_observations: 0,
+                pending_dsp_feedback_values: 0,
+                open_parameter_edits: 0,
+                group_depth: 0,
+                failure: None,
+                parameter_flush_pending: false,
+                publishing: true,
+            },
+            false,
+        ));
+        let delivery = if controller_pending && matches!(delivery, Delivery::Preserved) {
+            Delivery::Refused(Refusal::ControllerSynchronizationPending)
+        } else {
+            delivery.clone()
+        };
+        Ok(crate::NativeAudioObservations {
+            object: Some(object),
+            pending_reprepare: pending,
+            author: Some(crate::NativeAudioAuthorObservation { source, delivery }),
+            logs: crate::native_audio_observations::NativeAudioLogBatch {
+                loss_reasons: log_loss_reasons,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    fn exchange(
+        &self,
+        job: NativeDspJob,
+        wait: DspWait<'_>,
     ) -> Result<NativeDspCompletion, AudioProcessorHostError> {
-        if !self.inflight.get() {
-            return Err(failed("no DSP block owns a completion"));
+        self.inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| failed("native DSP job already owns the completion slot"))?;
+        if let Err(error) = self.jobs.publish(job) {
+            self.inflight.store(false, Ordering::Release);
+            return Err(error);
         }
-        loop {
-            main.service_native_main_thread()?;
-            if let Some(result) = self.completed.take_timeout(NATIVE_MAIN_SERVICE_INTERVAL)? {
-                self.inflight.set(false);
-                return result;
+        // Keep admission closed until this caller receives its completion.
+        // Failed service leaves the in-flight job owned by scope teardown.
+        let result = if let DspWait::Service { main, first_due } = wait {
+            let mut service_due = first_due;
+            loop {
+                // PCM already serviced main before ingress. A ready reply
+                // wins even at the deadline. Author flush still pumps first.
+                if let Some(due) = service_due
+                    && let Some(result) = self.completed.take_until_if(due, |_| true)?
+                {
+                    break result;
+                }
+                main.service_native_main_thread()?;
+                service_due = Some(Instant::now() + NATIVE_MAIN_SERVICE_INTERVAL);
             }
-        }
+        } else {
+            self.completed.take()?
+        };
+        self.inflight.store(false, Ordering::Release);
+        result
     }
 }
 
@@ -120,10 +204,10 @@ pub(super) struct NativeDspScopeOutcome<T> {
 
 /// Run a native processing scope using the canonical audio scheduling adapter.
 ///
-/// RT requires real NativeDsp entry on this DSP thread before ready/first Process.
-/// Offline performs no registration. Non-Windows RT admission is explicitly
-/// UnsupportedPlatform until a platform policy/adapter is qualified; no ordinary
-/// thread is silently reported as a successful native realtime registration.
+/// Realtime processing requires a NativeDsp scope on this actual DSP thread
+/// before ready/first Process; Offline performs no scheduling admission.
+/// Windows owns MMCSS. Linux/macOS explicitly retain and verify inherited POSIX
+/// scheduling, without claiming priority promotion or callback deadline safety.
 /// Main/UI/reader threads never acquire this lease. The child consumer must
 /// explicitly carry entry/exit facts before parent qualification can claim them.
 pub(super) fn with_processing_scope<T>(
@@ -217,10 +301,23 @@ pub(super) fn with_processing_scope<T>(
                             let result = match command {
                                 NativeDspJob::Pcm(command) => context
                                     .process(|block| processor.process(block), shared, command)
-                                    .map(NativeDspCompletion::Pcm),
+                                    .map(|block| NativeDspCompletion::Pcm {
+                                        block,
+                                        pending: processor.pending_reprepare(),
+                                    }),
                                 NativeDspJob::AuthorParameterFlush => processor
                                     .flush_native_author_parameters()
                                     .map(NativeDspCompletion::AuthorParameterFlush),
+                                NativeDspJob::ObservePending => {
+                                    Ok(NativeDspCompletion::Pending(processor.pending_reprepare()))
+                                }
+                                NativeDspJob::ObserveEditorSource => processor
+                                    .try_editor_open_source()
+                                    .map(|source| NativeDspCompletion::EditorSource {
+                                        source,
+                                        pending: processor.pending_reprepare(),
+                                        log_loss_reasons: processor.editor_open_log_loss_reasons(),
+                                    }),
                             };
                             completed.publish(result)?;
                         }
@@ -276,7 +373,7 @@ pub(super) fn with_processing_scope<T>(
         let dispatch = NativeDspDispatch {
             jobs,
             completed,
-            inflight: Cell::new(false),
+            inflight: AtomicBool::new(false),
             scheduling_entry: readiness.as_ref().ok().copied().flatten(),
         };
         // No early `?`: readiness, main callback, thread restoration and native
@@ -286,7 +383,7 @@ pub(super) fn with_processing_scope<T>(
                 .unwrap_or(Err(AudioProcessorHostError::AdapterPanicked(
                     "native main DSP dispatch",
                 )));
-            if result.is_ok() && dispatch.inflight.get() {
+            if result.is_ok() && dispatch.inflight.load(Ordering::Acquire) {
                 Err(failed(
                     "native main scope exited before its actual DSP completion",
                 ))
@@ -355,3 +452,7 @@ fn failed(detail: &str) -> AudioProcessorHostError {
         detail: detail.to_owned(),
     }
 }
+
+#[cfg(test)]
+#[path = "native_worker_processing_bench.rs"]
+mod benchmarks;

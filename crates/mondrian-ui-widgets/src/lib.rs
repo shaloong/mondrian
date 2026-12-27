@@ -73,7 +73,8 @@ pub use list::{List, ListItem};
 pub use menu::{Dropdown, MenuItem};
 pub use node_graph_view::{NodeGraphEdge, NodeGraphNode, NodeGraphView};
 pub use number_input::{
-    NumberInput, NumberInputChangeAction, NumberInputValue, NumericInputAdjustment,
+    NumberInput, NumberInputChangeAction, NumberInputEditAction, NumberInputValue,
+    NumericInputAdjustment,
 };
 pub use panel_list::{
     PanelList, PanelListAction, PanelListBadge, PanelListBadgeTone, PanelListItem, PanelListState,
@@ -81,24 +82,26 @@ pub use panel_list::{
 pub use panel_slot::PanelSlot;
 pub use property_panel::{PropertyPanel, PropertyPanelOptions, PropertyRow, PropertySection};
 pub use raster_image::RasterImage;
-pub use scroll::{ScrollView, ScrollViewState};
+pub use scroll::{ScrollAxes, ScrollView, ScrollViewState};
 pub use segmented_button_group::{SegmentedButtonGroup, SegmentedButtonItem};
 pub use slider::Slider;
 pub use text_input::{
     MultilineTextInput, TabBehavior, TextInput, TextInputChangeAction, TextInputCommitAction,
 };
+pub use text_metrics::{elide_text_to_width, measure_viewer_overlay_text};
 pub use timeline_view::{
-    TimelineAssetDrop, TimelineAssetDropAction, TimelineClip, TimelineClipAction, TimelineClipKind,
-    TimelineClipMove, TimelineClipMoveAction, TimelineClipRef, TimelineClipSelectionMode,
-    TimelineClipTrim, TimelineClipTrimAction, TimelineCutAction, TimelineCutRef,
-    TimelineEditCommand, TimelineEditCommandAction, TimelineFileDrop, TimelineFileDropAction,
-    TimelineInOutPoint, TimelineInOutPointAction, TimelineSeek, TimelineSeekAction,
-    TimelineSeekSource, TimelineTool, TimelineToolbarIconSlot, TimelineTrack, TimelineTrackAction,
-    TimelineTrackAddAction, TimelineTrackControl, TimelineTrackControlAction,
-    TimelineTrackControlIconSlot, TimelineTrackKind, TimelineTrackMove, TimelineTrackMoveAction,
-    TimelineTrackRef, TimelineTransition, TimelineTransitionAction, TimelineTransitionEdge,
-    TimelineTransitionRef, TimelineTransitionResize, TimelineTransitionResizeAction,
-    TimelineTrimEdge, TimelineView, TimelineViewState, WaveformDisplay,
+    TimelineAssetDrop, TimelineAssetDropAction, TimelineChromeLabels, TimelineClip,
+    TimelineClipAction, TimelineClipKind, TimelineClipMove, TimelineClipMoveAction,
+    TimelineClipRef, TimelineClipSelectionMode, TimelineClipTrim, TimelineClipTrimAction,
+    TimelineCutAction, TimelineCutRef, TimelineEditCommand, TimelineEditCommandAction,
+    TimelineFileDrop, TimelineFileDropAction, TimelineInOutPoint, TimelineInOutPointAction,
+    TimelinePrecisionEdit, TimelineSeek, TimelineSeekAction, TimelineSeekSource, TimelineTool,
+    TimelineToolbarIconSlot, TimelineTrack, TimelineTrackAction, TimelineTrackAddAction,
+    TimelineTrackControl, TimelineTrackControlAction, TimelineTrackControlIconSlot,
+    TimelineTrackKind, TimelineTrackMove, TimelineTrackMoveAction, TimelineTrackRef,
+    TimelineTransition, TimelineTransitionAction, TimelineTransitionEdge, TimelineTransitionRef,
+    TimelineTransitionResize, TimelineTransitionResizeAction, TimelineTrimEdge, TimelineView,
+    TimelineViewState, WaveformDisplay,
 };
 pub use value_edit::ValueEdit;
 pub use vector_icon::{VectorIcon, VectorIconError};
@@ -106,7 +109,7 @@ pub use video_scopes_surface::{
     VideoScopesLayout, VideoScopesSettings, VideoScopesSurface, VideoScopesTextureSet,
 };
 pub use viewer_surface::{
-    ViewerCanvasBackground, ViewerClipTransform, ViewerClipTransformAction,
+    ViewerCanvasBackground, ViewerCanvasOverlay, ViewerClipTransform, ViewerClipTransformAction,
     ViewerClipTransformEdit, ViewerComparisonLayout, ViewerComparisonReference, ViewerControl,
     ViewerControlAction, ViewerExternalTextureFrame, ViewerExternalTexturePresentation,
     ViewerFrameContent, ViewerFrameImage, ViewerMaskOverlayStyle, ViewerMaskSelectionMode,

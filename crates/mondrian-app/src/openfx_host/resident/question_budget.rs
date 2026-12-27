@@ -42,7 +42,7 @@ impl QuestionExecutionBudget {
     }
 
     pub(super) fn check(&self, now: Instant) -> Result<(), QuestionBudgetError> {
-        if self.scheduler_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.scheduler_expired(now) {
             return Err(QuestionBudgetError::Expired);
         }
         match self.phase {
@@ -52,6 +52,10 @@ impl QuestionExecutionBudget {
             }
             _ => Ok(()),
         }
+    }
+
+    pub(super) fn scheduler_expired(&self, now: Instant) -> bool {
+        self.scheduler_deadline.is_some_and(|deadline| now >= deadline)
     }
 
     /// Called only for the admitted, actually visible modal's exact service.

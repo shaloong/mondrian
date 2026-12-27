@@ -204,8 +204,10 @@ pub enum DecodedRgbaEncoding {
 /// Alpha representation of a decoded CPU RGBA payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DecodedRgbaAlphaMode {
-    /// Alpha is independent of the RGB channels.
+    /// Independent RGB, or no associated alpha reported by the decoder.
     Straight,
+    /// The decoder reports associated RGB and the decoded channels retain it.
+    Premultiplied,
 }
 
 /// Applied conversion contract for a decoded CPU RGBA payload.

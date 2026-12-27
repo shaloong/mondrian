@@ -784,10 +784,11 @@ in-flight candidate. Window and Headless hand the matching wgpu
 move-only progress permit is reserved before recording; after queue submission
 the Adapter first installs the retained owner and exact callback, then commits
 the returned index through that permit without a fallible post-submit
-transition. Its dedicated non-UI worker performs bounded exact-index
-`PollType::Wait` calls and, if necessary, bounded latest-submission cleanup
-waits; native wait success can drive the callback but cannot replace its typed
-completion evidence. `request_device` is followed immediately by one
+transition. Its dedicated non-UI worker probes the exact-index fence using
+zero-timeout `PollType::Wait` and paces incomplete checks outside the device
+resource lock. Cleanup checks can use the latest submission when necessary.
+A satisfied exact fence or observed completion callback permits the worker to
+publish the post-poll barrier after rechecking device health. `request_device` is followed immediately by one
 device-generation progress owner and the generation's unique
 `set_device_lost_callback`; runtime, timestamp, surface-renderer, and queue
 consumers are constructed only after that callback exists. The work-done
@@ -797,8 +798,10 @@ progress worker re-reads shared generation health after `Device::poll`
 returns and only then emits the post-poll completion barrier. Adapter lifecycle
 polling cannot consume the staged callback before that barrier. Adapter event loops only drain the callback/progress
 channels and enforce the caller's one non-renewing monotonic deadline. Every
-bounded wait iteration has an 8 ms ceiling for active submission progress,
-pre-submit renderer cleanup, and device retirement. On
+bounded wait iteration has an 8 ms ceiling for native-wake-assisted
+submission progress, idle maintenance, pre-submit renderer cleanup and device
+retirement. Polled-only active submissions use a 2 ms ceiling, avoiding
+completion-observation quantization near a 60 Hz deadline. On
 Windows, any remainder after the native poll uses a thread-local high-resolution
 waitable timer rather than `thread::park_timeout`; the latter commonly expands
 short bounds to a 15.6/31 ms scheduler tick and would turn GPU completion
@@ -2771,7 +2774,7 @@ User scrub/play
       → transfer the move-only presentation output lease
       → install exact completion callback and retained bounded cleanup owner
       → infallibly commit the exact wgpu SubmissionIndex through the permit
-          → dedicated non-UI bounded PollType::Wait(exact index, 8 ms)
+          → dedicated non-UI nonblocking exact fence checks; bounded 2/8 ms pacing
           → high-resolution remainder pacing on Windows; recheck exact callback
       → frame_renderer.register_external_texture_view()
       → ordinary Viewer candidate: ordered submission may publish

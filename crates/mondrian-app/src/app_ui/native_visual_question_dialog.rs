@@ -73,6 +73,7 @@ impl NativeVisualQuestionDialog {
                 },
             ),
             dismiss: Button::new(localizer.text("native-visual-question-dismiss"))
+                .secondary()
                 .on_local_activate(move || {
                     dismiss.dismiss();
                 }),
@@ -138,7 +139,7 @@ impl Widget for NativeVisualQuestionDialog {
             (button_y - spacing.md - text_y).max(0.0),
         ));
         let widths = [&self.yes, &self.no, &self.dismiss]
-            .map(|button| button.measure(LayoutConstraint::loose(0.0, 0.0)).width);
+            .map(|button| button.measure(LayoutConstraint::LOOSE).width);
         let total = widths.iter().sum::<f32>() + spacing.sm * 2.0;
         let mut x = (content.x + content.width - total).max(content.x);
         for (index, (button, width)) in [&mut self.yes, &mut self.no, &mut self.dismiss]
@@ -186,6 +187,12 @@ impl Widget for NativeVisualQuestionDialog {
     }
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        let content = self.surface.content_rect(self.card);
+        self.surface.paint_action_divider(
+            self.card,
+            content.y + content.height - ctx.theme.spacing.interact_height,
+            ctx,
+        );
         self.title.paint(ctx);
         self.text.paint(ctx);
         self.yes.paint(ctx);

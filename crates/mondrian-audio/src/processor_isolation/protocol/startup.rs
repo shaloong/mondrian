@@ -203,8 +203,8 @@ mod tests {
 
     fn metadata(raw_bytes: usize) -> PrepareWire {
         PrepareWire {
-            musical_time_reference: None,
-            schema_version: 25,
+            prepared_musical_timeline: None,
+            schema_version: crate::processor_isolation::protocol::PROTOCOL_VERSION,
             native_lane: NativeWorkerLaneWire::Inline {},
             nonce: "same-startup-nonce".into(),
             payload_bytes: raw_bytes as u64,
@@ -219,7 +219,9 @@ mod tests {
             auxiliary_buses: Vec::new(),
             auxiliary_outputs: Vec::new(),
             note_input_contract: AudioProcessorNoteInputContract::default(),
+            generated_note_capacity: 0,
             parameter_ids: Vec::new(),
+            parameter_event_capacity: 0,
             sample_rate: 48_000,
             channel_layout: AudioChannelLayout::Stereo,
             max_block_frames: 256,
@@ -266,7 +268,7 @@ mod tests {
             assert_eq!(body_length, serde_json::to_vec(&metadata).unwrap().len());
             assert_eq!(&stream[4 + body_length..], payload);
             let ready = ReadyWire {
-                schema_version: 25,
+                schema_version: crate::processor_isolation::protocol::PROTOCOL_VERSION,
                 result: ReadyResultWire::Rejected { detail: "alignment-only".into() },
             };
             write_json_frame(&mut stream, &ready).unwrap();
@@ -345,11 +347,25 @@ mod tests {
     }
 
     #[test]
+    fn startup_requires_explicit_parameter_event_capacity_before_payload_read() {
+        let good = metadata(256);
+        let mut value = serde_json::to_value(&good).unwrap();
+        value.as_object_mut().unwrap().remove("parameter_event_capacity");
+        let body = serde_json::to_vec(&value).unwrap();
+        let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&body);
+        let mut input = Cursor::new(bytes);
+        assert_eq!(
+            read_prepare_frame(&mut input, &good.nonce).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(input.position() as usize, input.get_ref().len());
+    }
+
+    #[test]
     fn startup_raw_validates_current_version_nonce_and_mandatory_shape_before_payload_phase() {
         let good = metadata(256);
-        for version in [
-            8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-        ] {
+        for version in crate::processor_isolation::protocol::unsupported_protocol_versions() {
             let mut old = good.clone();
             old.schema_version = version;
             assert!(EncodedPrepare::new(&old, &[0; 256]).is_err());
@@ -416,25 +432,41 @@ mod tests {
     }
 
     #[test]
-    fn startup_and_ready_require_explicit_nullable_music_and_preserve_exact_reference() {
-        use mondrian_core::{MusicalTimeReference, TimelineTime};
-        let reference = |zero| {
-            MusicalTimeReference::new(
-                TimelineTime::new(zero, 7).unwrap(),
-                TimelineTime::new(3, 4).unwrap(),
+    fn startup_and_ready_preserve_one_exact_prepared_timeline() {
+        use mondrian_core::{
+            AudioSampleRate, MusicalMeterChange, MusicalTempoChange, MusicalTimeReference,
+            MusicalTimeSignature, MusicalTimeline, PreparedMusicalTimeline, TimelineTime,
+        };
+        let basis = MusicalTimeReference::new(
+            TimelineTime::new(-19, 7).unwrap(),
+            TimelineTime::new(3, 4).unwrap(),
+        )
+        .unwrap()
+        .with_time_signature(Some(MusicalTimeSignature::new(7, 8).unwrap()));
+        let rate = AudioSampleRate::new(metadata(0).sample_rate).unwrap();
+        let changes = vec![
+            MusicalTempoChange::new(TimelineTime::new(-3, 2).unwrap(), TimelineTime::ONE).unwrap(),
+            MusicalTempoChange::new(TimelineTime::ZERO, TimelineTime::new(2, 3).unwrap()).unwrap(),
+        ];
+        let variable = MusicalTimeline::with_tempo_changes(basis, changes.into())
+            .unwrap()
+            .with_meter_changes(
+                vec![MusicalMeterChange {
+                    time: TimelineTime::new(-1, 2).unwrap(),
+                    signature: MusicalTimeSignature::new(5, 4).unwrap(),
+                }]
+                .into(),
             )
             .unwrap()
-        };
+            .prepare(rate)
+            .unwrap();
         for music in [
             None,
-            Some(reference(-19)),
-            Some(reference(23)),
-            Some(reference(23).with_time_signature(Some(
-                mondrian_core::MusicalTimeSignature::new(7, 8).unwrap(),
-            ))),
+            Some(PreparedMusicalTimeline::constant(rate, basis)),
+            Some(variable.clone()),
         ] {
             let mut prepare = metadata(3);
-            prepare.musical_time_reference = music;
+            prepare.prepared_musical_timeline = music.clone();
             let mut bytes = Vec::new();
             EncodedPrepare::new(&prepare, &[0, 128, 255])
                 .unwrap()
@@ -442,12 +474,12 @@ mod tests {
                 .unwrap();
             let (actual, payload) =
                 read_prepare_frame(&mut bytes.as_slice(), &prepare.nonce).unwrap();
-            assert_eq!(actual.musical_time_reference, music);
+            assert_eq!(actual.prepared_musical_timeline, music);
             assert_eq!(payload, [0, 128, 255]);
             let ready = ReadyWire {
                 schema_version: super::PROTOCOL_VERSION,
                 result: ReadyResultWire::Ready {
-                    musical_time_reference: music,
+                    prepared_musical_timeline: music.map(Box::new),
                     execution_contract: prepare.execution_contract,
                     auxiliary_buses: Vec::new(),
                     auxiliary_outputs: Vec::new(),
@@ -469,21 +501,24 @@ mod tests {
                 }
                 assert!(serde_json::from_value::<ReadyWire>(unknown).is_err());
             }
-            value["result"].as_object_mut().unwrap().remove("musical_time_reference");
+            value["result"].as_object_mut().unwrap().remove("prepared_musical_timeline");
             assert!(serde_json::from_value::<ReadyWire>(value).is_err());
         }
         let good = metadata(3);
-        for malformed in 0..3 {
+        for malformed in 0..4 {
             let mut value = serde_json::to_value(&good).unwrap();
             match malformed {
                 0 => {
-                    value.as_object_mut().unwrap().remove("musical_time_reference");
+                    value.as_object_mut().unwrap().remove("prepared_musical_timeline");
                 }
                 1 => {
-                    value["musical_time_reference"] = serde_json::json!({
-                        "quarter_note_zero": {"numerator":0,"denominator":1},
-                        "quarter_note_duration": {"numerator":0,"denominator":1}
-                    });
+                    value["prepared_musical_timeline"] = serde_json::to_value(&variable).unwrap();
+                    value["prepared_musical_timeline"]["sample_rate"] = 0.into();
+                }
+                2 => {
+                    let mut timeline = serde_json::to_value(&variable).unwrap();
+                    timeline["changes"].as_array_mut().unwrap().reverse();
+                    value["prepared_musical_timeline"] = timeline;
                 }
                 _ => {
                     value["unknown_music"] = serde_json::json!(null);

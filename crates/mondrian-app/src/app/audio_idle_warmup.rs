@@ -320,6 +320,7 @@ impl AudioIdleWarmupExecutor for ProductionAudioIdleWarmupExecutor {
             let render = renderer.render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample,
                     frame_count: key.chunk_frames,
                     sample_rate: key.sample_rate,

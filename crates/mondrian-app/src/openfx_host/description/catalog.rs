@@ -5,14 +5,14 @@
 //! loses the in-flight class, not prior unregistered results or later classes.
 use super::*;
 
-pub const OPENFX_CATALOG_DESCRIBE_WORKER_ARGUMENT: &str = "--internal-openfx-catalog-describe-v2";
-const SCHEMA: u32 = 2;
+pub const OPENFX_CATALOG_DESCRIBE_WORKER_ARGUMENT: &str = "--internal-openfx-catalog-describe-v3";
+const SCHEMA: u32 = 14;
 const MAX_CLASSES: usize = 1024;
 
 // Unsupported context/admission is an ordinary refusal. Other native faults,
 // incomplete observation or fatal notices retire the process before any later
 // class. Every outcome still retires its native Host through the original ABI.
-fn retires_process(response: &DescribeResponse) -> bool {
+fn retires_process<Bytes>(response: &DescribeResponse<Bytes>) -> bool {
     match response {
         DescribeResponse::Success { .. } => false,
         DescribeResponse::Rejected { status, notices, .. } => {
@@ -26,6 +26,7 @@ fn retires_process(response: &DescribeResponse) -> bool {
 struct CatalogRequest {
     schema_version: u32,
     context: OpenFxContext,
+    preferred_backend: OpenFxRenderBackend,
     binary_path: PathBuf,
     bundle_path: PathBuf,
     binary_sha256: String,
@@ -55,14 +56,53 @@ impl CatalogRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClassResponse {
+struct ClassResponse<Bytes = mondrian_core::ParameterBytes> {
     schema_version: u32,
     context: OpenFxContext,
     index: usize,
     plugin: OpenFxPluginDescriptor,
-    response: DescribeResponse,
+    single_source_cpu_contexts: Option<u8>,
+    response: DescribeResponse<Bytes>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct OpenFxDeclaredCpuContexts(u8);
+
+impl OpenFxDeclaredCpuContexts {
+    /// Absence is usable only on the same Host profile. Each admitted
+    /// definition still needs its exact DescribeInContext action.
+    pub(crate) fn excludes(self, context: OpenFxContext) -> bool {
+        let index = context.native();
+        index <= 2
+            && preferred_backend(context) == OpenFxRenderBackend::Cpu
+            && self.0 & (1 << index) == 0
+    }
+}
+
+impl<Bytes> ClassResponse<Bytes> {
+    fn require_class(
+        &self,
+        context: OpenFxContext,
+        index: usize,
+        plugin: &OpenFxPluginDescriptor,
+    ) -> Result<(), OpenFxHostError> {
+        if self.schema_version != SCHEMA
+            || self.context != context
+            || self.index != index
+            || self.plugin != *plugin
+            || self
+                .single_source_cpu_contexts
+                .is_some_and(|mask| mask > 7 || context.native() > 2)
+        {
+            return Err(invalid(
+                "OpenFX catalog completion does not match its class",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 impl ClassResponse {
     fn accept(
         self,
@@ -71,15 +111,7 @@ impl ClassResponse {
         index: usize,
         plugin: &OpenFxPluginDescriptor,
     ) -> Result<OpenFxDescriptionObservation, OpenFxHostError> {
-        if self.schema_version != SCHEMA
-            || self.context != context
-            || self.index != index
-            || self.plugin != *plugin
-        {
-            return Err(invalid(
-                "OpenFX catalog completion does not match its class",
-            ));
-        }
+        self.require_class(context, index, plugin)?;
         accept_response_for_plugin(self.response, inspection, plugin)
     }
 }
@@ -93,7 +125,9 @@ struct CatalogComplete {
     retired_after_class: bool,
 }
 
-fn read_slot(path: &Path) -> Result<Option<ClassResponse>, OpenFxHostError> {
+fn read_slot(
+    path: &Path,
+) -> Result<Option<ClassResponse<default_bytes::BytesSpan>>, OpenFxHostError> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -114,7 +148,7 @@ fn read_slot(path: &Path) -> Result<Option<ClassResponse>, OpenFxHostError> {
 
 /// Deliver exact-class observations to the existing unregistered preparation.
 /// A completion does not itself authorize registry or preference publication.
-pub(crate) fn observe_openfx_catalog_with_checkpoint(
+pub(crate) fn observe_openfx_catalog_with_declarations(
     helper: &Path,
     inspection: &OpenFxBinaryInspection,
     context: OpenFxContext,
@@ -122,6 +156,7 @@ pub(crate) fn observe_openfx_catalog_with_checkpoint(
     on_class: &mut impl FnMut(
         &OpenFxPluginDescriptor,
         Result<OpenFxDescriptionObservation, OpenFxHostError>,
+        Option<OpenFxDeclaredCpuContexts>,
     ) -> Result<(), OpenFxHostError>,
 ) -> Result<(), OpenFxHostError> {
     checkpoint()?;
@@ -135,12 +170,14 @@ pub(crate) fn observe_openfx_catalog_with_checkpoint(
         let staging = tempfile::tempdir()
             .map_err(|error| unavailable(format!("catalog staging failed: {error}")))?;
         let slot = staging.path().join("class.json");
+        let mut defaults = default_bytes::reserve(staging.path())?;
         let request = CatalogRequest {
             schema_version: SCHEMA,
             context,
+            preferred_backend: preferred_backend(context),
             binary_path: inspection.binary_path.clone(),
             bundle_path: bundle,
-            binary_sha256: inspection.binary_sha256.clone(),
+            binary_sha256: inspection.binary_sha256().to_owned(),
             plugins: inspection.plugins[start..].to_vec(),
         };
         request.validate()?;
@@ -169,14 +206,19 @@ pub(crate) fn observe_openfx_catalog_with_checkpoint(
                         .plugins
                         .get(next)
                         .ok_or_else(|| invalid("unexpected trailing catalog completion"))?;
+                    packet.require_class(context, next - start, plugin)?;
                     let retire = retires_process(&packet.response);
-                    let observed = packet.accept(inspection, context, next - start, plugin)?;
-                    if sha256_file_with_checkpoint(&inspection.binary_path, checkpoint)?
-                        != inspection.binary_sha256
+                    let response = default_bytes::read(&mut defaults, packet.response, checkpoint)?;
+                    let observed = accept_response_for_plugin(response, inspection, plugin)?;
+                    if !inspection
+                        .binary_content()
+                        .matches_with_checkpoint(&inspection.binary_path, checkpoint)?
                     {
                         return Err(invalid("OpenFX binary changed during catalog description"));
                     }
-                    on_class(plugin, Ok(observed))?;
+                    let declaration =
+                        packet.single_source_cpu_contexts.map(OpenFxDeclaredCpuContexts);
+                    on_class(plugin, Ok(observed), declaration)?;
                     checkpoint()?;
                     if let Some(following) = inspection.plugins.get(next + 1) {
                         verified_plugin_selection(inspection, following, checkpoint)?;
@@ -215,7 +257,7 @@ pub(crate) fn observe_openfx_catalog_with_checkpoint(
                 // this process. Do not replay completed native actions. Resume
                 // later classes only, in a fresh process, exactly once.
                 verified_plugin_selection(inspection, &inspection.plugins[next], checkpoint)?;
-                on_class(&inspection.plugins[next], Err(error))?;
+                on_class(&inspection.plugins[next], Err(error), None)?;
                 next += 1;
             }
             Err(error) => return Err(error),
@@ -233,16 +275,21 @@ pub fn run_openfx_catalog_describe_worker() -> Result<(), OpenFxHostError> {
         response_path.parent().ok_or_else(|| invalid("catalog staging has no parent"))?;
     let slot = directory.join("class.json");
     let pending = directory.join("class.pending");
+    let mut defaults = default_bytes::open_for_worker(directory)?;
     for (index, plugin) in request.plugins.iter().enumerate() {
-        let response = describe_in_worker(&DescribeRequest {
-            schema_version: DESCRIBE_SCHEMA,
-            context: request.context,
-            binary_path: request.binary_path.clone(),
-            bundle_path: request.bundle_path.clone(),
-            binary_sha256: request.binary_sha256.clone(),
-            plugin: plugin.clone(),
-        })?;
+        let (response, single_source_cpu_contexts) =
+            describe_in_worker_with_declaration(&DescribeRequest {
+                schema_version: DESCRIBE_SCHEMA,
+                context: request.context,
+                advertise_overlay_v2: OpenFxOverlayMode::EFFECT_SCHEMA.advertises_v2(),
+                preferred_backend: request.preferred_backend,
+                binary_path: request.binary_path.clone(),
+                bundle_path: request.bundle_path.clone(),
+                binary_sha256: request.binary_sha256.clone(),
+                plugin: plugin.clone(),
+            })?;
         let retire = retires_process(&response);
+        let response = default_bytes::write(&mut defaults, response)?;
         // All native cleanup and its metadata notices precede this publication.
         // One slot is retained until the parent consumes and acknowledges it.
         write_worker_response(
@@ -252,6 +299,7 @@ pub fn run_openfx_catalog_describe_worker() -> Result<(), OpenFxHostError> {
                 context: request.context,
                 index,
                 plugin: plugin.clone(),
+                single_source_cpu_contexts,
                 response,
             },
         )?;
@@ -305,9 +353,17 @@ mod tests {
             context: OpenFxContext::Generator,
             index: 2,
             plugin: plugin(1, 0),
+            single_source_cpu_contexts: Some(0b010),
             response: DescribeResponse::Success {
                 schema_version: DESCRIBE_SCHEMA,
                 description: OpenFxFilterDescription {
+                    backend: OpenFxRenderBackend::Cpu,
+                    frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+                    instance_policy:
+                        crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+                    buttons: Vec::new(),
+                    group_layout: Vec::new(),
+                    clips: crate::openfx_host::openfx_description_clips_fixture(),
                     identifier: "test.generator".into(),
                     label: "Generator".into(),
                     parameters: vec![],
@@ -317,11 +373,11 @@ mod tests {
         }
     }
     fn inspection() -> OpenFxBinaryInspection {
-        OpenFxBinaryInspection {
-            binary_path: PathBuf::from("test.ofx"),
-            binary_sha256: "a".repeat(64),
-            plugins: vec![plugin(1, 0), plugin(2, 0)],
-        }
+        OpenFxBinaryInspection::metadata_fixture(
+            PathBuf::from("test.ofx"),
+            "a".repeat(64),
+            vec![plugin(1, 0), plugin(2, 0)],
+        )
     }
     #[test]
     fn completions_require_exact_schema_context_order_and_full_version_identity() {
@@ -361,25 +417,43 @@ mod tests {
             assert!(serde_json::from_value::<ClassResponse>(value).is_err());
         }
         let mut value = serde_json::to_value(packet()).unwrap();
-        value["context"] = "retimer".into();
+        value["single_source_cpu_contexts"] = 8.into();
+        let bad_mask: ClassResponse = serde_json::from_value(value).unwrap();
+        assert!(bad_mask
+            .accept(&inspection(), OpenFxContext::Generator, 2, &plugin(1, 0))
+            .is_err());
+        let mut value = serde_json::to_value(packet()).unwrap();
+        value["context"] = "unrecognized_context".into();
         assert!(serde_json::from_value::<ClassResponse>(value).is_err());
+        let mut value = serde_json::to_value(packet()).unwrap();
+        value["context"] = "general".into();
+        let general: ClassResponse = serde_json::from_value(value).unwrap();
+        assert!(
+            general
+                .accept(&inspection(), OpenFxContext::Generator, 2, &plugin(1, 0))
+                .is_err(),
+            "a known General description cannot impersonate the selected Generator"
+        );
     }
     #[test]
     fn manifests_accept_legal_versions_and_refuse_exact_duplicates_or_malformed_headers() {
         let mut request = CatalogRequest {
             schema_version: SCHEMA,
             context: OpenFxContext::Filter,
+            preferred_backend: OpenFxRenderBackend::Cpu,
             binary_path: PathBuf::from("test.ofx"),
             bundle_path: PathBuf::from("test.ofx.bundle"),
             binary_sha256: "a".repeat(64),
             plugins: vec![plugin(2, 0), plugin(3, 0), plugin(1, 0)],
         };
         assert!(request.validate().is_ok());
-        request.schema_version = 1;
-        assert!(
-            request.validate().is_err(),
-            "stale identifier-only Catalog schema is refused"
-        );
+        for stale in (0..SCHEMA).chain([u32::MAX]) {
+            request.schema_version = stale;
+            assert!(
+                request.validate().is_err(),
+                "stale Catalog context schema is refused"
+            );
+        }
         request.schema_version = SCHEMA;
         let mut long = plugin(1, 0);
         long.identifier = "a".repeat(256);
@@ -410,7 +484,7 @@ mod tests {
             (8, true, false, true),
             (0, true, false, true),
         ] {
-            let response = DescribeResponse::Rejected {
+            let response: DescribeResponse = DescribeResponse::Rejected {
                 schema_version: DESCRIBE_SCHEMA,
                 status,
                 reason: Some("refused".into()),

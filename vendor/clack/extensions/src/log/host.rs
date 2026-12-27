@@ -26,10 +26,12 @@ where
         });
 }
 
-// SAFETY: CLAP supplies the valid matching H host pointer and either a valid
-// nul-terminated message pointer or the explicitly handled null violation.
-// A nonnull invalid/unmapped pointer remains a plugin C-ABI lifetime violation;
-// the host cannot validate arbitrary foreign address ranges by dereferencing.
+/// Observe one native log callback without unbounded reads.
+///
+/// # Safety
+/// `host` must be null or the matching live H descriptor. A nonnull `msg` must
+/// point to a readable NUL-terminated C string. Invalid/unmapped foreign
+/// pointers remain a plugin C-ABI lifetime violation.
 unsafe extern "C" fn log<H>(host: *const clap_host, severity: clap_log_severity, msg: *const c_char)
 where
     for<'a> H: HostHandlers<Shared<'a>: HostLogImpl>,
@@ -44,7 +46,7 @@ where
             while used < prefix.len() {
                 // SAFETY: SDK requires a valid C string. Stop at its first nul
                 // or at the fixed prefix bound; never invoke unbounded strlen.
-                let byte = unsafe { msg.add(used).read() } as u8;
+                let byte = unsafe { msg.cast::<u8>().add(used).read() };
                 if byte == 0 {
                     terminated = true;
                     break;
@@ -55,7 +57,7 @@ where
             if used == prefix.len() {
                 // SAFETY: for a legal C string this byte exists (possibly its
                 // terminator). One bounded lookahead distinguishes exact fit.
-                terminated = unsafe { msg.add(used).read() } == 0;
+                terminated = unsafe { msg.cast::<u8>().add(used).read() } == 0;
             }
         }
         host.shared().log(HostLogMessage {

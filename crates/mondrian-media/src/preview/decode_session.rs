@@ -8,10 +8,15 @@
 use super::codec::PreviewCodec;
 use super::demux_source::{
     PreviewDemuxWorkerConfig, PreviewPacketRead, PreviewPacketSeek, PreviewPacketSource,
-    PreviewPacketSourceOpen, PreviewPacketSourceOpenError,
+    PreviewPacketSourceOpen, PreviewPacketSourceOpenError, RetiredPacketSource,
 };
 use super::native_frame::{PreviewDecodeSessionOutputLease, PreviewNativeOutputTracker};
 use super::*;
+
+mod candidates;
+pub(super) use candidates::*;
+mod software_tail;
+use software_tail::SoftwareTail;
 
 thread_local! {
     static THREAD_PREVIEW_DECODE_CONTEXT: RefCell<PreviewDecodeSessionContext> = {
@@ -131,7 +136,7 @@ pub struct PreviewDecodeWorkerResources {
     /// D3D12 pool teardown from `avcodec_close`; concurrent destruction of
     /// sibling Sessions can race inside that provider even after every native
     /// output lease is released.
-    session_retirement: Arc<Mutex<()>>,
+    session_retirement: Arc<Mutex<Option<SoftwareTail>>>,
 }
 
 impl PreviewDecodeWorkerResources {
@@ -155,7 +160,7 @@ impl PreviewDecodeWorkerResources {
             hardware_device_contexts,
             native_outputs: PreviewNativeOutputTracker::default(),
             session_residency: Arc::new(PreviewDecodeSessionResidencyPolicy::default()),
-            session_retirement: Arc::new(Mutex::new(())),
+            session_retirement: Arc::default(),
         }
     }
 
@@ -204,7 +209,7 @@ impl PreviewDecodeWorkerResources {
         &self.native_outputs
     }
 
-    fn lock_session_retirement(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock_session_retirement(&self) -> std::sync::MutexGuard<'_, Option<SoftwareTail>> {
         self.session_retirement.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -402,7 +407,8 @@ impl PreviewDecodeSessionContext {
 
     /// Release all codec sessions and their owned decode resources.
     pub fn clear(&mut self) {
-        let _retirement = self.resources.lock_session_retirement();
+        let mut retirement = self.resources.lock_session_retirement();
+        *retirement = None;
         if !self.sessions.is_empty() {
             self.execution_observer
                 .publish_stage(PreviewDecodeExecutionStage::SessionRetire);
@@ -417,25 +423,32 @@ impl PreviewDecodeSessionContext {
     /// A shared App worker may own a cold Playback source and interactive
     /// Sessions at different times. Family transitions therefore retire the
     /// obsolete codecs rather than destroying unrelated source locality. Healthy
-    /// isolated packet sources may remain within the existing source-slot budget on
-    /// platforms whose file I/O permits replacement of an open source. Windows
-    /// closes them here so family retirement also releases the source file handle.
+    /// isolated workers may remain within the existing source-slot budget.
+    /// Windows workers must acknowledge closing their input before retention
+    /// so proxy rebuilds and atomic source replacement remain possible.
     /// Immutable device roots retain only the pool's existing idle allowance;
     /// full context clearing and explicit pressure trimming release those roots.
+    /// On a transition to Interactive, one drained software picture pair can
+    /// move to the next exact Still. Clearing Interactive or all drops it.
     pub fn clear_family(&mut self, family: PreviewDecodeSessionFamily) {
-        let _retirement = self.resources.lock_session_retirement();
+        let mut retirement = self.resources.lock_session_retirement();
+        match family {
+            PreviewDecodeSessionFamily::Playback if retirement.is_none() => {
+                *retirement = self
+                    .sessions
+                    .playback
+                    .iter_mut()
+                    .rev()
+                    .flatten()
+                    .find_map(SoftwareTail::take_from);
+            }
+            PreviewDecodeSessionFamily::Interactive => *retirement = None,
+            _ => {}
+        }
         if !self.sessions.family_is_empty(family) {
             self.execution_observer
                 .publish_stage(PreviewDecodeExecutionStage::SessionRetire);
-            // FFmpeg's default Windows file I/O does not grant delete sharing.
-            // Retaining an idle demux child would therefore prevent proxy rebuilds
-            // and atomic source replacement after the codec family is retired.
-            // Other platforms keep the bounded source-locality optimization.
-            let source_capacity = if cfg!(windows) {
-                0
-            } else {
-                self.resources.session_residency_config().source_capacity()
-            };
+            let source_capacity = self.resources.session_residency_config().source_capacity();
             self.sessions.clear_family(family, source_capacity);
             self.execution_observer.finish_idle();
         }
@@ -535,16 +548,15 @@ impl PreviewDecodeSessionContext {
                     self.decoder_thread_limit,
                     should_cancel,
                 ) {
-                    Ok(outcome) => Ok(mark_runtime_hardware_fallback(
-                        outcome,
-                        requested_hardware,
-                    )),
-                    Err(software_error) => Err(MondrianError::DecodeFailed {
-                        asset_id: request.path.display().to_string(),
-                        reason: format!(
-                            "hardware-preferred decode failed ({hardware_error}); bounded software recovery also failed ({software_error})"
-                        ),
-                    }),
+                    Ok(outcome) => Ok(mark_runtime_hardware_fallback(outcome, requested_hardware)),
+                    Err(software_error) => {
+                        tracing::debug!(
+                            %hardware_error,
+                            %software_error,
+                            "software recovery after hardware failure also failed"
+                        );
+                        Err(software_error)
+                    }
                 }
             }
             Err(error) => Err(error),
@@ -685,7 +697,7 @@ struct PreviewDecodeSessions {
     /// policies while physical residency follows the worker-family grant.
     interactive: Vec<Option<PreviewDecodeSession>>,
     cpu_still: Option<PreviewDecodeSession>,
-    // These own only healthy isolated demux processes and original stream metadata.
+    // Only open cursors retain stream metadata alongside the isolated worker.
     // Codec, DPB, decoded frames and hardware contexts have already been consumed.
     retired_sources: Vec<RetiredPreviewPacketSource>,
 }
@@ -694,7 +706,7 @@ struct RetiredPreviewPacketSource {
     path: PathBuf,
     fingerprint: MediaFileFingerprint,
     requested_video_stream_index: Option<u32>,
-    opened: PreviewPacketSourceOpen,
+    packet_source: RetiredPacketSource,
 }
 
 impl PreviewDecodeSessions {
@@ -920,10 +932,10 @@ impl PreviewDecodeSessions {
         &mut self,
         request: &PreviewDecodeSessionOpenRequest<'_>,
         isolated: bool,
-    ) -> Option<PreviewPacketSourceOpen> {
+    ) -> Option<RetiredPacketSource> {
         // A changed file revision must never regain its old open-file authority.
         self.retired_sources.retain(|source| {
-            source.opened.source.is_healthy()
+            source.packet_source.is_healthy()
                 && (source.path != request.path || source.fingerprint == request.fingerprint)
         });
         if !isolated || !request.fingerprint.authorizes_reuse() {
@@ -934,7 +946,7 @@ impl PreviewDecodeSessions {
                 && source.fingerprint == request.fingerprint
                 && source.requested_video_stream_index == request.video_stream_index
         })?;
-        Some(self.retired_sources.remove(index).opened)
+        Some(self.retired_sources.remove(index).packet_source)
     }
 
     fn clear(&mut self) {
@@ -994,7 +1006,7 @@ struct PreviewDecodeSession {
     // DPB, surface pool, and device alive while FFmpeg unrefs those frames.
     // Relying on Session retirement call sites to clear them is insufficient:
     // error unwinding and ordinary Option replacement must have the same order.
-    /// Decoded candidate selected by the previous request.
+    /// Selected frame at the decoder cursor. Historical still hits leave it in place.
     last_decoded_frame: Option<RetainedDecodedCandidate>,
     /// First decoded successor retained to prove the selected frame's exclusive
     /// presentation boundary and seed the next forward request.
@@ -1002,7 +1014,7 @@ struct PreviewDecodeSession {
     /// Bounded decoded prefix retained across overlapped Playback prefetch and
     /// visible-current requests.
     playback_decode_window: DecodedSurfaceWindow<RetainedDecodedCandidate>,
-    /// Bounded decoded GOP tail used only for exact reverse traversal.
+    /// Bounded decoded GOP tail for reverse traversal and proven CPU still predecessors.
     reverse_decode_window: DecodedSurfaceWindow<RetainedDecodedCandidate>,
     playback_ring: PreviewPlaybackRing,
     /// Session-owned progressive/pass-through or BWDIF field processor.
@@ -1064,82 +1076,6 @@ struct PreviewDecodeForwardResult {
     decoded_frame_count: usize,
     canceled: bool,
     isolated_demux_terminated: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DecodedTemporalCandidate {
-    Before,
-    After,
-}
-
-pub(super) fn select_decoded_temporal_candidate(
-    requested_pts: i64,
-    access_mode: PreviewDecodeAccessMode,
-    before: Option<DecodedTemporalExtent>,
-    after: Option<DecodedTemporalExtent>,
-) -> Option<(DecodedTemporalCandidate, DecodedTemporalExtent)> {
-    let before = before.map(|extent| {
-        after.map_or(extent, |successor| {
-            extent.with_successor(successor.start_pts)
-        })
-    });
-    if let Some(extent) = before.filter(|extent| extent.covers(requested_pts)) {
-        return Some((DecodedTemporalCandidate::Before, extent));
-    }
-    if let Some(extent) = after.filter(|extent| extent.covers(requested_pts)) {
-        return Some((DecodedTemporalCandidate::After, extent));
-    }
-
-    match access_mode {
-        PreviewDecodeAccessMode::ScrubCursor => match (before, after) {
-            (Some(before), Some(after)) => {
-                if before.distance_to(requested_pts) <= after.distance_to(requested_pts) {
-                    Some((DecodedTemporalCandidate::Before, before))
-                } else {
-                    Some((DecodedTemporalCandidate::After, after))
-                }
-            }
-            (Some(before), None) => Some((DecodedTemporalCandidate::Before, before)),
-            (None, Some(after)) => Some((DecodedTemporalCandidate::After, after)),
-            (None, None) => None,
-        },
-        PreviewDecodeAccessMode::PlaybackCursor
-        | PreviewDecodeAccessMode::RandomAccessStillFrame => None,
-    }
-}
-
-pub(super) fn duration_only_selection_is_unconfirmed(
-    requested_pts: i64,
-    access_mode: PreviewDecodeAccessMode,
-    before: Option<DecodedTemporalExtent>,
-    after: Option<DecodedTemporalExtent>,
-    allow_unconfirmed_terminal_duration: bool,
-) -> bool {
-    access_mode != PreviewDecodeAccessMode::ScrubCursor
-        && !allow_unconfirmed_terminal_duration
-        && after.is_none()
-        && before
-            .is_some_and(|extent| requested_pts > extent.start_pts && extent.covers(requested_pts))
-}
-
-pub(super) fn retained_selection_is_exact_and_confirmed(
-    requested_pts: i64,
-    access_mode: PreviewDecodeAccessMode,
-    before: Option<DecodedTemporalExtent>,
-    after: Option<DecodedTemporalExtent>,
-) -> bool {
-    !duration_only_selection_is_unconfirmed(requested_pts, access_mode, before, after, false)
-        && select_decoded_temporal_candidate(requested_pts, access_mode, before, after)
-            .is_some_and(|(_, extent)| extent.covers(requested_pts))
-}
-
-pub(super) fn decoded_temporal_candidate_within_selection_distance(
-    selected_extent: DecodedTemporalExtent,
-    requested_pts: i64,
-    max_select_distance_pts: i64,
-) -> bool {
-    selected_extent.covers(requested_pts)
-        || selected_extent.distance_to(requested_pts) <= max_select_distance_pts
 }
 
 enum PreviewSeekToTarget {
@@ -1288,6 +1224,22 @@ impl PreviewDecodedFramePayload {
         }
     }
 
+    // Persist the origin with the pixels. A ring hit resets the per-call
+    // diagnostics and cannot reconstruct the original hardware transfer.
+    pub(super) fn with_cpu_provenance(
+        self,
+        plan: &PreviewHardwareDecodePlan,
+        format: DecodedVideoSurfaceFormat,
+    ) -> Self {
+        match self.with_hardware_decode_plan(plan).with_decoded_surface_format(format) {
+            Self::CpuRgba(frame) => Self::CpuRgba(frame.with_decode_execution()),
+            Self::CpuFloat(frame) => Self::CpuFloat(frame.with_decode_execution()),
+            Self::CpuUnorm16(frame) => Self::CpuUnorm16(frame.with_decode_execution()),
+            Self::CpuYuv(frame) => Self::CpuYuv(frame.with_decode_execution()),
+            Self::NativeGpu(frame) => Self::NativeGpu(frame),
+        }
+    }
+
     pub(super) fn into_outcome(self) -> PreviewDecodeOutcome {
         match self {
             Self::CpuRgba(frame) => PreviewDecodeOutcome::Frame(frame),
@@ -1296,223 +1248,6 @@ impl PreviewDecodedFramePayload {
             Self::CpuYuv(frame) => PreviewDecodeOutcome::CpuYuvFrame(frame),
             Self::NativeGpu(frame) => PreviewDecodeOutcome::NativeGpuFrame(frame),
         }
-    }
-}
-
-struct RetainedDecodedFrame(ffmpeg::util::frame::video::Video);
-
-impl RetainedDecodedFrame {
-    fn retain(frame: &ffmpeg::util::frame::video::Video, path: &Path) -> Result<Self> {
-        // SAFETY: frame.as_ptr() is valid for this borrow. av_frame_clone
-        // creates an independently owned frame and retains every AVBufferRef,
-        // including hardware decoder surfaces.
-        let retained = unsafe { ffmpeg::ffi::av_frame_clone(frame.as_ptr()) };
-        if retained.is_null() {
-            return Err(MondrianError::DecodeFailed {
-                asset_id: path.display().to_string(),
-                reason: "FFmpeg could not retain a decoded frame candidate".to_owned(),
-            });
-        }
-        // SAFETY: retained is a fresh av_frame_clone allocation. ffmpeg-next's
-        // Video drop calls av_frame_free exactly once for this pointer.
-        Ok(Self(unsafe {
-            ffmpeg::util::frame::video::Video::wrap(retained)
-        }))
-    }
-
-    fn frame(&self) -> &ffmpeg::util::frame::video::Video {
-        &self.0
-    }
-
-    fn reserved_bytes(&self) -> usize {
-        let frame = self.frame();
-        #[cfg(target_os = "macos")]
-        if let Some(bytes) = super::native_frame::ffmpeg_cv_pixel_buffer_allocation_bytes(frame) {
-            return bytes;
-        }
-        let plane_bytes = (0..frame.planes()).fold(0usize, |total, plane| {
-            total.saturating_add(
-                frame.stride(plane).saturating_mul(frame.plane_height(plane) as usize),
-            )
-        });
-        if plane_bytes > 0 {
-            return plane_bytes;
-        }
-        // Backends without an allocation-size query may expose no CPU linesize.
-        // Keep the existing fallback charge alongside their independent retained
-        // surface count; CoreVideo uses its actual allocation size above.
-        (frame.width() as usize)
-            .saturating_mul(frame.height() as usize)
-            .saturating_mul(4)
-            .max(1)
-    }
-}
-
-struct RetainedDecodedCandidate {
-    extent: DecodedTemporalExtent,
-    frame: RetainedDecodedFrame,
-}
-
-impl RetainedDecodedCandidate {
-    fn retain(
-        start_pts: i64,
-        frame: &ffmpeg::util::frame::video::Video,
-        path: &Path,
-    ) -> Result<Self> {
-        Ok(Self {
-            extent: DecodedTemporalExtent::from_decoded_frame(start_pts, frame),
-            frame: RetainedDecodedFrame::retain(frame, path)?,
-        })
-    }
-
-    fn try_clone(&self, path: &Path) -> Result<Self> {
-        Ok(Self {
-            extent: self.extent,
-            frame: RetainedDecodedFrame::retain(self.frame.frame(), path)?,
-        })
-    }
-
-    fn reserved_bytes(&self) -> usize {
-        self.frame.reserved_bytes()
-    }
-}
-
-/// Bounded candidate window around one requested stream PTS.
-///
-/// Insertion is the sole owner of candidate ordering: regardless of decoder
-/// output order it retains the greatest PTS at/before the target and the least
-/// PTS after it. Equal-PTS decoded outputs keep the first frame deterministically
-/// and record ambiguity so exact access can fail closed after the ready queue is
-/// drained. Scrub may still use that deterministic first candidate; its ordinary
-/// interval-coverage evidence continues to decide whether the result is Degraded.
-struct RetainedDecodedCandidateWindow {
-    target_pts: i64,
-    before: Option<RetainedDecodedCandidate>,
-    after: Option<RetainedDecodedCandidate>,
-    duplicate_pts: Option<i64>,
-}
-
-fn advance_decoded_pts_high_water(high_water: &mut Option<i64>, observed_pts: i64) {
-    *high_water = Some(high_water.map_or(observed_pts, |current| current.max(observed_pts)));
-}
-
-impl RetainedDecodedCandidateWindow {
-    fn new(target_pts: i64) -> Self {
-        Self {
-            target_pts,
-            before: None,
-            after: None,
-            duplicate_pts: None,
-        }
-    }
-
-    fn seed(&mut self, candidate: RetainedDecodedCandidate) {
-        self.insert(candidate, false);
-    }
-
-    fn observe(
-        &mut self,
-        frame_pts: i64,
-        frame: &ffmpeg::util::frame::video::Video,
-        path: &Path,
-        pts_high_water: &mut Option<i64>,
-    ) -> Result<()> {
-        advance_decoded_pts_high_water(pts_high_water, frame_pts);
-        // Only clone when this decoded frame can enter the window. During a
-        // long-GOP forward scan almost every intermediate frame is outside
-        // the retained before/after slots; cloning each one would allocate an
-        // AVFrame plus buffer references per candidate for nothing.
-        if self.would_retain(frame_pts) {
-            self.insert(
-                RetainedDecodedCandidate::retain(frame_pts, frame, path)?,
-                true,
-            );
-        }
-        Ok(())
-    }
-
-    fn would_retain(&self, candidate_pts: i64) -> bool {
-        let slot = if candidate_pts <= self.target_pts {
-            &self.before
-        } else {
-            &self.after
-        };
-        slot.as_ref().is_none_or(|current| {
-            let current_pts = current.extent.start_pts;
-            candidate_pts == current_pts
-                || if candidate_pts <= self.target_pts {
-                    candidate_pts > current_pts
-                } else {
-                    candidate_pts < current_pts
-                }
-        })
-    }
-
-    fn insert(&mut self, candidate: RetainedDecodedCandidate, record_duplicate: bool) {
-        let candidate_pts = candidate.extent.start_pts;
-        let slot = if candidate_pts <= self.target_pts {
-            &mut self.before
-        } else {
-            &mut self.after
-        };
-        let current_pts = slot.as_ref().map(|current| current.extent.start_pts);
-        let duplicate = current_pts == Some(candidate_pts);
-        let replace = current_pts.is_none_or(|current_pts| {
-            if candidate_pts == current_pts {
-                false
-            } else if candidate_pts <= self.target_pts {
-                candidate_pts > current_pts
-            } else {
-                candidate_pts < current_pts
-            }
-        });
-        if replace {
-            *slot = Some(candidate);
-        }
-        if record_duplicate && duplicate {
-            self.duplicate_pts.get_or_insert(candidate_pts);
-        }
-    }
-
-    fn before(&self) -> Option<&RetainedDecodedCandidate> {
-        self.before.as_ref()
-    }
-
-    fn after(&self) -> Option<&RetainedDecodedCandidate> {
-        self.after.as_ref()
-    }
-
-    fn duplicate_pts(&self) -> Option<i64> {
-        self.duplicate_pts
-    }
-
-    fn validate_exact_ordering(
-        &self,
-        path: &Path,
-        access_mode: PreviewDecodeAccessMode,
-    ) -> Result<()> {
-        if access_mode == PreviewDecodeAccessMode::ScrubCursor {
-            return Ok(());
-        }
-        let Some(duplicate_pts) = self.duplicate_pts() else {
-            return Ok(());
-        };
-        Err(MondrianError::DecodeTemporalMismatch {
-            asset_id: path.display().to_string(),
-            access_mode: access_mode.as_str().to_owned(),
-            requested_pts: Some(self.target_pts),
-            selected_pts: Some(duplicate_pts),
-            selected_duration_pts: None,
-        })
-    }
-
-    fn take_successor(
-        &mut self,
-        selected_extent: DecodedTemporalExtent,
-    ) -> Option<RetainedDecodedCandidate> {
-        self.after
-            .take()
-            .filter(|candidate| candidate.extent.start_pts > selected_extent.start_pts)
     }
 }
 
@@ -1722,11 +1457,15 @@ impl PreviewDecodeSession {
             return None;
         }
         let source = self.packet_source.take()?;
-        let retired = RetiredPreviewPacketSource {
-            path: self.path.clone(),
-            fingerprint: self.fingerprint,
-            requested_video_stream_index: self.requested_video_stream_index,
-            opened: PreviewPacketSourceOpen {
+        let packet_source = if cfg!(windows) {
+            // FFmpeg's Windows file I/O denies delete sharing. Keep only
+            // the process, never the file, stream parameters or seek cursor.
+            let PreviewPacketSource::Isolated { session, .. } = source else {
+                return None;
+            };
+            RetiredPacketSource::Released(session.release_input()?)
+        } else {
+            RetiredPacketSource::Open(PreviewPacketSourceOpen {
                 source,
                 at_demux_origin: self.at_demux_origin,
                 parameters: self.source_parameters.clone(),
@@ -1735,7 +1474,13 @@ impl PreviewDecodeSession {
                 stream_start_pts: self.stream_start_pts,
                 stream_rate: self.source_stream_rate,
                 seek_index: std::mem::take(&mut self.seek_index),
-            },
+            })
+        };
+        let retired = RetiredPreviewPacketSource {
+            path: self.path.clone(),
+            fingerprint: self.fingerprint,
+            requested_video_stream_index: self.requested_video_stream_index,
+            packet_source,
         };
         // Consume all codec/native-frame owners before publishing the idle source.
         drop(self);
@@ -1748,20 +1493,18 @@ impl PreviewDecodeSession {
         demux_worker: Option<&PreviewDemuxWorkerConfig>,
         should_cancel: &(dyn Fn() -> bool + Send + Sync),
         interrupt_state: Arc<PreviewDecodeInterruptState>,
-        retained_source: Option<PreviewPacketSourceOpen>,
+        retained_source: Option<RetiredPacketSource>,
     ) -> std::result::Result<Self, PreviewPacketSourceOpenError> {
-        let source = match retained_source {
-            Some(source) => source,
-            None => PreviewPacketSource::open(
-                request.path,
-                request.fingerprint,
-                request.video_stream_index,
-                resources.seek_index_cache(),
-                demux_worker,
-                &interrupt_state,
-                should_cancel,
-            )?,
-        };
+        let source = PreviewPacketSource::open(
+            request.path,
+            request.fingerprint,
+            request.video_stream_index,
+            resources.seek_index_cache(),
+            demux_worker,
+            retained_source,
+            &interrupt_state,
+            should_cancel,
+        )?;
         Self::from_packet_source(
             source,
             interrupt_state,
@@ -2171,11 +1914,10 @@ impl PreviewDecodeSession {
 
     /// Rebind output materialization without retiring the source decoder.
     ///
-    /// Adaptive Preview scale changes only the output extent. The demuxer,
-    /// codec, decoded candidate window, seek index, and hardware device remain
-    /// valid for the same physical stream and decode contract. CPU payloads in
-    /// the Playback ring and the swscale context do carry the old extent, so
-    /// those output-only resources must be invalidated atomically.
+    /// Both candidate windows and delayed fields precede output scaling.
+    /// Discarding them here would leave the codec ahead of its field filter
+    /// and force historical samples to seek again. Only the scaler and its
+    /// materialized Playback ring depend on the output contract.
     fn rebind_output_contract(
         &mut self,
         representation: PreviewDecodeRepresentation,
@@ -2202,9 +1944,7 @@ impl PreviewDecodeSession {
         self.scaler = None;
         self.scaler_format_contract = None;
         self.scaler_color_contract = None;
-        self.reverse_decode_window.clear();
         self.playback_ring.clear();
-        self.field_processor.reset();
     }
 
     fn native_output_released(&self) -> bool {
@@ -2227,12 +1967,19 @@ impl PreviewDecodeSession {
     /// Clearing decoded position forces indexed seek + flush unless the source
     /// still owns its untouched initial packet prefix.
     fn recover_after_cancellation(&mut self) {
+        self.flush_decode_position();
+        self.decoder.skip_frame(ffmpeg::codec::discard::Discard::Default);
+        self.playback_ring.clear();
+    }
+
+    /// Seek and cancellation both invalidate the entire source-time cursor.
+    /// A seek can retain already materialized pictures for the same output.
+    fn flush_decode_position(&mut self) {
         // SAFETY: this worker exclusively owns the open decoder and calls flush
-        // only after the interrupted decode operation has returned.
+        // between codec operations.
         self.interrupt_state
             .set_execution_stage(PreviewDecodeExecutionStage::CodecFlush);
         self.decoder.flush();
-        self.decoder.skip_frame(ffmpeg::codec::discard::Discard::Default);
         self.last_pts = None;
         self.duplicate_decoded_pts = None;
         self.last_decoded_frame = None;
@@ -2240,7 +1987,7 @@ impl PreviewDecodeSession {
         self.playback_decode_window.clear();
         self.reached_eof = false;
         self.reverse_decode_window.clear();
-        self.playback_ring.clear();
+        self.field_processor.reset();
     }
 
     fn decode_at(
@@ -2282,12 +2029,9 @@ impl PreviewDecodeSession {
         let decode_target_pts = policy.decode_target_pts(stream_target_pts);
         let selection_frame_duration_pts =
             self.field_processor.selection_duration_pts(self.frame_duration_pts);
-        self.decoder.skip_frame(if policy.keyframe_only {
-            ffmpeg::codec::discard::Discard::NonKey
-        } else {
-            ffmpeg::codec::discard::Discard::Default
-        });
-        if adaptive_hints.playback_direction == PreviewPlaybackDirection::Forward {
+        if adaptive_hints.playback_direction == PreviewPlaybackDirection::Forward
+            && !self.retains_still_predecessors(access_mode)
+        {
             self.reverse_decode_window.clear();
         }
 
@@ -2357,8 +2101,11 @@ impl PreviewDecodeSession {
         // packet's earlier DTS even when that index claims a keyframe there.
         // A pristine source already owns the initial packet prefix.
         let can_decode_origin = self.at_demux_origin && decode_target_pts == self.stream_start_pts;
-        let seek_performed =
-            !(should_continue_forward || reverse_window_covers_target || can_decode_origin);
+        let still_hit = self.retained_still_candidates(access_mode, target_pts)?;
+        let seek_performed = !(should_continue_forward
+            || reverse_window_covers_target
+            || still_hit.is_some()
+            || can_decode_origin);
         let mut seek_resolution = PreviewSeekResolution::default();
         let mut seek_us = 0;
         if seek_performed {
@@ -2369,7 +2116,10 @@ impl PreviewDecodeSession {
             }
             self.interrupt_state.set_checkpoint(PreviewDecodeCancellationCheckpoint::Seek);
             let seek_started_at = Instant::now();
-            seek_resolution = match self.seek_to_target(decode_target_pts, policy, should_cancel) {
+            // An explicit seek can discover a closer root even when the codec
+            // is warm. Recovery seeks in decode_forward still only retreat.
+            let sought = self.seek_to_target(decode_target_pts, policy, true, should_cancel);
+            seek_resolution = match sought {
                 Ok(PreviewSeekToTarget::Complete(resolution)) => resolution,
                 Ok(PreviewSeekToTarget::DirectCanceled(checkpoint)) => {
                     return Ok(PreviewDecodeOutcome::Canceled(
@@ -2406,8 +2156,18 @@ impl PreviewDecodeSession {
             asset_id: self.path.display().to_string(),
             reason: error.to_string(),
         })?;
+        // A historical hit did not rewind the codec. Replacing its cursor with
+        // the older pair would discard already consumed pictures, making the
+        // next codec output look like an immediate successor across that gap.
+        let preserve_cursor = still_hit.is_some();
+        let candidates = match still_hit {
+            Some(hit) => hit,
+            None => {
+                self.take_forward_candidates(target_pts, policy, adaptive_hints.playback_direction)?
+            }
+        };
         let mut result = self.decode_forward_until(
-            target_pts,
+            candidates,
             decode_target_pts,
             policy,
             adaptive_hints.playback_direction,
@@ -2415,8 +2175,10 @@ impl PreviewDecodeSession {
             &mut seek_resolution,
             should_cancel,
         )?;
-        self.last_decoded_frame = result.retained_selected_frame.take();
-        self.next_decoded_frame = result.retained_next_frame.take();
+        if !preserve_cursor {
+            self.last_decoded_frame = result.retained_selected_frame.take();
+            self.next_decoded_frame = result.retained_next_frame.take();
+        }
         if result.canceled {
             let cancellation = if result.isolated_demux_terminated {
                 PreviewDecodeCancellation::isolated_demux_termination(
@@ -2428,6 +2190,16 @@ impl PreviewDecodeSession {
             return Ok(PreviewDecodeOutcome::Canceled(cancellation));
         }
         if let Some(frame) = result.frame {
+            let frame =
+                frame.with_cpu_provenance(&self.hardware_decode_plan, self.decoded_surface_format);
+            // Cache the materialized picture, not this request's decode work.
+            // A later request may still need to decode its successor.
+            if policy.use_playback_ring
+                && !matches!(frame, PreviewDecodedFramePayload::NativeGpu(_))
+                && let Some(extent) = result.selected_extent
+            {
+                self.playback_ring.put(extent, frame.clone());
+            }
             match frame {
                 PreviewDecodedFramePayload::CpuRgba(frame) => {
                     let conversion_us = frame
@@ -2451,18 +2223,7 @@ impl PreviewDecodeSession {
                         .with_access_policy(policy)
                         .with_forward_reused(should_continue_forward)
                         .with_seek_index_diagnostics(self.seek_index.diagnostics(), seek_resolution)
-                        .with_threading(self.threading_kind, self.threading_count)
-                        .with_hardware_decode_plan(&self.hardware_decode_plan)
-                        .with_decoded_surface_format(self.decoded_surface_format)
-                        .with_decode_execution();
-                    if policy.use_playback_ring
-                        && let Some(selected_extent) = result.selected_extent
-                    {
-                        self.playback_ring.put(
-                            selected_extent,
-                            PreviewDecodedFramePayload::CpuRgba(frame.clone()),
-                        );
-                    }
+                        .with_threading(self.threading_kind, self.threading_count);
                     return Ok(PreviewDecodeOutcome::Frame(frame));
                 }
                 PreviewDecodedFramePayload::CpuFloat(frame) => {
@@ -2487,18 +2248,7 @@ impl PreviewDecodeSession {
                         .with_access_policy(policy)
                         .with_forward_reused(should_continue_forward)
                         .with_seek_index_diagnostics(self.seek_index.diagnostics(), seek_resolution)
-                        .with_threading(self.threading_kind, self.threading_count)
-                        .with_hardware_decode_plan(&self.hardware_decode_plan)
-                        .with_decoded_surface_format(self.decoded_surface_format)
-                        .with_decode_execution();
-                    if policy.use_playback_ring
-                        && let Some(selected_extent) = result.selected_extent
-                    {
-                        self.playback_ring.put(
-                            selected_extent,
-                            PreviewDecodedFramePayload::CpuFloat(frame.clone()),
-                        );
-                    }
+                        .with_threading(self.threading_kind, self.threading_count);
                     return Ok(PreviewDecodeOutcome::FloatFrame(frame));
                 }
                 PreviewDecodedFramePayload::CpuUnorm16(frame) => {
@@ -2523,18 +2273,7 @@ impl PreviewDecodeSession {
                         .with_access_policy(policy)
                         .with_forward_reused(should_continue_forward)
                         .with_seek_index_diagnostics(self.seek_index.diagnostics(), seek_resolution)
-                        .with_threading(self.threading_kind, self.threading_count)
-                        .with_hardware_decode_plan(&self.hardware_decode_plan)
-                        .with_decoded_surface_format(self.decoded_surface_format)
-                        .with_decode_execution();
-                    if policy.use_playback_ring
-                        && let Some(selected_extent) = result.selected_extent
-                    {
-                        self.playback_ring.put(
-                            selected_extent,
-                            PreviewDecodedFramePayload::CpuUnorm16(frame.clone()),
-                        );
-                    }
+                        .with_threading(self.threading_kind, self.threading_count);
                     return Ok(PreviewDecodeOutcome::Unorm16Frame(frame));
                 }
                 PreviewDecodedFramePayload::CpuYuv(frame) => {
@@ -2558,18 +2297,7 @@ impl PreviewDecodeSession {
                         .with_access_policy(policy)
                         .with_forward_reused(should_continue_forward)
                         .with_seek_index_diagnostics(self.seek_index.diagnostics(), seek_resolution)
-                        .with_threading(self.threading_kind, self.threading_count)
-                        .with_hardware_decode_plan(&self.hardware_decode_plan)
-                        .with_decoded_surface_format(self.decoded_surface_format)
-                        .with_decode_execution();
-                    if policy.use_playback_ring
-                        && let Some(selected_extent) = result.selected_extent
-                    {
-                        self.playback_ring.put(
-                            selected_extent,
-                            PreviewDecodedFramePayload::CpuYuv(frame.clone()),
-                        );
-                    }
+                        .with_threading(self.threading_kind, self.threading_count);
                     return Ok(PreviewDecodeOutcome::CpuYuvFrame(frame));
                 }
                 PreviewDecodedFramePayload::NativeGpu(mut frame) => {
@@ -2639,6 +2367,57 @@ impl PreviewDecodeSession {
         .is_some()
     }
 
+    fn retains_still_predecessors(&self, mode: PreviewDecodeAccessMode) -> bool {
+        mode == PreviewDecodeAccessMode::RandomAccessStillFrame
+            && self.hardware_decode_request == PreviewHardwareDecodeRequest::Auto
+            && self.hardware_device_context.is_none()
+            && !self.field_processor.requires_temporal_preroll()
+    }
+
+    fn retained_still_candidates(
+        &self,
+        mode: PreviewDecodeAccessMode,
+        target_pts: i64,
+    ) -> Result<Option<RetainedDecodedCandidateWindow>> {
+        // A newly opened Still can inherit two proven software pictures,
+        // never the Playback cursor. A real seek clears this window.
+        if mode == PreviewDecodeAccessMode::RandomAccessStillFrame && self.last_pts.is_none() {
+            let Some(hit) = self.playback_decode_window.values().find(|frame| {
+                frame.extent.source.confirms_interval() && frame.extent.covers(target_pts)
+            }) else {
+                return Ok(None);
+            };
+            let mut window = RetainedDecodedCandidateWindow::new(target_pts);
+            window.seed(hit.try_clone(&self.path)?);
+            return Ok(Some(window));
+        }
+        if !self.retains_still_predecessors(mode)
+            || self
+                .last_decoded_frame
+                .as_ref()
+                .is_none_or(|last| target_pts >= last.extent.start_pts)
+        {
+            return Ok(None);
+        }
+        let stored = self.reverse_decode_window.values();
+        let current = self.last_decoded_frame.iter().chain(self.next_decoded_frame.iter());
+        let mut window = RetainedDecodedCandidateWindow::new(target_pts);
+        let [Some(before), Some(after)] = window.retained_neighbors(stored.chain(current)) else {
+            return Ok(None);
+        };
+        // A retained frame can prove coverage only with the original observed
+        // successor. An evicted or discarded interval must go through a seek.
+        if before.extent.source != PreviewTemporalExtentSource::SuccessorBoundary
+            || before.extent.end_pts() != Some(after.extent.start_pts)
+            || !before.extent.covers(target_pts)
+        {
+            return Ok(None);
+        }
+        window.seed(before.try_clone(self.path.as_path())?);
+        window.seed(after.try_clone(self.path.as_path())?);
+        Ok(Some(window))
+    }
+
     fn observe_decoded_candidate(
         &mut self,
         candidates: &mut RetainedDecodedCandidateWindow,
@@ -2670,7 +2449,8 @@ impl PreviewDecodeSession {
             asset_id: self.path.display().to_string(),
             reason: "field processor emitted a frame without presentation time".to_owned(),
         })?;
-        candidates.observe(
+        let previous_pts = self.last_pts;
+        let displaced = candidates.observe(
             processed_pts,
             frame,
             self.path.as_path(),
@@ -2682,13 +2462,66 @@ impl PreviewDecodeSession {
             let retained =
                 RetainedDecodedCandidate::retain(processed_pts, frame, self.path.as_path())?;
             let reserved_bytes = retained.reserved_bytes();
-            self.playback_decode_window.insert(processed_pts, reserved_bytes, retained);
+            // Drain can evict a missing predecessor just before its
+            // subframe is requested. Keep proven pictures whose pixels
+            // have no second owner. Admission and time selection stay exact.
+            if candidates.draining_software
+                && candidates.duplicate_pts().is_none()
+                && let (Some(before), Some(after)) = (candidates.before(), candidates.after())
+                && previous_pts.is_some_and(|p| p >= after.extent.start_pts && p < processed_pts)
+                && self.playback_decode_window.values().all(|entry| {
+                    Some(entry.extent.start_pts) == previous_pts
+                        || entry.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                })
+            {
+                let ring = &mut self.playback_ring;
+                self.playback_decode_window.release_duplicate(
+                    processed_pts,
+                    reserved_bytes,
+                    1,
+                    |entry| {
+                        let pts = entry.extent.start_pts;
+                        entry.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                            && (pts == before.extent.start_pts
+                                || pts == after.extent.start_pts
+                                || ring.promote_confirmed(entry.extent))
+                    },
+                );
+            }
+            if let Some(previous) = self.playback_decode_window.insert_forward(
+                previous_pts,
+                processed_pts,
+                reserved_bytes,
+                retained,
+            ) {
+                // A later subframe lookup checks coverage before selecting its
+                // neighbors. Keep the observed boundary across output rescaling,
+                // even when packet duration rounded down in the stream clock.
+                previous.extent = previous.extent.with_successor(processed_pts);
+                self.playback_ring.confirm_extent(previous.extent);
+            }
         }
         if playback_direction == PreviewPlaybackDirection::Reverse {
             let retained =
                 RetainedDecodedCandidate::retain(processed_pts, frame, self.path.as_path())?;
             let reserved_bytes = retained.reserved_bytes();
             self.reverse_decode_window.insert(processed_pts, reserved_bytes, retained);
+        } else if candidates.retain_still_predecessors {
+            if previous_pts.is_some_and(|pts| pts >= processed_pts) {
+                self.reverse_decode_window.clear();
+            } else if let Some(mut predecessor) = displaced
+                && Some(predecessor.extent.start_pts) == previous_pts
+            {
+                // Move the existing candidate rather than retain a second
+                // AVFrame. The shared window applies its existing byte cap.
+                predecessor.extent = predecessor.extent.with_successor(processed_pts);
+                let reserved = predecessor.reserved_bytes();
+                self.reverse_decode_window.insert(
+                    predecessor.extent.start_pts,
+                    reserved,
+                    predecessor,
+                );
+            }
         }
         Ok(())
     }
@@ -2697,6 +2530,7 @@ impl PreviewDecodeSession {
         &mut self,
         target_pts: i64,
         policy: PreviewDecodeAccessPolicy,
+        allow_nearer_locator: bool,
         should_cancel: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<PreviewSeekToTarget> {
         if self.stream_tb.denominator() <= 0 || self.stream_tb.numerator() <= 0 {
@@ -2781,77 +2615,103 @@ impl PreviewDecodeSession {
         } else {
             target_pts
         };
-        let seek_anchor_pts = self.seek_index.keyframe_at_or_before(target_pts);
-        let (min_ts, seek_target_ts, max_ts, seek_flags, mut used_anchor_pts) = match policy
-            .seek_strategy
+        let mut seek_anchor_pts = self.seek_index.keyframe_at_or_before(target_pts);
+        // A distant still seek may have only an early decode root.
+        // Ask the demuxer for one closer candidate, then use the same
+        // verified decode-order anchor path as an ordinary exact seek.
+        if allow_nearer_locator
+            && policy.access_mode == PreviewDecodeAccessMode::RandomAccessStillFrame
+            && policy.seek_strategy == PreviewDecodeSeekStrategy::KeyframeBefore
+            && !self.field_processor.requires_temporal_preroll()
+            && !policy.forward_decode_budget_exhausted(probe_work_units.saturating_add(1))
+            && let Some(known) = seek_anchor_pts
+            && pts_distance_to_frames(target_pts.saturating_sub(known), self.frame_duration_pts)
+                > PREVIEW_EXACT_SEEK_LOCATOR_MIN_DISTANCE_FRAMES
         {
-            PreviewDecodeSeekStrategy::KeyframeBefore => {
-                // Container indexes identify decode timestamps, not the target
-                // picture's presentation timestamp. Seek the known key packet
-                // itself; some demuxers otherwise land on a dependent packet
-                // between that root and the requested PTS.
-                let seek_target = seek_anchor_pts.unwrap_or(target_pts);
-                (
-                    seek_anchor_pts.unwrap_or(i64::MIN),
-                    seek_target,
-                    seek_target,
-                    ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
-                    seek_anchor_pts,
-                )
-            }
-            PreviewDecodeSeekStrategy::BoundedAnyFrame => {
-                let window_numerator = i64::try_from(policy.any_seek_window_ms).map_err(|_| {
-                    MondrianError::DecodeFailed {
-                        asset_id: self.path.display().to_string(),
-                        reason: format!(
-                            "seek window {} ms exceeds exact time range",
-                            policy.any_seek_window_ms
-                        ),
-                    }
-                })?;
-                let seek_window = TimelineTime::new(window_numerator, 1_000).map_err(|error| {
-                    MondrianError::DecodeFailed {
-                        asset_id: self.path.display().to_string(),
-                        reason: format!("invalid exact seek window: {error}"),
-                    }
-                })?;
-                let seek_window_pts = duration_to_time_base_ticks(
-                    seek_window,
-                    i64::from(self.stream_tb.numerator()),
-                    i64::from(self.stream_tb.denominator()),
-                )
-                .map_err(|reason| MondrianError::DecodeFailed {
+            self.interrupt_state.set_checkpoint(PreviewDecodeCancellationCheckpoint::Seek);
+            let source =
+                self.packet_source.as_mut().ok_or_else(|| MondrianError::DecodeFailed {
                     asset_id: self.path.display().to_string(),
-                    reason,
-                })?
-                .max(1);
-                let window_min_ts = target_pts.saturating_sub(seek_window_pts);
-                let used_anchor_pts = seek_anchor_pts.filter(|anchor| {
-                    *anchor <= target_pts
-                        && pts_distance_to_frames(
-                            target_pts.saturating_sub(*anchor),
-                            self.frame_duration_pts,
-                        ) <= policy.forward_decode_budget_frames
-                });
-                if let Some(anchor_pts) = used_anchor_pts {
-                    (
-                        anchor_pts,
-                        anchor_pts,
-                        anchor_pts,
-                        ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
-                        Some(anchor_pts),
-                    )
-                } else {
-                    (
-                        window_min_ts,
-                        target_pts,
-                        target_pts.saturating_add(seek_window_pts),
-                        ffmpeg::ffi::AVSEEK_FLAG_ANY,
-                        None,
-                    )
+                    reason: "retired decoder has no packet source".to_owned(),
+                })?;
+            match source.seek(
+                self.stream_index,
+                known,
+                target_pts,
+                target_pts,
+                ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
+                &self.path,
+                should_cancel,
+            )? {
+                PreviewPacketSeek::Complete => {
+                    self.interrupt_state
+                        .set_checkpoint(PreviewDecodeCancellationCheckpoint::PacketRead);
+                    match source.read_next(&self.path, should_cancel)? {
+                        PreviewPacketRead::Packet(packet) => {
+                            probe_work_units += 1;
+                            if packet.stream() == self.stream_index
+                                && let Some(anchor) =
+                                    nearer_exact_seek_anchor(&packet, known, target_pts)
+                            {
+                                self.seek_index.observe_packet(&packet);
+                                seek_anchor_pts = Some(anchor);
+                            }
+                        }
+                        PreviewPacketRead::End => {}
+                        PreviewPacketRead::DirectCanceled => {
+                            return Ok(PreviewSeekToTarget::DirectCanceled(
+                                PreviewDecodeCancellationCheckpoint::PacketRead,
+                            ));
+                        }
+                        PreviewPacketRead::IsolatedCanceled => {
+                            return Ok(PreviewSeekToTarget::IsolatedCanceled(
+                                PreviewDecodeCancellationCheckpoint::PacketRead,
+                            ));
+                        }
+                    }
+                }
+                PreviewPacketSeek::Unavailable(_) => {}
+                PreviewPacketSeek::DirectCanceled => {
+                    return Ok(PreviewSeekToTarget::DirectCanceled(
+                        PreviewDecodeCancellationCheckpoint::Seek,
+                    ));
+                }
+                PreviewPacketSeek::IsolatedCanceled => {
+                    return Ok(PreviewSeekToTarget::IsolatedCanceled(
+                        PreviewDecodeCancellationCheckpoint::Seek,
+                    ));
                 }
             }
-        };
+            if should_cancel() {
+                return Ok(PreviewSeekToTarget::DirectCanceled(
+                    PreviewDecodeCancellationCheckpoint::Seek,
+                ));
+            }
+        }
+
+        // A bounded work budget limits packets submitted to the codec, not
+        // the distance a demux seek can travel. Even in approximate scrub,
+        // entering a dependent picture without its decode root is invalid.
+        if policy.seek_strategy == PreviewDecodeSeekStrategy::BoundedKeyframe
+            && allow_nearer_locator
+            && !self.field_processor.requires_temporal_preroll()
+        {
+            seek_anchor_pts = self.seek_index.nearest_keyframe(target_pts).filter(|anchor| {
+                // A sparse session index may contain only the origin. Let the
+                // demuxer discover a closer root rather than presenting the
+                // same distant picture for an entire unindexed recording.
+                self.seek_index.source == PreviewSeekIndexSource::ProbeBacked
+                    || pts_distance_to_frames(
+                        target_pts.abs_diff(*anchor).min(i64::MAX as u64) as i64,
+                        self.frame_duration_pts,
+                    ) <= policy.forward_decode_budget_frames
+            });
+        }
+        let seek_target_ts = seek_anchor_pts.unwrap_or(target_pts);
+        let min_ts = seek_anchor_pts.unwrap_or(i64::MIN);
+        let max_ts = seek_target_ts;
+        let seek_flags = ffmpeg::ffi::AVSEEK_FLAG_BACKWARD;
+        let mut used_anchor_pts = seek_anchor_pts;
 
         self.at_demux_origin = false;
         self.interrupt_state.set_checkpoint(PreviewDecodeCancellationCheckpoint::Seek);
@@ -2899,6 +2759,7 @@ impl PreviewDecodeSession {
                     Some(self.stream_index as u32),
                     &PreviewSeekIndexCache::default(),
                     config.as_ref(),
+                    None,
                     &self.interrupt_state,
                     should_cancel,
                 ) {
@@ -2929,17 +2790,7 @@ impl PreviewDecodeSession {
                 origin_restart_seek_error = Some(code);
             }
         }
-        self.interrupt_state
-            .set_execution_stage(PreviewDecodeExecutionStage::CodecFlush);
-        self.decoder.flush();
-        self.reached_eof = false;
-        self.last_pts = None;
-        self.duplicate_decoded_pts = None;
-        self.last_decoded_frame = None;
-        self.next_decoded_frame = None;
-        self.playback_decode_window.clear();
-        self.reverse_decode_window.clear();
-        self.field_processor.reset();
+        self.flush_decode_position();
         Ok(PreviewSeekToTarget::Complete(PreviewSeekResolution {
             used_index: used_anchor_pts.is_some(),
             anchor_pts: used_anchor_pts,
@@ -2948,9 +2799,68 @@ impl PreviewDecodeSession {
         }))
     }
 
-    fn decode_forward_until(
+    fn take_forward_candidates(
         &mut self,
         target_pts: i64,
+        policy: PreviewDecodeAccessPolicy,
+        playback_direction: PreviewPlaybackDirection,
+    ) -> Result<RetainedDecodedCandidateWindow> {
+        let mut candidates = RetainedDecodedCandidateWindow::new(target_pts);
+        let retained_windows = (playback_direction == PreviewPlaybackDirection::Reverse)
+            .then_some(&self.reverse_decode_window)
+            .into_iter()
+            .chain(
+                (policy.access_mode == PreviewDecodeAccessMode::PlaybackCursor)
+                    .then_some(&self.playback_decode_window),
+            );
+        // Compare borrowed metadata first, then retain only the two candidates
+        // that the window can use.
+        for retained in candidates
+            .retained_neighbors(retained_windows.flat_map(DecodedSurfaceWindow::values))
+            .into_iter()
+            .flatten()
+        {
+            candidates.seed(retained.try_clone(self.path.as_path())?);
+        }
+        for retained in [
+            self.last_decoded_frame.take(),
+            self.next_decoded_frame.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // When the cursor moves, its proven successor can lose its
+            // last reference. Exchange it for a duplicate of the new
+            // selection. Leave the two handoff pictures untouched.
+            if self.reached_eof
+                && policy.access_mode == PreviewDecodeAccessMode::PlaybackCursor
+                && playback_direction == PreviewPlaybackDirection::Forward
+                && self.hardware_decode_request == PreviewHardwareDecodeRequest::Auto
+                && self.hardware_device_context.is_none()
+                && !self.field_processor.requires_temporal_preroll()
+                && !candidates.would_retain(retained.extent.start_pts)
+                && retained.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                && self.playback_ring.confirmed_pixels(retained.extent).is_none()
+                && let Some(current) = candidates.before()
+                && current.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                && current.extent.covers(target_pts)
+            {
+                self.playback_decode_window.restore_older(
+                    retained.extent.start_pts,
+                    retained.reserved_bytes(),
+                    retained,
+                    |entry| entry.extent == current.extent,
+                );
+                continue;
+            }
+            candidates.seed(retained);
+        }
+        Ok(candidates)
+    }
+
+    fn decode_forward_until(
+        &mut self,
+        mut candidates: RetainedDecodedCandidateWindow,
         stream_target_pts: i64,
         policy: PreviewDecodeAccessPolicy,
         playback_direction: PreviewPlaybackDirection,
@@ -2960,41 +2870,40 @@ impl PreviewDecodeSession {
     ) -> Result<PreviewDecodeForwardResult> {
         let interrupt_state = Arc::clone(&self.interrupt_state);
         interrupt_state.set_checkpoint(PreviewDecodeCancellationCheckpoint::Codec);
-        let mut candidates = RetainedDecodedCandidateWindow::new(target_pts);
+        let target_pts = candidates.target_pts;
         candidates.duplicate_pts = self.duplicate_decoded_pts;
-        if playback_direction == PreviewPlaybackDirection::Reverse {
-            for retained in self.reverse_decode_window.values() {
-                candidates.seed(retained.try_clone(self.path.as_path())?);
-            }
-        }
-        if policy.access_mode == PreviewDecodeAccessMode::PlaybackCursor {
-            for retained in self.playback_decode_window.values() {
-                candidates.seed(retained.try_clone(self.path.as_path())?);
-            }
-        }
-        for retained in [
-            self.last_decoded_frame.take(),
-            self.next_decoded_frame.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            candidates.seed(retained);
-        }
         let mut frames_decoded: usize = 0;
         let mut video_packets_submitted: usize = seek_resolution.probe_work_units;
-        let mut awaiting_seek_root = seek_resolution.anchor_pts.is_some();
+        let mut awaiting_seek_root = seek_resolution.anchor_pts.is_some()
+            || (policy.access_mode == PreviewDecodeAccessMode::ScrubCursor
+                && !self.at_demux_origin
+                && self.last_pts.is_none());
         let mut non_reference_discard_until_pts = exact_seek_non_reference_discard_until_pts(
             policy,
             stream_target_pts,
             self.frame_duration_pts,
         );
-        self.decoder.skip_frame(
-            non_reference_discard_until_pts
-                .map_or(ffmpeg::codec::discard::Discard::Default, |_| {
-                    ffmpeg::codec::discard::Discard::NonReference
-                }),
-        );
+        if self.retains_still_predecessors(policy.access_mode)
+            && seek_resolution
+                .anchor_pts
+                .zip(non_reference_discard_until_pts)
+                .is_some_and(|(anchor, full_decode_start)| anchor >= full_decode_start)
+        {
+            // This seek begins inside the ordinary full-decode preroll.
+            // Keep its presentation prefix complete before saving intervals.
+            non_reference_discard_until_pts = None;
+            candidates.retain_still_predecessors = true;
+        }
+        let discard = if non_reference_discard_until_pts.is_some() {
+            ffmpeg::codec::discard::Discard::NonReference
+        } else {
+            // Scrub approximation is a presentation policy. Discarding non-key
+            // pictures can hold the first reordered output until the next GOP,
+            // even though the current root was valid. Decode its dependencies
+            // normally and stop on the first admissible observed candidate.
+            ffmpeg::codec::discard::Discard::Default
+        };
+        self.decoder.skip_frame(discard);
         let selection_scale = self.field_processor.selection_scale();
         let exact_select_distance_pts = self
             .field_processor
@@ -3006,31 +2915,8 @@ impl PreviewDecodeSession {
                     .saturating_mul(selection_scale)
                     .max(1),
             );
-        let max_select_distance_pts = if policy.keyframe_only {
-            self.seek_index
-                .adjacent_keyframe_radius(stream_target_pts)
-                .map(|radius| radius.saturating_mul(selection_scale))
-                .unwrap_or(exact_select_distance_pts)
-                .max(exact_select_distance_pts)
-        } else {
-            exact_select_distance_pts
-        };
-        let source_color = self.source_color;
-        let representation = self.representation;
-
-        let choose_and_convert = |hardware_decode_plan: &mut PreviewHardwareDecodePlan,
-                                  scaler: &mut Option<super::scaler::PreviewScaler>,
-                                  scaler_format_contract: &mut Option<(
-            ffmpeg::util::format::pixel::Pixel,
-            ffmpeg::util::format::pixel::Pixel,
-        )>,
-                                  scaler_color_contract: &mut Option<DecodedRgbaFrameContract>,
-                                  target_width: u32,
-                                  target_height: u32,
-                                  path: &Path,
-                                  before: Option<&RetainedDecodedCandidate>,
-                                  after: Option<&RetainedDecodedCandidate>,
-                                  allow_unconfirmed_terminal_duration: bool|
+        let choose_and_convert = |session: &mut Self,
+                                  candidates: &RetainedDecodedCandidateWindow|
          -> Result<
             Option<(
                 DecodedTemporalExtent,
@@ -3041,6 +2927,9 @@ impl PreviewDecodeSession {
             if should_cancel() {
                 return Ok(None);
             }
+            let path = session.path.as_path();
+            let before = candidates.before();
+            let after = candidates.after();
             let before_extent = before.map(|candidate| candidate.extent);
             let after_extent = after.map(|candidate| candidate.extent);
             if duration_only_selection_is_unconfirmed(
@@ -3048,7 +2937,6 @@ impl PreviewDecodeSession {
                 policy.access_mode,
                 before_extent,
                 after_extent,
-                allow_unconfirmed_terminal_duration,
             ) {
                 return Ok(None);
             }
@@ -3069,6 +2957,17 @@ impl PreviewDecodeSession {
                 reason: "temporal selector lost its retained decoded-frame candidate".to_owned(),
             })?;
 
+            let max_select_distance_pts =
+                if policy.access_mode == PreviewDecodeAccessMode::ScrubCursor {
+                    session
+                        .seek_index
+                        .adjacent_keyframe_radius(stream_target_pts)
+                        .map(|radius| radius.saturating_mul(selection_scale))
+                        .unwrap_or(exact_select_distance_pts)
+                        .max(exact_select_distance_pts)
+                } else {
+                    exact_select_distance_pts
+                };
             if !decoded_temporal_candidate_within_selection_distance(
                 selected_extent,
                 target_pts,
@@ -3084,19 +2983,29 @@ impl PreviewDecodeSession {
                 extent: selected_extent,
                 frame: RetainedDecodedFrame::retain(selected_frame, path)?,
             };
+            // A subframe can miss the ring until decoding proves its boundary.
+            // Only reuse pixels after exact selection, retaining the new cursor
+            // and accounting for all packets decoded to establish that proof.
+            if policy.use_playback_ring
+                && playback_direction == PreviewPlaybackDirection::Forward
+                && !session.hardware_decode_request.prefers_gpu_residency()
+                && let Some(frame) = session.playback_ring.confirmed_pixels(selected_extent)
+            {
+                return Ok(Some((selected_extent, frame, retained_selected_frame)));
+            }
             interrupt_state
                 .set_checkpoint(PreviewDecodeCancellationCheckpoint::FrameMaterialization);
             let frame = materialize_decoded_frame_with_session_output_lease(
                 selected_frame,
-                representation,
-                hardware_decode_plan,
-                scaler,
-                scaler_format_contract,
-                scaler_color_contract,
-                target_width,
-                target_height,
+                session.representation,
+                &mut session.hardware_decode_plan,
+                &mut session.scaler,
+                &mut session.scaler_format_contract,
+                &mut session.scaler_color_contract,
+                session.target_width,
+                session.target_height,
                 path,
-                source_color,
+                session.source_color,
                 session_output_lease.clone(),
             )?;
             Ok(Some((selected_extent, frame, retained_selected_frame)))
@@ -3111,19 +3020,14 @@ impl PreviewDecodeSession {
         if retained_selection_is_exact {
             self.duplicate_decoded_pts = candidates.duplicate_pts();
             candidates.validate_exact_ordering(self.path.as_path(), policy.access_mode)?;
-            let Some((selected_extent, frame, retained_selected_frame)) = choose_and_convert(
-                &mut self.hardware_decode_plan,
-                &mut self.scaler,
-                &mut self.scaler_format_contract,
-                &mut self.scaler_color_contract,
-                self.target_width,
-                self.target_height,
-                self.path.as_path(),
-                candidates.before(),
-                candidates.after(),
-                false,
-            )?
-            else {
+            // A retained surface can predate drain. Preserve the proven end
+            // at an exact start without changing which requests take this path.
+            candidates.confirm_terminal_duration(self.reached_eof, self.last_pts);
+            let selection = choose_and_convert(self, &candidates)?;
+            if should_cancel() {
+                return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
+            }
+            let Some((selected_extent, frame, retained_selected_frame)) = selection else {
                 return Err(MondrianError::DecodeFailed {
                     asset_id: self.path.display().to_string(),
                     reason:
@@ -3131,9 +3035,6 @@ impl PreviewDecodeSession {
                             .to_owned(),
                 });
             };
-            if should_cancel() {
-                return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
-            }
             return Ok(PreviewDecodeForwardResult::frame(
                 frame,
                 selected_extent,
@@ -3172,18 +3073,9 @@ impl PreviewDecodeSession {
         // publication is considered.
         self.duplicate_decoded_pts = candidates.duplicate_pts();
         candidates.validate_exact_ordering(self.path.as_path(), policy.access_mode)?;
-        if let Some((selected_extent, frame, retained_selected_frame)) = choose_and_convert(
-            &mut self.hardware_decode_plan,
-            &mut self.scaler,
-            &mut self.scaler_format_contract,
-            &mut self.scaler_color_contract,
-            self.target_width,
-            self.target_height,
-            self.path.as_path(),
-            candidates.before(),
-            candidates.after(),
-            false,
-        )? {
+        if let Some((selected_extent, frame, retained_selected_frame)) =
+            choose_and_convert(self, &candidates)?
+        {
             if should_cancel() {
                 return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
             }
@@ -3237,7 +3129,8 @@ impl PreviewDecodeSession {
             // after the target (HEVC CRA leading pictures need the prior GOP).
             // Every retreat is strictly earlier and spends the existing budget.
             let missing_key_root = awaiting_seek_root && !packet.is_key();
-            let root_presents_after_target = !policy.keyframe_only
+            let root_presents_after_target = policy.access_mode
+                != PreviewDecodeAccessMode::ScrubCursor
                 && frames_decoded == 0
                 && candidates.before().is_none()
                 && packet.is_key()
@@ -3246,10 +3139,11 @@ impl PreviewDecodeSession {
                 let earlier = seek_resolution
                     .anchor_pts
                     .and_then(|anchor| anchor.checked_sub(1))
+                    .or_else(|| seek_resolution.anchor_pts.is_none().then_some(stream_target_pts))
                     .and_then(|before| self.seek_index.keyframe_at_or_before(before));
                 if let Some(earlier) = earlier {
                     video_packets_submitted = video_packets_submitted.saturating_add(1);
-                    match self.seek_to_target(earlier, policy, should_cancel)? {
+                    match self.seek_to_target(earlier, policy, false, should_cancel)? {
                         PreviewSeekToTarget::Complete(resolution) => *seek_resolution = resolution,
                         PreviewSeekToTarget::DirectCanceled(_) => {
                             return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
@@ -3313,18 +3207,9 @@ impl PreviewDecodeSession {
 
             self.duplicate_decoded_pts = candidates.duplicate_pts();
             candidates.validate_exact_ordering(self.path.as_path(), policy.access_mode)?;
-            if let Some((selected_extent, frame, retained_selected_frame)) = choose_and_convert(
-                &mut self.hardware_decode_plan,
-                &mut self.scaler,
-                &mut self.scaler_format_contract,
-                &mut self.scaler_color_contract,
-                self.target_width,
-                self.target_height,
-                self.path.as_path(),
-                candidates.before(),
-                candidates.after(),
-                false,
-            )? {
+            if let Some((selected_extent, frame, retained_selected_frame)) =
+                choose_and_convert(self, &candidates)?
+            {
                 if should_cancel() {
                     return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
                 }
@@ -3360,11 +3245,26 @@ impl PreviewDecodeSession {
                 reason: e.to_string(),
             })?;
 
-            while let DecodedVideoReceive::Frame(decoded) = receive_decoded_video_frame(
-                &mut self.decoder,
-                &interrupt_state,
-                self.path.as_path(),
-            )? {
+            candidates.draining_software = self.hardware_decode_request
+                == PreviewHardwareDecodeRequest::Auto
+                && self.hardware_device_context.is_none()
+                && !self.field_processor.requires_temporal_preroll()
+                && policy.use_playback_ring;
+            loop {
+                let decoded = match receive_decoded_video_frame(
+                    &mut self.decoder,
+                    &interrupt_state,
+                    self.path.as_path(),
+                )? {
+                    DecodedVideoReceive::Frame(frame) => frame,
+                    DecodedVideoReceive::EndOfStream => break,
+                    DecodedVideoReceive::NeedInput => {
+                        return Err(MondrianError::DecodeFailed {
+                            asset_id: self.path.display().to_string(),
+                            reason: "preview decoder requested input after drain".to_owned(),
+                        });
+                    }
+                };
                 if should_cancel() {
                     return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
                 }
@@ -3394,18 +3294,10 @@ impl PreviewDecodeSession {
 
         self.duplicate_decoded_pts = candidates.duplicate_pts();
         candidates.validate_exact_ordering(self.path.as_path(), policy.access_mode)?;
-        if let Some((selected_extent, frame, retained_selected_frame)) = choose_and_convert(
-            &mut self.hardware_decode_plan,
-            &mut self.scaler,
-            &mut self.scaler_format_contract,
-            &mut self.scaler_color_contract,
-            self.target_width,
-            self.target_height,
-            self.path.as_path(),
-            candidates.before(),
-            candidates.after(),
-            true,
-        )? {
+        candidates.confirm_terminal_duration(self.reached_eof, self.last_pts);
+        if let Some((selected_extent, frame, retained_selected_frame)) =
+            choose_and_convert(self, &candidates)?
+        {
             if should_cancel() {
                 return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
             }
@@ -3447,13 +3339,23 @@ impl PreviewDecodeSession {
     }
 }
 
+pub(super) fn nearer_exact_seek_anchor(
+    packet: &ffmpeg::Packet,
+    known: i64,
+    target: i64,
+) -> Option<i64> {
+    let presentation = packet.pts()?;
+    let anchor = packet.dts().unwrap_or(presentation);
+    (packet.is_key() && presentation <= target && anchor > known && anchor <= target)
+        .then_some(anchor)
+}
+
 pub(super) fn exact_seek_non_reference_discard_until_pts(
     policy: PreviewDecodeAccessPolicy,
     target_pts: i64,
     frame_duration_pts: i64,
 ) -> Option<i64> {
     (policy.access_mode == PreviewDecodeAccessMode::RandomAccessStillFrame
-        && !policy.keyframe_only
         && policy.seek_strategy == PreviewDecodeSeekStrategy::KeyframeBefore)
         .then(|| {
             target_pts.saturating_sub(
@@ -3693,7 +3595,16 @@ fn decode_preview_frame_outcome_in_sessions(
                 retained_source,
             );
             *slot = match opened {
-                Ok(session) => Some(session),
+                Ok(mut session) => {
+                    if !still_image
+                        && access_mode == PreviewDecodeAccessMode::RandomAccessStillFrame
+                        && let Ok(mut retirement) = resources.session_retirement.try_lock()
+                        && let Some(tail) = retirement.take()
+                    {
+                        tail.offer_to(&mut session);
+                    }
+                    Some(session)
+                }
                 Err(PreviewPacketSourceOpenError::DirectCanceled) => {
                     let session_open_us = duration_us(open_started_at.elapsed());
                     return Ok(PreviewDecodeOutcome::Canceled(
@@ -4075,735 +3986,7 @@ fn packet_source_execution_family_matches(
 }
 
 #[cfg(test)]
-mod session_topology_tests {
-    use super::*;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires actual VideoToolbox and the sixty-frame Main10 motion/B fixture"]
-    fn direct_main10_session_preserves_seek_cancel_and_reopen_authority() {
-        let path = PathBuf::from(
-            std::env::var("MONDRIAN_HEVC_VT_TEST_MEDIA_PATH").expect("explicit Main10 fixture"),
-        );
-        assert_native_hevc_session_contract(
-            &path,
-            DecodedVideoSurfaceFormat::P010,
-            ColorSpace::Rec2100Pq,
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires actual VideoToolbox and six SDR/PQ/HLG HEVC 422/444 motion/B fixtures"]
-    fn direct_hevc_range_extensions_sessions_preserve_seek_cancel_and_reopen_authority() {
-        let fixtures = std::env::var_os("MONDRIAN_MACOS_HEVC_REXT_FIXTURES")
-            .expect("explicit SDR/PQ/HLG fixtures for 422, then 444");
-        let paths: Vec<_> = std::env::split_paths(&fixtures).collect();
-        assert_eq!(paths.len(), 6);
-        let colors = [
-            ColorSpace::Rec709,
-            ColorSpace::Rec2100Pq,
-            ColorSpace::Rec2100Hlg,
-        ];
-        for (index, path) in paths.iter().enumerate() {
-            let format = if index < 3 {
-                DecodedVideoSurfaceFormat::P210
-            } else {
-                DecodedVideoSurfaceFormat::P410
-            };
-            assert_native_hevc_session_contract(path, format, colors[index % 3]);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn assert_native_hevc_session_contract(
-        path: &Path,
-        expected_surface: DecodedVideoSurfaceFormat,
-        source_color: ColorSpace,
-    ) {
-        let mut context = PreviewDecodeSessionContext::new();
-        let request_for = |index| {
-            let mut request = PreviewDecodeRequest::new(
-                path,
-                SourceSampleTarget::covering(mondrian_core::TimelineTime::new(index, 30).unwrap()),
-                PreviewDecodeAccessMode::PlaybackCursor,
-                PreviewSourceColorContract::automatic(source_color, DecodedVideoRange::Limited),
-            )
-            .with_field_processing(PreviewSourceFieldProcessing::Progressive)
-            .with_fingerprint(MediaFileFingerprint::capture(path))
-            .with_hardware_decode_request(PreviewHardwareDecodeRequest::RequireGpuResident);
-            request.representation = PreviewDecodeRepresentation::NativeSurface;
-            request
-        };
-        for index in [0, 1, 17, 59, 2, 29, 0] {
-            let outcome = context.decode_cancellable(request_for(index), || false).unwrap();
-            let PreviewDecodeOutcome::NativeGpuFrame(frame) = outcome else {
-                panic!("ten-bit HEVC native demand must never fall back to CPU")
-            };
-            assert_eq!(
-                frame.diagnostics.path,
-                PreviewDecodePath::InProcessVideoToolboxNative
-            );
-            assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
-            assert_eq!(
-                frame.diagnostics.selected_pts,
-                frame.diagnostics.requested_pts
-            );
-            assert_eq!(frame.surface_format, expected_surface);
-            assert_eq!(frame.diagnostics.decoded_video_sampling.bit_depth, 10);
-            assert!(!frame.diagnostics.hardware_decode_cpu_transfer_observed);
-            assert!(!frame.diagnostics.cpu_resident);
-            assert!(frame.handle.cv_pixel_buffer().is_some());
-            drop(frame);
-            assert_eq!(context.resources.native_output_tracker().outstanding(), 0);
-        }
-        assert!(matches!(
-            context.decode_cancellable(request_for(3), || true).unwrap(),
-            PreviewDecodeOutcome::Canceled(_)
-        ));
-        let observer = context.execution_observer.clone();
-        let canceled = context
-            .decode_cancellable(request_for(5), move || {
-                observer.snapshot().stage == PreviewDecodeExecutionStage::FrameMaterialization
-            })
-            .unwrap();
-        assert!(matches!(canceled, PreviewDecodeOutcome::Canceled(_)));
-        assert!(context
-            .sessions
-            .playback
-            .iter()
-            .flatten()
-            .all(|session| session.last_pts.is_none()));
-        let PreviewDecodeOutcome::NativeGpuFrame(frame) =
-            context.decode_cancellable(request_for(5), || false).unwrap()
-        else {
-            panic!("ten-bit HEVC native retry")
-        };
-        assert!(frame.diagnostics.seek_performed);
-        assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
-        drop(frame);
-        context.clear();
-        let PreviewDecodeOutcome::NativeGpuFrame(frame) =
-            context.decode_cancellable(request_for(0), || false).unwrap()
-        else {
-            panic!("ten-bit HEVC native reopen")
-        };
-        assert_eq!(
-            frame.diagnostics.session_disposition,
-            PreviewDecodeSessionDisposition::Opened
-        );
-        drop(frame);
-        context.clear();
-        assert_eq!(context.resources.native_output_tracker().outstanding(), 0);
-        eprintln!("{expected_surface:?} HEVC production session: seven seeks, before/mid cancellation, retry, reopen, zero output residual");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires real VideoToolbox and an explicit sixteen-frame ProRes 4444 fixture"]
-    fn direct_prores_session_preserves_seek_cancel_and_reopen_authority() {
-        let path = PathBuf::from(
-            std::env::var("MONDRIAN_PRORES_VT_SESSION_MEDIA_PATH")
-                .expect("explicit sixteen-frame 30 fps fixture is required"),
-        );
-        ensure_ffmpeg_initialized(&path).unwrap();
-        let mut context = PreviewDecodeSessionContext::new();
-        let request_for = |index| {
-            let mut request = PreviewDecodeRequest::new(
-                &path,
-                SourceSampleTarget::covering(mondrian_core::TimelineTime::new(index, 30).unwrap()),
-                PreviewDecodeAccessMode::PlaybackCursor,
-                PreviewSourceColorContract::automatic(
-                    ColorSpace::Rec709,
-                    DecodedVideoRange::Limited,
-                ),
-            )
-            .with_field_processing(PreviewSourceFieldProcessing::Progressive)
-            .with_fingerprint(MediaFileFingerprint::capture(&path))
-            .with_hardware_decode_request(PreviewHardwareDecodeRequest::RequireGpuResident);
-            request.representation = PreviewDecodeRepresentation::NativeSurface;
-            request
-        };
-        let mut backward_seeks = 0;
-        let mut previous_index = 0;
-        let mut forward_reuses = 0;
-        for index in [0, 1, 15, 2, 0] {
-            let outcome = context.decode_cancellable(request_for(index), || false).unwrap();
-            let PreviewDecodeOutcome::NativeGpuFrame(frame) = outcome else {
-                panic!("native request must never return a CPU fallback");
-            };
-            assert_eq!(
-                frame.diagnostics.path,
-                PreviewDecodePath::InProcessVideoToolboxNative
-            );
-            assert_eq!(
-                frame.diagnostics.hw_accel_backend,
-                HwAccelBackend::VideoToolbox
-            );
-            assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
-            assert_eq!(
-                frame.diagnostics.selected_pts,
-                frame.diagnostics.requested_pts
-            );
-            assert_eq!(frame.surface_format, DecodedVideoSurfaceFormat::Yuva444sp16);
-            assert!(!frame.diagnostics.cpu_resident);
-            assert!(!frame.diagnostics.hardware_decode_cpu_transfer_observed);
-            assert!(frame.handle.cv_pixel_buffer().is_some());
-            eprintln!(
-                "native session frame={index} seek={} forward_reused={}",
-                frame.diagnostics.seek_performed, frame.diagnostics.forward_reused
-            );
-            if index < previous_index && frame.diagnostics.seek_performed {
-                backward_seeks += 1;
-            }
-            previous_index = index;
-            forward_reuses += usize::from(frame.diagnostics.forward_reused);
-            drop(frame);
-            assert_eq!(context.resources.native_output_tracker().outstanding(), 0);
-            if index == 15 {
-                // Selecting the final frame can finish before demux EOF.
-                // An out-of-extent request must actually drain to EOF and fail
-                // exact selection, without substituting the final picture.
-                let session = context.sessions.playback.iter_mut().flatten().next().unwrap();
-                let beyond_end = session.decode_at(
-                    SourceSampleTarget::covering(mondrian_core::TimelineTime::new(16, 30).unwrap()),
-                    PreviewDecodeAccessMode::PlaybackCursor,
-                    PreviewDecodeAdaptiveHints::default(),
-                    &|| false,
-                );
-                assert!(beyond_end.is_err());
-                assert!(session.reached_eof);
-            }
-        }
-        assert!(backward_seeks > 0, "must exercise a real backward seek");
-        assert!(forward_reuses > 0);
-        assert!(matches!(
-            context.decode_cancellable(request_for(3), || true).unwrap(),
-            PreviewDecodeOutcome::Canceled(_)
-        ));
-        let observer = context.execution_observer.clone();
-        let canceled = context
-            .decode_cancellable(request_for(5), move || {
-                observer.snapshot().stage == PreviewDecodeExecutionStage::FrameMaterialization
-            })
-            .unwrap();
-        assert!(matches!(canceled, PreviewDecodeOutcome::Canceled(_)));
-        assert!(context
-            .sessions
-            .playback
-            .iter()
-            .flatten()
-            .all(|session| session.last_pts.is_none()));
-        assert_eq!(context.resources.native_output_tracker().outstanding(), 0);
-        let outcome = context.decode_cancellable(request_for(5), || false).unwrap();
-        let PreviewDecodeOutcome::NativeGpuFrame(frame) = outcome else {
-            panic!("native retry")
-        };
-        assert!(frame.diagnostics.seek_performed);
-        assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
-        drop(frame);
-        context.clear();
-        assert_eq!(context.resources.native_output_tracker().outstanding(), 0);
-        let outcome = context.decode_cancellable(request_for(0), || false).unwrap();
-        let PreviewDecodeOutcome::NativeGpuFrame(frame) = outcome else {
-            panic!("native reopen")
-        };
-        assert_eq!(
-            frame.diagnostics.session_disposition,
-            PreviewDecodeSessionDisposition::Opened
-        );
-        assert_eq!(frame.diagnostics.hardware_decode_observed, Some(true));
-        drop(frame);
-        context.clear();
-        assert_eq!(context.resources.native_output_tracker().outstanding(), 0);
-    }
-
-    #[test]
-    fn prores_default_threading_outputs_each_packet_without_future_frames() {
-        let directory = tempfile::tempdir().expect("ProRes fixture directory");
-        let path = directory.path().join("intra.mov");
-        let output = crate::ffmpeg_command()
-            .expect("admit fixture encoder")
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-n",
-                "-filter_threads",
-                "1",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=s=128x64:r=30",
-                "-frames:v",
-                "2",
-                "-c:v",
-                "prores_ks",
-                "-profile:v",
-                "4",
-                "-pix_fmt",
-                "yuv444p10le",
-                "-threads",
-                "1",
-            ])
-            .arg(&path)
-            .output()
-            .expect("encode ProRes fixture");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        ensure_ffmpeg_initialized(&path).expect("initialize FFmpeg");
-        let mut input = ffmpeg::format::input(&path).expect("open fixture");
-        let parameters = input.stream(0).expect("video stream").parameters();
-        let kind = super::super::default_decoder_threading_kind(
-            ffmpeg::codec::Id::PRORES,
-            HwAccelBackend::None,
-        );
-        let mut decoder = preview_decode_context_from_parameters(
-            parameters.clone(),
-            ffmpeg::codec::threading::Config { kind: kind.to_ffmpeg(), count: 3 },
-            input.stream(0).expect("video stream").time_base(),
-            &path,
-        )
-        .expect("production context")
-        .decoder()
-        .video()
-        .expect("production decoder");
-        let mut reference = preview_decode_context_from_parameters(
-            parameters,
-            ffmpeg::codec::threading::Config {
-                kind: ffmpeg::codec::threading::Type::None,
-                count: 1,
-            },
-            input.stream(0).expect("video stream").time_base(),
-            &path,
-        )
-        .expect("reference context")
-        .decoder()
-        .video()
-        .expect("reference decoder");
-        for _ in 0..2 {
-            let mut packet = ffmpeg::Packet::empty();
-            packet.read(&mut input).expect("one complete intra picture");
-            decoder.send_packet(&packet).expect("submit production picture");
-            reference.send_packet(&packet).expect("submit reference picture");
-            let mut actual = ffmpeg::util::frame::video::Video::empty();
-            let mut expected = ffmpeg::util::frame::video::Video::empty();
-            decoder
-                .receive_frame(&mut actual)
-                .expect("an intra picture must not require future packets or EOF");
-            reference.receive_frame(&mut expected).expect("reference picture");
-            assert_eq!(actual.pts(), expected.pts());
-            assert_eq!(actual.format(), expected.format());
-            for plane in 0..3 {
-                for row in 0..64 {
-                    let a = row * actual.stride(plane);
-                    let e = row * expected.stride(plane);
-                    assert_eq!(
-                        &actual.data(plane)[a..a + 256],
-                        &expected.data(plane)[e..e + 256]
-                    );
-                }
-            }
-        }
-    }
-
-    fn empty_sessions() -> PreviewDecodeSessions {
-        PreviewDecodeSessions {
-            playback: Vec::new(),
-            interactive: Vec::new(),
-            cpu_still: None,
-            retired_sources: Vec::new(),
-        }
-    }
-
-    fn retained_candidate(start_pts: i64, duration_pts: i64) -> RetainedDecodedCandidate {
-        RetainedDecodedCandidate {
-            extent: DecodedTemporalExtent::from_duration(start_pts, duration_pts),
-            frame: RetainedDecodedFrame(ffmpeg::util::frame::video::Video::empty()),
-        }
-    }
-
-    #[test]
-    fn isolated_demux_termination_retires_instead_of_flushing_the_session() {
-        assert!(cancellation_requires_session_retirement(
-            PreviewDecodeCancellation::isolated_demux_termination(
-                PreviewDecodeCancellationCheckpoint::PacketRead,
-            )
-        ));
-        assert!(!cancellation_requires_session_retirement(
-            PreviewDecodeCancellation::cooperative(PreviewDecodeCancellationCheckpoint::Codec)
-        ));
-        assert!(!cancellation_requires_session_retirement(
-            PreviewDecodeCancellation::ffmpeg_interrupt(
-                PreviewDecodeCancellationCheckpoint::PacketRead,
-            )
-        ));
-    }
-
-    #[test]
-    fn gpu_scrub_and_exact_share_the_first_locality_slot() {
-        let mut sessions = empty_sessions();
-        let request = PreviewHardwareDecodeRequest::PreferGpuResident;
-
-        assert_eq!(
-            sessions.available_slot(PreviewDecodeAccessMode::ScrubCursor, request, 4, |_| false),
-            Some(PreviewDecodeSessionSlot::Interactive(0))
-        );
-        assert_eq!(
-            sessions.available_slot(
-                PreviewDecodeAccessMode::RandomAccessStillFrame,
-                request,
-                4,
-                |_| false,
-            ),
-            Some(PreviewDecodeSessionSlot::Interactive(0))
-        );
-    }
-
-    #[test]
-    fn interactive_reuses_matching_idle_session_before_replacing_another_source() {
-        const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/small/h264-bframes.mp4");
-        let root = tempfile::tempdir().expect("tempdir");
-        let first = root.path().join("first.mp4");
-        let second = root.path().join("second.mp4");
-        for path in [&first, &second] {
-            std::fs::write(path, FIXTURE).expect("write fixture");
-        }
-        let mut context = PreviewDecodeSessionContext::new();
-        let mut first_output = None;
-        for index in 0..3 {
-            let path = if index == 0 { &first } else { &second };
-            let request = PreviewDecodeRequest::new(
-                path,
-                SourceSampleTarget::covering(TimelineTime::new(index + 2, 25).expect("time")),
-                PreviewDecodeAccessMode::ScrubCursor,
-                PreviewSourceColorContract::automatic(
-                    ColorSpace::Rec709,
-                    DecodedVideoRange::Limited,
-                ),
-            )
-            .with_max_size(Some(64), Some(64));
-            let outcome = context.decode_cancellable(request, || false).expect("decode");
-            let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
-                panic!("software fixture must produce a frame");
-            };
-            if index == 2 {
-                assert_eq!(
-                    frame.diagnostics.session_disposition,
-                    PreviewDecodeSessionDisposition::Reused
-                );
-            }
-            drop(frame);
-            if index == 0 {
-                // Exercise the production output counter, without claiming a
-                // physical GPU lease: the first slot is occupied at B admission.
-                let session = context.sessions.interactive[0].as_ref().expect("first session");
-                first_output = Some(
-                    PreviewDecodeSessionOutputLease::acquire(
-                        context.resources.native_output_tracker(),
-                        &session.session_native_outputs,
-                    )
-                    .expect("output lease"),
-                );
-            } else if index == 1 {
-                assert_eq!(context.resident_session_count(), 2);
-                drop(first_output.take());
-            }
-        }
-        let matching_session = context.sessions.interactive[1].as_ref().expect("second session");
-        assert_eq!(matching_session.path, second);
-        let matching_output = PreviewDecodeSessionOutputLease::acquire(
-            context.resources.native_output_tracker(),
-            &matching_session.session_native_outputs,
-        )
-        .expect("matching output lease");
-        assert_eq!(
-            context.sessions.available_slot(
-                PreviewDecodeAccessMode::ScrubCursor,
-                PreviewHardwareDecodeRequest::Auto,
-                8,
-                |session| session.path == second,
-            ),
-            Some(PreviewDecodeSessionSlot::Interactive(0)),
-            "a contract match must not bypass an outstanding native output"
-        );
-        drop(matching_output);
-        context.clear();
-        assert!(context.native_outputs_released());
-    }
-
-    #[test]
-    fn scrub_reuses_released_matching_playback_session() {
-        const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/small/h264-bframes.mp4");
-        let root = tempfile::tempdir().expect("tempdir");
-        let path = root.path().join("playback-to-scrub.mp4");
-        std::fs::write(&path, FIXTURE).expect("write fixture");
-        let mut context = PreviewDecodeSessionContext::new();
-        let source_color =
-            PreviewSourceColorContract::automatic(ColorSpace::Rec709, DecodedVideoRange::Limited);
-
-        let playback = context
-            .decode_cancellable(
-                PreviewDecodeRequest::new(
-                    &path,
-                    SourceSampleTarget::covering(TimelineTime::new(2, 25).expect("time")),
-                    PreviewDecodeAccessMode::PlaybackCursor,
-                    source_color,
-                )
-                .with_max_size(Some(64), Some(64)),
-                || false,
-            )
-            .expect("playback decode");
-        drop(playback);
-        assert_eq!(context.resident_session_count(), 1);
-        let playback_session = context.sessions.playback[0].as_ref().expect("playback session");
-        let outstanding_playback = PreviewDecodeSessionOutputLease::acquire(
-            context.resources.native_output_tracker(),
-            &playback_session.session_native_outputs,
-        )
-        .expect("output lease");
-        assert_eq!(
-            context.sessions.available_slot(
-                PreviewDecodeAccessMode::ScrubCursor,
-                PreviewHardwareDecodeRequest::Auto,
-                8,
-                |session| session.path == path,
-            ),
-            None,
-            "an access-mode transition must wait for the matching decoder output"
-        );
-        drop(outstanding_playback);
-
-        let scrub = context
-            .decode_cancellable(
-                PreviewDecodeRequest::new(
-                    &path,
-                    SourceSampleTarget::covering(TimelineTime::new(4, 25).expect("time")),
-                    PreviewDecodeAccessMode::ScrubCursor,
-                    source_color,
-                )
-                .with_max_size(Some(64), Some(64)),
-                || false,
-            )
-            .expect("scrub decode");
-        let PreviewDecodeOutcome::FloatFrame(frame) = scrub else {
-            panic!("software fixture must produce a frame");
-        };
-        assert_eq!(
-            frame.diagnostics.session_disposition,
-            PreviewDecodeSessionDisposition::Reused
-        );
-        assert_eq!(
-            context.resident_session_count(),
-            1,
-            "an access-mode transition must not open a second matching decoder"
-        );
-        drop(frame);
-
-        let playback_again = context
-            .decode_cancellable(
-                PreviewDecodeRequest::new(
-                    &path,
-                    SourceSampleTarget::covering(TimelineTime::new(5, 25).expect("time")),
-                    PreviewDecodeAccessMode::PlaybackCursor,
-                    source_color,
-                )
-                .with_max_size(Some(64), Some(64)),
-                || false,
-            )
-            .expect("second playback decode");
-        let PreviewDecodeOutcome::FloatFrame(frame) = playback_again else {
-            panic!("software fixture must produce a frame");
-        };
-        assert_eq!(
-            frame.diagnostics.session_disposition,
-            PreviewDecodeSessionDisposition::Reused
-        );
-        assert_eq!(context.resident_session_count(), 1);
-    }
-
-    #[test]
-    fn interactive_slots_grow_to_the_resource_grant() {
-        assert_eq!(
-            select_interactive_session_slot([false, false].into_iter(), 2, 4),
-            Some(PreviewDecodeSessionSlot::Interactive(2))
-        );
-        assert_eq!(
-            select_interactive_session_slot([false, true].into_iter(), 2, 4),
-            Some(PreviewDecodeSessionSlot::Interactive(1))
-        );
-        assert_eq!(
-            select_interactive_session_slot([false; 4].into_iter(), 4, 4),
-            None
-        );
-    }
-
-    #[test]
-    fn cpu_exact_keeps_a_physically_separate_slot() {
-        let mut sessions = empty_sessions();
-        let cpu_slot = sessions
-            .available_slot(
-                PreviewDecodeAccessMode::RandomAccessStillFrame,
-                PreviewHardwareDecodeRequest::Auto,
-                4,
-                |_| false,
-            )
-            .expect("CPU still slot should be available");
-        assert_eq!(cpu_slot, PreviewDecodeSessionSlot::CpuStill);
-    }
-
-    #[test]
-    fn realtime_access_modes_keep_dedicated_bounded_slots() {
-        let mut sessions = empty_sessions();
-        assert_eq!(
-            sessions.available_playback_slot(4, |_| false),
-            Some(PreviewDecodeSessionSlot::Playback(0))
-        );
-        assert_eq!(
-            sessions.available_playback_slot(4, |_| false),
-            Some(PreviewDecodeSessionSlot::Playback(1))
-        );
-        assert_eq!(
-            sessions.available_slot(
-                PreviewDecodeAccessMode::ScrubCursor,
-                PreviewHardwareDecodeRequest::PreferGpuResident,
-                4,
-                |_| false,
-            ),
-            Some(PreviewDecodeSessionSlot::Interactive(0))
-        );
-    }
-
-    #[test]
-    fn family_resource_units_are_conservatively_partitioned_per_worker() {
-        let config = PreviewDecodeSessionResidencyConfig::from_family_resource_unit_budget(16, 2);
-        assert_eq!(config.max_interactive_sessions_per_worker(), 8);
-        assert_eq!(config.max_playback_sessions_per_worker(), 8);
-        let minimum = PreviewDecodeSessionResidencyConfig::from_family_resource_unit_budget(1, 2);
-        assert_eq!(minimum.max_interactive_sessions_per_worker(), 1);
-        assert_eq!(minimum.max_playback_sessions_per_worker(), 1);
-    }
-
-    #[test]
-    fn context_clear_retires_sessions_without_erasing_family_output_evidence() {
-        const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/small/h264-bframes.mp4");
-        let root = tempfile::tempdir().expect("tempdir");
-        let path = root.path().join("context-clear-output-evidence.mp4");
-        std::fs::write(&path, FIXTURE).expect("write synthetic H.264 fixture");
-        let resources = PreviewDecodeWorkerResources::default();
-        let mut context = PreviewDecodeSessionContext::with_worker_resources(resources.clone());
-        let request = PreviewDecodeRequest::new(
-            path.as_path(),
-            SourceSampleTarget::covering(TimelineTime::ZERO),
-            PreviewDecodeAccessMode::RandomAccessStillFrame,
-            PreviewSourceColorContract::automatic(ColorSpace::Rec709, DecodedVideoRange::Limited),
-        )
-        .with_max_size(Some(64), Some(64));
-        context
-            .decode_cancellable(request, || false)
-            .expect("fixture must create one decoder Session");
-        assert_eq!(context.resident_session_count(), 1);
-
-        let session_tracker = PreviewNativeOutputTracker::default();
-        let output = PreviewDecodeSessionOutputLease::acquire(
-            resources.native_output_tracker(),
-            &session_tracker,
-        )
-        .expect("logical native output evidence");
-        assert!(!context.native_outputs_released());
-
-        context.clear();
-        assert_eq!(context.resident_session_count(), 0);
-        assert!(!context.native_outputs_released());
-
-        drop(output);
-        assert!(context.native_outputs_released());
-    }
-
-    #[test]
-    fn packet_source_execution_family_tracks_worker_availability_only() {
-        assert!(!packet_source_execution_family_matches(false, true));
-        assert!(packet_source_execution_family_matches(true, true));
-        assert!(packet_source_execution_family_matches(false, false));
-        assert!(!packet_source_execution_family_matches(true, false));
-    }
-
-    #[test]
-    fn temporal_lookahead_is_retained_only_beyond_the_selected_frame() {
-        let selected = DecodedTemporalExtent::from_duration(100, 20);
-        let mut candidates = RetainedDecodedCandidateWindow::new(100);
-        candidates.seed(retained_candidate(100, 20));
-        candidates.seed(retained_candidate(120, 20));
-        let retained = candidates
-            .take_successor(selected)
-            .expect("decoded successor must survive the selection boundary");
-        assert_eq!(retained.extent.start_pts, 120);
-        assert!(candidates.after().is_none());
-
-        let mut selected_after = RetainedDecodedCandidateWindow::new(100);
-        selected_after.seed(retained_candidate(120, 20));
-        assert!(selected_after
-            .take_successor(DecodedTemporalExtent::from_duration(120, 20))
-            .is_none());
-    }
-
-    #[test]
-    fn candidate_window_keeps_extrema_under_non_monotonic_output() {
-        let mut candidates = RetainedDecodedCandidateWindow::new(110);
-        for candidate in [
-            retained_candidate(130, 1),
-            retained_candidate(80, 1),
-            retained_candidate(120, 1),
-            retained_candidate(100, 1),
-            retained_candidate(90, 1),
-            retained_candidate(140, 1),
-        ] {
-            candidates.insert(candidate, true);
-        }
-
-        assert_eq!(
-            candidates.before().map(|value| value.extent.start_pts),
-            Some(100)
-        );
-        assert_eq!(
-            candidates.after().map(|value| value.extent.start_pts),
-            Some(120)
-        );
-
-        let mut high_water = None;
-        for pts in [130, 80, 120, 100, 140] {
-            advance_decoded_pts_high_water(&mut high_water, pts);
-        }
-        assert_eq!(high_water, Some(140));
-    }
-
-    #[test]
-    fn duplicate_pts_keep_first_for_scrub_but_fail_exact_closed() {
-        let mut candidates = RetainedDecodedCandidateWindow::new(100);
-        candidates.insert(retained_candidate(100, 10), true);
-        candidates.insert(retained_candidate(100, 40), true);
-
-        assert_eq!(
-            candidates.before().map(|value| value.extent.duration_pts),
-            Some(Some(10))
-        );
-        assert!(candidates
-            .validate_exact_ordering(
-                Path::new("duplicate-pts.mov"),
-                PreviewDecodeAccessMode::RandomAccessStillFrame,
-            )
-            .is_err());
-        candidates
-            .validate_exact_ordering(
-                Path::new("duplicate-pts.mov"),
-                PreviewDecodeAccessMode::ScrubCursor,
-            )
-            .expect("scrub uses the deterministic first duplicate candidate");
-    }
-}
+mod session_topology_tests;
 
 #[cfg(test)]
 mod scrub_target_tests {
@@ -4816,6 +3999,23 @@ mod scrub_target_tests {
         let index = PreviewSeekIndex::from_probe_keyframes(vec![-41, 79]);
         assert_eq!(index.keyframe_at_or_before(7), Some(-41));
         assert_eq!(policy.decode_target_pts(7), 7);
+        assert_eq!(index.nearest_keyframe(7), Some(-41));
+    }
+
+    #[test]
+    fn scrub_seek_root_is_nearest_even_beyond_forward_work_budget() {
+        let index = PreviewSeekIndex::from_probe_keyframes(vec![0, 240, 480]);
+        let policy =
+            PreviewDecodeAccessPolicy::for_access_mode(PreviewDecodeAccessMode::ScrubCursor)
+                .apply_adaptive_hints(PreviewDecodeAdaptiveHints {
+                    scrub_class: PreviewScrubAdaptiveClass::SlowLatency,
+                    ..PreviewDecodeAdaptiveHints::default()
+                });
+        let distance = policy.forward_decode_budget_frames as i64 + 1;
+        assert_eq!(index.nearest_keyframe(distance), Some(0));
+        assert_eq!(index.nearest_keyframe(240 - distance), Some(240));
+        assert_eq!(index.nearest_keyframe(120), Some(0));
+        assert_eq!(PreviewSeekIndex::default().nearest_keyframe(7), None);
     }
 }
 

@@ -14,6 +14,7 @@ use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
 };
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     SetNamedPipeHandleState,
@@ -918,8 +919,17 @@ impl Job {
         Ok(())
     }
     pub(super) fn active(&self) -> Result<u32, LaunchError> {
-        use windows_sys::Win32::System::JobObjects::*;
+        Ok(self.accounting()?.ActiveProcesses)
+    }
+
+    pub(super) fn accounting(&self) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, LaunchError> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+        };
+        // SAFETY: this plain output structure accepts zero initialization.
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the Job handle stays live and the output type and size match
+        // JobObjectBasicAccountingInformation. No pointer escapes the query.
         if unsafe {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
@@ -932,7 +942,7 @@ impl Job {
         {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(accounting.ActiveProcesses)
+        Ok(accounting)
     }
     pub(super) fn terminate(&self) -> Result<(), LaunchError> {
         if unsafe {

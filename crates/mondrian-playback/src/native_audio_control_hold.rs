@@ -98,9 +98,7 @@ impl PlaybackEngine {
             candidate.state = TransportState::HoldingForNativeAudioControl;
             candidate.clock_master = None;
             candidate.audio_device_anchor = None;
-            candidate.position.frame =
-                timeline_frame_at_ns(hold.phase_ns, candidate.position.time_base)?
-                    .clamp(0, candidate.end_frame);
+            candidate.apply_frozen_phase(hold.phase_ns)?;
             candidate.reanchor_at_phase(now, hold.phase_ns);
             candidate.refresh_untimed_frame_demand()?;
             Ok(ticket)
@@ -149,9 +147,7 @@ impl PlaybackEngine {
             }
             hold.finalized = true;
             candidate.native_audio_control_hold = Some(hold);
-            candidate.position.frame =
-                timeline_frame_at_ns(hold.phase_ns, candidate.position.time_base)?
-                    .clamp(0, candidate.end_frame);
+            candidate.apply_frozen_phase(hold.phase_ns)?;
             candidate.reanchor_at_phase(now, hold.phase_ns);
             candidate.refresh_untimed_frame_demand()?;
             Ok(true)
@@ -209,7 +205,9 @@ impl PlaybackEngine {
         }
         let rate = AudioSampleRate::new(observation.sample_rate)
             .map_err(|_| PlaybackError::InvalidAudioSampleRate)?;
-        if observation.media_anchor.rate() != rate {
+        if observation.media_anchor.rate() != rate
+            || self.sample_loop().is_some_and(|range| range.start().rate() != rate)
+        {
             return Ok(None);
         }
         let Some(mut effective) = observation
@@ -233,16 +231,20 @@ impl PlaybackEngine {
             {
                 return Ok(None);
             }
-            let adjacent_uncertainty_frames = u64::from(previous.last_uncertainty_frames)
-                .checked_add(u64::from(observation.uncertainty_frames))
-                .ok_or(PlaybackError::TransportArithmeticOverflow)?;
-            let allowed = sample_frames_ns_ceil(adjacent_uncertainty_frames, rate)?;
+            let Some(bounds) = previous.comparison_bounds(
+                observation,
+                rate,
+                self.policy.max_audio_clock_uncertainty,
+            )?
+            else {
+                return Ok(None);
+            };
             let observed_elapsed =
                 observation.observed_at.checked_elapsed_since(previous.last_observed_at)?;
             let effective_delta = effective.saturating_sub(previous.last_effective_consumed_frames);
             let allowed_elapsed_ns = observed_elapsed
                 .as_nanos()
-                .checked_add(allowed)
+                .checked_add(bounds.advance_ns)
                 .ok_or(PlaybackError::TransportArithmeticOverflow)?;
             if sample_frames_exceed_duration_ns(effective_delta, rate, allowed_elapsed_ns)? {
                 return Ok(None);
@@ -252,7 +254,7 @@ impl PlaybackEngine {
                     previous.last_media_position_ns.max(floor)
                 });
             if phase < previous_phase {
-                if previous_phase.abs_diff(phase) > allowed {
+                if previous_phase.abs_diff(phase) > bounds.regression_ns {
                     return Ok(None);
                 }
                 let correction_frames = previous_phase
@@ -293,6 +295,7 @@ impl PlaybackEngine {
                 last_media_position_ns: measured_phase,
                 phase_floor_ns: (phase > measured_phase).then_some(phase),
                 last_uncertainty_frames: uncertainty_frames,
+                last_clock_offset_ns: observation.clock_offset_ns,
             },
         )))
     }
@@ -326,7 +329,10 @@ impl PlaybackEngine {
                 return Err(PlaybackError::InvalidNativeAudioControlHold);
             }
             candidate.apply_timeline_binding(binding);
+            let loop_binding = candidate.loop_binding;
             candidate.bump_epoch()?;
+            candidate.loop_binding = loop_binding;
+            candidate.apply_frozen_phase(hold.phase_ns)?;
             candidate.state = TransportState::Priming;
             candidate.clock_master = Some(ClockMaster::Synthetic);
             candidate.reset_runtime_policy()?;
@@ -334,6 +340,15 @@ impl PlaybackEngine {
             candidate.refresh_frame_demand_with_duration(now, candidate.policy.priming_limit)?;
             Ok(true)
         })
+    }
+
+    fn apply_frozen_phase(&mut self, phase_ns: i128) -> Result<(), PlaybackError> {
+        if self.loop_binding.is_some() {
+            return self.update_loop_position(phase_ns);
+        }
+        self.position.frame =
+            timeline_frame_at_ns(phase_ns, self.position.time_base)?.clamp(0, self.end_frame);
+        Ok(())
     }
 }
 
@@ -359,6 +374,7 @@ mod tests {
             grade: AudioClockObservationGrade::CallbackConsumptionEstimate,
             estimated_latency_frames: 480,
             uncertainty_frames: 240,
+            clock_offset_ns: None,
             underrun_frames: 0,
             state: AudioDeviceClockState::Running,
         };
@@ -379,6 +395,7 @@ mod tests {
                 last_media_position_ns: 40_000_000,
                 phase_floor_ns: Some(41_000_000),
                 last_uncertainty_frames: 240,
+                last_clock_offset_ns: None,
             }),
             finalized: false,
         };

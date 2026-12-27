@@ -27,8 +27,12 @@ pub struct TimelineCrossDissolveLayer<'a> {
 pub(super) fn composite_transition_input_f32(
     mut canvas: mondrian_effects::EffectFloatFrame,
     input: &TimelineTransitionInput<'_>,
-    runtime: TimelineEffectColorRuntime<'_>,
-    scratch: &mut TimelineCompositeScratch,
+    sampling: mondrian_core::ImageSampling,
+    working_color_space: WorkingColorSpace,
+    buffers: &mut FloatCompositeBuffers,
+    cpu: &TimelineCpuVisualExecutionLease,
+    graphs: &mut FloatGraphExecution<'_, '_>,
+    other_live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
@@ -36,36 +40,36 @@ pub(super) fn composite_transition_input_f32(
         TimelineTransitionInput::Transparent => {}
         TimelineTransitionInput::Media(layer) => {
             let frame = layer.frame.rgba_f32();
-            let effect_output;
             let input = working_float_view(frame);
-            let source = if layer.effect_graph.graph().is_identity() {
-                input
-            } else {
-                effect_output = with_clip_processor_inputs(
-                    layer.processor_input_plan.as_deref(),
-                    Some(layer.frame),
-                    runtime.working_color_space,
-                    inputs,
-                    control,
-                    |control| {
-                        apply_effect_graph_f32(
-                            &mut scratch.effect_execution,
-                            &mut scratch.color_execution,
-                            input,
-                            &layer.effect_graph,
-                            layer.frame_seed,
-                            layer.transform,
-                            runtime,
-                            control,
-                        )
-                    },
-                )?;
-                effect_output.view()
-            };
             let transform = layer
                 .effect_graph
                 .output_raster_bounds(input.extent())?
                 .project_affine(layer.transform);
+            let source = if layer.effect_graph.graph().is_identity() {
+                FloatLayerInput::View(input)
+            } else {
+                with_clip_processor_inputs(
+                    layer.processor_input_plan.as_ref(),
+                    Some(layer.frame),
+                    working_color_space,
+                    inputs,
+                    control,
+                    |control| {
+                        graphs.image_graph(
+                            input,
+                            &layer.effect_graph,
+                            layer.frame_seed,
+                            transform,
+                            mondrian_effects::EffectProcessorInputRegion::FullFrame,
+                            float_bytes([other_live_bytes, canvas.retained_bytes()])?,
+                            buffers.retained_bytes()?,
+                            control,
+                        )
+                    },
+                )?
+            };
+            let effect_bytes = source.retained_bytes();
+            let canvas_bytes = canvas.retained_bytes();
             canvas = alpha_blend_typed_float_layer(
                 canvas,
                 source,
@@ -73,7 +77,14 @@ pub(super) fn composite_transition_input_f32(
                 layer.blend_mode,
                 transform,
                 layer.frame_seed,
-                &mut scratch.cpu_visual_execution,
+                cpu,
+                graphs,
+                float_bytes([
+                    other_live_bytes,
+                    buffers.retained_bytes()?,
+                    canvas_bytes,
+                    effect_bytes,
+                ])?,
                 control,
             )?
             .0;
@@ -81,43 +92,53 @@ pub(super) fn composite_transition_input_f32(
         TimelineTransitionInput::SolidColor(layer) => {
             let extent = canvas.extent();
             let pixel = [layer.color.r, layer.color.g, layer.color.b, layer.color.a];
-            scratch.solid_fill_f32.resize(canvas.len(), pixel);
-            scratch.solid_fill_f32.fill(pixel);
+            let other = float_bytes([
+                other_live_bytes,
+                buffers.retained_bytes()?,
+                canvas.retained_bytes(),
+            ])? - float_pixel_bytes(buffers.solid_fill_f32.capacity())?;
+            fill_float_buffer(
+                &mut buffers.solid_fill_f32,
+                canvas.len(),
+                pixel,
+                other,
+                graphs,
+            )?;
             let input = mondrian_effects::EffectFloatFrameView::new(
                 extent,
                 scene_linear_float_format(ColorFrameAlpha::StraightCoverage),
-                runtime.sampling,
-                &scratch.solid_fill_f32,
+                sampling,
+                &buffers.solid_fill_f32,
             );
-            let effect_output;
-            let source = if layer.effect_graph.graph().is_identity() {
-                input
-            } else {
-                effect_output = with_clip_processor_inputs(
-                    layer.processor_input_plan.as_deref(),
-                    None,
-                    runtime.working_color_space,
-                    inputs,
-                    control,
-                    |control| {
-                        apply_effect_graph_f32(
-                            &mut scratch.effect_execution,
-                            &mut scratch.color_execution,
-                            input,
-                            &layer.effect_graph,
-                            layer.frame_seed,
-                            layer.transform,
-                            runtime,
-                            control,
-                        )
-                    },
-                )?;
-                effect_output.view()
-            };
             let transform = layer
                 .effect_graph
                 .output_raster_bounds(input.extent())?
                 .project_affine(layer.transform);
+            let source = if layer.effect_graph.graph().is_identity() {
+                FloatLayerInput::View(input)
+            } else {
+                with_clip_processor_inputs(
+                    layer.processor_input_plan.as_ref(),
+                    None,
+                    working_color_space,
+                    inputs,
+                    control,
+                    |control| {
+                        graphs.image_graph(
+                            input,
+                            &layer.effect_graph,
+                            layer.frame_seed,
+                            transform,
+                            mondrian_effects::EffectProcessorInputRegion::FullFrame,
+                            float_bytes([other_live_bytes, canvas.retained_bytes()])?,
+                            buffers.retained_bytes()?,
+                            control,
+                        )
+                    },
+                )?
+            };
+            let effect_bytes = source.retained_bytes();
+            let canvas_bytes = canvas.retained_bytes();
             canvas = alpha_blend_typed_float_layer(
                 canvas,
                 source,
@@ -125,7 +146,14 @@ pub(super) fn composite_transition_input_f32(
                 layer.blend_mode,
                 transform,
                 layer.frame_seed,
-                &mut scratch.cpu_visual_execution,
+                cpu,
+                graphs,
+                float_bytes([
+                    other_live_bytes,
+                    buffers.retained_bytes()?,
+                    canvas_bytes,
+                    effect_bytes,
+                ])?,
                 control,
             )?
             .0;

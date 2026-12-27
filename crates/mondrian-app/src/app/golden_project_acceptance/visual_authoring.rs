@@ -937,8 +937,8 @@ fn execute_visual_frame(state: &AppState, frame: i64) -> anyhow::Result<VisualEx
         "Preview and Export compiled different Clip effect graphs or kernel nodes"
     );
     ensure!(
-        preview_progress.to_bits() == export_transition.progress.to_bits(),
-        "Preview and Export evaluated different Cross Dissolve progress"
+        preview_progress.to_bits() == (export_transition.progress as f32).to_bits(),
+        "Preview and Export lowered different Float32 Cross Dissolve progress"
     );
     let mut scratch = TimelineCompositeScratch::default();
     let output = composite_resolved_preview(
@@ -1504,7 +1504,7 @@ pub(super) fn execute_visual_stage(
             .context("Bezier author channel is absent before Curve Editor edit")?
             .keyframe_at(end_time)
             .context("Bezier endpoint is absent before Curve Editor edit")?;
-        (property.address(), keyframe.id, keyframe.value)
+        (property.address(), keyframe.id, keyframe.value.clone())
     };
     let curve_author_time = {
         let clip = find_video_clip(
@@ -1519,6 +1519,7 @@ pub(super) fn execute_visual_stage(
         state,
         "curve-editor-move-bezier-font-size-end",
         clip_edit_numeric_curve_action(ClipEditNumericCurvePayload {
+            channel_index: 0,
             clip_id: title_clip_id,
             parameter: bezier_address,
             edit: ClipCurveEditPayload::Upsert {

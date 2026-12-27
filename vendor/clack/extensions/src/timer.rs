@@ -252,6 +252,12 @@ mod host {
     }
 
     impl PluginTimer {
+        /// Whether this instance provided the timer callback.
+        #[inline]
+        pub fn has_callback(&self, plugin: &PluginMainThreadHandle) -> bool {
+            plugin.use_extension(&self.0).on_timer.is_some()
+        }
+
         /// A callback that gets called every time a Timer registered by this plugin ticks.
         ///
         /// The callback is also given the unique [`TimerId`] of the timer that ticked and triggered

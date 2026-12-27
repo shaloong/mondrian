@@ -4,6 +4,7 @@ use super::clap_discovery::{
     parameter_error_with_capture, ClapParameterDescriptor, ParameterQueryCapture, MAX_INPUT_PORTS,
     MAX_OUTPUT_PORTS, MAX_PARAMETERS,
 };
+use super::clap_speaker_layout::PortLaneOrders;
 use super::ClapMainAudioInput;
 use crate::{
     AudioProcessorAuxiliaryInputContract, AudioProcessorAuxiliaryOutputContract,
@@ -12,6 +13,7 @@ use crate::{
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoBuffer, AudioPortType, PluginAudioPorts,
 };
+use clack_extensions::note_ports::PluginNotePorts;
 use clack_extensions::params::{ParamInfo, ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_host::prelude::{ClapId, PluginMainThreadHandle};
 use mondrian_core::AudioChannelLayout;
@@ -29,6 +31,7 @@ pub(super) struct ParameterRow<'a> {
     // It is neither a fallback value nor admission of an invalid observation.
     current_value: Option<f64>,
     automatable: bool,
+    per_note_modulation: bool,
     stepped: bool,
     enumeration: bool,
     read_only: bool,
@@ -43,6 +46,7 @@ impl<'a> ParameterRow<'a> {
             default_value: info.default_value,
             current_value: None,
             automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
+            per_note_modulation: info.flags.contains(ParamInfoFlags::IS_MODULATABLE_PER_NOTE_ID),
             stepped: info.flags.contains(ParamInfoFlags::IS_STEPPED),
             enumeration: info.flags.contains(ParamInfoFlags::IS_ENUM),
             read_only: info.flags.contains(ParamInfoFlags::IS_READONLY),
@@ -58,6 +62,7 @@ impl<'a> ParameterRow<'a> {
             default_value: value.default_value,
             current_value: Some(value.current_value),
             automatable: value.automatable,
+            per_note_modulation: value.per_note_modulation,
             stepped: value.stepped,
             enumeration: value.enumeration,
             read_only: value.read_only,
@@ -228,6 +233,7 @@ pub(super) fn same_parameter_structure(a: ParameterRow<'_>, e: ParameterRow<'_>)
         && a.max_value == e.max_value
         && a.default_value == e.default_value
         && a.automatable == e.automatable
+        && a.per_note_modulation == e.per_note_modulation
         && a.stepped == e.stepped
         && a.enumeration == e.enumeration
         && a.read_only == e.read_only
@@ -315,28 +321,58 @@ pub(super) fn revalidate_parameter_structure(
 }
 
 /// Borrowed ABI traversal shared by discovery's owned collector and retained
-/// revalidation. The plugin must be inactive. Invalid native rows fail in the
-/// original order; the visitor cannot shortcut a valid shape mismatch.
+/// revalidation. Call while inactive, or on the installed control owner after
+/// a NAMES notice with complete geometry revalidation. Invalid native rows
+/// fail in their original order.
 pub(super) fn scan_audio_ports(
     handle: &PluginMainThreadHandle<'_>,
     layout: AudioChannelLayout,
+    allow_main_input_conversion: bool,
     scratch: &mut MetadataScanScratch,
     mut visit: impl FnMut(bool, u32, &AudioPortInfo<'_>, AudioChannelLayout),
-) -> Result<(ClapMainAudioInput, u32, usize, usize), AudioProcessorHostError> {
-    let expected_type = match layout {
-        AudioChannelLayout::Mono => AudioPortType::MONO,
-        AudioChannelLayout::Stereo => AudioPortType::STEREO,
-        _ => return Err(invalid("CLAP audio port layout is unsupported")),
+) -> Result<
+    (
+        ClapMainAudioInput,
+        Option<u32>,
+        usize,
+        usize,
+        PortLaneOrders,
+    ),
+    AudioProcessorHostError,
+> {
+    use super::clap_speaker_layout::{layout_port_type, read_surround_order};
+    let has_note_extension = || handle.get_extension::<PluginNotePorts>().is_some();
+    let empty_geometry = (
+        ClapMainAudioInput::Absent,
+        None,
+        0,
+        0,
+        PortLaneOrders::default(),
+    );
+    let Some(ports) = handle.get_extension::<PluginAudioPorts>() else {
+        return if has_note_extension() {
+            Ok(empty_geometry)
+        } else {
+            Err(invalid("CLAP plugin exposes neither audio nor Note ports"))
+        };
     };
-    let ports = handle
-        .get_extension::<PluginAudioPorts>()
-        .ok_or_else(|| invalid("CLAP plugin does not expose audio ports"))?;
     let mut main_input = ClapMainAudioInput::Absent;
     let mut main_output = None;
     let mut auxiliary_inputs = 0;
     let mut auxiliary_outputs = 0;
+    let mut orders = PortLaneOrders::default();
     for is_input in [true, false] {
-        let count = ports.count(handle, is_input);
+        let count = ports
+            .count_raw(handle, is_input)
+            .ok_or_else(|| invalid("CLAP audio port count function is missing"))?;
+        if !is_input
+            && count == 0
+            && main_input == ClapMainAudioInput::Absent
+            && auxiliary_inputs == 0
+            && has_note_extension()
+        {
+            return Ok(empty_geometry);
+        }
         if (is_input && count > MAX_INPUT_PORTS)
             || (!is_input && !(1..=MAX_OUTPUT_PORTS).contains(&count))
         {
@@ -344,25 +380,46 @@ pub(super) fn scan_audio_ports(
                 "CLAP requires bounded inputs and one Main with at most 31 auxiliary outputs",
             ));
         }
+        if count == 0 {
+            continue;
+        }
+        let expected_type = layout_port_type(layout)
+            .ok_or_else(|| invalid("CLAP audio port layout is unsupported"))?;
         scratch.reset();
         for index in 0..count {
             let mut buffer = AudioPortInfoBuffer::new();
             let port = ports
                 .get(handle, index, is_input, &mut buffer)
                 .ok_or_else(|| invalid("CLAP audio port metadata is unavailable"))?;
-            // This is the host-facing lane contract, not a claim that an arbitrary
-            // CLAP port declared speaker positions. A null/empty type accepts an
-            // ordinal identity mapping: Main/outputs keep the requested render
-            // layout; auxiliary one/two-lane audio maps to host Mono/Stereo.
-            // Named types must match exactly, including their native width.
-            // Custom types and other widths need a separate explicit mapping.
-            let auxiliary_input = is_input && !port.flags.contains(AudioPortFlags::IS_MAIN);
-            let (port_layout, port_type) = if auxiliary_input
+            let is_auxiliary = !port.flags.contains(AudioPortFlags::IS_MAIN);
+            let surround = port.port_type == Some(AudioPortType::SURROUND);
+            // Mono/stereo allow the existing one/two-lane convention.
+            // Every typed surround port must supply a complete speaker map.
+            let converted_input = (allow_main_input_conversion && is_input && !is_auxiliary)
+                .then(|| {
+                    super::clap_audio_config::named_mono_or_stereo(
+                        port.port_type,
+                        port.channel_count,
+                    )
+                })
+                .flatten()
+                .filter(|&input| {
+                    matches!(
+                        ClapMainAudioInput::from_layout(layout, input),
+                        Some(ClapMainAudioInput::Converted(_))
+                    )
+                });
+            let (port_layout, port_type) = if let Some(input) = converted_input {
+                (
+                    input,
+                    layout_port_type(input).expect("named mono or stereo"),
+                )
+            } else if is_auxiliary
                 && (port.port_type == Some(AudioPortType::MONO)
                     || (port.port_type.is_none() && port.channel_count == 1))
             {
                 (AudioChannelLayout::Mono, AudioPortType::MONO)
-            } else if auxiliary_input
+            } else if is_auxiliary
                 && (port.port_type == Some(AudioPortType::STEREO)
                     || (port.port_type.is_none() && port.channel_count == 2))
             {
@@ -370,15 +427,20 @@ pub(super) fn scan_audio_ports(
             } else {
                 (layout, expected_type)
             };
+            let accepts_type = match port.port_type {
+                None => port_type != AudioPortType::SURROUND && port_layout.channel_count() <= 2,
+                Some(named) => named == port_type || surround,
+            };
             let refusal = if !scratch.insert_id(port.id.get()) {
                 Some("duplicate_id")
             } else if (port.flags.contains(AudioPortFlags::IS_MAIN) && index != 0)
                 || (!is_input && index == 0 && !port.flags.contains(AudioPortFlags::IS_MAIN))
             {
                 Some("main_role")
-            } else if port.port_type.is_some() && port.port_type != Some(port_type) {
+            } else if !accepts_type {
                 Some("port_type")
-            } else if usize::try_from(port.channel_count).ok() != Some(port_layout.channel_count())
+            } else if !(is_auxiliary && surround)
+                && usize::try_from(port.channel_count).ok() != Some(port_layout.channel_count())
             {
                 Some("channel_count")
             } else {
@@ -392,14 +454,34 @@ pub(super) fn scan_audio_ports(
                     count,
                     &port,
                     port_layout.channel_count(),
+                    port_type,
                 ));
             }
+            let port_layout = if surround {
+                let (declared, order) =
+                    read_surround_order(handle, is_input, index, port.channel_count as usize)
+                        .ok_or_else(|| invalid("CLAP surround port map is missing or invalid"))?;
+                if !is_auxiliary && declared != layout {
+                    return Err(invalid(
+                        "CLAP Main surround speaker positions differ from the render layout",
+                    ));
+                }
+                if is_input {
+                    orders.inputs[index as usize] = Some(order);
+                } else {
+                    orders.outputs[index as usize] = Some(order);
+                }
+                declared
+            } else {
+                port_layout
+            };
             if !is_input && index == 0 {
                 main_output = Some(port.id.get());
             } else if !is_input {
                 auxiliary_outputs += 1;
             } else if port.flags.contains(AudioPortFlags::IS_MAIN) {
-                main_input = ClapMainAudioInput::Present;
+                main_input = ClapMainAudioInput::from_layout(layout, port_layout)
+                    .ok_or_else(|| invalid("CLAP Main input has no admitted conversion"))?;
             } else {
                 auxiliary_inputs += 1;
             }
@@ -412,15 +494,16 @@ pub(super) fn scan_audio_ports(
     main_input.validate_auxiliary_count(auxiliary_inputs)?;
     Ok((
         main_input,
-        main_output.ok_or_else(|| invalid("CLAP Main output is missing"))?,
+        Some(main_output.ok_or_else(|| invalid("CLAP Main output is missing"))?),
         auxiliary_inputs,
         auxiliary_outputs,
+        orders,
     ))
 }
 
 // Equivalent to the original format!("{prefix}{id}") equality: no signs,
 // whitespace or leading zeros, and no reserved native identity.
-fn canonical_port_key(key: &str, prefix: &str, id: u32) -> bool {
+pub(super) fn canonical_port_key(key: &str, prefix: &str, id: u32) -> bool {
     if id == u32::MAX {
         return false;
     }
@@ -442,11 +525,11 @@ pub(super) fn revalidate_audio_ports(
     layout: AudioChannelLayout,
     main_input: ClapMainAudioInput,
     inputs: &AudioProcessorAuxiliaryInputContract,
-    main_output: u32,
+    main_output: Option<u32>,
     outputs: &AudioProcessorAuxiliaryOutputContract,
     scratch: &mut MetadataScanScratch,
 ) -> Result<bool, AudioProcessorHostError> {
-    let (inputs_match, main_and_outputs_match) = inspect_audio_port_configuration(
+    let matches = inspect_audio_port_configuration(
         handle,
         layout,
         main_input,
@@ -454,39 +537,50 @@ pub(super) fn revalidate_audio_ports(
         main_output,
         outputs,
         scratch,
-        |_| {},
+        |_, _, _| {},
     )?;
-    Ok(inputs_match && main_and_outputs_match)
+    Ok(matches.main && matches.auxiliary_inputs && matches.auxiliary_outputs)
 }
 
-/// One inactive traversal. An input-only proposal cannot relax Main/output
-/// compatibility. Both paths retain the original bounded native validation.
+pub(super) struct AudioPortConfigurationMatch {
+    pub(super) main: bool,
+    pub(super) auxiliary_inputs: bool,
+    pub(super) auxiliary_outputs: bool,
+    pub(super) lane_orders: PortLaneOrders,
+}
+
+/// Compare against the installed geometry in one inactive traversal. Each
+/// auxiliary direction keeps its own ordered port identities and layouts.
+/// A prospective geometry change does not relax the Main port contract.
 pub(super) fn inspect_audio_port_configuration(
     handle: &PluginMainThreadHandle<'_>,
     layout: AudioChannelLayout,
     main_input: ClapMainAudioInput,
     inputs: &AudioProcessorAuxiliaryInputContract,
-    main_output: u32,
+    main_output: Option<u32>,
     outputs: &AudioProcessorAuxiliaryOutputContract,
     scratch: &mut MetadataScanScratch,
-    mut visit_input: impl FnMut(super::ClapAudioInputPort),
-) -> Result<(bool, bool), AudioProcessorHostError> {
+    mut visit: impl FnMut(bool, super::NativeAudioPort, &[u8]),
+) -> Result<AudioPortConfigurationMatch, AudioProcessorHostError> {
     let mut input_index = 0;
     let mut output_index = 0;
     let mut inputs_match = true;
     let mut outputs_match = true;
-    let (actual_input, actual_output, input_count, output_count) = scan_audio_ports(
+    let (actual_input, actual_output, input_count, output_count, lane_orders) = scan_audio_ports(
         handle,
         layout,
+        matches!(main_input, ClapMainAudioInput::Converted(_)),
         scratch,
         |is_input, index, port, port_layout| {
-            if is_input {
-                visit_input(super::ClapAudioInputPort {
+            visit(
+                is_input,
+                super::NativeAudioPort {
                     native_id: port.id.get(),
                     channel_layout: port_layout,
                     is_main: port.flags.contains(AudioPortFlags::IS_MAIN),
-                });
-            }
+                },
+                port.name,
+            );
             if is_input && !port.flags.contains(AudioPortFlags::IS_MAIN) {
                 inputs_match &= inputs.buses.get(input_index).is_some_and(|bus| {
                     bus.channel_layout == port_layout
@@ -495,18 +589,17 @@ pub(super) fn inspect_audio_port_configuration(
                 input_index += 1;
             } else if !is_input && index != 0 {
                 outputs_match &= outputs.buses.get(output_index).is_some_and(|bus| {
-                    bus.channel_layout == layout
+                    bus.channel_layout == port_layout
                         && canonical_port_key(&bus.bus_key, "clap.audio-output.", port.id.get())
                 });
                 output_index += 1;
             }
         },
     )?;
-    Ok((
-        inputs_match && input_count == inputs.buses.len(),
-        outputs_match
-            && actual_input == main_input
-            && actual_output == main_output
-            && output_count == outputs.buses.len(),
-    ))
+    Ok(AudioPortConfigurationMatch {
+        main: actual_input == main_input && actual_output == main_output,
+        auxiliary_inputs: inputs_match && input_count == inputs.buses.len(),
+        auxiliary_outputs: outputs_match && output_count == outputs.buses.len(),
+        lane_orders,
+    })
 }

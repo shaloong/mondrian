@@ -92,7 +92,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 ))
             })?;
         let available =
-            export_picture_source_extent(&asset.kind, stream.duration, stream.total_frames)
+            export_picture_source_extent(&asset.kind, stream.duration, stream.exact_duration)
                 .ok_or_else(|| {
                     blocked(format!(
                         "grain source Asset {} has no proven extent",

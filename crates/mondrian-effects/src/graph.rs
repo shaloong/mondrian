@@ -1,10 +1,11 @@
 use crate::{
-    EffectCachePolicy, EffectColorDomain, EffectColorDomainContract, EffectDeterminism,
-    EffectExecutionContract, EffectExecutionContractViolation, EffectExecutionDemand,
-    EffectExecutionDemandError, EffectExecutionEnvelope, EffectExecutionEnvironment,
-    EffectExecutionModes, EffectFrameExtent, EffectGraphTopology, EffectLinearStagePlacement,
-    EffectLinearStagePlacementError, EffectPixelRoi, EffectRenderOp, EffectRenderPlan,
-    EffectResourceLifetime, EffectRoiPropagation, EffectStateModel, EffectTemporalInputExtent,
+    CustomEffectProcessorBinding, EffectCachePolicy, EffectColorDomain, EffectColorDomainContract,
+    EffectDeterminism, EffectExecutionContract, EffectExecutionContractViolation,
+    EffectExecutionDemand, EffectExecutionDemandError, EffectExecutionEnvelope,
+    EffectExecutionEnvironment, EffectExecutionModes, EffectFrameExtent, EffectGraphTopology,
+    EffectLinearStagePlacement, EffectLinearStagePlacementError, EffectPixelRoi,
+    EffectProcessingBackend, EffectRenderOp, EffectRenderPlan, EffectResourceLifetime,
+    EffectRoiPropagation, EffectStateModel, EffectTemporalInputExtent, EffectWorkingPrecision,
 };
 use mondrian_core::{mask_data::MaskComponent, types::BlendMode, MaskId, TimelineTime};
 use serde::{Deserialize, Serialize};
@@ -350,7 +351,8 @@ impl From<crate::mask::MaskOp> for MaskCombineMode {
 #[derive(Debug, Clone)]
 pub enum EffectGraphNodeKind {
     Source,
-    /// Zero-input image producer; its format and domain describe output staging.
+    /// Image producer without an eager graph input. Named images belong to
+    /// the original invocation's source service, not a dummy entering image.
     CustomSource {
         op: EffectRenderOp,
         domain_contract: EffectColorDomainContract,
@@ -831,7 +833,9 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
                 .saturating_add(key.capacity())
                 .saturating_add(params_bytes)
                 .saturating_add(cache_key.as_ref().map_or(0, String::capacity))
-                .saturating_add(processor.as_ref().map_or(0, |_| 512))
+                .saturating_add(processor.as_ref().map_or(0, |binding| {
+                    512_usize.saturating_add(binding.binary_parameters_retained_bytes())
+                }))
         }
         _ => std::mem::size_of::<EffectRenderOp>(),
     }
@@ -939,6 +943,8 @@ pub struct CompiledEffectStageBinding {
     auxiliary_preview_fallback: Option<crate::AuxiliaryPreviewFallback>,
     native_fill_matte: bool,
     primary_history_is_explicit: bool,
+    pub(crate) sequential_sample:
+        Option<Arc<(crate::EffectFrameContext, mondrian_core::TimelineTime)>>,
 }
 
 /// Authored position of a stage in the program that compiled it. A shared grade
@@ -992,6 +998,7 @@ impl CompiledEffectStageBinding {
             auxiliary_preview_fallback: None,
             native_fill_matte: false,
             primary_history_is_explicit: false,
+            sequential_sample: None,
         }
     }
 
@@ -1056,6 +1063,10 @@ impl CompiledEffectStageBinding {
         self.origin
     }
 
+    pub(crate) fn sealed_origin(&self) -> Option<(EffectStageOrigin, &Arc<()>)> {
+        Some((self.origin?, self.origin_proof.as_ref()?))
+    }
+
     pub(crate) fn seal_origin(&mut self, proof: &Arc<()>) {
         self.origin_proof = self.origin.map(|_| Arc::clone(proof));
     }
@@ -1071,8 +1082,7 @@ impl CompiledEffectStageBinding {
             && matches!((&self.origin_proof, &other.origin_proof), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
     }
 
-    /// Conservative controlled immutable metadata. Origin is inline; the one
-    /// shared program proof is charged even when shared. Not allocator/RSS.
+    /// Conservative controlled immutable metadata, including shared backing.
     pub(crate) fn heap_bytes_estimate(&self) -> usize {
         self.emitted_nodes
             .len()
@@ -1098,11 +1108,9 @@ impl CompiledEffectStageBinding {
             } else {
                 0
             })
-            .saturating_add(
-                self.auxiliary_preview_fallback
-                    .as_ref()
-                    .map_or(0, |fallback| fallback.heap_bytes_estimate()),
-            )
+            .saturating_add(self.sequential_sample.as_deref().map_or(0, |sample| {
+                std::mem::size_of_val(sample) + 2 * std::mem::size_of::<usize>()
+            }))
     }
 
     /// Definition-stage index in [`EffectExecutionEnvelope::stages`].
@@ -1163,6 +1171,55 @@ pub struct CompiledEffectGraph {
 }
 
 impl CompiledEffectGraph {
+    /// Test execution on independent CPU owners using the reachable IR.
+    /// Planned temporal inputs are allowed. Their graphs and resources are
+    /// admitted separately by the visual closure that resolves them.
+    pub fn permits_independent_cpu_owners(&self) -> bool {
+        !self.execution_envelope.requires_continuity_session()
+            && self
+                .execution_envelope
+                .admit_execution_mode(
+                    EffectProcessingBackend::Cpu,
+                    EffectWorkingPrecision::Float32,
+                )
+                .is_ok()
+            && self.schedule.ordered_nodes.iter().all(|id| {
+                self.graph.node(*id).is_some_and(|node| match &node.kind {
+                    EffectGraphNodeKind::CustomSource {
+                        op: EffectRenderOp::Custom { processor, .. },
+                        ..
+                    }
+                    | EffectGraphNodeKind::UnaryEffect {
+                        op: EffectRenderOp::Custom { processor, .. },
+                        ..
+                    }
+                    | EffectGraphNodeKind::DomainEffect {
+                        op: EffectRenderOp::Custom { processor, .. },
+                        ..
+                    } => processor
+                        .as_ref()
+                        .is_some_and(CustomEffectProcessorBinding::permits_independent_cpu_owners),
+                    _ => true,
+                })
+            })
+    }
+
+    /// Whether a reachable provider has an independently sized image output.
+    /// A viewport consumer must use the complete-image action for this graph;
+    /// this is not a GPU or temporal execution capability claim.
+    pub fn has_image_output_processors(&self) -> bool {
+        self.schedule.ordered_nodes.iter().any(|id| {
+            matches!(self.graph.node(*id).map(|node| &node.kind),
+                Some(EffectGraphNodeKind::CustomSource {
+                    op: EffectRenderOp::Custom { processor: Some(binding), .. }, ..
+                } | EffectGraphNodeKind::UnaryEffect {
+                    op: EffectRenderOp::Custom { processor: Some(binding), .. }, ..
+                } | EffectGraphNodeKind::DomainEffect {
+                    op: EffectRenderOp::Custom { processor: Some(binding), .. }, ..
+                }) if binding.supports_image_output())
+        })
+    }
+
     /// Immutable render graph owned by this compiled IR.
     pub const fn graph(&self) -> &EffectRenderGraph {
         &self.graph
@@ -1401,22 +1458,38 @@ impl CompiledEffectGraph {
         Arc::new(compiled)
     }
 
-    /// Whether a reachable, sealed direct-input processor requests a host source
-    /// service. Legacy current-frame callbacks do not acquire hidden dependencies.
+    /// Whether this frozen output can observe the original entering image.
+    /// Inspect the reachable IR, not individual provider roles. This says
+    /// nothing about temporal availability or native prefix Source services.
+    pub fn requires_source_image(&self) -> bool {
+        self.schedule.ordered_nodes.iter().any(|id| {
+            self.graph
+                .node(*id)
+                .is_some_and(|node| matches!(node.kind, EffectGraphNodeKind::Source))
+        })
+    }
+
+    /// Whether a reachable direct-input or compiler-bound named processor needs
+    /// the original host source service. Declaration metadata alone grants none.
     pub fn requires_processor_input_service(&self) -> bool {
         self.schedule.ordered_nodes.iter().any(|node| {
-            self.processor_input_stage(*node).is_some()
-                && self.graph.node(*node).is_some_and(|node| match &node.kind {
-                    EffectGraphNodeKind::UnaryEffect {
-                        op: EffectRenderOp::Custom { processor: Some(binding), .. },
-                        ..
-                    }
-                    | EffectGraphNodeKind::DomainEffect {
-                        op: EffectRenderOp::Custom { processor: Some(binding), .. },
-                        ..
-                    } => binding.requires_input_service(),
-                    _ => false,
-                })
+            self.graph.node(*node).is_some_and(|graph_node| match &graph_node.kind {
+                EffectGraphNodeKind::CustomSource {
+                    op: EffectRenderOp::Custom { processor: Some(binding), .. },
+                    ..
+                } => binding.checked_named_inputs().is_some(),
+                EffectGraphNodeKind::UnaryEffect {
+                    op: EffectRenderOp::Custom { processor: Some(binding), .. },
+                    ..
+                }
+                | EffectGraphNodeKind::DomainEffect {
+                    op: EffectRenderOp::Custom { processor: Some(binding), .. },
+                    ..
+                } => {
+                    self.processor_input_stage(*node).is_some() && binding.requires_input_service()
+                }
+                _ => false,
+            })
         })
     }
 
@@ -2465,7 +2538,6 @@ fn compile_node_execution_modes(
     if bindings.len() != envelope.stages().len() {
         return None;
     }
-    let scheduled_nodes = schedule.ordered_nodes.iter().copied().collect::<HashSet<_>>();
     let mut owner_by_node = HashMap::<EffectGraphNodeId, usize>::new();
     let mut source_slots = HashSet::new();
     for (expected_index, binding) in bindings.iter().enumerate() {
@@ -2507,14 +2579,16 @@ fn compile_node_execution_modes(
             if matches!(
                 graph.node(node_id).map(|node| &node.kind),
                 None | Some(EffectGraphNodeKind::Source)
-            ) || !scheduled_nodes.contains(&node_id)
-                || owner_by_node.insert(node_id, expected_index).is_some()
+            ) || owner_by_node.insert(node_id, expected_index).is_some()
             {
                 return None;
             }
         }
     }
 
+    // A later source provider may replace a complete earlier branch. Retain
+    // every Definition's sealed binding for prefix identity, and validate its
+    // unique node ownership above; only reachable nodes need execution modes.
     let mut modes = HashMap::with_capacity(schedule.ordered_nodes.len());
     for node_id in schedule.ordered_nodes.iter().copied() {
         let node = graph.node(node_id)?;
@@ -2725,6 +2799,7 @@ impl EffectGraphBuilderState {
         definition_registry_revision: u64,
         contract: Option<&crate::EffectExtensionContract>,
         project_geometry: Option<crate::EffectProjectGeometry>,
+        binary_parameters: Option<&Arc<crate::effect::EffectBinaryParameters>>,
     ) {
         for node in self.graph.nodes.iter_mut().skip(checkpoint.node_count) {
             let (EffectGraphNodeKind::UnaryEffect {
@@ -2743,13 +2818,15 @@ impl EffectGraphBuilderState {
                 continue;
             };
             if let Some(binding) = processor {
-                *binding = binding.with_runtime_owner(
-                    effect_key,
-                    occurrence_id,
-                    definition_registry_revision,
-                    contract,
-                    project_geometry,
-                );
+                *binding = binding
+                    .with_runtime_owner(
+                        effect_key,
+                        occurrence_id,
+                        definition_registry_revision,
+                        contract,
+                        project_geometry,
+                    )
+                    .with_binary_parameters(binary_parameters.cloned());
             }
         }
     }
@@ -4924,17 +5001,12 @@ fn compile_node_alpha_contracts(
                     op: EffectRenderOp::Custom { processor: Some(binding), .. },
                     ..
                 } => {
-                    if binding.input_role() != crate::EffectFloatProcessorInputRole::NoImage
-                        || binding.float32_factory().is_none()
-                        || !binding.alpha_contract().is_valid_source()
-                    {
-                        return None;
-                    }
+                    let contract = binding.image_source_contract()?;
                     if binding.image_scale_requirement() == crate::EffectImageScaleRequirement::Unit
                     {
                         image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
                     }
-                    return Some((*id, binding.alpha_contract()));
+                    return Some((*id, contract));
                 }
                 EffectGraphNodeKind::CustomSource {
                     op: EffectRenderOp::FractalNoise { .. },
@@ -5260,13 +5332,12 @@ fn reachable_custom_processor_snapshots_are_complete(
                 ..
             } => processor.as_ref().is_some_and(|binding| {
                 let source = matches!(node.kind, EffectGraphNodeKind::CustomSource { .. });
-                binding.factory_contract_matches()
-                    && binding.input_role()
-                        == if source {
-                            crate::EffectFloatProcessorInputRole::NoImage
-                        } else {
-                            crate::EffectFloatProcessorInputRole::SingleImage
-                        }
+                if source {
+                    binding.image_source_contract().is_some()
+                } else {
+                    binding.factory_contract_matches()
+                        && binding.input_role() == crate::EffectFloatProcessorInputRole::SingleImage
+                }
             }),
             _ => true,
         })
@@ -5470,15 +5541,18 @@ fn constrain_cache_profiles_by_execution_envelope(
     profiles: &mut HashMap<EffectGraphNodeId, CompiledEffectNodeProfile>,
     execution_envelope: &EffectExecutionEnvelope,
 ) {
-    match execution_envelope.aggregate().determinism {
-        EffectDeterminism::Deterministic => {}
-        EffectDeterminism::FrameSeeded => {
+    match (
+        execution_envelope.requires_continuity_session(),
+        execution_envelope.aggregate().determinism,
+    ) {
+        (false, EffectDeterminism::Deterministic) => {}
+        (false, EffectDeterminism::FrameSeeded) => {
             for profile in profiles.values_mut() {
                 profile.cache_policy =
                     profile.cache_policy.combine(EffectCachePolicy::FrameDependent);
             }
         }
-        EffectDeterminism::Nondeterministic => {
+        (true, _) | (_, EffectDeterminism::Nondeterministic) => {
             for profile in profiles.values_mut() {
                 profile.cache_policy = EffectCachePolicy::Uncacheable;
                 profile.output_cache_enabled = false;

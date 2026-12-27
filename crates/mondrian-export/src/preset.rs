@@ -436,7 +436,7 @@ pub enum ExportAlphaMode {
     /// Composite over scene-linear black before the output transform.
     #[default]
     FlattenBlack,
-    /// Preserve straight coverage alpha in an explicitly supported codec.
+    /// Preserve coverage alpha in a supported codec using the format's alpha association.
     Preserve,
 }
 
@@ -485,6 +485,20 @@ pub struct ExportPreset {
 }
 
 impl ExportPreset {
+    /// Whether this artifact publishes a single replaceable direct file.
+    /// Immutable directories (image sequences, stems and package deliverables)
+    /// always use create-only publication.
+    pub fn supports_replace_existing(&self) -> bool {
+        match &self.artifact {
+            ExportArtifactEncoding::MediaFile(_) => true,
+            ExportArtifactEncoding::ProfessionalDelivery(delivery) => {
+                delivery.profile == ProfessionalDeliveryProfile::As11X9NabaHd720p5994
+            }
+            ExportArtifactEncoding::ImageSequence { .. }
+            | ExportArtifactEncoding::AudioStems { .. } => false,
+        }
+    }
+
     /// Return the encoded-media contract when this preset publishes one file.
     pub const fn media_file(&self) -> Option<&EncodedMediaOutput> {
         match &self.artifact {
@@ -770,7 +784,7 @@ impl ExportPreset {
         )
     }
 
-    /// Scene-linear OpenEXR Half frames with straight alpha.
+    /// Scene-linear OpenEXR Half frames with associated alpha.
     pub fn open_exr_half_sequence() -> Self {
         image_master_preset(
             "OpenEXR Half 图像序列",
@@ -780,7 +794,7 @@ impl ExportPreset {
         )
     }
 
-    /// Scene-linear OpenEXR Float32 frames with straight alpha.
+    /// Scene-linear OpenEXR Float32 frames with associated alpha.
     pub fn open_exr_float_sequence() -> Self {
         image_master_preset(
             "OpenEXR Float32 图像序列",
@@ -1437,12 +1451,14 @@ pub struct ExportMediaDependency {
     /// requires `Some` and carries it through cache and decoder identity.
     #[serde(default)]
     pub video_stream_index: Option<u32>,
-    /// Exact picture-time availability for Transition source-handle
-    /// validation, frozen from the same physical source revision.
+    /// Picture-time bound for Transition source-handle validation, frozen
+    /// from the same physical source revision. Current probes retain exact
+    /// stream time; legacy snapshots may keep their earlier conservative
+    /// nanosecond bound. This is not a complete produced-image domain.
     ///
     /// A one-picture asset is [`mondrian_timeline::PictureSourceExtent::Still`].
-    /// Moving media publishes the selected video stream's exact half-open
-    /// source range. Audio-only dependencies retain `None`.
+    /// Moving media publishes the selected video stream's half-open bound.
+    /// Audio-only dependencies retain `None`.
     #[serde(default)]
     pub picture_source_extent: Option<mondrian_timeline::PictureSourceExtent>,
     /// Full-resolution picture extent frozen with the source revision.

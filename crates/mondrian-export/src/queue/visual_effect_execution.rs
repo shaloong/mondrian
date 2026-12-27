@@ -18,11 +18,11 @@ use mondrian_effects::{
     HeterogeneousEffectShapeIdentity, PreparedHeterogeneousEffectWorkError,
 };
 use mondrian_renderer::{
-    admit_timeline_render_plan_for_cpu_compositor, ColorFrameAlpha, ColorFrameDomain,
-    ColorFrameEncoding, ColorFrameResidency, CpuColorFrame, HeterogeneousCpuPrefixSource,
-    HeterogeneousGpuContinuationBinding, HeterogeneousGpuContinuationRequest,
-    HeterogeneousGpuResourceGrant, PreparedHeterogeneousEffectRoute, PreparedVisualProgram,
-    TimelineRenderPlan, TimelineRenderPlanElement, TimelineTransitionInputPlan,
+    ColorFrameAlpha, ColorFrameDomain, ColorFrameEncoding, ColorFrameResidency, CpuColorFrame,
+    HeterogeneousCpuPrefixSource, HeterogeneousGpuContinuationBinding,
+    HeterogeneousGpuContinuationRequest, HeterogeneousGpuResourceGrant,
+    PreparedHeterogeneousEffectRoute, PreparedVisualProgram, TimelineRenderPlan,
+    TimelineRenderPlanElement, TimelineTransitionInputPlan,
 };
 use sha2::Digest;
 use sha2::Sha256;
@@ -226,15 +226,17 @@ impl ExportVisualRenderSession {
     fn heterogeneous_graph_budget(
         &self,
     ) -> Result<EffectGraphExecutionBudget, ExportHeterogeneousEffectError> {
-        let bytes = u64::try_from(self.resource_policy.effect_working_bytes).map_err(|_| {
-            ExportHeterogeneousEffectError::CapabilityUnavailable {
-                reason: "effect working-byte grant exceeds u64".to_owned(),
-            }
-        })?;
+        let host_bytes =
+            u64::try_from(self.resource_policy.effect_working_bytes).map_err(|_| {
+                ExportHeterogeneousEffectError::CapabilityUnavailable {
+                    reason: "CPU effect working-byte grant exceeds u64".to_owned(),
+                }
+            })?;
+        let gpu_grant = self.heterogeneous_gpu_grant()?;
         Ok(EffectGraphExecutionBudget::new(
-            bytes,
-            bytes,
-            bytes,
+            host_bytes,
+            gpu_grant.max_device_bytes(),
+            gpu_grant.max_upload_bytes(),
             EXPORT_HETEROGENEOUS_MAX_MATERIALIZATIONS,
             EXPORT_HETEROGENEOUS_MAX_STEPS,
         ))
@@ -243,9 +245,9 @@ impl ExportVisualRenderSession {
     fn heterogeneous_gpu_grant(
         &self,
     ) -> Result<HeterogeneousGpuResourceGrant, ExportHeterogeneousEffectError> {
-        let bytes = u64::try_from(self.resource_policy.effect_working_bytes).map_err(|_| {
+        let bytes = u64::try_from(self.resource_policy.effect_gpu_working_bytes).map_err(|_| {
             ExportHeterogeneousEffectError::CapabilityUnavailable {
-                reason: "effect working-byte grant exceeds u64".to_owned(),
+                reason: "GPU effect working-byte grant exceeds u64".to_owned(),
             }
         })?;
         Ok(HeterogeneousGpuResourceGrant::new(
@@ -505,12 +507,41 @@ impl ExportVisualRenderSession {
         self.visual_diagnostics.heterogeneous_frames_started =
             self.visual_diagnostics.heterogeneous_frames_started.saturating_add(1);
         let generation = self.effect_execution_generation;
+        let native_bytes =
+            route.route.gpu_recording_requirements().native_frontier_headroom(gpu_grant);
+        let native_frontier =
+            if native_bytes != 0 && route.route.prepared_work().has_device_frontier() {
+                self.gpu_output.device_frontier()
+            } else {
+                None
+            };
         let mut checkpoint = || {
             cancellation
                 .is_canceled()
                 .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
         };
         let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+        if let Some((device, context)) = &native_frontier {
+            match device {
+                mondrian_effects::EffectGpuFrameDevice::Metal(_) => {
+                    let _ = context;
+                    control.bind_gpu_frontier_admission(*device, native_bytes);
+                }
+                #[cfg(target_os = "windows")]
+                mondrian_effects::EffectGpuFrameDevice::Dx12 { .. } => {
+                    if let Some(allocator) = context.dx12_output_allocator() {
+                        control.bind_gpu_frontier_storage(*device, native_bytes, allocator);
+                    }
+                }
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                mondrian_effects::EffectGpuFrameDevice::Vulkan { .. } => {
+                    if let Some(release) = context.vulkan_storage_release_owner() {
+                        control.bind_gpu_frontier_storage(*device, native_bytes, release);
+                    }
+                }
+            }
+        }
+
         control.bind_observation(self.composite_scratch.processor_observation());
         let current = match &input {
             HeterogeneousCpuPrefixSource::WorkingFrame(frame) => Some(frame.clone()),
@@ -779,6 +810,9 @@ pub(super) fn prepare_export_effect_frame_plan(
                     )
                     .map_err(|error| error.to_string())?;
             }
+            // This is already a named CPU operation; it has no Clip FX route
+            // and must not force either current endpoint to materialize.
+            TimelineRenderPlanElement::RegisteredTransition(_) => {}
             TimelineRenderPlanElement::CrossDissolve(transition) => {
                 validate_export_transition_heterogeneous_placement(
                     program.sequence_id(),
@@ -795,12 +829,6 @@ pub(super) fn prepare_export_effect_frame_plan(
             }
         }
     }
-    admit_timeline_render_plan_for_cpu_compositor(&render_plan).map_err(|error| {
-        format!(
-            "Sequence {} frame {} cannot enter the current export compositor after explicit Effect route selection: {error}",
-            program.sequence_id(), render_plan.position.frame
-        )
-    })?;
     Ok(PreparedExportEffectFramePlan { render_plan, heterogeneous })
 }
 

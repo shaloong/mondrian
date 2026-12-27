@@ -121,6 +121,7 @@ fn audio_observation(
         grade: AudioClockObservationGrade::CallbackConsumptionEstimate,
         estimated_latency_frames: 0,
         uncertainty_frames: CALLBACK_FRAMES as u32,
+        clock_offset_ns: None,
         underrun_frames: 0,
         state: AudioDeviceClockState::Running,
     }

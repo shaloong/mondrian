@@ -20,7 +20,9 @@ pub(super) enum NativeWorkerLaneWire {
         control: [(u64, u64); 3],
         processor_input_storage: [u64; 2],
         adapter_note_input_storage: (u64, u64),
+        adapter_parameter_storage: (u64, u64),
         processing_audio_buffer_peak_bytes: u64,
+        editor_open_relay: bool,
     },
 }
 
@@ -61,11 +63,13 @@ impl NativeWorkerLaneWire {
         let control = profile.control_overlap();
         let (vectors, com_payloads) = profile.processor_input_storage();
         Ok(Self::Scoped {
+            editor_open_relay: profile.editor_open_relay(),
             processing_audio_buffer_peak_bytes: u64::try_from(
                 profile.processing_audio_buffer_peak_bytes(),
             )
             .map_err(|_| invalid())?,
             adapter_note_input_storage: capture_layouts([profile.adapter_note_input_storage()])?[0],
+            adapter_parameter_storage: capture_layouts([profile.adapter_parameter_storage()])?[0],
             processor_input_storage: [
                 u64::try_from(vectors).map_err(|_| invalid())?,
                 u64::try_from(com_payloads).map_err(|_| invalid())?,
@@ -95,7 +99,9 @@ impl NativeWorkerLaneWire {
             control,
             processor_input_storage,
             adapter_note_input_storage,
+            adapter_parameter_storage,
             processing_audio_buffer_peak_bytes,
+            editor_open_relay,
         } = self
         else {
             return Ok(None);
@@ -117,7 +123,9 @@ impl NativeWorkerLaneWire {
                 },
                 NativeWorkerControlOverlapLayout { decoded_input, reply_storage, staged_seed },
             )?
+            .with_editor_open_relay(editor_open_relay)?
             .with_adapter_note_input_storage(realize_layouts([adapter_note_input_storage])?[0])?
+            .with_adapter_parameter_storage(realize_layouts([adapter_parameter_storage])?[0])?
             .with_processor_input_storage(
                 usize::try_from(processor_input_storage[0]).map_err(|_| invalid())?,
                 usize::try_from(processor_input_storage[1]).map_err(|_| invalid())?,
@@ -140,13 +148,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_relay_is_explicit_and_roundtrips_in_startup_admission() {
+        let wire = NativeWorkerLaneWire::Scoped {
+            owners: [(0, 1); 8],
+            control: [(0, 1); 3],
+            processor_input_storage: [0, 0],
+            adapter_note_input_storage: (0, 1),
+            adapter_parameter_storage: (0, 1),
+            processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: true,
+        };
+        let profile = wire.clone().realize().unwrap().unwrap();
+        assert!(profile.editor_open_relay());
+        assert_eq!(NativeWorkerLaneWire::capture(Some(profile)).unwrap(), wire);
+        let mut incomplete = serde_json::to_value(wire).unwrap();
+        incomplete.as_object_mut().unwrap().remove("editor_open_relay");
+        assert!(serde_json::from_value::<NativeWorkerLaneWire>(incomplete).is_err());
+    }
+
+    #[test]
+    fn parameter_backing_is_explicit_checked_and_roundtrips_without_a_default() {
+        let current = NativeWorkerLaneWire::Scoped {
+            owners: [(0, 1); 8],
+            control: [(0, 1); 3],
+            processor_input_storage: [0, 0],
+            adapter_note_input_storage: (0, 1),
+            adapter_parameter_storage: (128, 8),
+            processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
+        };
+        let profile = current.clone().realize().unwrap().unwrap();
+        assert_eq!(
+            profile.adapter_parameter_storage(),
+            NativeHostBufferLayout { bytes: 128, alignment: 8 }
+        );
+        assert_eq!(
+            NativeWorkerLaneWire::capture(Some(profile)).unwrap(),
+            current
+        );
+        let mut legacy = serde_json::to_value(&current).unwrap();
+        legacy.as_object_mut().unwrap().remove("adapter_parameter_storage");
+        assert!(serde_json::from_value::<NativeWorkerLaneWire>(legacy).is_err());
+        for invalid in [(128, 3), (u64::MAX, 8)] {
+            let mut value = serde_json::to_value(&current).unwrap();
+            value["adapter_parameter_storage"] = serde_json::json!(invalid);
+            assert!(serde_json::from_value::<NativeWorkerLaneWire>(value)
+                .unwrap()
+                .realize()
+                .is_err());
+        }
+    }
+
+    #[test]
     fn native_lane_wire_preserves_independent_persistent_input_and_rejects_legacy_shape() {
         let wire = NativeWorkerLaneWire::Scoped {
             owners: [(0, 1); 8],
             control: [(0, 1); 3],
             processor_input_storage: [24, 64],
             adapter_note_input_storage: (0, 1),
+            adapter_parameter_storage: (0, 1),
             processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
         };
         let profile = wire.clone().realize().unwrap().unwrap();
         assert_eq!(profile.processor_input_storage(), (24, 64));
@@ -160,7 +222,9 @@ mod tests {
             control: [(0, 1); 3],
             processor_input_storage: [u64::MAX, 1],
             adapter_note_input_storage: (0, 1),
+            adapter_parameter_storage: (0, 1),
             processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
         }
         .realize()
         .is_err());
@@ -194,7 +258,9 @@ mod tests {
             control: [(0, 1); 3],
             processor_input_storage: [0, 0],
             adapter_note_input_storage: (0, 1),
+            adapter_parameter_storage: (0, 1),
             processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
         };
         let profile = wire.clone().realize().unwrap().unwrap();
         assert_eq!(
@@ -245,7 +311,9 @@ mod note_backing_tests {
             control: [(0, 1); 3],
             processor_input_storage: [24, 64],
             adapter_note_input_storage: (16, 8),
+            adapter_parameter_storage: (0, 1),
             processing_audio_buffer_peak_bytes: 4096,
+            editor_open_relay: false,
         };
         let profile = original.clone().realize().unwrap().unwrap();
         assert_eq!(profile.processing_audio_buffer_peak_bytes(), 4096);
@@ -277,7 +345,9 @@ mod note_backing_tests {
             control: [(0, 1); 3],
             processor_input_storage: [0, 0],
             adapter_note_input_storage: (0, alignment),
+            adapter_parameter_storage: (0, 1),
             processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
         };
         let profile = wire.clone().realize().unwrap().unwrap();
         assert_eq!(
@@ -300,18 +370,25 @@ mod note_backing_tests {
                 processor_input_storage: [u64; 2],
             },
         }
-        // Historical bytes contain neither the later Note backing field nor
-        // the processing peak. Keep both old/current decoder assertions.
-        legacy.as_object_mut().unwrap().remove("processing_audio_buffer_peak_bytes");
-        assert!(serde_json::from_value::<NativeWorkerLaneWire>(legacy.clone()).is_err());
-        assert!(serde_json::from_value::<V15>(legacy).is_ok());
+        // Encode the historical shape directly so later current fields cannot
+        // accidentally appear in this old peer's frame.
+        let v15 = serde_json::to_value(V15::Scoped {
+            owners: [(0, 1); 8],
+            control: [(0, 1); 3],
+            processor_input_storage: [0, 0],
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<V15>(v15.clone()).is_ok());
+        assert!(serde_json::from_value::<NativeWorkerLaneWire>(v15).is_err());
         assert!(serde_json::from_value::<V15>(current).is_err());
         let invalid = NativeWorkerLaneWire::Scoped {
             owners: [(0, 1); 8],
             control: [(0, 1); 3],
             processor_input_storage: [0, 0],
             adapter_note_input_storage: (0, 0),
+            adapter_parameter_storage: (0, 1),
             processing_audio_buffer_peak_bytes: 0,
+            editor_open_relay: false,
         };
         assert!(invalid.realize().is_err());
     }

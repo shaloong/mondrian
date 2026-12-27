@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::native_shutdown::NativeShutdown;
 use crate::*;
 use mondrian_core::{AudioChannelLayout, ColorSpace, Rational};
 use sha2::{Digest, Sha256};
@@ -71,15 +72,10 @@ struct NativeEvent {
     frame: u64,
     ticks: u64,
 }
-#[repr(C)]
-struct NativeShutdown {
-    requested: u32,
-    stopped: u32,
-    worker_joined: u32,
-    released: u32,
-    outstanding_frames: u64,
-    outstanding_resources: u64,
-    error: [u8; 512],
+
+fn can_unload(facts: &NativeShutdown) -> bool {
+    // COM callbacks can retain a quarantined native device after stop.
+    facts.worker_joined == 1 && facts.released == 1 && facts.outstanding_resources == 0
 }
 
 type AbiFn = unsafe extern "C" fn() -> u32;
@@ -637,42 +633,19 @@ impl DeckLinkSession {
         let Some(raw) = self.raw.take() else {
             return ReferenceOutputSessionShutdownReceipt::never_opened();
         };
-        let mut facts = NativeShutdown {
-            requested: 0,
-            stopped: 0,
-            worker_joined: 0,
-            released: 0,
-            outstanding_frames: 0,
-            outstanding_resources: 0,
-            error: [0; 512],
-        };
-        let result = unsafe { (self.runtime.shutdown)(raw as *mut c_void, &mut facts) };
+        let mut receipt = ReferenceOutputSessionShutdownReceipt::never_opened();
+        // SAFETY: take() transfers the sole open session to this matching bridge.
+        NativeShutdown::consume(
+            &self.runtime,
+            &mut receipt,
+            "native-decklink-shutdown",
+            can_unload,
+            |facts| unsafe { (self.runtime.shutdown)(raw as *mut c_void, facts) },
+        );
         if let Some(mut wire) = self.wire.take() {
-            wire.consume_into(&mut facts);
+            wire.consume_into(&mut receipt);
         }
-        if facts.worker_joined != 1 || facts.released != 1 || facts.outstanding_resources != 0 {
-            std::mem::forget(Arc::clone(&self.runtime));
-        }
-        let error = native_text(&facts.error);
-        ReferenceOutputSessionShutdownReceipt {
-            schema_version: 2,
-            session_present: true,
-            shutdown_request_completed: facts.requested == 1,
-            playback_stopped: facts.stopped == 1,
-            callback_execution_terminated: facts.worker_joined == 1,
-            device_released: facts.released == 1,
-            outstanding_frames: facts.outstanding_frames,
-            outstanding_resources: facts.outstanding_resources.max(u64::from(result != 0)),
-            provider_failure: if result != 0 || !error.is_empty() {
-                Some(ReferenceOutputProviderShutdownFailure::new(
-                    "native-decklink-shutdown",
-                    error,
-                ))
-            } else {
-                None
-            },
-            coordinator: ReferenceOutputShutdownCoordinatorFacts::not_required(),
-        }
+        receipt
     }
 }
 impl ReferenceOutputAdapterSession for DeckLinkSession {
@@ -812,38 +785,17 @@ impl Drop for DeckLinkSession {
         let Some(raw) = self.raw.take() else {
             return;
         };
-        // Defensive abandonment never blocks the caller or unloads code still
-        // used by a native callback worker. Normal product closure is explicit.
-        let runtime = Arc::clone(&self.runtime);
-        let abandoned = Box::new((runtime, raw));
-        let pointer = Box::into_raw(abandoned) as usize;
-        let spawn = std::thread::Builder::new()
-            .name("decklink-abandoned-session".to_owned())
-            .spawn(move || {
-                let owner = unsafe { Box::from_raw(pointer as *mut (Arc<NativeRuntime>, usize)) };
-                let mut facts = NativeShutdown {
-                    requested: 0,
-                    stopped: 0,
-                    worker_joined: 0,
-                    released: 0,
-                    outstanding_frames: 0,
-                    outstanding_resources: 0,
-                    error: [0; 512],
-                };
-                unsafe {
-                    (owner.0.stop)(owner.1 as *mut c_void);
-                    (owner.0.shutdown)(owner.1 as *mut c_void, &mut facts);
-                }
-                if facts.worker_joined != 1
-                    || facts.released != 1
-                    || facts.outstanding_resources != 0
-                {
-                    std::mem::forget(Arc::clone(&owner.0));
-                }
-            });
-        // On spawn failure the allocation intentionally retains both the native
-        // owner and its DLL; a failed lifetime is never published as clean.
-        drop(spawn);
+        // SAFETY: the abandoned raw session is consumed exactly once, with
+        // the original runtime held throughout stop and shutdown.
+        drop(NativeShutdown::reap(
+            "decklink-abandoned-session",
+            &self.runtime,
+            can_unload,
+            move |runtime, facts| unsafe {
+                (runtime.stop)(raw as *mut c_void);
+                (runtime.shutdown)(raw as *mut c_void, facts);
+            },
+        ));
     }
 }
 

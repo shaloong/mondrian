@@ -65,6 +65,11 @@ fn score_sequence() -> Sequence {
             key: 60,
             on_velocity: -0.0,
             off_velocity: 0.5,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
     sequence

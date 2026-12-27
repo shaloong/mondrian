@@ -10,6 +10,7 @@ use mondrian_media::{
     AudioPcmNativeAuthorHandoffOutcome as InlineOutcome,
     AudioPcmNativeAuthorHandoffRefusal as Refusal,
     AudioPcmNativeAuthorTerminalBatchOutcome as Outcome,
+    AudioPcmNativeAuthorTerminalPrepareError as PrepareError,
 };
 
 type Publication = Arc<Mutex<Option<Arc<mondrian_editor_state::AuthorExecutionSnapshot>>>>;
@@ -115,16 +116,20 @@ impl Handoff for TerminalBatchRequest {
         &mut self,
         destination: mondrian_core::AudioOwnerInstallationVerifier,
         cancellation: &ExecutionCancellationToken,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), PrepareError> {
+        use mondrian_audio::{
+            NativeAudioAuthorAdmissionError as Admission, NativeAudioAuthorHoldReason as Reason,
+            NativeAudioParameterHandoffError as Error,
+        };
         if cancellation.is_canceled() {
-            return Err(Refusal::Cancelled);
+            return Err(Refusal::Cancelled.into());
         }
         if self.prepared.is_some()
             || self.installed.is_some()
             || self.next_ack != 0
             || self.proposals.iter().filter(|p| p.same_retained_proposal(&self.anchor)).count() != 1
         {
-            return Err(Refusal::Superseded);
+            return Err(Refusal::Superseded.into());
         }
         let prepared = self
             .renderer
@@ -137,7 +142,15 @@ impl Handoff for TerminalBatchRequest {
                 destination,
                 cancellation,
             )
-            .map_err(|error| native_handoff_refusal(&error))?;
+            .map_err(|error| match error {
+                Error::Admission(Admission::Pending {
+                    target,
+                    reason: Reason::PendingCallbacks | Reason::OutstandingDelivery,
+                }) if !self.proposals.iter().any(|proposal| proposal.target() == *target) => {
+                    PrepareError::AwaitingSource(target)
+                }
+                error => native_handoff_refusal(&error).into(),
+            })?;
         self.prepared = Some(prepared);
         Ok(())
     }
@@ -354,7 +367,7 @@ mod tests {
         let _held = renderer.state.lock();
         assert_eq!(
             request.prepare_terminal_batch(verifier.clone(), &cancelled),
-            Err(Refusal::Cancelled)
+            Err(Refusal::Cancelled.into())
         );
         assert!(matches!(
             request.apply_prepared_terminal_batch(&mut authorization, &cancelled),
@@ -379,7 +392,7 @@ mod tests {
             );
             assert_eq!(
                 wrong.prepare_terminal_batch(verifier.clone(), &cancellation),
-                Err(Refusal::Superseded)
+                Err(Refusal::Superseded.into())
             );
         }
         assert!(publication.lock().is_none());

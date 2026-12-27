@@ -162,6 +162,11 @@ fn compatible_program(
     next: &CompiledAudioProgram,
     locator: NativeAudioEditorLocator,
 ) -> Result<(), AudioCompileError> {
+    if locator_count(old, locator) != 1 {
+        return Err(refused(
+            "native author handoff requires one exact canonical processor",
+        ));
+    }
     compatible_program_selection(old, next, std::slice::from_ref(&locator))
 }
 
@@ -175,7 +180,7 @@ fn compatible_program_selection(
             "native author handoff changed immutable Note score",
         ));
     }
-    if old.musical_time_reference != next.musical_time_reference
+    if old.musical_timeline != next.musical_timeline
         || old.output_id != next.output_id
         || old.contributions != next.contributions
         || old.transitions != next.transitions
@@ -245,10 +250,9 @@ fn compatible_program_selection(
         locators,
         &mut changed,
     )?;
-    if locators.is_empty()
-        || changed != locators.len()
-        || locators.iter().any(|locator| locator_count(old, *locator) != 1)
-    {
+    // Different live outputs of one Sequence may contain different members.
+    // The Runtime authenticates each selected member against its actual Session.
+    if changed == 0 || locators.iter().any(|locator| locator_count(old, *locator) > 1) {
         return Err(refused(
             "native author handoff requires one exact canonical processor",
         ));
@@ -432,6 +436,13 @@ impl PreparedAudioPlan {
                     })
                     .transpose()?;
             }
+            if let Some(capacity) = prepared.factory.parameter_event_capacity()
+                && prepared.maximum_parameter_events(self.contract.max_block_frames)? > capacity
+            {
+                return Err(refused(
+                    "native author event demand exceeds retained storage; prepare a fresh plan",
+                ));
+            }
             if old.opaque_state != next.opaque_state {
                 let bytes = next.opaque_state.as_deref()
                     .ok_or_else(|| refused("native author handoff cannot erase the factory seed without a default-state capability"))?;
@@ -513,6 +524,11 @@ mod note_handoff_tests {
                 key: 60,
                 on_velocity: -0.0,
                 off_velocity: f64::from_bits(0x3fd3_3333_3333_3335),
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }],
         }]
     }
@@ -600,13 +616,14 @@ mod note_handoff_tests {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: "owned.handoff.metadata".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: Some([1; 32]),
             },
             parameters: BTreeMap::new(),
             opaque_state: None,
         });
         let program = CompiledAudioProgram {
-            musical_time_reference: None,
+            musical_timeline: None,
             output_id: ProgramOutputId::new(),
             contributions: Vec::new(),
             processing_scopes: BTreeMap::new(),
@@ -617,6 +634,7 @@ mod note_handoff_tests {
             output: strip,
             routes: Vec::new(),
             sidechain_routes: Vec::new(),
+            note_routes: Vec::new(),
             note_lanes: lanes,
         };
         let locator = NativeAudioEditorLocator {
@@ -629,21 +647,23 @@ mod note_handoff_tests {
         // The same immutable signal identity includes the exact reference origin,
         // even though this CLAP slice consumes only its constant tempo.
         let mut with_music = program.clone();
-        with_music.musical_time_reference = Some(
+        with_music.musical_timeline = Some(
             mondrian_core::MusicalTimeReference::new(
                 TimelineTime::new(-1, 7).unwrap(),
                 TimelineTime::new(3, 4).unwrap(),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
         for next in [program.clone(), {
             let mut next = with_music.clone();
-            next.musical_time_reference = Some(
+            next.musical_timeline = Some(
                 mondrian_core::MusicalTimeReference::new(
                     TimelineTime::new(2, 7).unwrap(),
                     TimelineTime::new(3, 4).unwrap(),
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
             );
             next
         }] {
@@ -686,7 +706,7 @@ mod note_handoff_tests {
             post_fader: CompiledRack::default(),
         };
         let mut program = CompiledAudioProgram {
-            musical_time_reference: None,
+            musical_timeline: None,
             output_id,
             contributions: Vec::new(),
             processing_scopes: BTreeMap::new(),
@@ -697,6 +717,7 @@ mod note_handoff_tests {
             output: strip,
             routes: Vec::new(),
             sidechain_routes: Vec::new(),
+            note_routes: Vec::new(),
             note_lanes: Vec::new(),
         };
         for id in ids {
@@ -705,6 +726,7 @@ mod note_handoff_tests {
                 definition: AudioProcessorDefinitionRef::Clap {
                     plugin_id: "owned.union.ir".to_owned(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: Some([1; 32]),
                 },
                 parameters: BTreeMap::new(),
@@ -747,6 +769,7 @@ mod note_handoff_tests {
                         AudioProcessorDefinitionRef::Clap {
                             plugin_id: "other.definition".to_owned(),
                             schema_version: 1,
+                            audio_port_config: None,
                             binary_sha256: Some([1; 32]),
                         }
                 }

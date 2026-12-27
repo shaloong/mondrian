@@ -1,7 +1,7 @@
 //! Real compiler/Runtime admission boundary; public nonempty Notes stay refused.
 use super::*;
 use crate::compiler::observe_note_materialization;
-use crate::{AudioCompileError, BuiltInAudioProcessorResolver};
+use crate::{compile_audio_program, AudioCompileError, BuiltInAudioProcessorResolver};
 use mondrian_core::{AudioNoteId, AudioNoteLaneId, AuthoringList, TimelineTime};
 use mondrian_timeline::audio::{
     AudioNote, AudioNoteLane, AudioNoteTarget, AudioProcessorInstance, BUILTIN_GAIN_DEFINITION_ID,
@@ -62,6 +62,11 @@ fn score() -> Sequence {
                         key: 60,
                         on_velocity: -0.0,
                         off_velocity: 0.5,
+                        initial_pressure: None,
+                        pressure_points: None,
+                        initial_tuning: None,
+                        parameter_modulations: None,
+                        tuning_points: None,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -450,6 +455,55 @@ fn same_compiler_receipt_contains_checked_ac_counts_and_no_second_retained_a() {
 }
 
 #[test]
+fn cached_receipt_counts_retained_spare_payload_but_only_executable_lowering_rows() {
+    use std::alloc::Layout;
+    let sequence = score();
+    let output = sequence.audio_program.outputs[0].id;
+    let mut program =
+        compile_audio_program(&sequence, AudioCompileRequest::program(output)).unwrap();
+    program.note_lanes.reserve_exact(3);
+    program.note_lanes[0].notes.reserve_exact(7);
+    program.note_lanes[0].target.input_port_key.reserve_exact(11);
+    let mut empty = program.note_lanes[1].clone();
+    empty.notes.clear();
+    empty.id = AudioNoteLaneId::new();
+    program.note_lanes.push(empty);
+    let ac = Layout::array::<crate::plan::CompiledNoteLane>(program.note_lanes.capacity())
+        .unwrap()
+        .size()
+        + program
+            .note_lanes
+            .iter()
+            .map(|lane| {
+                Layout::array::<AudioNote>(lane.notes.capacity()).unwrap().size()
+                    + lane.target.input_port_key.capacity()
+            })
+            .sum::<usize>();
+    let required = PreparedAudioPlan::requested_base_logical_bytes(&program).unwrap()
+        + ac
+        + crate::schedule::requested_note_lowering_peak_bytes(2, 6, 9, 0, 0).unwrap();
+    let mut low = AudioRuntimeAdmissionLedger::new(grant(required - 1));
+    let before = low.footprint;
+    let (refused, requests, owners) =
+        observe_note_materialization(|| low.reserve_cached_note_plan(sequence.id, &program));
+    assert!(
+        matches!(refused, Err(AudioRuntimeBuildError::ResourceGrantExceeded {
+        category: AudioRuntimeResourceCategory::PreparedLogicalBytes,
+        required: actual, granted, ..
+    }) if actual == required && granted == required - 1)
+    );
+    assert_eq!((requests, owners), (0, 0));
+    assert_eq!(low.footprint, before);
+    let mut exact = AudioRuntimeAdmissionLedger::new(grant(required));
+    let (_, requests, owners) = observe_note_materialization(|| {
+        exact.reserve_cached_note_plan(sequence.id, &program).unwrap()
+    });
+    assert_eq!((requests, owners), (0, 0));
+    assert_eq!(program.compiled_note_payload_bytes().unwrap(), ac);
+    assert_eq!(exact.footprint.prepared_logical_bytes, required);
+}
+
+#[test]
 fn real_descendant_admission_keeps_pending_note_parent_until_build_abandonment() {
     let mut child = Sequence::new("empty descendant");
     child.settings.audio_channel_layout = AudioChannelLayout::Mono;
@@ -534,6 +588,8 @@ fn request_overflow_is_checked_before_original_ledger_mutation() {
         crate::plan::CompiledNoteStorageRequest {
             lanes: 2,
             events: 6,
+            expression_points: 0,
+            modulation_curves: 0,
             key_bytes: 9,
             compiler_bytes: usize::MAX,
         },
@@ -553,6 +609,8 @@ fn request_overflow_is_checked_before_original_ledger_mutation() {
         crate::plan::CompiledNoteStorageRequest {
             lanes: usize::MAX,
             events: 6,
+            expression_points: 0,
+            modulation_curves: 0,
             key_bytes: 9,
             compiler_bytes: 1,
         },

@@ -12,7 +12,7 @@ use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_theme::{Theme, ThemePreset};
 use std::cell::Cell;
 
-use crate::paint::{centered_text_origin_y, color_with_alpha, paint_focus_ring};
+use crate::paint::{centered_text_origin_y, color_with_alpha, mix_color, paint_focus_ring};
 use crate::text_metrics::{centered_text_x, measure_single_line};
 use crate::vector_icon::VectorIcon;
 
@@ -29,6 +29,10 @@ pub enum ButtonState {
 pub enum ButtonStyle {
     /// Standard filled button with card background.
     Filled,
+    /// Emphasized action with a paired foreground.
+    Primary,
+    /// Outlined companion action on a dialog or popover surface.
+    Secondary,
     /// Minimal transparent button for sidebar nav, toolbar items, etc.
     Minimal,
 }
@@ -49,6 +53,7 @@ pub struct Button {
     visual: Cell<ButtonVisualTokens>,
     style: ButtonStyle,
     active: bool,
+    expanded: Option<bool>,
     text_left: bool,
 }
 
@@ -105,7 +110,16 @@ impl Button {
             visual: Cell::new(ButtonVisualTokens::default()),
             style: ButtonStyle::Filled,
             active: false,
+            expanded: None,
             text_left: false,
+        }
+    }
+
+    /// Draw just the keyboard focus treatment when the button's body
+    /// is already composited into an external surface.
+    pub fn paint_focus_indicator(&self, ctx: &mut PaintContext) {
+        if self.focus_visible {
+            paint_focus_ring(ctx, self.bounds, ctx.theme.spacing.radius_md);
         }
     }
 
@@ -164,9 +178,27 @@ impl Button {
         self.label = label.into();
     }
 
+    /// Use the emphasized action style.
+    pub fn primary(mut self) -> Self {
+        self.style = ButtonStyle::Primary;
+        self
+    }
+
+    /// Use the outlined companion action style.
+    pub fn secondary(mut self) -> Self {
+        self.style = ButtonStyle::Secondary;
+        self
+    }
+
     /// Use minimal style (transparent bg, hover highlight, active state).
     pub fn minimal(mut self) -> Self {
         self.style = ButtonStyle::Minimal;
+        self
+    }
+
+    /// Expose the state of a button that reveals additional controls.
+    pub fn disclosure(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -209,6 +241,14 @@ impl Button {
 }
 
 impl Widget for Button {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> WidgetId {
         self.id
     }
@@ -273,7 +313,11 @@ impl Widget for Button {
                 EventResult::Ignored
             }
             UiEvent::FocusGained { source } => {
-                self.state = ButtonState::Hovered;
+                self.state = if *source == FocusSource::Programmatic {
+                    ButtonState::Normal
+                } else {
+                    ButtonState::Hovered
+                };
                 self.focused = true;
                 self.focus_visible = source.is_focus_visible();
                 ctx.request_repaint();
@@ -323,25 +367,50 @@ impl Widget for Button {
                     ButtonState::Pressed => color_with_alpha(tokens.foreground, 0.04),
                 }
             }
+        } else if self.style == ButtonStyle::Primary {
+            let amount = match self.state {
+                ButtonState::Normal => 0.0,
+                ButtonState::Hovered => 0.08,
+                ButtonState::Pressed => 0.16,
+            };
+            mix_color(tokens.primary, tokens.primary_foreground, amount)
         } else {
             match self.state {
+                ButtonState::Normal if self.style == ButtonStyle::Secondary => tokens.popover,
                 ButtonState::Normal => tokens.card,
                 ButtonState::Hovered => tokens.accent,
                 ButtonState::Pressed => tokens.muted,
             }
         };
 
-        ctx.encoder.draw_rect(self.bounds, bg, visual.radius);
-        if self.focus_visible {
-            paint_focus_ring(ctx, self.bounds, visual.radius);
+        if self.style == ButtonStyle::Secondary {
+            let border = if self.enabled {
+                tokens.border_strong
+            } else {
+                tokens.border
+            };
+            let inset = (ctx.theme.spacing.border_emphasis * 0.5)
+                .min(self.bounds.width.min(self.bounds.height) * 0.5)
+                .max(0.0);
+            ctx.encoder.draw_rect(self.bounds, border, visual.radius);
+            ctx.encoder.draw_rect(
+                self.bounds.inset(inset, inset),
+                bg,
+                (visual.radius - inset).max(0.0),
+            );
+        } else {
+            ctx.encoder.draw_rect(self.bounds, bg, visual.radius);
         }
+        self.paint_focus_indicator(ctx);
 
         let content = self.bounds.inset(visual.padding_x, 0.0);
         let icon_size = visual.icon_size.min(content.height).max(1.0);
-        let icon_color = if self.enabled {
-            tokens.foreground
-        } else {
+        let icon_color = if !self.enabled {
             tokens.muted_foreground
+        } else if self.style == ButtonStyle::Primary {
+            tokens.primary_foreground
+        } else {
+            tokens.foreground
         };
 
         if let Some(icon) = &self.leading_icon {
@@ -352,7 +421,11 @@ impl Widget for Button {
                 visual.icon_gap
             };
             let desired_width = icon_size + gap + label_width;
-            let content_x = content.x + (content.width - desired_width).max(0.0) * 0.5;
+            let content_x = if self.text_left {
+                content.x
+            } else {
+                content.x + (content.width - desired_width).max(0.0) * 0.5
+            };
             let icon_rect = Rect::new(
                 content_x,
                 self.bounds.y + (self.bounds.height - icon_size).max(0.0) * 0.5,
@@ -435,7 +508,8 @@ impl Widget for Button {
                     focusable: self.enabled,
                     focused: self.focused,
                     disabled: !self.enabled,
-                    pressed: Some(self.state == ButtonState::Pressed),
+                    pressed: Some(self.active || self.state == ButtonState::Pressed),
+                    expanded: self.expanded,
                     ..AccessibilityState::default()
                 }),
         )
@@ -472,6 +546,8 @@ mod tests {
     struct PaintRecorder {
         rects: Vec<Rect>,
         rect_radii: Vec<f32>,
+        rect_colors: Vec<Color>,
+        text_colors: Vec<Color>,
         clips: Vec<Rect>,
         clip_pops: usize,
         triangles: usize,
@@ -489,8 +565,9 @@ mod tests {
             self.clip_pops += 1;
         }
 
-        fn draw_rect(&mut self, bounds: Rect, _color: mondrian_core::Color, corner_radius: f32) {
+        fn draw_rect(&mut self, bounds: Rect, color: Color, corner_radius: f32) {
             self.rects.push(bounds);
+            self.rect_colors.push(color);
             self.rect_radii.push(corner_radius);
         }
 
@@ -503,13 +580,8 @@ mod tests {
         ) {
         }
 
-        fn draw_text(
-            &mut self,
-            text: &str,
-            font_size: f32,
-            _position: Point,
-            _color: mondrian_core::Color,
-        ) {
+        fn draw_text(&mut self, text: &str, font_size: f32, _position: Point, color: Color) {
+            self.text_colors.push(color);
             self.texts.push(text.into());
             self.text_font_sizes.push(font_size);
         }
@@ -550,6 +622,47 @@ mod tests {
         dispatch_fn: &'a dyn Fn(Action),
     ) -> EventContext<'a> {
         make_event_ctx(focus, shortcut, tooltip, dispatch_fn)
+    }
+
+    #[test]
+    fn action_styles_use_paired_foregrounds_and_secondary_border() {
+        for preset in [ThemePreset::Dark, ThemePreset::Light] {
+            for high_contrast in [false, true] {
+                let theme = preset.build().with_accessibility(
+                    mondrian_ui_theme::AccessibilityPreferences::default()
+                        .with_high_contrast(high_contrast),
+                );
+                let colors = &theme.colors;
+                for (mut button, background, foreground, border) in [
+                    (
+                        Button::new("Confirm").primary(),
+                        colors.primary,
+                        colors.primary_foreground,
+                        None,
+                    ),
+                    (
+                        Button::new("Cancel").secondary(),
+                        colors.popover,
+                        colors.foreground,
+                        Some(colors.border_strong),
+                    ),
+                ] {
+                    button.layout(Rect::new(10.0, 20.0, 120.0, 28.0));
+                    let mut encoder = PaintRecorder::default();
+                    button.paint(&mut PaintContext {
+                        pixels_per_point: 1.0,
+                        encoder: &mut encoder,
+                        theme: &theme,
+                        clip_rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+                    });
+                    assert_eq!(encoder.rect_colors.last(), Some(&background));
+                    assert_eq!(encoder.text_colors, [foreground]);
+                    if let Some(border) = border {
+                        assert_eq!(encoder.rect_colors.first(), Some(&border));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -44,6 +44,35 @@ const PROXY_TERMINAL_CAPACITY: usize = 512;
 const MAX_PROXY_GENERATION_WORKERS: usize = 8;
 const PROXY_FOREGROUND_BURST: usize = 8;
 
+/// Exact source identity admitted for proxy demand. A freshness result is
+/// present only when the caller has just resolved that same source, output
+/// configuration and color contract. Workers independently revalidate before
+/// using or publishing media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProxySourceObservation {
+    pub(crate) path: PathBuf,
+    pub(crate) fingerprint: MediaFileFingerprint,
+    pub(crate) freshness: Option<ProxyStatus>,
+}
+
+/// Presentation of the current exact generation attempt. Artifact readiness
+/// continues to be independently observed by the media-source owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum ProxyGenerationPresentation {
+    #[default]
+    Idle,
+    Queued,
+    Running,
+    Yielding,
+    Failed(String),
+}
+
+impl ProxyGenerationPresentation {
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Yielding)
+    }
+}
+
 /// Why proxy generation was requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProxyGenerationOrigin {
@@ -360,7 +389,41 @@ impl ProxyGenerationService {
                 ),
             );
         }
-        let source_fingerprint = MediaFileFingerprint::capture(&source_path);
+        let source = ProxySourceObservation {
+            fingerprint: MediaFileFingerprint::capture(&source_path),
+            path: source_path,
+            freshness: None,
+        };
+        self.request_observed_source(asset_id, source, config, color, origin)
+    }
+
+    /// Reuse an exact observation already owned by Preview resolution. This
+    /// removes synchronous filesystem work before generation deduplication.
+    pub(crate) fn request_observed_source(
+        &self,
+        asset_id: AssetId,
+        source: ProxySourceObservation,
+        config: ProxyConfig,
+        color: ProxyColorContract,
+        origin: ProxyGenerationOrigin,
+    ) -> ProxyGenerationRequestOutcome {
+        let ProxySourceObservation {
+            path: source_path,
+            fingerprint: source_fingerprint,
+            freshness,
+        } = source;
+        if !source_fingerprint.authorizes_reuse() {
+            return self.immediate_failure(
+                None,
+                asset_id,
+                source_fingerprint,
+                origin,
+                ProxyGenerationFailure::new(
+                    ProxyGenerationFailureReason::InvalidProxyContract,
+                    "proxy demand requires an exact source file revision",
+                ),
+            );
+        }
         let config = match config.freeze_cache_root() {
             Ok(config) => config,
             Err(error) => {
@@ -394,7 +457,10 @@ impl ProxyGenerationService {
         } {
             if let ProxyGenerationRequestOutcome::RetainedFailure(failure) = &outcome
                 && failure.publication.is_some()
-                && matches!(self.inner.backend.status(&request), Ok(ProxyStatus::Fresh))
+                && match freshness {
+                    Some(status) => status == ProxyStatus::Fresh,
+                    None => matches!(self.inner.backend.status(&request), Ok(ProxyStatus::Fresh)),
+                }
             {
                 let mut state = self.inner.state.lock();
                 state.remove_failure(&request.key);
@@ -415,7 +481,11 @@ impl ProxyGenerationService {
             }
             return outcome;
         }
-        let prior_status = match self.inner.backend.status(&request) {
+        let status = match freshness {
+            Some(status) => Ok(status),
+            None => self.inner.backend.status(&request),
+        };
+        let prior_status = match status {
             Ok(ProxyStatus::Fresh) => {
                 let mut state = self.inner.state.lock();
                 state.remove_failure(&request.key);
@@ -483,6 +553,28 @@ impl ProxyGenerationService {
         let current = self.inner.model_revision.load(Ordering::Acquire);
         let previous = self.observed_model_revision.swap(current, Ordering::AcqRel);
         current != previous
+    }
+
+    /// Read an existing exact attempt or retained failure without opening any
+    /// files. The source revision is an observation, not execution admission.
+    pub(crate) fn presentation(
+        &self,
+        asset_id: AssetId,
+        source_path: &std::path::Path,
+        source_fingerprint: MediaFileFingerprint,
+        config: &ProxyConfig,
+        color: ProxyColorContract,
+    ) -> ProxyGenerationPresentation {
+        let Ok(request) = ProxyGenerationRequest::new(
+            asset_id,
+            source_path.to_owned(),
+            source_fingerprint,
+            config.clone(),
+            color,
+        ) else {
+            return ProxyGenerationPresentation::Idle;
+        };
+        self.inner.state.lock().presentation(&request.key)
     }
 
     pub(crate) fn diagnostics(&self) -> ProxyGenerationDiagnostics {
@@ -683,15 +775,22 @@ pub(crate) fn resolve_app_state_proxy_color_contract(
     state: &AppState,
     asset: &AssetRecord,
 ) -> Result<ProxyColorContract, String> {
+    let input_color = resolve_app_state_proxy_input_color(state)?;
+    resolve_asset_proxy_color_contract(asset, &input_color)
+}
+
+/// Shared input policy for bulk presentation and individual generation admission.
+pub(crate) fn resolve_app_state_proxy_input_color(
+    state: &AppState,
+) -> Result<MediaInputColorContext, String> {
     let sequence = state
         .active_sequence()
         .ok_or_else(|| "proxy generation requires an active sequence color context".to_owned())?;
-    let input_color = sequence
+    Ok(sequence
         .settings
         .root_program_color_context(state.project_color_environment())
         .map_err(|error| format!("proxy generation color context is invalid: {error}"))?
-        .media_input(sequence.settings.color.input.auto_tone_map_media);
-    resolve_asset_proxy_color_contract(asset, &input_color)
+        .media_input(sequence.settings.color.input.auto_tone_map_media))
 }
 
 fn proxy_generation_worker_count() -> usize {

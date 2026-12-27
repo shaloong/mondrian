@@ -1,5 +1,7 @@
 //! App-owned message formatting; authoring state persists stable IDs only.
 
+use std::cell::OnceCell;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
@@ -23,20 +25,16 @@ pub enum AppUiLocale {
     EnUs,
     /// Expanded Chinese output for layout and clipping checks.
     Pseudo,
+    /// Installed UI language, identified independently of package order.
+    Pack(super::extensions::Tag),
 }
 
 impl AppUiLocale {
-    fn catalog(self) -> &'static str {
-        match self {
-            Self::ZhCn | Self::Pseudo => ZH_CN_CATALOG,
-            Self::EnUs => EN_US_CATALOG,
-        }
-    }
-
-    fn language_tag(self) -> &'static str {
+    pub(super) fn language_tag(&self) -> &str {
         match self {
             Self::ZhCn | Self::Pseudo => "zh-CN",
             Self::EnUs => "en-US",
+            Self::Pack(tag) => tag.as_str(),
         }
     }
 }
@@ -625,6 +623,8 @@ pub enum AppUiLocalePreference {
     EnUs,
     /// Expand translated text to expose insufficient layout space.
     Pseudo,
+    /// Installed UI language, identified independently of package order.
+    Pack(super::extensions::Tag),
 }
 
 impl AppUiLocalePreference {
@@ -634,6 +634,21 @@ impl AppUiLocalePreference {
             Self::ZhCn => AppUiLocale::ZhCn,
             Self::EnUs => AppUiLocale::EnUs,
             Self::Pseudo => AppUiLocale::Pseudo,
+            Self::Pack(tag) => {
+                if super::extensions::resource(tag).is_some() {
+                    AppUiLocale::Pack(tag)
+                } else {
+                    AppUiLocale::ZhCn
+                }
+            }
+            Self::System
+                if let Some(tag) = system_tag
+                    .and_then(|raw| raw.replace('_', "-").parse::<LanguageIdentifier>().ok())
+                    .and_then(|tag| super::extensions::Tag::try_from(tag.to_string()).ok())
+                    .filter(|tag| super::extensions::resource(*tag).is_some()) =>
+            {
+                AppUiLocale::Pack(tag)
+            }
             Self::System => match system_tag {
                 Some(tag)
                     if tag
@@ -657,17 +672,40 @@ pub enum LocalizationError {
     InvalidLocale(String),
     /// A bundled catalog failed Fluent parsing or registration.
     #[error("invalid bundled Fluent catalog for {locale}: {reason}")]
-    InvalidCatalog {
-        locale: &'static str,
-        reason: String,
-    },
+    InvalidCatalog { locale: String, reason: String },
+}
+
+type UiBundle = FluentBundle<Arc<FluentResource>>;
+
+// Built-in catalogs never change during a process. Share their message indexes
+// on the calling thread, but always resolve installed packs from the current
+// extension snapshot so reload and removal stay visible.
+fn ui_bundle(locale: AppUiLocale) -> Result<Rc<UiBundle>, LocalizationError> {
+    thread_local! {
+        static CHINESE: OnceCell<Rc<UiBundle>> = const { OnceCell::new() };
+        static ENGLISH: OnceCell<Rc<UiBundle>> = const { OnceCell::new() };
+        static PSEUDO: OnceCell<Rc<UiBundle>> = const { OnceCell::new() };
+    }
+    let slot = match locale {
+        AppUiLocale::ZhCn => &CHINESE,
+        AppUiLocale::EnUs => &ENGLISH,
+        AppUiLocale::Pseudo => &PSEUDO,
+        AppUiLocale::Pack(_) => return build_bundle(locale).map(Rc::new),
+    };
+    slot.with(|cell| {
+        if let Some(bundle) = cell.get() {
+            return Ok(Rc::clone(bundle));
+        }
+        let bundle = Rc::new(build_bundle(locale)?);
+        Ok(Rc::clone(cell.get_or_init(|| bundle)))
+    })
 }
 
 /// Immutable formatter for one UI locale snapshot.
 pub struct Localizer {
     locale: AppUiLocale,
-    requested: FluentBundle<Arc<FluentResource>>,
-    fallback: FluentBundle<Arc<FluentResource>>,
+    requested: Rc<UiBundle>,
+    fallback: Rc<UiBundle>,
 }
 
 impl Localizer {
@@ -675,8 +713,8 @@ impl Localizer {
     pub fn new(locale: AppUiLocale) -> Result<Self, LocalizationError> {
         Ok(Self {
             locale,
-            requested: build_bundle(locale)?,
-            fallback: build_bundle(AppUiLocale::ZhCn)?,
+            requested: ui_bundle(locale)?,
+            fallback: ui_bundle(AppUiLocale::ZhCn)?,
         })
     }
 
@@ -1139,36 +1177,36 @@ fn build_bundle(
     locale: AppUiLocale,
 ) -> Result<FluentBundle<Arc<FluentResource>>, LocalizationError> {
     let tag = locale.language_tag();
-    let langid: LanguageIdentifier =
-        tag.parse().map_err(|_| LocalizationError::InvalidLocale(tag.to_owned()))?;
-    let cached = match locale {
-        AppUiLocale::ZhCn => &ZH_CN_RESOURCE,
-        AppUiLocale::Pseudo => &PSEUDO_RESOURCE,
-        AppUiLocale::EnUs => &EN_US_RESOURCE,
+    let invalid = |reason| LocalizationError::InvalidCatalog { locale: tag.to_owned(), reason };
+    let bundled = |cache: &'static OnceLock<Result<Arc<FluentResource>, String>>, text: &str| {
+        cache
+            .get_or_init(|| {
+                let source = if locale == AppUiLocale::Pseudo {
+                    pseudo_catalog(text)?
+                } else {
+                    text.to_owned()
+                };
+                FluentResource::try_new(source)
+                    .map(Arc::new)
+                    .map_err(|(_, errors)| format!("{errors:?}"))
+            })
+            .clone()
+            .map_err(invalid)
     };
-    let resource = cached
-        .get_or_init(|| {
-            let catalog = if locale == AppUiLocale::Pseudo {
-                pseudo_catalog(locale.catalog())?
-            } else {
-                locale.catalog().to_owned()
-            };
-            FluentResource::try_new(catalog)
-                .map(Arc::new)
-                .map_err(|(_, errors)| format!("{errors:?}"))
-        })
-        .as_ref()
-        .map_err(|reason| LocalizationError::InvalidCatalog {
-            locale: tag,
-            reason: reason.clone(),
-        })?;
+    let resource = match locale {
+        AppUiLocale::ZhCn => bundled(&ZH_CN_RESOURCE, ZH_CN_CATALOG)?,
+        AppUiLocale::Pseudo => bundled(&PSEUDO_RESOURCE, ZH_CN_CATALOG)?,
+        AppUiLocale::EnUs => bundled(&EN_US_RESOURCE, EN_US_CATALOG)?,
+        AppUiLocale::Pack(id) => match super::extensions::resource(id) {
+            Some(resource) => resource,
+            None => return build_bundle(AppUiLocale::ZhCn),
+        },
+    };
+    let langid = tag
+        .parse::<LanguageIdentifier>()
+        .map_err(|_| LocalizationError::InvalidLocale(tag.to_owned()))?;
     let mut bundle = FluentBundle::new(vec![langid]);
-    bundle
-        .add_resource(resource.clone())
-        .map_err(|errors| LocalizationError::InvalidCatalog {
-            locale: tag,
-            reason: format!("{errors:?}"),
-        })?;
+    bundle.add_resource(resource).map_err(|errors| invalid(format!("{errors:?}")))?;
     Ok(bundle)
 }
 
@@ -1506,6 +1544,8 @@ mod tests {
             "sequence-apply",
             "sequence-audio",
             "sequence-audio-discrete",
+            "sequence-audio-front-30",
+            "sequence-audio-front-31",
             "sequence-audio-milliseconds",
             "sequence-audio-mono",
             "sequence-audio-samples",
@@ -4547,7 +4587,7 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5546,
+                5941,
                 "{locale} raw catalog ids after CMT-08 Stage B1"
             );
         }
@@ -4670,7 +4710,7 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5546,
+                5941,
                 "{locale} raw catalog ids after CMT-08 Stage B1"
             );
             assert_eq!(
@@ -5713,7 +5753,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5546,
+            5941,
             "{locale} raw catalog ids after CMT-08 Stage B1"
         );
         for key in &new_keys {
@@ -6305,7 +6345,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5546,
+            5941,
             "{locale} raw catalog ids after CMT-08 Stage B1"
         );
         for key in &new_keys {

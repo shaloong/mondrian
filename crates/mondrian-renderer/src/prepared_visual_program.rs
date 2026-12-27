@@ -18,18 +18,26 @@ use mondrian_core::{
 };
 use mondrian_effects::stabilization::StabilizationRecord;
 use mondrian_effects::{
-    effect_registry_revision, prepare_temporal_frame_execution, CompiledEffectGraph,
-    EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext, EffectPreparationContext,
-    EffectProjectGeometry, EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan,
-    EffectVisualSourceWindow, LutPreparationCache, LutPreparationCacheConfig,
+    effect_definition, effect_registry_revision, prepare_temporal_frame_execution,
+    CompiledEffectGraph, EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext,
+    EffectGraphBuildError, EffectImageInputNominalRange, EffectPreparationContext,
+    EffectProcessorInputClock, EffectProcessorSharedInput, EffectProjectGeometry,
+    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan, LutPreparationCache,
+    EffectVisualSourceWindow, LutPreparationCacheConfig, PreparedEffectImageInputs,
     PreparedEffectProgram, PreparedEffectTemporalExecution, PreparedGradeGraph,
 };
 use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
 use mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample;
-use mondrian_timeline::{Clip, PreparedVisualSchedule, Sequence, VideoTransitionType};
+use mondrian_timeline::{
+    Clip, EffectImageInputSource, PreparedVisualSchedule, Sequence, VideoTransitionType,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+
+mod transitions;
+use transitions::PreparedVisualTransition;
+pub use transitions::TimelineRegisteredTransitionPlan;
 
 /// Default number of immutable Sequence execution programs retained by one
 /// Preview or Export consumer.
@@ -93,6 +101,75 @@ type PreparedClipGradeSegments = (
     ClipGradeAssignments,
 );
 type PreparedGradeBlocker = (Arc<str>, PreparedVisualBlockerRetry);
+
+fn prepare_clip_image_inputs(
+    schedule: &PreparedVisualSchedule,
+    clip: &Clip,
+    previous: Option<&PreparedEffectProgram>,
+    range: mondrian_core::TimelineTimeRange,
+) -> std::result::Result<Vec<PreparedEffectImageInputs>, EffectGraphBuildError> {
+    clip.effects
+        .iter()
+        .filter(|effect| effect.is_enabled)
+        .filter_map(|effect| clip.image_inputs_for_effect(effect.id).map(|inputs| (effect, inputs)))
+        .map(|(effect, inputs)| {
+            let definition = effect_definition(&effect.effect_type).ok_or_else(|| {
+                EffectGraphBuildError::DefinitionUnavailable {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                }
+            })?;
+            let ports = inputs
+                .iter()
+                .map(|input| {
+                    let nominal_range = match input.source {
+                        EffectImageInputSource::Upstream => range,
+                        EffectImageInputSource::ClipImage { clip_id } => schedule
+                            .clip_image_nominal_range(clip.id, clip_id)
+                            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            })?,
+                    };
+                    Ok(mondrian_effects::EffectImageInputPort {
+                        name: input.port.clone(),
+                        nominal_range: EffectImageInputNominalRange::Finite(nominal_range),
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, EffectGraphBuildError>>()?;
+            definition.prepare_image_inputs(
+                effect,
+                &ports,
+                EffectProcessorInputClock::Clip,
+                previous.and_then(|program| program.image_input_layout(effect.id)),
+            )
+        })
+        .collect()
+}
+
+fn matches_clip_image_ranges(
+    schedule: &PreparedVisualSchedule,
+    clip: &Clip,
+    program: &PreparedEffectProgram,
+) -> bool {
+    clip.effects.iter().filter(|effect| effect.is_enabled).all(|effect| {
+        clip.image_inputs_for_effect(effect.id).into_iter().flatten().all(|input| {
+            let EffectImageInputSource::ClipImage { clip_id } = input.source else {
+                return true;
+            };
+            let Ok(range) = schedule.clip_image_nominal_range(clip.id, clip_id) else {
+                return false;
+            };
+            program.image_input_layout(effect.id).is_some_and(|layout| {
+                layout.ports().iter().any(|port| {
+                    port.name == input.port
+                        && port.nominal_range == EffectImageInputNominalRange::Finite(range)
+                })
+            })
+        })
+    })
+}
 
 fn prepared_clip_grade_segments(
     sequence: &Sequence,
@@ -169,6 +246,7 @@ fn hierarchical_clip_author_fingerprint(
         .collect::<Vec<_>>();
     let canonical = serde_json::to_vec(&(
         &clip.effects,
+        &clip.effect_image_inputs,
         &clip.masks,
         clip.grade,
         clip.grade_group,
@@ -184,7 +262,7 @@ fn hierarchical_clip_author_fingerprint(
     Ok(hasher.finalize().into())
 }
 
-fn visual_frame_seed(sequence_time: TimelineTime, time_base: Rational) -> i64 {
+pub(crate) fn visual_frame_seed(sequence_time: TimelineTime, time_base: Rational) -> i64 {
     let frame_rate = Rational::new(time_base.den, time_base.num);
     if let Ok(position) = sequence_time.to_frame_position(frame_rate, FrameRounding::Nearest)
         && TimelineTime::from_frame_position(position).ok() == Some(sequence_time)
@@ -360,12 +438,6 @@ enum PreparedVisualBlockerRetry {
     AuthorOrDefinitionChange,
 }
 
-#[derive(Debug, Clone)]
-enum PreparedVisualTransition {
-    Ready,
-    Blocked(Arc<str>),
-}
-
 /// One effect-preparation failure retained without blocking unrelated frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedVisualEffectBlocker {
@@ -531,7 +603,7 @@ impl PreparedClipEffectInputSample {
 pub struct PreparedVisualRangeReachability {
     /// File-backed media assets that can contribute directly.
     pub media_asset_ids: Vec<AssetId>,
-    /// Enabled visual Transitions whose endpoint execution intersects the window.
+    /// Enabled visual Transitions reachable directly or through an ordered input.
     ///
     /// External source-handle Adapters use this typed demand without repeating
     /// Track/Clip range interpretation.
@@ -554,14 +626,14 @@ pub struct PreparedVisualProgramDiagnostics {
     pub sequence_revision: SequenceRevision,
     /// Exact process-local Effect definition registry revision.
     pub effect_registry_revision: u64,
-    /// Visible, enabled Clip occurrences with prepared Effect programs.
+    /// Contributing or referenced Clip occurrences with prepared Effect programs.
     pub prepared_clips: usize,
     /// Prepared Clip programs reused unchanged from the preceding author
     /// revision.
     pub reused_clips: usize,
-    /// Visible, enabled Clip occurrences retained as fail-closed blockers.
+    /// Contributing or referenced Clip occurrences retained as fail-closed blockers.
     pub blocked_clips: usize,
-    /// Visible, enabled visual Transitions whose definitions prepared.
+    /// Visible, enabled visual Transitions ready for ordered visual execution.
     pub prepared_transitions: usize,
     /// Visible, enabled visual Transitions retained as fail-closed blockers.
     pub blocked_transitions: usize,
@@ -625,6 +697,8 @@ pub struct PreparedVisualProgram {
     key: PreparedVisualProgramKey,
     color_engine: Arc<ColorEngine>,
     materialization: PreparedVisualMaterializationContract,
+    nested_color: mondrian_timeline::sequence::NestedProgramColorContract,
+    sequence_duration: TimelineTime,
     schedule: Arc<PreparedVisualSchedule>,
     clip_effects: HashMap<ClipId, PreparedClipEffects>,
     timeline_grade: PreparedTimelineGrade,
@@ -807,10 +881,16 @@ impl PreparedVisualProgram {
             },
         };
 
-        for track in
-            sequence.video_tracks.iter().filter(|track| track.is_visible && !track.is_muted)
-        {
-            for clip in track.clips.iter().filter(|clip| !clip.is_disabled) {
+        let image_sources = schedule
+            .image_dependencies(schedule.source_clips().map(|(id, _)| id))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>();
+        for track in &sequence.video_tracks {
+            for clip in track.clips.iter().filter(|clip| {
+                (track.is_visible && !track.is_muted && !clip.is_disabled)
+                    || image_sources.contains(&clip.id)
+            }) {
                 let (grade_before, grade_after, grade_assignments) =
                     match prepared_clip_grade_segments(sequence, clip, &prepared_grades) {
                         Ok(segments) => segments,
@@ -826,7 +906,8 @@ impl PreparedVisualProgram {
                     || !grade_before.is_empty()
                     || !grade_after.is_empty();
                 let frame_context = if has_processing {
-                    let context = TimelineTimeRange::new(clip.clip_time_in, clip.duration)
+                    let context = schedule
+                        .clip_effect_evaluation_range(clip.id)
                         .map_err(|error| error.to_string())
                         .and_then(|range| {
                             let geometry = EffectProjectGeometry::new(
@@ -890,7 +971,8 @@ impl PreparedVisualProgram {
                             ..
                         } if *previous_fingerprint == author_fingerprint
                             && program.frame_context() == frame_context
-                            && !program.has_external_dependencies() =>
+                            && !program.has_external_dependencies()
+                            && matches_clip_image_ranges(&schedule, clip, program) =>
                         {
                             Some(program.clone())
                         }
@@ -902,13 +984,31 @@ impl PreparedVisualProgram {
                     reused_clips += 1;
                     Ok(program)
                 } else if let Some(frame_context) = frame_context {
-                    prepare_program(
-                        &clip.effects,
-                        &clip.masks,
-                        &grade_before,
-                        &grade_after,
-                        Some(frame_context),
+                    let previous = previous
+                        .and_then(|program| program.clip_effects.get(&clip.id))
+                        .and_then(|effects| match effects {
+                            PreparedClipEffects::Ready { program, .. } => Some(program),
+                            PreparedClipEffects::Blocked { .. } => None,
+                        });
+                    prepare_clip_image_inputs(
+                        &schedule,
+                        clip,
+                        previous,
+                        frame_context.available_range(),
                     )
+                    .and_then(|inputs| {
+                        let resources = resources.with_image_inputs(&inputs);
+                        PreparedEffectProgram::prepare_hierarchical_with_resources(
+                            &clip.effects,
+                            &clip.masks,
+                            &grade_before,
+                            &grade_after,
+                            working_color_space,
+                            Some(frame_context),
+                            resources,
+                            key.auxiliary_preview,
+                        )
+                    })
                 } else {
                     Ok(shared_identity.clone())
                 };
@@ -940,42 +1040,27 @@ impl PreparedVisualProgram {
             }
         }
 
-        for transition in sequence.video_transitions.iter().filter(|transition| {
-            transition.is_enabled
-                && sequence.video_tracks.iter().any(|track| {
-                    track.is_visible
-                        && !track.is_muted
-                        && track.clips.iter().any(|clip| clip.id == transition.left)
-                })
-        }) {
-            let prepared = match &transition.transition_type {
-                VideoTransitionType::CrossDissolve
-                    if transition.properties.iter().next().is_none()
-                        && transition
-                            .params
-                            .as_object()
-                            .is_some_and(|params| params.is_empty()) =>
-                {
-                    prepared_transitions += 1;
-                    PreparedVisualTransition::Ready
-                }
-                VideoTransitionType::CrossDissolve => {
-                    blocked_transitions += 1;
-                    PreparedVisualTransition::Blocked(Arc::from(
-                        "Cross Dissolve carries unsupported definition state",
-                    ))
-                }
-                VideoTransitionType::External { definition_id } => {
-                    blocked_transitions += 1;
-                    PreparedVisualTransition::Blocked(Arc::from(format!(
-                        "requires unavailable definition `{definition_id}`"
-                    )))
-                }
-            };
-            if transitions.insert(transition.id, prepared).is_some() {
+        let transition_geometry = EffectProjectGeometry::new(
+            sequence.settings.resolution.width,
+            sequence.settings.resolution.height,
+            pixel_aspect_ratio,
+        )
+        .map_err(|error| error.to_string());
+        for (transition_id, author) in schedule.video_transition_definitions() {
+            let prepared = PreparedVisualTransition::prepare(
+                transition_id,
+                Arc::clone(author),
+                transition_geometry.clone(),
+            );
+            if prepared.blocker().is_some() {
+                blocked_transitions += 1;
+            } else {
+                prepared_transitions += 1;
+            }
+            if transitions.insert(transition_id, prepared).is_some() {
                 return Err(PreparedVisualProgramError::DuplicateTransitionId {
                     sequence_id: sequence.id,
-                    transition_id: transition.id,
+                    transition_id,
                 });
             }
         }
@@ -1005,6 +1090,13 @@ impl PreparedVisualProgram {
                 authored_preview_resolution_scale: sequence.settings.preview.resolution_scale,
                 title_safe_margin: sequence.settings.title_safe_margin,
             },
+            nested_color: sequence.settings.nested_color_contract(),
+            sequence_duration: sequence.total_duration().map_err(|error| {
+                PreparedVisualProgramError::Schedule {
+                    sequence_id: sequence.id,
+                    reason: error.to_string(),
+                }
+            })?,
             schedule,
             clip_effects,
             timeline_grade,
@@ -1196,9 +1288,26 @@ impl PreparedVisualProgram {
         self.schedule.source_time_base()
     }
 
+    /// Exact total duration of the authored Sequence snapshot.
+    pub const fn total_duration(&self) -> TimelineTime {
+        self.sequence_duration
+    }
+
     /// Static canvas/title facts frozen with this Program.
     pub const fn materialization_contract(&self) -> PreparedVisualMaterializationContract {
         self.materialization
+    }
+
+    /// Derive child color from frozen author facts and the original parent.
+    pub fn nested_render_color_context(
+        &self,
+        parent: &mondrian_timeline::sequence::ProgramColorContext,
+        processing: mondrian_core::timeline_data::NestedColorProcessing,
+    ) -> std::result::Result<
+        mondrian_timeline::sequence::ProgramColorContext,
+        mondrian_timeline::sequence::ProgramColorContextError,
+    > {
+        self.nested_color.resolve(parent, processing)
     }
 
     /// Resolve one exact Clip-local temporal request through the immutable
@@ -1278,6 +1387,24 @@ impl PreparedVisualProgram {
     }
 
     /// Freeze time dependencies before a Media pixel domain is available.
+    pub(crate) fn prepare_clip_temporal_program(
+        &self,
+        placement: TimelineClipExecutionRef,
+        request: &EffectTemporalExecutionRequest,
+        grid: Rational,
+        session: Option<&mut EffectExecutionSession>,
+    ) -> Result<mondrian_effects::PreparedEffectTemporalProgram> {
+        self.prepare_clip_media_frame_program(
+            placement,
+            request,
+            grid,
+            session,
+            false,
+            |_, graph| Ok(graph),
+        )
+    }
+
+    /// Freeze time dependencies before a Media pixel domain is available.
     pub(crate) fn prepare_clip_media_frame_program(
         &self,
         placement: TimelineClipExecutionRef,
@@ -1345,33 +1472,139 @@ impl PreparedVisualProgram {
         node: mondrian_effects::EffectGraphNodeId,
         request: &EffectTemporalExecutionRequest,
     ) -> Result<PreparedEffectTemporalExecution> {
-        self.prepare_clip_input_execution(
+        let (program, request) = self.prepare_clip_input_program(
             placement,
             request,
             self.evaluation_time_base(),
             |program| program.input_for_processor(graph, node),
-        )
+        )?;
+        program
+            .bind_image_domain(&request)
+            .map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
     }
 
-    pub(crate) fn prepare_clip_bound_input_execution(
+    /// Resolve an actual host slot through its exact compiled occurrence and
+    /// the original schedule's frozen author row. IDs alone are not provenance.
+    pub(crate) fn clip_named_image_source(
         &self,
         placement: TimelineClipExecutionRef,
-        stage: &mondrian_effects::CompiledEffectStageBinding,
-        request: &EffectTemporalExecutionRequest,
-        grid: Rational,
-    ) -> Result<PreparedEffectTemporalExecution> {
-        self.prepare_clip_input_execution(placement, request, grid, |program| {
-            program.input_for_stage(stage)
-        })
+        binding: &mondrian_effects::EffectProcessorNamedInputBinding,
+        slot: u16,
+    ) -> Result<(EffectImageInputSource, EffectProcessorSharedInput)> {
+        let unavailable = || MondrianError::EffectGraphEvaluationFailed {
+            reason: "named image input has no matching frozen Clip source".into(),
+        };
+        let program = self.clip_effect_program(placement)?;
+        if binding.clock() != EffectProcessorInputClock::Clip
+            || program.input_for_named_processor(binding).is_none()
+            || slot >= binding.slot_count().get()
+        {
+            return Err(unavailable());
+        }
+        let mondrian_effects::EffectProcessorOccurrenceId::Effect(effect_id) =
+            binding.occurrence_id()
+        else {
+            return Err(unavailable());
+        };
+        let layout = program.image_input_layout(effect_id).ok_or_else(unavailable)?;
+        if layout.ports().len() != usize::from(binding.slot_count().get()) {
+            return Err(unavailable());
+        }
+        let port = &layout.ports()[usize::from(slot)].name;
+        let inputs = self
+            .schedule
+            .clip_effect_image_inputs(placement, effect_id)?
+            .ok_or_else(unavailable)?;
+        let source =
+            inputs.iter().find(|input| &input.port == port).ok_or_else(unavailable)?.source;
+        let shared = match source {
+            EffectImageInputSource::Upstream => EffectProcessorSharedInput::Common,
+            EffectImageInputSource::ClipImage { .. } => {
+                // Same authored picture in several ports has one producer value.
+                let representative = layout
+                    .ports()
+                    .iter()
+                    .position(|port| {
+                        inputs.iter().any(|input| input.port == port.name && input.source == source)
+                    })
+                    .ok_or_else(unavailable)?;
+                EffectProcessorSharedInput::Slot(
+                    u16::try_from(representative).map_err(|_| unavailable())?,
+                )
+            }
+        };
+        Ok((source, shared))
     }
 
-    fn prepare_clip_input_execution(
+    /// Raw Clip dependency, including explicit Upstream connections hidden
+    /// behind NoImage named nodes. Walk the original evaluated IR/stage links;
+    /// this neither executes a second graph nor re-evaluates author parameters.
+    pub(crate) fn clip_requires_source_image(
+        &self,
+        placement: TimelineClipExecutionRef,
+        graph: &CompiledEffectGraph,
+    ) -> Result<bool> {
+        self.schedule.clip_content(placement)?;
+        if graph.requires_source_image() {
+            return Ok(true);
+        }
+        if !graph.requires_processor_input_service() {
+            return Ok(false);
+        }
+        let program = self.clip_effect_program(placement)?;
+        let nodes = graph
+            .graph()
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<HashMap<_, _>>();
+        let mut pending = graph.graph().output.into_iter().collect::<Vec<_>>();
+        let mut visited = std::collections::HashSet::new();
+        let invalid = || MondrianError::EffectGraphEvaluationFailed {
+            reason: "Clip source dependency has no original compiler address".into(),
+        };
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let node = nodes.get(&id).ok_or_else(invalid)?;
+            if matches!(node.kind, mondrian_effects::EffectGraphNodeKind::Source) {
+                return Ok(true);
+            }
+            pending.extend(node.input_ids());
+            if let mondrian_effects::EffectGraphNodeKind::CustomSource {
+                op: mondrian_effects::EffectRenderOp::Custom { processor: Some(processor), .. },
+                ..
+            } = &node.kind
+                && let Some(binding) = processor.named_inputs()
+            {
+                for slot in 0..binding.slot_count().get() {
+                    if self.clip_named_image_source(placement, binding, slot)?.0
+                        == EffectImageInputSource::Upstream
+                    {
+                        pending.push(
+                            program
+                                .input_value_for_named_processor(graph, id)
+                                .ok_or_else(invalid)?,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn prepare_clip_input_program(
         &self,
         placement: TimelineClipExecutionRef,
         request: &EffectTemporalExecutionRequest,
         grid: Rational,
         select: impl FnOnce(&PreparedEffectProgram) -> Option<mondrian_effects::PreparedEffectInput>,
-    ) -> Result<PreparedEffectTemporalExecution> {
+    ) -> Result<(
+        mondrian_effects::PreparedEffectTemporalProgram,
+        EffectTemporalExecutionRequest,
+    )> {
         self.schedule.clip_content(placement)?;
         let program = self.clip_effect_program(placement)?;
         let input = select(program).ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
@@ -1388,9 +1621,10 @@ impl PreparedVisualProgram {
                 .map_err(|reason| MondrianError::EffectGraphEvaluationFailed { reason })?,
         );
         input
-            .prepare_execution(&request, |time| {
+            .prepare_time_program(&request, |time| {
                 self.temporal_frame_seed_on_grid(placement, time, grid)
             })
+            .map(|program| (program, request))
             .map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
     }
 
@@ -1412,7 +1646,7 @@ impl PreparedVisualProgram {
         self.clip_effect_program(placement)
     }
 
-    fn clip_effect_program(
+    pub(crate) fn clip_effect_program(
         &self,
         placement: TimelineClipExecutionRef,
     ) -> Result<&PreparedEffectProgram> {
@@ -1571,14 +1805,11 @@ impl PreparedVisualProgram {
         let mut blockers = self
             .transitions
             .iter()
-            .filter_map(|(transition_id, transition)| match transition {
-                PreparedVisualTransition::Ready => None,
-                PreparedVisualTransition::Blocked(reason) => {
-                    Some(PreparedVisualTransitionBlocker {
-                        transition_id: *transition_id,
-                        reason: Arc::clone(reason),
-                    })
-                }
+            .filter_map(|(transition_id, transition)| {
+                transition.blocker().map(|reason| PreparedVisualTransitionBlocker {
+                    transition_id: *transition_id,
+                    reason: Arc::clone(reason),
+                })
             })
             .collect::<Vec<_>>();
         blockers.sort_by_key(|blocker| blocker.transition_id.to_string());
@@ -1638,12 +1869,30 @@ impl PreparedVisualProgram {
                 }
                 FlatVisualItem::Transition(transition) => {
                     self.ensure_transition_ready(transition.transition_id)?;
-                    self.preflight_clip(&transition.left, &mut reachability)?;
-                    self.preflight_clip(&transition.right, &mut reachability)?;
+                    if let Some((left, right)) = transition.inputs.evaluated() {
+                        self.preflight_clip(left, &mut reachability)?;
+                        self.preflight_clip(right, &mut reachability)?;
+                    }
                 }
             }
         }
         Ok(reachability)
+    }
+
+    /// Time windows in which this Program can emit a visible placement.
+    /// Includes transition endpoints and nested placements. A Timeline Grade
+    /// alone cannot create content or advance an ordered image processor.
+    pub(crate) fn occupied_visual_windows(
+        &self,
+        first: TimelineTime,
+        last: TimelineTime,
+    ) -> Result<Vec<(TimelineTime, TimelineTime)>> {
+        Ok(self
+            .schedule
+            .range_clips(first, last)?
+            .into_iter()
+            .map(|clip| (clip.first_sequence_time, clip.last_sequence_time))
+            .collect())
     }
 
     /// Preflight immutable media dependencies over one inclusive Sequence-time
@@ -1662,6 +1911,26 @@ impl PreparedVisualProgram {
     ) -> Result<PreparedVisualRangeReachability> {
         let clips = self.schedule.range_clips(first, last)?;
         let mut reachability = PreparedVisualRangeReachability::default();
+        let history = self.adjustment_source_inventory(clips.iter().filter_map(|clip| {
+            matches!(clip.content, ClipContent::AdjustmentLayer { .. }).then_some(clip.placement)
+        }))?;
+        let roots = clips
+            .iter()
+            .map(|clip| clip.placement.clip_id)
+            .chain(history.clips.iter().map(|(id, _)| *id));
+        let pictures = self.schedule.image_dependencies(roots);
+        // A named host fetch chooses its exact time at invocation. Only the
+        // potential ordered prefix and its authored picture edges are frozen.
+        for (_, content) in pictures.into_iter().chain(history.clips) {
+            record_range_source(content, &mut reachability)?;
+            if let ClipContent::NestedSequence { sequence_id, .. } = content {
+                reachability.nested_demands.push(PreparedVisualNestedRangeDemand {
+                    sequence_id: *sequence_id,
+                    range: PreparedVisualNestedRange::WholeSequence,
+                });
+            }
+        }
+        reachability.transition_ids.extend(history.transition_ids);
         for clip in clips {
             match clip.placement.endpoint {
                 TimelineClipEndpointContext::TransitionLeft { transition_id }
@@ -1670,14 +1939,8 @@ impl PreparedVisualProgram {
                 }
                 TimelineClipEndpointContext::Ordinary => {}
             }
-            if let Some(asset_id) = clip.content.media_asset_id() {
-                reachability.media_asset_ids.push(asset_id);
-            }
+            record_range_source(&clip.content, &mut reachability)?;
             if let ClipContent::BasicTitle { title } = &clip.content {
-                title.validate_author_state()?;
-                reachability.basic_title_font_queries.push(BasicTitleFontQuery::from_title(
-                    &title.evaluate(TimelineTime::ZERO)?,
-                ));
                 if let Some(lines) = title.metadata_lines()? {
                     let mut sound = lines
                         .into_iter()
@@ -1953,6 +2216,34 @@ impl PreparedVisualProgram {
         Ok(samples)
     }
 
+    /// Conservative runtime recipe inventory for selected Adjustments. A
+    /// declared Upstream port survives parameter-dependent graph selection.
+    /// Ordinary input-service stages can also request the entering canvas.
+    pub fn adjustment_source_inventory(
+        &self,
+        adjustments: impl IntoIterator<Item = TimelineClipExecutionRef>,
+    ) -> Result<mondrian_timeline::visual_schedule::PreparedAdjustmentSourceInventory<'_>> {
+        let mut selected = Vec::new();
+        for placement in adjustments {
+            let Some(PreparedClipEffects::Ready { program, .. }) =
+                self.clip_effects.get(&placement.clip_id)
+            else {
+                continue;
+            };
+            if self.schedule.clip_has_declared_upstream_input(placement)? {
+                selected.push(placement);
+                continue;
+            }
+            let graph = program.evaluate(TimelineTime::ZERO).map_err(|error| {
+                MondrianError::EffectGraphEvaluationFailed { reason: error.to_string() }
+            })?;
+            if graph.requires_processor_input_service() && graph.requires_source_image() {
+                selected.push(placement);
+            }
+        }
+        self.schedule.adjustment_source_inventory(selected)
+    }
+
     pub(crate) fn evaluate_clip_effects(
         &self,
         clip_id: ClipId,
@@ -2095,7 +2386,8 @@ impl PreparedVisualProgram {
     pub(crate) fn ensure_transition_ready(&self, transition_id: VideoTransitionId) -> Result<()> {
         match self.transitions.get(&transition_id) {
             Some(PreparedVisualTransition::Ready) => Ok(()),
-            Some(PreparedVisualTransition::Blocked(reason)) => {
+            Some(transition) => {
+                let reason = transition.blocker().expect("only built-in Transition is ready");
                 Err(transition_blocker_error(transition_id, reason))
             }
             None => Err(MondrianError::WorkflowStepFailed {
@@ -2211,6 +2503,22 @@ impl PreparedVisualProgram {
     ) -> std::result::Result<bool, PreparedVisualProgramDependencyError> {
         self.dependency_refresh_required().map(|required| !required)
     }
+}
+
+fn record_range_source(
+    content: &ClipContent,
+    reachability: &mut PreparedVisualRangeReachability,
+) -> Result<()> {
+    if let Some(asset_id) = content.media_asset_id() {
+        reachability.media_asset_ids.push(asset_id);
+    }
+    if let ClipContent::BasicTitle { title } = content {
+        title.validate_author_state()?;
+        reachability.basic_title_font_queries.push(BasicTitleFontQuery::from_title(
+            &title.evaluate(TimelineTime::ZERO)?,
+        ));
+    }
+    Ok(())
 }
 
 /// Immutable proof that one prepared Program was checked against one exact
@@ -2333,16 +2641,19 @@ fn prepared_visual_program_retained_bytes_estimate(
     clip_effects: &HashMap<ClipId, PreparedClipEffects>,
     transitions: &HashMap<VideoTransitionId, PreparedVisualTransition>,
 ) -> usize {
-    let author_payload_bytes = match serde_json::to_vec(&(
-        &sequence.video_tracks,
-        &sequence.video_transitions,
-        &sequence.scene_lights,
-    )) {
-        Ok(payload) => payload.len(),
-        Err(_) => usize::MAX,
-    };
+    // The schedule retains Track and Transition author data through COW
+    // handles. Measure their heap allocations once for this owner; the
+    // compact schedule indexes and executable programs are charged below.
+    let mut author = mondrian_core::AuthoringFootprintCollector::new();
+    let author_payload_bytes = author
+        .collect(&sequence.video_tracks)
+        .and_then(|()| author.collect(&sequence.video_transitions))
+        .and_then(|()| author.collect(&sequence.scene_lights))
+        .map_or(usize::MAX, |()| {
+            usize::try_from(author.finish().total_bytes()).unwrap_or(usize::MAX)
+        });
     let mut retained = std::mem::size_of::<PreparedVisualProgram>()
-        .saturating_add(author_payload_bytes.saturating_mul(4))
+        .saturating_add(author_payload_bytes)
         .saturating_add(
             schedule
                 .video_tracks
@@ -2375,12 +2686,7 @@ fn prepared_visual_program_retained_bytes_estimate(
         });
     }
     for transition in transitions.values() {
-        retained = retained.saturating_add(match transition {
-            PreparedVisualTransition::Ready => std::mem::size_of::<PreparedVisualTransition>(),
-            PreparedVisualTransition::Blocked(reason) => {
-                reason.len().saturating_add(std::mem::size_of::<PreparedVisualTransition>())
-            }
-        });
+        retained = retained.saturating_add(transition.retained_bytes_estimate());
     }
     retained
 }
@@ -3055,6 +3361,20 @@ impl Default for PreparedVisualProgramCache {
 }
 
 #[cfg(test)]
+pub(crate) fn with_stable_effect_registry<T>(mut operation: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..64 {
+        let before = effect_registry_revision();
+        let Some(result) = operation() else {
+            continue;
+        };
+        if effect_registry_revision() == before {
+            return result;
+        }
+    }
+    panic!("Effect registry did not stabilize during cache test")
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::timeline_render_plan::evaluate_timeline_render_plan;
@@ -3071,7 +3391,9 @@ pub(crate) mod tests {
         EffectRoiPropagation, EffectStateModel, EffectTemporalInputExtent, EffectTemporalSpan,
         EffectType,
     };
-    use mondrian_timeline::{Clip, Track, VideoTransition};
+    use mondrian_timeline::{Clip, Track, VideoTransition, VideoTransitionType};
+    #[path = "registered_transitions.rs"]
+    mod registered_transitions;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn tt(frame: i64, rate: Rational) -> TimelineTime {
@@ -3091,19 +3413,6 @@ pub(crate) mod tests {
             }
         }
         panic!("Effect registry did not stabilize during test")
-    }
-
-    fn with_stable_effect_registry<T>(mut operation: impl FnMut() -> Option<T>) -> T {
-        for _ in 0..64 {
-            let before = effect_registry_revision();
-            let Some(result) = operation() else {
-                continue;
-            };
-            if effect_registry_revision() == before {
-                return result;
-            }
-        }
-        panic!("Effect registry did not stabilize during cache test")
     }
 
     #[test]
@@ -3620,6 +3929,51 @@ pub(crate) mod tests {
         track.add_clip(clip).expect("add solid Clip");
         sequence.video_tracks.push(track);
         sequence
+    }
+
+    #[test]
+    fn image_connections_are_not_ignored_or_reused_as_fixed_input_programs() {
+        let effect = identity_effect_with_contract("image-connections", cpu_float_contract());
+        let effect_id = effect.id;
+        let mut sequence = single_solid_sequence(Some(effect));
+        let clip_id = sequence.video_tracks[0].clips[0].id;
+        let mut cache = PreparedVisualProgramCache::default();
+        let ordinary = cache.prepare(&sequence).unwrap();
+        assert!(ordinary.blockers().is_empty());
+        let before = hierarchical_clip_author_fingerprint(
+            &sequence,
+            &sequence.video_tracks[0].clips[0],
+            sequence.settings.color.working_color_space,
+        )
+        .unwrap();
+        sequence.video_tracks[0].clips[0]
+            .set_effect_image_inputs(effect_id, Some(vec![]))
+            .unwrap();
+        let after = hierarchical_clip_author_fingerprint(
+            &sequence,
+            &sequence.video_tracks[0].clips[0],
+            sequence.settings.color.working_color_space,
+        )
+        .unwrap();
+        assert_ne!(before, after);
+        // Same revision deliberately exercises the checked author fingerprint,
+        // not an accidentally bumped revision in a test fixture.
+        let bound = cache.prepare(&sequence).unwrap();
+        assert!(!Arc::ptr_eq(&ordinary, &bound));
+        let blockers = bound.blockers();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].clip_id, clip_id);
+        assert!(blockers[0].reason.contains("does not declare compiler-selected image inputs"));
+        sequence.video_tracks[0].clips[0].effects[0].is_enabled = false;
+        assert!(
+            cache.prepare(&sequence).unwrap().blockers().is_empty(),
+            "disabled effect bypasses its unbound inputs"
+        );
+        sequence.video_tracks[0].clips[0].effects[0].is_enabled = true;
+        sequence.video_tracks[0].clips[0]
+            .set_effect_image_inputs(effect_id, None)
+            .unwrap();
+        assert!(cache.prepare(&sequence).unwrap().blockers().is_empty());
     }
 
     fn cpu_float_contract() -> EffectExecutionContract {
@@ -4227,61 +4581,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn project_color_engine_rebind_prepares_resources_and_retires_cached_snapshot() {
-        let effect_type = EffectType::External("test.visual.project-color-engine".to_owned());
-        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed_by_preparer = Arc::clone(&observed);
-        register_effect_definition(
-            EffectDefinition::new(
-                effect_type.key(),
-                "Project color fixture",
-                Default::default(),
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(cpu_float_contract())
-            .with_prepared_graph_builder(Arc::new(
-                move |_, working_space, resources| {
-                    let engine =
-                        resources.color_engine().expect("project engine for effect preparation");
-                    let space = mondrian_core::ocio_color_space_identity_name(working_space.into());
-                    let processor =
-                        mondrian_core::OcioNamedColorSpaceTransform::prepare(engine, space, space)
-                            .expect("resolve the named processor in the bound project config");
-                    observed_by_preparer.lock().unwrap().push(processor.identity().0.clone());
-                    Ok(mondrian_effects::PreparedEffectEvaluator::new(Arc::new(
-                        |_, _, _| Ok(()),
-                    )))
-                },
-            )),
-        )
-        .expect("register project color fixture");
-        let sequence = single_solid_sequence(Some(EffectNode::new(effect_type)));
-        let default_engine = ColorEngine::mondrian_standard();
-        let legacy_engine = ColorEngine::MondrianStandard {
-            package: mondrian_core::MondrianStandardPackageIdentity::V2,
+    fn visual_author_residency_charges_the_shared_binary_allocation() {
+        use mondrian_core::{automation::PropertyDescriptor, ParameterBytes};
+
+        let make_sequence = |bytes| {
+            let mut effect = EffectNode::new(EffectType::External("disabled-binary".into()));
+            effect.is_enabled = false;
+            effect.properties.define(PropertyDescriptor::new(
+                "payload",
+                "Payload",
+                PropertyValue::Bytes(ParameterBytes::new(bytes).unwrap()),
+            ));
+            single_solid_sequence(Some(effect))
         };
-        let (first, second) = with_stable_effect_registry(|| {
-            let mut cache = PreparedVisualProgramCache::new(4);
-            let snapshot = PreparedVisualAuthorSnapshotIdentity::new(11);
-            let first = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
-            cache.bind_project_color_engine(&default_engine);
-            let reused = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
-            assert!(Arc::ptr_eq(first.program(), reused.program()));
-            cache.bind_project_color_engine(&legacy_engine);
-            let second = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
-            let raw = cache.prepare(&sequence).ok()?;
-            assert!(Arc::ptr_eq(second.program(), &raw));
-            Some((first, second))
-        });
-        assert_eq!(first.program().color_engine(), &default_engine);
-        assert_eq!(second.program().color_engine(), &legacy_engine);
-        assert_ne!(
-            first.program().key().color_engine_identity,
-            second.program().key().color_engine_identity
-        );
-        let observed = observed.lock().unwrap();
-        assert!(observed.contains(&default_engine));
-        assert!(observed.contains(&legacy_engine));
+        let baseline = prepare_stable(&make_sequence(Vec::new())).retained_bytes_estimate();
+        let payload_bytes = 1024 * 1024;
+        let with_payload =
+            prepare_stable(&make_sequence(vec![0x17; payload_bytes])).retained_bytes_estimate();
+
+        // The default and instance properties share the same immutable value
+        // in the schedule. Its allocation is charged once, at decoded size.
+        assert_eq!(with_payload - baseline, payload_bytes);
     }
 
     #[test]
@@ -4585,6 +4905,87 @@ pub(crate) mod tests {
         assert_eq!(placement_only.reused_clips, 2);
         assert_eq!(effect_changed.prepared_clips, 2);
         assert_eq!(effect_changed.reused_clips, 1);
+    }
+
+    #[test]
+    fn transition_window_changes_reprepare_only_affected_clip_contexts() {
+        let rate = Rational::new(16, 1);
+        let at = |frame| TimelineTime::new(frame, rate.num).unwrap();
+        let range = |program: &PreparedVisualProgram, clip_id: mondrian_core::ClipId| match program
+            .clip_effects
+            .get(&clip_id)
+            .unwrap()
+        {
+            PreparedClipEffects::Ready { program, .. } => {
+                program.frame_context().unwrap().available_range()
+            }
+            PreparedClipEffects::Blocked { reason, .. } => panic!("blocked Clip: {reason}"),
+        };
+        let (before, extended, restored, frozen_before, reused) =
+            with_stable_effect_registry(|| {
+                let mut sequence = Sequence::new("Stable native owner windows");
+                sequence.settings.frame_rate = rate;
+                sequence.video_tracks.clear();
+                let mut track = Track::new_video("Cuts");
+                for start in [0, 8, 16] {
+                    let mut clip =
+                        Clip::new_solid_color(AssetId::new(), Color::WHITE, at(start), at(8))
+                            .unwrap();
+                    clip.add_effect_node(EffectNode::with_defaults(EffectType::GaussianBlur));
+                    track.add_clip(clip).unwrap();
+                }
+                let ids = [track.clips[0].id, track.clips[1].id, track.clips[2].id];
+                sequence.video_tracks.push(track);
+                let mut cache = PreparedVisualProgramCache::new(4);
+                let prepare =
+                    |cache: &mut PreparedVisualProgramCache, sequence: &Sequence| match cache
+                        .prepare(sequence)
+                    {
+                        Ok(program) => Some(program),
+                        Err(PreparedVisualProgramError::EffectRegistryChanged { .. }) => None,
+                        Err(error) => panic!("unexpected preparation error: {error}"),
+                    };
+                let first = prepare(&mut cache, &sequence)?;
+                let before = ids.map(|id| range(&first, id));
+                sequence.video_transitions.push(VideoTransition::cross_dissolve(
+                    ids[0],
+                    ids[1],
+                    TimelineTimeRange::new(at(6), at(4)).unwrap(),
+                ));
+                sequence.revision = sequence.revision.checked_next().unwrap();
+                let changed = prepare(&mut cache, &sequence)?;
+                let extended = ids.map(|id| range(&changed, id));
+                sequence.video_transitions[0].is_enabled = false;
+                sequence.revision = sequence.revision.checked_next().unwrap();
+                let disabled = prepare(&mut cache, &sequence)?;
+                Some((
+                    before,
+                    extended,
+                    ids.map(|id| range(&disabled, id)),
+                    ids.map(|id| range(&first, id)),
+                    [
+                        changed.diagnostics().reused_clips,
+                        disabled.diagnostics().reused_clips,
+                    ],
+                ))
+            });
+        let visible = TimelineTimeRange::new(at(0), at(8)).unwrap();
+        assert_eq!(before, [visible; 3]);
+        assert_eq!(
+            extended,
+            [
+                TimelineTimeRange::new(at(0), at(10)).unwrap(),
+                TimelineTimeRange::new(at(-2), at(10)).unwrap(),
+                visible
+            ]
+        );
+        assert_eq!(restored, before);
+        assert_eq!(frozen_before, before);
+        assert_eq!(
+            reused,
+            [1, 1],
+            "unrelated Clip must keep its compiled context"
+        );
     }
 
     #[test]

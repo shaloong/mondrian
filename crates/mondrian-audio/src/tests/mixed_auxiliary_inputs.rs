@@ -112,6 +112,7 @@ fn instance(id: &str) -> AudioProcessorInstance {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: id.into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -409,14 +410,14 @@ fn isolated_mixed_auxiliary_input_pdc_and_target_time_gain() {
 }
 
 #[test]
-fn mixed_auxiliary_input_contract_keeps_key_and_mapping_refusals() {
+fn mixed_auxiliary_input_contract_validates_keys_independently_of_routing() {
     let mut contract = MixedAuxFactory.auxiliary_input_contract();
-    contract.validate(AudioChannelLayout::Stereo).unwrap();
+    contract.validate_keys().unwrap();
     contract.buses[0].channel_layout = AudioChannelLayout::discrete(3).unwrap();
-    assert!(contract.validate(AudioChannelLayout::Stereo).is_err());
+    contract.validate_keys().unwrap();
     for key in ["stereo", "", "bad\nkey"] {
         let mut contract = MixedAuxFactory.auxiliary_input_contract();
         contract.buses[0].bus_key = key.into();
-        assert!(contract.validate(AudioChannelLayout::Stereo).is_err());
+        assert!(contract.validate_keys().is_err());
     }
 }

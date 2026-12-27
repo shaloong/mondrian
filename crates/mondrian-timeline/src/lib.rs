@@ -21,6 +21,7 @@ mod clip_fragment;
 pub mod clip_linking;
 mod cut_edit;
 pub mod dynamic_hdr;
+pub mod effect_image_inputs;
 pub mod grade;
 pub mod insert_edit;
 pub mod keyframe;
@@ -83,12 +84,17 @@ pub use clip_linking::{
     ClipLinkEditRequest,
 };
 pub use cut_edit::{
-    apply_roll_edit, apply_slide_edit, apply_slip_edit, apply_split_edit, assess_roll_edit,
-    assess_slide_edit, assess_slip_edit, assess_split_edit, prepare_trimmed_clip_at_time,
-    CutEditError, RollEditOutcome, RollEditRequest, SlideEditOutcome, SlideEditRequest,
-    SlipEditOutcome, SlipEditRequest, SplitEditOutcome, SplitEditRequest,
+    apply_slip_edit, apply_slip_edits, apply_split_edit, assess_roll_edit, assess_slide_edit,
+    assess_slip_edit, assess_split_edit, prepare_roll_edit, prepare_slide_edit,
+    prepare_trimmed_clip_at_time, trim_edge_delta_bounds, CutEditError, CutSourceExtent,
+    PreparedRollEdit, PreparedSlideEdit, RollEditBoundary, RollEditOutcome, RollEditRequest,
+    SlideEditOutcome, SlipEditOutcome, SlipEditRequest, SplitEditOutcome, SplitEditRequest,
 };
 pub use dynamic_hdr::*;
+pub use effect_image_inputs::{
+    EffectImageInput, EffectImageInputConnections, EffectImageInputError, EffectImageInputSource,
+    MAX_EFFECT_IMAGE_INPUTS,
+};
 pub use grade::{GradeGroup, GradeScope};
 pub use insert_edit::{
     apply_insert_edit, InsertAutomationPolicy, InsertEditError, InsertEditOutcome,

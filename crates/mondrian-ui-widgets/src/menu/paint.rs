@@ -68,13 +68,35 @@ pub(crate) fn paint_menu_trigger_label(
     let clip = Rect::new(rect.x + padding_x, rect.y, text_width, rect.height);
     ctx.push_clip(clip);
     let font_size = trigger_font_size(ctx, style);
+    let display = clipped_label(label, font_size, text_width);
     ctx.encoder.draw_text(
-        label,
+        &display,
         font_size,
         Point::new(rect.x + padding_x, trigger_text_y(rect, font_size, style)),
         color,
     );
     ctx.pop_clip();
+}
+
+fn clipped_label(label: &str, size: f32, width: f32) -> std::borrow::Cow<'_, str> {
+    if measure_single_line(label, size).0 <= width {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut display = String::from("…");
+    if measure_single_line(&display, size).0 > width {
+        return std::borrow::Cow::Borrowed("");
+    }
+    // Measure complete candidates so mixed scripts, kerning and the ellipsis
+    // occupy the same width as the painted run.
+    let ends: Vec<_> = label.grapheme_indices(true).map(|(index, _)| index).collect();
+    let count = ends.partition_point(|&end| {
+        display.clear();
+        display.push_str(&label[..end]);
+        display.push('…');
+        measure_single_line(&display, size).0 <= width
+    });
+    std::borrow::Cow::Owned(format!("{}…", &label[..ends[count.saturating_sub(1)]]))
 }
 
 // ── Popup chrome ─────────────────────────────────────────────────────────────────
@@ -162,8 +184,9 @@ pub(crate) fn paint_menu_row(
     let text_clip = Rect::new(text_x, rect.y, (text_right - text_x).max(0.0), rect.height);
     if text_clip.width > 0.0 {
         ctx.push_clip(text_clip);
+        let display = clipped_label(label, font_size, text_clip.width);
         ctx.encoder.draw_text(
-            label,
+            &display,
             font_size,
             Point::new(text_x, menu_row_text_y(rect, font_size)),
             text_color,
@@ -378,7 +401,9 @@ pub(crate) fn paint_open_menu_with_submenu(
     ctx.pop_clip();
 
     let total_items = items.len();
-    let visible_count = super::geometry::visible_item_count(total_items, max_visible_items);
+    let visible_count = ((menu_bg.height - 2.0 * super::MenuMetrics::current().popup_padding)
+        / item_height)
+        .round() as usize;
     paint_menu_scrollbar(
         ctx,
         menu_bg,
@@ -406,7 +431,13 @@ pub(crate) fn paint_open_menu_with_submenu(
             break;
         }
         let parent_rect = item_rect(current_bg, sub_idx, item_height, current_scroll);
-        let sub_bg = submenu_rect(parent_rect, children, max_visible_items, item_height);
+        let sub_bg = submenu_rect(
+            parent_rect,
+            children,
+            max_visible_items,
+            item_height,
+            overlay_viewport.get(),
+        );
 
         paint_menu_popup_chrome(ctx, sub_bg);
         ctx.push_clip(sub_bg.inset(1.0, 1.0));

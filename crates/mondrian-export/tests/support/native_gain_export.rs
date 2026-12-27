@@ -119,7 +119,7 @@ pub fn export_gain_case(
     let dependency = ExportMediaDependency {
         source_asset_name: None,
         path: source,
-        source_fingerprint: fingerprint.clone(),
+        source_fingerprint: fingerprint,
         source_container: "wav".into(),
         source_video_stream: None,
         video_stream_index: None,

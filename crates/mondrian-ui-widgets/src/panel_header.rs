@@ -14,7 +14,6 @@ pub const HEADER_TITLE_WITH_SUBTITLE_HEIGHT: f32 = 60.0;
 pub const FILTER_INPUT_HEIGHT: f32 = 30.0;
 pub const FILTER_INPUT_GAP: f32 = 10.0;
 pub const HEADER_CONTENT_PADDING: f32 = 8.0;
-const EMBEDDED_FILTER_TOP_PADDING: f32 = 8.0;
 
 /// Panel header chrome with optional title, subtitle, and filter input zone.
 ///
@@ -77,14 +76,20 @@ impl PanelHeader {
     pub fn height(&self) -> f32 {
         let base = self.title_block_height();
         if self.has_filter {
-            let top_pad = if self.show_text {
-                0.0
-            } else {
-                EMBEDDED_FILTER_TOP_PADDING
-            };
-            base + top_pad + FILTER_INPUT_HEIGHT + FILTER_INPUT_GAP
+            let (top, height, _) = self.filter_metrics();
+            base + top + height + FILTER_INPUT_GAP
         } else {
             base
+        }
+    }
+
+    fn filter_metrics(&self) -> (f32, f32, f32) {
+        if self.show_text {
+            (0.0, FILTER_INPUT_HEIGHT, HEADER_CONTENT_PADDING)
+        } else {
+            let spacing = &mondrian_ui_theme::current_theme().spacing;
+            let inset = spacing.inspector_content_margin;
+            (inset, spacing.inspector_field_height + spacing.xs, inset)
         }
     }
 
@@ -93,16 +98,17 @@ impl PanelHeader {
         if !self.has_filter {
             return None;
         }
+        let (top, height, inset) = self.filter_metrics();
         let y = if self.show_text {
             bounds.y + self.title_block_height() - 4.0
         } else {
-            bounds.y + EMBEDDED_FILTER_TOP_PADDING
+            bounds.y + top
         };
         Some(Rect::new(
-            bounds.x + HEADER_CONTENT_PADDING,
+            bounds.x + inset,
             y,
-            (bounds.width - HEADER_CONTENT_PADDING * 2.0).max(0.0),
-            FILTER_INPUT_HEIGHT,
+            (bounds.width - inset * 2.0).max(0.0),
+            height,
         ))
     }
 
@@ -198,6 +204,9 @@ mod tests {
         let header = PanelHeader::new("Test").with_embedded().with_filter(true);
         let bounds = Rect::new(0.0, 0.0, 300.0, 200.0);
         let rect = header.filter_input_rect(bounds).unwrap();
-        assert_eq!(rect.y, 8.0); // EMBEDDED_FILTER_TOP_PADDING
+        let spacing = &mondrian_ui_theme::current_theme().spacing;
+        assert_eq!(rect.y, spacing.inspector_content_margin);
+        assert_eq!(rect.x, rect.y);
+        assert_eq!(rect.y + rect.height + FILTER_INPUT_GAP, header.height());
     }
 }

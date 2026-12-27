@@ -917,6 +917,7 @@ pub(super) fn render_program_audio_reference(
     let buffer = renderer.render(
         AudioPcmRenderRequest {
             transport_activity: None,
+            loop_position: None,
             start_sample,
             frame_count,
             sample_rate,

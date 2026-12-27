@@ -252,6 +252,7 @@ pub fn field_order_label(value: FieldOrder) -> &'static str {
 /// Human-readable label for an alpha interpretation mode.
 pub fn alpha_interpretation_label(value: AlphaInterpretation) -> &'static str {
     match value {
+        AlphaInterpretation::Auto => "自动 Alpha",
         AlphaInterpretation::Straight => "直通 Alpha",
         AlphaInterpretation::Premultiplied => "预乘 Alpha",
         AlphaInterpretation::Ignore => "忽略 Alpha",
@@ -452,6 +453,7 @@ mod tests {
     #[test]
     fn alpha_interpretation_label_covers_all_variants() {
         let modes = [
+            AlphaInterpretation::Auto,
             AlphaInterpretation::Straight,
             AlphaInterpretation::Premultiplied,
             AlphaInterpretation::Ignore,

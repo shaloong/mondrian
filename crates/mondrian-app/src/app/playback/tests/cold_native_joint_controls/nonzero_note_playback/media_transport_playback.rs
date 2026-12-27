@@ -26,23 +26,50 @@ fn app_owned_vst3_media_preroll_enqueues_meter_pcm() {
 }
 
 fn qualify(clap_format: bool, meter: bool) {
-    qualify_with_author_surface(clap_format, meter, false);
+    qualify_with_author_surface(
+        clap_format,
+        if meter { Music::Meter } else { Music::None },
+        false,
+    );
 }
 
 #[test]
 #[ignore = "current Product and owned CLAP meter fixture; actual musical dialog to software PCM"]
 fn app_owned_clap_musical_dialog_enqueues_meter_pcm() {
-    qualify_with_author_surface(true, true, true);
+    qualify_with_author_surface(true, Music::Meter, true);
 }
 
 #[test]
 #[ignore = "current Product and owned VST3 meter fixture; actual musical dialog to software PCM"]
 fn app_owned_vst3_musical_dialog_enqueues_meter_pcm() {
-    qualify_with_author_surface(false, true, true);
+    qualify_with_author_surface(false, Music::Meter, true);
 }
 
-fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: bool) {
-    let seek_frame = if meter { 63 } else { 1 };
+#[test]
+#[ignore = "current Product and native CLAP transport events; actual musical dialog and Media PCM"]
+fn app_owned_clap_musical_dialog_enqueues_step_tempo_pcm() {
+    qualify_with_author_surface(true, Music::Steps, true);
+}
+
+#[test]
+#[ignore = "current Product and native VST3 tempo chunks; actual musical dialog and Media PCM"]
+fn app_owned_vst3_musical_dialog_enqueues_step_tempo_pcm() {
+    qualify_with_author_surface(false, Music::Steps, true);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Music {
+    None,
+    Meter,
+    Steps,
+}
+
+fn qualify_with_author_surface(clap_format: bool, music: Music, musical_dialog: bool) {
+    let seek_frame = match music {
+        Music::None => 1,
+        Music::Meter => 63,
+        Music::Steps => 0,
+    };
     let start_sample = seek_frame * 2_000;
     let material = |name| {
         let path = std::path::PathBuf::from(std::env::var_os(name).expect("native input"));
@@ -87,7 +114,11 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
             clap.install_library(material("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN")).unwrap();
         assert_eq!(descriptors.len(), 1);
         assert_eq!(descriptors[0].plugin_id, "org.mondrian.fixture.sidechain");
-        let mut seed = vec![if meter { 16 } else { 6 }];
+        let mut seed = vec![match music {
+            Music::None => 6,
+            Music::Meter => 16,
+            Music::Steps => 25,
+        }];
         seed.extend_from_slice(&0.5_f32.to_le_bytes());
         clap.create_instance(&descriptors[0].plugin_id, render, Some(seed)).unwrap()
     } else {
@@ -98,7 +129,12 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
         let mut seed = b"MSS1".to_vec();
         seed.extend_from_slice(&1_u32.to_le_bytes());
         seed.extend_from_slice(&0.5_f64.to_le_bytes());
-        seed.extend_from_slice(&(if meter { 9_u32 } else { 3 }).to_le_bytes());
+        let mode: u32 = match music {
+            Music::None => 3,
+            Music::Meter => 9,
+            Music::Steps => 12,
+        };
+        seed.extend_from_slice(&mode.to_le_bytes());
         vst3.create_instance(&descriptors[0].class_id, render, Some(seed)).unwrap()
     };
     instance.parameters.clear();
@@ -108,7 +144,7 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
     sequence.settings.frame_rate = mondrian_core::Rational::FPS_24;
     sequence.settings.audio_sample_rate = 48_000;
     sequence.settings.audio_channel_layout = layout;
-    let reference = meter.then(|| {
+    let reference = (music == Music::Meter).then(|| {
         mondrian_core::MusicalTimeReference::new(
             TimelineTime::new(2, 48_000).unwrap(),
             TimelineTime::new(3, 4).unwrap(),
@@ -162,7 +198,7 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
     state.test_set_sequence(Some(sequence));
     state.test_set_asset_library(Some(library.clone()));
     state.synchronize_playback_authoring_binding().unwrap();
-    if meter {
+    if music != Music::None {
         let generation = state.project_author_generation();
         if musical_dialog {
             use crate::app::ui_actions::{
@@ -174,12 +210,29 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
             assert!(root
                 .handle_shell_action(app_shell_musical_time_action(), &platform, None)
                 .is_none());
-            for update in [
-                MusicalTimeDraftUpdate::Enabled(true),
-                MusicalTimeDraftUpdate::Tempo("80".into()),
-                MusicalTimeDraftUpdate::Origin("2/48000".into()),
-                MusicalTimeDraftUpdate::Signature("7/8".into()),
-            ] {
+            let mut updates = vec![MusicalTimeDraftUpdate::Enabled(true)];
+            if music == Music::Steps {
+                updates.extend([
+                    MusicalTimeDraftUpdate::Tempo("120".into()),
+                    MusicalTimeDraftUpdate::Origin("9/48000".into()),
+                ]);
+                for (time, tempo) in [("13/96000", "80"), ("27/192000", "240"), ("12/48000", "80")]
+                {
+                    updates.extend([
+                        MusicalTimeDraftUpdate::NewOrDiscardMusicalChange,
+                        MusicalTimeDraftUpdate::ChangeTime(time.into()),
+                        MusicalTimeDraftUpdate::ChangeTempo(tempo.into()),
+                        MusicalTimeDraftUpdate::SaveMusicalChange,
+                    ]);
+                }
+            } else {
+                updates.extend([
+                    MusicalTimeDraftUpdate::Tempo("80".into()),
+                    MusicalTimeDraftUpdate::Origin("2/48000".into()),
+                    MusicalTimeDraftUpdate::Signature("7/8".into()),
+                ]);
+            }
+            for update in updates {
                 assert!(root
                     .handle_shell_action(
                         app_shell_musical_time_draft_changed_action(update),
@@ -198,17 +251,20 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
                     crate::app::ui_actions::sequence_set_musical_time_reference_action(
                         crate::app::product_action::SequenceSetMusicalTimeReferencePayload {
                             sequence_id: state.active_sequence_id().unwrap(),
-                            reference,
+                            reference: reference.map(Into::into),
                         },
                     ),
                 )
                 .expect("author meter through the public transaction, not fixture seeding");
         }
         assert_eq!(state.project_author_generation(), generation + 1);
-        assert_eq!(
-            state.active_sequence().unwrap().audio_program.musical_time_reference,
-            reference
-        );
+        let program = &state.active_sequence().unwrap().audio_program;
+        if music == Music::Steps {
+            let timeline = program.musical_timeline.as_ref().unwrap();
+            assert_eq!(timeline.tempo_changes().len(), 3);
+        } else {
+            assert_eq!(program.musical_time_reference(), reference);
+        }
     }
     let document = serde_json::to_value(state.authoring.as_ref().unwrap().document()).unwrap();
     let revision = library.database_revision().unwrap();
@@ -355,17 +411,25 @@ fn qualify_with_author_surface(clap_format: bool, meter: bool, musical_dialog: b
             for (offset, frame) in buffer.samples.chunks_exact(2).enumerate() {
                 let sample = start_sample as usize + window * 4 + offset;
                 // Independent public-sample oracle; no DLL/adapter helper.
-                let meter_gain = if meter {
-                    80.0 / 1024.0
-                        + if sample < 126_002 {
-                            1.0 / 16.0
+                let music_gain = match music {
+                    Music::None => 0.0,
+                    Music::Meter => {
+                        80.0 / 1024.0
+                            + if sample < 126_002 {
+                                1.0 / 16.0
+                            } else {
+                                1.0 / 8.0
+                            }
+                    }
+                    Music::Steps => {
+                        if sample < 7 {
+                            120.0 / 1024.0
                         } else {
-                            1.0 / 8.0
+                            240.0 / 1024.0
                         }
-                } else {
-                    0.0
+                    }
                 };
-                let expected = 0.5 * (0.625 + (sample % 251) as f32 / 1024.0 + meter_gain);
+                let expected = 0.5 * (0.625 + (sample % 251) as f32 / 1024.0 + music_gain);
                 assert_eq!(frame, [expected, -expected], "public sample {sample}");
             }
         }

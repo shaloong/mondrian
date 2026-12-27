@@ -83,6 +83,7 @@ impl ProfessionalProcessMemorySampler {
         Ok(self.sample_receiver.try_iter().collect())
     }
 
+    #[cfg(feature = "validation")]
     /// Drain samples already completed by the native probe worker without
     /// blocking the realtime coordinator.
     pub(crate) fn drain_ready(&self) -> Vec<TimedProcessMemorySample> {

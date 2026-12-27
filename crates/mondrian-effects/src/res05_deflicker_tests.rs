@@ -795,8 +795,10 @@ impl FlickerProvider {
 }
 
 impl EffectTemporalFrameProvider for FlickerProvider {
-    fn source_identity(&self) -> EffectTemporalSourceIdentity {
-        self.identity
+    fn source_identity(
+        &self,
+    ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError> {
+        Ok(self.identity)
     }
 
     fn retained_coverage_bytes(&self) -> usize {
@@ -1160,7 +1162,7 @@ fn deflicker_random_access_and_discontinuity_repeat_bit_identically() {
     let run = |time: TimelineTime,
                continuity: EffectExecutionContinuity,
                generation: u64|
-     -> (Vec<[f32; 4]>, [u8; 32], Vec<TimelineTime>, DeflickerGrade) {
+     -> (Vec<[f32; 4]>, Option<[u8; 32]>, Vec<TimelineTime>, DeflickerGrade) {
         let request = EffectTemporalExecutionRequest::new(
             generation,
             continuity,

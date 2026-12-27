@@ -4,7 +4,7 @@
 //! 项目元数据和项目级设置。
 
 use crate::types::*;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -18,14 +18,14 @@ pub struct ProjectMeta {
     /// Optional user-facing project author.
     pub author: String,
     /// UTC timestamp when the project document was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// UTC timestamp when the project metadata was last touched.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl ProjectMeta {
     pub fn new(name: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             name: name.into(),
             description: String::new(),
@@ -36,7 +36,7 @@ impl ProjectMeta {
     }
 
     pub fn touch(&mut self) {
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 
     /// Compare user-authored metadata while ignoring publication timestamp evidence.
@@ -197,10 +197,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publication_times_round_trip_as_utc_with_nanosecond_precision() {
+        let mut meta = ProjectMeta::new("Project");
+        meta.created_at = "2026-01-01T08:00:00+08:00".parse().unwrap();
+        meta.updated_at = meta.created_at + std::time::Duration::from_nanos(1);
+        let encoded = serde_json::to_value(&meta).unwrap();
+        assert_eq!(encoded["created_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(encoded["updated_at"], "2026-01-01T00:00:00.000000001Z");
+        assert_eq!(
+            serde_json::from_value::<ProjectMeta>(encoded).unwrap(),
+            meta
+        );
+    }
+
+    #[test]
     fn project_meta_author_comparison_ignores_only_publication_timestamp() {
         let meta = ProjectMeta::new("Project");
         let mut publication = meta.clone();
-        publication.updated_at += chrono::Duration::seconds(1);
+        publication.updated_at += std::time::Duration::from_secs(1);
         assert!(meta.author_state_eq_ignoring_updated_at(&publication));
 
         publication.name = "Renamed outside authoring".to_owned();

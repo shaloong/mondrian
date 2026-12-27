@@ -469,13 +469,15 @@ fn owned_worker() -> Box<dyn IsolatedAudioProcessorWorker> {
         .expect("actual factory profile");
     prepare_loaded(
         IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: profile,
             payload: Vec::new(),
             plugin_execution_contract: contract,
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: render_contract(),
         },
@@ -562,7 +564,7 @@ fn clap_native_gui_idle_timer_and_callback_after_real_dsp_old_api() {
     }
     let aux = AudioProcessorAuxiliaryInputContract::default();
     let context = super::super::worker::WorkerProcessContext {
-        musical_time_reference: None,
+        prepared_musical_timeline: None,
         auxiliary_outputs: &crate::AudioProcessorAuxiliaryOutputContract::default(),
         layout,
         auxiliary_inputs: &aux,
@@ -580,15 +582,17 @@ fn clap_native_gui_idle_timer_and_callback_after_real_dsp_old_api() {
         shared,
         context,
         |main, dsp| {
-            dsp.submit(super::super::protocol::WorkerCommand {
-                transport_activity: None,
-                kind: super::super::protocol::CommandKind::Process,
-                start_sample: 0,
-                frames: 8,
-                event_count: 0,
-                note_count: 0,
-            })?;
-            dsp.complete(main)?;
+            dsp.process(
+                super::super::protocol::WorkerCommand {
+                    transport_activity: None,
+                    kind: super::super::protocol::CommandKind::Process,
+                    start_sample: 0,
+                    frames: 8,
+                    event_count: 0,
+                    note_count: 0,
+                },
+                Some((main, Instant::now())),
+            )?;
             let deadline = Instant::now() + Duration::from_secs(2);
             // No more Process jobs and no incoming IPC commands. Real main service
             // must still deliver timer ticks and callback continuation on main.
@@ -645,7 +649,7 @@ fn clap_native_gui_closed_true_acknowledges_destroy_without_hide() {
     let shared: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
     let auxiliary_inputs = AudioProcessorAuxiliaryInputContract::default();
     let context = super::super::worker::WorkerProcessContext {
-        musical_time_reference: None,
+        prepared_musical_timeline: None,
         auxiliary_outputs: &crate::AudioProcessorAuxiliaryOutputContract::default(),
         layout,
         auxiliary_inputs: &auxiliary_inputs,
@@ -795,7 +799,7 @@ fn native_entry_binding_clap_first_signal_keeps_real_idle_gui_without_reset_old_
     }
     let aux = AudioProcessorAuxiliaryInputContract::default();
     let context = super::super::worker::WorkerProcessContext {
-        musical_time_reference: None,
+        prepared_musical_timeline: None,
         auxiliary_outputs: &crate::AudioProcessorAuxiliaryOutputContract::default(),
         layout,
         auxiliary_inputs: &aux,
@@ -812,15 +816,17 @@ fn native_entry_binding_clap_first_signal_keeps_real_idle_gui_without_reset_old_
         shared,
         context,
         |main, dsp| {
-            dsp.submit(super::super::protocol::WorkerCommand {
-                transport_activity: None,
-                kind: super::super::protocol::CommandKind::Process,
-                start_sample: -19,
-                frames: 8,
-                event_count: 0,
-                note_count: 0,
-            })?;
-            dsp.complete(main)?;
+            dsp.process(
+                super::super::protocol::WorkerCommand {
+                    transport_activity: None,
+                    kind: super::super::protocol::CommandKind::Process,
+                    start_sample: -19,
+                    frames: 8,
+                    event_count: 0,
+                    note_count: 0,
+                },
+                Some((main, Instant::now())),
+            )?;
             let deadline = Instant::now() + Duration::from_secs(2);
             while RESIZES.load(AuditOrdering::SeqCst) == 0 && Instant::now() < deadline {
                 main.service_native_main_thread()?;
@@ -1110,6 +1116,7 @@ fn static_parameter_worker(mode: usize) -> Box<ClapWorker> {
             default_value: 1.0,
             current_value: 1.0,
             automatable: false,
+            per_note_modulation: flags.contains(ParamInfoFlags::IS_MODULATABLE_PER_NOTE_ID),
             stepped: false,
             enumeration: false,
             read_only: flags.contains(ParamInfoFlags::IS_READONLY),
@@ -1120,9 +1127,10 @@ fn static_parameter_worker(mode: usize) -> Box<ClapWorker> {
         PluginEntry::load_from_clack::<SinglePluginEntry<GuiPlugin>>(c"/test/native-gui").unwrap();
     let native_main = Rc::new(vst3_host::window::WindowsEditorMainThread::initialize().unwrap());
     let mut worker = prepare_loaded_on_main(
-        native_main,
+        Some(native_main),
         IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: Default::default(),
             note_input_contract: Default::default(),
             native_lane: ClapAudioProcessorWorkerFactory.native_worker_lane_resources().unwrap(),
@@ -1137,16 +1145,22 @@ fn static_parameter_worker(mode: usize) -> Box<ClapWorker> {
             )
             .unwrap(),
             auxiliary_inputs: Default::default(),
-            parameter_ids: Vec::new(),
+            parameter_event_capacity: descriptors.len() * render_contract().max_block_frames,
+            parameter_ids: descriptors
+                .iter()
+                .map(|descriptor| descriptor.parameter_id().unwrap())
+                .collect(),
             render_contract: render_contract(),
         },
         entry,
         c"org.mondrian.test.native-gui",
         None,
+        None,
         ClapMainAudioInput::Present,
-        0,
+        Some(0),
         &descriptors,
         &[77, 900, 0],
+        &[],
     )
     .unwrap();
     let binding = crate::NativeAudioObjectBindRequest {
@@ -1177,6 +1191,42 @@ fn static_open(
         .with_static_parameter_values(vec![(lane, value.to_bits())])
         .unwrap(),
     )
+}
+
+#[test]
+fn clap_projected_open_consumes_same_owner_preflight_after_dsp_reborrow() {
+    let _serial = SERIAL.lock().unwrap();
+    reset_audit();
+    let mut worker = static_parameter_worker(1);
+    let receipt = worker.native_binding.unwrap();
+    let binding = crate::NativeAudioObjectBindRequest {
+        binding: receipt.binding(),
+        expected_object: receipt.object(),
+    };
+    let request = crate::NativeAudioEditorOpenRequest::new(
+        binding,
+        NativeAudioEditorTitle::new("Projected CLAP".to_owned()).unwrap(),
+    )
+    .with_static_parameter_values(vec![(1, 0.25_f64.to_bits())])
+    .unwrap();
+
+    assert!(worker.prepare_native_editor_projection(&request).unwrap().is_none());
+    assert_eq!(STATIC_FLUSHES.load(AuditOrdering::SeqCst), 1);
+    {
+        let mut roles = worker.split_native_processing().unwrap();
+        let view = request.into_view_only();
+        assert!(matches!(
+            roles.main.open_native_editor_view(&view, true).unwrap().unwrap(),
+            crate::NativeAudioEditorOutcome::Opened { binding: actual, .. } if actual == binding
+        ));
+        assert!(roles.main.open_native_editor_view(&view, true).unwrap().is_err());
+    }
+    assert!(matches!(
+        static_open(&mut worker, 1, 0.25).unwrap(),
+        crate::NativeAudioEditorOutcome::Opened { .. }
+    ));
+    assert_eq!(STATIC_FLUSHES.load(AuditOrdering::SeqCst), 1);
+    worker.close_native_audio_editor(binding).unwrap();
 }
 
 #[test]
@@ -1386,7 +1436,7 @@ fn clap_idle_static_values_mutation_failures_are_errors_without_fake_opened() {
         assert_eq!(STATIC_FLUSHES.load(AuditOrdering::SeqCst), 1);
         assert_eq!(CREATED.load(AuditOrdering::SeqCst), 0);
         if mode == 2 {
-            assert!(worker.output_events.has_refusals());
+            assert!(worker.output_events.has_scalar_output_refusals());
             assert_eq!(
                 worker.shared.parameter_source.snapshot().incomplete,
                 0,

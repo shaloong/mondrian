@@ -210,13 +210,12 @@ pub(super) fn label(
                 .label()
         }
         TitleNumbersFormat::Date => {
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid Unix epoch");
-            let date = i64::try_from(value.div_euclid(DECIMAL_SCALE))
+            let days = i64::try_from(value.div_euclid(DECIMAL_SCALE))
                 .ok()
-                .and_then(chrono::TimeDelta::try_days)
-                .and_then(|offset| epoch.checked_add_signed(offset))
                 .ok_or_else(|| title_error("Numbers Title date exceeds the supported calendar"))?;
-            date.format("%Y-%m-%d").to_string()
+            civil_date_from_unix_days(days)
+                .map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"))
+                .ok_or_else(|| title_error("Numbers Title date exceeds the supported calendar"))?
         }
         TitleNumbersFormat::Number | TitleNumbersFormat::Currency | TitleNumbersFormat::Percent => {
             let decimals = required_int(
@@ -309,6 +308,34 @@ fn format_decimal(
         label.push('%');
     }
     label
+}
+
+/// Convert days since 1970-01-01 to a proleptic Gregorian civil date.
+/// Dates are limited to four-digit years so authored displays stay bounded.
+fn civil_date_from_unix_days(days: i64) -> Option<(i64, u32, u32)> {
+    let shifted = days.checked_add(719_468)?;
+    let era = if shifted >= 0 {
+        shifted / 146_097
+    } else {
+        (shifted - 146_096) / 146_097
+    };
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    if !(-9_999..=9_999).contains(&year) {
+        return None;
+    }
+    Some((year, u32::try_from(month).ok()?, u32::try_from(day).ok()?))
 }
 
 #[cfg(test)]

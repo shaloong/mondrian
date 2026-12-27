@@ -4,8 +4,8 @@
 //! reads Project archives or decides admission; confirmation emits the exact
 //! candidate, which the Recovery Module revalidates before acquiring a lease.
 
-use chrono::{Local, TimeZone};
 use fluent_bundle::FluentArgs;
+use jiff::{tz::TimeZone, Timestamp};
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, Widget};
@@ -127,8 +127,10 @@ impl RecoveryConfirmationDialog {
             )),
             safety_label: detail_label(localizer.text("recovery-safety")),
             recover_button: Button::new(localizer.text("recovery-confirm"))
+                .primary()
                 .on_click(app_shell_confirm_recovery_dialog_action()),
             cancel_button: Button::new(localizer.text("recovery-cancel"))
+                .secondary()
                 .on_click(app_shell_close_modal_action()),
         }
     }
@@ -163,8 +165,12 @@ pub(crate) fn unix_now_ms() -> Option<u64> {
 fn recovery_exact_time_label(saved_at_unix_ms: u64) -> String {
     i64::try_from(saved_at_unix_ms)
         .ok()
-        .and_then(|millis| Local.timestamp_millis_opt(millis).single())
-        .map(|time| time.format("%Y-%m-%d %H:%M:%S %:z").to_string())
+        .and_then(|millis| Timestamp::from_millisecond(millis).ok())
+        .map(|time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        })
         .unwrap_or_else(|| format!("Unix {saved_at_unix_ms} ms"))
 }
 
@@ -231,7 +237,7 @@ impl Widget for RecoveryConfirmationDialog {
         self.bounds = bounds;
         self.card = self.surface.card_rect(bounds);
         let content = self.surface.content_rect(self.card);
-        let mut y = content.y + 18.0;
+        let mut y = content.y;
         self.title_label.layout(Rect::new(content.x, y, content.width, 28.0));
         y += 42.0;
         self.summary_label.layout(Rect::new(content.x, y, content.width, 40.0));
@@ -249,9 +255,9 @@ impl Widget for RecoveryConfirmationDialog {
         let total_width = BUTTON_WIDTH * 2.0 + BUTTON_GAP;
         let button_y = self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT;
         let button_x = self.card.x + self.card.width - CONTENT_PADDING - total_width;
-        self.recover_button
+        self.cancel_button
             .layout(Rect::new(button_x, button_y, BUTTON_WIDTH, BUTTON_HEIGHT));
-        self.cancel_button.layout(Rect::new(
+        self.recover_button.layout(Rect::new(
             button_x + BUTTON_WIDTH + BUTTON_GAP,
             button_y,
             BUTTON_WIDTH,
@@ -287,6 +293,11 @@ impl Widget for RecoveryConfirmationDialog {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
+        self.surface.paint_action_divider(
+            self.card,
+            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
+            ctx,
+        );
         self.title_label.paint(ctx);
         self.summary_label.paint(ctx);
         self.time_label.paint(ctx);

@@ -4,6 +4,7 @@
 //! Its const TLS bookkeeping allocates no memory and is disabled outside the
 //! measured operation. This is not RSS or a third-party plugin heap measurement.
 
+use super::super::clap_discovery::inspect_audio_ports;
 use super::super::{ClapParameterDescriptor, SharedParameterEvent};
 use super::*;
 use crate::{AudioProcessingMode, AudioProcessorFactory, AudioProcessorTail, AudioRenderContract};
@@ -101,6 +102,14 @@ fn measure<T>(execute: impl FnOnce() -> T) -> (T, AllocationCounts) {
     let counts = COUNTS.with(|cell| cell.get()).expect("active measurement");
     drop(restore);
     (result, counts)
+}
+
+pub(in crate::processor_isolation) fn assert_no_host_allocations<T>(
+    execute: impl FnOnce() -> T,
+) -> T {
+    let (result, counts) = measure(execute);
+    assert_eq!(counts, AllocationCounts::default());
+    result
 }
 
 // Only these tests' real CLAP callbacks consume the const-TLS controls. The
@@ -210,13 +219,17 @@ impl PluginAudioPortsImpl for ParameterOrderMain {
                 } else {
                     b"main"
                 },
-                channel_count: 2,
+                channel_count: if case == 5 && !is_input && index == 31 {
+                    1
+                } else {
+                    2
+                },
                 flags: if index == 0 && (!is_input || case == 0) {
                     AudioPortFlags::IS_MAIN
                 } else {
                     AudioPortFlags::empty()
                 },
-                port_type: Some(if case == 4 && !is_input && index == 31 {
+                port_type: Some(if matches!(case, 4 | 5) && !is_input && index == 31 {
                     AudioPortType::MONO
                 } else {
                     AudioPortType::STEREO
@@ -432,7 +445,8 @@ fn prepared_worker(
     )
     .expect("SDK-owned reference entry");
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         note_input_contract: crate::AudioProcessorNoteInputContract::default(),
         native_lane: None,
@@ -447,6 +461,7 @@ fn prepared_worker(
         )
         .expect("reference contract"),
         auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+        parameter_event_capacity: render_contract(frames, mode).max_block_frames * 2,
         parameter_ids: vec![
             ParameterId::new("clap.param.17").expect("left parameter"),
             ParameterId::new("clap.param.3").expect("right parameter"),
@@ -465,6 +480,7 @@ fn prepared_worker(
         enumeration: false,
         read_only: false,
         hidden: false,
+        per_note_modulation: false,
     });
     let (worker, counts) = measure(|| {
         prepare_loaded(
@@ -650,7 +666,8 @@ fn prepared_log_worker(
         PluginEntry::load_from_clack::<SinglePluginEntry<LogOrderPlugin>>(c"/test/log-order")
             .expect("owned independent native logger entry");
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         note_input_contract: crate::AudioProcessorNoteInputContract::default(),
         native_lane: None,
@@ -665,6 +682,7 @@ fn prepared_log_worker(
         )
         .expect("oracle contract"),
         auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+        parameter_event_capacity: render_contract(frames, mode).max_block_frames * 2,
         parameter_ids: vec![
             ParameterId::new("clap.param.17").expect("left"),
             ParameterId::new("clap.param.3").expect("right"),
@@ -683,6 +701,7 @@ fn prepared_log_worker(
         enumeration: false,
         read_only: false,
         hidden: false,
+        per_note_modulation: false,
     });
     prepare_loaded(
         request,
@@ -1036,12 +1055,14 @@ fn retained_clap_parameter_structure_never_consumes_transient_value_queries() {
 
 #[test]
 fn retained_clap_ports_complete_native_validation_before_shape_and_ignore_display_names() {
-    use super::super::clap_metadata::{revalidate_audio_ports, MetadataScanScratch};
+    use super::super::clap_metadata::{
+        inspect_audio_port_configuration, revalidate_audio_ports, MetadataScanScratch,
+    };
     let _reset = MetadataOracleReset;
     set_metadata_oracle(0, 1);
     let mut instance = metadata_instance();
     let handle = instance.plugin_handle();
-    let expected = inspect_audio_ports(&handle, AudioChannelLayout::Stereo)
+    let expected = inspect_audio_ports(&handle, AudioChannelLayout::Stereo, false)
         .expect("actual 31 aux inputs without Main and 31 aux outputs");
     assert_eq!(expected.main_audio_input, ClapMainAudioInput::Absent);
     assert_eq!(expected.contract.buses.len(), 31);
@@ -1064,13 +1085,38 @@ fn retained_clap_ports_complete_native_validation_before_shape_and_ignore_displa
         assert_eq!(counts, AllocationCounts::default());
         assert_eq!(METADATA_CALLS.with(Cell::get), [0, 0, 0, 31, 32]);
         assert_eq!(METADATA_PORT_COUNTS.with(Cell::get), [1, 1]);
-        let owned = inspect_audio_ports(&handle, AudioChannelLayout::Stereo).unwrap();
+        let owned = inspect_audio_ports(&handle, AudioChannelLayout::Stereo, false).unwrap();
         assert_eq!(owned.contract, expected.contract);
         assert_eq!(owned.outputs, expected.outputs);
         if case == 2 {
             assert!(owned.names.is_empty());
         }
     }
+    set_metadata_oracle(0, 5);
+    let (result, counts) = measure(|| {
+        inspect_audio_port_configuration(
+            &handle,
+            AudioChannelLayout::Stereo,
+            expected.main_audio_input,
+            &expected.contract,
+            expected.main_audio_output_id,
+            &expected.outputs,
+            &mut scratch,
+            |_, _, _| {},
+        )
+    });
+    let matches = result.expect("valid inactive Mono output");
+    assert!(matches.main && matches.auxiliary_inputs);
+    assert!(!matches.auxiliary_outputs);
+    assert_eq!(counts, AllocationCounts::default());
+    assert_eq!(METADATA_CALLS.with(Cell::get), [0, 0, 0, 31, 32]);
+    assert_eq!(METADATA_PORT_COUNTS.with(Cell::get), [1, 1]);
+    let mono = inspect_audio_ports(&handle, AudioChannelLayout::Stereo, false).unwrap();
+    assert_eq!(
+        mono.outputs.buses.last().unwrap().channel_layout,
+        AudioChannelLayout::Mono
+    );
+
     let mut changed = expected.contract.clone();
     for (index, key) in [
         (0, "clap.audio-input.00"),
@@ -1102,10 +1148,10 @@ fn retained_clap_ports_complete_native_validation_before_shape_and_ignore_displa
     }
     for (case, reason, calls) in [
         (3, "reason=duplicate_id", [0, 0, 0, 31, 0]),
-        (4, "reason=port_type", [0, 0, 0, 31, 32]),
+        (4, "reason=channel_count", [0, 0, 0, 31, 32]),
     ] {
         set_metadata_oracle(0, case);
-        let original = inspect_audio_ports(&handle, AudioChannelLayout::Stereo)
+        let original = inspect_audio_ports(&handle, AudioChannelLayout::Stereo, false)
             .err()
             .expect("original invalid port refusal");
         let original_calls = METADATA_CALLS.with(Cell::get);
@@ -1131,30 +1177,12 @@ fn retained_clap_ports_complete_native_validation_before_shape_and_ignore_displa
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn retained_clap_metadata_scratch_is_charged_once_in_main_inline_obligation() {
-    use super::super::clap_metadata::MetadataScanScratch;
-    let profile = clap_native_worker_lane_profile().unwrap().expect("Windows scoped lane");
-    // Remove only the metadata scan owner from the baseline. The independent
-    // static-Open parameter buffer remains live in both layouts.
-    let original = Layout::new::<(
-        super::super::native_worker_ingress::NativeCommandIngress<'static>,
-        super::super::worker::WorkerProcessContext<'static>,
-        super::super::native_worker_processing::NativeDspDispatch<'static>,
-        crate::NativeAudioObservations,
-        super::super::clap_parameter_source::ClapParameterControlSnapshot,
-        clack_extensions::params::ParamInfoBuffer,
-    )>();
-    let with_scratch = Layout::new::<(
-        super::super::native_worker_ingress::NativeCommandIngress<'static>,
-        super::super::worker::WorkerProcessContext<'static>,
-        super::super::native_worker_processing::NativeDspDispatch<'static>,
-        crate::NativeAudioObservations,
-        MetadataScanScratch,
-        super::super::clap_parameter_source::ClapParameterControlSnapshot,
-        clack_extensions::params::ParamInfoBuffer,
-    )>();
+    let profile = clap_native_worker_lane_profile().unwrap().expect("CLAP scoped lane");
+    // Vary only the metadata scan owner and retain every other inline charge.
+    let original = Layout::new::<ClapMainInline<()>>();
+    let with_scratch = Layout::new::<ClapMainInline>();
     assert_eq!(
         profile.owning_layouts().main_inline,
         clap_native_layout(with_scratch)
@@ -1165,6 +1193,8 @@ fn retained_clap_metadata_scratch_is_charged_once_in_main_inline_obligation() {
         old_owners,
         profile.control_overlap(),
     )
+    .unwrap()
+    .with_editor_open_relay(profile.editor_open_relay())
     .unwrap();
     let delta = with_scratch.size().checked_sub(original.size()).unwrap();
     assert!(

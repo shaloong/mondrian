@@ -28,6 +28,57 @@ pub enum DockDropArea {
     Bottom,
 }
 
+/// Application-window tool group. Positions are logical pixels from the
+/// workspace origin. No process, command or mounted widget IDs are persisted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingToolLayout {
+    pub(super) group_id: uuid::Uuid,
+    pub(super) tabs: Vec<uuid::Uuid>,
+    pub(super) active: uuid::Uuid,
+    pub(super) offset: [f32; 2],
+    pub(super) size: [f32; 2],
+}
+
+impl FloatingToolLayout {
+    pub(super) fn remove_tab(&mut self, id: uuid::Uuid) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| *tab == id) else {
+            return false;
+        };
+        self.tabs.remove(index);
+        if self.active == id && !self.tabs.is_empty() {
+            self.active = self.tabs[index.min(self.tabs.len() - 1)];
+        }
+        true
+    }
+
+    /// Preserve one mount per panel and one persistent identity per group.
+    /// Groups are ordered from back to front.
+    pub(super) fn sanitize_groups(
+        layouts: Vec<Self>,
+        dock: Option<&AppUiWorkspaceLayout>,
+    ) -> Vec<Self> {
+        let mut panels = std::collections::HashSet::new();
+        let mut groups = std::collections::HashSet::new();
+        layouts
+            .into_iter()
+            .filter_map(|mut layout| {
+                layout.tabs.retain(|id| {
+                    !dock.is_some_and(|tree| tree.contains_panel(PanelKind::Extension(*id)))
+                        && panels.insert(*id)
+                });
+                if !layout.tabs.contains(&layout.active) {
+                    layout.active = *layout.tabs.first()?;
+                }
+                if layout.group_id.is_nil() || !groups.insert(layout.group_id) {
+                    layout.group_id = uuid::Uuid::new_v4();
+                    groups.insert(layout.group_id);
+                }
+                Some(layout)
+            })
+            .collect()
+    }
+}
+
 /// Persistable app UI workspace dock tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AppUiWorkspaceLayout {
@@ -55,25 +106,55 @@ impl AppUiWorkspaceLayout {
         Self::from_widget(dock)
     }
 
-    /// Return a sanitized layout, clamping ratios and tab indices.
+    /// Clamp ratios and restore at most one mount per extension window.
     pub fn sanitized(self) -> Option<Self> {
+        self.sanitize_tree(&mut std::collections::HashSet::new())
+    }
+
+    fn sanitize_tree(self, mounted: &mut std::collections::HashSet<uuid::Uuid>) -> Option<Self> {
         match self {
-            Self::Split { direction, ratio, first, second } => Some(Self::Split {
+            Self::Split { direction, ratio, first, second } => Self::join(
                 direction,
-                ratio: sanitize_ratio(ratio),
-                first: Box::new(first.sanitized()?),
-                second: Box::new(second.sanitized()?),
-            }),
+                ratio,
+                first.sanitize_tree(mounted),
+                second.sanitize_tree(mounted),
+            ),
             Self::Panel { kind, active_index, hidden_tabs, tabs } => {
-                let tabs = sanitize_panel_tabs(kind, hidden_tabs.as_slice(), tabs);
-                let hidden_tabs = sanitize_hidden_tabs(kind, hidden_tabs);
+                let selected = tabs.get(active_index).copied();
+                let mut tabs = sanitize_panel_tabs(kind, &hidden_tabs, tabs);
+                // Browser sessions are keyed by window and activation, not by
+                // split location. A duplicated preference cannot own two views.
+                tabs.retain(|tab| match tab {
+                    PanelKind::Extension(id) => mounted.insert(*id),
+                    _ => true,
+                });
+                let active_index = selected
+                    .and_then(|active| tabs.iter().position(|tab| *tab == active))
+                    .unwrap_or_else(|| sanitize_active_index_for_tabs(active_index, &tabs));
                 Some(Self::Panel {
-                    kind: tabs.first().copied().unwrap_or(kind),
-                    active_index: sanitize_active_index_for_tabs(active_index, &tabs),
-                    hidden_tabs,
+                    kind: *tabs.first()?,
+                    active_index,
+                    hidden_tabs: sanitize_hidden_tabs(kind, hidden_tabs),
                     tabs,
                 })
             }
+        }
+    }
+
+    fn join(
+        direction: SplitDirection,
+        ratio: f32,
+        first: Option<Self>,
+        second: Option<Self>,
+    ) -> Option<Self> {
+        match (first, second) {
+            (Some(first), Some(second)) => Some(Self::Split {
+                direction,
+                ratio: sanitize_ratio(ratio),
+                first: Box::new(first),
+                second: Box::new(second),
+            }),
+            (only, None) | (None, only) => only,
         }
     }
 
@@ -131,20 +212,12 @@ impl AppUiWorkspaceLayout {
                     tabs,
                 })
             }
-            Self::Split { direction, ratio, first, second } => {
-                let first = first.without_panel(panel);
-                let second = second.without_panel(panel);
-                match (first, second) {
-                    (Some(first), Some(second)) => Some(Self::Split {
-                        direction,
-                        ratio: sanitize_ratio(ratio),
-                        first: Box::new(first),
-                        second: Box::new(second),
-                    }),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                }
-            }
+            Self::Split { direction, ratio, first, second } => Self::join(
+                direction,
+                ratio,
+                first.without_panel(panel),
+                second.without_panel(panel),
+            ),
         }
     }
 
@@ -305,7 +378,7 @@ impl AppUiWorkspaceLayout {
         }
     }
 
-    fn insert_panel_at_tab_index(
+    pub(super) fn insert_panel_at_tab_index(
         self,
         panel: PanelKind,
         target: PanelKind,
@@ -446,8 +519,8 @@ fn sanitize_hidden_tabs(kind: PanelKind, hidden_tabs: Vec<PanelKind>) -> Vec<Pan
     sanitized
 }
 
-fn visible_tabs_for_panel(kind: PanelKind, hidden_tabs: &[PanelKind]) -> Vec<PanelKind> {
-    panel_tabs(kind)
+pub(super) fn visible_tabs_for_panel(kind: PanelKind, hidden_tabs: &[PanelKind]) -> Vec<PanelKind> {
+    panel_tabs(&kind)
         .iter()
         .copied()
         .filter(|tab| *tab == kind || !hidden_tabs.contains(tab))
@@ -531,17 +604,11 @@ fn grouped_tab_owner(panel: PanelKind) -> Option<PanelKind> {
     }
 }
 
-fn panel_tabs(kind: PanelKind) -> &'static [PanelKind] {
+fn panel_tabs(kind: &PanelKind) -> &[PanelKind] {
     match kind {
         PanelKind::Assets => &[PanelKind::Assets, PanelKind::Effects],
-        PanelKind::Viewer => &[PanelKind::Viewer],
-        PanelKind::Scopes => &[PanelKind::Scopes],
-        PanelKind::Timeline => &[PanelKind::Timeline],
-        PanelKind::Inspector => &[PanelKind::Inspector],
         PanelKind::Mixer => &[PanelKind::Mixer, PanelKind::Inspector],
-        PanelKind::Effects => &[PanelKind::Effects],
-        PanelKind::NodeGraph => &[PanelKind::NodeGraph],
-        PanelKind::Export => &[PanelKind::Export],
+        single => std::slice::from_ref(single),
     }
 }
 
@@ -626,6 +693,25 @@ mod tests {
                 second: Box::new(layout_panel(PanelKind::Viewer, 0)),
             }
         );
+    }
+
+    #[test]
+    fn duplicate_extension_mounts_collapse_without_changing_unrelated_active_tabs() {
+        let panel = PanelKind::Extension(uuid::Uuid::new_v4());
+        let first = layout_panel(panel, 0);
+        let mixed = layout_tabs(vec![panel, PanelKind::Timeline, PanelKind::Inspector], 1);
+        let malformed = split_for_drop_area(
+            first.clone(),
+            split_for_drop_area(first.clone(), mixed, DockDropArea::Top),
+            DockDropArea::Left,
+        );
+        let expected = split_for_drop_area(
+            first,
+            layout_tabs(vec![PanelKind::Timeline, PanelKind::Inspector], 0),
+            DockDropArea::Left,
+        );
+        assert_eq!(malformed.sanitized(), Some(expected.clone()));
+        assert_eq!(expected.clone().sanitized(), Some(expected));
     }
 
     #[test]

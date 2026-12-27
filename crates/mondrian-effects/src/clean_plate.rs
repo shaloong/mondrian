@@ -106,8 +106,9 @@ pub(crate) fn copy_plate_region<E>(
         return Ok(true);
     }
     let stride = extent.width() as usize;
-    let x = region.x() as usize;
-    let y = region.y() as usize;
+    let (Ok(x), Ok(y)) = (usize::try_from(region.x()), usize::try_from(region.y())) else {
+        return Ok(false);
+    };
     let rows = plate.frame.pixels().chunks_exact(stride).skip(y);
     for (destination, source) in primary.chunks_exact_mut(region.width() as usize).zip(rows) {
         checkpoint()?;

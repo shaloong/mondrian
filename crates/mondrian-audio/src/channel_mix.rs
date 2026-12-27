@@ -11,7 +11,8 @@ use mondrian_core::{AudioChannelLayout, AudioChannelMixMatrix};
 /// sample-identical.
 #[derive(Debug, Clone)]
 pub struct PreparedAudioChannelMixer {
-    matrix: AudioChannelMixMatrix,
+    source_layout: AudioChannelLayout,
+    destination_layout: AudioChannelLayout,
     entries: Vec<PreparedMixEntry>,
     identity: bool,
 }
@@ -36,22 +37,45 @@ impl PreparedAudioChannelMixer {
                 gain: entry.gain().get() as f32,
             })
             .collect();
-        Self { matrix, entries, identity }
+        Self {
+            source_layout: matrix.source_layout(),
+            destination_layout: matrix.destination_layout(),
+            entries,
+            identity,
+        }
     }
 
     /// Exact source layout accepted by this mixer.
     pub const fn source_layout(&self) -> AudioChannelLayout {
-        self.matrix.source_layout()
+        self.source_layout
     }
 
     /// Exact destination layout produced by this mixer.
     pub const fn destination_layout(&self) -> AudioChannelLayout {
-        self.matrix.destination_layout()
+        self.destination_layout
     }
 
     /// Number of non-zero coefficients in the prepared sparse matrix.
     pub fn coefficient_count(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(crate) fn coefficient_reservation_bytes(
+        source_channels: usize,
+        destination_channels: usize,
+    ) -> Option<usize> {
+        source_channels
+            .checked_mul(destination_channels)?
+            .checked_mul(std::mem::size_of::<PreparedMixEntry>())
+    }
+
+    pub(crate) fn coefficient_storage(
+        &self,
+    ) -> Result<
+        crate::AudioProcessorFactoryStorageBorrow<'_>,
+        crate::AudioProcessorFactoryStorageError,
+    > {
+        crate::AudioProcessorFactoryStorageBorrow::complete(&self.entries)
     }
 
     /// Transform exact interleaved frames without allocation or hidden gain policy.

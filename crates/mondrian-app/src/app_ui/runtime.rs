@@ -157,9 +157,8 @@ impl WinitUiRuntime {
         result
     }
 
-    /// Apply a native accessibility focus request through the existing router.
-    #[cfg(target_os = "macos")]
-    pub fn focus_accessibility_widget(
+    /// Apply a native focus request through the existing router.
+    pub fn focus_native_widget(
         &mut self,
         window: &winit::window::Window,
         router: &mut EventRouter,
@@ -185,15 +184,23 @@ impl WinitUiRuntime {
         modifiers: &mut Modifiers,
         dispatch: &dyn Fn(Action),
     ) -> EventResult {
-        let pressed = event.state == ElementState::Pressed;
-        update_modifiers_from_key(&event.logical_key, pressed, modifiers);
+        self.route_keyboard_plan(
+            window,
+            router,
+            root,
+            KeyboardRoutePlan::from_event(event, modifiers),
+            dispatch,
+        )
+    }
 
-        let plan = keyboard_route_plan(
-            &event.logical_key,
-            event.text.as_deref(),
-            pressed,
-            *modifiers,
-        );
+    pub(super) fn route_keyboard_plan(
+        &mut self,
+        window: &winit::window::Window,
+        router: &mut EventRouter,
+        root: &mut dyn Widget,
+        plan: KeyboardRoutePlan,
+        dispatch: &dyn Fn(Action),
+    ) -> EventResult {
         let mut result = EventResult::Ignored;
         if let Some(key_event) = plan.key_event {
             result =
@@ -699,9 +706,35 @@ fn should_route_printable_text(modifiers: Modifiers) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct KeyboardRoutePlan {
+pub(super) struct KeyboardRoutePlan {
     key_event: Option<RoutedKeyEvent>,
     text_input: Option<String>,
+}
+
+impl KeyboardRoutePlan {
+    pub(super) fn from_event(event: &KeyEvent, modifiers: &mut Modifiers) -> Self {
+        let pressed = event.state == ElementState::Pressed;
+        update_modifiers_from_key(&event.logical_key, pressed, modifiers);
+        let key = &event.logical_key;
+        #[cfg(windows)]
+        let fallback = {
+            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+            needs_shortcut_key_fallback(key, *modifiers).then(|| event.key_without_modifiers())
+        };
+        #[cfg(windows)]
+        let key = fallback.as_ref().unwrap_or(key);
+        keyboard_route_plan(key, event.text.as_deref(), pressed, *modifiers)
+    }
+}
+
+// Ctrl+Alt can select an undefined AltGr mapping on Windows. Recover the
+// layout's base key for shortcuts without stealing printable AltGr input.
+#[cfg(windows)]
+fn needs_shortcut_key_fallback(key: &Key, modifiers: Modifiers) -> bool {
+    modifiers.ctrl
+        && modifiers.alt
+        && (matches!(key, Key::Unidentified(_))
+            || matches!(key, Key::Character(text) if text.chars().all(char::is_control)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,7 +752,7 @@ impl RoutedKeyEvent {
     }
 }
 
-fn keyboard_route_plan(
+pub(super) fn keyboard_route_plan(
     key: &Key,
     text: Option<&str>,
     pressed: bool,
@@ -962,6 +995,24 @@ mod tests {
             shift: true,
             ..Modifiers::none()
         }));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ctrl_alt_recovers_unmapped_keys_but_preserves_alt_graph_text() {
+        let chord = Modifiers { ctrl: true, alt: true, ..Modifiers::none() };
+        let unknown = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        assert!(needs_shortcut_key_fallback(&unknown, chord));
+        assert!(needs_shortcut_key_fallback(
+            &Key::Character("\u{18}".into()),
+            chord
+        ));
+        assert!(!needs_shortcut_key_fallback(
+            &Key::Character("@".into()),
+            chord
+        ));
+        assert!(!needs_shortcut_key_fallback(&Key::Dead(None), chord));
+        assert!(!needs_shortcut_key_fallback(&unknown, Modifiers::none()));
     }
 
     #[test]

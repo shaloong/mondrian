@@ -86,10 +86,7 @@ fn approved(
         "oversized BMX executable"
     );
     let digest = hash(&mut file, deadline, cancel)?;
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16)?;
-    }
+    let bytes = mondrian_core::parse_sha256_hex(&digest).context("invalid executable digest")?;
     let evidence = json!({"path":path,"sha256":digest,"bytes":file.metadata()?.len()});
     Ok((
         ApprovedProviderFile::from_retained(path, bytes, file),

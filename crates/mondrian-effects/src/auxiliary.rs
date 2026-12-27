@@ -573,8 +573,8 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
             if index % 4096 == 0 {
                 checkpoint()?;
             }
-            let x = origin_x + index as u32 % width;
-            let y = origin_y + index as u32 / width;
+            let x = origin_x + (index % width as usize) as i64;
+            let y = origin_y + (index / width as usize) as i64;
             let uv = [
                 (x as f32 + PIXEL_CENTRE) / frame_width as f32,
                 (y as f32 + PIXEL_CENTRE) / frame_height as f32,
@@ -600,11 +600,11 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
             if index % 4096 == 0 {
                 checkpoint()?;
             }
-            let x = origin_x + index as u32 % width;
-            let y = origin_y + index as u32 / width;
+            let x = origin_x + (index % width as usize) as i64;
+            let y = origin_y + (index / width as usize) as i64;
             let uv = crate::blend::blend_reference_uv(
-                x,
-                y,
+                x as u32,
+                y as u32,
                 frame_width,
                 frame_height,
                 frame.transform,
@@ -636,11 +636,11 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
             if index % 4096 == 0 {
                 checkpoint()?;
             }
-            let x = origin_x + index as u32 % width;
-            let y = origin_y + index as u32 / width;
+            let x = origin_x + (index % width as usize) as i64;
+            let y = origin_y + (index / width as usize) as i64;
             let uv = crate::compound_arithmetic::compound_arithmetic_reference_uv(
-                x,
-                y,
+                x as u32,
+                y as u32,
                 frame_width,
                 frame_height,
                 frame.frame.extent(),
@@ -667,14 +667,14 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
         if index % 4096 == 0 {
             checkpoint()?;
         }
-        let x = origin_x + index as u32 % width;
-        let y = origin_y + index as u32 / width;
+        let x = origin_x + (index % width as usize) as i64;
+        let y = origin_y + (index / width as usize) as i64;
         let uv = [
             (x as f32 + PIXEL_CENTRE) / frame_width as f32,
             (y as f32 + PIXEL_CENTRE) / frame_height as f32,
         ];
         let mask = sample_auxiliary_f32(frame, uv, sampling)[3].clamp(0.0, 1.0);
-        let coverage = mask * unmasked.coverage(x, y, frame_width, frame_height);
+        let coverage = mask * unmasked.coverage(x as u32, y as u32, frame_width, frame_height);
         let coverage = if grade.invert() {
             1.0 - coverage
         } else {

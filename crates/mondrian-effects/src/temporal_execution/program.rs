@@ -282,12 +282,10 @@ impl TemporalProgramBuilder<'_> {
             EffectGraphNodeKind::ExternalInput { .. } => {
                 unreachable!("external input was normalized above")
             }
-            EffectGraphNodeKind::CustomSource { .. } => {
-                return Err(EffectTemporalExecutionError::UnsupportedGraphNode {
-                    node_id,
-                    kind: "custom_source",
-                })
-            }
+            // A compiler-proven image producer is a value at this exact
+            // context. Named images use the invocation service; neither role
+            // introduces an eager raw-source edge here.
+            EffectGraphNodeKind::CustomSource { .. } => {}
             EffectGraphNodeKind::AuxiliaryEffect { input, auxiliary, ref op, .. } => {
                 let input_address = self.visit_graph_value(context, input)?;
                 let auxiliary_address =

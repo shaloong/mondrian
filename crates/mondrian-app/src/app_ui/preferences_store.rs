@@ -17,10 +17,11 @@ use crate::app::native_audio_plugin::{NativeAudioPluginFormat, NativeAudioPlugin
 use crate::app::openfx_catalog::OpenFxBundleSelection;
 use crate::app_ui::localization::AppUiLocalePreference;
 use crate::app_ui::shortcuts::{is_known_shortcut_id, AppUiShortcutOverride};
+use crate::app_ui::workspace_catalog::{selected_workspace_layout, NamedWorkspaceCatalog};
 use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 
 const APP_UI_PREFERENCES_FILE: &str = "app_ui_preferences.json";
-const APP_UI_PREFERENCES_VERSION: u32 = 4;
+const APP_UI_PREFERENCES_VERSION: u32 = 5;
 /// Maximum number of recent projects kept by the app UI startup surface.
 pub const MAX_RECENT_PROJECTS: usize = 12;
 /// Bound the number of machine-local native libraries retried on startup.
@@ -32,14 +33,14 @@ pub const MAX_NATIVE_OPENFX_BUNDLES: usize = 64;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppUiPreferences {
-    /// Current machine schema; v3 Filter paths are migrated, other versions rejected.
+    /// Current machine schema; legacy Filter paths and single floating groups are migrated.
     pub version: u32,
     /// Active product theme preference. `System` resolves to a concrete preset
     /// at runtime and is not persisted as a third theme token set.
     pub theme_preference: ThemePreference,
     /// Machine-local UI language; never persisted in a Project.
     pub locale_preference: AppUiLocalePreference,
-    /// Built-in workspace preset restored when the app UI shell opens.
+    /// Active workspace identity restored when the app UI shell opens.
     pub workspace_preset: WorkspacePreset,
     /// Most recently opened project files for the startup surface.
     pub recent_projects: Vec<PathBuf>,
@@ -51,14 +52,27 @@ pub struct AppUiPreferences {
     pub shortcut_overrides: Vec<AppUiShortcutOverride>,
     /// Persisted custom dock layout for the app UI workspace.
     pub custom_workspace_layout: Option<AppUiWorkspaceLayout>,
+    /// User-named workspace layouts, keyed independently of names.
+    #[serde(default, skip_serializing_if = "NamedWorkspaceCatalog::is_empty")]
+    pub named_workspaces: NamedWorkspaceCatalog,
+    /// Floating tool groups remain visible across workspace preset switches,
+    /// in back-to-front order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_tools: Vec<super::workspace_layout::FloatingToolLayout>,
     /// Waveform display mode for audio clips on the timeline.
     pub waveform_display: WaveformDisplay,
+    /// Whether Inspector scale field edits preserve the current axis proportion.
+    #[serde(default = "default_inspector_scale_linked")]
+    pub inspector_scale_linked: bool,
     /// Presentation-only background visible through transparent Viewer pixels.
     pub viewer_canvas_background: ViewerCanvasBackground,
     /// Machine-local professional Scopes analysis and presentation controls.
     pub video_scopes: VideoScopesSettings,
     /// Runtime output-device intent. This is a user preference, never Project state.
     pub audio_output_device: mondrian_media::RealtimeAudioOutputDeviceSelection,
+    /// Machine monitoring layout applied when the next editor playback owner is created.
+    #[serde(default = "default_audio_output_layout")]
+    pub audio_output_layout: mondrian_core::AudioChannelLayout,
     /// Machine-local professional output routing intent. Loading preferences
     /// never auto-acquires a DeckLink/AJA device.
     pub reference_output: mondrian_reference_output::ReferenceOutputRoutingPreferences,
@@ -78,15 +92,27 @@ impl Default for AppUiPreferences {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: VideoScopesSettings::default(),
             audio_output_device: mondrian_media::RealtimeAudioOutputDeviceSelection::SystemDefault,
+            audio_output_layout: default_audio_output_layout(),
             reference_output: Default::default(),
             display_management: mondrian_core::DisplayManagementPolicy::default(),
         }
     }
+}
+
+fn default_inspector_scale_linked() -> bool {
+    true
+}
+
+pub(super) fn default_audio_output_layout() -> mondrian_core::AudioChannelLayout {
+    mondrian_media::AudioPlaybackConfig::product_default().channel_layout
 }
 
 impl AppUiPreferences {
@@ -117,7 +143,7 @@ impl AppUiPreferences {
     }
 
     fn sanitize_loaded(mut self) -> Self {
-        if self.version == 3 {
+        if matches!(self.version, 3 | 4) {
             self.version = APP_UI_PREFERENCES_VERSION;
         }
         if self.version != APP_UI_PREFERENCES_VERSION {
@@ -184,6 +210,20 @@ impl AppUiPreferences {
             self.workspace_preset = WorkspacePreset::Editing;
             self.custom_workspace_layout = None;
         }
+        self.named_workspaces = self.named_workspaces.sanitized();
+        if let WorkspacePreset::Named(id) = self.workspace_preset
+            && self.named_workspaces.get(id).is_none()
+        {
+            self.workspace_preset = WorkspacePreset::Editing;
+        }
+        self.floating_tools = super::workspace_layout::FloatingToolLayout::sanitize_groups(
+            self.floating_tools,
+            selected_workspace_layout(
+                self.workspace_preset,
+                self.custom_workspace_layout.as_ref(),
+                &self.named_workspaces,
+            ),
+        );
         self
     }
 }
@@ -205,8 +245,30 @@ pub fn load_app_ui_preferences_from(path: &Path) -> AppUiPreferences {
         return AppUiPreferences::default();
     };
     serde_json::from_slice::<AppUiPreferences>(&bytes)
+        .ok()
+        .or_else(|| migrate_single_floating_group(&bytes))
         .map(AppUiPreferences::sanitize_loaded)
         .unwrap_or_default()
+}
+
+/// Upgrade the optional v3/v4 group without dropping the rest of the local
+/// workstation preferences. Current preferences use the typed schema above.
+fn migrate_single_floating_group(bytes: &[u8]) -> Option<AppUiPreferences> {
+    let mut document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if !matches!(document.get("version")?.as_u64(), Some(3 | 4)) {
+        return None;
+    }
+    let floating = document.get_mut("floating_tools")?;
+    if floating.is_null() {
+        *floating = serde_json::json!([]);
+    } else if floating.is_object() {
+        let mut group = floating.take();
+        group["group_id"] = serde_json::json!(uuid::Uuid::new_v4());
+        *floating = serde_json::Value::Array(vec![group]);
+    } else {
+        return None;
+    }
+    serde_json::from_value(document).ok()
 }
 
 /// Persist app UI preferences to the default product path.
@@ -223,7 +285,9 @@ pub fn persist_app_ui_preferences_to(
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_vec_pretty(preferences).map_err(io::Error::other)?;
-    fs::write(path, json)
+    mondrian_storage::write_durable_file_atomically(path, &json)
+        .map(|_| ())
+        .map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -262,6 +326,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_floating_group_migrates_without_discarding_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let preferences = AppUiPreferences {
+            locale_preference: AppUiLocalePreference::EnUs,
+            ..AppUiPreferences::default()
+        };
+        let mut legacy = serde_json::to_value(&preferences).unwrap();
+        let panel = uuid::Uuid::new_v4();
+        legacy["version"] = serde_json::json!(4);
+        legacy["floating_tools"] = serde_json::json!({
+            "tabs": [panel], "active": panel, "offset": [40, 36], "size": [420, 360]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load_app_ui_preferences_from(&path);
+        assert_eq!(loaded.locale_preference, preferences.locale_preference);
+        assert_eq!(loaded.version, AppUiPreferences::default().version);
+        assert_eq!(loaded.floating_tools.len(), 1);
+        assert_eq!(loaded.floating_tools[0].tabs, [panel]);
+        assert!(!loaded.floating_tools[0].group_id.is_nil());
+        persist_app_ui_preferences_to(&path, &loaded).unwrap();
+        assert_eq!(load_app_ui_preferences_from(&path), loaded);
+    }
+
+    #[test]
     fn incompatible_preferences_version_uses_defaults() {
         let path = temp_preferences_path("future-preferences");
         fs::write(
@@ -270,16 +359,20 @@ mod tests {
                 version: APP_UI_PREFERENCES_VERSION + 1,
                 theme_preference: ThemePreference::Light,
                 locale_preference: Default::default(),
-                workspace_preset: WorkspacePreset::Export,
+                workspace_preset: WorkspacePreset::Audio,
                 recent_projects: Vec::new(),
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
+                floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
             })
@@ -310,6 +403,7 @@ mod tests {
                 binding: None,
             }],
             waveform_display: WaveformDisplay::BottomAligned,
+            inspector_scale_linked: true,
             viewer_canvas_background: ViewerCanvasBackground::Black,
             video_scopes: VideoScopesSettings {
                 waveform_mode: mondrian_core::WaveformMode::RgbParade,
@@ -332,6 +426,7 @@ mod tests {
                 )
                 .expect("fixture device identity"),
             },
+            audio_output_layout: mondrian_core::AudioChannelLayout::Surround71,
             reference_output: mondrian_reference_output::ReferenceOutputRoutingPreferences {
                 provider: Some(mondrian_reference_output::ReferenceOutputProvider::DeckLink),
                 device_id: Some(
@@ -349,6 +444,8 @@ mod tests {
                 .with_calibration(mondrian_core::DisplayCalibrationPolicy::OsDefault)
                 .expect("OS default ICC policy")
                 .with_icc_rendering_intent(mondrian_core::IccRenderingIntent::RelativeColorimetric),
+            floating_tools: Vec::new(),
+            named_workspaces: Default::default(),
             custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                 direction: SplitDirection::Horizontal,
                 ratio: 0.37,
@@ -477,7 +574,7 @@ mod tests {
         assert_eq!(load_app_ui_preferences_from(&path), loaded);
         let canonical: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(canonical["version"], 4);
+        assert_eq!(canonical["version"], APP_UI_PREFERENCES_VERSION);
         assert_eq!(
             canonical["installed_openfx_bundles"][0]["context"],
             "generator"
@@ -493,13 +590,26 @@ mod tests {
     fn malformed_openfx_contexts_never_fall_back_to_filter() {
         let mut value = serde_json::to_value(AppUiPreferences::default()).unwrap();
         for selection in [
-            serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle"), "context":"retimer"}),
+            serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle"), "context":"unrecognized_context"}),
             serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle"), "context":"generator", "unknown":true}),
             serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle")}),
         ] {
             value["installed_openfx_bundles"] = serde_json::json!([selection]);
             assert_rejected_preferences_preserve_file(value.clone());
         }
+    }
+
+    #[test]
+    fn openfx_general_selection_preserves_context_without_inventing_connections() {
+        let path = temp_preferences_path("general-context-selection");
+        let mut preferences = AppUiPreferences::default();
+        preferences.record_openfx_bundle(OpenFxBundleSelection {
+            path: path.with_extension("ofx.bundle"),
+            context: crate::openfx_host::OpenFxContext::General,
+        });
+        persist_app_ui_preferences_to(&path, &preferences).unwrap();
+        assert_eq!(load_app_ui_preferences_from(&path), preferences);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -594,11 +704,15 @@ mod tests {
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
+                floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                     direction: SplitDirection::Vertical,
                     ratio: 12.0,
@@ -662,11 +776,15 @@ mod tests {
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
+                floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Panel {
                     kind: mondrian_editor_state::state::PanelKind::Assets,
                     active_index: 0,
@@ -735,11 +853,15 @@ mod tests {
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
+                floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
             })
@@ -772,11 +894,15 @@ mod tests {
                     AppUiShortcutOverride { id: "unknown.shortcut".to_owned(), binding: None },
                     AppUiShortcutOverride { id: "panel.inspector".to_owned(), binding: None },
                 ],
+                floating_tools: Vec::new(),
+                named_workspaces: Default::default(),
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
+                inspector_scale_linked: true,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
             })

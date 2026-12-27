@@ -1219,12 +1219,14 @@ pub struct FrozenRepeatedExportPhase {
     state: FrozenRepeatedExportState<ProductionFrozenExportBackend>,
 }
 
+#[cfg(feature = "validation")]
 /// Frozen product Export inputs before any job or verifier has been admitted.
 pub(crate) struct PreparedFrozenRepeatedExportPhase {
     plan: FrozenExportPlan,
     backend: ProductionFrozenExportBackend,
 }
 
+#[cfg(feature = "validation")]
 impl PreparedFrozenRepeatedExportPhase {
     /// Capture the ordinary Export configuration without starting phase work.
     pub(crate) fn prepare(
@@ -2887,13 +2889,14 @@ mod durable_verifier_evidence_tests {
                 ExportPublicationState::NotPublished
             },
             diagnostics: ExportJobDiagnostics::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             started_at: None,
-            completed_at: Some(chrono::Utc::now()),
+            completed_at: Some(jiff::Timestamp::now()),
             terminal_evidence: None,
             artifact_publication: completed
                 .then_some(ExportArtifactPublicationEvidence::Durable { output_path: path }),
             executed: true,
+            can_retry: false,
         }
     }
 

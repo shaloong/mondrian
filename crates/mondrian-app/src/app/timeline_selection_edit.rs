@@ -12,8 +12,9 @@ use crate::app::AppMessage;
 use super::AppState;
 use mondrian_core::{ClipId, FramePosition, MondrianError, TimelineTime};
 use mondrian_timeline::{
-    apply_clip_link_edit, assess_clip_link_edit, assess_roll_edit, clip::TrimEdge,
-    ClipLinkEditKind, ClipLinkEditRequest, RollEditRequest,
+    apply_clip_link_edit, assess_clip_link_edit, assess_roll_edit, assess_slide_edit,
+    assess_slip_edit, clip::TrimEdge, expand_clip_selection_units, ClipLinkEditKind,
+    ClipLinkEditRequest, RollEditBoundary, RollEditRequest, SlipEditRequest,
 };
 
 impl AppState {
@@ -30,6 +31,12 @@ impl AppState {
                 self.prepare_selected_clip_trim(edge).is_ok()
             }
             TimelineSelectionEdit::RollCutToPlayhead => self.prepare_selected_roll().is_ok(),
+            TimelineSelectionEdit::SlipClipsByFrames { delta_frames } => {
+                self.can_slip_selected_clips(delta_frames)
+            }
+            TimelineSelectionEdit::SlideClipsByFrames { delta_frames } => {
+                self.can_slide_selected_clips(delta_frames)
+            }
             TimelineSelectionEdit::SetClipsEnabled { enabled } => {
                 self.prepare_selected_clips_enabled(enabled).is_ok()
             }
@@ -52,6 +59,12 @@ impl AppState {
                 self.trim_selected_clips_to_playhead(edge)
             }
             TimelineSelectionEdit::RollCutToPlayhead => self.roll_selected_cut_to_playhead(),
+            TimelineSelectionEdit::SlipClipsByFrames { delta_frames } => {
+                self.slip_selected_clips(delta_frames)
+            }
+            TimelineSelectionEdit::SlideClipsByFrames { delta_frames } => {
+                self.slide_selected_clips(delta_frames)
+            }
             TimelineSelectionEdit::SetClipsEnabled { enabled } => {
                 self.set_selected_clips_enabled(enabled)
             }
@@ -160,18 +173,28 @@ impl AppState {
 
     fn prepare_selected_roll(&self) -> mondrian_core::Result<(ClipId, i64)> {
         let clip_ids = self.selected_clip_ids_for_edit();
-        let [clip_id] = clip_ids.as_slice() else {
-            return Err(selection_not_executed("滚动编辑要求且仅允许选择一个 Clip"));
+        let Some(clip_id) = clip_ids.first() else {
+            return Err(selection_not_executed("滚动编辑要求选择一个剪辑或链接组"));
         };
         let target_frame = self.current_frame();
         let sequence = self.active_sequence().ok_or_else(|| selection_edit_error("当前无序列"))?;
+        let unit = mondrian_timeline::clip_selection_unit(sequence, *clip_id)
+            .ok_or_else(|| selection_not_executed("剪辑已经不存在"))?;
+        if clip_ids.iter().any(|id| !unit.contains(id)) {
+            return Err(selection_not_executed("滚动编辑要求选择一个剪辑或链接组"));
+        }
         let time_base = sequence.time_base();
         let target =
             TimelineTime::from_frame_position(FramePosition::new(target_frame, time_base))?;
         let minimum_duration = TimelineTime::from_frame_position(FramePosition::new(1, time_base))?;
         let movable = assess_roll_edit(
             sequence,
-            &RollEditRequest { clip_id: *clip_id, target, minimum_duration },
+            &RollEditRequest {
+                clip_id: *clip_id,
+                boundary: RollEditBoundary::Nearest,
+                target,
+                minimum_duration,
+            },
         )
         .map_err(mondrian_core::MondrianError::from)?;
         if !movable {
@@ -186,6 +209,78 @@ impl AppState {
         let (clip_id, target_frame) = self.prepare_selected_roll()?;
         if !self.roll_cut_to_frame(clip_id, target_frame)? {
             return Err(selection_not_executed("滚动编辑没有改变切点"));
+        }
+        Ok(())
+    }
+
+    fn can_slip_selected_clips(&self, delta_frames: i64) -> bool {
+        self.can_slip_clips(&self.selected_clip_ids_for_edit(), delta_frames)
+    }
+
+    pub(super) fn can_slip_clips(&self, ids: &[ClipId], delta_frames: i64) -> bool {
+        let Some(sequence) = self.active_sequence() else {
+            return false;
+        };
+        let Ok(delta) = TimelineTime::from_frame_position(FramePosition::new(
+            delta_frames,
+            sequence.time_base(),
+        )) else {
+            return false;
+        };
+        let mut targets: std::collections::HashSet<_> = ids.iter().copied().collect();
+        expand_clip_selection_units(sequence, &mut targets);
+        // UI availability is structural and does not perform Asset Library I/O.
+        // Execution captures the proven finite extents before the transaction.
+        !targets.is_empty()
+            && targets.into_iter().all(|clip_id| {
+                assess_slip_edit(
+                    sequence,
+                    &SlipEditRequest {
+                        clip_id,
+                        delta,
+                        estimated_total_source_extent: None,
+                    },
+                )
+                .unwrap_or(false)
+            })
+    }
+
+    fn slip_selected_clips(&mut self, delta_frames: i64) -> mondrian_core::Result<()> {
+        let selected = self.selected_clip_ids_for_edit();
+        if self.slip_clips_bulk_by_frames(&selected, delta_frames)? == 0 {
+            return Err(selection_not_executed("所选剪辑的源窗口不能继续滑移"));
+        }
+        Ok(())
+    }
+
+    fn can_slide_selected_clips(&self, delta_frames: i64) -> bool {
+        self.can_slide_clips(&self.selected_clip_ids_for_edit(), delta_frames)
+    }
+
+    pub(super) fn can_slide_clips(&self, ids: &[ClipId], delta_frames: i64) -> bool {
+        let Some(sequence) = self.active_sequence() else {
+            return false;
+        };
+        if ids.is_empty() {
+            return false;
+        }
+        let time_base = sequence.time_base();
+        let Ok(delta) =
+            TimelineTime::from_frame_position(FramePosition::new(delta_frames, time_base))
+        else {
+            return false;
+        };
+        let Ok(minimum) = TimelineTime::from_frame_position(FramePosition::new(1, time_base))
+        else {
+            return false;
+        };
+        assess_slide_edit(sequence, ids, delta, minimum).unwrap_or(false)
+    }
+
+    fn slide_selected_clips(&mut self, delta_frames: i64) -> mondrian_core::Result<()> {
+        let selected = self.selected_clip_ids_for_edit();
+        if self.slide_clips_bulk_by_frames(&selected, delta_frames)? == 0 {
+            return Err(selection_not_executed("所选剪辑无法在相邻剪辑间继续滑动"));
         }
         Ok(())
     }
@@ -258,6 +353,7 @@ mod tests {
     use crate::app::product_action::TimelineTrimPayloadEdge;
     use crate::app::ui_actions::{
         timeline_roll_selected_cut_to_playhead_action, timeline_set_selected_clips_enabled_action,
+        timeline_slide_selected_clips_action, timeline_slip_selected_clips_action,
         timeline_trim_selected_clips_to_playhead_action,
     };
     use crate::app::SelectedClipRef;
@@ -427,11 +523,89 @@ mod tests {
     }
 
     #[test]
+    fn source_slip_action_reaches_the_author_transaction_and_undo() {
+        let mut sequence = Sequence::new("slip command");
+        let tb = sequence.time_base();
+        let track_id = sequence.video_tracks[0].id;
+        let mut clip = Clip::new(AssetId::new(), tt(5, tb), tt(10, tb)).unwrap();
+        clip.set_source_origin(tt(4, tb)).unwrap();
+        let clip_id = clip.id;
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut state = AppState::new();
+        let directory = tempfile::tempdir().unwrap();
+        state.test_set_sequence(Some(sequence));
+        state.test_set_asset_library(Some(
+            mondrian_assets::AssetLibrary::open(directory.path().join("library")).unwrap(),
+        ));
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, is_video_track: true, clip_id }];
+        let edit = TimelineSelectionEdit::SlipClipsByFrames { delta_frames: -1 };
+        assert!(state.can_apply_timeline_selection_edit(edit));
+        let generation = state.project_author_generation();
+        state.dispatch_action(timeline_slip_selected_clips_action(-1)).unwrap();
+        assert_eq!(state.project_author_generation(), generation + 1);
+        let clip = state.active_sequence().unwrap().find_clip(clip_id).unwrap();
+        assert_eq!(clip.source_origin(), tt(3, tb));
+        assert_eq!(clip.position, tt(5, tb));
+        assert_eq!(clip.duration, tt(10, tb));
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(
+            state.active_sequence().unwrap().find_clip(clip_id).unwrap().source_origin(),
+            tt(4, tb)
+        );
+        state.test_set_asset_library(None);
+    }
+
+    #[test]
+    fn slide_action_moves_placement_and_neighbor_edges_in_one_author_transaction() {
+        let mut sequence = Sequence::new("slide command");
+        let tb = sequence.time_base();
+        let track_id = sequence.video_tracks[0].id;
+        let mut ids = Vec::new();
+        for start in [0, 10, 20] {
+            let clip = Clip::new_solid_color(
+                AssetId::new(),
+                mondrian_core::Color::BLACK,
+                tt(start, tb),
+                tt(10, tb),
+            )
+            .unwrap();
+            ids.push(clip.id);
+            sequence.video_tracks[0].add_clip(clip).unwrap();
+        }
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, is_video_track: true, clip_id: ids[1] }];
+        let edit = TimelineSelectionEdit::SlideClipsByFrames { delta_frames: 2 };
+        assert!(state.can_apply_timeline_selection_edit(edit));
+        let generation = state.project_author_generation();
+        state.dispatch_action(timeline_slide_selected_clips_action(2)).unwrap();
+        assert_eq!(state.project_author_generation(), generation + 1);
+        let clips = &state.active_sequence().unwrap().video_tracks[0].clips;
+        assert_eq!(clips[0].end_position().unwrap(), tt(12, tb));
+        assert_eq!(clips[1].position, tt(12, tb));
+        assert_eq!(clips[1].source_origin(), TimelineTime::ZERO);
+        assert_eq!(clips[2].position, tt(22, tb));
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(
+            state.active_sequence().unwrap().find_clip(ids[1]).unwrap().position,
+            tt(10, tb)
+        );
+    }
+
+    #[test]
     fn roll_admission_uses_the_same_resolved_cut_as_execution() {
         let mut sequence = Sequence::new("roll");
         let time_base = sequence.time_base();
         let track_id = sequence.video_tracks[0].id;
-        let first = Clip::new(AssetId::new(), tt(0, time_base), tt(20, time_base)).expect("first");
+        let first = Clip::new_solid_color(
+            AssetId::new(),
+            mondrian_core::Color::BLACK,
+            tt(0, time_base),
+            tt(20, time_base),
+        )
+        .expect("first");
         let first_id = first.id;
         let second =
             Clip::new(AssetId::new(), tt(20, time_base), tt(20, time_base)).expect("second");

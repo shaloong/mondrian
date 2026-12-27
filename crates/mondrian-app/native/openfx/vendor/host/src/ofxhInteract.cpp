@@ -15,6 +15,8 @@
 #include "ofxhImageEffect.h"
 #include "ofxhInteract.h"
 #include "ofxOld.h" // old plugins may rely on deprecated properties being present
+#include <algorithm>
+#include <cassert>
 
 namespace OFX {
 
@@ -43,21 +45,21 @@ namespace OFX {
       }
 
       /// call describe on this descriptor
-      bool Descriptor::describe(int bitDepthPerComponent, bool hasAlpha)
+      OfxStatus Descriptor::describe(int bitDepthPerComponent, bool hasAlpha)
       {
-        if(_state == eUninitialised) {
-          _properties.setIntProperty(kOfxInteractPropBitDepth, bitDepthPerComponent);
-          _properties.setIntProperty(kOfxInteractPropHasAlpha, (int)(hasAlpha));
-
-          OfxStatus stat = callEntry(kOfxActionDescribe, getHandle(), NULL, NULL);
-          if(stat == kOfxStatOK || stat == kOfxStatReplyDefault) {
-            _state = eDescribed;
-          }
-          else {
-            _state = eFailed;
-          }
+        if (_state != eUninitialised) {
+          return _state == eDescribed ? kOfxStatOK : kOfxStatFailed;
         }
-        return _state == eDescribed;
+
+        _properties.setIntProperty(kOfxInteractPropBitDepth, bitDepthPerComponent);
+        _properties.setIntProperty(kOfxInteractPropHasAlpha, (int)(hasAlpha));
+        const auto status = callEntry(kOfxActionDescribe, getHandle(), nullptr, nullptr);
+        if (status == kOfxStatOK || status == kOfxStatReplyDefault) {
+          _state = eDescribed;
+        } else if (status != kOfxStatErrMemory) {
+          _state = eFailed;
+        }
+        return status;
       }
 
       // call the interactive entry point
@@ -134,14 +136,14 @@ namespace OFX {
 
       Instance::~Instance()
       {
-        /// call it directly in case CI failed and we should always tidy up after create instance
-        callEntry(kOfxActionDestroyInstance,  NULL);
+        // Destroy can call the concrete view hooks and must precede base teardown.
+        assert(_state != eCreated);
       }
 
       /// call the entry point in the descriptor with action and the given args
       OfxStatus Instance::callEntry(const char *action, Property::Set *inArgs)
       {
-        if(_state != eFailed) {
+        if(_state == eCreated) {
           OfxPropertySetHandle inHandle = inArgs ? inArgs->getHandle() : NULL ;
           return _descriptor.callEntry(action, getHandle(), inHandle, NULL);
         }
@@ -176,64 +178,49 @@ namespace OFX {
         // no-op
       }
 
+      constexpr int maxGeometryComponents = 3;
+
       double Instance::getDoubleProperty(const std::string &name, int index) const
       {
-        if(name == kOfxInteractPropPixelScale){
-          if(index>=2) throw Property::Exception(kOfxStatErrBadIndex);
-          double first[2];
-          getPixelScale(first[0],first[1]);
-          return first[index];
+        if (index < 0 || index >= maxGeometryComponents) {
+          throw Property::Exception(kOfxStatErrBadIndex);
         }
-        else if(name == kOfxInteractPropBackgroundColour){
-          if(index>=3) throw Property::Exception(kOfxStatErrBadIndex);
-          double first[3];
-          getBackgroundColour(first[0],first[1],first[2]);
-          return first[index];
-        }
-        else if(name == kOfxInteractPropSuggestedColour
-                ){
-          if(index>=3) throw Property::Exception(kOfxStatErrBadIndex);
-          double first[3];
-          bool stat = getSuggestedColour(first[0],first[1],first[2]);
-          if (!stat) throw Property::Exception(kOfxStatReplyDefault);
-          return first[index];
-        }
-#ifdef kOfxInteractPropViewportSize // removed in OFX 1.4
-        else if(name == kOfxInteractPropViewportSize){
-          if(index>=2) throw Property::Exception(kOfxStatErrBadIndex);
-          double first[2];
-          getViewportSize(first[0],first[1]);
-          return first[index];
-        }
-#endif
-        else
-          throw Property::Exception(kOfxStatErrUnknown);
+        double components[maxGeometryComponents]{};
+        getDoublePropertyN(name, components, index + 1);
+        return components[index];
       }
 
       void Instance::getDoublePropertyN(const std::string &name, double *first, int n) const
       {
-        if(name == kOfxInteractPropPixelScale){
-          if(n>2) throw Property::Exception(kOfxStatErrBadIndex);
-          getPixelScale(first[0],first[1]);
+        if (n < 0 || n > maxGeometryComponents || n > getDimension(name)) {
+          throw Property::Exception(kOfxStatErrBadIndex);
         }
-        else if(name == kOfxInteractPropBackgroundColour){
-          if(n>3) throw Property::Exception(kOfxStatErrBadIndex);
-          getBackgroundColour(first[0],first[1],first[2]);
+        if (n == 0) return;
+        if (!first) throw Property::Exception(kOfxStatErrValue);
+
+        // The hooks populate a full point or colour. Copy only the requested
+        // prefix after the hook has produced a value.
+        double components[maxGeometryComponents]{};
+        if (name == kOfxInteractPropPixelScale) {
+          getPixelScale(components[0], components[1]);
         }
-        else if(name == kOfxInteractPropSuggestedColour
-                ){
-          if(n>3) throw Property::Exception(kOfxStatErrBadIndex);
-          bool stat = getSuggestedColour(first[0],first[1],first[2]);
-          if (!stat) throw Property::Exception(kOfxStatReplyDefault);
+        else if (name == kOfxInteractPropBackgroundColour) {
+          getBackgroundColour(components[0], components[1], components[2]);
+        }
+        else if (name == kOfxInteractPropSuggestedColour) {
+          if (!getSuggestedColour(components[0], components[1], components[2])) {
+            throw Property::Exception(kOfxStatReplyDefault);
+          }
         }
 #ifdef kOfxInteractPropViewportSize // removed in OFX 1.4
-        else if(name == kOfxInteractPropViewportSize){
-          if(n>2) throw Property::Exception(kOfxStatErrBadIndex);
-          getViewportSize(first[0],first[1]);
+        else if (name == kOfxInteractPropViewportSize) {
+          getViewportSize(components[0], components[1]);
         }
 #endif
-        else
+        else {
           throw Property::Exception(kOfxStatErrUnknown);
+        }
+        std::copy_n(components, n, first);
       }
 
       void Instance::getSlaveToParam(std::vector<std::string>& params) const
@@ -277,14 +264,34 @@ namespace OFX {
 
       OfxStatus Instance::createInstanceAction()
       {
-        OfxStatus stat = callEntry(kOfxActionCreateInstance, NULL);
-        if(stat == kOfxStatOK || stat == kOfxStatReplyDefault) {
-          _state = eCreated;
+        if (_state != eDescribed) {
+          return kOfxStatFailed;
         }
-        else {
-          _state = eFailed;
+        _state = eFailed;
+        try {
+          const auto status = _descriptor.callEntry(kOfxActionCreateInstance, getHandle(), nullptr, nullptr);
+          if (status == kOfxStatOK || status == kOfxStatReplyDefault) {
+            _state = eCreated;
+          } else if (status == kOfxStatErrMemory) {
+            _state = eDescribed; // A caller may retry after a memory purge.
+          }
+          return status;
+        } catch (...) {
+          return kOfxStatFailed;
         }
-        return stat;
+      }
+
+      OfxStatus Instance::destroyInstanceAction() noexcept
+      {
+        if (_state != eCreated) {
+          return kOfxStatReplyDefault;
+        }
+        _state = eDestroyed;
+        try {
+          return _descriptor.callEntry(kOfxActionDestroyInstance, getHandle(), nullptr, nullptr);
+        } catch (...) {
+          return kOfxStatFailed;
+        }
       }
 
       OfxStatus Instance::drawAction(OfxTime time,

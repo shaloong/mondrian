@@ -1,5 +1,16 @@
 # Official OpenFX Basic Gain qualification fixture
 
+The explicit `DissolveReference` target additionally checks an externally
+supplied, unmodified `net.sf.openfx.DissolvePlugin`1.0 through the named Transition
+C ABI. It checks complete Float32 straight RGBA, negative/HDR values, input-name
+ordering, forward/backward time, repeated sessions and stop/recovery.
+Build with `cmake --build /path/to/build --config Release --target DissolveReference`,
+then pass the native plugin binary and its `.ofx.bundle` directory as the two
+arguments (`Release/DissolveReference.exe` with MSVC; `DissolveReference` with a
+single-config generator). Supply the original external binary and bundle
+locally. Verify the actual transition progress, named inputs and output
+pixels under the same project and playback settings.
+
 This project builds the official Basic Gain example from OpenFX commit
 `e40728885390ec16276d11e00025de9b4282060c` as an external `.ofx.bundle`.
 The checkout and built binary stay outside the product and Git tree. The
@@ -32,21 +43,24 @@ between direct host and compiled effect-graph output.
 The result qualifies this example and this host subset only; other vendors,
 contexts, pixel formats, and controls require separate evidence.
 
-Image-memory allocation failure has a separate explicit target. It links the
-tracked HostSupport and product Host, opens the same official Basic, and injects
-one failed byte allocation for each of the null-instance (Host fallback) and
-live-instance paths:
+Build `TemporalThirdParty` in Release and pass the published OpenFX-Misc
+binary and bundle to exercise temporal sampling (TimeBlur 1.0). An optional worker count accepts
+1–4. Append `--hd` after the count for the same seven checks at 1280×720
+and per-case native render times. These timings use resident Float32 images
+and exclude media decoding, IPC and presentation.
 
-```powershell
-cmake --build /path/to/build --config Release --target ImageMemoryOwnership Basic
-& /path/to/build/Release/ImageMemoryOwnership.exe `
-  /path/to/build/Basic.ofx.bundle/Contents/Win64/Basic.ofx `
-  /path/to/build/Basic.ofx.bundle
+The Native Host CI matrix builds the ImageMemoryOwnership fixture with the
+tracked host and the official Basic binary. Run the same check locally after
+configuring the build above.
+
+```sh
+cmake --build /path/to/build --config Release --target ImageMemoryOwnership
+ctest --test-dir /path/to/build -C Release --output-on-failure -R '^OpenFxImageMemoryOwnership$'
 ```
 
-This Windows multi-config example must produce two passing JSON rows and exit 0.
-Each row requires ErrMemory/null, one allocated and released owner, and no live
-owner after refusal. The test does not measure whole-host leaks or performance.
+The fixture covers allocation refusal and recovery, Source and Output
+image-handle ownership, descriptor boundaries, concurrent image memory pins
+and general suite allocation through teardown.
 
 Property read bounds use the actual tracked Property Suite in a small native
 target, covering four scalar types with raw fixed/variable/empty, hooked and
@@ -59,13 +73,31 @@ exit0. CatalogProbe additionally checks real Image/Clip/Effect/action properties
 in the existing four-version Catalog-to-Graph pixel gate. These owned controls
 do not establish full Property V1, whole-host memory or platform compatibility.
 
-`FramePixels` tests the actual native Float32 RGBA classifier against the standard
-finite predicate for75,776 representations: all exponent classes and both signs
-in every channel, NaN payload boundaries and deterministic mixed lanes. It also
-requires unchanged input bits. Build `--config Release --target FramePixels` and
-run `Release/FramePixels.exe` (adjust for the generator). Zero failures/exit0
-qualifies classification equivalence only; actual Product behavior and performance
-still require the separate native/public gates.
+Build and run `InteractLifetime` the same way. It checks the native Create/
+Destroy transition, view geometry on the retained handle, and untouched
+destinations for empty, partial and unavailable property reads.
+
+The `ViewerOverlay` target also builds `ViewerOverlayProbe.ofx.bundle`. Set
+`MONDRIAN_OPENFX_VIEWER_OVERLAY_LOG` to a fresh file path and run `ViewerOverlay`
+with the fixture binary and bundle paths. The native test covers the six Draw
+Suite primitives, UTF-8, stale contexts, budget refusal and the retained effect
+owner across view changes and close.
+
+For the Worker gate, also set `MONDRIAN_OPENFX_VIEWER_OVERLAY_BINARY` to that
+binary and `MONDRIAN_OPENFX_PRODUCT_BINARY` to the built `mondrian` executable.
+With a fresh action log, run
+`cargo test -p mondrian-app --lib viewer_overlay_follows_published_pixels_on_the_original_worker -- --ignored`.
+The gate checks pixels, geometry, commands, stale-frame rejection and process
+teardown through the actual app Worker. It also checks action-scoped notices,
+including refused Draw, and persistent warning state across Render and Close.
+
+Build `--config Release --target FramePixels` and run `Release/FramePixels.exe`
+(adjust for the generator). It checks Float32 RGBA classification and unchanged
+input bits across exponent classes, signs, NaN payload boundaries and mixed
+lanes. It checks every binary16 representation in packed and trailing lanes at
+an unaligned address, and compares the Float32 viewport result bit for bit with
+the mathematical value of every finite binary16 encoding. The product gates
+exercise rendering, publication and worker shutdown.
 
 Native reuse is qualified separately in a supervised test child:
 
@@ -595,3 +627,245 @@ Actual product controls require WorkerFailed("native status 5"), next exact
 Unavailable("native session has been retired"), immutable Source, no new owner,
 and successful/idempotent shutdown. Positive controls require same-owner repair.
 Prepared controls only: root owns fresh native producers and actual Job RED/GREEN.
+
+## Complete current Source native control
+
+With the pinned official SDK checkout configured above, build the tracked
+`SourceImageExecution`, `Basic`, `RetimerProbe` and `NamedInputBindings` CMake
+targets. The first links the current HostSupport/adapter and accepts:
+
+```text
+SourceImageExecution RETIMER_MODULE RETIMER_BUNDLE BASIC_MODULE BASIC_BUNDLE
+```
+
+Use the actual module under each bundle's `Contents/{Win64,Linux-x86-64,MacOS}`
+directory. Run under the existing bounded lab owner; run `NamedInputBindings`
+separately. No modified Basic implementation or private Product feature is used.
+Windows passes the tracked CMake target. Linux passes the same caller/native
+sources with C++17/O2 and the pinned SDK's untouched Basic source; the Linux CMake
+entry itself and macOS hardware remain unverified.
+
+The caller exercises context0 Filter and context2 Retimer through the singleton
+Source Clip table. Sixteen owners each process seven steps, including
+padded/signed allocations, exact support refinement within one pixel enclosure,
+off-viewport/empty support and same-owner PAR/scale change/restoration: 112 complete
+outputs, 96 nonempty and 16 empty. Basic gain2 covers Straight/PM;
+the owned probe covers all three associations, fractional temporal reads and unit/
+PAR/nonuniform-scale sampling. Exact metadata, independent HDR/Float pixels,
+immutable input backing, output-grant denial/recovery and owner retention are
+checked. Empty support supplies no dummy image or target allocation. The separate
+header control checks exact spatial notification and time-only non-notification.
+Windows/Linux pass at `785dfbbd`. Wire32 also connects Core's existing borrowed
+`EffectFloatImageInput::{Viewport, Complete}` to the original resident owner,
+using one Source table for both forms. The public `openfx_general` case
+`complete_current_source_uses_original_bank_and_filter_owner` requires the normal
+Product, GeneralProbe in domain-query mode and untouched Basic in
+MONDRIAN_OPENFX_REFERENCE_BINARY. It checks actual General output plus padded,
+tiny and empty Source, both first-use orders, PAR/scale changes, one Filter owner,
+immutable pixels/author and output lifetime. Run with its exact qualification
+entry under the bounded lab. The existing public identity-current case separately
+checks actual IsIdentity actions and default Render on the unified Source path.
+At `eedbe3eb`, the same Source case also rejects inconsistent grid, reference
+collapse and missing support before native entry, then requires the original
+owner and next serial. The generic preflight-input disposition preserves a
+healthy instance; interrupted input failure and owner stop still retire it.
+At `3a9143c6`, the same actual Product case additionally executes the original
+compiled scalar schedule: General→Basic for eight geometry/empty/sampling rounds,
+and padded negative-origin Basic→builtin Grain→Basic at both sampling settings.
+The General calibration image encodes its native Render count: a reference Render
+and the subsequent whole-prefix Render must advance it once each. Project
+geometry stays fixed while image sampling changes; changing project PAR would
+correctly reprepare the owner. Grain uses its real amount ParameterId and Float
+value, rather than an OFX Double or a project default. Exact pixels/support,
+two native actions and owner continuity are checked. W/L pass this body, the
+historical/shared producer controls and Basic query/sampling regressions. Core's
+full509 and related Renderer148 also pass; these are functional qualifications,
+not comparative performance or broad vendor evidence.
+
+Conditions/results live in the capability matrix and ADR0017. Nonempty authored
+NLE, whole-prefix metadata/layout admission and Product/Core Retimer complete
+temporal Source remain open. No macOS execution, GPU, RT or performance
+qualification is implied.
+
+## General named-input native controls
+
+`general_probe.cpp` and `general_execution.cpp` are independent owned BSD controls,
+not vendor compatibility evidence. Build the probe as an OFX shared module and
+link the execution caller against the same-source native HostSupport/adapter
+(`render.h`; C++17, optimized; vendor/include, vendor/host/include and host include
+paths). Windows additionally links shell32; Linux links pthread/dl. Invoke
+`GeneralExecution MODULE_PATH BUNDLE_PATH` under the existing bounded lab owner.
+Use the current native archive; an older metadata ABI cannot qualify this caller.
+Run existing TransitionExecution/RetimerExecution too.
+
+The General caller uses context4 and actual names, three independent temporal/
+PAR/alpha/HDR inputs, read-only alias identity, a reordered packet and third-port
+geometry notification. It checks missing/unknown/duplicate/Alpha-only binding
+refusal, output overlap, cancellation and memory-refusal recovery. Zero-input
+General keeps optional Source disconnected and refuses the legacy render entry.
+The ordinary parameter named Transition remains plugin-editable. These C ABI checks
+alone do not qualify Rust resident/Catalog/graph General, vendors or macOS/RT/GPU.
+The additive metadata entry checks same-epoch parameter/Clip inventory, declaration
+order, capabilities copied before teardown, callback refusal and the original ABI.
+
+`GeneralExecution` also checks six valid time-domain modes and eight invalid/error
+modes. Default ignores residual outArgs, excludes optional inputs and supports an
+unbounded domain without required inputs; handled domains include a legitimate
+single frame and parameter-driven updates. The probe consumes mapped/unmapped
+Output ranges during Render and separately verifies unchanged Timeline bounds.
+Missing/partial/NaN/reversed/dimension/error/infinite-point results refuse before
+Render/output writes. Valid finite/unbounded input-range edits update the same
+owner through the original Clip notifications. NaN/reversed/infinite-point input
+ranges refuse atomically; the last valid range and healthy owner recover. New
+owners also admit genuinely unbounded metadata. Transition retains the same
+nominal-range semantics independently from immutable names/representation.
+
+The focused App target `cargo build -p mondrian-app --test openfx_general --profile test`
+reuses the original General native fixture through the ordinary public library.
+Run each selected ignored case exactly once under the bounded lab owner, with
+`MONDRIAN_OPENFX_GENERAL_BINARY`, mode (`normal`/`zero`/`source-free`), same-source normal Product,
+and the exact child/body-entry variables required in `tests/openfx_general.rs`.
+Three inputs exercise the original Core named service/bank, temporal/PAR/alpha/HDR,
+seek/geometry and Source failure/cancel recovery; zero inputs exercise NoImage.
+Resident baseline cases pass on Windows/Linux at `7a519101`; `420282b2` additionally
+passes both cases in default and `MONDRIAN_OPENFX_GENERAL_DOMAIN_CASE=handled`
+modes against matching normal Product/parent builds. At `c382aa7e`, all three cases
+pass both domain modes on Windows/Linux. `source-free` declares only Output and
+tests public NLE parameter history, same-process project save/reopen, an explicit
+non-integer clock and Preview-renderer/Export Float working pixels. Its bounded
+runner must create a private application-data directory and pass the same path in
+`APPDATA` and `MONDRIAN_OPENFX_GENERAL_APP_DATA`; the fixture refuses ambient data.
+The `zero` case separately retains a declared, disconnected optional Source.
+These cases do not qualify image-input NLE recipes, the actual UI controller or
+cold-process Catalog restore. This target does not inject the
+private allocation fault or observe private description notices: the original
+libtest wrappers retain those assertions, with Windows qualification at `fdc16e2b`.
+No extra Cargo feature, alternate graph executor or platform exclusion is used.
+
+`general_nominal_input_ranges_update_without_recreating_owner` uses the same
+public target, current GeneralProbe, `normal` mode and normal Product, with
+`MONDRIAN_OPENFX_GENERAL_RANGE_UPDATES=1`. Run once in default mode and once with
+`MONDRIAN_OPENFX_GENERAL_DOMAIN_CASE=handled`, retaining exact body-entry and
+bounded-owner checks. Rebuild the owned probe when changing its requests; a
+matching Product/test parent alone cannot update an old native module. The case
+keeps geometry fixed, checks actual mapped/unmapped range properties and owner
+reuse across finite/unbounded/finite updates, and requests finite positive and
+negative times beyond 32-bit spatial sentinels. Wire31's signed infinite strings
+are restricted to nominal range endpoints; query/render times remain finite.
+Windows/Linux pass at `e9ad9c7b`; macOS remains source-only unverified.
+
+The paired `complete_producer_is_shared_by_cold_regional_native_inputs` case uses
+`general_probe.cpp` and `shared_source_probe.cpp` as real native modules. Compile
+both with C++17, the tracked `crates/mondrian-app/native/openfx/vendor/include`
+headers and threads, into their `.ofx.bundle/Contents/{Win64,Linux-x86-64,MacOS}`
+binary paths (MSVC `/std:c++17 /EHsc /LD /O2 /MD`; Linux `-shared -fPIC -O2 -pthread`). Pass their
+paths in `MONDRIAN_OPENFX_GENERAL_BINARY` and `MONDRIAN_OPENFX_SHARED_SOURCE_BINARY`,
+set `MONDRIAN_OPENFX_GENERAL_MODE=domain-query` and point
+`MONDRIAN_OPENFX_TEST_HELPER` at the matching normal Product. The bounded runner
+sets `MONDRIAN_OPENFX_QUALIFICATION_CHILD` to the exact case name and supplies a
+fresh `MONDRIAN_OPENFX_QUALIFICATION_ENTRY` path; run the public target with
+`--exact --ignored --test-threads=1`. Run unit sampling with the sampling variable
+unset, then a separate process with `MONDRIAN_OPENFX_SOURCE_DELIVERY_SAMPLING=par`.
+This qualifies one finite-owner recipe shared by cold ROI/full/two named inputs,
+not arbitrary NLE recipes. It checks one actual producer DSP/backing, exact domains,
+HDR/Float alpha, original owner/parameters and failure/cancel/recovery. Native cold
+and full mappings may differ; UID/content and live leases, not equal addresses,
+define the view checks. Windows/Linux pass; macOS is source-only unverified.
+
+Linux jobs1/opt0/debug0/CGU16 focused compilation peaked at 2.33 GiB owned RSS and
+completed. The preceding huge App libtest CGU256 attempt reached 3.39 GiB and was
+stopped by the original low-memory guard; these different workloads are not a
+controlled performance comparison. Current Linux full-App regression remains
+unqualified. Windows bare full-App exited twice with STATUS_INVALID_HANDLE before
+General; exact/predecessor controls and the complete explicit-empty-filter launch
+passed, but the original exit's root cause remains open. Keep those conditions
+separate rather than replacing the original launch or loosening its checks.
+
+### Native Metal buffers on macOS
+
+Build the `FramePreparation` target and run
+`FramePreparation metal-gain <binary> <bundle>` using the Blackmagic Resolve
+OpenFX SDK Gain 1.0 sample built for the Mac's architecture. The test requests
+Metal for one full-frame Float32 RGBA Filter, checks budget refusal before
+Begin / Render / End, then checks signed HDR pixels and alpha across repeated
+renders on the same instance. Use `metal-gain-named` with the same bundle to
+exercise deferred named Source, one combined output reservation, and exact
+full and regional publication. `metal-unavailable` accepts a CPU-only Natron
+Misc bundle and checks that explicit Metal selection is refused.
+
+For the supervised product-worker check on macOS, build the normal Mondrian
+binary and the App library test runner from the same revision. Set
+`MONDRIAN_OPENFX_PRODUCT_BINARY` and `MONDRIAN_OPENFX_METAL_GAIN_BINARY`, then
+run the ignored `metal_filter_uses_normal_worker_and_combined_output_budget`
+test. It verifies the original worker IPC and image budget on full, cropped
+and empty requests and checks the published pixels.
+
+On macOS, launch Mondrian with `MONDRIAN_OPENFX_BACKEND=metal` to opt in for
+Filter descriptions that declare optional Metal, current Source, and no
+required frame order. The worker must acquire a real Metal queue. The
+qualified path uses full Float32 RGBA Source and Output images, with optional
+cropped publication. The default backend is CPU. To exercise actual Preview and
+published Float32 EXR on M4, also set `MONDRIAN_OPENFX_TEST_HELPER` to the same
+product binary and run the ignored
+`blackmagic_metal_filter_runs_in_preview_and_publishes_float_exr` test.
+
+### Native OpenCL buffers
+
+Build the OpenFX Support GPUGain 1.0 sample with OpenCL support on the
+host under test. For the OpenCL buffer checks, run
+`FramePreparation opencl-gain <binary> <bundle> com.OpenFXSample.GPUGain`
+and repeat with `opencl-gain-named`. The optional final argument selects the
+Effect descriptor in the supplied bundle. Both modes retain the same
+Float32 pixel, alpha, budget and ownership checks.
+
+For the queue import identity check, run
+`opencl_full_image_carries_the_worker_queue_import_identity` in the App test
+binary with the matched Product. Set `MONDRIAN_OPENFX_OPENCL_BUFFER_IMPORT_IDENTITY`
+to the selected device's independently queried JSON with 16-byte
+`device_uuid` and `driver_uuid` arrays and the reported `import_handle`
+(`opaque_fd` or `opaque_win32`). For `gl_opaque_fd` and `gl_opaque_win32`, use the
+Vulkan device and driver UUIDs. The worker then opens the matching GL share
+context before creating the OpenCL queue. This App check still publishes
+through the raster target.
+
+To test a GPU output loan, build `VulkanOpenClOutput` with
+`MONDRIAN_TEST_VULKAN_OPENCL_OUTPUT=ON`. Pass the DeviceDepthProbe binary and
+bundle, then the Vulkan device UUID and driver UUID as 32 lowercase hex digits
+each. Use an accessible X11 display for the Linux GLX route. The test covers
+raster output before the loan, matching and mismatched identities, and Vulkan
+readback. To repeat with the unmodified OFX Support GPUGain 1.0 sample, build
+its OpenCL body with `OFX_SUPPORTS_OPENCLRENDER` and pass its binary and bundle
+with `com.OpenFXSample.GPUGain` as the final argument after the UUIDs.
+
+For Product Preview and Float32 EXR, select `MONDRIAN_OPENFX_BACKEND=opencl`
+and set `MONDRIAN_OPENFX_SUPPORT_GPU_GAIN_BINARY` to the sample binary.
+Set both `MONDRIAN_OPENFX_TEST_HELPER` and `MONDRIAN_OPENFX_WORKER_PATH` to
+the same normal Product executable, then run the ignored
+`support_opencl_gpu_gain_runs_in_preview_and_publishes_float_exr` App test.
+
+The default is the small pixel smoke test. Set `MONDRIAN_OPENFX_GPU_GAIN_EXTENT`
+to `1080p` for Preview and Float32 EXR, or `uhd-half-preview` to render a UHD
+project at half Preview resolution. The `uhd` and `uhd-export` modes exercise
+full-resolution Preview with a queued export between requests, or Export
+alone. Full Float32 UHD passes the Standard profile on Windows, Ubuntu and
+Apple Silicon with supported OpenCL hardware. Larger raster worksets must
+fit the active Effects grant.
+
+
+### Device clip depths
+
+Configure with `-DMONDRIAN_TEST_DEVICE_DEPTH_PROBE=ON` and build the
+`DeviceDepthProbe` target. Set `MONDRIAN_OPENFX_DEVICE_HALF_BINARY` to the
+built probe. Point `MONDRIAN_OPENFX_PRODUCT_BINARY`, `MONDRIAN_OPENFX_TEST_HELPER`
+and `MONDRIAN_OPENFX_WORKER_PATH` at the same normal Product executable.
+Run the ignored `native_device_half_preserves_viewport_and_regional_pixels`
+and `device_half_filter_runs_in_preview_and_publishes_float_exr` tests.
+Run each `MONDRIAN_OPENFX_DEVICE_HALF_CASE` separately (`float-half`,
+`half-float`, `half-half`) with `MONDRIAN_OPENFX_BACKEND=opencl` or `metal`.
+The OpenCL kernel reads and writes Half storage with Float32 arithmetic.
+For the native viewport and regional test, set `MONDRIAN_OPENFX_DEVICE_HALF_UHD=1`
+to use a 3840×2160 Source and verify every output pixel. For the Timeline
+Preview/EXR test use `MONDRIAN_OPENFX_GPU_GAIN_EXTENT=uhd` and
+`MONDRIAN_OPENFX_GPU_GAIN_PROFILE=professional` for the full-size exercise,
+or `uhd-half-preview` with the default Standard policy for 1080p Preview
+of a UHD project.

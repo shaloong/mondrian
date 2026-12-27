@@ -56,6 +56,19 @@ pub enum AudioPcmNativeAuthorTerminalBatchOutcome {
     Refused(AudioPcmNativeAuthorHandoffRefusal),
 }
 
+/// A terminal preparation stopped before publication.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AudioPcmNativeAuthorTerminalPrepareError {
+    Refused(AudioPcmNativeAuthorHandoffRefusal),
+    AwaitingSource(Box<mondrian_core::NativeAudioEditorTarget>),
+}
+
+impl From<AudioPcmNativeAuthorHandoffRefusal> for AudioPcmNativeAuthorTerminalPrepareError {
+    fn from(reason: AudioPcmNativeAuthorHandoffRefusal) -> Self {
+        Self::Refused(reason)
+    }
+}
+
 /// Same-source historical observation, never permission to synthesize a target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioPcmNativeAuthorTerminalBatchStatus {
@@ -63,6 +76,9 @@ pub enum AudioPcmNativeAuthorTerminalBatchStatus {
         target: mondrian_core::NativeAudioEditorTarget,
     },
     InstalledAwaitingAcknowledgement {
+        target: mondrian_core::NativeAudioEditorTarget,
+    },
+    AwaitingSource {
         target: mondrian_core::NativeAudioEditorTarget,
     },
     Refused(AudioPcmNativeAuthorHandoffRefusal),
@@ -507,7 +523,15 @@ impl AudioPlayback {
         } else {
             self.native_author_handoff_in_flight = None;
         }
-        let Completion { key, renderer_id, proposal, status, .. } = c;
+        let Completion {
+            key,
+            renderer_id,
+            generation,
+            proposal,
+            status,
+            parked,
+            ..
+        } = c;
         if let Some(status) = status {
             match status {
                 AudioPcmNativeAuthorTerminalBatchStatus::Acknowledged { .. } => {
@@ -523,8 +547,8 @@ impl AudioPlayback {
                             }
                             self.render_blocked = false;
                             if let Some(output) = self.output.snapshot() {
-                                self.underrun_baseline_frames = output.underrun_frames;
-                                self.last_underrun_frames = output.underrun_frames;
+                                self.underrun_baseline_frames = output.stream_underrun_frames;
+                                self.last_underrun_frames = output.stream_underrun_frames;
                             }
                         } else {
                             self.render_blocked = true;
@@ -544,6 +568,34 @@ impl AudioPlayback {
                         });
                     }
                 }
+                AudioPcmNativeAuthorTerminalBatchStatus::AwaitingSource { .. }
+                | AudioPcmNativeAuthorTerminalBatchStatus::Refused(
+                    AudioPcmNativeAuthorHandoffRefusal::AuthorStatePending,
+                ) if !parked && generation == self.generation => {
+                    let anchor = proposal.target();
+                    if matches!(
+                        self.native_control_hold,
+                        Some(NativeControlHold::AuthorPending {
+                            target,
+                            first_unrendered_sample: Some(_),
+                        }) if target.root_plan == anchor.root_plan
+                            && target.root_session == anchor.root_session
+                            && target.installed_generation == anchor.installed_generation
+                    ) {
+                        self.native_observation_schedule = match status {
+                            AudioPcmNativeAuthorTerminalBatchStatus::AwaitingSource { target }
+                                if target.root_plan == anchor.root_plan
+                                    && target.root_session == anchor.root_session
+                                    && target.installed_generation
+                                        == anchor.installed_generation =>
+                            {
+                                NativeObservationSchedule::Observe(target)
+                            }
+                            _ => NativeObservationSchedule::Ready,
+                        };
+                    }
+                }
+                AudioPcmNativeAuthorTerminalBatchStatus::AwaitingSource { .. } => {}
                 AudioPcmNativeAuthorTerminalBatchStatus::Refused(_) => {}
             }
             events.push(AudioPlaybackEvent::NativeAuthorTerminalBatchObserved {
@@ -607,7 +659,17 @@ fn execute(work: &mut NativeAuthorHandoffWork) -> Execution {
                 Execution::Park(None)
             }
             Ok(()) => Execution::Finish(S::Refused(R::Superseded)),
-            Err(r) => Execution::Finish(S::Refused(r)),
+            Err(AudioPcmNativeAuthorTerminalPrepareError::Refused(reason)) => {
+                Execution::Finish(S::Refused(reason))
+            }
+            Err(AudioPcmNativeAuthorTerminalPrepareError::AwaitingSource(target))
+                if source_current(work) =>
+            {
+                Execution::Finish(S::AwaitingSource { target: *target })
+            }
+            Err(AudioPcmNativeAuthorTerminalPrepareError::AwaitingSource(_)) => {
+                Execution::Finish(S::Refused(R::Superseded))
+            }
         };
     }
     let result = if step == Step::Install {

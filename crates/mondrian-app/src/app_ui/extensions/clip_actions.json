@@ -1,0 +1,16 @@
+{
+  "id": "mondrian.clip-actions",
+  "api": 1,
+  "revision": 1,
+  "clip_actions": ["turn", "reset"],
+  "commands": [
+    {"id": "turn", "title": "Rotate 90°", "steps": [{"adjust": {"rotation_degrees": 90}}]},
+    {"id": "reset", "title": "Review reset", "preview": true, "steps": [
+      {"set": {"position": [0, 0]}}, {"set": {"scale": [1, 1]}}, {"set": {"rotation_degrees": 0}}, {"set": {"anchor": [0, 0]}}
+    ]}
+  ],
+  "translations": [{"target": "mondrian.clip-actions", "locale": "zh-CN", "labels": [
+    {"key": "turn", "text": "旋转 90°"},
+    {"key": "reset", "text": "预览重置"}
+  ]}]
+}

@@ -50,7 +50,7 @@ impl ScrollViewVisualTokens {
         let spacing = &theme.spacing;
         Self {
             scrollbar_metrics: ScrollbarMetrics::new(
-                spacing.timeline_scrollbar_size,
+                spacing.scrollbar_gutter,
                 spacing.border_emphasis,
                 spacing.icon_size + spacing.border_emphasis,
             ),

@@ -6,7 +6,8 @@
 //! state, and commits one candidate through the Authoring Session.
 
 use super::product_action::{
-    TimelineMoveClipPayload, TimelineTrimClipsPayload, TimelineTrimPayloadEdge,
+    TimelineMoveClipPayload, TimelinePrecisionEdit, TimelinePrecisionEditPayload,
+    TimelineTrimClipsPayload, TimelineTrimPayloadEdge,
 };
 use super::timeline_position::lower_nearest_sequence_frame;
 use super::{
@@ -14,11 +15,15 @@ use super::{
     prepare_trimmed_clip_at_time, AppState, ClipOverlapMode,
 };
 use mondrian_core::{ClipId, FramePosition, MondrianError, TimelineTime, TrackId};
-use mondrian_timeline::{clip::TrimEdge, Clip, Sequence};
+use mondrian_timeline::{
+    assess_roll_edit, clip::TrimEdge, trim_edge_delta_bounds, Clip, CutSourceExtent,
+    RollEditBoundary, RollEditRequest, Sequence,
+};
 use std::collections::{HashMap, HashSet};
 
 const MOVE_STEP: &str = "move_clip";
 const TRIM_STEP: &str = "timeline_trim_clips";
+const PRECISION_STEP: &str = "timeline_precision_edit";
 
 #[derive(Debug, Clone)]
 struct PreparedClipPlacementMove {
@@ -40,6 +45,115 @@ struct PreparedBulkTrim {
 }
 
 impl AppState {
+    fn precision_sequence(
+        &self,
+        payload: &TimelinePrecisionEditPayload,
+    ) -> mondrian_core::Result<&Sequence> {
+        if !payload.scope.current(self) {
+            return Err(action_not_executed(
+                PRECISION_STEP,
+                "Timeline gesture became stale",
+            ));
+        }
+        let sequence = self.active_sequence().ok_or_else(|| missing_sequence(PRECISION_STEP))?;
+        let (ids, coordinate): (&[ClipId], FramePosition) = match &payload.edit {
+            TimelinePrecisionEdit::Roll { clip_id, position, .. } => {
+                if position.frame < 0 {
+                    return Err(action_not_executed(PRECISION_STEP, "negative cut position"));
+                }
+                (std::slice::from_ref(clip_id), *position)
+            }
+            TimelinePrecisionEdit::Slip { clip_ids, delta }
+            | TimelinePrecisionEdit::Slide { clip_ids, delta } => (clip_ids, *delta),
+        };
+        let mut unresolved = ids.iter().copied().collect::<HashSet<_>>();
+        let unique = unresolved.len() == ids.len();
+        for clip in sequence
+            .video_tracks
+            .iter()
+            .chain(&sequence.audio_tracks)
+            .flat_map(|track| &track.clips)
+        {
+            unresolved.remove(&clip.id);
+            if unresolved.is_empty() {
+                break;
+            }
+        }
+        if coordinate.time_base != sequence.time_base()
+            || ids.is_empty()
+            || !unique
+            || !unresolved.is_empty()
+        {
+            return Err(action_not_executed(
+                PRECISION_STEP,
+                "invalid captured Clip or frame grid",
+            ));
+        }
+        Ok(sequence)
+    }
+
+    pub(crate) fn can_precision_edit(&self, payload: &TimelinePrecisionEditPayload) -> bool {
+        let Ok(sequence) = self.precision_sequence(payload) else {
+            return false;
+        };
+        match &payload.edit {
+            TimelinePrecisionEdit::Roll { clip_id, edge, position } => {
+                let Ok(target) = TimelineTime::from_frame_position(*position) else {
+                    return false;
+                };
+                let Ok(minimum_duration) =
+                    TimelineTime::from_frame_position(FramePosition::new(1, sequence.time_base()))
+                else {
+                    return false;
+                };
+                assess_roll_edit(
+                    sequence,
+                    &RollEditRequest {
+                        clip_id: *clip_id,
+                        boundary: RollEditBoundary::Edge(trim_edge(*edge)),
+                        target,
+                        minimum_duration,
+                    },
+                )
+                .unwrap_or(false)
+            }
+            TimelinePrecisionEdit::Slip { clip_ids, delta } => {
+                self.can_slip_clips(clip_ids, delta.frame)
+            }
+            TimelinePrecisionEdit::Slide { clip_ids, delta } => {
+                self.can_slide_clips(clip_ids, delta.frame)
+            }
+        }
+    }
+
+    pub(crate) fn apply_precision_edit(
+        &mut self,
+        payload: TimelinePrecisionEditPayload,
+    ) -> mondrian_core::Result<()> {
+        self.precision_sequence(&payload)?;
+        let changed = match payload.edit {
+            TimelinePrecisionEdit::Roll { clip_id, edge, position } => self
+                .roll_cut_boundary_to_frame(
+                    clip_id,
+                    RollEditBoundary::Edge(trim_edge(edge)),
+                    position.frame,
+                )?,
+            TimelinePrecisionEdit::Slip { clip_ids, delta } => {
+                self.slip_clips_bulk_by_frames(&clip_ids, delta.frame)? > 0
+            }
+            TimelinePrecisionEdit::Slide { clip_ids, delta } => {
+                self.slide_clips_bulk_by_frames(&clip_ids, delta.frame)? > 0
+            }
+        };
+        if !changed {
+            return Err(action_not_executed(
+                PRECISION_STEP,
+                "Precision edit reached its admitted boundary",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether one typed Clip move can execute against current author state.
     pub fn can_move_clip_from_product_action(&self, payload: TimelineMoveClipPayload) -> bool {
         self.prepare_product_clip_move(payload).is_ok()
@@ -56,7 +170,7 @@ impl AppState {
 
     /// Whether one typed bulk trim can change current author state atomically.
     pub fn can_trim_clips_from_product_action(&self, payload: &TimelineTrimClipsPayload) -> bool {
-        self.prepare_product_bulk_trim(payload)
+        self.prepare_product_bulk_trim(payload, false)
             .is_ok_and(|plan| !plan.updates.is_empty())
     }
 
@@ -65,11 +179,11 @@ impl AppState {
         &mut self,
         payload: TimelineTrimClipsPayload,
     ) -> mondrian_core::Result<usize> {
-        let plan = self.prepare_product_bulk_trim(&payload)?;
+        let plan = self.prepare_product_bulk_trim(&payload, true)?;
         if plan.updates.is_empty() {
             return Err(action_not_executed(TRIM_STEP, "请求不会改变任何 Clip 边界"));
         }
-        self.commit_prepared_bulk_trim(plan, trim_action_label(payload.edge))
+        self.commit_prepared_cut_replacements(plan.updates, trim_action_label(payload.edge))
     }
 
     /// Move a Clip on the active Sequence after a frame coordinate has already
@@ -101,12 +215,12 @@ impl AppState {
         }
         let plan = {
             let sequence = self.active_sequence().ok_or_else(|| missing_sequence(TRIM_STEP))?;
-            prepare_bulk_trim_to_frame(sequence, clip_ids, edge, target_frame)?
+            prepare_bulk_trim_to_frame(Some(self), sequence, clip_ids, edge, target_frame)?
         };
         if plan.updates.is_empty() {
             return Ok(0);
         }
-        self.commit_prepared_bulk_trim(plan, trim_edge_action_label(edge))
+        self.commit_prepared_cut_replacements(plan.updates, trim_edge_action_label(edge))
     }
 
     /// Assess one internal frame-grid Trim through the same preparation used
@@ -121,7 +235,7 @@ impl AppState {
             return Err(action_not_executed(TRIM_STEP, "Clip 集合不能为空"));
         }
         let sequence = self.active_sequence().ok_or_else(|| missing_sequence(TRIM_STEP))?;
-        let plan = prepare_bulk_trim_to_frame(sequence, clip_ids, edge, target_frame)?;
+        let plan = prepare_bulk_trim_to_frame(None, sequence, clip_ids, edge, target_frame)?;
         if plan.updates.is_empty() {
             return Err(action_not_executed(TRIM_STEP, "请求不会改变任何 Clip 边界"));
         }
@@ -145,6 +259,7 @@ impl AppState {
     fn prepare_product_bulk_trim(
         &self,
         payload: &TimelineTrimClipsPayload,
+        resolve_sources: bool,
     ) -> mondrian_core::Result<PreparedBulkTrim> {
         if payload.clip_ids.is_empty() {
             return Err(action_not_executed(TRIM_STEP, "Clip 集合不能为空"));
@@ -152,6 +267,7 @@ impl AppState {
         let sequence = self.active_sequence().ok_or_else(|| missing_sequence(TRIM_STEP))?;
         let target_frame = lower_nearest_sequence_frame(sequence, payload.position, TRIM_STEP)?;
         prepare_bulk_trim_to_frame(
+            resolve_sources.then_some(self),
             sequence,
             &payload.clip_ids,
             trim_edge(payload.edge),
@@ -173,15 +289,26 @@ impl AppState {
         Ok(())
     }
 
-    fn commit_prepared_bulk_trim(
+    /// Publish one complete replacement set and preserve source admission of
+    /// surviving Transitions through the same Authoring Transaction.
+    pub(super) fn commit_prepared_cut_replacements(
         &mut self,
-        plan: PreparedBulkTrim,
+        replacements: Vec<Clip>,
         label: &'static str,
     ) -> mondrian_core::Result<usize> {
-        let changed = plan.updates.len();
-        let sequence_id = self.active_sequence_id().ok_or_else(|| missing_sequence(TRIM_STEP))?;
+        let changed_ids = replacements.iter().map(|clip| clip.id).collect::<Vec<_>>();
+        let before = self.active_sequence().ok_or_else(|| missing_sequence(TRIM_STEP))?;
+        let sequence_id = before.id;
+        let transition_extents =
+            self.resolved_transition_source_extents_for_clips(before, &changed_ids)?;
+        let changed = changed_ids.len();
         self.commit_sequence_edit(sequence_id, label, move |sequence| {
-            apply_prepared_bulk_trim(sequence, plan)
+            sequence.apply_bulk_trim(replacements)?;
+            super::video_transitions::validate_transition_handles_with_extents(
+                sequence,
+                &changed_ids,
+                &transition_extents,
+            )
         })?;
         Ok(changed)
     }
@@ -319,6 +446,7 @@ fn apply_prepared_clip_move(
 }
 
 fn prepare_bulk_trim_to_frame(
+    state: Option<&AppState>,
     sequence: &Sequence,
     clip_ids: &[ClipId],
     edge: TrimEdge,
@@ -347,6 +475,7 @@ fn prepare_bulk_trim_to_frame(
 
     let mut claimed_members = HashSet::new();
     let mut targets = HashMap::new();
+    let mut extents = HashMap::new();
     for root_id in roots {
         if claimed_members.contains(&root_id) {
             continue;
@@ -362,8 +491,55 @@ fn prepare_bulk_trim_to_frame(
             let member = sequence
                 .find_clip(*member_id)
                 .ok_or_else(|| MondrianError::ClipNotFound { clip_id: member_id.to_string() })?;
-            let (member_minimum, member_maximum) =
-                trim_delta_bounds(member, edge, minimum_duration)?;
+            let location = sequence
+                .clip_track_location(*member_id)
+                .ok_or_else(|| MondrianError::ClipNotFound { clip_id: member_id.to_string() })?;
+            if location.is_locked {
+                return Err(MondrianError::TrackLocked { track_id: location.track_id.to_string() });
+            }
+            let expands = match edge {
+                TrimEdge::In => requested_delta.is_negative(),
+                TrimEdge::Out => requested_delta > TimelineTime::ZERO,
+            };
+            let extent = if expands {
+                // An availability probe checks structural bounds without I/O.
+                // Actual expansion captures admitted source metadata on edit.
+                state.map_or(Ok(CutSourceExtent::Timeless), |state| {
+                    state.cut_source_extent(member, location.is_video_track)
+                })?
+            } else {
+                CutSourceExtent::ExistingWindow
+            };
+            extents.insert(*member_id, extent);
+            let (mut member_minimum, mut member_maximum) =
+                trim_edge_delta_bounds(member, edge, minimum_duration, extent)?;
+            let track = track_at(sequence, location.is_video_track, location.track_index)?;
+            let edge_time = clip_edge_time(member, edge)?;
+            match edge {
+                TrimEdge::In => {
+                    // Ordinary edge extension must stop at the nearest other
+                    // placement. Rolls and Slides own neighbour edits.
+                    for other in &track.clips {
+                        if other.id != member.id && other.position < member.position {
+                            member_minimum = member_minimum.max(
+                                other
+                                    .end_position()?
+                                    .min(member.position)
+                                    .checked_sub(edge_time)?,
+                            );
+                        }
+                    }
+                }
+                TrimEdge::Out => {
+                    for other in &track.clips {
+                        if other.id != member.id && other.position >= member.position {
+                            let limit = other.position.max(edge_time).checked_sub(edge_time)?;
+                            member_maximum =
+                                intersect_optional_upper_bound(member_maximum, Some(limit));
+                        }
+                    }
+                }
+            }
             minimum_delta =
                 Some(minimum_delta.map_or(member_minimum, |current| current.max(member_minimum)));
             maximum_delta = intersect_optional_upper_bound(maximum_delta, member_maximum);
@@ -392,32 +568,18 @@ fn prepare_bulk_trim_to_frame(
             if track.is_locked {
                 return Err(MondrianError::TrackLocked { track_id: track.id.to_string() });
             }
-            if let Some(updated) =
-                prepare_trimmed_clip_at_time(clip, edge, target, minimum_duration)?
-            {
+            if let Some(updated) = prepare_trimmed_clip_at_time(
+                clip,
+                edge,
+                target,
+                minimum_duration,
+                extents[&clip.id],
+            )? {
                 updates.push(updated);
             }
         }
     }
     Ok(PreparedBulkTrim { updates })
-}
-
-fn trim_delta_bounds(
-    clip: &Clip,
-    edge: TrimEdge,
-    minimum_duration: TimelineTime,
-) -> mondrian_core::Result<(TimelineTime, Option<TimelineTime>)> {
-    let retained_duration = clip.duration.min(minimum_duration);
-    match edge {
-        TrimEdge::In => Ok((
-            TimelineTime::ZERO,
-            Some(clip.duration.checked_sub(retained_duration)?),
-        )),
-        TrimEdge::Out => Ok((
-            retained_duration.checked_sub(clip.duration)?,
-            (clip.source_time_scale().numerator() != 0).then_some(TimelineTime::ZERO),
-        )),
-    }
 }
 
 fn intersect_optional_upper_bound(
@@ -437,16 +599,6 @@ fn clip_edge_time(clip: &Clip, edge: TrimEdge) -> mondrian_core::Result<Timeline
         TrimEdge::In => Ok(clip.position),
         TrimEdge::Out => clip.end_position(),
     }
-}
-
-fn apply_prepared_bulk_trim(
-    sequence: &mut Sequence,
-    plan: PreparedBulkTrim,
-) -> mondrian_core::Result<()> {
-    // The Sequence owns clip re-sorting and structural compaction; the app
-    // only hands over validated replacement clips, never re-derives track
-    // placement itself.
-    sequence.apply_bulk_trim(plan.updates)
 }
 
 fn resolve_track_index(

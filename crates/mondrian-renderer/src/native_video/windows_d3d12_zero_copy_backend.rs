@@ -137,12 +137,9 @@ struct PoisonedSubmissionResidency {
 /// Complete zero-copy D3D12VA decoder-surface import backend.
 pub struct D3D12NativeVideoImportBackend {
     renderer_adapter_luid: NativeVideoAdapterLuid,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     raw_device: ID3D12Device,
     raw_queue: ID3D12CommandQueue,
     support: GpuNativeDecodedFrameImportSupport,
-    decoder_device_root: RendererHwAccelDeviceContext,
     yuv_decoder: GpuNativeYuvDecoder,
     color_runtime: Option<RenderGpuOutputBoundaryRuntime>,
     completion_fence: ID3D12Fence,
@@ -153,6 +150,11 @@ pub struct D3D12NativeVideoImportBackend {
     max_frames_in_flight: usize,
     frame_cpu_timings: NativeVideoImportCpuTimings,
     gpu_timing: NativeVideoImportGpuTimingRuntime,
+    // The native objects above can call into D3D12.dll during Release.
+    // Drop them before the renderer and decoder device leases.
+    decoder_device_root: RendererHwAccelDeviceContext,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
 }
 
 impl Drop for D3D12NativeVideoImportBackend {
@@ -295,12 +297,15 @@ impl D3D12NativeVideoImportBackend {
         let raw_queue = hal_queue.as_raw().clone();
         drop(hal_queue);
         drop(hal_device);
-        let decoder_device_root =
-            RendererHwAccelDeviceContext::from_d3d12_device(raw_device.clone()).map_err(
-                |error| D3D12NativeVideoImportBackendCreateError::DecoderDeviceRoot {
-                    reason: error.to_string(),
-                },
-            )?;
+        // SAFETY: raw_device came from the HAL of this exact wgpu device.
+        let decoder_device_root = unsafe {
+            RendererHwAccelDeviceContext::from_d3d12_device(raw_device.clone(), device.clone())
+        }
+        .map_err(
+            |error| D3D12NativeVideoImportBackendCreateError::DecoderDeviceRoot {
+                reason: error.to_string(),
+            },
+        )?;
         let completion_fence: ID3D12Fence =
             unsafe { raw_device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|error| {
                 D3D12NativeVideoImportBackendCreateError::CompletionFence {
@@ -323,12 +328,9 @@ impl D3D12NativeVideoImportBackend {
         .with_renderer_backend_label("wgpu Dx12 same-device D3D12VA + OCIO");
         Ok(Self {
             renderer_adapter_luid,
-            device: device.clone(),
-            queue: queue.clone(),
             raw_device,
             raw_queue,
             support,
-            decoder_device_root,
             yuv_decoder: GpuNativeYuvDecoder::new(device),
             color_runtime: Some(color_runtime),
             completion_fence,
@@ -339,6 +341,9 @@ impl D3D12NativeVideoImportBackend {
             max_frames_in_flight: options.max_frames_in_flight_per_contract,
             frame_cpu_timings: NativeVideoImportCpuTimings::default(),
             gpu_timing: NativeVideoImportGpuTimingRuntime::new(device, queue, gpu_timing_policy),
+            decoder_device_root,
+            queue: queue.clone(),
+            device: device.clone(),
         })
     }
 
@@ -850,6 +855,26 @@ fn elapsed_us(started: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a qualified DX12/D3D12VA adapter"]
+    fn native_import_retires_after_the_outer_device_owner() {
+        for retain_decoder_root in [false, true] {
+            let context = pollster::block_on(crate::GpuContext::new()).expect("DX12 context");
+            assert_eq!(context.adapter.get_info().backend, wgpu::Backend::Dx12);
+            let native = crate::NativeVideoImportRuntime::new(
+                &context.adapter,
+                &context.device,
+                &context.queue,
+            );
+            let root = native.decoder_device_root().expect("D3D12VA device root");
+            let last_consumer = retain_decoder_root.then(|| root.clone());
+            drop(root);
+            drop(context);
+            drop(native);
+            drop(last_consumer);
+        }
+    }
 
     #[test]
     fn default_policy_bounds_same_device_source_residency() {

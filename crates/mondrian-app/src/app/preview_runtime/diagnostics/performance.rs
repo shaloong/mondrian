@@ -918,24 +918,24 @@ fn push_preview_decode_access_mode_operational_checks(
         if profile.frames > 0 && access_mode == PreviewDecodeAccessMode::ScrubCursor {
             checks.push(PreviewDecodePerformanceCheck {
                 area: PreviewDecodePerformanceArea::AccessMode,
-                code: "preview_decode_scrub_cursor_bounded_any_seek_strategy",
-                severity: if profile.bounded_any_seek_strategy_frames == profile.frames {
+                code: "preview_decode_scrub_cursor_bounded_keyframe_seek_strategy",
+                severity: if profile.bounded_keyframe_seek_strategy_frames == profile.frames {
                     PreviewDecodePerformanceSeverity::Pass
                 } else {
                     PreviewDecodePerformanceSeverity::Fail
                 },
-                observed: profile.bounded_any_seek_strategy_frames,
+                observed: profile.bounded_keyframe_seek_strategy_frames,
                 limit: Some(profile.frames),
             });
             checks.push(PreviewDecodePerformanceCheck {
                 area: PreviewDecodePerformanceArea::AccessMode,
-                code: "preview_decode_scrub_cursor_any_seek_window_ms",
-                severity: if profile.any_seek_window_ms_max > 0 {
+                code: "preview_decode_scrub_cursor_forward_decode_budget",
+                severity: if profile.forward_decode_budget_frames_max > 0 {
                     PreviewDecodePerformanceSeverity::Pass
                 } else {
                     PreviewDecodePerformanceSeverity::Fail
                 },
-                observed: profile.any_seek_window_ms_max,
+                observed: profile.forward_decode_budget_frames_max,
                 limit: Some(1),
             });
         }
@@ -1439,7 +1439,7 @@ fn push_preview_decode_root_causes_and_actions(
 
     let scrub_profile = summary.access_mode_profiles.scrub_cursor;
     if scrub_profile.frames > 0
-        && scrub_profile.bounded_any_seek_strategy_frames < scrub_profile.frames
+        && scrub_profile.bounded_keyframe_seek_strategy_frames < scrub_profile.frames
     {
         push_decode_root_cause_with_action(
             root_causes,
@@ -1447,31 +1447,30 @@ fn push_preview_decode_root_causes_and_actions(
             PreviewDecodePerformanceArea::AccessMode,
             "preview_decode_scrub_cursor_not_using_low_latency_seek",
             format!(
-                "scrub_frames={} bounded_any_seek_strategy_frames={} keyframe_seek_strategy_frames={}",
+                "scrub_frames={} bounded_keyframe_seek_strategy_frames={} keyframe_seek_strategy_frames={}",
                 scrub_profile.frames,
-                scrub_profile.bounded_any_seek_strategy_frames,
+                scrub_profile.bounded_keyframe_seek_strategy_frames,
                 scrub_profile.keyframe_seek_strategy_frames
             ),
-            "route_scrub_decode_through_bounded_any_seek",
-            "Ensure ScrubCursor decode uses the low-latency bounded-any seek strategy instead of playback/still exact seek semantics.",
+            "route_scrub_decode_through_bounded_keyframe_seek",
+            "Ensure ScrubCursor decode uses the low-latency bounded-keyframe seek strategy instead of playback/still exact seek semantics.",
             PreviewDecodePerformanceSeverity::Fail,
         );
     }
-    if scrub_profile.frames > 0 && scrub_profile.any_seek_window_ms_max == 0 {
+    if scrub_profile.frames > 0 && scrub_profile.forward_decode_budget_frames_max == 0 {
         push_decode_root_cause_with_action(
             root_causes,
             actions,
             PreviewDecodePerformanceArea::AccessMode,
-            "preview_decode_scrub_cursor_missing_any_seek_window",
+            "preview_decode_scrub_cursor_missing_forward_decode_budget",
             format!(
-                "scrub_frames={} bounded_any_seek_strategy_frames={} any_seek_window_ms_max=0 forward_reuse_frame_window_max={} forward_decode_budget_frames_max={}",
+                "scrub_frames={} bounded_keyframe_seek_strategy_frames={} forward_decode_budget_frames_max=0 forward_reuse_frame_window_max={}",
                 scrub_profile.frames,
-                scrub_profile.bounded_any_seek_strategy_frames,
-                scrub_profile.forward_reuse_frame_window_max,
-                scrub_profile.forward_decode_budget_frames_max
+                scrub_profile.bounded_keyframe_seek_strategy_frames,
+                scrub_profile.forward_reuse_frame_window_max
             ),
-            "restore_scrub_bounded_any_seek_window",
-            "Ensure ScrubCursor decode keeps a non-zero bounded-any seek window so active scrubbing does not fall back to exact still-frame seeking.",
+            "restore_scrub_forward_decode_budget",
+            "Ensure ScrubCursor carries a non-zero forward packet/frame work budget.",
             PreviewDecodePerformanceSeverity::Fail,
         );
     }

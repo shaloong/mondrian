@@ -22,6 +22,24 @@
 
 ## Existing Smoke Tests
 
+### Interactive shell
+
+Compare wheel, splitter and preset changes on the same idle machine.
+`shell_interaction_costs` reports median and p95 CPU time through text
+resolution. Use `MONDRIAN_RENDER_PROFILE=1` in the app for submission timings.
+
+```powershell
+cargo test --release -p mondrian-app --lib shell_interaction_costs -- --ignored --nocapture --test-threads=1
+$env:MONDRIAN_UI_CAPTURE_DIR = Join-Path $PWD "target/ui-captures"
+cargo test --release -p mondrian-app --lib workspace_pixel_matrix -- --ignored --test-threads=1
+```
+
+The pixel matrix uses offscreen GPU targets. The companion test
+`inspector_drag_at_native_pixel_scales` checks input at rounded physical
+coordinates. Test moving a window between monitors separately.
+
+### Serial performance suite
+
 Prefer `scripts/perf/run-perf-suite.ps1` for the default serial suite. For
 manual App runs below, first build the same-profile packaged Preview worker
 with `cargo build -p mondrian-app --release -j 1 --bin mondrian` and the test
@@ -322,17 +340,14 @@ with `max_frame_stage_durations` and `max_frame_bottleneck`; those fields come
 from the same decoded frame. `queue_wait_max_us` may come from another job and
 is worker-pressure evidence, not automatically the slowest frame's bottleneck.
 Access-mode profiles also include seek-strategy counters. `ScrubCursor` samples
-must use `bounded_any_seek_strategy_frames`; if scrub frames show
+must use `bounded_keyframe_seek_strategy_frames`; if scrub frames show
 `keyframe_seek_strategy_frames`, the access-mode routing is wrong and the test
 should fail before anyone tunes codec threads, proxy thresholds, color, or
 renderer code.
-`preview_decode_report` schema 39 records the media-layer policy contract
+`preview_decode_report` schema 40 records the media-layer policy contract
 observed by each access mode: `forward_reuse_frame_window_max`,
-`forward_decode_budget_frames_max`, and `any_seek_window_ms_max`. A healthy
-`ScrubCursor` sample must have a non-zero `any_seek_window_ms_max`; otherwise
-the report fails with `preview_decode_scrub_cursor_any_seek_window_ms` because
-the UI would be claiming low-latency bounded-any seeking without carrying the
-actual bounded seek window through diagnostics.
+`forward_decode_budget_frames_max`. A healthy `ScrubCursor` sample must
+carry a non-zero forward-decoding work budget.
 For `ScrubCursor`, `forward_decode_budget_frames_max` is the maximum effective
 per-request budget observed after media adapts the base scrub policy from
 probe-backed/session-observed seek-index evidence. It is not a static constant:
@@ -352,8 +367,8 @@ container/probe stream index or the media-layer path/fingerprint/stream cache.
 only after decoding packets; this is useful evidence, but not a substitute for
 fast open-time probe-backed GOP maps on scrub-heavy media.
 `seek_index_available_frames > 0` with low `seek_index_used_frames` means the
-current bounded-any seek window could not use the known anchors; inspect
-`seek_us`, `packet_decode_us`, and the seek-window policy before increasing
+current request did not use an indexed anchor; inspect
+`seek_us`, `packet_decode_us`, and index coverage before increasing
 worker counts.
 Access-mode profiles also aggregate the hardware decode contract:
 `native_decoder_active_frames`, `zero_copy_active_frames`,
@@ -380,7 +395,7 @@ from the active sequence frame duration, with conservative min/max bounds, so
 slow playback at 24 fps and 60 fps playback are judged against different
 budgets. Treat playback deadline pressure as a reason to improve proxy/hardware
 decode/drop policy, not as a reason to increase speculative prefetch.
-`preview_decode_report` schema 39 also includes `playback_schedule`, the
+`preview_decode_report` schema 40 also includes `playback_schedule`, the
 app-owned playback-clock contract used by the scheduler. It records the last
 current-frame deadline budget, the dynamic forward-prefetch horizon/window, and
 invalid frame-rate counters. It also records `current_decode_decisions`,
@@ -804,13 +819,13 @@ Performance output should be committed only when it is an intentional benchmark 
 
 ### CPU output-boundary diagnosis
 
-Two explicitly ignored diagnostics separate execution cost from qualification:
+These explicitly ignored diagnostics measure individual CPU output stages:
 
 ```powershell
 $env:MONDRIAN_CPU_OUTPUT_PROBE_REPORT = 'target/perf/cpu-output-boundary.json'
 cargo test -p mondrian-renderer --release -j 1 --test cpu_output_boundary_probe -- --ignored --nocapture --test-threads=1
 cargo test -p mondrian-core --release -j 1 --lib cpu_rgb_chunk_sizes_probe -- --ignored --nocapture --test-threads=1
-cargo test -p mondrian-renderer --release -j 1 --test cpu_quantization -- --ignored --nocapture --test-threads=1
+cargo test -p mondrian-core --release -j 1 --lib rgba8_quantization::tests -- --ignored --nocapture --test-threads=1
 ```
 
 Create the output directory first; the optional boundary report refuses to
@@ -820,10 +835,25 @@ processors, with per-observation cache deltas and exact RGBA/input parity.
 Separate warm observations time Program Output, retained/consuming monitor
 adaptation, and reference scalar quantization (not the production SIMD kernel).
 Schema 2 names that scalar reference explicitly; complete boundary observations
-always execute the production presentation path. The independent quantization
-probe alternates the original loop with the exact current private kernel.
+always execute the production presentation path. The quantization probes
+compare the original loop with production dispatch and time each available
+kernel with a reused destination buffer and rotated run order.
 New-owner reuse does not isolate CPU
 finalization: OCIO itself may cache CPU handles inside the shared parent.
+
+In an opt3 4K kernel-only run, the median for SSE2 → AVX2 was 11.33 → 9.32 ms
+on Windows (Ryzen 5 5600H) and 15.96 → 13.22 ms on Ubuntu (Core i7-4790).
+On macOS (Apple M4), scalar → NEON was 4.34 → 2.50 ms. All three hosts passed
+the byte oracle, including half-code neighbors, non-finite values, random
+bit patterns and unaligned tails. AVX-512F compiled on x86-64. Native parity
+and timing for that branch remain open on hardware that exposes AVX-512F.
+
+OpenFX Byte RGBA Source uses the same kernel with an existing destination
+buffer. In a subsequent 4K opt3 kernel-only run, scalar → selected SIMD p50
+was 62.47 → 8.99 ms on Ryzen 5 5600H (AVX2), 113.12 → 14.41 ms on Core
+i7-4790 (AVX2) and 4.31 → 2.50 ms on Apple M4 (NEON). These are conversion
+times with a reused buffer. Plugin processing and full-frame throughput
+remain outside this measurement.
 
 The Core probe compares warmed layouts with the exact same OCIO processors,
 rotates measurement order, and checks bitwise parity against whole-raster RGB

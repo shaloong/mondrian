@@ -106,6 +106,11 @@ impl<T> UnwindSafe for ArrayQueue<T> {}
 impl<T> RefUnwindSafe for ArrayQueue<T> {}
 
 impl<T> ArrayQueue<T> {
+    /// Layout of the fixed buffer reserved for a queue of this capacity.
+    pub fn buffer_layout_for_capacity(capacity: usize) -> Result<Layout, core::alloc::LayoutError> {
+        Layout::array::<Slot<T>>(capacity)
+    }
+
     /// Borrow the exact fixed buffer owner without allocating or reading values.
     ///
     /// This public owning seam uses the actual internal Box slice length and

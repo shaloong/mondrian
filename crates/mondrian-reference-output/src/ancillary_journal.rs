@@ -29,7 +29,10 @@ impl NativeAncillaryJournalInventory {
             .map(|(_, receipt)| receipt.clone())
             .collect())
     }
-    #[cfg(all(windows, any(feature = "native-aja", feature = "native-decklink")))]
+    #[cfg(any(
+        test,
+        all(windows, any(feature = "native-aja", feature = "native-decklink"))
+    ))]
     pub(crate) fn publish(
         &self,
         phase_id: String,
@@ -93,7 +96,6 @@ mod tests {
         binding.phase_id = "../another-phase".to_owned();
         assert!(binding.validate().is_err());
     }
-    #[cfg(all(windows, any(feature = "native-aja", feature = "native-decklink")))]
     #[test]
     fn consuming_inventory_is_phase_scoped_and_rejects_duplicate_paths() {
         let inventory = NativeAncillaryJournalInventory::default();

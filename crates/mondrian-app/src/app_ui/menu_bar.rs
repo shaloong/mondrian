@@ -12,14 +12,17 @@ use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_widgets::menu::{Dropdown, DropdownTriggerStyle, MenuItem, MenuItemKind};
 
+use crate::app::product_action::SequenceTargetPayload;
 use crate::app::ui_actions::app_shell_install_openfx_bundle_dialog_action;
 use crate::app::ui_actions::app_shell_install_openfx_generator_dialog_action;
+use crate::app::ui_actions::app_shell_install_openfx_retimer_dialog_action;
+use crate::app::ui_actions::{sequence_return_to_parent_action, sequence_switch_active_action};
 use crate::app::AppState;
 use crate::app_ui::action_availability::app_state_action_enabled;
-use crate::app_ui::commands::command_by_id;
+use crate::app_ui::commands::{default_commands, AppUiCommandDescriptor};
 use crate::app_ui::localization::{AppUiLocale, Localizer};
 use crate::app_ui::shortcuts::{
-    shortcut_label_for_action, shortcut_label_for_action_with_overrides, AppUiShortcutOverride,
+    active_shortcuts, label_for_action, AppUiShortcut, AppUiShortcutOverride,
 };
 use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 
@@ -38,6 +41,19 @@ const MENU_BAR_LABEL_IDS: [&str; 6] = [
 
 /// Default Mondrian menu structure for app UI shells.
 pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
+    default_menu_items_with_shortcut_overrides(&[])
+}
+
+// Project labels once after merging all contributions, including nested menus.
+fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)> {
+    let commands = default_commands();
+    let command_menu_item = |id: &str| {
+        let command = commands
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("unknown app UI command id {id}"));
+        command_item(command)
+    };
     vec![
         // ── File ────────────────────────────────────────────────────────
         (
@@ -69,6 +85,8 @@ pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
                 .with_message_id("menu-export"),
                 MenuItem::separator(),
                 command_menu_item("file.project_settings"),
+                MenuItem::submenu("序列", sequence_navigation_items(state))
+                    .with_message_id("menu-sequences"),
                 command_menu_item("file.sequence_settings"),
                 command_menu_item("file.musical_time"),
                 MenuItem::separator(),
@@ -123,57 +141,58 @@ pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
                     app_shell_install_openfx_generator_dialog_action(),
                 )
                 .with_message_id("menu-install-openfx-generator"),
+                MenuItem::new(
+                    "安装 OpenFX 时间重映射效果…",
+                    app_shell_install_openfx_retimer_dialog_action(),
+                )
+                .with_message_id("menu-install-openfx-retimer"),
             ],
         ),
         // ── Window ──────────────────────────────────────────────────────
         (
             "窗口",
             vec![
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Assets.display_name(),
                     Action::TogglePanel(PanelKind::Assets),
-                ))
+                )
                 .with_message_id("panel-assets"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Viewer.display_name(),
                     Action::TogglePanel(PanelKind::Viewer),
-                ))
+                )
                 .with_message_id("panel-viewer"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Scopes.display_name(),
                     Action::TogglePanel(PanelKind::Scopes),
-                ))
+                )
                 .with_message_id("panel-scopes"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Timeline.display_name(),
                     Action::TogglePanel(PanelKind::Timeline),
-                ))
+                )
                 .with_message_id("panel-timeline"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Inspector.display_name(),
                     Action::TogglePanel(PanelKind::Inspector),
-                ))
+                )
                 .with_message_id("panel-inspector"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Mixer.display_name(),
                     Action::TogglePanel(PanelKind::Mixer),
-                ))
+                )
                 .with_message_id("panel-mixer"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::Effects.display_name(),
                     Action::TogglePanel(PanelKind::Effects),
-                ))
+                )
                 .with_message_id("panel-effects"),
-                menu_item_with_shortcut(MenuItem::new(
+                MenuItem::new(
                     PanelKind::NodeGraph.display_name(),
                     Action::TogglePanel(PanelKind::NodeGraph),
-                ))
+                )
                 .with_message_id("panel-node-graph"),
-                menu_item_with_shortcut(MenuItem::new(
-                    PanelKind::Export.display_name(),
-                    Action::TogglePanel(PanelKind::Export),
-                ))
-                .with_message_id("panel-export"),
+                command_menu_item("panel.export").with_message_id("panel-export"),
                 MenuItem::separator(),
                 MenuItem::submenu(
                     "工作区",
@@ -182,7 +201,6 @@ pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
                         command_menu_item("workspace.color"),
                         command_menu_item("workspace.audio"),
                         command_menu_item("workspace.compositing"),
-                        command_menu_item("workspace.export"),
                     ],
                 )
                 .with_message_id("menu-workspace"),
@@ -193,17 +211,48 @@ pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
     ]
 }
 
+fn sequence_navigation_items(state: Option<&AppState>) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::new("返回父序列", sequence_return_to_parent_action())
+            .with_message_id("menu-return-parent-sequence"),
+    ];
+    if let Some(state) = state.filter(|state| !state.sequences().is_empty()) {
+        items.push(MenuItem::separator());
+        let mut name_counts = std::collections::HashMap::new();
+        for sequence in state.sequences() {
+            *name_counts.entry(sequence.name.as_str()).or_insert(0) += 1;
+        }
+        for (index, sequence) in state.sequences().iter().enumerate() {
+            let label = if name_counts[sequence.name.as_str()] > 1 {
+                format!("{} ({})", sequence.name, index + 1)
+            } else {
+                sequence.name.clone()
+            };
+            items.push(
+                MenuItem::new(
+                    label,
+                    sequence_switch_active_action(SequenceTargetPayload {
+                        sequence_id: sequence.id,
+                    }),
+                )
+                .checked(state.active_sequence_id() == Some(sequence.id)),
+            );
+        }
+    }
+    items
+}
+
 /// Default Mondrian menu structure with user shortcut overrides applied.
 pub fn default_menu_items_with_shortcut_overrides(
     overrides: &[AppUiShortcutOverride],
 ) -> Vec<(&'static str, Vec<MenuItem>)> {
-    apply_shortcut_overrides_to_menu_items(default_menu_items(), overrides)
+    apply_shortcut_overrides_to_menu_items(menu_structure(None), overrides)
 }
 
 /// Default Mondrian menu structure with application-state availability applied.
 ///
-/// The semantic menu table stays stable; this adapter only disables rows that
-/// cannot produce a useful editor action for the supplied state snapshot.
+/// Sequence choices use the current document; action availability is derived
+/// through the same command admission as other menu rows.
 pub fn default_menu_items_for_app_state(state: &AppState) -> Vec<(&'static str, Vec<MenuItem>)> {
     default_menu_items_for_app_state_with_shortcut_overrides(state, &[])
 }
@@ -213,7 +262,7 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
     state: &AppState,
     overrides: &[AppUiShortcutOverride],
 ) -> Vec<(&'static str, Vec<MenuItem>)> {
-    let items = default_menu_items()
+    let mut items = menu_structure(Some(state))
         .into_iter()
         .map(|(label, items)| {
             (
@@ -221,10 +270,29 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
                 items
                     .into_iter()
                     .map(|item| apply_app_state_menu_availability(item, state))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             )
         })
         .collect::<Vec<_>>();
+    use super::extensions::{self, Slot};
+    for ((_, rows), menu) in items.iter_mut().zip(MENU_BAR_LABEL_IDS) {
+        let slot = match menu {
+            "menu-edit" => {
+                rows.push(extensions::script_editor_item());
+                rows.push(extensions::macro_recording_item());
+                Slot::Edit
+            }
+            "menu-view" => Slot::View,
+            "menu-window" => Slot::Window,
+            "menu-help" => {
+                rows.push(extensions::manager_item());
+                rows.extend(extensions::reload_item());
+                continue;
+            }
+            _ => continue,
+        };
+        extensions::append(rows, slot, state, AppUiLocale::ZhCn);
+    }
     apply_shortcut_overrides_to_menu_items(items, overrides)
 }
 
@@ -293,18 +361,7 @@ fn apply_app_state_menu_availability(item: MenuItem, state: &AppState) -> MenuIt
     item
 }
 
-fn menu_item_with_shortcut(item: MenuItem) -> MenuItem {
-    let Some(action) = item.action() else {
-        return item;
-    };
-    let Some(shortcut) = shortcut_label_for_action(action) else {
-        return item;
-    };
-    item.with_shortcut(shortcut)
-}
-
-fn command_menu_item(id: &str) -> MenuItem {
-    let command = command_by_id(id).unwrap_or_else(|| panic!("unknown app UI command id {id}"));
+fn command_item(command: &AppUiCommandDescriptor) -> MenuItem {
     use mondrian_ui_core::widget::EditCommand;
     let item = match command.action() {
         Action::Cut => MenuItem::focused(command.menu_title, EditCommand::Cut),
@@ -312,42 +369,26 @@ fn command_menu_item(id: &str) -> MenuItem {
         Action::Paste => MenuItem::focused(command.menu_title, EditCommand::Paste),
         action => MenuItem::new(command.menu_title, action),
     };
-    menu_item_with_shortcut(item).with_message_id(format!("command-{}", id.replace('.', "-")))
+    item.with_message_id(format!("command-{}", command.id.replace('.', "-")))
 }
 
 fn apply_shortcut_overrides_to_menu_items(
-    items: Vec<(&'static str, Vec<MenuItem>)>,
+    mut items: Vec<(&'static str, Vec<MenuItem>)>,
     overrides: &[AppUiShortcutOverride],
 ) -> Vec<(&'static str, Vec<MenuItem>)> {
-    items
-        .into_iter()
-        .map(|(label, rows)| {
-            (
-                label,
-                rows.into_iter()
-                    .map(|item| apply_shortcut_overrides_to_menu_item(item, overrides))
-                    .collect(),
-            )
-        })
-        .collect()
-}
-
-fn apply_shortcut_overrides_to_menu_item(
-    mut item: MenuItem,
-    overrides: &[AppUiShortcutOverride],
-) -> MenuItem {
-    item.shortcut = item
-        .action()
-        .and_then(|action| shortcut_label_for_action_with_overrides(action, overrides));
-    if let MenuItemKind::Submenu { children } = item.kind {
-        item.kind = MenuItemKind::Submenu {
-            children: children
-                .into_iter()
-                .map(|child| apply_shortcut_overrides_to_menu_item(child, overrides))
-                .collect(),
-        };
+    fn apply(rows: &mut [MenuItem], shortcuts: &[AppUiShortcut]) {
+        for row in rows {
+            row.shortcut = row.action().and_then(|a| label_for_action(a, shortcuts));
+            if let MenuItemKind::Submenu { children } = &mut row.kind {
+                apply(children, shortcuts);
+            }
+        }
     }
-    item
+    let shortcuts = active_shortcuts(overrides);
+    for (_, rows) in &mut items {
+        apply(rows, &shortcuts);
+    }
+    items
 }
 
 /// Horizontal menu bar wrapping dropdown widgets.
@@ -396,7 +437,23 @@ impl MenuBar {
         };
         for (menu, message_id) in self.menus.iter_mut().zip(MENU_BAR_LABEL_IDS) {
             menu.set_label(localizer.text(message_id));
-            menu.localize_item_labels(|message_id| localizer.text(message_id));
+            menu.localize_item_labels(|message_id| {
+                let floating = message_id
+                    .strip_prefix("float/")
+                    .map(|id| (id, "extension-float-tool"))
+                    .or_else(|| {
+                        message_id
+                            .strip_prefix("float-separate/")
+                            .map(|id| (id, "extension-float-separate"))
+                    });
+                if let Some((id, label)) = floating
+                    && let Some(title) = super::extensions::menu_label(self.locale, id)
+                {
+                    return format!("{} · {title}", localizer.text(label));
+                }
+                super::extensions::menu_label(self.locale, message_id)
+                    .unwrap_or_else(|| localizer.text(message_id))
+            });
         }
     }
 
@@ -459,7 +516,6 @@ impl MenuBar {
             WorkspacePreset::Color,
             WorkspacePreset::Audio,
             WorkspacePreset::Compositing,
-            WorkspacePreset::Export,
         ] {
             self.set_checked_for_action(
                 &Action::SwitchWorkspace(preset),
@@ -471,6 +527,15 @@ impl MenuBar {
     /// Current laid-out menu bar bounds.
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    /// Width of all localized triggers, including the gaps between them.
+    pub(crate) fn preferred_width(&self) -> f32 {
+        self.menus
+            .iter()
+            .map(|menu| menu.measure(LayoutConstraint::LOOSE).width.ceil())
+            .sum::<f32>()
+            + self.menus.len().saturating_sub(1) as f32 * MENU_BAR_TRIGGER_GAP
     }
 
     /// Right edge of the last laid-out menu trigger.
@@ -492,6 +557,13 @@ impl MenuBar {
 
     fn open_menu_index(&self) -> Option<usize> {
         self.menus.iter().position(Dropdown::is_open)
+    }
+
+    pub(crate) fn set_macro_recording(&mut self, recording: bool) {
+        self.set_checked_for_action(
+            &super::extensions::macro_recording::toggle_action(),
+            recording,
+        );
     }
 
     fn set_checked_for_action(&mut self, action: &Action, checked: bool) {
@@ -864,6 +936,9 @@ mod tests {
             .find_map(|(label, items)| (*label == "窗口").then_some(items))
             .expect("window menu");
 
+        assert!(window_items.iter().any(
+            |item| item.action() == Some(&crate::app_ui::panels::DetailPage::Overview.action())
+        ));
         for panel in PanelKind::ALL {
             assert!(
                 window_items
@@ -888,7 +963,6 @@ mod tests {
             WorkspacePreset::Color,
             WorkspacePreset::Audio,
             WorkspacePreset::Compositing,
-            WorkspacePreset::Export,
         ] {
             assert!(
                 any_deep(window_items, &Action::SwitchWorkspace(preset)),
@@ -930,7 +1004,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            submenu_item(&menu_items, "窗口", "工作区", "编辑").checked,
+            submenu_item(&menu_items, "窗口", "工作区", "基础").checked,
             Some(true)
         );
         assert_eq!(
@@ -968,13 +1042,10 @@ mod tests {
         assert_eq!(menu_item(&menu_items, "窗口", "效果").checked, Some(false));
         assert_eq!(menu_item(&menu_items, "窗口", "预览").checked, Some(true));
         assert_eq!(
-            submenu_item(&menu_items, "窗口", "工作区", "编辑").checked,
+            submenu_item(&menu_items, "窗口", "工作区", "基础").checked,
             Some(false)
         );
-        assert_eq!(
-            submenu_item(&menu_items, "窗口", "工作区", "导出").checked,
-            Some(false)
-        );
+        assert_eq!(menu_item(&menu_items, "窗口", "导出设置...").checked, None);
     }
 
     #[test]
@@ -1080,7 +1151,6 @@ mod tests {
             PanelKind::Inspector,
             PanelKind::Effects,
             PanelKind::NodeGraph,
-            PanelKind::Export,
         ] {
             let count =
                 window_items.iter().filter(|item| item.label == panel.display_name()).count();
@@ -1121,7 +1191,7 @@ mod tests {
             ("素材", "Ctrl+Alt+A"),
             ("效果", "Ctrl+Alt+E"),
             ("节点图", "Ctrl+Alt+G"),
-            ("导出", "Ctrl+Alt+X"),
+            ("导出设置...", "Ctrl+Alt+X"),
         ] {
             let expected = expected_shortcut(shortcut);
             assert_eq!(
@@ -1132,11 +1202,10 @@ mod tests {
         }
 
         for (workspace_label, shortcut) in [
-            ("编辑", "Ctrl+Alt+1"),
+            ("基础", "Ctrl+Alt+1"),
             ("调色", "Ctrl+Alt+2"),
             ("音频", "Ctrl+Alt+3"),
-            ("合成", "Ctrl+Alt+4"),
-            ("导出", "Ctrl+Alt+5"),
+            ("特效", "Ctrl+Alt+4"),
         ] {
             let expected = expected_shortcut(shortcut);
             assert_eq!(
@@ -1269,6 +1338,42 @@ mod tests {
         assert!(menu_item(&menu_items, "文件", "保存").enabled);
         assert!(menu_item(&menu_items, "文件", "另存为...").enabled);
         assert!(menu_item(&menu_items, "文件", "关闭项目").enabled);
+    }
+
+    #[test]
+    fn sequence_menu_exposes_switch_and_return_actions_from_current_document() {
+        let mut state = AppState::new();
+        let parent = mondrian_timeline::sequence::Sequence::new("Parent");
+        let child = mondrian_timeline::sequence::Sequence::new("Nested");
+        let parent_id = parent.id;
+        let child_id = child.id;
+        state.test_set_sequences(vec![parent, child]);
+        state.test_set_active_sequence(child_id);
+        state.test_set_navigation_stack(vec![parent_id]);
+
+        let menu_items = default_menu_items_for_app_state(&state);
+        let parent_row = submenu_item(&menu_items, "文件", "序列", "Parent");
+        let nested_row = submenu_item(&menu_items, "文件", "序列", "Nested");
+        let return_row = submenu_item(&menu_items, "文件", "序列", "返回父序列");
+        assert_eq!(
+            parent_row.action(),
+            Some(&sequence_switch_active_action(SequenceTargetPayload {
+                sequence_id: parent_id
+            }))
+        );
+        assert!(parent_row.enabled);
+        assert_eq!(nested_row.checked, Some(true));
+        assert!(return_row.enabled);
+        state
+            .dispatch_action(return_row.action().unwrap().clone())
+            .expect("return to parent");
+        assert_eq!(state.active_sequence_id(), Some(parent_id));
+        let menu_items = default_menu_items_for_app_state(&state);
+        assert_eq!(
+            submenu_item(&menu_items, "文件", "序列", "Parent").checked,
+            Some(true)
+        );
+        assert!(!submenu_item(&menu_items, "文件", "序列", "返回父序列").enabled);
     }
 
     #[test]
@@ -1418,7 +1523,7 @@ mod tests {
             .expect("opacity key identity");
         state.set_animation_keyframe_selection(vec![crate::app::AnimationKeyframeSelection {
             property: crate::app::AnimationPropertySelection {
-                clip_id: selection.clip_id,
+                owner: crate::app::AnimationOwner::Clip(selection.clip_id),
                 property,
             },
             keyframe_id,

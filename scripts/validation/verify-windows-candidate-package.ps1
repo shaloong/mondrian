@@ -22,7 +22,9 @@ param(
 
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
-    [string]$OutputPath
+    [string]$OutputPath,
+
+    [string]$WebRuntimeArchivePath
 )
 
 Set-StrictMode -Version Latest
@@ -72,6 +74,7 @@ if (
     $contract.required_independent_passes -ne 3 -or
     $contract.package.format -ne 'zip' -or
     $contract.runtime_verification.executable -ne 'mondrian.exe' -or
+    ($contract.runtime_verification.web_arguments -join ' ') -ne '--extension verify-web' -or
     $contract.runtime_verification.isolated_user_state_required -ne $true -or
     $contract.runtime_verification.sanitized_path_required -ne $true -or
     $contract.runtime_verification.proxy_denied_required -ne $true
@@ -138,29 +141,47 @@ try {
         throw 'Packaged release provenance is not bound to the qualified source and engine evidence.'
     }
 
-    $env:APPDATA = $roamingState
-    $env:LOCALAPPDATA = $localState
-    $env:USERPROFILE = $userRoot
-    $env:TEMP = $temporaryState
-    $env:TMP = $temporaryState
-    $env:PATH = "$extractRoot;$env:SystemRoot\System32;$env:SystemRoot"
-    $env:HTTP_PROXY = 'http://127.0.0.1:9'
-    $env:HTTPS_PROXY = 'http://127.0.0.1:9'
-    $env:ALL_PROXY = 'http://127.0.0.1:9'
-    $env:NO_PROXY = ''
-
     $executable = Join-Path $extractRoot ([string]$contract.runtime_verification.executable)
-    $arguments = @($contract.runtime_verification.arguments | ForEach-Object { [string]$_ })
-    Push-Location $extractRoot
-    try {
-        & $executable @arguments
-        $runtimeExitCode = $LASTEXITCODE
-    } finally {
-        Pop-Location
+    function Invoke-IsolatedEditor([string[]]$EditorArguments) {
+        Push-Location $extractRoot
+        try {
+            $env:APPDATA = $roamingState
+            $env:LOCALAPPDATA = $localState
+            $env:USERPROFILE = $userRoot
+            $env:TEMP = $temporaryState
+            $env:TMP = $temporaryState
+            $env:PATH = "$extractRoot;$env:SystemRoot\System32;$env:SystemRoot"
+            $env:HTTP_PROXY = 'http://127.0.0.1:9'
+            $env:HTTPS_PROXY = 'http://127.0.0.1:9'
+            $env:ALL_PROXY = 'http://127.0.0.1:9'
+            $env:NO_PROXY = ''
+            & $executable @EditorArguments | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                throw "Packaged editor $EditorArguments failed with exit code $LASTEXITCODE."
+            }
+            return $LASTEXITCODE
+        } finally {
+            Pop-Location
+            foreach ($name in $isolatedVariables) {
+                [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
+            }
+        }
     }
-    if ($runtimeExitCode -ne 0) {
-        throw "Candidate runtime verification failed with exit code $runtimeExitCode."
+
+    # Qualify the portable editor before adding any optional dependencies.
+    $arguments = @($contract.runtime_verification.arguments)
+    $runtimeExitCode = Invoke-IsolatedEditor $arguments
+
+    # Never run an installer that differs from the qualified checkout.
+    $installer = Join-Path $extractRoot 'install-windows-web.ps1'
+    $sourceInstaller = Resolve-RepositoryPath 'scripts/install-windows-web.ps1'
+    if ((Get-FileHash -LiteralPath $installer).Hash -ne (Get-FileHash -LiteralPath $sourceInstaller).Hash) {
+        throw 'Web installer differs from the qualified source.'
     }
+    & $installer -ArchivePath $WebRuntimeArchivePath
+
+    $webArguments = @($contract.runtime_verification.web_arguments)
+    $webExitCode = Invoke-IsolatedEditor $webArguments
 
     $evidence = [ordered]@{
         schema_version = 1
@@ -189,6 +210,8 @@ try {
             executable = [string]$contract.runtime_verification.executable
             arguments = $arguments
             exit_code = $runtimeExitCode
+            web_arguments = $webArguments
+            web_exit_code = $webExitCode
             isolated_user_state = $true
             sanitized_path = $true
             proxy_denied = $true
@@ -200,9 +223,6 @@ try {
     New-Item -ItemType Directory -Path $evidenceDirectory -Force | Out-Null
     $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidenceFile -Encoding utf8
 } finally {
-    foreach ($name in $isolatedVariables) {
-        [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
-    }
     if (Test-Path -LiteralPath $runRoot) {
         Remove-Item -LiteralPath $runRoot -Recurse -Force
     }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use std::{fs, path::Path, path::PathBuf};
 
 #[cfg(test)]
-use mondrian_core::automation::PropertyValue;
+use mondrian_core::automation::{Keyframe, PropertyValue};
 
 use mondrian_assets::{AssetKind, AssetLibrary};
 use mondrian_audio::{
@@ -16,7 +16,7 @@ use mondrian_audio::{
 };
 use mondrian_core::{
     automation::{
-        interpolation_mode_from_keyframe, AnimationParameterAddress, InterpolationType, Keyframe,
+        interpolation_mode_from_keyframe, AnimationParameterAddress, InterpolationType,
         PropertyHost, PropertyMutation,
     },
     events::{AppEvent, EventBus},
@@ -60,9 +60,11 @@ pub use reference_output::{
 };
 
 const PROJECT_EXTENSION: &str = "mdp";
-const DEFAULT_VISUAL_PLACEMENT_DURATION_SECS: f64 = 5.0;
+const DEFAULT_VISUAL_PLACEMENT_DURATION_SECS: i64 = 5;
 const MAX_STATUS_LOG_ENTRIES: usize = 64;
-const AUDIO_OUTPUT_LAYOUT: AudioChannelLayout = AudioChannelLayout::Stereo;
+#[cfg(all(test, windows))]
+const AUDIO_OUTPUT_LAYOUT: AudioChannelLayout =
+    mondrian_media::AudioPlaybackConfig::product_default().channel_layout;
 
 /// One exact left/right identity mapping created by a Clip split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub use messages::{AppMessage, AppMessageValue};
 pub(crate) mod audio_input_observation;
 mod clip_clipboard;
 mod clip_retime;
+mod clip_source;
 mod curve_clipboard;
 mod dynamic_hdr_authoring;
 #[cfg(any(test, feature = "validation"))]
@@ -204,6 +207,8 @@ pub mod native_audio_plugin;
 pub(crate) mod native_video_import;
 pub mod notifications;
 mod packaged_worker;
+pub(crate) use packaged_worker::extension_worker_path;
+pub use packaged_worker::verify_plugin_workers;
 #[cfg(any(test, feature = "validation"))]
 pub(crate) mod perf_process_memory;
 mod playback;
@@ -229,6 +234,7 @@ mod playback_acceptance;
 pub(crate) mod playback_preview;
 pub(crate) mod preview_access_mode;
 pub(crate) mod preview_auxiliary;
+pub(crate) mod preview_cache_policy;
 pub(crate) mod preview_cpu_execution;
 pub(crate) mod preview_cpu_fallback_task;
 pub(crate) mod preview_decode_residency;
@@ -247,6 +253,7 @@ pub(crate) mod preview_processor_feedback;
 mod preview_processor_sources;
 pub(crate) mod preview_quality;
 pub(crate) mod preview_raster_frame;
+pub use preview_cache_policy::manage_preview_cache;
 pub(crate) mod preview_render_cache;
 mod preview_render_cache_identity;
 pub mod preview_runtime;
@@ -255,6 +262,7 @@ pub(crate) mod preview_shutdown_evidence;
 pub(crate) mod preview_timeline_execution;
 pub(crate) mod preview_title_task;
 pub mod preview_unavailability;
+pub(crate) mod preview_viewer_overlay;
 pub(crate) mod preview_viewer_plan;
 pub(crate) mod preview_visual_dependencies;
 pub(crate) mod preview_visual_execution_task;
@@ -267,7 +275,7 @@ mod project_open;
 mod project_packaging;
 #[cfg(any(test, feature = "validation"))]
 pub use project_lifecycle::PreparedEnduranceProjectFixture;
-pub(crate) use project_lifecycle::ProjectClosePoll;
+pub(crate) use project_lifecycle::{ConfirmedProjectSaveAs, ProjectClosePoll};
 pub use project_packaging::{
     verify_portable_project_package, PortableDependencyFile, PortableDependencyInventory,
     PortableDependencyIssue, PortablePackageFile, PortablePackageManifest,
@@ -282,6 +290,7 @@ pub mod proxy_generation;
 mod reference_output;
 mod selection;
 mod single_worker_activity;
+mod source_monitor;
 pub mod thumbnail_service;
 mod timeline_asset_placement;
 mod timeline_clip_gesture;
@@ -328,10 +337,10 @@ pub use selection::{
 // Timeline edit algorithms live in mondrian-timeline; the App Adapter keeps
 // gesture, selection, and frame-grid policy on top of them.
 pub(crate) use mondrian_timeline::{
-    apply_roll_edit, apply_sequence_track_conflicts_for_focus_group, apply_slide_edit,
-    apply_slip_edit, apply_split_edit, apply_track_conflicts_for_focus_group, clip_selection_unit,
-    expand_clip_selection_units, prepare_trimmed_clip_at_time, resolve_track_conflicts,
-    resolve_track_overlaps, CutEditError, RollEditRequest, SlideEditRequest, SlipEditRequest,
+    apply_sequence_track_conflicts_for_focus_group, apply_slip_edits, apply_split_edit,
+    apply_track_conflicts_for_focus_group, clip_selection_unit, expand_clip_selection_units,
+    prepare_roll_edit, prepare_slide_edit, prepare_trimmed_clip_at_time, resolve_track_conflicts,
+    resolve_track_overlaps, CutEditError, RollEditBoundary, RollEditRequest, SlipEditRequest,
     SplitEditRequest,
 };
 pub use video_transitions::VideoTransitionHandleState;
@@ -340,14 +349,26 @@ pub use video_transitions::VideoTransitionHandleState;
 pub struct DraggingAsset {
     pub asset_id: AssetId,
     pub name: String,
-    pub kind: AssetKind,
-    pub duration: Duration,
-    pub has_linked_audio: bool,
+    pub duration: TimelineTime,
+}
+
+/// Container of canonical visual animation properties in the active Sequence.
+/// This is transient selection identity, never another persisted author owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimationOwner {
+    Clip(ClipId),
+    VideoTransition(mondrian_core::VideoTransitionId),
+}
+
+impl From<ClipId> for AnimationOwner {
+    fn from(id: ClipId) -> Self {
+        Self::Clip(id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnimationPropertySelection {
-    pub clip_id: ClipId,
+    pub owner: AnimationOwner,
     pub property: AnimationParameterAddress,
 }
 
@@ -388,7 +409,7 @@ pub struct SelectionState {
 pub struct AnimationSelectionState {
     pub(crate) audio_curve: Option<AudioCurveSelection>,
     pub active_property: Option<AnimationPropertySelection>,
-    pub remembered_active_properties: HashMap<ClipId, AnimationParameterAddress>,
+    pub remembered_active_properties: HashMap<AnimationOwner, AnimationParameterAddress>,
     pub selected_keyframes: HashSet<AnimationKeyframeSelection>,
     pub bubble_host: Option<AnimationBubbleHost>,
 }
@@ -411,8 +432,9 @@ pub enum AnimationBubbleHost {
 pub struct AnimationClipboardEntry {
     pub property: AnimationParameterAddress,
     pub relative_time: TimelineTime,
-    /// Complete schema-ordered canonical keys, preserving per-channel metadata.
-    pub channel_keyframes: Vec<Keyframe<mondrian_core::automation::AnimationChannelValue>>,
+    /// Exact original schema width and participating channels of this key group.
+    pub source_channel_count: usize,
+    pub channel_keyframes: Vec<mondrian_core::automation::IndexedChannelKeyframe>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -550,6 +572,7 @@ pub struct AppState {
     // 播放状态
     /// Sole authority for transport position, epoch, and Clock Master.
     playback_engine: PlaybackEngine,
+    source_monitor: Option<source_monitor::SourceMonitor>,
     /// Bounded production Adapter for versioned Playback Evidence.
     playback_evidence: PlaybackEvidenceCollector,
     /// High-water mark preventing evidence from regressing between event-loop ticks.
@@ -609,6 +632,7 @@ pub struct AppState {
 
     // 音频时钟与 A/V 同步
     pub audio_sample_rate: u32,
+    audio_source_preparation: playback::AudioSourcePreparation,
     audio_playback: playback::AppAudioPlayback,
     audio_playback_author_binding: Option<playback::AudioPlaybackAuthorBinding>,
     /// Cumulative Audio failure facts retained when a terminal owner is replaced.
@@ -689,27 +713,53 @@ impl IsolatedAudioProcessorSpecResolver for NativeAudioProcessorSpecResolver {
 
 impl AppState {
     pub fn new() -> Self {
-        let catalogs = std::env::current_exe().ok().and_then(|helper| {
+        Self::new_with_audio_output_layout(
+            mondrian_media::AudioPlaybackConfig::product_default().channel_layout,
+        )
+    }
+
+    pub(crate) fn new_with_audio_output_layout(channel_layout: AudioChannelLayout) -> Self {
+        let catalogs = std::env::current_exe().ok().and_then(|product| {
+            let helper = packaged_worker::select_native_audio_worker(product);
             let clap = InstalledClapAudioProcessorSpecResolver::new(helper.clone()).ok()?;
             let vst3 = InstalledVst3AudioProcessorSpecResolver::new(helper).ok()?;
             Some((Arc::new(clap), Arc::new(vst3)))
         });
         match catalogs {
-            Some((clap, vst3)) => Self::with_native_audio_catalogs(clap, vst3),
-            None => Self::with_audio_processor_resolver(Arc::new(BuiltInAudioProcessorResolver)),
+            Some((clap, vst3)) => {
+                Self::with_native_audio_catalogs_and_output_layout(clap, vst3, channel_layout)
+            }
+            None => Self::with_audio_processor_resolver_and_output_layout(
+                Arc::new(BuiltInAudioProcessorResolver),
+                channel_layout,
+            ),
         }
     }
 
     /// Assemble one native audio resolver for explicitly selected CLAP and VST3 classes.
+    #[cfg(test)]
     pub(crate) fn with_native_audio_catalogs(
         clap: Arc<InstalledClapAudioProcessorSpecResolver>,
         vst3: Arc<InstalledVst3AudioProcessorSpecResolver>,
+    ) -> Self {
+        Self::with_native_audio_catalogs_and_output_layout(
+            clap,
+            vst3,
+            mondrian_media::AudioPlaybackConfig::product_default().channel_layout,
+        )
+    }
+
+    fn with_native_audio_catalogs_and_output_layout(
+        clap: Arc<InstalledClapAudioProcessorSpecResolver>,
+        vst3: Arc<InstalledVst3AudioProcessorSpecResolver>,
+        channel_layout: AudioChannelLayout,
     ) -> Self {
         let resolver: Arc<dyn AudioProcessorResolver> =
             Arc::new(IsolatedAudioProcessorResolver::new(Arc::new(
                 NativeAudioProcessorSpecResolver { clap: clap.clone(), vst3: vst3.clone() },
             )));
-        let mut state = Self::with_audio_processor_resolver(resolver);
+        let mut state =
+            Self::with_audio_processor_resolver_and_output_layout(resolver, channel_layout);
         state.clap_catalog = Some(clap);
         state.vst3_catalog = Some(vst3);
         state
@@ -728,9 +778,25 @@ impl AppState {
     pub fn with_audio_processor_resolver(
         audio_processor_resolver: Arc<dyn AudioProcessorResolver>,
     ) -> Self {
+        Self::with_audio_processor_resolver_and_output_layout(
+            audio_processor_resolver,
+            mondrian_media::AudioPlaybackConfig::product_default().channel_layout,
+        )
+    }
+
+    /// Create an editor for one machine-local monitoring layout. Sequence and
+    /// export layouts continue to come from the project.
+    pub fn with_audio_processor_resolver_and_output_layout(
+        audio_processor_resolver: Arc<dyn AudioProcessorResolver>,
+        channel_layout: AudioChannelLayout,
+    ) -> Self {
         #[cfg(test)]
         APP_STATE_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-        let audio_sample_rate = 48_000;
+        let audio_config = mondrian_media::AudioPlaybackConfig {
+            channel_layout,
+            ..mondrian_media::AudioPlaybackConfig::product_default()
+        };
+        let audio_sample_rate = audio_config.sample_rate;
         let audio_source_cache = Arc::new(AudioSourceCache::new(audio_sample_rate));
         let playback_observation_instant_anchor = Instant::now();
 
@@ -758,6 +824,7 @@ impl AppState {
             gallery_comparison: None,
             reference_output: reference_output::AppReferenceOutputService::default(),
             playback_engine: PlaybackEngine::default(),
+            source_monitor: None,
             playback_evidence: PlaybackEvidenceCollector::default(),
             playback_evidence_now: MonotonicTimestamp::ZERO,
             playback_observation_instant_anchor,
@@ -787,8 +854,9 @@ impl AppState {
             proxy_generation: ProxyGenerationService::new(),
             proxy_terminal_observed_sequence: 0,
             audio_sample_rate,
-            audio_playback: playback::AppAudioPlayback::product_default(audio_sample_rate),
+            audio_playback: playback::AppAudioPlayback::new(audio_config),
             audio_playback_author_binding: None,
+            audio_source_preparation: playback::AudioSourcePreparation::default(),
             #[cfg(any(test, feature = "validation"))]
             audio_endurance_failure_ledger: playback::AudioEnduranceFailureLedger::default(),
             audio_monitoring: audio_monitoring::AudioMonitoringState::default(),
@@ -1054,8 +1122,22 @@ impl AppState {
         origin: ProxyGenerationOrigin,
     ) -> ProxyGenerationRequestOutcome {
         let outcome = self.proxy_generation.request(asset_id, source_path, config, color, origin);
-        let _ = self.refresh_internal_execution_resource_decision();
+        self.refresh_proxy_resource_decision_after_request(&outcome);
         outcome
+    }
+
+    fn refresh_proxy_resource_decision_after_request(
+        &self,
+        outcome: &ProxyGenerationRequestOutcome,
+    ) {
+        if matches!(
+            outcome,
+            ProxyGenerationRequestOutcome::Admitted { .. }
+                | ProxyGenerationRequestOutcome::Deduplicated { promoted: true }
+                | ProxyGenerationRequestOutcome::Failed(_)
+        ) {
+            let _ = self.refresh_internal_execution_resource_decision();
+        }
     }
 
     #[cfg(test)]
@@ -1391,6 +1473,19 @@ impl AppState {
         self.proxy_generation.diagnostics()
     }
 
+    /// Current exact generation phase or failure for a browser-observed source.
+    pub(crate) fn proxy_generation_presentation(
+        &self,
+        asset_id: AssetId,
+        source_path: &Path,
+        fingerprint: mondrian_media::MediaFileFingerprint,
+        config: &mondrian_media::ProxyConfig,
+        color: mondrian_media::ProxyColorContract,
+    ) -> proxy_generation::ProxyGenerationPresentation {
+        self.proxy_generation
+            .presentation(asset_id, source_path, fingerprint, config, color)
+    }
+
     /// Whether newly imported video media should enter proxy playback and start proxy generation.
     pub fn should_auto_generate_proxy_for_import(&self) -> bool {
         self.project_settings().proxy_enabled
@@ -1414,32 +1509,41 @@ impl AppState {
             .is_some_and(|session| session.is_asset_proxy_mode(asset_id))
     }
 
-    pub fn set_asset_proxy_mode(&mut self, asset_id: AssetId, enabled: bool) {
-        if let Some(result) = self
-            .authoring
-            .as_mut()
-            .map(|session| session.set_asset_proxy_mode(asset_id, enabled))
-        {
-            match result {
-                Ok(Some(commit)) => {
-                    if let Err(error) = self.consume_authoring_commit(commit) {
-                        self.set_status_hint(
-                            AppMessage::new("status-proxy-binding-failed")
-                                .with_text("error", error.to_string()),
-                            true,
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
+    /// Commit proxy preference independently from media generation. A failed
+    /// runtime rebind is reported to the caller after the author commit.
+    pub fn set_asset_proxy_mode(
+        &mut self,
+        asset_id: AssetId,
+        enabled: bool,
+    ) -> mondrian_core::Result<()> {
+        let session = self.authoring.as_mut().ok_or_else(|| {
+            mondrian_core::MondrianError::WorkflowStepFailed {
+                step_id: "set_asset_proxy_mode".into(),
+                reason: "no open authoring Session".into(),
+            }
+        })?;
+        match session.set_asset_proxy_mode(asset_id, enabled) {
+            Ok(Some(commit)) => {
+                if let Err(error) = self.consume_authoring_commit(commit) {
                     self.set_status_hint(
-                        AppMessage::new("status-proxy-switch-failed")
+                        AppMessage::new("status-proxy-binding-failed")
                             .with_text("error", error.to_string()),
                         true,
                     );
+                    return Err(error);
                 }
             }
+            Ok(None) => {}
+            Err(error) => {
+                self.set_status_hint(
+                    AppMessage::new("status-proxy-switch-failed")
+                        .with_text("error", error.to_string()),
+                    true,
+                );
+                return Err(error);
+            }
         }
+        Ok(())
     }
 }
 

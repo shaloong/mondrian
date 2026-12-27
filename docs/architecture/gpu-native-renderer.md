@@ -229,6 +229,9 @@ UI code may use `mondrian-ui-renderer`; timeline/video rendering should stay in 
   `ColorFrameDescriptor`, renderer resource id, texture format, and diagnostic
   label; it does not expose CPU pixels or claim ownership of a concrete wgpu
   object outside the renderer resource table.
+- Executable input and output color stages validate both bindings before GPU
+  allocation or table mutation. A resident input must exist, and its frame ID
+  must differ from the destination. Passthrough reuses the original frame.
 
 The texture pool is an idle-residency optimization, not authority to allocate
 an unbounded active frame. `ViewerGpuExecutionRuntime` separately holds a

@@ -73,7 +73,10 @@ impl AppState {
         candidates: &[Sequence],
     ) -> mondrian_core::Result<Option<(Arc<TimelineAudioPcmRenderer>, AudioPlaybackAuthorBinding)>>
     {
-        if !self.is_playing() || !self.audio_playback.native_editor_source_available() {
+        if self.source_monitor().is_some()
+            || !self.is_playing()
+            || !self.audio_playback.native_editor_source_available()
+        {
             return Ok(None);
         }
         let Some((session_id, before)) = self.authoring_session_id().zip(self.active_sequence())
@@ -121,11 +124,10 @@ impl AppState {
         let next_closure = self.compile_audio_author_closure(session_id, after, candidates)?;
         let next_binding = AudioPlaybackAuthorBinding { closure: next_closure, ..current };
         let audition = self.audio_monitoring.audition_overlay(session_id, before);
-        if !renderer.same_presentation_execution(
-            &audition,
-            self.audio_sample_rate,
-            AUDIO_OUTPUT_LAYOUT,
-        ) {
+        let execution_matches = self.audio_playback.output_layout().is_some_and(|layout| {
+            renderer.same_presentation_execution(&audition, self.audio_sample_rate, layout)
+        });
+        if !execution_matches {
             return Err(transport_action_error(
                 "authoring_commit",
                 "audio execution changed before Host fader publication",

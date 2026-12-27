@@ -13,6 +13,9 @@ use std::{ptr, slice};
 use vst3::{uid, Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 
 mod event_oracle;
+#[path = "../../vst3_retirement_audit.rs"]
+mod vst3_retirement_audit;
+use vst3_retirement_audit::RetirementAudit;
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let c_string = CString::new(src).unwrap_or_else(|_| CString::default());
@@ -100,6 +103,8 @@ unsafe fn write_gain_state(stream: *mut IBStream, gain: f64) -> tresult {
 
 struct GainProcessor {
     gain: AtomicU64,
+    speakers: AtomicU64,
+    retirement_audit: Option<RetirementAudit>,
 }
 
 impl Class for GainProcessor {
@@ -110,7 +115,11 @@ impl GainProcessor {
     const CID: TUID = uid(0xAE4C8B19, 0x10234F81, 0x9CA26D31, 0x5F8702A1);
 
     fn new() -> GainProcessor {
-        GainProcessor { gain: AtomicU64::new(1.0f64.to_bits()) }
+        GainProcessor {
+            gain: AtomicU64::new(1.0f64.to_bits()),
+            speakers: AtomicU64::new(SpeakerArr::kStereo),
+            retirement_audit: RetirementAudit::from_environment(),
+        }
     }
 }
 
@@ -120,7 +129,9 @@ impl IPluginBaseTrait for GainProcessor {
     }
 
     unsafe fn terminate(&self) -> tresult {
-        kResultOk
+        self.retirement_audit
+            .as_ref()
+            .map_or(kResultOk, |audit| audit.observe("terminate"))
     }
 }
 
@@ -161,7 +172,7 @@ impl IComponentTrait for GainProcessor {
 
                         bus.mediaType = MediaTypes_::kAudio as MediaType;
                         bus.direction = BusDirections_::kInput as BusDirection;
-                        bus.channelCount = 2;
+                        bus.channelCount = self.speakers.load(Ordering::Acquire).count_ones() as i32;
                         copy_wstring("Input", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
@@ -176,7 +187,7 @@ impl IComponentTrait for GainProcessor {
 
                         bus.mediaType = MediaTypes_::kAudio as MediaType;
                         bus.direction = BusDirections_::kOutput as BusDirection;
-                        bus.channelCount = 2;
+                        bus.channelCount = self.speakers.load(Ordering::Acquire).count_ones() as i32;
                         copy_wstring("Output", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32 as uint32;
@@ -210,8 +221,10 @@ impl IComponentTrait for GainProcessor {
         kResultOk
     }
 
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
-        kResultOk
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        self.retirement_audit.as_ref().map_or(kResultOk, |audit| {
+            audit.observe(if state == 0 { "deactivate" } else { "activate" })
+        })
     }
 
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
@@ -239,9 +252,20 @@ impl IAudioProcessorTrait for GainProcessor {
             return kResultFalse;
         }
 
-        if *inputs != SpeakerArr::kStereo || *outputs != SpeakerArr::kStereo {
+        let speakers = *inputs;
+        if speakers != *outputs
+            || !matches!(
+                speakers,
+                SpeakerArr::kStereo
+                    | SpeakerArr::k30Cine
+                    | SpeakerArr::k31Cine
+                    | SpeakerArr::k51
+                    | SpeakerArr::k71Music
+            )
+        {
             return kResultFalse;
         }
+        self.speakers.store(speakers, Ordering::Release);
 
         kResultTrue
     }
@@ -255,7 +279,7 @@ impl IAudioProcessorTrait for GainProcessor {
         match dir as BusDirections {
             BusDirections_::kInput => {
                 if index == 0 {
-                    *arr = SpeakerArr::kStereo;
+                    *arr = self.speakers.load(Ordering::Acquire);
                     kResultOk
                 } else {
                     kInvalidArgument
@@ -263,7 +287,7 @@ impl IAudioProcessorTrait for GainProcessor {
             }
             BusDirections_::kOutput => {
                 if index == 0 {
-                    *arr = SpeakerArr::kStereo;
+                    *arr = self.speakers.load(Ordering::Acquire);
                     kResultOk
                 } else {
                     kInvalidArgument
@@ -289,14 +313,20 @@ impl IAudioProcessorTrait for GainProcessor {
         kResultOk
     }
 
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
-        kResultOk
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        self.retirement_audit.as_ref().map_or(kResultOk, |audit| {
+            audit.observe(if state == 0 { "stop" } else { "start" })
+        })
     }
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let process_data = &*data;
 
         let num_samples = process_data.numSamples as usize;
+        if let Some(audit) = self.retirement_audit.as_ref().filter(|_| process_data.numSamples > 0)
+        {
+            audit.arm();
+        }
 
         if process_data.numInputs != 1 || process_data.numOutputs != 1 {
             return kResultOk;
@@ -307,8 +337,11 @@ impl IAudioProcessorTrait for GainProcessor {
         let output_buses =
             slice::from_raw_parts(process_data.outputs, process_data.numOutputs as usize);
 
-        if input_buses[0].numChannels != 2 || output_buses[0].numChannels != 2 {
-            return kResultOk;
+        let channels = self.speakers.load(Ordering::Acquire).count_ones() as usize;
+        if input_buses[0].numChannels as usize != channels
+            || output_buses[0].numChannels as usize != channels
+        {
+            return kResultFalse;
         }
 
         let input_channels = slice::from_raw_parts(
@@ -320,19 +353,18 @@ impl IAudioProcessorTrait for GainProcessor {
             output_buses[0].numChannels as usize,
         );
 
-        let input_l = slice::from_raw_parts(input_channels[0], num_samples);
-        let input_r = slice::from_raw_parts(input_channels[1], num_samples);
-        let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
-        let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
-
         // SDK queue values define linear segments, with the previous block's
         // final value at implicit sample -1. Process every point in one pass;
         // no curve implementation or per-process allocation belongs here.
         let mut gain = f64::from_bits(self.gain.load(Ordering::Relaxed));
         let mut previous_offset = -1_i32;
-        let mut write_frame = |index: usize, value: f64| {
-            output_l[index] = value as f32 * input_l[index];
-            output_r[index] = value as f32 * input_r[index];
+        let write_frame = |index: usize, value: f64| {
+            for (channel, (&input, &output)) in input_channels.iter().zip(output_channels).enumerate() {
+                // Distinct exact gains make a channel permutation visible even
+                // when the host applies the same permutation on both sides.
+                let lane = if channels > 2 { (channel + 1) as f32 } else { 1.0 };
+                *output.add(index) = value as f32 * lane * *input.add(index);
+            }
         };
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             for param_index in 0..param_changes.getParameterCount() {
@@ -487,9 +519,9 @@ impl IAudioProcessorTrait for Float64GainProcessor {
         let Some(setup) = setup.as_ref() else {
             return kInvalidArgument;
         };
-        if setup.symbolicSampleSize != SymbolicSampleSizes_::kSample64
+        if setup.symbolicSampleSize != SymbolicSampleSizes_::kSample64 as i32
             || !matches!(
-                setup.processMode,
+                setup.processMode as ProcessModes,
                 ProcessModes_::kRealtime | ProcessModes_::kOffline
             )
             || setup.sampleRate != 48_000.0
@@ -507,7 +539,7 @@ impl IAudioProcessorTrait for Float64GainProcessor {
         let Some(data) = data.as_ref() else {
             return kInvalidArgument;
         };
-        if data.symbolicSampleSize != SymbolicSampleSizes_::kSample64
+        if data.symbolicSampleSize != SymbolicSampleSizes_::kSample64 as i32
             || data.processMode != self.process_mode.load(Ordering::Relaxed)
             || !(0..=4).contains(&data.numSamples)
         {
@@ -566,7 +598,7 @@ impl IAudioProcessorTrait for Float64GainProcessor {
         let input_r = slice::from_raw_parts(input_channels[1], frames);
         let output_l = slice::from_raw_parts_mut(output_channels[0], frames);
         let output_r = slice::from_raw_parts_mut(output_channels[1], frames);
-        let bias: f64 = match data.processMode {
+        let bias: f64 = match data.processMode as ProcessModes {
             ProcessModes_::kRealtime => 1.0 / 16_777_216.0,
             ProcessModes_::kOffline => 3.0 / 16_777_216.0,
             _ => return kInvalidArgument,

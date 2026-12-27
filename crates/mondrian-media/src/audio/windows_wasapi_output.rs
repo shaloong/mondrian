@@ -7,6 +7,7 @@
 //! callback activation, and transport evidence remain in the parent module.
 
 use super::{render_f32_output_block, RealtimeAudioCallbackControl, RealtimeAudioOutputTelemetry};
+use crate::audio_device::output_sample_rate_candidates;
 use crate::{RealtimeAudioOutputAccessPolicy, RealtimeAudioOutputShareMode};
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
@@ -325,6 +326,7 @@ fn run_stream_inner(
         },
         initial_playback_delay,
         initial_uncertainty,
+        None,
         encoding,
         &mut scratch,
     )?;
@@ -384,6 +386,7 @@ fn run_stream_inner(
                 RenderPacket { observed_at: sampled.observed_at, ..packet },
                 sampled.playback_delay,
                 sampled.uncertainty,
+                Some(sampled.clock_offset_ns),
                 encoding,
                 &mut scratch,
             )?;
@@ -501,7 +504,7 @@ fn select_exclusive_formats(
         WasapiSampleEncoding::Pcm32,
         WasapiSampleEncoding::Pcm16,
     ];
-    let rates = exclusive_sample_rate_candidates(context.sample_rate);
+    let rates = output_sample_rate_candidates(context.sample_rate);
     let mut rejected = Vec::with_capacity(rates.len() * encodings.len());
     let mut supported = Vec::new();
     for sample_rate in rates {
@@ -540,17 +543,6 @@ fn select_exclusive_formats(
     ))
 }
 
-fn exclusive_sample_rate_candidates(requested: u32) -> Vec<u32> {
-    const STANDARD_RATES: [u32; 11] = [
-        8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
-    ];
-    let mut rates = STANDARD_RATES.to_vec();
-    if !rates.contains(&requested) {
-        rates.push(requested);
-    }
-    rates.sort_unstable_by_key(|rate| (rate.abs_diff(requested), *rate));
-    rates
-}
 fn open_exclusive_audio_client(
     endpoint: &Audio::IMMDevice,
     candidate: WasapiFormatCandidate,
@@ -647,6 +639,7 @@ struct WasapiAudioClockSample {
     observed_at: Instant,
     playback_delay: Duration,
     uncertainty: Duration,
+    clock_offset_ns: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -679,6 +672,10 @@ fn sample_wasapi_audio_clock(
             previous_correlation.map(|sample| sample.raw_position).unwrap_or_default()
         ));
     }
+    if previous_correlation.is_some_and(|previous| position_qpc_100ns < previous.qpc_position_100ns)
+    {
+        return Err("WASAPI audio-clock QPC position regressed".to_owned());
+    }
     let projected_position = project_wasapi_audio_clock_position(
         raw_position,
         frequency,
@@ -694,59 +691,35 @@ fn sample_wasapi_audio_clock(
         packet_frames,
         sample_rate,
     )?;
-    let cross_clock_residual = wasapi_cross_clock_residual_uncertainty(
-        previous_correlation,
-        WasapiAudioClockCorrelation {
-            raw_position,
-            qpc_position_100ns: position_qpc_100ns,
-        },
-        frequency,
-    )?;
+    let correlation = WasapiAudioClockCorrelation {
+        raw_position,
+        qpc_position_100ns: position_qpc_100ns,
+    };
     let uncertainty = observed_at
         .saturating_duration_since(query_started)
         .checked_add(quantization_uncertainty)
-        .and_then(|value| value.checked_add(cross_clock_residual))
         .ok_or_else(|| "WASAPI audio-clock uncertainty overflowed Duration".to_owned())?;
     Ok(WasapiAudioClockSample {
-        correlation: WasapiAudioClockCorrelation {
-            raw_position,
-            qpc_position_100ns: position_qpc_100ns,
-        },
+        correlation,
         observed_at,
         playback_delay,
         uncertainty,
+        clock_offset_ns: wasapi_clock_offset_ns(correlation, frequency)?,
     })
 }
 
-fn wasapi_cross_clock_residual_uncertainty(
-    previous: Option<WasapiAudioClockCorrelation>,
-    current: WasapiAudioClockCorrelation,
+fn wasapi_clock_offset_ns(
+    correlated: WasapiAudioClockCorrelation,
     frequency: u64,
-) -> Result<Duration, String> {
-    let Some(previous) = previous else {
-        return Ok(Duration::ZERO);
-    };
-    if frequency == 0 {
-        return Err("WASAPI cross-clock residual requires a positive frequency".to_owned());
-    }
-    let device_ticks = current
-        .raw_position
-        .checked_sub(previous.raw_position)
-        .ok_or_else(|| "WASAPI audio-clock position regressed".to_owned())?;
-    let qpc_100ns = current
-        .qpc_position_100ns
-        .checked_sub(previous.qpc_position_100ns)
-        .ok_or_else(|| "WASAPI audio-clock QPC position regressed".to_owned())?;
-    let device_100ns = u128::from(device_ticks)
-        .checked_mul(10_000_000)
-        .and_then(|value| value.checked_div(u128::from(frequency)))
-        .ok_or_else(|| "WASAPI cross-clock residual conversion overflowed".to_owned())?;
-    let residual_100ns = device_100ns.abs_diff(u128::from(qpc_100ns));
-    let residual_ns = residual_100ns
-        .checked_mul(100)
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or_else(|| "WASAPI cross-clock residual exceeded Duration".to_owned())?;
-    Ok(Duration::from_nanos(residual_ns))
+) -> Result<i64, String> {
+    // Retain the signed correlation at this observation. A reader may skip
+    // callbacks and needs to compare with its own previous observation.
+    let device_ns = (i128::from(correlated.raw_position) * 1_000_000_000)
+        .checked_div(i128::from(frequency))
+        .ok_or_else(|| "WASAPI clock frequency must be positive".to_owned())?;
+    let qpc_ns = i128::from(correlated.qpc_position_100ns) * 100;
+    i64::try_from(device_ns - qpc_ns)
+        .map_err(|_| "WASAPI device/QPC clock offset exceeded i64".to_owned())
 }
 
 fn qpc_now_100ns(frequency: u64) -> Result<u64, String> {
@@ -868,6 +841,7 @@ fn write_frames(
     packet: RenderPacket,
     playback_delay: Duration,
     playback_delay_uncertainty: Duration,
+    clock_offset_ns: Option<i64>,
     encoding: WasapiSampleEncoding,
     scratch: &mut [f32],
 ) -> Result<(), String> {
@@ -895,6 +869,7 @@ fn write_frames(
             &context.telemetry,
             playback_delay,
             playback_delay_uncertainty,
+            clock_offset_ns,
         );
     } else {
         let staging = scratch.get_mut(..samples).ok_or_else(|| {
@@ -909,6 +884,7 @@ fn write_frames(
             &context.telemetry,
             playback_delay,
             playback_delay_uncertainty,
+            clock_offset_ns,
         );
         // SAFETY: storage matches the negotiated container and remains writable.
         unsafe { encode_pcm_samples(data, staging, encoding) };
@@ -1145,32 +1121,30 @@ mod tests {
     }
 
     #[test]
-    fn audio_clock_uncertainty_includes_measured_device_to_qpc_residual() {
-        let previous = WasapiAudioClockCorrelation {
-            raw_position: 384_000,
-            qpc_position_100ns: 1_000_000,
+    fn audio_clock_offset_preserves_signed_change_across_callbacks() {
+        let first = WasapiAudioClockCorrelation {
+            raw_position: 692_584,
+            qpc_position_100ns: 7_678_425_263_183,
         };
-        let current = WasapiAudioClockCorrelation {
-            raw_position: 387_840,
-            qpc_position_100ns: 1_100_500,
+        let next = WasapiAudioClockCorrelation {
+            raw_position: 696_440,
+            qpc_position_100ns: 7_678_425_370_854,
         };
-        let uncertainty = wasapi_cross_clock_residual_uncertainty(Some(previous), current, 384_000)
-            .expect("derive measured cross-clock residual");
-        assert_eq!(uncertainty, Duration::from_micros(50));
-        assert_eq!(
-            wasapi_cross_clock_residual_uncertainty(None, current, 384_000)
-                .expect("first correlated sample"),
-            Duration::ZERO
-        );
+        // Device ticks and host QPC have distinct origins. Their signed
+        // difference still identifies the variation from one callback to the next.
+        let first_ns = wasapi_clock_offset_ns(first, 384_000).unwrap();
+        let next_ns = wasapi_clock_offset_ns(next, 384_000).unwrap();
+        assert_eq!(next_ns - first_ns, -725_433);
+        assert!(wasapi_clock_offset_ns(first, 0).is_err());
     }
 
     #[test]
     fn exclusive_rate_candidates_keep_exact_first_then_nearest_standard_rates() {
-        let rates = exclusive_sample_rate_candidates(48_000);
+        let rates = output_sample_rate_candidates(48_000);
         assert_eq!(&rates[..4], &[48_000, 44_100, 32_000, 22_050]);
         assert_eq!(rates.iter().filter(|rate| **rate == 48_000).count(), 1);
 
-        let nonstandard = exclusive_sample_rate_candidates(50_000);
+        let nonstandard = output_sample_rate_candidates(50_000);
         assert_eq!(nonstandard[0], 50_000);
         assert_eq!(nonstandard[1], 48_000);
     }

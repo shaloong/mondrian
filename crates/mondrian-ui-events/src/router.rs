@@ -427,6 +427,7 @@ impl EventRouter {
                         | UiEvent::KeyUp { .. }
                         | UiEvent::TextInput(_)
                         | UiEvent::SetNumericValue(_)
+                        | UiEvent::SetTextSelection { .. }
                         | UiEvent::ImePreedit(_)
                         | UiEvent::ImeCommit(_)
                         | UiEvent::ImeCancel
@@ -736,6 +737,11 @@ impl EventRouter {
         }
         if self.hovered.is_some_and(|id| tree.get(id).is_none()) {
             self.hovered = None;
+            // The removed widget cannot receive the pointer transition that
+            // normally retires its tooltip. Cancel both visible and pending
+            // overlays at the same boundary where hover ownership is retired.
+            self.tooltip.hide();
+            self.repaint_requested = true;
             self.diagnostics.stale_hovered_widgets =
                 self.diagnostics.stale_hovered_widgets.saturating_add(1);
         }
@@ -774,6 +780,10 @@ impl EventRouter {
     fn synchronize_focus_scope(&mut self, tree: &mut dyn WidgetTree, dispatch: &dyn Fn(Action)) {
         let scope = tree.get(tree.root_id()).and_then(|root| root.keyboard_focus_scope());
         if scope != self.active_focus_scope {
+            // A dialog may disappear before its focused button receives FocusLost.
+            // Retire both visible and delayed tips before restoring the new focus.
+            self.repaint_requested |= self.tooltip.current().is_some();
+            self.tooltip.hide();
             if self.active_focus_scope.is_none() && scope.is_some() {
                 self.suspended_focus =
                     self.suspended_command_focus.or(self.focus_mgr.focused_widget());
@@ -783,7 +793,7 @@ impl EventRouter {
                 if let Some(previous) = self.suspended_focus.take()
                     && tree.get(previous).is_some_and(|widget| widget.can_focus())
                 {
-                    self.move_focus_to(tree, previous, FocusSource::Keyboard, dispatch);
+                    self.move_focus_to(tree, previous, FocusSource::Programmatic, dispatch);
                 }
                 return;
             }
@@ -797,7 +807,7 @@ impl EventRouter {
                 return;
             }
             if let Some(next) = TreeWalker::focus_next(tree, WidgetId::default()) {
-                self.move_focus_to(tree, next, FocusSource::Keyboard, dispatch);
+                self.move_focus_to(tree, next, FocusSource::Programmatic, dispatch);
             } else if let Some(focused) = self.focus_mgr.focused_widget() {
                 self.blur_focus(tree, focused, dispatch);
                 self.disable_ime_for_cleared_focus();
@@ -855,7 +865,7 @@ impl EventRouter {
                 .active_focus_scope
                 .is_none_or(|scope| self.is_ancestor_or_self(tree, scope, owner))
         {
-            self.move_focus_to(tree, owner, FocusSource::Keyboard, dispatch);
+            self.move_focus_to(tree, owner, FocusSource::Programmatic, dispatch);
         }
     }
 
@@ -2287,7 +2297,7 @@ mod tests {
         let mut router = EventRouter::new(root);
         router
             .focus_manager_mut()
-            .set_focused_widget(Some(root), Some(PanelKind::Export));
+            .set_focused_widget(Some(root), Some(PanelKind::Inspector));
         router.shortcut_manager_mut().register_global(
             mondrian_ui_core::shortcut::ShortcutBinding::ctrl(KeyCode::S),
             Action::SaveProject,
@@ -2987,6 +2997,66 @@ mod tests {
     }
 
     #[test]
+    fn closing_modal_clears_keyboard_tooltip_without_a_pointer_move() {
+        let widget = RecordingWidget::new(Rect::new(0.0, 0.0, 100.0, 30.0), Rc::default());
+        let root = widget.id();
+        let scope = widget.scope.clone();
+        scope.set(Some(root));
+        let mut tree = TestTree::single(widget);
+        let mut router = EventRouter::with_platform_and_tooltip(
+            root,
+            Box::new(NoopPlatformService),
+            Box::new(ImmediateTooltip::default()),
+        );
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Escape, modifiers: Modifiers::none() },
+            &mut tree,
+            &|_| {},
+        );
+        router.tooltip.show("Close".into(), Point::ZERO);
+        router.take_repaint_request();
+        scope.set(None);
+        router.route(
+            UiEvent::KeyUp { key: KeyCode::Escape, modifiers: Modifiers::none() },
+            &mut tree,
+            &|_| {},
+        );
+        assert!(router.current_tooltip().is_none());
+        assert!(router.take_repaint_request());
+    }
+
+    #[test]
+    fn router_retires_tooltip_with_removed_hover_owner() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let widget = RecordingWidget::new(Rect::new(0.0, 0.0, 100.0, 30.0), log);
+        let root = widget.id();
+        let mut tree = TestTree::single(widget);
+        let mut router = EventRouter::with_platform_and_tooltip(
+            root,
+            Box::new(NoopPlatformService),
+            Box::new(ImmediateTooltip::default()),
+        );
+        router.route(
+            UiEvent::MouseMove {
+                position: Point::new(10.0, 10.0),
+                modifiers: Modifiers::none(),
+            },
+            &mut tree,
+            &|_| {},
+        );
+        assert_eq!(router.hovered(), Some(root));
+        assert!(router.current_tooltip().is_some());
+        router.take_repaint_request();
+
+        tree.nodes.remove(&root);
+        router.route(UiEvent::ImeCommit("ignored".into()), &mut tree, &|_| {});
+        assert_eq!(router.hovered(), None);
+        assert!(router.current_tooltip().is_none());
+        assert!(router.take_repaint_request());
+        assert_eq!(router.take_diagnostics().stale_hovered_widgets, 1);
+    }
+
+    #[test]
     fn router_clears_stale_focus_when_widget_tree_rebuilds() {
         let log = Rc::new(RefCell::new(Vec::new()));
         let widget = RecordingWidget::new(Rect::new(0.0, 0.0, 100.0, 30.0), Rc::clone(&log));
@@ -2996,7 +3066,7 @@ mod tests {
 
         router
             .focus_manager_mut()
-            .set_focused_widget(Some(root), Some(PanelKind::Export));
+            .set_focused_widget(Some(root), Some(PanelKind::Inspector));
         assert_eq!(router.focus_manager().focused_widget(), Some(root));
 
         tree.nodes.remove(&root);
@@ -3116,7 +3186,7 @@ mod tests {
         let mut router = EventRouter::new(tree.root_id());
         router
             .focus_manager_mut()
-            .set_focused_widget(Some(child_id), Some(PanelKind::Export));
+            .set_focused_widget(Some(child_id), Some(PanelKind::Inspector));
 
         let result = router.route(
             UiEvent::KeyDown {

@@ -6,6 +6,7 @@
 //! make `rgba64le` a floating-point format.
 
 use half::f16;
+use mondrian_core::ColorFrameAlpha;
 use mondrian_renderer::GpuColorFrameTextureFormat;
 use mondrian_timeline::sequence::DeliveryBitDepth;
 
@@ -24,6 +25,8 @@ pub enum ExportFrameContract {
     ///
     /// FFmpeg names this layout `gbrapf32le`; planes are ordered G, B, R, A.
     FloatMasterRgba32,
+    /// Opaque planar IEEE-754 binary32 samples in FFmpeg's G, B, R order.
+    FloatMasterRgb32,
 }
 
 /// Failure to materialize or inspect an exact export pipe frame.
@@ -64,6 +67,12 @@ pub enum ExportFramePackingError {
         /// Component index in interleaved RGBA order.
         component_index: usize,
     },
+    /// An opaque RGB pipe cannot discard a non-opaque alpha channel.
+    #[error("opaque export pipe received non-opaque alpha at component {component_index}")]
+    NonOpaqueAlpha {
+        /// Component index in interleaved RGBA order.
+        component_index: usize,
+    },
     /// A mapped RGBA32F readback does not contain every complete image row.
     #[error("export RGBA32F readback row layout or byte count is invalid")]
     InvalidRgba32FloatReadback,
@@ -91,7 +100,7 @@ impl ExportFrameContract {
         match self {
             Self::EncodedRgba8Unorm => GpuColorFrameTextureFormat::Rgba8Unorm,
             Self::FloatMasterRgba16 => GpuColorFrameTextureFormat::Rgba16Float,
-            Self::EncodedRgba16Unorm | Self::FloatMasterRgba32 => {
+            Self::EncodedRgba16Unorm | Self::FloatMasterRgba32 | Self::FloatMasterRgb32 => {
                 GpuColorFrameTextureFormat::Rgba32Float
             }
         }
@@ -104,15 +113,17 @@ impl ExportFrameContract {
             Self::EncodedRgba16Unorm => "rgba64le",
             Self::FloatMasterRgba16 => "rgbaf16le",
             Self::FloatMasterRgba32 => "gbrapf32le",
+            Self::FloatMasterRgb32 => "gbrpf32le",
         }
     }
 
-    /// Exact storage bytes per pixel, including all four channels.
+    /// Exact storage bytes per pixel in this pipe.
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::EncodedRgba8Unorm => 4,
             Self::EncodedRgba16Unorm | Self::FloatMasterRgba16 => 8,
             Self::FloatMasterRgba32 => 16,
+            Self::FloatMasterRgb32 => 12,
         }
     }
 
@@ -129,7 +140,10 @@ impl ExportFrameContract {
 
     /// Whether the pipe stores true floating-point master samples.
     pub const fn is_float_master(self) -> bool {
-        matches!(self, Self::FloatMasterRgba16 | Self::FloatMasterRgba32)
+        matches!(
+            self,
+            Self::FloatMasterRgba16 | Self::FloatMasterRgba32 | Self::FloatMasterRgb32
+        )
     }
 
     /// Whether finite input components are clamped to `[0, 1]` during packing.
@@ -158,7 +172,11 @@ impl ExportFrameContract {
                 }
                 Ok(out)
             }
-            Self::FloatMasterRgba32 => Ok(pack_gbrap_f32_from_rgba8(rgba)),
+            Self::FloatMasterRgba32 => Ok(pack_gbr_f32_from_rgba8(rgba, GBRA)),
+            Self::FloatMasterRgb32 => {
+                validate_opaque_alpha(rgba, u8::MAX)?;
+                Ok(pack_gbr_f32_from_rgba8(rgba, GBR))
+            }
         }
     }
 
@@ -196,9 +214,32 @@ impl ExportFrameContract {
             }
             Self::FloatMasterRgba32 => {
                 validate_float_alpha(rgba)?;
-                pack_gbrap_f32(rgba)
+                Ok(pack_gbr_f32(rgba, GBRA, false))
+            }
+            Self::FloatMasterRgb32 => {
+                validate_opaque_alpha(rgba, 1.0)?;
+                Ok(pack_gbr_f32(rgba, GBR, false))
             }
         }
+    }
+
+    /// Pack an associated GBR+A Float32 pipe, converting straight coverage
+    /// once during serialization. Associated RGB at zero alpha is preserved.
+    pub(crate) fn pack_associated_gbra_f32(
+        rgba: &[f32],
+        alpha: ColorFrameAlpha,
+    ) -> Result<Vec<u8>, ExportFramePackingError> {
+        validate_rgba_component_count(rgba.len())?;
+        validate_finite(rgba)?;
+        validate_float_alpha(rgba)?;
+        Ok(pack_gbr_f32(
+            rgba,
+            GBRA,
+            matches!(
+                alpha,
+                ColorFrameAlpha::StraightCoverage | ColorFrameAlpha::StraightFloat
+            ),
+        ))
     }
 
     /// Serialize a padded RGBA32F GPU readback directly into an encoded
@@ -320,7 +361,11 @@ impl ExportFrameContract {
                 }
                 Ok(out)
             }
-            Self::FloatMasterRgba32 => unpack_gbrap_f32_to_rgba8(bytes),
+            Self::FloatMasterRgba32 | Self::FloatMasterRgb32 => Ok(self
+                .to_rgba_f32(bytes)?
+                .into_iter()
+                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect()),
         }
     }
 
@@ -342,7 +387,8 @@ impl ExportFrameContract {
                 .chunks_exact(2)
                 .map(|value| f16::from_le_bytes([value[0], value[1]]).to_f32())
                 .collect(),
-            Self::FloatMasterRgba32 => unpack_gbrap_f32(bytes)?,
+            Self::FloatMasterRgba32 => unpack_gbr_f32(bytes, GBRA),
+            Self::FloatMasterRgb32 => unpack_gbr_f32(bytes, GBR),
         };
         validate_finite(&rgba)?;
         Ok(rgba)
@@ -377,6 +423,7 @@ impl ExportFrameContract {
                     alpha.copy_from_slice(&1.0f32.to_le_bytes());
                 }
             }
+            Self::FloatMasterRgb32 => {}
         }
     }
 }
@@ -426,27 +473,43 @@ fn validate_float_alpha(rgba: &[f32]) -> Result<(), ExportFramePackingError> {
     Ok(())
 }
 
-fn pack_gbrap_f32(rgba: &[f32]) -> Result<Vec<u8>, ExportFramePackingError> {
-    validate_rgba_component_count(rgba.len())?;
-    validate_finite(rgba)?;
-    let pixels = rgba.len() / 4;
-    let plane_bytes = pixels * std::mem::size_of::<f32>();
-    let mut out = vec![0u8; std::mem::size_of_val(rgba)];
-    for (pixel_index, pixel) in rgba.chunks_exact(4).enumerate() {
-        for (plane, component) in [1usize, 2, 0, 3].into_iter().enumerate() {
-            let offset = plane * plane_bytes + pixel_index * std::mem::size_of::<f32>();
-            out[offset..offset + 4].copy_from_slice(&pixel[component].to_le_bytes());
-        }
+fn validate_opaque_alpha<T: PartialEq + Copy>(
+    rgba: &[T],
+    opaque: T,
+) -> Result<(), ExportFramePackingError> {
+    if let Some(index) = rgba.chunks_exact(4).position(|pixel| pixel[3] != opaque) {
+        return Err(ExportFramePackingError::NonOpaqueAlpha { component_index: index * 4 + 3 });
     }
-    Ok(out)
+    Ok(())
 }
 
-fn pack_gbrap_f32_from_rgba8(rgba: &[u8]) -> Vec<u8> {
+const GBR: &[usize] = &[1, 2, 0];
+const GBRA: &[usize] = &[1, 2, 0, 3];
+
+fn pack_gbr_f32(rgba: &[f32], order: &[usize], associate_rgb: bool) -> Vec<u8> {
     let pixels = rgba.len() / 4;
     let plane_bytes = pixels * std::mem::size_of::<f32>();
-    let mut out = vec![0u8; pixels * 4 * std::mem::size_of::<f32>()];
+    let mut out = vec![0u8; plane_bytes * order.len()];
     for (pixel_index, pixel) in rgba.chunks_exact(4).enumerate() {
-        for (plane, component) in [1usize, 2, 0, 3].into_iter().enumerate() {
+        for (plane, &component) in order.iter().enumerate() {
+            let offset = plane * plane_bytes + pixel_index * std::mem::size_of::<f32>();
+            let sample = if associate_rgb && component != 3 {
+                pixel[component] * pixel[3]
+            } else {
+                pixel[component]
+            };
+            out[offset..offset + 4].copy_from_slice(&sample.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn pack_gbr_f32_from_rgba8(rgba: &[u8], order: &[usize]) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    let plane_bytes = pixels * std::mem::size_of::<f32>();
+    let mut out = vec![0u8; plane_bytes * order.len()];
+    for (pixel_index, pixel) in rgba.chunks_exact(4).enumerate() {
+        for (plane, &component) in order.iter().enumerate() {
             let offset = plane * plane_bytes + pixel_index * std::mem::size_of::<f32>();
             let value = f32::from(pixel[component]) / 255.0;
             out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -455,21 +518,13 @@ fn pack_gbrap_f32_from_rgba8(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-fn unpack_gbrap_f32_to_rgba8(bytes: &[u8]) -> Result<Vec<u8>, ExportFramePackingError> {
-    Ok(unpack_gbrap_f32(bytes)?
-        .into_iter()
-        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect())
-}
-
-fn unpack_gbrap_f32(bytes: &[u8]) -> Result<Vec<f32>, ExportFramePackingError> {
-    validate_pipe_byte_count(bytes.len(), 16)?;
-    let pixels = bytes.len() / 16;
+fn unpack_gbr_f32(bytes: &[u8], order: &[usize]) -> Vec<f32> {
+    let pixels = bytes.len() / (order.len() * std::mem::size_of::<f32>());
     let plane_bytes = pixels * std::mem::size_of::<f32>();
     let mut out = Vec::with_capacity(pixels * 4);
     for pixel_index in 0..pixels {
-        let mut rgba = [0.0f32; 4];
-        for (plane, component) in [1usize, 2, 0, 3].into_iter().enumerate() {
+        let mut rgba = [0.0, 0.0, 0.0, 1.0];
+        for (plane, &component) in order.iter().enumerate() {
             let offset = plane * plane_bytes + pixel_index * std::mem::size_of::<f32>();
             rgba[component] = f32::from_le_bytes([
                 bytes[offset],
@@ -478,10 +533,9 @@ fn unpack_gbrap_f32(bytes: &[u8]) -> Result<Vec<f32>, ExportFramePackingError> {
                 bytes[offset + 3],
             ]);
         }
-        validate_finite(&rgba)?;
         out.extend(rgba);
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -534,6 +588,13 @@ mod tests {
                 ExportFrameContract::FloatMasterRgba32,
                 "gbrapf32le",
                 16,
+                true,
+                false,
+            ),
+            (
+                ExportFrameContract::FloatMasterRgb32,
+                "gbrpf32le",
+                12,
                 true,
                 false,
             ),
@@ -706,6 +767,53 @@ mod tests {
     }
 
     #[test]
+    fn associated_float32_pipe_respects_the_rgb_association_and_delivery_coverage() {
+        let input = [-2.0, 4.0, 0.5, 0.25, 7.0, -3.0, 11.0, 0.0];
+        let contract = ExportFrameContract::FloatMasterRgba32;
+        for alpha in [
+            ColorFrameAlpha::StraightCoverage,
+            ColorFrameAlpha::StraightFloat,
+        ] {
+            let bytes = ExportFrameContract::pack_associated_gbra_f32(&input, alpha).unwrap();
+            assert_eq!(
+                contract.to_rgba_f32(&bytes).unwrap(),
+                [-0.5, 1.0, 0.125, 0.25, 0.0, -0.0, 0.0, 0.0]
+            );
+        }
+        for alpha in [
+            ColorFrameAlpha::PremultipliedCoverage,
+            ColorFrameAlpha::PremultipliedFloat,
+        ] {
+            let bytes = ExportFrameContract::pack_associated_gbra_f32(&input, alpha).unwrap();
+            assert_eq!(contract.to_rgba_f32(&bytes).unwrap(), input);
+        }
+        assert_eq!(
+            ExportFrameContract::pack_associated_gbra_f32(
+                &[0.5, 1.0, -2.0, -0.25],
+                ColorFrameAlpha::PremultipliedFloat,
+            ),
+            Err(ExportFramePackingError::AlphaOutOfRange { component_index: 3 }),
+        );
+    }
+
+    #[test]
+    fn opaque_float_master_round_trips_signed_hdr_without_discarding_coverage() {
+        let contract = ExportFrameContract::FloatMasterRgb32;
+        let input = [-0.37_f32, 1.83, 0.234_567_9, 1., 0.125, -1.5, 2., 1.];
+        let packed = contract.pack_rgba_f32(&input).unwrap();
+        let samples = packed
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(samples, [1.83, -1.5, 0.234_567_9, 2., -0.37, 0.125]);
+        assert_eq!(contract.to_rgba_f32(&packed).unwrap(), input);
+        assert_eq!(
+            contract.pack_rgba_f32(&[-0.37, 1.83, 0.234_567_9, 0.9]),
+            Err(ExportFramePackingError::NonOpaqueAlpha { component_index: 3 }),
+        );
+    }
+
+    #[test]
     fn float_contracts_fail_closed_on_non_finite_or_half_overflow() {
         assert!(matches!(
             ExportFrameContract::FloatMasterRgba32.pack_rgba_f32(&[0.0, f32::NAN, 0.0, 1.0]),
@@ -729,6 +837,7 @@ mod tests {
             ExportFrameContract::EncodedRgba16Unorm,
             ExportFrameContract::FloatMasterRgba16,
             ExportFrameContract::FloatMasterRgba32,
+            ExportFrameContract::FloatMasterRgb32,
         ] {
             let mut canvas = Vec::new();
             contract.fill_black_opaque(&mut canvas, 2, 1);
@@ -759,6 +868,7 @@ mod tests {
             ExportFrameContract::EncodedRgba16Unorm,
             ExportFrameContract::FloatMasterRgba16,
             ExportFrameContract::FloatMasterRgba32,
+            ExportFrameContract::FloatMasterRgb32,
         ] {
             let mut frame = Vec::new();
             contract.fill_black_opaque(&mut frame, 1, 1);

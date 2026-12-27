@@ -267,8 +267,8 @@ pub(crate) fn apply_set_matte_auxiliary_region_controlled<E>(
         if index % 4096 == 0 {
             checkpoint()?;
         }
-        let x = i64::from(region.x()) + (index % width as usize) as i64;
-        let y = i64::from(region.y()) + (index / width as usize) as i64;
+        let x = region.x() + (index % width as usize) as i64;
+        let y = region.y() + (index / width as usize) as i64;
         let sample = if grade.stretch {
             let uv = [
                 (x as f32 + PIXEL_CENTRE) / frame_width as f32,

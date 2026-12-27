@@ -29,6 +29,7 @@ impl OpenFxChildRenderPhase {
         Self::TerminalPreparation,
     ];
     /// Stable diagnostic label, not an action or owner identifier.
+    #[cfg(any(test, feature = "validation"))]
     pub const fn name(self) -> &'static str {
         match self {
             Self::RequestAdmission => "request_admission",
@@ -86,6 +87,7 @@ impl OpenFxNativeRenderPhase {
         Self::AuxiliaryReport,
     ];
     /// Stable diagnostic label. PluginRender is not pure algorithm/DSP time.
+    #[cfg(any(test, feature = "validation"))]
     pub const fn name(self) -> &'static str {
         match self {
             Self::SessionAdmission => "session_admission",
@@ -105,6 +107,9 @@ impl OpenFxNativeRenderPhase {
 }
 
 // Mirrors render_diagnostic.h exactly. Integer fields have valid all-zero bits.
+const NATIVE_PHASE_COUNT: usize = 12;
+const _: () = assert!(OpenFxNativeRenderPhase::ALL.len() == NATIVE_PHASE_COUNT);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,19 +120,22 @@ pub(crate) struct NativeRenderDiagnostic {
     output_clear_ns: u64,
     output_clear_bytes: u64,
     output_clear_calls: u64,
-    phase_ns: [u64; 12],
+    output_pixel_bytes: u64,
+    phase_ns: [u64; NATIVE_PHASE_COUNT],
 }
 impl NativeRenderDiagnostic {
     fn validate(&self, _frame_bytes: usize) -> Result<(), OpenFxHostError> {
-        let all = (1_u32 << 12) - 1;
+        let all = (1_u32 << OpenFxNativeRenderPhase::ALL.len()) - 1;
+        let pixel_bytes = self.output_pixel_bytes;
         if self.present_mask & !all != 0
             || self.counter_overflowed > 1
-            || self.output_clear_calls > 1
+            || self.output_clear_calls > 2
             || (self.output_clear_calls == 0
-                && (self.output_clear_bytes != 0 || self.output_clear_ns != 0))
-            || (self.output_clear_calls == 1
-                && (self.output_clear_bytes == 0
-                    || !self.output_clear_bytes.is_multiple_of(16)
+                && (self.output_clear_bytes != 0 || self.output_clear_ns != 0 || pixel_bytes != 0))
+            || (self.output_clear_calls != 0
+                && (!matches!(pixel_bytes, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16)
+                    || self.output_clear_bytes < self.output_clear_calls * pixel_bytes
+                    || !self.output_clear_bytes.is_multiple_of(pixel_bytes)
                     || self.output_clear_bytes > super::super::MAX_FRAME_BYTES as u64))
         {
             return Err(unavailable(
@@ -189,10 +197,14 @@ impl OpenFxChildRenderDiagnostic {
             output_alpha: None,
             counter_overflowed: false,
             dispatch_elapsed_ns: None,
-            phase_ns: [None; 6],
+            phase_ns: [None; OpenFxChildRenderPhase::ALL.len()],
             native: None,
         }
     }
+}
+
+#[cfg(any(test, feature = "validation"))]
+impl OpenFxChildRenderDiagnostic {
     /// Actual parent-issued instance namespace, not an authored effect ID.
     pub const fn owner(&self) -> mondrian_core::EffectProcessorOwnerId {
         self.owner
@@ -220,7 +232,7 @@ impl OpenFxChildRenderDiagnostic {
     pub fn output_clear_ns(&self) -> Option<u64> {
         self.native.as_ref().map(|v| v.output_clear_ns)
     }
-    /// Actual bytes initialized on the first legal Output fetch.
+    /// Actual bytes initialized across Output fetches in this Render.
     pub fn output_clear_bytes(&self) -> Option<u64> {
         self.native.as_ref().map(|v| v.output_clear_bytes)
     }
@@ -236,6 +248,9 @@ impl OpenFxChildRenderDiagnostic {
     pub fn counter_overflowed(&self) -> bool {
         self.counter_overflowed || self.native.as_ref().is_some_and(|v| v.counter_overflowed != 0)
     }
+}
+
+impl OpenFxChildRenderDiagnostic {
     pub(super) fn validate(
         &self,
         owner: mondrian_core::EffectProcessorOwnerId,
@@ -277,18 +292,93 @@ impl OpenFxChildRenderDiagnostic {
         self.dispatch_elapsed_ns = duration_ns(start.elapsed());
         self.counter_overflowed |= self.dispatch_elapsed_ns.is_none();
         match response {
-            Response::Rendered { sequence, alpha, feedback, .. } => {
+            Response::ImageRendered {
+                sequence,
+                spec,
+                overlay_content,
+                feedback,
+                worker_residency,
+                ..
+            } => {
+                self.native_owner = feedback.native_owner();
+                self.invocation = feedback.invocation();
+                self.output_alpha = Some(spec.alpha());
+                Response::ImageRendered {
+                    sequence,
+                    spec,
+                    overlay_content,
+                    feedback,
+                    worker_residency,
+                    diagnostic: Some(self),
+                }
+            }
+            Response::ImageRefused {
+                sequence,
+                native_target_bytes,
+                feedback,
+                worker_residency,
+                ..
+            } => {
+                self.native_owner = feedback.native_owner();
+                self.invocation = feedback.invocation();
+                self.output_alpha = None;
+                Response::ImageRefused {
+                    sequence,
+                    native_target_bytes,
+                    feedback,
+                    worker_residency,
+                    diagnostic: Some(self),
+                }
+            }
+            Response::OutputDomain { sequence, domain, feedback, worker_residency, .. } => {
+                self.native_owner = feedback.native_owner();
+                self.invocation = feedback.invocation();
+                self.output_alpha = Some(domain.alpha());
+                Response::OutputDomain {
+                    sequence,
+                    domain,
+                    feedback,
+                    worker_residency,
+                    diagnostic: Some(self),
+                }
+            }
+            Response::Rendered {
+                sequence,
+                alpha,
+                overlay_content,
+                feedback,
+                worker_residency,
+                ..
+            } => {
                 self.native_owner = feedback.native_owner();
                 self.invocation = feedback.invocation();
                 self.output_alpha = Some(alpha);
-                Response::Rendered { sequence, alpha, feedback, diagnostic: Some(self) }
+                Response::Rendered {
+                    sequence,
+                    alpha,
+                    overlay_content,
+                    feedback,
+                    worker_residency,
+                    diagnostic: Some(self),
+                }
             }
-            Response::UserBlocked { sequence, feedback, .. } => {
+            Response::UserBlocked { sequence, feedback, worker_residency, .. } => {
                 self.native_owner = feedback.native_owner();
                 self.invocation = feedback.invocation();
-                Response::UserBlocked { sequence, feedback, diagnostic: Some(self) }
+                Response::UserBlocked {
+                    sequence,
+                    feedback,
+                    worker_residency,
+                    diagnostic: Some(self),
+                }
             }
-            Response::PreflightBudgetRefused { sequence, required_bytes, feedback, .. } => {
+            Response::PreflightBudgetRefused {
+                sequence,
+                required_bytes,
+                feedback,
+                worker_residency,
+                ..
+            } => {
                 self.native_owner = feedback.native_owner();
                 self.invocation = feedback.invocation();
                 self.output_alpha = None;
@@ -296,6 +386,7 @@ impl OpenFxChildRenderDiagnostic {
                     sequence,
                     required_bytes,
                     feedback,
+                    worker_residency,
                     diagnostic: Some(self),
                 }
             }
@@ -375,6 +466,7 @@ mod tests {
             output_clear_ns: 3,
             output_clear_bytes: 16,
             output_clear_calls: 1,
+            output_pixel_bytes: 16,
             phase_ns: {
                 let mut v = [0; 12];
                 v[7] = 10;
@@ -386,8 +478,8 @@ mod tests {
     }
     #[test]
     fn fixed_native_layout_and_default_probe_have_no_clock_or_raster_owner() {
-        assert_eq!(std::mem::size_of::<NativeRenderDiagnostic>(), 136);
-        assert_eq!(std::mem::offset_of!(NativeRenderDiagnostic, phase_ns), 40);
+        assert_eq!(std::mem::size_of::<NativeRenderDiagnostic>(), 144);
+        assert_eq!(std::mem::offset_of!(NativeRenderDiagnostic, phase_ns), 48);
         assert_eq!(
             std::mem::align_of::<NativeRenderDiagnostic>(),
             std::mem::align_of::<u64>()
@@ -398,6 +490,20 @@ mod tests {
         assert!(!ParentProbe::measure_child(&probe));
         assert_eq!(std::mem::size_of::<<() as ChildProbe>::Stamp>(), 0);
     }
+    #[test]
+    fn native_clear_receipts_measure_packed_raster_bytes() {
+        let mut value = report().native.unwrap();
+        value.output_pixel_bytes = 6;
+        for bytes in [18, 24, 72, 96] {
+            value.output_clear_bytes = bytes;
+            assert!(value.validate(96).is_ok());
+        }
+        for bytes in [0, 23, 71] {
+            value.output_clear_bytes = bytes;
+            assert!(value.validate(96).is_err());
+        }
+    }
+
     #[test]
     fn exact_owner_action_native_invocation_and_bytes_are_not_interchangeable() {
         let value = report();
@@ -453,7 +559,7 @@ mod tests {
     fn invalid_nested_spans_and_clear_bytes_refuse_but_clock_overflow_is_not_a_plugin_fault() {
         let value = report();
         let feedback = feedback();
-        for wrong in [0, 1, 2, 3, 4, 5] {
+        for wrong in [0, 1, 2, 3, 4, 5, 6] {
             let mut bad = value;
             let native = bad.native.as_mut().expect("fixed native report");
             match wrong {
@@ -461,14 +567,23 @@ mod tests {
                 1 => native.total_ns = 9,
                 2 => native.output_clear_ns = 11,
                 3 => native.output_clear_bytes = super::super::super::MAX_FRAME_BYTES as u64 + 16,
-                4 => native.output_clear_calls = 2,
+                4 => {
+                    native.output_clear_calls = 2;
+                    native.output_clear_bytes = 4;
+                }
                 5 => native.counter_overflowed = 2,
+                6 => {
+                    native.output_clear_calls = 3;
+                    native.output_clear_bytes = 48;
+                }
                 _ => unreachable!(),
             }
             assert!(bad.validate(value.owner, 7, &feedback, value.output_alpha, 16).is_err());
         }
         let mut expanded_domain = value;
-        expanded_domain.native.as_mut().unwrap().output_clear_bytes = 32;
+        let native = expanded_domain.native.as_mut().unwrap();
+        native.output_clear_bytes = 32;
+        native.output_clear_calls = 2;
         expanded_domain
             .validate(value.owner, 7, &feedback, value.output_alpha, 16)
             .expect("native full RoD can exceed the publication viewport within its active grant");
@@ -484,12 +599,30 @@ mod tests {
     #[test]
     fn current_wire_requires_explicit_probe_selection_and_terminal_optional_field() {
         let base = serde_json::json!({"kind":"render","owner":mondrian_core::EffectProcessorOwnerId::new(),"sequence":1,
-            "gui_open":false,"interactive_render":false,"question_work":false,"timing":{"frame":0.0,"frame_rate":24.0,"first_frame":0.0,"last_frame":9.0},"sampling":mondrian_core::ImageSampling::UNIT_SQUARE,"parameters":{},"sources":null,"resolve_input":false});
+            "gui_open":false,"interactive_render":false,"question_work":false,"timing":{"frame":0.0,"frame_rate":24.0,"first_frame":0.0,"last_frame":9.0},"sampling":mondrian_core::ImageSampling::UNIT_SQUARE,"parameters":{},"sources":null,"named_inputs":null,"resolve_input":false,"meter_suite_memory":false});
         assert!(serde_json::from_value::<Request>(base.clone()).is_err());
         let mut current = base;
         current["diagnostic"] = serde_json::json!(false);
+        assert!(
+            serde_json::from_value::<Request>(current.clone()).is_err(),
+            "work purpose is mandatory too"
+        );
+        current["purpose"] = serde_json::json!("pixels");
+        assert!(serde_json::from_value::<Request>(current.clone()).is_err());
+        current["callback_workers"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Request>(current.clone()).is_ok());
+        current["purpose"] = serde_json::json!("output_domain");
         assert!(serde_json::from_value::<Request>(current).is_ok());
-        let base = serde_json::json!({"kind":"rendered","sequence":1,"alpha":"straight_float","feedback":feedback()});
+        let base = serde_json::json!({
+            "kind": "rendered",
+            "sequence": 1,
+            "alpha": "straight_float",
+            "overlay_content": crate::openfx_host::overlay::OverlayContent::None,
+            "feedback": feedback(),
+            "worker_residency": {
+                "native_bytes": 0, "curve_bytes": 0, "device_bytes": 0, "suite_memory_bytes": null,
+            },
+        });
         assert!(serde_json::from_value::<Response>(base.clone()).is_err());
         let mut current = base;
         current["diagnostic"] = serde_json::Value::Null;
@@ -530,13 +663,15 @@ mod tests {
             query_mode: 0,
             kind: 1,
             value: [0.5, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 2,
@@ -545,6 +680,7 @@ mod tests {
             first_frame: 0.0,
             last_frame: 9.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 2,
@@ -575,6 +711,10 @@ mod tests {
             question_work: 0,
             question: None,
             acquire_memory: None,
+            acquire_suite_memory: None,
+            admit_instance: None,
+            render_access: None,
+            device_backing_released: None,
         };
         let mut ordinary = vec![[0_f32; 4]; samples.len()];
         let mut measured = ordinary.clone();

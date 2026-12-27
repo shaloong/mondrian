@@ -633,6 +633,14 @@ impl EffectExecutionEnvelope {
 /// Why a complete Effect program cannot enter one single-frame executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EffectExecutionAdmissionError {
+    /// A compiler-bound named provider has its own author identity, not a Clip stage.
+    #[error("named processor {occurrence_id:?} does not admit execution mode ({backend:?}, {precision:?}); admitted modes are {admitted:?}")]
+    NamedProcessorModeNotAdmitted {
+        occurrence_id: crate::EffectProcessorOccurrenceId,
+        backend: EffectProcessingBackend,
+        precision: EffectWorkingPrecision,
+        admitted: EffectExecutionModes,
+    },
     /// One retained stage does not admit the executor's exact mode.
     #[error(
         "effect stage {stage_index} does not admit execution mode ({backend:?}, {precision:?}); admitted modes are {admitted:?}"
@@ -650,6 +658,15 @@ pub enum EffectExecutionAdmissionError {
     /// Ordered mutable state or continuity-owned resources need a session.
     #[error("effect program requires an ordered continuity session and resource owner")]
     ContinuitySessionRequired,
+    /// A stateful stage has no declared interactive complete-image path.
+    #[error("effect stage {stage_index} does not provide an interactive preview approximation")]
+    InteractivePreviewUnsupported {
+        /// First incompatible stage.
+        stage_index: usize,
+    },
+    /// A prepared ordered render cannot fulfill the effect's continuity contract.
+    #[error(transparent)]
+    SequentialRender(#[from] crate::EffectSequentialRenderError),
     /// The executor was given only the current frame.
     #[error("effect program requires temporal input {extent:?}")]
     TemporalInputRequired {

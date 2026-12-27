@@ -108,11 +108,25 @@ pub fn expand_clip_selection_units(
     sequence: &Sequence,
     clip_ids: &mut std::collections::HashSet<ClipId>,
 ) {
-    let selected = clip_ids.iter().copied().collect::<Vec<_>>();
-    for clip_id in selected {
-        if let Some(unit) = clip_selection_unit(sequence, clip_id) {
-            clip_ids.extend(unit);
-        }
+    let clips = || {
+        sequence
+            .video_tracks
+            .iter()
+            .chain(&sequence.audio_tracks)
+            .flat_map(|track| &track.clips)
+    };
+    let selected_groups = clips()
+        .filter(|clip| clip_ids.contains(&clip.id))
+        .filter_map(|clip| clip.link_group)
+        .collect::<std::collections::HashSet<_>>();
+    if !selected_groups.is_empty() {
+        clip_ids.extend(
+            clips()
+                .filter(|clip| {
+                    clip.link_group.is_some_and(|group| selected_groups.contains(&group))
+                })
+                .map(|clip| clip.id),
+        );
     }
 }
 

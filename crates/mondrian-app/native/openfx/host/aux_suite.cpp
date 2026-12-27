@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "aux_suite.h"
 #include "render.h"
+#include "frame_time.h"
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -131,6 +132,14 @@ AuxRegistrationGuard* AuxSuite::find(void* handle, bool onlyInstance) const noex
     if (node->_handle == handle && (!onlyInstance || node->_isInstance)) { return node; }
   }
   return nullptr;
+}
+bool AuxSuite::ownsEffect(void* handle) {
+  std::lock_guard<std::mutex> lock(_gate);
+  return (_instance && _instance->_handle == handle) || find(handle, false);
+}
+bool AuxSuite::ownsInstance(void* handle) {
+  std::lock_guard<std::mutex> lock(_gate);
+  return _instance && _instance->_handle == handle;
 }
 void AuxSuite::bind(AuxRegistrationGuard& node, void* handle) {
   std::lock_guard<std::mutex> lock(_gate);
@@ -341,7 +350,7 @@ OfxStatus AuxSuite::timelineGoto(void* handle, double target) {
 OfxStatus AuxSuite::bindTimelineLocked(void* handle, double time, double first, double last) {
   auto* node = find(handle, true);
   if (!node) { return kOfxStatErrBadHandle; }
-  if (!std::isfinite(time) || !std::isfinite(first) || !std::isfinite(last) || first > time || time > last) { return kOfxStatErrValue; }
+  if (!admitsFrameSample(first, last, time)) { return kOfxStatErrValue; }
   node->_time = time;
   node->_first = first;
   node->_last = last;

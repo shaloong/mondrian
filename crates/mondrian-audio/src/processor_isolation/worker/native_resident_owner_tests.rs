@@ -106,13 +106,15 @@ impl IsolatedAudioProcessorWorkerFactory for ResidentFactory {
 
 fn request(profile: NativeWorkerLaneResourceProfile) -> IsolatedAudioProcessorWorkerPrepareRequest {
     IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         native_lane: Some(profile),
         payload: Vec::new(),
         plugin_execution_contract: AudioProcessorExecutionContract::stateless(),
         auxiliary_inputs: Default::default(),
         auxiliary_outputs: Default::default(),
         note_input_contract: Default::default(),
+        parameter_event_capacity: 0,
         parameter_ids: Vec::new(),
         render_contract: render(),
     }

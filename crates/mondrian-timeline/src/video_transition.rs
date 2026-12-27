@@ -108,13 +108,115 @@ pub struct VideoTransitionSourceDemand {
 /// `Still` is an atemporal single-picture source and can be held for arbitrary
 /// before/after handle demand without fabricating a duration. A time-varying
 /// source instead supplies its exact half-open source-time range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "range", rename_all = "snake_case")]
 pub enum PictureSourceExtent {
     /// One physical picture that may be held indefinitely.
     Still,
     /// Exact half-open extent of a time-varying picture source.
     TimelineRange(TimelineTimeRange),
+}
+
+impl PictureSourceExtent {
+    /// Exact source-supported portion of a requested Sequence-time window.
+    ///
+    /// The constant Clip map is monotone; its inverse image is one interval.
+    /// Reverse sampling retains strict-predecessor ownership, including after
+    /// interpretation-grid lowering. A valid hold or Still covers the whole
+    /// requested window. `None` proves no source sample in this window; absent
+    /// source evidence must remain unknown at the caller, not become an empty
+    /// extent. Errors preserve invalid/unrepresentable mappings.
+    ///
+    /// This does not clip to visible placement, evaluate Clip effects or describe
+    /// a complete endpoint/lower-stack composite's image domain.
+    pub fn clip_coverage(
+        self,
+        clip: &Clip,
+        requested: TimelineTimeRange,
+    ) -> mondrian_core::Result<Option<TimelineTimeRange>> {
+        use mondrian_core::{FrameRounding, SourceSampleTarget, SourceSamplingBoundary};
+
+        clip.validate_time_state()?;
+        // These public ranges can arrive through deserialization or struct
+        // literals, independently of their validating constructor.
+        let requested = TimelineTimeRange::new(requested.start, requested.duration)?;
+        if requested.is_empty() {
+            return Ok(None);
+        }
+        let requested_end = requested.end()?;
+        let Self::TimelineRange(available) = self else {
+            return Ok(Some(requested));
+        };
+        let available = TimelineTimeRange::new(available.start, available.duration)?;
+        if available.is_empty() {
+            return Ok(None);
+        }
+        let available_end = available.end()?;
+        let before = |sample: SourceSampleTarget| {
+            sample.time() < available.start
+                || (sample.time() == available.start
+                    && sample.boundary() == SourceSamplingBoundary::StrictPredecessor)
+        };
+        let after = |sample: SourceSampleTarget| {
+            sample.time() > available_end
+                || (sample.time() == available_end
+                    && sample.boundary() == SourceSamplingBoundary::Covering)
+        };
+        let interpret = |sample| -> mondrian_core::Result<SourceSampleTarget> {
+            clip.media_interpretation()
+                .map_or(Ok(sample), |i| i.resolve_source_sample(sample))
+        };
+        if clip.source_time_scale().numerator() == 0 {
+            let sample = interpret(clip.source_time_map().sample(TimelineTime::ZERO)?)?;
+            return Ok((!before(sample) && !after(sample)).then_some(requested));
+        }
+
+        let demand = source_demand_for_clip(clip, requested.start, requested_end)?;
+        let first = interpret(SourceSampleTarget::covering(demand.start))?;
+        let last = interpret(SourceSampleTarget::strict_predecessor(demand.end()?))?;
+        if after(first) || before(last) {
+            return Ok(None);
+        }
+        if !before(first) && !after(last) {
+            return Ok(Some(requested));
+        }
+        // A covering interpreted sample n/r is inside [a,b) exactly when
+        // ceil(a*r) <= n < ceil(b*r). Snap only the edges that actually cut this
+        // window: a remote physical bound may exceed grid-index arithmetic even
+        // though every requested sample and the relevant boundary are valid.
+        let boundary = |time: TimelineTime| -> mondrian_core::Result<TimelineTime> {
+            let Some(rate) = clip.media_interpretation().and_then(|i| i.frame_rate_override) else {
+                return Ok(time);
+            };
+            Ok(TimelineTime::from_frame_position(
+                time.to_frame_position(rate, FrameRounding::Ceil)?,
+            )?)
+        };
+        let source_start = if before(first) {
+            boundary(available.start)?
+        } else {
+            demand.start
+        };
+        let source_end = if after(last) {
+            boundary(available_end)?
+        } else {
+            demand.end()?
+        };
+        if source_start >= source_end {
+            return Ok(None);
+        }
+        let a = clip.source_to_timeline_time(source_start)?;
+        let b = clip.source_to_timeline_time(source_end)?;
+        let start = a.min(b).max(requested.start);
+        let end = a.max(b).min(requested_end);
+        if start >= end {
+            return Ok(None);
+        }
+        Ok(Some(TimelineTimeRange::new(
+            start,
+            end.checked_sub(start)?,
+        )?))
+    }
 }
 
 /// External picture identity whose extent a Transition endpoint needs.
@@ -276,14 +378,14 @@ pub fn validate_selected_video_transition_source_handles(
             }
         })?;
         validate_endpoint_source_handles(
-            *transition_id,
+            transition,
             VideoTransitionEndpointSide::Left,
             left,
             demand.left,
             &mut resolve,
         )?;
         validate_endpoint_source_handles(
-            *transition_id,
+            transition,
             VideoTransitionEndpointSide::Right,
             right,
             demand.right,
@@ -352,14 +454,21 @@ impl VideoTransition {
         left_available: TimelineTimeRange,
         right_available: TimelineTimeRange,
     ) -> mondrian_core::Result<()> {
-        let demand = self.source_demand(left, right)?;
-        if !range_contains(left_available, demand.left)? {
+        // Preserve source-demand arithmetic validation before either admission.
+        self.source_demand(left, right)?;
+        if PictureSourceExtent::TimelineRange(left_available)
+            .clip_coverage(left, self.sequence_range)?
+            != Some(self.sequence_range)
+        {
             return Err(invalid_transition(
                 self.id,
                 "left endpoint has insufficient source handles",
             ));
         }
-        if !range_contains(right_available, demand.right)? {
+        if PictureSourceExtent::TimelineRange(right_available)
+            .clip_coverage(right, self.sequence_range)?
+            != Some(self.sequence_range)
+        {
             return Err(invalid_transition(
                 self.id,
                 "right endpoint has insufficient source handles",
@@ -399,12 +508,13 @@ fn transition_endpoint_clips<'a>(
 }
 
 fn validate_endpoint_source_handles(
-    transition_id: VideoTransitionId,
+    transition: &VideoTransition,
     endpoint: VideoTransitionEndpointSide,
     clip: &Clip,
     demand: TimelineTimeRange,
     resolve: &mut impl FnMut(PictureSourceRef) -> Option<PictureSourceExtent>,
 ) -> Result<(), VideoTransitionSourceHandleValidationError> {
+    let transition_id = transition.id;
     let picture_source = match &clip.content {
         mondrian_core::timeline_data::ClipContent::Media { asset_id, .. } => {
             PictureSourceRef::MediaAsset(*asset_id)
@@ -468,19 +578,15 @@ fn validate_endpoint_source_handles(
             },
         );
     }
-    let satisfies = match available {
-        PictureSourceExtent::Still => true,
-        PictureSourceExtent::TimelineRange(range) => {
-            range_contains(range, demand).map_err(|error| {
-                VideoTransitionSourceHandleValidationError::InvalidPictureExtent {
-                    transition_id,
-                    endpoint,
-                    picture_source,
-                    reason: error.to_string(),
-                }
-            })?
+    let coverage = available.clip_coverage(clip, transition.sequence_range).map_err(|error| {
+        VideoTransitionSourceHandleValidationError::InvalidPictureExtent {
+            transition_id,
+            endpoint,
+            picture_source,
+            reason: error.to_string(),
         }
-    };
+    })?;
+    let satisfies = coverage == Some(transition.sequence_range);
     if satisfies {
         Ok(())
     } else {
@@ -494,18 +600,6 @@ fn validate_endpoint_source_handles(
             },
         )
     }
-}
-
-fn range_contains(
-    available: TimelineTimeRange,
-    requested: TimelineTimeRange,
-) -> mondrian_core::Result<bool> {
-    let available_end = available.end()?;
-    let requested_end = requested.end()?;
-    if requested.is_empty() {
-        return Ok(requested.start >= available.start && requested.start < available_end);
-    }
-    Ok(requested.start >= available.start && requested_end <= available_end)
 }
 
 pub(crate) fn invalid_transition(
@@ -602,6 +696,359 @@ mod tests {
         owner.video_tracks[0].add_clip(right).expect("right");
         owner.video_transitions.push(transition);
         (owner, transition_id, left_asset, right_asset)
+    }
+
+    #[test]
+    fn picture_source_coverage_projects_exact_forward_reverse_and_interpreted_edges() {
+        use mondrian_core::TimeScale;
+        let at = |n, d| TimelineTime::new(n, d).unwrap();
+        let range = |a: TimelineTime, b: TimelineTime| {
+            TimelineTimeRange::new(a, b.checked_sub(a).unwrap()).unwrap()
+        };
+        let mut clip = Clip::new(AssetId::new(), at(2, 1), at(1, 32)).unwrap();
+        clip.clip_time_in = at(17, 13);
+        let source = PictureSourceExtent::TimelineRange(range(at(0, 1), at(1, 3)));
+        let window = range(at(1, 1), at(3, 1));
+        for (scale, rate, expected) in [
+            (
+                TimeScale::new(3, 2).unwrap(),
+                None,
+                range(at(17, 9), at(19, 9)),
+            ),
+            (
+                TimeScale::new(-3, 2).unwrap(),
+                None,
+                range(at(17, 9), at(19, 9)),
+            ),
+            (
+                TimeScale::new(3, 2).unwrap(),
+                Some(Rational::new(4, 1)),
+                range(at(17, 9), at(20, 9)),
+            ),
+            (
+                TimeScale::new(-3, 2).unwrap(),
+                Some(Rational::new(4, 1)),
+                range(at(16, 9), at(19, 9)),
+            ),
+        ] {
+            clip.set_constant_source_time_map(at(1, 6), scale).unwrap();
+            clip.media_interpretation_mut().unwrap().frame_rate_override = rate;
+            assert_eq!(source.clip_coverage(&clip, window).unwrap(), Some(expected));
+            // A source query may extend beyond both visible Clip edges. Only
+            // its own exact window clips the result, never placement duration.
+            let inner = range(at(2, 1), at(25, 12));
+            assert_eq!(source.clip_coverage(&clip, inner).unwrap(), Some(inner));
+        }
+    }
+
+    #[test]
+    fn picture_source_coverage_matches_canonical_samples_across_grids_and_holds() {
+        use crate::ClipSourceTimeMap;
+        use mondrian_core::{SourceSampleTarget, SourceSamplingBoundary, TimeScale};
+        let at = |n, d| TimelineTime::new(n, d).unwrap();
+        let range = |a: TimelineTime, b: TimelineTime| {
+            TimelineTimeRange::new(a, b.checked_sub(a).unwrap()).unwrap()
+        };
+        let window = range(at(-2, 1), at(3, 1));
+        let mut clip = Clip::new(AssetId::new(), at(1, 7), at(1, 16)).unwrap();
+        for available in [range(at(1, 5), at(7, 5)), range(at(1, 5), at(3, 10))] {
+            let end = available.end().unwrap();
+            for map in [
+                ClipSourceTimeMap::constant(at(3, 7), TimeScale::new(3, 2).unwrap()),
+                ClipSourceTimeMap::constant(at(3, 7), TimeScale::new(-3, 2).unwrap()),
+                ClipSourceTimeMap::hold(SourceSampleTarget::covering(available.start)),
+                ClipSourceTimeMap::hold(SourceSampleTarget::strict_predecessor(available.start)),
+                ClipSourceTimeMap::hold(SourceSampleTarget::covering(end)),
+                ClipSourceTimeMap::hold(SourceSampleTarget::strict_predecessor(end)),
+            ] {
+                clip.replace_source_time_map(map).unwrap();
+                for rate in [
+                    None,
+                    Some(Rational::new(3, 1)),
+                    Some(Rational::new(30_000, 1_001)),
+                ] {
+                    clip.media_interpretation_mut().unwrap().frame_rate_override = rate;
+                    let coverage = PictureSourceExtent::TimelineRange(available)
+                        .clip_coverage(&clip, window)
+                        .unwrap();
+                    let mut points: Vec<_> = (-64..96).map(|n| at(n, 32)).collect();
+                    if let Some(coverage) = coverage {
+                        for boundary in [coverage.start, coverage.end().unwrap()] {
+                            points.extend([
+                                boundary.checked_sub(at(1, 10_000)).unwrap(),
+                                boundary,
+                                boundary.checked_add(at(1, 10_000)).unwrap(),
+                            ]);
+                        }
+                    }
+                    for time in points.into_iter().filter(|t| window.contains(*t).unwrap()) {
+                        // Independent forward execution is the oracle for the
+                        // inverse interval, including exact half-open edges.
+                        let sample = clip
+                            .media_interpretation()
+                            .unwrap()
+                            .resolve_source_sample(clip.timeline_to_source_sample(time).unwrap())
+                            .unwrap();
+                        let expected = match sample.boundary() {
+                            SourceSamplingBoundary::Covering => {
+                                sample.time() >= available.start && sample.time() < end
+                            }
+                            SourceSamplingBoundary::StrictPredecessor => {
+                                sample.time() > available.start && sample.time() <= end
+                            }
+                        };
+                        assert_eq!(
+                            coverage.is_some_and(|r| r.contains(time).unwrap()),
+                            expected,
+                            "time {time}, source {available:?}, map {:?}, rate {rate:?}",
+                            clip.source_time_map()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picture_source_coverage_keeps_absence_distinct_from_arithmetic_failure() {
+        let at = |n, d| TimelineTime::new(n, d).unwrap();
+        let mut clip = Clip::new(AssetId::new(), at(0, 1), at(1, 16)).unwrap();
+        clip.media_interpretation_mut().unwrap().frame_rate_override = Some(Rational::new(16, 1));
+        let window = TimelineTimeRange::new(at(0, 1), at(2, 1)).unwrap();
+        let wide = PictureSourceExtent::TimelineRange(
+            TimelineTimeRange::new(at(1, 1), at(i64::MAX / 2, 1)).unwrap(),
+        );
+        assert_eq!(
+            wide.clip_coverage(&clip, window).unwrap(),
+            Some(TimelineTimeRange::new(at(1, 1), at(1, 1)).unwrap(),),
+            "an irrelevant remote bound cannot overflow a bounded source query"
+        );
+        let no_grid_sample = PictureSourceExtent::TimelineRange(
+            TimelineTimeRange::new(at(1, 5), at(1, 10)).unwrap(),
+        );
+        clip.media_interpretation_mut().unwrap().frame_rate_override = Some(Rational::new(3, 1));
+        assert_eq!(no_grid_sample.clip_coverage(&clip, window).unwrap(), None);
+        let empty = TimelineTimeRange::new(at(1, 7), TimelineTime::ZERO).unwrap();
+        assert_eq!(wide.clip_coverage(&clip, empty).unwrap(), None);
+        assert_eq!(
+            PictureSourceExtent::Still.clip_coverage(&clip, window).unwrap(),
+            Some(window)
+        );
+        let negative = TimelineTimeRange { start: at(0, 1), duration: at(-1, 1) };
+        assert!(wide.clip_coverage(&clip, negative).is_err());
+        assert!(PictureSourceExtent::TimelineRange(negative)
+            .clip_coverage(&clip, window)
+            .is_err());
+        let overflow = TimelineTimeRange::new(at(i64::MAX, 1), at(1, 1)).unwrap();
+        assert!(PictureSourceExtent::Still.clip_coverage(&clip, overflow).is_err());
+        assert!(PictureSourceExtent::TimelineRange(overflow)
+            .clip_coverage(&clip, window)
+            .is_err());
+        clip.media_interpretation_mut().unwrap().frame_rate_override =
+            Some(Rational::new(i64::MAX, 1));
+        let unrepresentable = TimelineTimeRange::new(at(2, 1), at(1, 1)).unwrap();
+        assert!(
+            wide.clip_coverage(&clip, unrepresentable).is_err(),
+            "arithmetic failure must not be relabeled as proven absent imagery"
+        );
+    }
+
+    #[test]
+    fn picture_source_coverage_requires_a_canonical_clip_time_contract() {
+        use crate::ClipSourceTimeMap;
+        use mondrian_core::{SourceSamplingBoundary, TimeScale};
+        let one = TimelineTime::new(1, 1).unwrap();
+        let mut clip = Clip::new(AssetId::new(), TimelineTime::ZERO, one).unwrap();
+        let original = clip.source_time_map().clone();
+        let invalid = ClipSourceTimeMap::Constant {
+            source_origin: TimelineTime::ZERO,
+            scale: TimeScale::ONE,
+            sampling_boundary: SourceSamplingBoundary::StrictPredecessor,
+        };
+        assert!(
+            clip.replace_source_time_map(invalid).is_err(),
+            "the mutation boundary must preserve a canonical time map"
+        );
+        assert_eq!(clip.source_time_map(), &original);
+        // Loading can precede normal author-contract admission. If a future
+        // loader rejects this state earlier, that also satisfies the contract.
+        let mut stored = serde_json::to_value(&clip).unwrap();
+        stored["source_time_map"]["sampling_boundary"] = serde_json::json!("strict_predecessor");
+        let Ok(clip) = serde_json::from_value::<Clip>(stored) else {
+            return;
+        };
+        let window = TimelineTimeRange::new(TimelineTime::ZERO, one).unwrap();
+        for source in [
+            PictureSourceExtent::Still,
+            PictureSourceExtent::TimelineRange(window),
+        ] {
+            assert!(
+                source.clip_coverage(&clip, window).is_err(),
+                "a noncanonical map cannot produce half-open source coverage"
+            );
+        }
+    }
+
+    fn assert_source_handle_admission(
+        source_map: crate::ClipSourceTimeMap,
+        frame_rate_override: Option<Rational>,
+        available: TimelineTimeRange,
+        expected: bool,
+    ) {
+        use crate::ClipSourceTimeMap;
+        use mondrian_core::{SourceSampleTarget, TimeScale};
+        let rate = Rational::new(16, 1);
+        let at = |frame: i64| TimelineTime::new(frame, rate.num).unwrap();
+        for side in [
+            VideoTransitionEndpointSide::Left,
+            VideoTransitionEndpointSide::Right,
+        ] {
+            let mut owner = Sequence::new("Transition source sampling");
+            owner.settings.frame_rate = rate;
+            owner.video_tracks.clear();
+            let mut track = crate::Track::new_video("V1");
+            let mut left = Clip::new(AssetId::new(), at(0), at(16)).unwrap();
+            let mut right = Clip::new(AssetId::new(), at(16), at(16)).unwrap();
+            let middle = available
+                .start
+                .checked_add(
+                    available.duration.checked_scale(TimeScale::new(1, 2).unwrap()).unwrap(),
+                )
+                .unwrap();
+            for clip in [&mut left, &mut right] {
+                clip.replace_source_time_map(ClipSourceTimeMap::hold(
+                    SourceSampleTarget::covering(middle),
+                ))
+                .unwrap();
+            }
+            let selected_clip = if side == VideoTransitionEndpointSide::Left {
+                &mut left
+            } else {
+                &mut right
+            };
+            // The calibration map uses Sequence coordinates. Preserve that
+            // same demand when testing the right Clip's different placement.
+            let placed_map =
+                source_map.with_source_origin(source_map.map(selected_clip.position).unwrap());
+            selected_clip.replace_source_time_map(placed_map).unwrap();
+            selected_clip.media_interpretation_mut().unwrap().frame_rate_override =
+                frame_rate_override;
+            let transition = VideoTransition::cross_dissolve(
+                left.id,
+                right.id,
+                TimelineTimeRange::new(at(12), at(8)).unwrap(),
+            );
+            let direct = transition.validate_source_extents(&left, &right, available, available);
+            assert_eq!(
+                    direct.is_ok(),
+                    expected,
+                    "direct {side:?}: {source_map:?}, override {frame_rate_override:?}, extent {available:?}"
+                );
+            let id = transition.id;
+            track.add_clip(left).unwrap();
+            track.add_clip(right).unwrap();
+            owner.video_tracks.push(track);
+            owner.video_transitions.push(transition);
+            let captured = validate_selected_video_transition_source_handles(
+                &owner,
+                &BTreeSet::from([id]),
+                |_| Some(PictureSourceExtent::TimelineRange(available)),
+            );
+            assert_eq!(captured.is_ok(), expected, "captured {side:?}: {source_map:?}, override {frame_rate_override:?}, extent {available:?}");
+            if !expected {
+                assert!(
+                    matches!(captured, Err(VideoTransitionSourceHandleValidationError::InsufficientSourceHandles { endpoint, .. }) if endpoint == side)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn held_transition_handles_retain_the_original_source_sample_boundary() {
+        use crate::ClipSourceTimeMap;
+        use mondrian_core::SourceSampleTarget;
+        let rate = Rational::new(16, 1);
+        let at = |frame: i64| TimelineTime::new(frame, rate.num).unwrap();
+        let available = TimelineTimeRange::new(at(10), at(16)).unwrap();
+        let end = available.end().unwrap();
+        for sample in [
+            SourceSampleTarget::covering(available.start),
+            SourceSampleTarget::strict_predecessor(available.start),
+            SourceSampleTarget::covering(end),
+            SourceSampleTarget::strict_predecessor(end),
+            SourceSampleTarget::covering(at(18)),
+            SourceSampleTarget::strict_predecessor(at(18)),
+            SourceSampleTarget::covering(at(9)),
+            SourceSampleTarget::strict_predecessor(at(27)),
+        ] {
+            // Observe the selected frame on an independent concrete source grid.
+            let frame = sample.to_frame_position(rate).unwrap().frame;
+            assert_source_handle_admission(
+                ClipSourceTimeMap::hold(sample),
+                None,
+                available,
+                (10..26).contains(&frame),
+            );
+        }
+    }
+
+    #[test]
+    fn transition_handles_follow_the_interpreted_source_grid() {
+        use crate::ClipSourceTimeMap;
+        use mondrian_core::{SourceSampleTarget, TimeScale};
+        let rate = Rational::new(16, 1);
+        let at = |frame: i64| TimelineTime::new(frame, rate.num).unwrap();
+        // The physical source ends inside interpretation frame 25. Requests at
+        // that source end still select its existing frame after grid lowering.
+        let end = TimelineTime::new(103, 64).unwrap();
+        let available = TimelineTimeRange::new(at(10), end.checked_sub(at(10)).unwrap()).unwrap();
+        for (map, expected) in [
+            (
+                ClipSourceTimeMap::hold(SourceSampleTarget::covering(end)),
+                true,
+            ),
+            (
+                ClipSourceTimeMap::hold(SourceSampleTarget::strict_predecessor(at(10))),
+                false,
+            ),
+            (
+                ClipSourceTimeMap::hold(SourceSampleTarget::strict_predecessor(at(26))),
+                true,
+            ),
+            (
+                ClipSourceTimeMap::hold(SourceSampleTarget::covering(at(26))),
+                false,
+            ),
+            // Both directions select exactly interpretation frames [10, 26).
+            (
+                ClipSourceTimeMap::constant(at(-14), TimeScale::new(2, 1).unwrap()),
+                true,
+            ),
+            (
+                ClipSourceTimeMap::constant(at(50), TimeScale::new(-2, 1).unwrap()),
+                true,
+            ),
+            (
+                ClipSourceTimeMap::constant(at(-15), TimeScale::new(2, 1).unwrap()),
+                false,
+            ),
+            (
+                ClipSourceTimeMap::constant(at(51), TimeScale::new(-2, 1).unwrap()),
+                false,
+            ),
+        ] {
+            assert_source_handle_admission(map, Some(rate), available, expected);
+        }
+        let start = TimelineTime::new(41, 64).unwrap();
+        let available = TimelineTimeRange::new(start, at(26).checked_sub(start).unwrap()).unwrap();
+        // The raw coordinate is in range, but its interpreted frame starts
+        // before the available source. Coordinate-only admission is unsafe.
+        assert_source_handle_admission(
+            ClipSourceTimeMap::hold(SourceSampleTarget::covering(start)),
+            Some(rate),
+            available,
+            false,
+        );
     }
 
     #[test]

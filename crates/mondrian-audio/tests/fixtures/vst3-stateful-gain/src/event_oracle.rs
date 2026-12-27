@@ -3,7 +3,7 @@
 //! replays it. A callback may fail after earlier chunks advanced: no rollback.
 use super::*;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32};
 use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 use std::{fs::File, io::Write, path::PathBuf};
@@ -12,6 +12,9 @@ use vst3::ComPtr;
 pub(super) const COMPONENT_CID: TUID = uid(0x6E4F05A1, 0x2D8B4C63, 0x9F017B42, 0xA4C2E611);
 const CONTROLLER_CID: TUID = uid(0x84D037BE, 0x29F84A11, 0xBD625C30, 0x7A15E902);
 const NAME: &str = "Mondrian VST3 Note Event Oracle";
+const TUNING_PARAMETER: ParamID = 100;
+const TUNING_STATE_MAGIC: &[u8; 8] = b"MNT1\x01\0\0\0";
+const TUNING_REMOVAL_CONTEXT: u32 = u32::from_le_bytes(*b"MNT9");
 const MAX_CALLS: usize = 64;
 const MAX_EVENTS: usize = 4096;
 const MAIN_MAX_CALLS: usize = 1024;
@@ -55,9 +58,16 @@ pub(super) unsafe fn class_info(index: i32, info: *mut PClassInfo) -> tresult {
 
 pub(super) fn create_instance(cid: TUID) -> Option<vst3::ComPtr<FUnknown>> {
     match cid {
-        COMPONENT_CID => ComWrapper::new(NoteProcessor::new()?).to_com_ptr::<FUnknown>(),
+        COMPONENT_CID => {
+            let component = ComWrapper::new(NoteProcessor::new()?);
+            let processor = component.to_com_ptr::<IAudioProcessor>()?;
+            component.exchange_processor.store(processor.as_ptr(), Ordering::Relaxed);
+            component.to_com_ptr::<FUnknown>()
+        }
         CONTROLLER_CID => ComWrapper::new(NoteController {
             config: Cell::new(Config::legacy(0)),
+            tuning_enabled: Cell::new(None),
+            tuning_queue_open: Cell::new(false),
             handler: RefCell::new(None),
             main_thread: Cell::new(None),
         })
@@ -85,10 +95,11 @@ impl MultiOutput {
     }
     fn decode_native(shape: u32, nan_call: u32) -> Option<Self> {
         let value = Self { shape, nan_call, native_shape: true };
-        ((shape & !0xffffff) == 0
+        ((shape & !0x1ffffff) == 0
             && (1..=32).contains(&value.outputs())
             && matches!(value.channels(), 1 | 2)
             && (!value.auxiliary_input() || value.input())
+            && (!value.mixed_output() || (value.channels() == 2 && value.outputs() >= 2))
             && (1..=value.outputs()).contains(&value.main_outputs())
             && nan_call <= MAIN_MAX_CALLS as u32)
             .then_some(value)
@@ -119,6 +130,15 @@ impl MultiOutput {
     fn input(self) -> bool {
         self.shape & 0x10000 != 0
     }
+    fn mixed_output(self) -> bool {
+        self.native_shape && self.shape & (1 << 24) != 0
+    }
+    fn output_channels(self, index: usize) -> usize {
+        if self.mixed_output() && index == 1 { 1 } else { self.channels() }
+    }
+    fn output_arrangement(self, index: usize) -> SpeakerArrangement {
+        if self.output_channels(index) == 1 { SpeakerArr::kMono } else { SpeakerArr::kStereo }
+    }
     fn output_mask(self) -> u32 {
         if self.outputs() == 32 {
             u32::MAX
@@ -138,8 +158,10 @@ impl MultiOutput {
 struct Config {
     fail_call: u32,
     main_only: bool,
-    // MNE6 alone removes the native audio-input bus on inactive restore.
+    // MNE6 and its MNE9 command form remove the native audio input.
     zero_audio_input: bool,
+    // MNE9 lets the processor request one controller-side tuning change.
+    remove_tuning_on_note: bool,
     // MNE5 alone retains a real IEventList reference across native callbacks.
     retain_events: bool,
     // None retains the original MNE1 configuration, audit and Note DSP.
@@ -155,6 +177,7 @@ impl Config {
             fail_call,
             main_only: false,
             zero_audio_input: false,
+            remove_tuning_on_note: false,
             retain_events: false,
             auxiliary_default: None,
             service_action: None,
@@ -169,6 +192,8 @@ impl Config {
                 multi.version(),
                 MULTI_CONFIG_BYTES,
             )
+        } else if self.remove_tuning_on_note {
+            (b"MNE9", 9_u32, CONFIG_BYTES)
         } else if self.zero_audio_input {
             (b"MNE6", 6_u32, CONFIG_BYTES)
         } else if self.retain_events {
@@ -234,7 +259,9 @@ unsafe fn read_config(stream: *mut IBStream) -> Option<Config> {
     } else {
         None
     };
+    let remove_tuning_on_note = &bytes[..4] == b"MNE9" && version == 9;
     let zero_audio_input = (&bytes[..4] == b"MNE6" && version == 6)
+        || remove_tuning_on_note
         || multi_output.is_some_and(|multi| !multi.input());
     let main_only = (&bytes[..4] == b"MNE4" && version == 4)
         || retain_events
@@ -266,7 +293,8 @@ unsafe fn read_config(stream: *mut IBStream) -> Option<Config> {
         }
     }
     let (auxiliary_default, service_action) = match (&bytes[..4], version) {
-        (b"MNE1", 1) | (b"MNE4", 4) | (b"MNE5", 5) | (b"MNE6", 6) | (b"MNE7", 7) | (b"MNE8", 8) => {
+        (b"MNE1", 1) | (b"MNE4", 4) | (b"MNE5", 5) | (b"MNE6", 6) | (b"MNE7", 7) | (b"MNE8", 8)
+        | (b"MNE9", 9) => {
             (None, None)
         }
         (b"MNE2", 2) => {
@@ -302,6 +330,7 @@ unsafe fn read_config(stream: *mut IBStream) -> Option<Config> {
         fail_call,
         main_only,
         zero_audio_input,
+        remove_tuning_on_note,
         retain_events,
         auxiliary_default,
         service_action,
@@ -501,6 +530,20 @@ impl Note {
                         note.noteId,
                     )
                 }
+                Event_::EventTypes_::kPolyPressureEvent => {
+                    let pressure = event.__field0.polyPressure;
+                    (pressure.channel, pressure.pitch, 0.0, pressure.pressure, 0, pressure.noteId)
+                }
+                Event_::EventTypes_::kNoteExpressionValueEvent => {
+                    let expression = event.__field0.noteExpressionValue;
+                    if expression.typeId != NoteExpressionTypeIDs_::kTuningTypeID as u32
+                        || !(0.0..=1.0).contains(&expression.value)
+                    {
+                        return None;
+                    }
+                    // The ABI identifies the voice by Note ID and bus.
+                    (0, 0, expression.value as f32, 0.0, 0, expression.noteId)
+                }
                 _ => return None,
             };
         if !(0..2).contains(&event.busIndex)
@@ -629,6 +672,11 @@ impl Audit {
                 id: note.id,
                 value: f32::from_bits(note.velocity) * (note.bus + 1) as f32 * 0.5,
             };
+        } else if note.kind as Event_::EventTypes == Event_::EventTypes_::kNoteExpressionValueEvent {
+            let Some(index) = found else {
+                return false;
+            };
+            self.voices[index].value = f32::from_bits(note.tuning);
         } else {
             let Some(index) = found else {
                 return false;
@@ -637,7 +685,11 @@ impl Audit {
             if voice.channel != note.channel || voice.pitch != note.pitch {
                 return false;
             }
-            self.voices[index] = EMPTY_VOICE;
+            if note.kind as Event_::EventTypes == Event_::EventTypes_::kPolyPressureEvent {
+                self.voices[index].value = f32::from_bits(note.velocity) * (note.bus + 1) as f32 * 0.5;
+            } else {
+                self.voices[index] = EMPTY_VOICE;
+            }
         }
         true
     }
@@ -649,6 +701,10 @@ struct NoteProcessor {
     admission_mode: AtomicBool,
     main_only: AtomicBool,
     zero_audio_input: AtomicBool,
+    remove_tuning_on_note: AtomicBool,
+    exchange_processor: AtomicPtr<IAudioProcessor>,
+    exchange: RefCell<Option<ComPtr<IDataExchangeHandler>>>,
+    tuning_queue: AtomicU32,
     multi_shape: AtomicU32,
     multi_nan_call: AtomicU32,
     multi_version: AtomicU32,
@@ -660,6 +716,9 @@ struct NoteProcessor {
     retain_last_count: AtomicI32,
     main_audit: Mutex<Option<MainAuditOutput>>,
     auxiliary_default: AtomicBool,
+    event_echo: bool,
+    channel_output: bool,
+    event_output_active: AtomicBool,
     service_mode: AtomicBool,
     stop_action: AtomicU32,
     trace: Mutex<Option<AdmissionTrace>>,
@@ -676,6 +735,7 @@ impl NoteProcessor {
             fail_call: self.fail_call.load(Ordering::Relaxed),
             main_only: self.main_only.load(Ordering::Relaxed),
             zero_audio_input: self.zero_audio_input.load(Ordering::Relaxed),
+            remove_tuning_on_note: self.remove_tuning_on_note.load(Ordering::Relaxed),
             retain_events: self.retain_mode.load(Ordering::Relaxed),
             auxiliary_default: self
                 .admission_mode
@@ -747,6 +807,51 @@ impl NoteProcessor {
                 .is_ok()
         })
     }
+    unsafe fn close_tuning_queue(&self) -> tresult {
+        let queue = self.tuning_queue.load(Ordering::Acquire);
+        if queue == InvalidDataExchangeQueueID {
+            return kResultOk;
+        }
+        let exchange = self.exchange.borrow();
+        let Some(exchange) = exchange.as_ref() else {
+            return kNoInterface;
+        };
+        let result = exchange.closeQueue(queue);
+        if result == kResultOk {
+            self.tuning_queue.store(InvalidDataExchangeQueueID, Ordering::Release);
+        }
+        result
+    }
+
+    unsafe fn send_tuning_removal(&self) -> tresult {
+        // Activation pins the host interface until processing stops.
+        let queue = self.tuning_queue.load(Ordering::Acquire);
+        let exchange = self.exchange.borrow();
+        let Some(exchange) = exchange.as_ref() else {
+            return kNoInterface;
+        };
+        let mut block = DataExchangeBlock {
+            data: ptr::null_mut(), size: 0, blockID: InvalidDataExchangeBlockID,
+        };
+        let result = exchange.lockBlock(queue, &mut block);
+        if result != kResultOk {
+            return result;
+        }
+        if block.blockID == InvalidDataExchangeBlockID {
+            return kInvalidArgument;
+        }
+        if block.data.is_null() || block.size != 1 {
+            let _ = exchange.freeBlock(queue, block.blockID, 0);
+            return kInvalidArgument;
+        }
+        block.data.cast::<u8>().write(1);
+        let result = exchange.freeBlock(queue, block.blockID, 1);
+        if result == kResultOk {
+            self.remove_tuning_on_note.store(false, Ordering::Relaxed);
+        }
+        result
+    }
+
     fn new() -> Option<Self> {
         let instance = NEXT_INSTANCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -759,6 +864,10 @@ impl NoteProcessor {
             admission_mode: AtomicBool::new(false),
             main_only: AtomicBool::new(false),
             zero_audio_input: AtomicBool::new(false),
+            remove_tuning_on_note: AtomicBool::new(false),
+            exchange_processor: AtomicPtr::new(ptr::null_mut()),
+            exchange: RefCell::new(None),
+            tuning_queue: AtomicU32::new(InvalidDataExchangeQueueID),
             multi_shape: AtomicU32::new(0),
             multi_nan_call: AtomicU32::new(0),
             multi_version: AtomicU32::new(0),
@@ -769,7 +878,13 @@ impl NoteProcessor {
             retain_releases: AtomicU32::new(0),
             retain_last_count: AtomicI32::new(-1),
             main_audit: Mutex::new(None),
-            auxiliary_default: AtomicBool::new(false),
+            // The two-port Note gate selects the pre-restore bus declaration.
+            auxiliary_default: AtomicBool::new(
+                std::env::var_os("MONDRIAN_VST3_ORACLE_DEFAULT_AUX_EVENT").is_some(),
+            ),
+            event_echo: std::env::var_os("MONDRIAN_VST3_ORACLE_EVENT_ECHO").is_some(),
+            channel_output: std::env::var_os("MONDRIAN_VST3_ORACLE_CHANNEL_OUTPUT").is_some(),
+            event_output_active: AtomicBool::new(false),
             service_mode: AtomicBool::new(false),
             stop_action: AtomicU32::new(0),
             trace: Mutex::new(None),
@@ -787,10 +902,17 @@ impl Class for NoteProcessor {
     type Interfaces = (IComponent, IAudioProcessor, IProcessContextRequirements);
 }
 impl IPluginBaseTrait for NoteProcessor {
-    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+    unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
+        *self.exchange.borrow_mut() =
+            ComRef::from_raw(context).and_then(|host| host.cast::<IDataExchangeHandler>());
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
+        let result = self.close_tuning_queue();
+        if result != kResultOk {
+            return result;
+        }
+        self.exchange.borrow_mut().take();
         if self.retain_mode.load(Ordering::Relaxed) && !self.release_retained_input() {
             return kResultFalse;
         }
@@ -853,6 +975,7 @@ impl IComponentTrait for NoteProcessor {
                 self.multi_output().map_or(1, |multi| multi.outputs() as i32)
             }
             (MediaTypes_::kEvent, BusDirections_::kInput) => 2,
+            (MediaTypes_::kEvent, BusDirections_::kOutput) => i32::from(self.event_echo),
             _ => 0,
         }
     }
@@ -870,7 +993,13 @@ impl IComponentTrait for NoteProcessor {
         out.mediaType = media;
         out.direction = direction;
         out.channelCount = if media == MediaTypes_::kAudio as MediaType {
-            self.multi_output().map_or(2, |multi| multi.channels() as i32)
+            self.multi_output().map_or(2, |multi| {
+                if direction == BusDirections_::kOutput as BusDirection {
+                    multi.output_channels(index as usize) as i32
+                } else {
+                    multi.channels() as i32
+                }
+            })
         } else {
             16
         };
@@ -957,6 +1086,10 @@ impl IComponentTrait for NoteProcessor {
         if index < 0 || index >= self.getBusCount(media, direction) {
             return kInvalidArgument;
         }
+        if media == MediaTypes_::kEvent as MediaType && direction == BusDirections_::kOutput as BusDirection {
+            self.event_output_active.store(state != 0, Ordering::Relaxed);
+            return kResultOk;
+        }
         if self.multi_output().is_some()
             && media == MediaTypes_::kAudio as MediaType
             && direction == BusDirections_::kOutput as BusDirection
@@ -987,7 +1120,27 @@ impl IComponentTrait for NoteProcessor {
         kResultOk
     }
     unsafe fn setActive(&self, state: TBool) -> tresult {
-        self.active.store(state != 0, Ordering::Release);
+        if state == 0 {
+            self.active.store(false, Ordering::Release);
+            return self.close_tuning_queue();
+        }
+        if !self.active.load(Ordering::Acquire) && self.remove_tuning_on_note.load(Ordering::Relaxed) {
+            let exchange = self.exchange.borrow();
+            let Some(exchange) = exchange.as_ref() else {
+                return kNoInterface;
+            };
+            let processor = self.exchange_processor.load(Ordering::Relaxed);
+            let mut queue = InvalidDataExchangeQueueID;
+            let result = exchange.openQueue(processor, 1, 1, 1, TUNING_REMOVAL_CONTEXT, &mut queue);
+            if result != kResultOk {
+                return result;
+            }
+            if queue == InvalidDataExchangeQueueID {
+                return kInvalidArgument;
+            }
+            self.tuning_queue.store(queue, Ordering::Release);
+        }
+        self.active.store(true, Ordering::Release);
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
@@ -1059,6 +1212,7 @@ impl IComponentTrait for NoteProcessor {
         );
         self.main_only.store(config.main_only, Ordering::Relaxed);
         self.zero_audio_input.store(config.zero_audio_input, Ordering::Relaxed);
+        self.remove_tuning_on_note.store(config.remove_tuning_on_note, Ordering::Relaxed);
         if config.zero_audio_input {
             // The removed bus has no current activation. Reappearing inputs
             // require a new host activation rather than a fabricated ACK.
@@ -1166,7 +1320,8 @@ impl IAudioProcessorTrait for NoteProcessor {
                 && !output.is_null()
                 && slice::from_raw_parts(output, multi.outputs())
                     .iter()
-                    .all(|arr| *arr == multi.arrangement())
+                    .enumerate()
+                    .all(|(index, arr)| *arr == multi.output_arrangement(index))
             {
                 kResultTrue
             } else {
@@ -1196,11 +1351,15 @@ impl IAudioProcessorTrait for NoteProcessor {
         if let Some(multi) = self.multi_output() {
             if out.is_null()
                 || index < 0
-                || index >= self.getBusCount(MediaTypes_::kAudio, direction)
+                || index >= self.getBusCount(MediaTypes_::kAudio as MediaType, direction)
             {
                 return kInvalidArgument;
             }
-            *out = multi.arrangement();
+            *out = if direction == BusDirections_::kOutput as BusDirection {
+                multi.output_arrangement(index as usize)
+            } else {
+                multi.arrangement()
+            };
             return kResultOk;
         }
         if out.is_null()
@@ -1402,10 +1561,11 @@ impl IAudioProcessorTrait for NoteProcessor {
         };
         let outputs = slice::from_raw_parts(output.__field0.channelBuffers32, channels);
         if let Some(multi) = multi {
-            for output in slice::from_raw_parts(data.outputs, multi.outputs()) {
-                if output.numChannels != channels as i32
+            for (index, output) in slice::from_raw_parts(data.outputs, multi.outputs()).iter().enumerate() {
+                let width = multi.output_channels(index);
+                if output.numChannels != width as i32
                     || output.__field0.channelBuffers32.is_null()
-                    || slice::from_raw_parts(output.__field0.channelBuffers32, channels)
+                    || slice::from_raw_parts(output.__field0.channelBuffers32, width)
                         .iter()
                         .any(|p| p.is_null())
                 {
@@ -1450,6 +1610,42 @@ impl IAudioProcessorTrait for NoteProcessor {
                 }
                 last_offset = note.offset;
                 audit.events[first + index as usize] = note;
+                if self.event_echo {
+                    if !self.event_output_active.load(Ordering::Relaxed) {
+                        return kResultFalse;
+                    }
+                    let Some(output) = ComRef::from_raw(data.outputEvents) else {
+                        return kInvalidArgument;
+                    };
+                    let Some(id) = (-1000_i32).checked_sub(note.id) else {
+                        return kInvalidArgument;
+                    };
+                    event.busIndex = 0;
+                    match note.kind as Event_::EventTypes {
+                        Event_::EventTypes_::kNoteOnEvent => event.__field0.noteOn.noteId = id,
+                        Event_::EventTypes_::kNoteOffEvent => event.__field0.noteOff.noteId = id,
+                        Event_::EventTypes_::kPolyPressureEvent => event.__field0.polyPressure.noteId = id,
+                        _ => return kInvalidArgument,
+                    }
+                    if output.addEvent(&mut event) != kResultOk {
+                        return kResultFalse;
+                    }
+                    if self.channel_output && note.kind as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent {
+                        for (controlNumber, value, value2) in [(1, 64, 0), (128, 81, 0), (129, 9, 64), (130, 41, 0), (131, note.pitch as i8, 91)] {
+                            let mut legacy: Event = std::mem::zeroed();
+                            legacy.busIndex = event.busIndex;
+                            legacy.sampleOffset = event.sampleOffset;
+                            legacy.ppqPosition = event.ppqPosition;
+                            legacy.r#type = Event_::EventTypes_::kLegacyMIDICCOutEvent as u16;
+                            legacy.__field0.midiCCOut = LegacyMIDICCOutEvent {
+                                controlNumber, channel: note.channel as i8, value, value2,
+                            };
+                            if output.addEvent(&mut legacy) != kResultOk {
+                                return kResultFalse;
+                            }
+                        }
+                    }
+                }
             }
             count as usize
         } else {
@@ -1492,16 +1688,18 @@ impl IAudioProcessorTrait for NoteProcessor {
                 for (index, bus) in buses.iter().enumerate() {
                     let factor =
                         f32::from_bits(((127 - index as u32) << 23) | ((index as u32 & 1) << 31));
-                    let pointers = slice::from_raw_parts(bus.__field0.channelBuffers32, channels);
-                    for channel in 0..channels {
+                    let width = multi.output_channels(index);
+                    let pointers = slice::from_raw_parts(bus.__field0.channelBuffers32, width);
+                    for channel in 0..width {
                         let value = delayed[channel] * factor;
                         *pointers[channel].add(frame) = if value == 0.0 { 0.0 } else { value };
                     }
                 }
             }
             if multi.nan_call == (call_index + 1) as u32 {
-                let bus = &buses[multi.outputs() - 1];
-                *(*bus.__field0.channelBuffers32.add(channels - 1))
+                let index = multi.outputs() - 1;
+                let bus = &buses[index];
+                *(*bus.__field0.channelBuffers32.add(multi.output_channels(index) - 1))
                     .add(data.numSamples as usize - 1) = f32::NAN;
             }
             audit.calls[call_index].result = kResultOk;
@@ -1533,6 +1731,16 @@ impl IAudioProcessorTrait for NoteProcessor {
             *outputs[0].add(frame as usize) = value;
             *outputs[1].add(frame as usize) = if value == 0.0 { 0.0 } else { -value * 0.5 };
         }
+        if self.remove_tuning_on_note.load(Ordering::Relaxed)
+            && audit.events[first..first + count]
+                .iter()
+                .any(|note| note.kind as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent)
+        {
+            let result = self.send_tuning_removal();
+            if result != kResultOk {
+                return result;
+            }
+        }
         audit.calls[call_index].result = kResultOk;
         kResultOk
     }
@@ -1545,11 +1753,14 @@ impl IProcessContextRequirementsTrait for NoteProcessor {
 
 struct NoteController {
     config: Cell<Config>,
+    // Controller-only state enables this alternate declaration test.
+    tuning_enabled: Cell<Option<bool>>,
+    tuning_queue_open: Cell<bool>,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
     main_thread: Cell<Option<ThreadId>>,
 }
 impl Class for NoteController {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, INoteExpressionController, IDataExchangeReceiver);
 }
 impl IPluginBaseTrait for NoteController {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
@@ -1572,18 +1783,28 @@ impl IEditControllerTrait for NoteController {
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
+        let Some(input) = ComRef::from_raw(stream) else {
+            return kInvalidArgument;
+        };
+        let mut bytes = [0_u8; 12];
+        let mut read = 0;
+        if input.read(bytes.as_mut_ptr().cast(), 12, &mut read) != kResultOk || read != 12 {
+            return kInvalidArgument;
+        }
+        if &bytes[..8] == TUNING_STATE_MAGIC {
+            let enabled = match u32::from_le_bytes(bytes[8..].try_into().unwrap()) {
+                0 => false,
+                1 => true,
+                _ => return kInvalidArgument,
+            };
+            self.tuning_enabled.set(Some(enabled));
+            return kResultOk;
+        }
         if self.config.get().service_action.is_some() {
             if self.main_thread.get() != Some(thread::current().id()) {
                 return kInvalidArgument;
             }
-            let Some(stream) = ComRef::from_raw(stream) else {
-                return kInvalidArgument;
-            };
-            let mut bytes = [0_u8; 12];
-            let mut read = 0;
-            if stream.read(bytes.as_mut_ptr().cast(), 12, &mut read) != kResultOk
-                || read != 12
-                || &bytes[..4] != b"MNC3"
+            if &bytes[..4] != b"MNC3"
                 || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) != 3
             {
                 return kInvalidArgument;
@@ -1602,6 +1823,9 @@ impl IEditControllerTrait for NoteController {
                 _ => return kInvalidArgument,
             }
         }
+        if input.seek(0, IBStream_::IStreamSeekMode_::kIBSeekSet as i32, ptr::null_mut()) != kResultOk {
+            return kInvalidArgument;
+        }
         let Some(config) = read_config(stream) else {
             return kInvalidArgument;
         };
@@ -1609,6 +1833,12 @@ impl IEditControllerTrait for NoteController {
         kResultOk
     }
     unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
+        if let Some(enabled) = self.tuning_enabled.get() {
+            let mut bytes = [0_u8; 12];
+            bytes[..8].copy_from_slice(TUNING_STATE_MAGIC);
+            bytes[8..].copy_from_slice(&u32::from(enabled).to_le_bytes());
+            return write_bytes(stream, &bytes);
+        }
         if self.config.get().service_action.is_some() {
             // MNC3 has no component Event-default field and no rearming command.
             return write_bytes(stream, b"MNC3\x03\0\0\0\0\0\0\0");
@@ -1617,10 +1847,18 @@ impl IEditControllerTrait for NoteController {
         write_bytes(stream, &bytes[..len])
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        0
+        i32::from(self.tuning_enabled.get().is_some())
     }
-    unsafe fn getParameterInfo(&self, _index: i32, _info: *mut ParameterInfo) -> tresult {
-        kInvalidArgument
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        if index != 0 || info.is_null() || self.tuning_enabled.get().is_none() {
+            return kInvalidArgument;
+        }
+        *info = std::mem::zeroed();
+        (*info).id = TUNING_PARAMETER;
+        (*info).stepCount = 1;
+        (*info).flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+        copy_wstring("Tuning declaration", &mut (*info).title);
+        kResultOk
     }
     unsafe fn getParamStringByValue(
         &self,
@@ -1644,11 +1882,25 @@ impl IEditControllerTrait for NoteController {
     unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
         value
     }
-    unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
-        0.0
+    unsafe fn getParamNormalized(&self, id: ParamID) -> ParamValue {
+        f64::from(u8::from(id == TUNING_PARAMETER && self.tuning_enabled.get() == Some(true)))
     }
-    unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
-        kInvalidArgument
+    unsafe fn setParamNormalized(&self, id: ParamID, value: ParamValue) -> tresult {
+        let Some(previous) = self.tuning_enabled.get() else {
+            return kInvalidArgument;
+        };
+        if id != TUNING_PARAMETER || !matches!(value, 0.0 | 1.0) {
+            return kInvalidArgument;
+        }
+        let enabled = value == 1.0;
+        if previous == enabled {
+            return kResultOk;
+        }
+        let Some(handler) = self.handler.borrow().clone() else {
+            return kResultFalse;
+        };
+        self.tuning_enabled.set(Some(enabled));
+        handler.restartComponent(RestartFlags_::kNoteExpressionChanged)
     }
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
         *self.handler.borrow_mut() = ComRef::from_raw(handler).map(|handler| handler.to_com_ptr());
@@ -1656,6 +1908,81 @@ impl IEditControllerTrait for NoteController {
     }
     unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
         ptr::null_mut()
+    }
+}
+
+impl IDataExchangeReceiverTrait for NoteController {
+    unsafe fn queueOpened(&self, context: u32, size: u32, background: *mut TBool) {
+        if context == TUNING_REMOVAL_CONTEXT
+            && size == 1
+            && self.main_thread.get() == Some(thread::current().id())
+            && !background.is_null()
+        {
+            *background = 0;
+            self.tuning_queue_open.set(true);
+        }
+    }
+
+    unsafe fn queueClosed(&self, context: u32) {
+        if context == TUNING_REMOVAL_CONTEXT
+            && self.main_thread.get() == Some(thread::current().id())
+        {
+            self.tuning_queue_open.set(false);
+        }
+    }
+
+    unsafe fn onDataExchangeBlocksReceived(
+        &self, context: u32, count: u32, blocks: *mut DataExchangeBlock, background: TBool,
+    ) {
+        if context != TUNING_REMOVAL_CONTEXT
+            || count != 1
+            || blocks.is_null()
+            || background != 0
+            || self.main_thread.get() != Some(thread::current().id())
+            || !self.tuning_queue_open.get()
+        {
+            return;
+        }
+        let block = &*blocks;
+        if block.blockID != InvalidDataExchangeBlockID
+            && block.size == 1
+            && !block.data.is_null()
+            && block.data.cast::<u8>().read() == 1
+        {
+            let _ = self.setParamNormalized(TUNING_PARAMETER, 0.0);
+        }
+    }
+}
+
+impl INoteExpressionControllerTrait for NoteController {
+    unsafe fn getNoteExpressionCount(&self, bus: i32, channel: i16) -> i32 {
+        i32::from(bus == 0 && channel == 0 && self.tuning_enabled.get() == Some(true))
+    }
+
+    unsafe fn getNoteExpressionInfo(
+        &self, bus: i32, channel: i16, index: i32, info: *mut NoteExpressionTypeInfo,
+    ) -> tresult {
+        if index != 0 || info.is_null() || self.getNoteExpressionCount(bus, channel) == 0 {
+            return kInvalidArgument;
+        }
+        *info = std::mem::zeroed();
+        (*info).typeId = NoteExpressionTypeIDs_::kTuningTypeID as u32;
+        (*info).valueDesc.defaultValue = 0.5;
+        (*info).valueDesc.maximum = 1.0;
+        copy_wstring("Tuning", &mut (*info).title);
+        kResultOk
+    }
+
+    unsafe fn getNoteExpressionStringByValue(
+        &self, _: i32, _: i16, _: NoteExpressionTypeID, _: NoteExpressionValue, _: *mut String128,
+    ) -> tresult {
+        kNotImplemented
+    }
+
+    unsafe fn getNoteExpressionValueByString(
+        &self, _: i32, _: i16, _: NoteExpressionTypeID, _: *const TChar, _: *mut NoteExpressionValue,
+    ) -> tresult {
+        kNotImplemented
     }
 }
 

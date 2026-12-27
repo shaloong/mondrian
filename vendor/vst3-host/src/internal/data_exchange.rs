@@ -1357,8 +1357,7 @@ mod data_exchange_storage_contracts {
         sink.push(block(21, first));
         sink.push(block(22, second));
         assert_eq!((sink.len, sink.bytes), (2, MAX_SNAPSHOT_BYTES));
-        let mut incoming = Vec::with_capacity(1);
-        incoming.push(3);
+        let incoming = vec![3];
         let incoming_capacity = incoming.capacity();
         sink.push(block(23, incoming));
         assert_eq!(

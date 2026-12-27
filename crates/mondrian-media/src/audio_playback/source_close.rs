@@ -12,6 +12,15 @@ pub struct AudioPcmSourceCloseTicket {
     claim: AudioOwnerInstallationClaim,
 }
 
+/// Read-only Source result from the actual serial renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPcmSourceCloseVerification {
+    /// The exact native author source is closed at this observation.
+    Closed,
+    /// The original source still needs its ordinary author callback drain.
+    PendingCallbacks,
+}
+
 /// Read-only status of the exact pending close admission.
 #[derive(Debug)]
 pub enum AudioPcmSourceCloseStatus<'a> {
@@ -19,6 +28,9 @@ pub enum AudioPcmSourceCloseStatus<'a> {
     Pending,
     /// The actual query succeeded. Scheduling stays gated until finish/cancel.
     Closed,
+    /// The exact query found callbacks. Only cancelling this ticket permits
+    /// their ordinary delivery. This result gives no retirement permission.
+    PendingCallbacks,
     /// Preserve the original error and actual Source; no native suffix was drained.
     Refused(&'a mondrian_core::MondrianError),
 }
@@ -26,7 +38,7 @@ pub enum AudioPcmSourceCloseStatus<'a> {
 pub(super) struct SourceCloseAdmission {
     ticket: AudioPcmSourceCloseTicket,
     pub(super) cancellation: ExecutionCancellationToken,
-    result: Option<mondrian_core::Result<()>>,
+    result: Option<mondrian_core::Result<AudioPcmSourceCloseVerification>>,
 }
 
 pub(super) fn refusal(reason: impl Into<String>) -> mondrian_core::MondrianError {
@@ -40,7 +52,7 @@ pub(super) fn execute(
     renderer: &Arc<dyn AudioPcmRenderer>,
     ticket: &AudioPcmSourceCloseTicket,
     cancellation: &ExecutionCancellationToken,
-) -> mondrian_core::Result<()> {
+) -> mondrian_core::Result<AudioPcmSourceCloseVerification> {
     let validate = || {
         if cancellation.is_canceled() {
             return Err(refusal("source-close admission was cancelled"));
@@ -52,8 +64,9 @@ pub(super) fn execute(
         verifier.validate(&ticket.claim).map_err(|error| refusal(error.to_string()))
     };
     validate()?;
-    renderer.validate_native_author_source_closed(cancellation)?;
-    validate()
+    let observed = renderer.validate_native_author_source_closed(cancellation)?;
+    validate()?;
+    Ok(observed)
 }
 
 impl AudioPlayback {
@@ -118,10 +131,7 @@ impl AudioPlayback {
                 .source_close_admission
                 .as_ref()
                 .is_none_or(|pending| pending.cancellation.is_canceled())
-            || self
-                .renderer
-                .as_ref()
-                .is_none_or(|renderer| renderer.materialization_id != ticket.renderer_id)
+            || !self.matches_close_renderer(ticket)
         {
             return Err(AudioPlaybackError::SourceCloseSuperseded);
         }
@@ -134,6 +144,27 @@ impl AudioPlayback {
             return Err(AudioPlaybackError::SourceCloseSuperseded);
         }
         Ok(())
+    }
+
+    fn matches_close_renderer(&self, ticket: &AudioPcmSourceCloseTicket) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.materialization_id == ticket.renderer_id)
+    }
+
+    /// Observe the existing serial diagnostic/author poll slot after cancelling
+    /// a pending-callback close admission. The author transaction can advance
+    /// the installation claim within the same renderer materialization. This
+    /// observation grants no close permission; the next proof checks its own claim.
+    pub fn source_close_author_poll_in_flight(
+        &self,
+        ticket: &AudioPcmSourceCloseTicket,
+    ) -> Result<bool, AudioPlaybackError> {
+        self.ensure_source_close_idle()?;
+        if !self.matches_close_renderer(ticket) {
+            return Err(AudioPlaybackError::SourceCloseSuperseded);
+        }
+        Ok(self.native_diagnostic_in_flight == Some((self.generation, ticket.renderer_id)))
     }
 
     /// Queue one source-closed query for the exact actual installed Source.
@@ -196,7 +227,12 @@ impl AudioPlayback {
         self.validate_source_close_ticket(ticket)?;
         match self.source_close_admission.as_ref().and_then(|pending| pending.result.as_ref()) {
             None => Ok(AudioPcmSourceCloseStatus::Pending),
-            Some(Ok(())) => Ok(AudioPcmSourceCloseStatus::Closed),
+            Some(Ok(AudioPcmSourceCloseVerification::Closed)) => {
+                Ok(AudioPcmSourceCloseStatus::Closed)
+            }
+            Some(Ok(AudioPcmSourceCloseVerification::PendingCallbacks)) => {
+                Ok(AudioPcmSourceCloseStatus::PendingCallbacks)
+            }
             Some(Err(error)) => Ok(AudioPcmSourceCloseStatus::Refused(error)),
         }
     }
@@ -214,7 +250,7 @@ impl AudioPlayback {
         self.ensure_render_execution_available()?;
         if !matches!(
             self.source_close_admission.as_ref().and_then(|pending| pending.result.as_ref()),
-            Some(Ok(()))
+            Some(Ok(AudioPcmSourceCloseVerification::Closed))
         ) {
             return Err(AudioPlaybackError::SourceCloseNotClosed);
         }
@@ -256,7 +292,10 @@ impl AudioPlayback {
         Ok(())
     }
 
-    pub(super) fn retire_source_close_result(&self, result: mondrian_core::Result<()>) {
+    pub(super) fn retire_source_close_result(
+        &self,
+        result: mondrian_core::Result<AudioPcmSourceCloseVerification>,
+    ) {
         if let Err(error) = result {
             enqueue_retired_render_owners(
                 &self.render_retirement_queue,
@@ -285,7 +324,7 @@ impl AudioPlayback {
         generation: u64,
         renderer_id: mondrian_core::AudioPcmRendererMaterializationId,
         installation_generation: Option<std::num::NonZeroU64>,
-        result: mondrian_core::Result<()>,
+        result: mondrian_core::Result<AudioPcmSourceCloseVerification>,
     ) {
         let expected = self.source_close_admission.as_ref().map(|pending| pending.ticket.clone());
         if let Some(ticket) = expected

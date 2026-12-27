@@ -141,9 +141,9 @@ where
     // Validate the entire closure before any child DSP. An omitted producer
     // binding must never turn a stripped temporal graph into a silent bypass.
     for node in closure.nodes() {
-        if node.evaluation().has_unbound_temporal_media() {
+        if node.evaluation().has_unbound_temporal_sources() {
             return Err(PreparedVisualExecutionError::Structure(
-                PreparedVisualExecutionStructureError::UnboundTemporalMedia { node: node.id() },
+                PreparedVisualExecutionStructureError::UnboundTemporalSource { node: node.id() },
             ));
         }
         if let Some((key, _)) = node
@@ -372,9 +372,9 @@ pub enum PreparedVisualExecutionStructureError {
         /// Unresolved graph input slot.
         slot: u32,
     },
-    /// A file-backed temporal input has no producer-selected pixel domain.
-    UnboundTemporalMedia {
-        /// Node whose Media input preparation is incomplete.
+    /// A temporal input has no producer-selected pixel domain.
+    UnboundTemporalSource {
+        /// Node whose source image preparation is incomplete.
         node: PreparedVisualFrameNodeId,
     },
     /// A valid prepared closure must contain one root.
@@ -440,10 +440,10 @@ impl fmt::Display for PreparedVisualExecutionStructureError {
                 "node {} auxiliary visual source slot {slot} has not been projected",
                 node.index(),
             ),
-            Self::UnboundTemporalMedia { node } => {
+            Self::UnboundTemporalSource { node } => {
                 write!(
                     formatter,
-                    "node {node:?} has unbound temporal Media image domains"
+                    "node {node:?} has unbound temporal source image domains"
                 )
             }
             Self::EmptyClosure => write!(formatter, "prepared visual execution closure is empty"),

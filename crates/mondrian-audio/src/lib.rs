@@ -30,6 +30,7 @@ mod native_runtime_owner;
 mod native_worker_lane_resources;
 mod plan;
 mod processor;
+mod processor_events;
 mod processor_host;
 mod processor_inspection;
 mod processor_isolation;
@@ -72,6 +73,7 @@ pub use native_host_buffers::{
 pub use native_runtime_owner::*;
 pub use plan::*;
 pub use processor::*;
+pub use processor_events::*;
 pub use processor_inspection::*;
 pub use processor_isolation::*;
 pub use processor_notes::*;
@@ -137,3 +139,22 @@ pub use runtime::native_reprepare::{
     NativeAudioReprepare, NativeAudioReprepareError, NativeAudioReprepareInstallReceipt,
     NativeAudioRepreparePlanFacts, NativeAudioReprepareRetirement,
 };
+
+/// Dispatch one private CLAP/VST3 worker command used by the Product and its
+/// standalone audio executable. Other applications may handle unknown modes.
+pub fn dispatch_native_audio_worker(
+    mode: &std::ffi::OsStr,
+) -> Option<Result<(), AudioProcessorHostError>> {
+    let result = match mode.to_str()? {
+        CLAP_DISCOVERY_WORKER_ARGUMENT => run_clap_discovery_worker(),
+        VST3_DISCOVERY_WORKER_ARGUMENT => run_vst3_discovery_worker(),
+        ISOLATED_AUDIO_PROCESSOR_WORKER_ARGUMENT => {
+            run_isolated_audio_processor_worker(&ClapAudioProcessorWorkerFactory)
+        }
+        VST3_AUDIO_WORKER_ARGUMENT => {
+            run_isolated_audio_processor_worker(&Vst3AudioProcessorWorkerFactory)
+        }
+        _ => return None,
+    };
+    Some(result)
+}

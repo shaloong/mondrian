@@ -379,6 +379,7 @@ impl PreparedCommercialEnduranceMachinePlan {
     {
         self.ancillary.program()
     }
+    #[cfg(feature = "validation")]
     pub(crate) fn ancillary_program_missing(&self) -> bool {
         self.ancillary.missing()
     }

@@ -5,7 +5,7 @@
 - Prefer small modules with explicit ownership.
 - Use structured data and typed IDs.
 - Avoid hidden cross-layer calls.
-- No `unwrap()` in production code unless the invariant is truly impossible and documented.
+- No `unwrap()` in production code.
 - Public API items need doc comments.
 
 ## Rust

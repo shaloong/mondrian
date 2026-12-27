@@ -254,19 +254,39 @@ impl GrainSampleBoxes {
         region: crate::EffectPixelRoi,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
+        self.apply_region(
+            pixels,
+            [i64::from(region.x()), i64::from(region.y())],
+            region.width() as usize,
+            checkpoint,
+        )
+    }
+
+    /// Apply on a tightly packed raster whose top-left pixel sits at `origin`.
+    pub(crate) fn apply_region<E>(
+        &self,
+        pixels: &mut [[f32; 4]],
+        origin: [i64; 2],
+        width: usize,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         let opacity = self.color[3];
-        if opacity == 0.0 || self.windows.is_empty() || region.width() == 0 {
+        if opacity == 0.0 || self.windows.is_empty() || width == 0 {
             return checkpoint();
         }
-        for (dy, row) in pixels.chunks_mut(region.width() as usize).enumerate() {
+        for (dy, row) in pixels.chunks_mut(width).enumerate() {
             checkpoint()?;
-            let y = region.y() + dy as u32;
+            let y = origin[1] + dy as i64;
             for (dx, pixel) in row.iter_mut().enumerate() {
-                let x = region.x() + dx as u32;
+                let x = origin[0] + dx as i64;
                 let on_border = self.windows.iter().any(|window| {
                     let [left, top] = window.origin;
                     let right = left + window.size[0];
                     let bottom = top + window.size[1];
+                    let left = i64::from(left);
+                    let top = i64::from(top);
+                    let right = i64::from(right);
+                    let bottom = i64::from(bottom);
                     (left..right).contains(&x)
                         && (top..bottom).contains(&y)
                         && (x == left || x == right - 1 || y == top || y == bottom - 1)

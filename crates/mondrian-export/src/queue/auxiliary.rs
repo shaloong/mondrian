@@ -126,6 +126,8 @@ pub(super) fn prepare_gpu_rasters(
                         let decoded = decode_export_picture(
                             cache_key, request, cache, context.stage_diagnostics.as_deref_mut(),
                             context.visual_session, context.cancellation, ExportDecodedSourceRoute::CpuWorking,
+                            None,
+                            false,
                         )?;
                         let frame = decoded.cpu_frame()?;
                         (GpuVisualAuxiliaryPicture::Cpu(Arc::new(frame.clone())), frame_domain(frame))
@@ -337,6 +339,8 @@ pub(super) fn prepare_rasters(
                         context.visual_session,
                         context.cancellation,
                         ExportDecodedSourceRoute::CpuWorking,
+                        None,
+                        false,
                     )?;
                     Some(decoded.cpu_frame()?)
                 }
@@ -538,7 +542,7 @@ fn plan_asset<'a>(
             field_order_override: None,
             unit: true,
         },
-        node.execution_resolution(),
+        Some(node.execution_resolution()),
         node.color_context(),
         None,
         ExportDecodedSourceRoute::CpuWorking,
@@ -718,6 +722,8 @@ pub(super) fn prepare_temporal_rasters(
                     context.visual_session,
                     context.cancellation,
                     ExportDecodedSourceRoute::CpuWorking,
+                    None,
+                    false,
                 )?;
                 let frame = decoded.cpu_frame()?;
                 if let Some(picture) = fixed_picture {
@@ -783,10 +789,10 @@ fn plan_fixed_grain_picture<'a>(
             field_order_override: media.field_order_override,
             unit: true,
         },
-        Resolution {
+        Some(Resolution {
             width: picture.extent.width(),
             height: picture.extent.height(),
-        },
+        }),
         color_context,
         None,
         ExportDecodedSourceRoute::CpuWorking,

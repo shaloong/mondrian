@@ -2,13 +2,117 @@
 //! Capture, preparation and one stopped same-child installation. Fresh Enter
 //! remains a separate operation; none of these receipts permits DSP.
 use super::*;
-use crate::processor_host::native_reprepare::ReprepareSelection;
+use crate::processor_host::native_reprepare::{RepreparePortMatch, ReprepareSelection};
+use crate::processor_host::PreparedProcessorFactoryBinding;
+use crate::schedule::{ReprepareOutputPortBound, RepreparePortBound};
 use crate::{NativeHostAllocationLedger, NativeHostAllocationOwner};
 use std::num::NonZeroU64;
 
-// Explicit first-capability host policy; longer native state is refused, never truncated.
-const CONFIGURATION_LIMIT: usize = 64 * 1024;
+// A retained restart must admit every state the author path can publish.
+// The same raw extent applies to both plugin formats and their control wire.
+const CONFIGURATION_LIMIT: usize = crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES;
 const CAPTURE_OWNER_SLOTS: usize = 3;
+
+fn match_native_reprepare_ports(
+    proposal: Option<&crate::NativeAudioPortProposal>,
+    render: AudioRenderContract,
+) -> impl Fn(&PreparedProcessorFactoryBinding, &PreparedProcessorFactoryBinding) -> Option<usize>
+       + Copy
+       + '_ {
+    move |before, after| {
+        let original = before.contract().session_scratch_bytes();
+        let bytes = match proposal {
+            Some(proposal)
+                if proposal.matches_reconfigured_inputs(after.auxiliary_inputs())
+                    && proposal.matches_reconfigured_outputs(
+                        before.auxiliary_outputs(),
+                        after.auxiliary_outputs(),
+                    ) =>
+            {
+                proposal.isolated_scratch_bytes(
+                    original,
+                    render,
+                    before.auxiliary_inputs(),
+                    before.auxiliary_outputs(),
+                )?
+            }
+            None if before.auxiliary_inputs() == after.auxiliary_inputs()
+                && before.auxiliary_outputs() == after.auxiliary_outputs() =>
+            {
+                original
+            }
+            _ => return None,
+        };
+        if before.note_inputs() == after.note_inputs() {
+            Some(bytes)
+        } else {
+            crate::processor_isolation::replace_note_input_isolated_scratch(
+                bytes,
+                before.note_inputs(),
+                after.note_inputs(),
+            )
+        }
+    }
+}
+
+fn native_reprepare_port_bound<'a>(
+    proposal: Option<&crate::NativeAudioPortProposal>,
+    notes: Option<&crate::AudioProcessorNoteInputContract>,
+    before: &PreparedProcessorFactoryBinding,
+    render: AudioRenderContract,
+    output_layouts: &'a mut [AudioChannelLayout],
+) -> Option<RepreparePortBound<'a>> {
+    let original = before.contract().session_scratch_bytes();
+    let mut processor_scratch_bytes = match proposal {
+        Some(proposal) => proposal.isolated_scratch_bytes(
+            original,
+            render,
+            before.auxiliary_inputs(),
+            before.auxiliary_outputs(),
+        )?,
+        None => original,
+    };
+    if let Some(notes) = notes {
+        processor_scratch_bytes = crate::processor_isolation::replace_note_input_isolated_scratch(
+            processor_scratch_bytes,
+            before.note_inputs(),
+            notes,
+        )?;
+    }
+    let Some(proposal) = proposal else {
+        return Some(RepreparePortBound {
+            processor_scratch_bytes,
+            auxiliary_input_buses: before.auxiliary_inputs().buses.len(),
+            auxiliary_input_channels: before
+                .auxiliary_inputs()
+                .buses
+                .iter()
+                .map(|port| port.channel_layout.channel_count())
+                .sum(),
+            outputs: None,
+        });
+    };
+    let inputs = proposal.auxiliary_inputs();
+    let outputs = if proposal.outputs().len() == 0 {
+        None
+    } else {
+        let observed = proposal.auxiliary_outputs();
+        let layouts = output_layouts.get_mut(..observed.len())?;
+        for (layout, port) in layouts.iter_mut().zip(observed) {
+            *layout = port.channel_layout;
+        }
+        Some(ReprepareOutputPortBound {
+            layouts,
+            metadata_bytes: proposal.output_metadata_bytes()?,
+        })
+    };
+    Some(RepreparePortBound {
+        processor_scratch_bytes,
+        auxiliary_input_buses: inputs.len(),
+        auxiliary_input_channels: inputs.map(|port| port.channel_layout.channel_count()).sum(),
+        outputs,
+    })
+}
 
 /// Exact retained capture facts, not an installation lease or DSP permission.
 /// Dropping this non-Clone value releases no Runtime candidate or native owner.
@@ -144,11 +248,22 @@ pub enum NativeAudioReprepareError {
     /// Adapter explicitly refused retained configuration capture.
     #[error("native restart configuration capability refused: {0:?}")]
     Capability(crate::NativeConfigurationRefusal),
-    /// Actual inactive inputs differ; retained proposal needs coordinated migration.
+    /// Actual inactive audio ports differ and need coordinated migration.
     #[error(
-        "native restart observed changed audio inputs; resource and mapping migration required"
+        "native restart observed changed audio ports; resource and mapping migration required"
     )]
-    AudioInputChangeRequired,
+    AudioPortChangeRequired,
+    /// The stopped CLAP Note census requires replacement execution admission.
+    #[error("native restart observed changed CLAP Note inputs; admission required")]
+    ClapNoteInputChangeRequired,
+    /// The current score still targets a CLAP input absent from the stopped census.
+    #[error("CLAP Note input {native_id} is still used by Note lane {lane}")]
+    ClapNoteInputRemoved {
+        /// Lane whose exact prepared stable binding would be lost.
+        lane: mondrian_core::AudioNoteLaneId,
+        /// Stable plug-in port ID, independent of its original ABI index.
+        native_id: u32,
+    },
     /// Another real native callback generation is pending.
     #[error("native restart cohort changed: {0:?}")]
     Cohort(Option<crate::NativeRequestCohort>),
@@ -160,12 +275,14 @@ pub enum NativeAudioReprepareError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapturePhase {
     Servicing,
-    InputConfigurationObserved,
-    InputBuffersStageAttempted,
-    InputBuffersStaged,
-    InputMappingStageAttempted,
-    InputMappingStaged,
-    InputCaptureAttempted,
+    PortConfigurationObserved,
+    NoteConfigurationObserved,
+    NoteBindingsStaged,
+    PortBuffersStageAttempted,
+    PortBuffersStaged,
+    PortMappingStageAttempted,
+    PortMappingStaged,
+    PortCaptureAttempted,
     Captured,
     Preparing,
     Prepared,
@@ -201,9 +318,12 @@ pub(super) struct NativeReprepareAttempt {
     serial: NonZeroU64,
     selection: ReprepareSelection,
     candidate: Option<crate::NativeConfigurationCandidate>,
-    input_proposal: Option<crate::ClapAudioInputProposal>,
-    input_buffer_receipt: Option<crate::ClapAudioInputBufferReceipt>,
-    input_mapping_receipt: Option<crate::ClapAudioInputMappingReceipt>,
+    port_proposal: Option<crate::NativeAudioPortProposal>,
+    note_input_proposal: Option<crate::NativeClapNoteInputProposal>,
+    note_input_contract: Option<crate::AudioProcessorNoteInputContract>,
+    note_stage_attempted: bool,
+    port_buffer_receipt: Option<crate::NativeAudioPortBufferReceipt>,
+    port_mapping_receipt: Option<crate::NativeAudioPortMappingReceipt>,
     phase: CapturePhase,
     // Reserved before foreign work. An unexpectedly larger actual owner raises
     // this held charge even on refusal; no handle Drop can release it.
@@ -303,7 +423,7 @@ fn check_capture_overlap(
     Ok((fixed, reserved, control))
 }
 
-fn check_input_buffer_overlap(
+fn check_port_buffer_overlap(
     current: AudioRuntimeResourceFootprint,
     grant: AudioRuntimeResourceGrant,
     bytes: usize,
@@ -417,16 +537,38 @@ impl AudioProgramRuntime {
             ));
         }
         match self.service_native_reprepare(ticket, cancellation) {
-            Err(NativeAudioReprepareError::AudioInputChangeRequired) => {
+            Err(NativeAudioReprepareError::AudioPortChangeRequired) => {
                 // One coordinated attempt under the original Root grant.
                 // Each stage records destructive work before its RPC; failure
                 // cannot implicitly retry or refund retained native/IO owners.
-                self.stage_native_reprepare_audio_input_buffers(ticket, cancellation)?;
-                self.stage_native_reprepare_audio_input_mapping(ticket, cancellation)?;
-                self.capture_native_reprepare_audio_inputs(ticket, cancellation)
+                self.service_changed_native_audio_ports(ticket, cancellation)
+            }
+            Err(NativeAudioReprepareError::ClapNoteInputChangeRequired) => {
+                self.stage_native_reprepare_clap_note_inputs(ticket, cancellation)?;
+                let attempt = self.native_reprepare.attempt.as_ref().unwrap();
+                if attempt.port_proposal.is_some() {
+                    self.service_changed_native_audio_ports(ticket, cancellation)
+                } else {
+                    if attempt.note_input_contract.as_ref().unwrap().limits
+                        != attempt.selection.note_limits
+                    {
+                        self.stage_native_reprepare_audio_port_mapping(ticket, cancellation)?;
+                    }
+                    self.capture_native_reprepare_clap_note_inputs(ticket, cancellation)
+                }
             }
             result => result,
         }
+    }
+
+    fn service_changed_native_audio_ports(
+        &mut self,
+        ticket: crate::AudioProcessorReprepareTicket,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<NativeAudioReprepare, NativeAudioReprepareError> {
+        self.stage_native_reprepare_audio_port_buffers(ticket, cancellation)?;
+        self.stage_native_reprepare_audio_port_mapping(ticket, cancellation)?;
+        self.capture_native_reprepare_audio_ports(ticket, cancellation)
     }
 
     /// Capture one exact retained CLAP or VST3 latency restart under the original root grant.
@@ -525,9 +667,12 @@ impl AudioProgramRuntime {
             serial,
             selection,
             candidate: None,
-            input_proposal: None,
-            input_buffer_receipt: None,
-            input_mapping_receipt: None,
+            port_proposal: None,
+            note_input_proposal: None,
+            note_input_contract: None,
+            note_stage_attempted: false,
+            port_buffer_receipt: None,
+            port_mapping_receipt: None,
             phase: CapturePhase::Servicing,
             held_fixed_bytes: reserved,
             control_grant,
@@ -551,7 +696,13 @@ impl AudioProgramRuntime {
         );
         let attempt = self.native_reprepare.attempt.as_mut().expect("same exclusive Runtime");
         match result {
-            Ok(crate::NativeConfigurationControlOutcome::ClapAudioInputsChanged(proposal)) => {
+            Ok(crate::NativeConfigurationControlOutcome::ClapNoteInputsChanged {
+                notes,
+                audio,
+            }) => {
+                return self.retain_clap_note_input_proposal(notes, audio, cancellation);
+            }
+            Ok(crate::NativeConfigurationControlOutcome::AudioPortsChanged(proposal)) => {
                 // Inline metadata lives in the attempt whose complete Box layout
                 // was charged before service. No new planes, mapping or Factory
                 // are admitted by this observation and no cohort is consumed.
@@ -559,10 +710,10 @@ impl AudioProgramRuntime {
                     || proposal.control_token != key
                 {
                     attempt.phase = CapturePhase::Failed;
-                    return Err(Error::Admission("native input proposal identity changed"));
+                    return Err(Error::Admission("native port proposal identity changed"));
                 }
-                attempt.input_proposal = Some(proposal);
-                attempt.phase = CapturePhase::InputConfigurationObserved;
+                attempt.port_proposal = Some(proposal);
+                attempt.phase = CapturePhase::PortConfigurationObserved;
                 if cancellation.is_canceled() {
                     return Err(Error::Cancelled);
                 }
@@ -571,7 +722,7 @@ impl AudioProgramRuntime {
                         "Source changed during native input observation",
                     ));
                 }
-                return Err(Error::AudioInputChangeRequired);
+                return Err(Error::AudioPortChangeRequired);
             }
             Ok(crate::NativeConfigurationControlOutcome::ReadyForInstall(candidate)) => {
                 attempt.candidate = Some(candidate);
@@ -647,7 +798,16 @@ impl AudioProgramRuntime {
             Some(actual_peak),
             local_peak.allocation_bytes().checked_add(remote)
         );
-        if candidate.serviced_cohort != attempt.selection.cohort
+        let port_metadata_matches = match (&attempt.port_proposal, &candidate.input_port_names) {
+            (Some(proposal), Some(names)) if proposal.is_clap() => names.matches(proposal),
+            (Some(proposal), None) => !proposal.is_clap(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !port_metadata_matches
+            || candidate.serviced_cohort != attempt.selection.cohort
+            || candidate.serviced_cohort.request.includes_vst3_note_expression_change()
+                != candidate.vst3_tuning_channels.is_some()
             || candidate.control_token != key
             || Some(candidate.format)
                 != crate::NativeConfigurationFormat::for_retained_restart(
@@ -671,55 +831,300 @@ impl AudioProgramRuntime {
         if self.native_author_installation_serial()? != serial {
             return Err(Error::Admission("Source changed during native capture"));
         }
+        let facts = crate::NativeConfigurationSeedTicket::from_candidate(candidate);
+        if let Some(masks) = facts.vst3_tuning_channels {
+            let schedule = &self.session.resource_plan().schedule;
+            let selected = attempt.selection.index;
+            let old = schedule.processors[selected].factory.note_inputs();
+            crate::processor_isolation::vst3_tuning::validate_port_masks(old, &masks)?;
+            for target in schedule
+                .notes
+                .targets()
+                .iter()
+                .filter(|target| target.processor_slot == selected)
+            {
+                let port = &old.ports[usize::from(target.port_index)];
+                if target.requires_tuning_channels & !masks[usize::from(port.native_index)] != 0 {
+                    return Err(Error::Admission(
+                        "VST3 tuning capability is still used by the score",
+                    ));
+                }
+            }
+            let bound = old.allocated_bytes()?;
+            let fixed =
+                check_port_buffer_overlap(self.resource_footprint, self.resource_grant, bound)?;
+            let mut replacement = old.clone();
+            if replacement.allocated_bytes()? > bound {
+                return Err(Error::Admission(
+                    "VST3 tuning contract exceeded its reservation",
+                ));
+            }
+            crate::processor_isolation::vst3_tuning::install_validated_port_masks(
+                &mut replacement,
+                &masks,
+            );
+            let attempt = self.native_reprepare.attempt.as_mut().unwrap();
+            attempt.held_fixed_bytes = add(attempt.held_fixed_bytes, bound)?;
+            attempt.note_input_contract = Some(replacement);
+            self.resource_footprint.fixed_resident_bytes = fixed;
+        }
         Ok(NativeAudioReprepare {
             key,
             root: self.session.native_owner_identity(),
-            facts: crate::NativeConfigurationSeedTicket::from_candidate(candidate),
+            facts,
             local_peak,
         })
     }
 
-    /// Inspect the bounded native input observation for this exact stopped
-    /// attempt. This supplies metadata only; it is not installation authority,
-    /// native state capture or permission to resume either buffer geometry.
-    pub fn native_reprepare_audio_input_proposal(
+    fn retain_clap_note_input_proposal(
+        &mut self,
+        proposal: crate::NativeClapNoteInputProposal,
+        audio: Option<crate::NativeAudioPortProposal>,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<NativeAudioReprepare, NativeAudioReprepareError> {
+        use NativeAudioReprepareError as Error;
+        let attempt = self.native_reprepare.attempt.as_mut().expect("same exclusive Runtime");
+        if proposal.observed_cohort != attempt.selection.cohort
+            || proposal.control_token != attempt.key
+            || audio.is_some_and(|audio| {
+                audio.observed_cohort != proposal.observed_cohort
+                    || audio.control_token != proposal.control_token
+            })
+            || attempt.port_proposal.is_some_and(|prior| Some(prior) != audio)
+        {
+            attempt.phase = CapturePhase::Failed;
+            return Err(Error::Admission("CLAP Note proposal identity changed"));
+        }
+        attempt.note_input_proposal = Some(proposal);
+        attempt.port_proposal = audio;
+        attempt.phase = CapturePhase::NoteConfigurationObserved;
+        let (serial, selected) = (attempt.serial, attempt.selection.index);
+        let previous_limits = attempt.selection.note_limits;
+        if cancellation.is_canceled() {
+            return Err(Error::Cancelled);
+        }
+        if self.native_author_installation_serial()? != serial {
+            return Err(Error::Admission(
+                "Source changed during CLAP Note observation",
+            ));
+        }
+        // Use the immutable score's resolved factory IDs. The stopped census
+        // is in ABI order, which need not match the old prepared slots.
+        let score = &self.session.resource_plan().schedule.notes;
+        let mut key_addressed = [false; crate::AUDIO_NOTE_INPUT_PORTS];
+        for target in score.targets().iter().filter(|target| target.processor_slot == selected) {
+            let port = proposal
+                .ports()
+                .find(|port| port.native_id == target.native_port_id)
+                .ok_or(Error::ClapNoteInputRemoved {
+                    lane: target.lane_id,
+                    native_id: target.native_port_id,
+                })?;
+            if target.requires_pressure && port.completion.uses_key_address() {
+                return Err(Error::Admission("CLAP Note input lost per-note pressure"));
+            }
+            if target.requires_tuning_channels != 0 && port.completion.uses_key_address() {
+                return Err(Error::Admission("CLAP Note input lost per-note tuning"));
+            }
+            if target.requires_parameter_modulation && port.completion.uses_key_address() {
+                return Err(Error::Admission(
+                    "CLAP Note input lost exact modulation addressing",
+                ));
+            }
+            key_addressed[usize::from(target.port_index)] =
+                port.completion.uses_key_address() && !target.completion.uses_key_address();
+        }
+        if key_addressed.contains(&true) {
+            score.validate_replacement_key_addresses(
+                |target| {
+                    target.processor_slot == selected
+                        && key_addressed[usize::from(target.port_index)]
+                },
+                |bytes| {
+                    check_port_buffer_overlap(self.resource_footprint, self.resource_grant, bytes)?;
+                    Ok::<_, Error>(())
+                },
+            )?;
+        }
+        let bytes = proposal.contract_storage_bound()?;
+        let fixed = check_port_buffer_overlap(self.resource_footprint, self.resource_grant, bytes)?;
+        let contract = proposal.realize_contract(previous_limits)?;
+        if cancellation.is_canceled() {
+            return Err(Error::Cancelled);
+        }
+        if self.native_author_installation_serial()? != serial {
+            return Err(Error::Admission(
+                "Source changed during CLAP Note admission",
+            ));
+        }
+        let attempt = self.native_reprepare.attempt.as_mut().expect("same exclusive Runtime");
+        attempt.held_fixed_bytes = add(attempt.held_fixed_bytes, bytes)?;
+        attempt.note_input_contract = Some(contract);
+        self.resource_footprint.fixed_resident_bytes = fixed;
+        Err(Error::ClapNoteInputChangeRequired)
+    }
+
+    /// Inspect the exact replacement contract prepared under the original
+    /// Runtime grant. A proposal refused by score or memory admission has no
+    /// replacement contract.
+    pub fn native_reprepare_clap_note_input_contract(
         &self,
         ticket: crate::AudioProcessorReprepareTicket,
-    ) -> Result<&crate::ClapAudioInputProposal, NativeAudioReprepareError> {
+    ) -> Result<&crate::AudioProcessorNoteInputContract, NativeAudioReprepareError> {
+        self.native_reprepare_clap_note_input_proposal(ticket)?;
+        self.native_reprepare
+            .attempt
+            .as_ref()
+            .unwrap()
+            .note_input_contract
+            .as_ref()
+            .ok_or(NativeAudioReprepareError::Admission(
+                "CLAP Note replacement contract was not admitted",
+            ))
+    }
+
+    /// Read the inactive Note census from the exact stopped attempt.
+    pub fn native_reprepare_clap_note_input_proposal(
+        &self,
+        ticket: crate::AudioProcessorReprepareTicket,
+    ) -> Result<&crate::NativeClapNoteInputProposal, NativeAudioReprepareError> {
         use NativeAudioReprepareError as Error;
         let attempt = self
             .native_reprepare
             .attempt
             .as_ref()
-            .ok_or(Error::Admission("no retained native input proposal"))?;
+            .ok_or(Error::Admission("no retained CLAP Note proposal"))?;
         if attempt.ticket != ticket
             || !matches!(
                 attempt.phase,
-                CapturePhase::InputConfigurationObserved
-                    | CapturePhase::InputBuffersStageAttempted
-                    | CapturePhase::InputBuffersStaged
-                    | CapturePhase::InputMappingStageAttempted
-                    | CapturePhase::InputMappingStaged
-                    | CapturePhase::InputCaptureAttempted
+                CapturePhase::NoteConfigurationObserved
+                    | CapturePhase::NoteBindingsStaged
+                    | CapturePhase::PortMappingStaged
+                    | CapturePhase::Captured
+            )
+            || self.native_author_installation_serial()? != attempt.serial
+        {
+            return Err(Error::Admission(
+                "CLAP Note proposal attempt or Source changed",
+            ));
+        }
+        attempt
+            .note_input_proposal
+            .as_ref()
+            .ok_or(Error::Admission("CLAP Note proposal unavailable"))
+    }
+
+    /// Stage the candidate on the same stopped CLAP Worker. The Source and
+    /// installed audio mapping remain held until the installation transaction.
+    pub fn stage_native_reprepare_clap_note_inputs(
+        &mut self,
+        ticket: crate::AudioProcessorReprepareTicket,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<usize, NativeAudioReprepareError> {
+        use NativeAudioReprepareError as Error;
+        if cancellation.is_canceled() {
+            return Err(Error::Cancelled);
+        }
+        self.native_reprepare_clap_note_input_contract(ticket)?;
+        let proposal = *self.native_reprepare_clap_note_input_proposal(ticket)?;
+        let attempt = self.native_reprepare.attempt.as_mut().expect("validated attempt");
+        if attempt.note_stage_attempted {
+            return Err(Error::Admission("CLAP Note stage already attempted"));
+        }
+        // The parent processor, the child IPC and the CLAP adapter each
+        // retain a candidate contract until the exact seed commit.
+        let limits = attempt.note_input_contract.as_ref().unwrap().limits;
+        let output_bytes = if limits.output_ends != attempt.selection.note_limits.output_ends {
+            crate::processor_isolation::clap_note_end_storage_bytes(limits.output_ends)
+                .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?
+        } else {
+            0
+        };
+        let grant = proposal
+            .contract_storage_bound()?
+            .checked_mul(3)
+            .and_then(|bytes| bytes.checked_add(output_bytes))
+            .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?;
+        let fixed = check_port_buffer_overlap(self.resource_footprint, self.resource_grant, grant)?;
+        attempt.held_fixed_bytes = add(attempt.held_fixed_bytes, grant)?;
+        attempt.note_stage_attempted = true;
+        self.resource_footprint.fixed_resident_bytes = fixed;
+        let actual = self
+            .session
+            .stage_reprepare_clap_note_inputs(&attempt.selection, proposal, grant)?
+            .map_err(Error::Capability)?;
+        attempt.phase = CapturePhase::NoteBindingsStaged;
+        let serial = attempt.serial;
+        if cancellation.is_canceled() {
+            return Err(Error::Cancelled);
+        }
+        if self.native_author_installation_serial()? != serial {
+            return Err(Error::Admission("Source changed during CLAP Note stage"));
+        }
+        Ok(actual)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repeat_stopped_note_service_for_test(
+        &mut self,
+        ticket: crate::AudioProcessorReprepareTicket,
+    ) -> Result<crate::NativeConfigurationControlOutcome, NativeAudioReprepareError> {
+        let token = self.native_reprepare_clap_note_input_proposal(ticket)?.control_token;
+        let next = NonZeroU64::new(token.get().checked_add(1).unwrap()).unwrap();
+        let attempt = self.native_reprepare.attempt.as_ref().unwrap();
+        assert!(attempt.port_buffer_receipt.is_none());
+        assert!(attempt.port_mapping_receipt.is_none());
+        self.session.service_native_reprepare(
+            &attempt.selection,
+            next,
+            CONFIGURATION_LIMIT,
+            CONFIGURATION_LIMIT,
+        )
+    }
+
+    /// Inspect the bounded native input observation for this exact stopped
+    /// attempt. This supplies metadata only; it is not installation authority,
+    /// native state capture or permission to resume either buffer geometry.
+    pub fn native_reprepare_audio_port_proposal(
+        &self,
+        ticket: crate::AudioProcessorReprepareTicket,
+    ) -> Result<&crate::NativeAudioPortProposal, NativeAudioReprepareError> {
+        use NativeAudioReprepareError as Error;
+        let attempt = self
+            .native_reprepare
+            .attempt
+            .as_ref()
+            .ok_or(Error::Admission("no retained native port proposal"))?;
+        if attempt.ticket != ticket
+            || !matches!(
+                attempt.phase,
+                CapturePhase::PortConfigurationObserved
+                    | CapturePhase::NoteConfigurationObserved
+                    | CapturePhase::NoteBindingsStaged
+                    | CapturePhase::PortBuffersStageAttempted
+                    | CapturePhase::PortBuffersStaged
+                    | CapturePhase::PortMappingStageAttempted
+                    | CapturePhase::PortMappingStaged
+                    | CapturePhase::PortCaptureAttempted
                     | CapturePhase::Captured
                     | CapturePhase::Failed
             )
             || self.native_author_installation_serial()? != attempt.serial
         {
             return Err(Error::Admission(
-                "native input proposal attempt or Source changed",
+                "native port proposal attempt or Source changed",
             ));
         }
         attempt
-            .input_proposal
+            .port_proposal
             .as_ref()
-            .ok_or(Error::Admission("native input proposal unavailable"))
+            .ok_or(Error::Admission("native port proposal unavailable"))
     }
 
-    /// Activate the same stopped instance after both input mappings exist and
+    /// Activate the same stopped instance after both transport mappings exist and
     /// capture actual state/latency/tail under the original capture reservation.
     /// This never installs a graph, retires old storage or enables either DSP view.
-    pub fn capture_native_reprepare_audio_inputs(
+    pub fn capture_native_reprepare_audio_ports(
         &mut self,
         ticket: crate::AudioProcessorReprepareTicket,
         cancellation: &ExecutionCancellationToken,
@@ -728,23 +1133,64 @@ impl AudioProgramRuntime {
         if cancellation.is_canceled() {
             return Err(Error::Cancelled);
         }
-        self.native_reprepare_audio_input_proposal(ticket)?;
+        self.native_reprepare_audio_port_proposal(ticket)?;
         let attempt = self.native_reprepare.attempt.as_ref().unwrap();
-        if attempt.phase != CapturePhase::InputMappingStaged
-            || attempt.input_mapping_receipt.is_none()
+        if attempt.phase != CapturePhase::PortMappingStaged
+            || attempt.port_mapping_receipt.is_none()
         {
             return Err(Error::Admission(
-                "changed native inputs are not mapped or capture already attempted",
+                "changed native ports are not mapped or capture already attempted",
             ));
         }
+        self.capture_staged_native_reprepare(cancellation)
+    }
+
+    /// Capture the original worker's state with the admitted Note proposal.
+    /// Such a candidate still requires matching plan and transport installation.
+    pub fn capture_native_reprepare_clap_note_inputs(
+        &mut self,
+        ticket: crate::AudioProcessorReprepareTicket,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<NativeAudioReprepare, NativeAudioReprepareError> {
+        use NativeAudioReprepareError as Error;
+        if cancellation.is_canceled() {
+            return Err(Error::Cancelled);
+        }
+        self.native_reprepare_clap_note_input_contract(ticket)?;
+        let attempt = self.native_reprepare.attempt.as_ref().expect("validated attempt");
+        let needs_mapping =
+            attempt.note_input_contract.as_ref().unwrap().limits != attempt.selection.note_limits;
+        let expected = if needs_mapping {
+            CapturePhase::PortMappingStaged
+        } else {
+            CapturePhase::NoteBindingsStaged
+        };
+        if attempt.phase != expected || attempt.port_proposal.is_some() {
+            return Err(Error::Admission(
+                "CLAP Note capture requires its staged transport",
+            ));
+        }
+        self.capture_staged_native_reprepare(cancellation)
+    }
+
+    fn capture_staged_native_reprepare(
+        &mut self,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<NativeAudioReprepare, NativeAudioReprepareError> {
+        use NativeAudioReprepareError as Error;
+        let attempt = self.native_reprepare.attempt.as_ref().expect("validated attempt");
         let values_bytes =
             std::alloc::Layout::array::<Option<f64>>(attempt.selection.constants.len())
                 .map_err(|_| AudioRuntimeBuildError::InvalidResourceReplacement)?
                 .size();
+        let format = crate::NativeConfigurationFormat::for_retained_restart(
+            attempt.selection.cohort.request,
+        )
+        .ok_or(Error::Admission("native port capture format changed"))?;
         let (_, reserved, control) = check_capture_overlap(
             attempt.before_capture,
             self.resource_grant,
-            crate::NativeConfigurationFormat::ClapState,
+            format,
             CONFIGURATION_LIMIT,
             values_bytes,
         )?;
@@ -756,7 +1202,7 @@ impl AudioProgramRuntime {
             .checked_sub(reserved)
             .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?;
         let attempt = self.native_reprepare.attempt.as_mut().unwrap();
-        attempt.phase = CapturePhase::InputCaptureAttempted;
+        attempt.phase = CapturePhase::PortCaptureAttempted;
         let result = self.session.service_native_reprepare(
             &attempt.selection,
             attempt.key,
@@ -777,7 +1223,13 @@ impl AudioProgramRuntime {
                 attempt.phase = CapturePhase::Refused;
                 return Err(Error::Cohort(cohort));
             }
-            Ok(crate::NativeConfigurationControlOutcome::ClapAudioInputsChanged(_)) => {
+            Ok(crate::NativeConfigurationControlOutcome::ClapNoteInputsChanged {
+                notes,
+                audio,
+            }) => {
+                return self.retain_clap_note_input_proposal(notes, audio, cancellation);
+            }
+            Ok(crate::NativeConfigurationControlOutcome::AudioPortsChanged(_)) => {
                 attempt.phase = CapturePhase::Failed;
                 return Err(Error::Admission(
                     "native input observation changed during capture",
@@ -793,51 +1245,91 @@ impl AudioProgramRuntime {
 
     /// Stage both transport mappings under the original Root grant. Their
     /// geometry stays private until later activation and graph installation.
-    pub fn stage_native_reprepare_audio_input_mapping(
+    pub fn stage_native_reprepare_audio_port_mapping(
         &mut self,
         ticket: crate::AudioProcessorReprepareTicket,
         cancellation: &ExecutionCancellationToken,
-    ) -> Result<crate::ClapAudioInputMappingReceipt, NativeAudioReprepareError> {
+    ) -> Result<crate::NativeAudioPortMappingReceipt, NativeAudioReprepareError> {
         use NativeAudioReprepareError as Error;
         if cancellation.is_canceled() {
             return Err(Error::Cancelled);
         }
-        self.native_reprepare_audio_input_proposal(ticket)?;
-        let attempt = self.native_reprepare.attempt.as_ref().unwrap();
-        if attempt.phase != CapturePhase::InputBuffersStaged {
-            return Err(Error::Admission(
-                "input mappings already attempted or native buffers unavailable",
-            ));
-        }
-        let buffers = attempt
-            .input_buffer_receipt
-            .ok_or(Error::Admission("native input receipt unavailable"))?;
-        let mut request = crate::ClapAudioInputMappingRequest {
-            buffers,
+        use crate::NativeAudioPortMappingBasis as Basis;
+        let attempt = self
+            .native_reprepare
+            .attempt
+            .as_ref()
+            .ok_or(Error::Admission("no retained native port attempt"))?;
+        let basis = match attempt.phase {
+            CapturePhase::PortBuffersStaged => {
+                self.native_reprepare_audio_port_proposal(ticket)?;
+                Basis::Pcm(
+                    attempt
+                        .port_buffer_receipt
+                        .ok_or(Error::Admission("native port buffer receipt unavailable"))?,
+                )
+            }
+            CapturePhase::NoteBindingsStaged if attempt.port_proposal.is_none() => {
+                let proposal = self.native_reprepare_clap_note_input_proposal(ticket)?;
+                let notes = self.native_reprepare_clap_note_input_contract(ticket)?;
+                if notes.limits == attempt.selection.note_limits {
+                    return Err(Error::Admission("CLAP Note transport already fits"));
+                }
+                let factory = &self.session.resource_plan().schedule.processors
+                    [attempt.selection.index]
+                    .factory;
+                Basis::Notes {
+                    cohort: proposal.observed_cohort,
+                    token: proposal.control_token,
+                    max_block_frames: self.session.contract().max_block_frames,
+                    auxiliary_input_channels: factory
+                        .auxiliary_inputs()
+                        .buses
+                        .iter()
+                        .map(|port| port.channel_layout.channel_count())
+                        .sum(),
+                }
+            }
+            _ => {
+                return Err(Error::Admission(
+                    "native mappings already attempted or candidate storage unavailable",
+                ))
+            }
+        };
+        let note_limits = attempt
+            .note_input_contract
+            .as_ref()
+            .map_or(attempt.selection.note_limits, |notes| notes.limits);
+        let mut request = crate::NativeAudioPortMappingRequest {
+            basis,
             channel_layout: self.session.contract().channel_layout,
             parameter_lane_count: attempt.selection.constants.len(),
-            auxiliary_output_count: attempt.selection.auxiliary_output_count,
+            parameter_event_capacity: attempt.selection.parameter_event_capacity.ok_or(
+                Error::Admission("native parameter-event capacity unavailable"),
+            )?,
+            note_event_capacity: note_limits.input_events,
+            note_end_capacity: note_limits.output_ends,
+            auxiliary_output_channels: attempt.selection.auxiliary_output_channels,
             mapping_grant_bytes: 0,
         };
-        let bytes = crate::processor_isolation::clap_audio_input_mapping_reservation(request)
+        let bytes = crate::processor_isolation::native_audio_port_mapping_reservation(request)
             .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?;
         request.mapping_grant_bytes = bytes;
-        let shared = crate::processor_isolation::clap_audio_input_mapping_shared_bytes(request)
+        let shared = crate::processor_isolation::native_audio_port_mapping_shared_bytes(request)
             .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?;
-        let fixed =
-            check_input_buffer_overlap(self.resource_footprint, self.resource_grant, bytes)?;
+        let fixed = check_port_buffer_overlap(self.resource_footprint, self.resource_grant, bytes)?;
         let attempt = self.native_reprepare.attempt.as_mut().unwrap();
         let held = add(attempt.held_fixed_bytes, bytes)?;
         attempt.held_fixed_bytes = held;
-        attempt.phase = CapturePhase::InputMappingStageAttempted;
+        attempt.phase = CapturePhase::PortMappingStageAttempted;
         self.resource_footprint.fixed_resident_bytes = fixed;
         let result = self
             .session
-            .stage_native_reprepare_audio_input_mapping(&attempt.selection, request);
+            .stage_native_reprepare_audio_port_mapping(&attempt.selection, request);
         let attempt = self.native_reprepare.attempt.as_mut().unwrap();
         let receipt = match result {
-            Ok(crate::ClapAudioInputMappingOutcome::Staged(receipt)) => {
-                attempt.input_mapping_receipt = Some(receipt);
+            Ok(crate::NativeAudioPortMappingOutcome::Staged(receipt)) => {
+                attempt.port_mapping_receipt = Some(receipt);
                 let actual = receipt.parent_owner_bytes.saturating_add(receipt.child_owner_bytes);
                 if actual > bytes {
                     let extra = actual - bytes;
@@ -857,10 +1349,10 @@ impl AudioProgramRuntime {
                         "input mapping receipt exceeded exact admission",
                     ));
                 }
-                attempt.phase = CapturePhase::InputMappingStaged;
+                attempt.phase = CapturePhase::PortMappingStaged;
                 receipt
             }
-            Ok(crate::ClapAudioInputMappingOutcome::Refused(refusal)) => {
+            Ok(crate::NativeAudioPortMappingOutcome::Refused(refusal)) => {
                 attempt.phase = CapturePhase::Failed;
                 return Err(Error::Capability(refusal));
             }
@@ -883,33 +1375,40 @@ impl AudioProgramRuntime {
 
     /// Non-RT resource staging on the original stopped child. This does not
     /// activate, map or install a configuration. Old-shape DSP stays blocked.
-    pub fn stage_native_reprepare_audio_input_buffers(
+    pub fn stage_native_reprepare_audio_port_buffers(
         &mut self,
         ticket: crate::AudioProcessorReprepareTicket,
         cancellation: &ExecutionCancellationToken,
-    ) -> Result<crate::ClapAudioInputBufferReceipt, NativeAudioReprepareError> {
+    ) -> Result<crate::NativeAudioPortBufferReceipt, NativeAudioReprepareError> {
         use NativeAudioReprepareError as Error;
         if cancellation.is_canceled() {
             return Err(Error::Cancelled);
         }
-        let proposal = *self.native_reprepare_audio_input_proposal(ticket)?;
-        if self.native_reprepare.attempt.as_ref().unwrap().phase
-            != CapturePhase::InputConfigurationObserved
-        {
-            return Err(Error::Admission(
-                "native inputs already staged or attempted",
-            ));
+        let proposal = *self.native_reprepare_audio_port_proposal(ticket)?;
+        if !matches!(
+            self.native_reprepare.attempt.as_ref().unwrap().phase,
+            CapturePhase::PortConfigurationObserved | CapturePhase::NoteBindingsStaged
+        ) {
+            return Err(Error::Admission("native ports already staged or attempted"));
         }
-        let bytes = crate::processor_isolation::clap_audio_input_buffer_reservation(
+        let selection = &self.native_reprepare.attempt.as_ref().unwrap().selection;
+        if let Err(error) = self.session.resource_plan().validate_native_reprepare_port_routes(
+            selection.index,
+            |key| proposal.retains_input_route(key),
+            |key| proposal.retains_output_route(key),
+        ) {
+            self.native_reprepare.attempt.as_mut().unwrap().phase = CapturePhase::Failed;
+            return Err(error.into());
+        }
+        let bytes = crate::processor_isolation::native_audio_port_buffer_reservation(
             &proposal,
             self.session.contract().max_block_frames,
         )
         .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?;
-        let fixed =
-            check_input_buffer_overlap(self.resource_footprint, self.resource_grant, bytes)?;
+        let fixed = check_port_buffer_overlap(self.resource_footprint, self.resource_grant, bytes)?;
         let attempt = self.native_reprepare.attempt.as_mut().unwrap();
         let held = add(attempt.held_fixed_bytes, bytes)?;
-        let request = crate::ClapAudioInputBufferRequest {
+        let request = crate::NativeAudioPortBufferRequest {
             proposal,
             max_block_frames: self.session.contract().max_block_frames,
             buffer_grant_bytes: bytes,
@@ -917,13 +1416,13 @@ impl AudioProgramRuntime {
         // The sole Root reserves the entire new owner overlap BEFORE native
         // allocation. Failed/unconfirmed work retains this fee until teardown.
         attempt.held_fixed_bytes = held;
-        attempt.phase = CapturePhase::InputBuffersStageAttempted;
+        attempt.phase = CapturePhase::PortBuffersStageAttempted;
         self.resource_footprint.fixed_resident_bytes = fixed;
-        let result = self.session.stage_native_reprepare_audio_inputs(&attempt.selection, request);
+        let result = self.session.stage_native_reprepare_audio_ports(&attempt.selection, request);
         let attempt = self.native_reprepare.attempt.as_mut().unwrap();
         let receipt = match result {
-            Ok(crate::ClapAudioInputBufferOutcome::Staged(receipt)) => {
-                attempt.input_buffer_receipt = Some(receipt);
+            Ok(crate::NativeAudioPortBufferOutcome::Staged(receipt)) => {
+                attempt.port_buffer_receipt = Some(receipt);
                 if receipt.allocated_bytes > bytes {
                     let extra = receipt.allocated_bytes - bytes;
                     attempt.held_fixed_bytes = attempt.held_fixed_bytes.saturating_add(extra);
@@ -937,13 +1436,13 @@ impl AudioProgramRuntime {
                 {
                     attempt.phase = CapturePhase::Failed;
                     return Err(Error::Admission(
-                        "native staged input receipt exceeded exact admission",
+                        "native staged port receipt exceeded exact admission",
                     ));
                 }
-                attempt.phase = CapturePhase::InputBuffersStaged;
+                attempt.phase = CapturePhase::PortBuffersStaged;
                 receipt
             }
-            Ok(crate::ClapAudioInputBufferOutcome::Refused(refusal)) => {
+            Ok(crate::NativeAudioPortBufferOutcome::Refused(refusal)) => {
                 attempt.phase = CapturePhase::Failed;
                 return Err(Error::Capability(refusal));
             }
@@ -958,7 +1457,7 @@ impl AudioProgramRuntime {
         }
         if self.native_author_installation_serial()? != serial {
             return Err(Error::Admission(
-                "Source changed while native inputs were staged",
+                "Source changed while native ports were staged",
             ));
         }
         Ok(receipt)
@@ -1007,18 +1506,31 @@ impl AudioProgramRuntime {
         let identity = crate::NativeConfigurationSeedTicket::from_candidate(candidate);
         let index = attempt.selection.index;
         let old_plan = self.session.shared_resource_plan();
-        let factory_bound = old_plan.schedule.processors[index]
-            .factory
+        let old_factory = &old_plan.schedule.processors[index].factory;
+        let factory_bound = old_factory
             .native_reprepare_factory_bound(
                 identity,
                 candidate.configuration.len(),
-                attempt.input_proposal.as_ref(),
+                attempt.port_proposal.as_ref(),
+                attempt.note_input_contract.as_ref(),
             )
             .ok_or(Error::Admission(
                 "execution-only restart Factory bound is unavailable",
             ))?;
+        let render = self.session.contract();
+        let mut output_layouts = [render.channel_layout; 32];
+        let ports = attempt.port_proposal.as_ref();
+        let notes = attempt.note_input_contract.as_ref();
+        let port_bound = if ports.is_some() || notes.is_some() {
+            Some(
+                native_reprepare_port_bound(ports, notes, old_factory, render, &mut output_layouts)
+                    .ok_or(AudioRuntimeBuildError::InvalidResourceReplacement)?,
+            )
+        } else {
+            None
+        };
         let session_bound = old_plan
-            .native_reprepare_session_bound(index, attempt.input_proposal.as_ref())
+            .native_reprepare_session_bound(index, port_bound, notes)
             .map_err(AudioRuntimeBuildError::from)?;
         // The existing lazy fee scope may allocate one AtomicUsize Arc payload;
         // include that known payload before calling the original fee helper.
@@ -1084,7 +1596,9 @@ impl AudioProgramRuntime {
                 .reprepare_factory(
                     identity,
                     configuration,
-                    attempt.input_proposal.as_ref(),
+                    attempt.port_proposal.as_ref(),
+                    attempt.candidate.as_ref().unwrap().input_port_names.as_ref(),
+                    attempt.note_input_contract.as_ref(),
                     &mut |bytes| factory_peak = factory_peak.max(bytes),
                 )
         };
@@ -1170,10 +1684,15 @@ impl AudioProgramRuntime {
                 "actual restart Session exceeded fixed reservation",
             ));
         }
+        let attempt = self.native_reprepare.attempt.as_ref().unwrap();
+        let check_ports = (attempt.port_proposal.is_some()
+            || attempt.note_input_contract.is_some())
+        .then(|| match_native_reprepare_ports(attempt.port_proposal.as_ref(), render));
         self.session.resource_plan().validate_native_reprepare_plan(
             plan,
             index,
-            self.native_reprepare.attempt.as_ref().unwrap().input_proposal.as_ref(),
+            check_ports.as_ref().map(|check| check as RepreparePortMatch<'_>),
+            attempt.note_input_contract.as_ref(),
         )?;
         // The real Plan is already retained. Refine the SAME enrolled fee to
         // its checked actual policy amount before a future replacement can use
@@ -1433,12 +1952,21 @@ impl AudioProgramRuntime {
                     return Err(Error::Seed(reason))
                 }
             }
+            let check_ports = (attempt.port_proposal.is_some()
+                || attempt.note_input_contract.is_some())
+            .then(|| {
+                match_native_reprepare_ports(
+                    attempt.port_proposal.as_ref(),
+                    self.session.contract(),
+                )
+            });
             let storage = attempt.prepared_session.as_mut().unwrap();
             storage.validate_reprepare_transfer(
                 &mut self.session,
                 &attempt.selection,
                 seed.observed_contract,
-                attempt.input_proposal.as_ref(),
+                check_ports.as_ref().map(|check| check as RepreparePortMatch<'_>),
+                attempt.note_input_contract.as_ref(),
                 cancellation,
             )?;
             if cancellation.is_canceled() {
@@ -1477,7 +2005,7 @@ impl AudioProgramRuntime {
                 .map_err(crate::AudioNativeOwnerError::from)?;
             // No RPC, allocation, fallible work or retired owner Drop from here
             // to commit. The actual Hosted records move once into empty storage.
-            storage.swap_retained(&mut self.session);
+            storage.swap_reprepared(&mut self.session);
             self.resource_footprint = footprint;
             attempt.plan_fee.as_mut().unwrap().retire(retirement);
             attempt.retired_verifier = self.native_installation.verifier.replace(next_verifier);
@@ -1618,7 +2146,7 @@ mod inline_admission_tests {
             AudioRuntimeResourceFootprint { fixed_resident_bytes: 100, ..Default::default() };
         let grant = AudioRuntimeResourceGrant::new(1, 199, 1000);
         assert!(matches!(
-            check_input_buffer_overlap(current, grant, 100),
+            check_port_buffer_overlap(current, grant, 100),
             Err(AudioRuntimeBuildError::ResourceOverlapGrantExceeded {
                 category: AudioRuntimeResourceCategory::FixedResidentBytes,
                 required: 200,
@@ -1626,11 +2154,11 @@ mod inline_admission_tests {
             })
         ));
         assert_eq!(
-            check_input_buffer_overlap(current, AudioRuntimeResourceGrant::new(1, 200, 1000), 100)
+            check_port_buffer_overlap(current, AudioRuntimeResourceGrant::new(1, 200, 1000), 100)
                 .unwrap(),
             200
         );
-        assert!(check_input_buffer_overlap(
+        assert!(check_port_buffer_overlap(
             current,
             AudioRuntimeResourceGrant::new(1, usize::MAX, usize::MAX),
             usize::MAX

@@ -449,7 +449,7 @@ where
 }
 
 pub(super) fn reduce_node<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
 ) -> Result<ResolvedPlates, PreviewTimelineAbort> {
     let mut resolved = HashMap::new();
@@ -509,7 +509,10 @@ pub(super) fn reduce_node<MediaFrame, TitleFrame>(
             fingerprint
                 .unwrap_or_else(|| frame.identity().semantic_fingerprint())
                 .hash(&mut identity);
-            frame.working_frame().map(|prepared| prepared.frame).map_err(error)
+            let mut prepared = frame
+                .working_frame_with_session(scratch.borrow_mut().color_execution_mut())
+                .map_err(error)?;
+            Ok::<_, PreviewTimelineAbort>(prepared.frame)
         };
         let entering = take_working(entering_frame)?;
         let raster = entering.rgba_f32();
@@ -704,6 +707,7 @@ impl Reference {
             scratch,
             facts: Vec::new(),
             control,
+            processor_client: None,
             processor_inputs,
             blocked,
             temporal_gpu_input_lease: None,

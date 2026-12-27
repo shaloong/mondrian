@@ -1,16 +1,18 @@
 //! Deadline-bound inspection of a user-selected VST3 binary.
 
-use super::protocol::{auxiliary_from_wire, auxiliary_to_wire, AuxiliaryBusWire};
+use super::protocol::{
+    auxiliary_from_wire, auxiliary_to_wire, outputs_from_wire, outputs_to_wire, AuxiliaryBusWire,
+};
 use super::vst3_worker::{
-    fingerprint, parameter_descriptors, prepare_audio_inputs, validate_main_audio_output_count,
-    visit_parameter_inventory, MAX_STATE_BYTES,
+    fingerprint, parameter_descriptors, prepare_audio_buses, validate_audio_output_contract,
+    visit_parameter_inventory, vst3_processing_buffer_bounds, PreparedAudioBuses, MAX_STATE_BYTES,
 };
 use super::{
     Vst3EventBusContractV1, Vst3MainAudioInput, Vst3ParameterDescriptor, Vst3PluginRegistration,
 };
 use crate::{
     AudioProcessingMode, AudioProcessorAuxiliaryInputContract, AudioProcessorExecutionContract,
-    AudioProcessorHostError, AudioProcessorInputName, AudioProcessorTail, AudioRenderContract,
+    AudioProcessorHostError, AudioProcessorPortName, AudioProcessorTail, AudioRenderContract,
 };
 use mondrian_core::AudioChannelLayout;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use vst3_host::discovery::get_detailed_plugin_info;
-use vst3_host::plugin::ProcessMode;
+use vst3_host::plugin::{Plugin, ProcessMode, RestartFlags};
 use vst3_host::Vst3Host;
 
 /// Hidden mode for VST3 class listing and render-contract probing.
@@ -32,7 +34,9 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_REQUEST_BYTES: u64 = 512 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
 const MAX_DESCRIPTORS: usize = 4096;
-const DISCOVERY_VERSION: u32 = 7;
+// v10 carries canonical author scalars. Only the loaded controller knows
+// the step counts needed to produce normalized native coordinates.
+const DISCOVERY_VERSION: u32 = 10;
 
 /// One audio-effect class exported by an installed VST3 library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,9 +69,11 @@ enum DiscoveryOperation {
         channel_layout: AudioChannelLayout,
         max_block_frames: usize,
         offline: bool,
-        #[serde(default, with = "super::vst3_state_json")]
+        #[serde(default, with = "super::native_state_json")]
         state: Option<Vec<u8>>,
         capture_default_state: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        static_author_values: Vec<(u32, f64)>,
     },
 }
 
@@ -78,28 +84,29 @@ enum DiscoveryOperation {
     reason = "cold-path bounded metadata stays inline below 1 KiB to avoid another heap owner; this enum never enters DSP"
 )]
 pub(super) enum DiscoveryResponse {
-    #[serde(rename = "list_v7")]
+    #[serde(rename = "list_v10")]
     List {
         schema_version: u32,
         descriptors: Vec<Vst3PluginDescriptor>,
     },
-    #[serde(rename = "probe_v7")]
+    #[serde(rename = "probe_v10")]
     Probe {
         schema_version: u32,
         main_audio_input: Vst3MainAudioInput,
-        audio_output_count: u8,
+        auxiliary_outputs: Vec<AuxiliaryBusWire>,
         main_audio_output_count: u8,
         event_bus_contract: Vst3EventBusContractV1,
+        tuning_channels: super::vst3_tuning::TuningChannels,
         class_id: String,
         vendor: Option<String>,
         latency_frames: u32,
         tail_frames: u32,
         parameters: Vec<Vst3ParameterDescriptor>,
         current_values: Vec<(u32, f64)>,
-        #[serde(default, with = "super::vst3_state_json")]
+        #[serde(default, with = "super::native_state_json")]
         captured_state: Option<Vec<u8>>,
         auxiliary_buses: Vec<AuxiliaryBusWire>,
-        input_names: Vec<AudioProcessorInputName>,
+        input_names: Vec<AudioProcessorPortName>,
     },
 }
 
@@ -108,8 +115,22 @@ pub fn scan_vst3_binary_descriptors(
     helper_executable: &Path,
     binary_path: &Path,
 ) -> Result<Vec<Vst3PluginDescriptor>, AudioProcessorHostError> {
+    scan_vst3_binary_descriptors_cancellable(helper_executable, binary_path, None)
+}
+
+pub(super) fn scan_vst3_binary_descriptors_cancellable(
+    helper_executable: &Path,
+    binary_path: &Path,
+    cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
+) -> Result<Vec<Vst3PluginDescriptor>, AudioProcessorHostError> {
     let (path, before) = canonical_binary(binary_path)?;
-    let response = request(helper_executable, &path, DiscoveryOperation::List {}, None)?;
+    let response = request(
+        helper_executable,
+        &path,
+        DiscoveryOperation::List {},
+        None,
+        cancellation,
+    )?;
     if fingerprint(&path)? != before {
         return Err(unavailable(
             "VST3 binary changed during descriptor discovery",
@@ -156,7 +177,7 @@ pub fn probe_vst3_plugin_registration(
 
 pub(super) struct Vst3Probe {
     pub(super) registration: Vst3PluginRegistration,
-    pub(super) input_names: Vec<AudioProcessorInputName>,
+    pub(super) input_names: Vec<AudioProcessorPortName>,
     pub(super) current_values: Vec<(u32, f64)>,
     pub(super) captured_state: Option<Vec<u8>>,
 }
@@ -176,6 +197,7 @@ pub(super) fn probe_vst3_plugin_registration_with_state(
         render,
         state,
         capture_default_state,
+        Vec::new(),
         None,
     )
 }
@@ -187,6 +209,7 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
     render: AudioRenderContract,
     state: Option<&[u8]>,
     capture_default_state: bool,
+    static_author_values: Vec<(u32, f64)>,
     native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
 ) -> Result<Vst3Probe, AudioProcessorHostError> {
     if class_id.len() != 32 || !class_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -195,6 +218,7 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
     if state.is_some_and(|state| state.len() > MAX_STATE_BYTES) {
         return Err(invalid("VST3 state exceeds the admitted limit"));
     }
+    let permit_capture = capture_default_state || !static_author_values.is_empty();
     let (path, before) = canonical_binary(binary_path)?;
     let response = request(
         helper_executable,
@@ -207,8 +231,10 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
             offline: render.processing_mode == AudioProcessingMode::Offline,
             state: state.map(ToOwned::to_owned),
             capture_default_state,
+            static_author_values,
         },
         native_child_settlement,
+        None,
     )?;
     if fingerprint(&path)? != before {
         return Err(unavailable("VST3 binary changed during contract probing"));
@@ -224,8 +250,9 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
         auxiliary_buses,
         input_names,
         event_bus_contract,
+        tuning_channels,
         main_audio_input,
-        audio_output_count,
+        auxiliary_outputs,
         main_audio_output_count,
         ..
     } = response
@@ -235,7 +262,7 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
     if actual_id != class_id
         || captured_state
             .as_ref()
-            .is_some_and(|state| state.len() > MAX_STATE_BYTES || !capture_default_state)
+            .is_some_and(|state| state.len() > MAX_STATE_BYTES || !permit_capture)
         || current_values.len() != parameters.len()
         || current_values.iter().zip(&parameters).any(|((id, value), parameter)| {
             *id != parameter.id || !value.is_finite() || !(0.0..=1.0).contains(value)
@@ -258,8 +285,7 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
         render.processing_mode == AudioProcessingMode::Offline,
         0,
     )?;
-    let auxiliary_inputs =
-        decode_probe_inputs(auxiliary_buses, &input_names, render.channel_layout)?;
+    let auxiliary_inputs = decode_probe_inputs(auxiliary_buses, &input_names)?;
     main_audio_input.validate_auxiliary(&auxiliary_inputs)?;
     let registration = Vst3PluginRegistration {
         class_id: actual_id,
@@ -268,11 +294,12 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
         binary_sha256: before,
         execution_contract: contract,
         main_audio_input,
-        audio_output_count,
+        auxiliary_outputs: outputs_from_wire(auxiliary_outputs),
         main_audio_output_count,
         auxiliary_inputs,
         parameters,
         event_bus_contract,
+        tuning_channels,
     };
     Ok(Vst3Probe {
         registration,
@@ -286,15 +313,14 @@ pub(super) fn probe_vst3_plugin_registration_with_state_and_settlement(
 // transport order is not a second routing identity; preserve the actual snapshot.
 fn decode_probe_inputs(
     auxiliary_buses: Vec<AuxiliaryBusWire>,
-    input_names: &[AudioProcessorInputName],
-    layout: AudioChannelLayout,
+    input_names: &[AudioProcessorPortName],
 ) -> Result<AudioProcessorAuxiliaryInputContract, AudioProcessorHostError> {
     if auxiliary_buses.len() > 31 {
         return Err(invalid("VST3 probe returned excessive auxiliary ports"));
     }
     let auxiliary_inputs = auxiliary_from_wire(auxiliary_buses);
-    auxiliary_inputs.validate(layout)?;
-    AudioProcessorInputName::validate_all(input_names, &auxiliary_inputs)?;
+    auxiliary_inputs.validate_keys()?;
+    crate::validate_auxiliary_input_names(input_names, &auxiliary_inputs)?;
     Ok(auxiliary_inputs)
 }
 
@@ -332,6 +358,7 @@ pub fn run_vst3_discovery_worker() -> Result<(), AudioProcessorHostError> {
             offline,
             state,
             capture_default_state,
+            static_author_values,
         } => probe_loaded(
             &path,
             &class_id,
@@ -341,6 +368,7 @@ pub fn run_vst3_discovery_worker() -> Result<(), AudioProcessorHostError> {
             offline,
             state.as_deref(),
             capture_default_state,
+            static_author_values,
         )?,
     };
     let bytes = super::encode_native_configuration_payload(&response)
@@ -382,12 +410,11 @@ fn probe_loaded(
     offline: bool,
     state: Option<&[u8]>,
     capture_default_state: bool,
+    static_author_values: Vec<(u32, f64)>,
 ) -> Result<DiscoveryResponse, AudioProcessorHostError> {
-    let channels = match layout {
-        AudioChannelLayout::Mono => 1,
-        AudioChannelLayout::Stereo => 2,
-        _ => return Err(invalid("VST3 probe channel layout is unsupported")),
-    };
+    let channels = super::vst3_speaker_layout::arrangement(layout)
+        .ok_or_else(|| invalid("VST3 probe channel layout is unsupported"))?
+        .channel_count();
     if sample_rate == 0 || max_block_frames == 0 || max_block_frames > i32::MAX as usize {
         return Err(invalid("VST3 probe render extent is invalid"));
     }
@@ -401,6 +428,12 @@ fn probe_loaded(
     };
     let mut host = Vst3Host::builder()
         .plugin_interfaces(super::vst3_worker::product_plugin_interfaces())
+        .load_preparation(vst3_host::host::PluginLoadPreparation::Deferred)
+        // Auxiliary arrangements are unknown until the native census.
+        .processing_resource_bounds(vst3_processing_buffer_bounds(
+            max_block_frames,
+            super::vst3_speaker_layout::MAX_CHANNELS,
+        )?)
         .initial_process_mode(mode)
         .sample_rate(f64::from(sample_rate))
         .block_size(max_block_frames)
@@ -408,30 +441,40 @@ fn probe_loaded(
         .output_channels(channels)
         .build()
         .map_err(|error| unavailable(format!("VST3 probe host creation failed: {error}")))?;
-    let mut plugin = host
-        .load_plugin_class(path, class_id)
-        .map_err(|error| unavailable(format!("VST3 probe class load failed: {error}")))?;
-    if plugin.info().uid != class_id {
-        return Err(invalid("VST3 probe loaded a different class"));
-    }
-    if let Some(state) = state {
+    let mut load = |state: Option<&[u8]>| {
+        let mut plugin = host
+            .load_plugin_class(path, class_id)
+            .map_err(|error| unavailable(format!("VST3 probe class load failed: {error}")))?;
+        if plugin.info().uid != class_id {
+            return Err(invalid("VST3 probe loaded a different class"));
+        }
+        if let Some(state) = state {
+            plugin.load_state(state).map_err(|error| {
+                unavailable(format!("VST3 probe state restore failed: {error}"))
+            })?;
+        }
+        let buses = prepare_audio_buses(&mut plugin, layout)?;
         plugin
-            .load_state(state)
-            .map_err(|error| unavailable(format!("VST3 probe state restore failed: {error}")))?;
-    }
-    plugin
-        .set_process_mode(mode)
-        .map_err(|error| invalid(format!("VST3 probe mode is unsupported: {error}")))?;
-    let (main_audio_input, audio_inputs, audio_output_count, main_audio_output_count) =
-        prepare_audio_inputs(&mut plugin, layout)?;
+            .reactivate_configuration_stopped()
+            .map_err(|error| unavailable(format!("VST3 probe activation failed: {error}")))?;
+        Ok((plugin, buses))
+    };
+    let (mut plugin, buses) = load(state)?;
     let event_bus_contract = Vst3EventBusContractV1::observe(&plugin)?;
+    let mut tuning_channels =
+        super::vst3_tuning::PreparedTuning::observe(&plugin, &event_bus_contract)?.channels();
     let parameters = parameter_descriptors(&plugin)?;
-    let mut current_values = Vec::new();
-    visit_parameter_inventory(&plugin, &mut |_, parameter| {
-        current_values.push((parameter.id(), parameter.normalized()));
-    })
-    .map_err(|error| invalid(format!("VST3 probe parameter query failed: {error}")))?;
+    let static_parameters = normalize_static_parameters(&parameters, static_author_values)?;
+    let current_values = probe_parameter_values(&plugin)?;
+    let (latency_frames, tail_frames) = (plugin.latency_samples(), plugin.tail_samples());
+    let mut execution = (latency_frames, tail_frames);
+    let vendor = (!plugin.info().vendor.is_empty()).then(|| plugin.info().vendor.clone());
     let captured_state = if capture_default_state {
+        if !static_parameters.is_empty() {
+            return Err(invalid(
+                "VST3 probe cannot capture both default and prepared state",
+            ));
+        }
         let state = plugin
             .save_state()
             .map_err(|error| unavailable(format!("VST3 default state capture failed: {error}")))?;
@@ -439,19 +482,64 @@ fn probe_loaded(
             return Err(invalid("VST3 captured state exceeds the limit"));
         }
         Some(state)
+    } else if let Some((seed, measured)) =
+        prepare_static_configuration(&mut plugin, &static_parameters, execution, max_block_frames)?
+    {
+        drop(plugin);
+        let (mut restored, restored_buses) = load(Some(&seed))?;
+        let restored_values = probe_parameter_values(&restored)?;
+        if !same_probe_buses(&buses, &restored_buses)
+            || Vst3EventBusContractV1::observe(&restored)? != event_bus_contract
+            || parameter_descriptors(&restored)? != parameters
+            || restored_values.len() != current_values.len()
+            || restored_values
+                .iter()
+                .zip(&current_values)
+                .any(|(&(id, value), &(old_id, old))| {
+                    id != old_id
+                        || static_parameters
+                            .binary_search_by_key(&id, |&(id, _)| id)
+                            .map_or(value != old, |index| value != static_parameters[index].1)
+                })
+            || (restored.latency_samples(), restored.tail_samples()) != measured
+        {
+            return Err(invalid(
+                "VST3 prepared static configuration did not restore exactly",
+            ));
+        }
+        tuning_channels =
+            super::vst3_tuning::PreparedTuning::observe(&restored, &event_bus_contract)?.channels();
+        restored.start_processing().map_err(static_probe_error)?;
+        let started = (restored.latency_samples(), restored.tail_samples());
+        restored.stop_processing().map_err(static_probe_error)?;
+        if started != measured {
+            return Err(invalid(
+                "VST3 prepared static execution changed at native start",
+            ));
+        }
+        execution = measured;
+        Some(seed)
     } else {
         None
     };
+    let PreparedAudioBuses {
+        main_input: main_audio_input,
+        auxiliary_inputs: audio_inputs,
+        auxiliary_outputs,
+        main_output_count: main_audio_output_count,
+        ..
+    } = buses;
     Ok(DiscoveryResponse::Probe {
         schema_version: DISCOVERY_VERSION,
         main_audio_input,
-        audio_output_count,
+        auxiliary_outputs: outputs_to_wire(&auxiliary_outputs),
         main_audio_output_count,
         event_bus_contract,
-        class_id: plugin.info().uid.clone(),
-        vendor: (!plugin.info().vendor.is_empty()).then(|| plugin.info().vendor.clone()),
-        latency_frames: plugin.latency_samples(),
-        tail_frames: plugin.tail_samples(),
+        tuning_channels,
+        class_id: class_id.to_owned(),
+        vendor,
+        latency_frames: execution.0,
+        tail_frames: execution.1,
         parameters,
         current_values,
         captured_state,
@@ -460,15 +548,139 @@ fn probe_loaded(
     })
 }
 
+fn probe_parameter_values(plugin: &Plugin) -> Result<Vec<(u32, f64)>, AudioProcessorHostError> {
+    let mut values = Vec::new();
+    visit_parameter_inventory(plugin, &mut |_, parameter| {
+        values.push((parameter.id(), parameter.normalized()));
+    })
+    .map_err(|error| invalid(format!("VST3 probe parameter query failed: {error}")))?;
+    Ok(values)
+}
+
+fn same_probe_buses(a: &PreparedAudioBuses, b: &PreparedAudioBuses) -> bool {
+    a.main_input == b.main_input
+        && a.main_output_count == b.main_output_count
+        && a.auxiliary_inputs.contract == b.auxiliary_inputs.contract
+        && a.auxiliary_inputs.names == b.auxiliary_inputs.names
+        && a.auxiliary_outputs == b.auxiliary_outputs
+}
+
+type StaticConfiguration = (Vec<u8>, (u32, u32));
+
+fn normalize_static_parameters(
+    parameters: &[Vst3ParameterDescriptor],
+    mut values: Vec<(u32, f64)>,
+) -> Result<Vec<(u32, f64)>, AudioProcessorHostError> {
+    if values.is_empty() {
+        return Ok(values);
+    }
+    if values.len() > vst3_host::initial_parameter_input::MAX_INITIAL_PARAMETERS
+        || values.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return Err(invalid("VST3 static preparation parameters are invalid"));
+    }
+    // Controller enumeration order is unrelated to ParamID. Search the sorted
+    // overrides instead of rescanning the full inventory for every override.
+    let mut seen = vec![false; values.len()];
+    for parameter in parameters {
+        if let Ok(index) = values.binary_search_by_key(&parameter.id, |&(id, _)| id) {
+            if parameter.read_only || seen[index] {
+                return Err(invalid("VST3 static parameter is read-only or ambiguous"));
+            }
+            values[index].1 = parameter.normalized_from_author_scalar(values[index].1)?;
+            seen[index] = true;
+        }
+    }
+    if seen.contains(&false) {
+        return Err(invalid(
+            "VST3 static parameter is absent from the controller",
+        ));
+    }
+    Ok(values)
+}
+
+fn prepare_static_configuration(
+    plugin: &mut Plugin,
+    values: &[(u32, f64)],
+    baseline: (u32, u32),
+    max_block_frames: usize,
+) -> Result<Option<StaticConfiguration>, AudioProcessorHostError> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    // Restoring the original state can already request a parameter refresh.
+    // The cold comparison verifies those values. All new callbacks and other
+    // outstanding requests belong to the existing runtime restart path.
+    let original_cohort = plugin.pending_restart_cohort();
+    if original_cohort.is_some_and(|cohort| {
+        cohort.pending()
+            && (cohort.exhausted() || cohort.flags().bits() != RestartFlags::PARAM_VALUES_CHANGED)
+    }) {
+        return Ok(None);
+    }
+    // A disposable instance owns the probe. No PCM or DSP history crosses
+    // from this scope into the execution graph.
+    plugin.start_processing().map_err(static_probe_error)?;
+    let probe = (|| {
+        for &(id, value) in values {
+            plugin.set_parameter_at(id, value, 0).map_err(static_probe_error)?;
+        }
+        let mut buffers = plugin
+            .create_bus_audio_buffers(max_block_frames.min(128))
+            .map_err(static_probe_error)?;
+        let mut split = plugin.split_editor_processing().map_err(static_probe_error)?;
+        std::thread::scope(|scope| {
+            scope.spawn(move || split.processor.process_bus_audio(&mut buffers)).join()
+        })
+        .map_err(|_| AudioProcessorHostError::AdapterPanicked("VST3 static probe DSP"))?
+        .map_err(static_probe_error)
+    })();
+    let measured = (plugin.latency_samples(), plugin.tail_samples());
+    let stopped = plugin.stop_processing().map_err(static_probe_error);
+    probe?;
+    stopped?;
+    // A standard callback remains owned by the existing runtime restart path.
+    if measured == baseline || plugin.pending_restart_cohort() != original_cohort {
+        return Ok(None);
+    }
+    let seed = plugin
+        .save_state_bounded(MAX_STATE_BYTES, 3 * MAX_STATE_BYTES)
+        .map_err(static_probe_error)?
+        .into_bytes();
+    if plugin.pending_restart_cohort() != original_cohort {
+        return Ok(None);
+    }
+    Ok(Some((seed, measured)))
+}
+
+fn static_probe_error(error: impl std::fmt::Display) -> AudioProcessorHostError {
+    unavailable(format!("VST3 static execution probe failed: {error}"))
+}
+
 pub(super) fn canonical_binary(
     path: &Path,
 ) -> Result<(PathBuf, [u8; 32]), AudioProcessorHostError> {
     if !path.is_absolute() {
         return Err(invalid("VST3 selection path must be absolute"));
     }
+    #[cfg(target_os = "macos")]
+    let path = vst3_host::discovery::get_vst3_binary_path(path).map_err(|error| match error {
+        vst3_host::Error::IoError(_) => {
+            unavailable(format!("VST3 selection is unavailable: {error}"))
+        }
+        _ => invalid(error.to_string()),
+    })?;
+    #[cfg(not(target_os = "macos"))]
+    let path = canonical_native_binary(path)?;
+    let hash = fingerprint(&path)?;
+    Ok((path, hash))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn canonical_native_binary(path: &Path) -> Result<PathBuf, AudioProcessorHostError> {
     let path = fs::canonicalize(path)
         .map_err(|error| unavailable(format!("VST3 selection is unavailable: {error}")))?;
-    let path = if path.is_dir() {
+    if path.is_dir() {
         if !path
             .extension()
             .and_then(OsStr::to_str)
@@ -476,67 +688,58 @@ pub(super) fn canonical_binary(
         {
             return Err(invalid("VST3 bundle directory must have a .vst3 extension"));
         }
-        let (folder, extension) = bundle_native_layout()?;
-        let mut binary = None;
-        let entries = fs::read_dir(path.join(folder))
-            .map_err(|error| unavailable(format!("VST3 bundle has no native binary: {error}")))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                unavailable(format!("VST3 bundle entry is unreadable: {error}"))
-            })?;
-            let file_type = entry.file_type().map_err(|error| {
-                unavailable(format!("VST3 bundle entry type is unavailable: {error}"))
-            })?;
-            if !file_type.is_file() {
-                continue;
-            }
-            let entry_path = entry.path();
-            if extension.is_some_and(|expected| {
-                !entry_path
-                    .extension()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            }) {
-                continue;
-            }
-            if extension.is_none()
-                && entry_path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
-                    name.starts_with('.') || name.ends_with(".plist") || name.ends_with(".txt")
-                })
-            {
-                continue;
-            }
-            if binary.replace(entry_path).is_some() {
-                return Err(invalid("VST3 bundle has multiple native binaries"));
-            }
-        }
-        let binary = binary
-            .ok_or_else(|| invalid("VST3 bundle has no native binary for this architecture"))?;
-        let binary = fs::canonicalize(binary)
+        let binary = fs::canonicalize(selected_bundle_binary(&path)?)
             .map_err(|error| unavailable(format!("VST3 bundle binary is unavailable: {error}")))?;
         if !binary.starts_with(&path) {
             return Err(invalid("VST3 bundle binary escapes the selected bundle"));
         }
-        binary
-    } else {
-        path
-    };
+        return Ok(binary);
+    }
     if !path.is_file() {
         return Err(invalid("VST3 binary path must name a regular file"));
     }
-    let hash = fingerprint(&path)?;
-    Ok((path, hash))
+    Ok(path)
 }
 
-fn bundle_native_layout() -> Result<(&'static str, Option<&'static str>), AudioProcessorHostError> {
+#[cfg(not(target_os = "macos"))]
+fn selected_bundle_binary(path: &Path) -> Result<PathBuf, AudioProcessorHostError> {
+    let (folder, extension) = bundle_native_layout()?;
+    let mut binary = None;
+    let entries = fs::read_dir(path.join(folder))
+        .map_err(|error| unavailable(format!("VST3 bundle has no native binary: {error}")))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| unavailable(format!("VST3 bundle entry is unreadable: {error}")))?;
+        let file_type = entry.file_type().map_err(|error| {
+            unavailable(format!("VST3 bundle entry type is unavailable: {error}"))
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let entry_path = entry.path();
+        if !entry_path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
+        {
+            continue;
+        }
+        if binary.replace(entry_path).is_some() {
+            return Err(invalid("VST3 bundle has multiple native binaries"));
+        }
+    }
+    binary.ok_or_else(|| invalid("VST3 bundle has no native binary for this architecture"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bundle_native_layout() -> Result<(&'static str, &'static str), AudioProcessorHostError> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Ok(("Contents/x86_64-win", Some("vst3"))),
-        ("windows", "aarch64") => Ok(("Contents/arm64-win", Some("vst3"))),
-        ("windows", "x86") => Ok(("Contents/x86-win", Some("vst3"))),
-        ("linux", "x86_64") => Ok(("Contents/x86_64-linux", Some("so"))),
-        ("linux", "aarch64") => Ok(("Contents/aarch64-linux", Some("so"))),
-        ("linux", "x86") => Ok(("Contents/i386-linux", Some("so"))),
-        ("macos", _) => Ok(("Contents/MacOS", None)),
+        ("windows", "x86_64") => Ok(("Contents/x86_64-win", "vst3")),
+        ("windows", "aarch64") => Ok(("Contents/arm64-win", "vst3")),
+        ("windows", "x86") => Ok(("Contents/x86-win", "vst3")),
+        ("linux", "x86_64") => Ok(("Contents/x86_64-linux", "so")),
+        ("linux", "aarch64") => Ok(("Contents/aarch64-linux", "so")),
+        ("linux", "x86") => Ok(("Contents/i386-linux", "so")),
         _ => Err(invalid("VST3 bundle layout is unsupported on this target")),
     }
 }
@@ -546,7 +749,11 @@ fn request(
     binary_path: &Path,
     operation: DiscoveryOperation,
     native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
+    cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
 ) -> Result<DiscoveryResponse, AudioProcessorHostError> {
+    if cancellation.is_some_and(|token| token.is_canceled()) {
+        return Err(unavailable("VST3 discovery canceled"));
+    }
     if !helper_executable.is_absolute() {
         return Err(invalid("VST3 discovery helper path must be absolute"));
     }
@@ -590,7 +797,7 @@ fn request(
         // refusal. The same original owner retains Child and staging throughout.
         let _ = process.bind_native_child_settlement(registrar);
     }
-    finish_discovery_request(process, &response_path)
+    finish_discovery_request(process, &response_path, cancellation)
 }
 
 // One real production consumer and the owned-child controls share this exact
@@ -598,9 +805,16 @@ fn request(
 pub(super) fn finish_discovery_request(
     mut process: super::supervisor::ProcessOwner,
     response_path: &Path,
+    cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
 ) -> Result<DiscoveryResponse, AudioProcessorHostError> {
     let deadline = Instant::now() + DEADLINE;
     loop {
+        if cancellation.is_some_and(|token| token.is_canceled()) {
+            return Err(retire_discovery_failure(
+                &mut process,
+                unavailable("VST3 discovery canceled"),
+            ));
+        }
         match process.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(Some(status)) => {
@@ -654,9 +868,19 @@ fn decode_response(bytes: &[u8]) -> Result<DiscoveryResponse, AudioProcessorHost
     if version != DISCOVERY_VERSION {
         return Err(invalid("unsupported VST3 discovery response version"));
     }
-    if let DiscoveryResponse::Probe { audio_output_count, main_audio_output_count, .. } = &response
+    if let DiscoveryResponse::Probe {
+        auxiliary_outputs,
+        main_audio_output_count,
+        event_bus_contract,
+        tuning_channels,
+        ..
+    } = &response
     {
-        validate_main_audio_output_count(*audio_output_count, *main_audio_output_count)?;
+        validate_audio_output_contract(
+            &outputs_from_wire(auxiliary_outputs.clone()),
+            *main_audio_output_count,
+        )?;
+        super::vst3_tuning::validate_channels(event_bus_contract, tuning_channels)?;
     }
     Ok(response)
 }
@@ -692,9 +916,141 @@ fn unavailable(detail: impl Into<String>) -> AudioProcessorHostError {
 }
 
 #[cfg(test)]
+mod published_static_configuration {
+    use super::*;
+
+    #[test]
+    fn static_overrides_use_controller_domains_and_param_ids() {
+        let mut parameters = [
+            Vst3ParameterDescriptor {
+                id: 42,
+                name: "Mode".into(),
+                default_normalized: 0.0,
+                step_count: 2,
+                can_automate: true,
+                read_only: false,
+                flags: 1,
+            },
+            Vst3ParameterDescriptor {
+                id: 7,
+                name: "Gain".into(),
+                default_normalized: 0.5,
+                step_count: 0,
+                can_automate: true,
+                read_only: false,
+                flags: 1,
+            },
+        ];
+        let gain = 0.5 + f64::EPSILON;
+        for (index, normalized) in [(0.0, 0.0), (1.0, 0.5), (2.0, 1.0)] {
+            assert_eq!(
+                normalize_static_parameters(&parameters, vec![(7, gain), (42, index)]).unwrap(),
+                vec![(7, gain), (42, normalized)]
+            );
+        }
+        for invalid in [
+            vec![(42, 0.5)],
+            vec![(42, 3.0)],
+            vec![(7, f64::NAN)],
+            vec![(7, 2.0)],
+            vec![(8, 1.0)],
+            vec![(42, 1.0), (7, gain)],
+            vec![(42, 1.0), (42, 2.0)],
+        ] {
+            assert!(normalize_static_parameters(&parameters, invalid).is_err());
+        }
+        parameters[1].id = 42;
+        assert!(normalize_static_parameters(&parameters, vec![(42, 1.0)]).is_err());
+        parameters[1].id = 7;
+        parameters[1].read_only = true;
+        assert!(normalize_static_parameters(&parameters, vec![(7, gain)]).is_err());
+    }
+
+    #[test]
+    #[ignore = "matching Product helper and published Dusk Audio 4K EQ 2 VST3 required"]
+    fn static_oversampling_is_verified_before_worker_start() {
+        let helper = PathBuf::from(std::env::var_os("MONDRIAN_VST3_TEST_HELPER").unwrap());
+        let binary = PathBuf::from(std::env::var_os("MONDRIAN_DUSK_EQ_VST3").unwrap());
+        let descriptors = scan_vst3_binary_descriptors(&helper, &binary).unwrap();
+        let plugin = descriptors.iter().find(|plugin| plugin.name == "4K EQ 2").unwrap();
+        for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+            let render = AudioRenderContract {
+                sample_rate: 48_000,
+                channel_layout: AudioChannelLayout::Stereo,
+                max_block_frames: 128,
+                processing_mode: mode,
+                processor_session_scratch_budget_bytes:
+                    AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+                public_output_lookahead_budget_frames:
+                    AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+                compensation_delay_scratch_budget_bytes:
+                    AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+            };
+            let baseline = probe_vst3_plugin_registration_with_state(
+                &helper,
+                &binary,
+                &plugin.class_id,
+                render,
+                None,
+                true,
+            )
+            .unwrap();
+            let descriptor = baseline
+                .registration
+                .parameters
+                .iter()
+                .find(|parameter| parameter.name == "Oversampling")
+                .unwrap();
+            let oversampling = descriptor.id;
+            let original =
+                baseline.current_values.iter().find(|&&(id, _)| id == oversampling).unwrap().1;
+            assert!(original > 0.0);
+            let baseline_latency =
+                baseline.registration.execution_contract.algorithmic_latency_frames();
+            assert!(baseline_latency > 0);
+            let mut state = baseline.captured_state.unwrap();
+            for (target, latency) in [(0.0, 0), (original, baseline_latency)] {
+                let prepared = probe_vst3_plugin_registration_with_state_and_settlement(
+                    &helper,
+                    &binary,
+                    &plugin.class_id,
+                    render,
+                    Some(&state),
+                    false,
+                    vec![(
+                        oversampling,
+                        descriptor.author_scalar_from_normalized(target).unwrap(),
+                    )],
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    prepared.registration.execution_contract.algorithmic_latency_frames(),
+                    latency
+                );
+                state = prepared.captured_state.expect("verified execution seed");
+                let cold = probe_vst3_plugin_registration(
+                    &helper,
+                    &binary,
+                    &plugin.class_id,
+                    render,
+                    Some(&state),
+                )
+                .unwrap();
+                assert_eq!(
+                    cold.execution_contract,
+                    prepared.registration.execution_contract
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod bundle_tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn selected_bundle_resolves_one_native_binary_and_rejects_ambiguous_layout() {
         let temp = tempfile::tempdir().expect("bundle fixture");
@@ -702,19 +1058,118 @@ mod bundle_tests {
         let (folder, extension) = bundle_native_layout().expect("supported test target");
         let native = root.join(folder);
         fs::create_dir_all(&native).expect("native bundle directory");
-        let first = native.join(format!("processor.{}", extension.unwrap_or("bin")));
+        let first = native.join(format!("processor.{extension}"));
         fs::write(&first, b"reference binary").expect("first native binary");
         let (resolved, hash) = canonical_binary(&root).expect("resolve bundle");
         assert_eq!(resolved, first.canonicalize().expect("canonical binary"));
         assert_eq!(hash, fingerprint(&first).expect("fingerprint"));
 
-        let second = native.join(format!("alternate.{}", extension.unwrap_or("bin")));
+        let second = native.join(format!("alternate.{extension}"));
         fs::write(second, b"ambiguous").expect("second native binary");
         assert!(matches!(
             canonical_binary(&root),
             Err(AudioProcessorHostError::InvalidContract(message))
                 if message.contains("multiple native binaries")
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_macos_bundle(bundle: &Path, executable: &str) -> PathBuf {
+        let folder = bundle.join("Contents/MacOS");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0"?>
+<plist version="1.0"><dict><key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleExecutable</key><string>{executable}</string></dict></plist>"#
+            ),
+        )
+        .unwrap();
+        folder
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn declared_bundle_executable_owns_the_module_fingerprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Instrument.VST3");
+        let folder = make_macos_bundle(&bundle, "Audio Module.vst3");
+        let helper = folder.join("Helper");
+        let main = folder.join("Audio Module.vst3");
+        fs::write(&helper, b"helper").unwrap();
+        fs::write(&main, b"module").unwrap();
+
+        let expected = (main.canonicalize().unwrap(), fingerprint(&main).unwrap());
+        assert_eq!(canonical_binary(&bundle).unwrap(), expected);
+        assert_eq!(canonical_binary(&main).unwrap(), expected);
+        assert!(matches!(
+            canonical_binary(&helper),
+            Err(AudioProcessorHostError::InvalidContract(message))
+                if message.contains("differs from the bundle executable")
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unusable_bundle_executable_does_not_select_a_sibling_or_external_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Missing.vst3");
+        let folder = make_macos_bundle(&bundle, "Absent");
+        fs::write(folder.join("Helper"), b"helper").unwrap();
+        assert!(canonical_binary(&bundle).is_err());
+
+        let outside = temp.path().join("Example.vst3");
+        let outside_main = make_macos_bundle(&outside, "Foreign").join("Foreign");
+        fs::write(&outside_main, b"external module").unwrap();
+
+        let bundle = temp.path().join("Escaping.vst3");
+        let main = make_macos_bundle(&bundle, "Module").join("Module");
+        std::os::unix::fs::symlink(&outside_main, &main).unwrap();
+        assert!(canonical_binary(&bundle).is_err());
+        assert!(canonical_binary(&main).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the current product worker and an official SDK MDA bundle"]
+    fn mda_bundle_and_binary_discover_the_same_native_classes() {
+        let helper = PathBuf::from(std::env::var_os("MONDRIAN_VST3_TEST_HELPER").unwrap());
+        let bundle = PathBuf::from(std::env::var_os("MONDRIAN_VST3_MDA_BUNDLE").unwrap());
+        let (executable, fingerprint) = canonical_binary(&bundle).unwrap();
+        let from_bundle = scan_vst3_binary_descriptors(&helper, &bundle).unwrap();
+        let from_binary = scan_vst3_binary_descriptors(&helper, &executable).unwrap();
+        assert_eq!(
+            from_bundle
+                .iter()
+                .map(|descriptor| (&descriptor.class_id, &descriptor.name))
+                .collect::<Vec<_>>(),
+            from_binary
+                .iter()
+                .map(|descriptor| (&descriptor.class_id, &descriptor.name))
+                .collect::<Vec<_>>(),
+        );
+        let dx10 = from_bundle
+            .iter()
+            .find(|descriptor| descriptor.name.contains("DX10"))
+            .expect("SDK instrument class");
+        let render = AudioRenderContract {
+            sample_rate: 48_000,
+            channel_layout: AudioChannelLayout::Stereo,
+            max_block_frames: 128,
+            processing_mode: AudioProcessingMode::Offline,
+            processor_session_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+            public_output_lookahead_budget_frames:
+                AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+            compensation_delay_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+        };
+        let registration =
+            probe_vst3_plugin_registration(&helper, &bundle, &dx10.class_id, render, None).unwrap();
+        assert_eq!(registration.binary_path, executable);
+        assert_eq!(registration.binary_sha256, fingerprint);
+        assert!(!registration.parameters.is_empty());
     }
 
     #[test]
@@ -725,7 +1180,7 @@ mod bundle_tests {
         assert!(matches!(
             canonical_binary(&ordinary),
             Err(AudioProcessorHostError::InvalidContract(message))
-                if message.contains(".vst3 extension")
+                if message.contains(".vst3")
         ));
         let bundle = temp.path().join("Missing.vst3");
         fs::create_dir_all(&bundle).expect("empty bundle");
@@ -757,6 +1212,7 @@ mod version_tests {
                     offline: true,
                     state: state.clone(),
                     capture_default_state: false,
+                    static_author_values: Vec::new(),
                 },
             };
             let bytes = super::super::encode_native_configuration_payload(&request).unwrap();
@@ -791,9 +1247,10 @@ mod version_tests {
             let response = DiscoveryResponse::Probe {
                 schema_version: DISCOVERY_VERSION,
                 main_audio_input: Vst3MainAudioInput::Present,
-                audio_output_count: 1,
+                auxiliary_outputs: Vec::new(),
                 main_audio_output_count: 1,
                 event_bus_contract: Vst3EventBusContractV1::empty(),
+                tuning_channels: [0; crate::AUDIO_NOTE_INPUT_PORTS],
                 class_id: "0123456789ABCDEF0123456789ABCDEF".into(),
                 vendor: None,
                 latency_frames: 0,
@@ -845,9 +1302,10 @@ mod version_tests {
         let mut response = DiscoveryResponse::Probe {
             schema_version: DISCOVERY_VERSION,
             main_audio_input: Vst3MainAudioInput::Present,
-            audio_output_count: 1,
+            auxiliary_outputs: Vec::new(),
             main_audio_output_count: 1,
             event_bus_contract: Vst3EventBusContractV1::empty(),
+            tuning_channels: [0; crate::AUDIO_NOTE_INPUT_PORTS],
             class_id: "0123456789ABCDEF0123456789ABCDEF".into(),
             vendor: Some(String::new()),
             latency_frames: 0,
@@ -891,7 +1349,7 @@ mod version_tests {
             .contains("metadata limit"));
     }
     #[test]
-    fn discovery_v7_refuses_legacy_missing_unknown_and_wrong_versions_in_both_directions() {
+    fn discovery_refuses_legacy_missing_unknown_and_wrong_versions_in_both_directions() {
         // Frozen legacy request/response discriminators: the old request denied
         // unknown fields and the old response only recognized list/probe.
         #[derive(Deserialize)]
@@ -952,7 +1410,9 @@ mod version_tests {
             ("schema_version", json!(4)),
             ("schema_version", json!(5)),
             ("schema_version", json!(6)),
+            ("schema_version", json!(7)),
             ("schema_version", json!(8)),
+            ("schema_version", json!(9)),
             ("unexpected", json!(true)),
         ] {
             let mut bad = request.clone();
@@ -962,17 +1422,26 @@ mod version_tests {
         let mut bad = request.clone();
         bad["operation"]["unexpected"] = json!(true);
         assert!(decode_request(&serde_json::to_vec(&bad).unwrap()).is_err());
-        for (old_kind, new_kind) in [("list", "list_v7"), ("probe", "probe_v7")] {
+        for old_kind in ["list", "probe"] {
+            let new_kind = format!("{old_kind}_v{DISCOVERY_VERSION}");
             let mut current = if old_kind == "list" {
-                json!({"kind":new_kind,"schema_version":7,"descriptors":[]})
+                json!({"kind":new_kind,"schema_version":DISCOVERY_VERSION,"descriptors":[]})
             } else {
-                json!({"kind":new_kind,"schema_version":7,"class_id":"0123456789ABCDEF0123456789ABCDEF","vendor":null,"latency_frames":0,"tail_frames":0,"parameters":[],"current_values":[],"captured_state":null,"auxiliary_buses":[],"input_names":[],"main_audio_input":"present","audio_output_count":1,"main_audio_output_count":1,"event_bus_contract":{"schema_version":1,"inputs":[],"outputs":[]}})
+                json!({"kind":new_kind,"schema_version":DISCOVERY_VERSION,"class_id":"0123456789ABCDEF0123456789ABCDEF","vendor":null,"latency_frames":0,"tail_frames":0,"parameters":[],"current_values":[],"captured_state":null,"auxiliary_buses":[],"input_names":[],"main_audio_input":"present","auxiliary_outputs":[],"main_audio_output_count":1,"event_bus_contract":{"schema_version":1,"inputs":[],"outputs":[]},"tuning_channels":([0_u16; crate::AUDIO_NOTE_INPUT_PORTS])})
             };
             assert!(decode_response(&serde_json::to_vec(&current).unwrap()).is_ok());
             assert!(serde_json::from_value::<LegacyResponse>(current.clone()).is_err());
             assert!(serde_json::from_value::<PreviousResponse>(current.clone()).is_err());
             assert!(serde_json::from_value::<PreviousV3Response>(current.clone()).is_err());
             assert!(serde_json::from_value::<PreviousV4Response>(current.clone()).is_err());
+            let mut previous_v7 = current.clone();
+            previous_v7["kind"] = json!(format!("{old_kind}_v7"));
+            previous_v7["schema_version"] = json!(7);
+            if old_kind == "probe" {
+                previous_v7.as_object_mut().unwrap().remove("auxiliary_outputs");
+                previous_v7["audio_output_count"] = json!(1);
+            }
+            assert!(decode_response(&serde_json::to_vec(&previous_v7).unwrap()).is_err());
             let mut previous_v6 = current.clone();
             previous_v6["kind"] = json!(format!("{old_kind}_v6"));
             previous_v6["schema_version"] = json!(6);
@@ -1014,7 +1483,9 @@ mod version_tests {
                 ("schema_version", json!(4)),
                 ("schema_version", json!(5)),
                 ("schema_version", json!(6)),
+                ("schema_version", json!(7)),
                 ("schema_version", json!(8)),
+                ("schema_version", json!(9)),
                 ("unexpected", json!(true)),
             ] {
                 let mut bad = current.clone();
@@ -1026,21 +1497,31 @@ mod version_tests {
                     "event_bus_contract",
                     "input_names",
                     "main_audio_input",
-                    "audio_output_count",
+                    "auxiliary_outputs",
                     "main_audio_output_count",
                 ] {
                     let mut missing = current.clone();
                     missing.as_object_mut().unwrap().remove(field);
                     assert!(decode_response(&serde_json::to_vec(&missing).unwrap()).is_err());
                 }
-                for count in [json!(0), json!(33), json!(256), json!(null), json!("1")] {
+                let buses = |count| {
+                    json!((1..count).map(|index| {
+                        json!({"bus_key":format!("vst3.audio-output.{index}"), "channel_layout":"Mono"})
+                    }).collect::<Vec<_>>())
+                };
+                for outputs in [
+                    json!(0),
+                    json!(null),
+                    buses(33),
+                    json!([{"bus_key":"vst3.audio-output.2","channel_layout":"Mono"}]),
+                ] {
                     let mut bad = current.clone();
-                    bad["audio_output_count"] = count;
+                    bad["auxiliary_outputs"] = outputs;
                     assert!(decode_response(&serde_json::to_vec(&bad).unwrap()).is_err());
                 }
                 for count in [1, 3, 32] {
                     let mut valid = current.clone();
-                    valid["audio_output_count"] = json!(count);
+                    valid["auxiliary_outputs"] = buses(count);
                     assert!(decode_response(&serde_json::to_vec(&valid).unwrap()).is_ok());
                 }
                 for prefix in [
@@ -1057,7 +1538,7 @@ mod version_tests {
                 }
                 for (total, main) in [(1, 1), (3, 1), (3, 2), (3, 3), (32, 32)] {
                     let mut valid = current.clone();
-                    valid["audio_output_count"] = json!(total);
+                    valid["auxiliary_outputs"] = buses(total);
                     valid["main_audio_output_count"] = json!(main);
                     assert!(decode_response(&serde_json::to_vec(&valid).unwrap()).is_ok());
                 }
@@ -1093,25 +1574,19 @@ mod version_tests {
                 .to_vec()
         };
         let expected = auxiliary_from_wire(buses());
-        assert_eq!(
-            decode_probe_inputs(buses(), &[], AudioChannelLayout::Stereo).unwrap(),
-            expected
-        );
+        assert_eq!(decode_probe_inputs(buses(), &[]).unwrap(), expected);
         let names = vec![
-            AudioProcessorInputName {
+            AudioProcessorPortName {
                 bus_key: "vst3.audio-input.2".to_owned(),
                 name: "Second native input".to_owned(),
             },
-            AudioProcessorInputName {
+            AudioProcessorPortName {
                 bus_key: "vst3.audio-input.1".to_owned(),
                 name: "First native input".to_owned(),
             },
         ];
         let snapshot = serde_json::to_value(&names).unwrap();
-        assert_eq!(
-            decode_probe_inputs(buses(), &names, AudioChannelLayout::Stereo).unwrap(),
-            expected
-        );
+        assert_eq!(decode_probe_inputs(buses(), &names).unwrap(), expected);
         assert_eq!(serde_json::to_value(&names).unwrap(), snapshot);
     }
 
@@ -1125,11 +1600,10 @@ mod version_tests {
                 })
                 .collect()
         };
-        let contract = decode_probe_inputs(buses(31), &[], AudioChannelLayout::Stereo)
-            .expect("31 admitted auxiliary ports");
+        let contract = decode_probe_inputs(buses(31), &[]).expect("31 admitted auxiliary ports");
         assert_eq!(contract.buses.len(), 31);
         assert!(matches!(
-            decode_probe_inputs(buses(32), &[], AudioChannelLayout::Stereo),
+            decode_probe_inputs(buses(32), &[]),
             Err(AudioProcessorHostError::InvalidContract(detail))
                 if detail == "VST3 probe returned excessive auxiliary ports"
         ));
@@ -1145,7 +1619,7 @@ mod version_tests {
                 })
                 .to_vec()
         };
-        let name = |bus_key: &str, text: &str| AudioProcessorInputName {
+        let name = |bus_key: &str, text: &str| AudioProcessorPortName {
             bus_key: bus_key.to_owned(),
             name: text.to_owned(),
         };
@@ -1160,7 +1634,7 @@ mod version_tests {
             vec![name("vst3.audio-input.1", &"x".repeat(1025))],
         ] {
             assert!(matches!(
-                decode_probe_inputs(buses(), &names, AudioChannelLayout::Stereo),
+                decode_probe_inputs(buses(), &names),
                 Err(AudioProcessorHostError::InvalidContract(_))
             ));
         }
@@ -1209,6 +1683,7 @@ mod cold_settlement_probe_controls {
             render,
             Some(&state),
             true,
+            Vec::new(),
             Some(&registrar),
         )
         .expect("actual observed Discovery4 fresh probe");

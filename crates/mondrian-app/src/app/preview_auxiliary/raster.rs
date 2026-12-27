@@ -318,6 +318,7 @@ pub(crate) fn preflight_auxiliary_composite(
             }
             ResolvedPreviewElement::SolidColor(_)
             | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
+            | ResolvedPreviewElement::RegisteredTransition { .. }
             | ResolvedPreviewElement::Adjustment(_) => {}
             ResolvedPreviewElement::WithAuxiliary { .. } => unreachable!("context was peeled"),
         }
@@ -340,7 +341,8 @@ pub(crate) fn preflight_auxiliary_composite(
                     }
                 }
             }
-            ResolvedPreviewElement::Media { .. } => {}
+            ResolvedPreviewElement::Media { .. }
+            | ResolvedPreviewElement::RegisteredTransition { .. } => {}
             ResolvedPreviewElement::WithAuxiliary { .. } => unreachable!("context was peeled"),
         }
     }

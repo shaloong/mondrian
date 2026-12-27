@@ -1,5 +1,8 @@
 //! Real owned CLAP GUI author -> durable Project -> fresh native state -> PCM.
 //! Idle native observations precede every host signal entry in the new owner.
+pub(super) use super::super::native_author_test_support::{
+    initialize_nonzero_audio, GAIN_SOURCE_FRAMES,
+};
 use super::*;
 use mondrian_audio::{
     AudioContinuityEvidenceVisitor, AudioExecutionError, AudioProcessorCursorEvidence,
@@ -59,75 +62,6 @@ pub(super) fn unentered_owner(
     facts
 }
 
-// Explicit fixture extent, independent of project defaults.
-pub(super) const GAIN_SOURCE_FRAMES: u32 = 32;
-
-pub(super) fn initialize_nonzero_audio(
-    sequence: &mut Sequence,
-    library: &Arc<AssetLibrary>,
-    root: &std::path::Path,
-) {
-    use std::io::Write;
-    let rate = sequence.settings.audio_sample_rate;
-    assert!(matches!(
-        sequence.settings.audio_channel_layout,
-        AudioChannelLayout::Mono | AudioChannelLayout::Stereo
-    ));
-    let channels = u16::try_from(sequence.settings.audio_channel_layout.channel_count()).unwrap();
-    let align = channels.checked_mul(4).unwrap();
-    let bytes = GAIN_SOURCE_FRAMES.checked_mul(u32::from(align)).unwrap();
-    let path = root.join("author-roundtrip.wav");
-    let mut wave = std::io::BufWriter::new(std::fs::File::create(&path).expect("create WAV"));
-    for bytes in [
-        b"RIFF".as_slice(),
-        &(36 + bytes).to_le_bytes(),
-        b"WAVEfmt ",
-        &16_u32.to_le_bytes(),
-        &3_u16.to_le_bytes(),
-        &channels.to_le_bytes(),
-        &rate.to_le_bytes(),
-        &rate.checked_mul(u32::from(align)).unwrap().to_le_bytes(),
-        &align.to_le_bytes(),
-        &32_u16.to_le_bytes(),
-        b"data",
-        &bytes.to_le_bytes(),
-    ] {
-        wave.write_all(bytes).expect("WAV header");
-    }
-    for _ in 0..GAIN_SOURCE_FRAMES {
-        for channel in 0..channels {
-            let sample = if channel == 0 { 0.25_f32 } else { -0.25_f32 };
-            wave.write_all(&sample.to_le_bytes()).expect("source channel");
-        }
-    }
-    wave.flush().expect("complete bounded source");
-    drop(wave);
-    let path = std::fs::canonicalize(path).expect("canonical WAV source");
-    let asset = library
-        .commit_media_probe(
-            mondrian_assets::AssetMediaProbeCandidate::new(
-                path.clone(),
-                mondrian_core::MediaFileFingerprint::capture(&path),
-                mondrian_media::probe_media_info(&path).expect("actual WAV probe"),
-            )
-            .expect("actual source candidate"),
-            None,
-        )
-        .expect("register source in the same Project library");
-    sequence
-        .add_media_audio_clip(
-            sequence.audio_tracks[0].id,
-            mondrian_timeline::Clip::new(
-                asset,
-                TimelineTime::ZERO,
-                TimelineTime::new(i64::from(GAIN_SOURCE_FRAMES), i64::from(rate)).unwrap(),
-            )
-            .expect("actual Clip"),
-            mondrian_core::AudioSourceComponentId::primary(),
-        )
-        .expect("initial source assembly before native owner or GUI authoring");
-}
-
 #[test]
 #[ignore = "current normal Product and owned CLAP Gain editor DLL; GUI author/Project fresh state before first signal, software PCM only"]
 fn app_owned_clap_author_state_project_roundtrip_restores_before_first_dsp() {
@@ -166,6 +100,7 @@ fn app_owned_clap_author_state_project_roundtrip_restores_before_first_dsp() {
         );
         assert!(!pending_path.exists());
         assert_eq!(state.project_persistence.pending_requests(), pending);
+        super::assert_export_refuses_pending_native_audio(state);
         assert_eq!(
             serde_json::to_value(state.authoring.as_ref().unwrap().document()).unwrap(),
             document
@@ -476,6 +411,7 @@ fn app_owned_clap_author_state_project_roundtrip_restores_before_first_dsp() {
                 .render(
                     AudioPcmRenderRequest {
                         transport_activity: None,
+                        loop_position: None,
                         start_sample,
                         frame_count: 4,
                         sample_rate: 48_000,

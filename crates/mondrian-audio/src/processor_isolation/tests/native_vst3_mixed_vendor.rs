@@ -64,7 +64,7 @@ fn installed_zam_compx2_vst3_mono_sidechain_controls_canonical_stereo_pcm() {
     assert_eq!(registration.auxiliary_inputs.buses.len(), 1);
     let bus = &registration.auxiliary_inputs.buses[0];
     assert_eq!(bus.channel_layout, AudioChannelLayout::Mono);
-    assert_eq!(registration.audio_output_count, 1);
+    assert_eq!(registration.audio_output_count(), 1);
     assert_eq!(registration.main_audio_output_count, 1);
     assert_eq!(registration.parameters.len(), 14);
     assert_eq!(

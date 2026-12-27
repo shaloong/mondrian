@@ -1397,6 +1397,7 @@ mod tests {
         use super::GpuTimestampSlotState;
         use crate::gpu_command::GpuCommandEncoder;
         use std::time::{Duration, Instant};
+        let _gpu_permit = crate::context::TestGpuContextPermit::acquire();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()

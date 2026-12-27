@@ -1,8 +1,10 @@
 use crate::{
     effect::{
-        effect_definition, effect_registry_revision, EffectDefinition, EffectEvalContext,
+        bind_binary_parameters, effect_definition, effect_registry_revision,
+        sample_binary_parameters, EffectBinaryParameters, EffectDefinition, EffectEvalContext,
         EffectFrameContext, EffectGraphBuildError, EffectPreparationContext,
-        EffectResourceDependency, PreparedEffectEvaluator, PreparedLut3D,
+        EffectResourceDependency, PreparedEffectEvaluator, PreparedEffectImageInputs,
+        PreparedLut3D,
     },
     graph::{
         identity_compiled_effect_graph, prepare_effect_graph_topology, CompiledEffectGraph,
@@ -10,7 +12,7 @@ use crate::{
         EffectGraphNodeKind, EffectRenderGraph, EffectStageOrigin, PreparedEffectGraphTopology,
     },
     mask::MaskComponent,
-    EffectDeterminism, EffectExecutionContract, EffectExecutionContractError,
+    EffectDeterminism, EffectExecutionContract,
     EffectExecutionEnvelope, EffectExecutionModes, EffectExecutionSession, EffectGraphTopology,
     EffectResourceLifetime, EffectRoiPropagation, EffectStateModel, EffectTemporalInputExtent,
     LutPreparationCache,
@@ -71,12 +73,14 @@ struct PreparedEffectInstance {
     effect: EffectNode,
     definition: Arc<EffectDefinition>,
     evaluator: PreparedEffectEvaluator,
+    binary_parameters: Option<Arc<EffectBinaryParameters>>,
 }
 
 /// Definition-bound, resource-prepared visual effect stack.
 #[derive(Clone)]
 pub struct PreparedEffectStack {
     instances: Arc<[PreparedEffectInstance]>,
+    image_inputs: Option<Arc<[PreparedEffectImageInputs]>>,
     working_color_space: WorkingColorSpace,
     frame_context: Option<EffectFrameContext>,
     masks: Arc<[MaskComponent]>,
@@ -112,6 +116,10 @@ impl std::fmt::Debug for PreparedEffectStack {
 }
 
 impl PreparedEffectStack {
+    fn image_inputs(&self) -> &[PreparedEffectImageInputs] {
+        self.image_inputs.as_deref().unwrap_or(&[])
+    }
+
     /// Bind definitions, validate exact parameter schemas, resolve immutable
     /// resources, and validate the initial graph topology.
     pub fn prepare(
@@ -194,6 +202,19 @@ impl PreparedEffectStack {
         masks: &[MaskComponent],
         auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
+        let mut input_owners = HashSet::new();
+        for input in resources.image_inputs() {
+            if !input_owners.insert(input.effect_id())
+                || effects.iter().filter(|effect| effect.id == input.effect_id()).count() != 1
+            {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: "image_inputs".into(),
+                    effect_id: input.effect_id(),
+                    reason: "input layout must identify one distinct author Effect in this stack"
+                        .into(),
+                });
+            }
+        }
         let definition_registry_revision = effect_registry_revision();
         let mut instances = Vec::new();
         let mut dependencies = Vec::new();
@@ -274,6 +295,7 @@ impl PreparedEffectStack {
             dependencies.extend_from_slice(evaluator.dependencies());
             instances.push(PreparedEffectInstance {
                 effect: effect.clone(),
+                binary_parameters: bind_binary_parameters(&effect.properties),
                 definition,
                 evaluator,
             });
@@ -321,6 +343,24 @@ impl PreparedEffectStack {
 
         Ok(Self {
             instances,
+            image_inputs: {
+                let inputs = effects
+                    .iter()
+                    .filter(|effect| effect.is_enabled)
+                    .filter_map(|effect| {
+                        resources
+                            .image_inputs()
+                            .iter()
+                            .find(|input| input.effect_id() == effect.id)
+                            .cloned()
+                    })
+                    .collect::<Vec<_>>();
+                if inputs.is_empty() {
+                    None
+                } else {
+                    Some(inputs.into())
+                }
+            },
             working_color_space,
             frame_context,
             masks: masks.to_vec().into(),
@@ -413,8 +453,10 @@ impl PreparedEffectStack {
             .instances
             .iter()
             .map(|instance| {
-                let author_bytes = serde_json::to_vec(&instance.effect)
-                    .map_or(1024, |bytes| bytes.len().max(1024));
+                let mut author = mondrian_core::AuthoringFootprintCollector::new();
+                let author_bytes = author.collect(&instance.effect).map_or(usize::MAX, |()| {
+                    usize::try_from(author.finish().total_bytes()).unwrap_or(usize::MAX)
+                });
                 std::mem::size_of::<PreparedEffectInstance>()
                     .saturating_add(author_bytes)
                     .saturating_add(instance.definition.retained_bytes_estimate())
@@ -443,6 +485,12 @@ impl PreparedEffectStack {
                     .saturating_mul(std::mem::size_of::<PreparedEffectInstance>()),
             )
             .saturating_add(instances)
+            .saturating_add(
+                self.image_inputs()
+                    .iter()
+                    .map(PreparedEffectImageInputs::retained_bytes_estimate)
+                    .fold(0, usize::saturating_add),
+            )
             .saturating_add(
                 self.execution_envelope
                     .stages()
@@ -595,7 +643,7 @@ pub(crate) fn validate_effect_schema_in_project(
 
     let geometry =
         definition
-            .project_geometry_for_instance(effect, project_geometry)
+            .project_geometry_for_instance(&effect.params, project_geometry)
             .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
@@ -2081,6 +2129,54 @@ pub(crate) fn validate_effect_schema_in_project(
     Ok(())
 }
 
+/// One schema admission for Clip and Transition author bags. Parameter and
+/// animation identities, values and interpolation still belong to Core.
+pub(crate) fn validate_parameter_schemas(
+    properties: &mondrian_core::automation::PropertyBag,
+    resolved: &mondrian_core::automation::PropertyBag,
+) -> Result<(), String> {
+    properties.validate().map_err(|error| error.to_string())?;
+    let expected = resolved
+        .iter()
+        .map(|(_, property)| {
+            (
+                property.descriptor.parameter_id().clone(),
+                &property.descriptor.schema,
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let actual = properties
+        .iter()
+        .map(|(_, property)| {
+            (
+                property.descriptor.parameter_id().clone(),
+                &property.descriptor.schema,
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    if actual.len() != properties.iter().count() {
+        return Err("author bag contains duplicate parameter identities".into());
+    }
+    if expected.len() != actual.len() {
+        return Err(format!(
+            "definition declares {} parameters but the instance carries {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (parameter_id, expected_schema) in expected {
+        let Some(actual_schema) = actual.get(&parameter_id) else {
+            return Err(format!("missing parameter schema `{parameter_id}`"));
+        };
+        if *actual_schema != expected_schema {
+            return Err(format!(
+                "parameter schema `{parameter_id}` differs from the bound definition"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
     if effect.effect_type != crate::EffectType::MaskPathStroke {
         return false;
@@ -2443,6 +2539,8 @@ fn evaluate_instance_into_builder(
                         .into(),
                 });
             }
+            let sampled = sample_binary_parameters(instance.binary_parameters.as_deref(), time);
+            let binary_parameters = sampled.as_ref().or(instance.binary_parameters.as_ref());
             staged.bind_custom_runtime_owner_since(
                 checkpoint,
                 instance.definition.key(),
@@ -2450,6 +2548,7 @@ fn evaluate_instance_into_builder(
                 instance.definition.definition_registry_revision(),
                 instance.definition.extension_contract(),
                 frame_context.map(EffectFrameContext::project_geometry),
+                binary_parameters,
             );
             if !staged.satisfies_topology_since(
                 checkpoint,
@@ -2505,7 +2604,7 @@ fn evaluate_instance_into_builder(
             } else {
                 binding_contract
             };
-            let binding = CompiledEffectStageBinding::new(
+            let mut binding = CompiledEffectStageBinding::new(
                 stage_index,
                 binding_contract,
                 input_value,
@@ -2523,6 +2622,9 @@ fn evaluate_instance_into_builder(
                 instance.definition.is_registered_builtin()
                     && instance.effect.effect_type == crate::EffectType::Denoise,
             );
+            if binding.contract().state_model == EffectStateModel::StatefulSequential {
+                binding.sequential_sample = frame_context.map(|context| Arc::new((context, time)));
+            }
             *builder = staged;
             Ok(binding)
         }
@@ -3026,16 +3128,16 @@ impl PreparedEffectProgram {
     /// Conservative history needed for earlier stages of this Clip.
     pub fn input_history_extent(
         &self,
-    ) -> Result<EffectTemporalInputExtent, EffectExecutionContractError> {
+    ) -> Result<EffectTemporalInputExtent, crate::EffectExecutionContractError> {
         self.inner.zero_compiled.stage_bindings().iter().try_fold(
             EffectTemporalInputExtent::CURRENT_FRAME,
             |total, stage| {
                 let local = stage.input_history().iter().fold(
                     EffectTemporalInputExtent::CURRENT_FRAME,
                     |extent, sample| {
-                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
-                            sample.offset(),
-                        ))
+                        extent.merge(
+                            crate::graph::temporal_input_extent_for_sample_offset(sample.offset()),
+                        )
                     },
                 );
                 total.accumulate(local)
@@ -3172,6 +3274,86 @@ impl PreparedEffectProgram {
             }
         }
         Ok(())
+    }
+
+    /// Immutable selection available for an owner to reuse during a subsequent
+    /// parameter-only preparation. Source recipes remain the host's authority.
+    pub fn image_input_layout(&self, effect_id: EffectId) -> Option<&PreparedEffectImageInputs> {
+        self.inner
+            .stack
+            .image_inputs()
+            .iter()
+            .find(|input| input.effect_id() == effect_id)
+    }
+
+    /// Program-scoped source proof, distinct from a reusable factory selection.
+    pub fn named_image_input_binding(
+        &self,
+        effect_id: EffectId,
+    ) -> Option<&crate::EffectProcessorNamedInputBinding> {
+        self.inner
+            .stack
+            .instances
+            .iter()
+            .find(|instance| instance.effect.id == effect_id)?
+            .evaluator
+            .named_image_inputs()
+    }
+
+    /// Select the original Definition entering value for this program's named
+    /// occurrence. Foreign programs and standalone/manual named bindings have
+    /// no authority here. NoImage and Grade-local inputs are not invented.
+    pub fn input_for_named_processor(
+        &self,
+        input: &crate::EffectProcessorNamedInputBinding,
+    ) -> Option<PreparedEffectInput> {
+        let (index, _) = self.inner.stack.instances.iter().enumerate().find(|(_, instance)| {
+            instance
+                .evaluator
+                .named_image_inputs()
+                .is_some_and(|binding| binding.shares_origin(input))
+        })?;
+        Some(PreparedEffectInput {
+            program: self.clone(),
+            origin: EffectStageOrigin::Stack { index },
+        })
+    }
+
+    /// Read the same evaluated graph's Definition-entering value for a named
+    /// node. This is a dependency address, not authority for another graph/time.
+    /// Both the named occurrence and emitting stage must have this program's
+    /// original compiler provenance; unreachable prefix nodes remain in the IR.
+    pub fn input_value_for_named_processor(
+        &self,
+        graph: &CompiledEffectGraph,
+        node: EffectGraphNodeId,
+    ) -> Option<EffectGraphNodeId> {
+        let EffectGraphNodeKind::CustomSource {
+            op: crate::EffectRenderOp::Custom { processor: Some(processor), .. },
+            ..
+        } = &graph.graph().node(node)?.kind
+        else {
+            return None;
+        };
+        let named = processor.checked_named_inputs()?;
+        let (index, _) = self.inner.stack.instances.iter().enumerate().find(|(_, instance)| {
+            instance
+                .evaluator
+                .named_image_inputs()
+                .is_some_and(|binding| binding.shares_origin(named))
+        })?;
+        let stage = graph.stage_bindings().iter().find(|stage| {
+            stage.origin() == Some(EffectStageOrigin::Stack { index })
+                && stage.emitted_nodes().contains(&node)
+                && self
+                    .inner
+                    .zero_compiled
+                    .stage_bindings()
+                    .iter()
+                    .any(|original| original.shares_origin(stage))
+        })?;
+        graph.graph().node(stage.input_value())?;
+        Some(stage.input_value())
     }
 
     /// Bind the input of a concrete Custom processor in this program's actual
@@ -3387,8 +3569,9 @@ impl PreparedEffectProgram {
         )
     }
 
-    /// Prepare a Clip hierarchy using the render owner's immutable project resources.
-    #[allow(clippy::too_many_arguments)]
+    /// Prepare the hierarchy through immutable caller-owned resources. Image
+    /// input selections belong only to the Clip stack; shared grades keep their
+    /// separately prepared resources and author scopes.
     pub fn prepare_hierarchical_with_resources(
         effects: &[EffectNode],
         masks: &[MaskComponent],
@@ -3855,6 +4038,30 @@ fn dependency_identity(stack: &PreparedEffectStack) -> EffectProgramDependencyId
         hasher.update(b"auxiliary-preview-policy.v1");
     }
     hasher.update(stack.definition_registry_revision().to_le_bytes());
+    for input in stack.image_inputs().iter() {
+        hasher.update([2]);
+        hasher.update(input.effect_id().to_string().as_bytes());
+        hasher.update(input.provider_revision().to_le_bytes());
+        hasher.update([match input.clock() {
+            crate::EffectProcessorInputClock::Clip => 0,
+            crate::EffectProcessorInputClock::Sequence => 1,
+        }]);
+        hasher.update((input.ports().len() as u64).to_le_bytes());
+        for port in input.ports() {
+            hasher.update((port.name.len() as u64).to_le_bytes());
+            hasher.update(port.name.as_bytes());
+            match port.nominal_range {
+                crate::EffectImageInputNominalRange::Unbounded => hasher.update([0]),
+                crate::EffectImageInputNominalRange::Finite(range) => {
+                    hasher.update([1]);
+                    for time in [range.start, range.duration] {
+                        hasher.update(time.numerator().to_le_bytes());
+                        hasher.update(time.denominator().to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
     for dependency in stack.dependencies() {
         match dependency {
             EffectResourceDependency::CubeLut { path, semantic_fingerprint } => {
@@ -4115,62 +4322,31 @@ fn append_evaluated_graph(
     )?);
     let mut bindings = combined.stage_bindings.to_vec();
     for binding in evaluation.stage_bindings.iter() {
-        bindings.push(
-            CompiledEffectStageBinding::new(
-                bindings.len(),
-                binding.contract(),
-                remap_graph_id(binding.input_value(), &ids)?,
-                remap_graph_id(binding.output_value(), &ids)?,
-                binding
-                    .emitted_nodes()
-                    .iter()
-                    .map(|id| remap_graph_id(*id, &ids))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-            .with_auxiliary_sources(
-                binding
-                    .auxiliary_sources()
-                    .iter()
-                    .map(|source| {
-                        let slot = slots
-                            .get(&source.slot())
-                            .copied()
-                            .ok_or(EffectGraphBuildError::InvalidGraph)?;
-                        Ok(source.remapped(remap_graph_id(source.producer(), &ids)?, slot))
-                    })
-                    .collect::<Result<Vec<_>, EffectGraphBuildError>>()?
-                    .into(),
-            )
-            .with_input_history(
-                binding
-                    .input_history()
-                    .iter()
-                    .map(|source| {
-                        let slot = slots
-                            .get(&source.slot())
-                            .copied()
-                            .ok_or(EffectGraphBuildError::InvalidGraph)?;
-                        Ok(source.remapped(remap_graph_id(source.producer(), &ids)?, slot))
-                    })
-                    .collect::<Result<Vec<_>, EffectGraphBuildError>>()?
-                    .into(),
-            )
-            .with_auxiliary_preview_fallback(binding.auxiliary_preview_fallback().cloned())
-            .with_native_fill_matte(binding.native_fill_matte())
-            .with_explicit_primary_history(binding.primary_history_is_explicit())
-            .with_origin(match (grade, binding.origin()) {
-                (
-                    Some(ProgramGradePlacement::Before(assignment)),
-                    Some(EffectStageOrigin::GradeLocal { node }),
-                ) => Some(EffectStageOrigin::BeforeGrade { assignment, node }),
-                (
-                    Some(ProgramGradePlacement::After(assignment)),
-                    Some(EffectStageOrigin::GradeLocal { node }),
-                ) => Some(EffectStageOrigin::AfterGrade { assignment, node }),
-                (None, origin) => origin,
-                _ => None,
-            }),
-        );
+        let mut remapped = CompiledEffectStageBinding::new(
+            bindings.len(),
+            binding.contract(),
+            remap_graph_id(binding.input_value(), &ids)?,
+            remap_graph_id(binding.output_value(), &ids)?,
+            binding
+                .emitted_nodes()
+                .iter()
+                .map(|id| remap_graph_id(*id, &ids))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+        .with_origin(match (grade, binding.origin()) {
+            (
+                Some(ProgramGradePlacement::Before(assignment)),
+                Some(EffectStageOrigin::GradeLocal { node }),
+            ) => Some(EffectStageOrigin::BeforeGrade { assignment, node }),
+            (
+                Some(ProgramGradePlacement::After(assignment)),
+                Some(EffectStageOrigin::GradeLocal { node }),
+            ) => Some(EffectStageOrigin::AfterGrade { assignment, node }),
+            (None, origin) => origin,
+            _ => None,
+        });
+        remapped.sequential_sample = binding.sequential_sample.clone();
+        bindings.push(remapped);
     }
     combined.stage_bindings = bindings.into();
     Ok(())

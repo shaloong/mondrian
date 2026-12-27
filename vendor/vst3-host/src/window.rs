@@ -7,6 +7,18 @@ use crate::error::{Error, Result};
 use crate::plugin::Plugin;
 use std::sync::{Arc, Mutex};
 
+/// Observations from one bounded turn of this exact native parent.
+/// The container never invokes a foreign plugin or grants an authoring lease.
+pub struct NativeEditorContainerEvents {
+    /// Actual Windows queue result, including a real WM_QUIT request.
+    #[cfg(target_os = "windows")]
+    pub step: WindowsMessageStep,
+    /// Native parent scaling, when the platform reports physical pixel scaling.
+    pub scale: Option<f64>,
+    /// Actual client size, in the platform's plugin embedding coordinates.
+    pub client_size: Option<(i32, i32)>,
+}
+
 #[cfg(target_os = "macos")]
 use objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 #[cfg(target_os = "macos")]
@@ -812,8 +824,55 @@ fn windows_editor_client_resize_requests(
 #[path = "window/windows_scoped.rs"]
 mod windows_scoped;
 
+#[cfg(target_os = "macos")]
+#[path = "window/macos_main.rs"]
+mod macos_main;
+
+#[cfg(target_os = "macos")]
+pub use macos_main::MacosPluginMainThread;
+
 #[cfg(target_os = "windows")]
 pub use windows_scoped::{
     WindowsEditorMainThread, WindowsMainThreadWake, WindowsMessageStep,
-    WindowsNativeEditorContainer, WindowsNativeEditorContainerEvents, WindowsPluginEditorParent,
+    WindowsNativeEditorContainer, WindowsNativeEditorContainerEvents,
 };
+
+#[cfg(target_os = "linux")]
+mod linux_scoped;
+
+#[cfg(target_os = "linux")]
+pub use linux_scoped::{LinuxEditorMainThread, LinuxNativeEditorContainer};
+
+#[cfg(target_os = "macos")]
+mod macos_scoped;
+
+#[cfg(target_os = "macos")]
+pub use macos_scoped::MacosNativeEditorContainer;
+
+/// The concrete platform's original native control-thread lifetime.
+#[cfg(target_os = "linux")]
+pub use LinuxEditorMainThread as NativeEditorMainThread;
+/// The concrete platform's original native control-thread lifetime.
+#[cfg(target_os = "macos")]
+pub use MacosPluginMainThread as NativeEditorMainThread;
+/// The concrete platform's original native control-thread lifetime.
+#[cfg(target_os = "windows")]
+pub use WindowsEditorMainThread as NativeEditorMainThread;
+
+/// The concrete platform's parent, owning no foreign plugin or author authority.
+#[cfg(target_os = "linux")]
+pub use LinuxNativeEditorContainer as NativeEditorContainer;
+/// The concrete platform's parent, owning no foreign plugin or author authority.
+#[cfg(target_os = "macos")]
+pub use MacosNativeEditorContainer as NativeEditorContainer;
+/// The concrete platform's parent, owning no foreign plugin or author authority.
+#[cfg(target_os = "windows")]
+pub use WindowsNativeEditorContainer as NativeEditorContainer;
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+mod scoped_editor;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub use scoped_editor::PluginEditorParent;
+/// Backward-compatible name for the shared scoped view attachment on Windows.
+#[cfg(target_os = "windows")]
+pub use PluginEditorParent as WindowsPluginEditorParent;

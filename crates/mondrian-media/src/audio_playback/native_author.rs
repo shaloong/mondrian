@@ -8,6 +8,7 @@ pub(super) mod terminal_batch;
 pub use terminal_batch::{
     AudioPcmNativeAuthorHandoffMode, AudioPcmNativeAuthorResumeKey,
     AudioPcmNativeAuthorTerminalBatchOutcome, AudioPcmNativeAuthorTerminalBatchStatus,
+    AudioPcmNativeAuthorTerminalPrepareError,
 };
 
 /// Exact refusal keeps the actual retained source delivery outstanding.
@@ -59,15 +60,15 @@ pub trait AudioPcmNativeAuthorHandoff: Send + Sync + 'static {
     fn mode(&self) -> AudioPcmNativeAuthorHandoffMode {
         AudioPcmNativeAuthorHandoffMode::Inline
     }
-    /// Prepare the complete terminal direct-root, actually Preserved frontier.
+    /// Prepare the complete terminal frontier on the preserved live runtime tree.
     /// Only the producer calls this. Keep its owned preparation in this provider;
     /// success does not publish canonical data or grant Source installation.
     fn prepare_terminal_batch(
         &mut self,
         _destination: AudioOwnerInstallationVerifier,
         _cancellation: &ExecutionCancellationToken,
-    ) -> Result<(), AudioPcmNativeAuthorHandoffRefusal> {
-        Err(AudioPcmNativeAuthorHandoffRefusal::UnsupportedAdapter)
+    ) -> Result<(), AudioPcmNativeAuthorTerminalPrepareError> {
+        Err(AudioPcmNativeAuthorHandoffRefusal::UnsupportedAdapter.into())
     }
     /// Consume the already prepared frontier after real canonical publication.
     /// SDK checks precede the actual author's commit guard and Source CAS.
@@ -222,7 +223,7 @@ impl AudioPlayback {
         target: mondrian_core::NativeAudioEditorTarget,
         first_unrendered_sample: Option<i64>,
     ) {
-        match self.native_control_hold {
+        let first_pcm_deferral = match self.native_control_hold {
             Some(NativeControlHold::AuthorPending {
                 target: current,
                 first_unrendered_sample: previous,
@@ -236,12 +237,20 @@ impl AudioPlayback {
                     target,
                     first_unrendered_sample: first,
                 });
+                previous.is_none() && first_unrendered_sample.is_some()
             }
             None => {
                 self.native_control_hold =
-                    Some(NativeControlHold::AuthorPending { target, first_unrendered_sample })
+                    Some(NativeControlHold::AuthorPending { target, first_unrendered_sample });
+                first_unrendered_sample.is_some()
             }
-            _ => {} // Cleanup/reprepare owns its stricter lifecycle; never erase it.
+            _ => false, // Cleanup/reprepare owns its stricter lifecycle; never erase it.
+        };
+        if first_pcm_deferral {
+            // The render worker has identified a concrete dependency. Use the
+            // original serial observation slot at the next opportunity instead
+            // of making blocked PCM wait for the background diagnostics timer.
+            self.native_observation_schedule = NativeObservationSchedule::Observe(target);
         }
         self.render_blocked = self.native_control_hold.is_some();
     }
@@ -407,8 +416,8 @@ impl AudioPlayback {
                             // Actual cumulative underruns remain reported. The resumed
                             // admission starts a new recovery interval without Enter.
                             if let Some(output) = self.output.snapshot() {
-                                self.underrun_baseline_frames = output.underrun_frames;
-                                self.last_underrun_frames = output.underrun_frames;
+                                self.underrun_baseline_frames = output.stream_underrun_frames;
+                                self.last_underrun_frames = output.stream_underrun_frames;
                             }
                         } else {
                             // The same-child Ack completes its real control, but a

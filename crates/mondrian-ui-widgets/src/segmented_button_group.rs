@@ -7,7 +7,8 @@
 use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{
-    AccessibilityNode, AccessibilityRole, AccessibilityState, EventContext, PaintContext,
+    AccessibilityNode, AccessibilityRole, AccessibilityState, AccessibilityValue, EventContext,
+    PaintContext,
 };
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_theme::{Theme, ThemePreset};
@@ -15,18 +16,26 @@ use std::cell::Cell;
 
 use crate::paint::{centered_text_origin_y, color_with_alpha, paint_focus_ring};
 use crate::text_metrics::{centered_text_x, measure_single_line};
+use crate::VectorIcon;
 
 /// One segment in a [`SegmentedButtonGroup`].
 #[derive(Clone)]
 pub struct SegmentedButtonItem {
     label: String,
     action: Action,
+    icon: Option<VectorIcon>,
 }
 
 impl SegmentedButtonItem {
     /// Build a segment with a user-facing label and dispatched action.
     pub fn new(label: impl Into<String>, action: Action) -> Self {
-        Self { label: label.into(), action }
+        Self { label: label.into(), action, icon: None }
+    }
+
+    /// Replace the visual caption with an icon, retaining the semantic label.
+    pub fn with_icon(mut self, icon: VectorIcon) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     /// Segment label.
@@ -46,6 +55,7 @@ pub struct SegmentedButtonGroup {
     enabled: bool,
     focused: bool,
     focus_visible: bool,
+    accessible_name: Option<String>,
     visual: Cell<SegmentedButtonVisualTokens>,
 }
 
@@ -56,6 +66,7 @@ struct SegmentedButtonVisualTokens {
     font_size: f32,
     radius: f32,
     border_width: f32,
+    icon_size: f32,
 }
 
 impl SegmentedButtonVisualTokens {
@@ -66,6 +77,7 @@ impl SegmentedButtonVisualTokens {
             font_size: theme.typography.button.font_size,
             radius: theme.spacing.radius_md,
             border_width: theme.spacing.border_standard,
+            icon_size: theme.spacing.interact_height * 0.55,
         }
     }
 }
@@ -90,8 +102,15 @@ impl SegmentedButtonGroup {
             enabled: true,
             focused: false,
             focus_visible: false,
+            accessible_name: None,
             visual: Cell::new(SegmentedButtonVisualTokens::default()),
         }
+    }
+
+    /// Identify this control independently from its currently selected caption.
+    pub fn with_accessible_name(mut self, name: impl Into<String>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
     }
 
     /// Set the currently selected segment.
@@ -157,12 +176,26 @@ impl Widget for SegmentedButtonGroup {
         self.id
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn measure(&self, constraint: LayoutConstraint) -> Size {
         let visual = self.visual.get();
         let label_width = self
             .items
             .iter()
-            .map(|item| measure_single_line(&item.label, visual.font_size).0)
+            .map(|item| {
+                if item.icon.is_some() {
+                    visual.icon_size
+                } else {
+                    measure_single_line(&item.label, visual.font_size).0
+                }
+            })
             .fold(0.0, f32::max);
         constraint.constrain(Size::new(
             (label_width + visual.padding_x * 2.0) * self.items.len() as f32,
@@ -207,6 +240,18 @@ impl Widget for SegmentedButtonGroup {
             UiEvent::MouseMove { position, .. } => {
                 let next = self.index_at(*position);
                 if next != self.hovered_index {
+                    if let Some(index) = next.filter(|index| self.items[*index].icon.is_some()) {
+                        let rect = self.segment_rect(index);
+                        ctx.tooltip.show(
+                            self.items[index].label.clone(),
+                            Point::new(rect.x, rect.y + rect.height),
+                        );
+                    } else if self
+                        .hovered_index
+                        .is_some_and(|index| self.items[index].icon.is_some())
+                    {
+                        ctx.tooltip.hide();
+                    }
                     self.hovered_index = next;
                     ctx.request_repaint();
                 }
@@ -219,6 +264,9 @@ impl Widget for SegmentedButtonGroup {
                 EventResult::Handled
             }
             UiEvent::FocusLost => {
+                if self.hovered_index.is_some_and(|index| self.items[index].icon.is_some()) {
+                    ctx.tooltip.hide();
+                }
                 if self.clear_visual_state() {
                     ctx.request_repaint();
                 }
@@ -307,16 +355,29 @@ impl Widget for SegmentedButtonGroup {
             } else {
                 colors.muted_foreground
             };
-            let text_x = centered_text_x(rect.x, rect.width, &item.label, visual.font_size);
-            let text_y = centered_text_origin_y(rect, ctx.theme.typography.button.line_height);
-            ctx.push_clip(rect);
-            ctx.encoder.draw_text(
-                &item.label,
-                visual.font_size,
-                Point::new(text_x, text_y),
-                text_color,
-            );
-            ctx.pop_clip();
+            if let Some(icon) = &item.icon {
+                let segment = self.segment_rect(index);
+                let side = visual.icon_size.min(segment.width).min(segment.height);
+                let center = segment.center();
+                if side > 0.0 {
+                    icon.paint(
+                        ctx,
+                        Rect::new(center.x - side / 2.0, center.y - side / 2.0, side, side),
+                        text_color,
+                    );
+                }
+            } else {
+                let text_x = centered_text_x(rect.x, rect.width, &item.label, visual.font_size);
+                let text_y = centered_text_origin_y(rect, ctx.theme.typography.button.line_height);
+                ctx.push_clip(rect);
+                ctx.encoder.draw_text(
+                    &item.label,
+                    visual.font_size,
+                    Point::new(text_x, text_y),
+                    text_color,
+                );
+                ctx.pop_clip();
+            }
         }
 
         if self.focus_visible {
@@ -338,9 +399,11 @@ impl Widget for SegmentedButtonGroup {
             .and_then(|index| self.items.get(index))
             .map(|item| item.label.clone())
             .unwrap_or_default();
+        let caption = self.accessible_name.as_ref().unwrap_or(&name);
         Some(
             AccessibilityNode::new(self.id, AccessibilityRole::Group)
-                .with_name(name)
+                .with_name(caption.clone())
+                .with_value(AccessibilityValue::Text(name))
                 .with_state(AccessibilityState {
                     focusable: self.enabled && !self.items.is_empty(),
                     focused: self.focused,
@@ -370,6 +433,7 @@ mod tests {
         rects: Vec<Rect>,
         radii: Vec<f32>,
         texts: Vec<String>,
+        icon_draws: usize,
     }
 
     impl DrawCommandEncoder for PaintRecorder {
@@ -383,7 +447,9 @@ mod tests {
         fn draw_text(&mut self, text: &str, _font_size: f32, _position: Point, _color: Color) {
             self.texts.push(text.to_owned());
         }
-        fn draw_triangles(&mut self, _vertices: &[Point], _color: Color) {}
+        fn draw_triangles(&mut self, _vertices: &[Point], _color: Color) {
+            self.icon_draws += 1;
+        }
         fn draw_raster_image(
             &mut self,
             _key: &str,
@@ -394,9 +460,54 @@ mod tests {
             _rgba: std::sync::Arc<[u8]>,
             _tint: Color,
         ) {
+            self.icon_draws += 1;
         }
         fn push_translate(&mut self, _offset: glam::Vec2) {}
         fn pop_transform(&mut self) {}
+    }
+
+    #[test]
+    fn icon_segments_keep_semantic_labels_and_dispatch_the_selected_item() {
+        let icon = VectorIcon::from_svg_str(
+            r#"<svg viewBox="0 0 24 24"><path d="M6 12L18 12" fill="none" stroke="black"/></svg>"#,
+        )
+        .expect("icon");
+        let actions = RefCell::new(Vec::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut event = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let mut group = SegmentedButtonGroup::new(
+            vec![
+                SegmentedButtonItem::new("First", Action::Play).with_icon(icon.clone()),
+                SegmentedButtonItem::new("Second", Action::Pause).with_icon(icon),
+            ],
+            0,
+        )
+        .with_accessible_name("Alignment");
+        group.layout(Rect::new(0.0, 0.0, 100.0, 32.0));
+        let theme = ThemePreset::Dark.build();
+        let mut encoder = PaintRecorder::default();
+        group.paint(&mut PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: Rect::new(0.0, 0.0, 300.0, 100.0),
+        });
+        assert!(encoder.texts.is_empty());
+        assert!(encoder.icon_draws >= 2);
+        group.event(
+            &UiEvent::KeyDown { key: KeyCode::Right, modifiers: Modifiers::none() },
+            &mut event,
+        );
+        let node = group.accessibility().unwrap();
+        assert_eq!(node.name.as_deref(), Some("Alignment"));
+        assert_eq!(
+            node.value,
+            Some(AccessibilityValue::Text("Second".to_owned()))
+        );
+        assert_eq!(actions.borrow().as_slice(), &[Action::Pause]);
     }
 
     #[test]

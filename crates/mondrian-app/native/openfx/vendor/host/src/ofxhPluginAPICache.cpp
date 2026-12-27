@@ -44,17 +44,18 @@ namespace OFX
 
           currentProp = set.fetchProperty(propName, false);
 
-          if(!currentProp) {
+          if (!currentProp) {
             if (propType == "int") {
-              currentProp = new Property::Int(propName, dimension, false, 0);
+              currentProp = set.addProperty(std::make_unique<Property::Int>(propName, dimension, false, 0));
             } else if (propType == "string") {
-              currentProp = new Property::String(propName, dimension, false, "");
+              currentProp = set.addProperty(std::make_unique<Property::String>(propName, dimension, false, ""));
             } else if (propType == "double") {
-              currentProp = new Property::Double(propName, dimension, false, 0);
+              currentProp = set.addProperty(std::make_unique<Property::Double>(propName, dimension, false, 0));
             } else if (propType == "pointer") {
-              currentProp = new Property::Pointer(propName, dimension, false, 0);
+              currentProp = set.addProperty(std::make_unique<Property::Pointer>(propName, dimension, false, nullptr));
+            } else {
+              throw Property::Exception(kOfxStatErrValue);
             }
-            set.addProperty(currentProp);
           }
           return;
         }
@@ -126,7 +127,7 @@ namespace OFX
              i != set.getProperties().end();
              i++)
           {
-            Property::Property *prop = i->second;
+            Property::Property *prop = i->second.get();
             propertyXMLWrite(o, prop, indent_prefix);
           }
       }

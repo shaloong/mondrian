@@ -30,6 +30,7 @@ pub(crate) fn asset_fixture_with_picture(
             index: 0,
             codec: VideoCodec::H264,
             duration,
+            exact_duration: None,
             codec_profile: VideoCodecProfile::H264High,
             width: 4,
             height: 2,

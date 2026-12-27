@@ -4,6 +4,11 @@ Separate owned MIT OR Apache-2.0 adaptation of the existing pinned vst3-rs Gain
 fixture, with new class/controller identities and state magic MSS1. Existing
 gain fixture binaries and historical identities are not changed.
 
+On Linux the [shared build script](../native_runtime_lifetime.rs) marks the ELF
+`NODELETE`: Rust's thread-ID TLS guard can run after the final instance and
+`dlclose`, when a host-owned thread exits. COM release and ModuleExit keep their
+normal boundaries; this fixture's code mapping lives until process exit.
+
 Default state: gain0.5, mode0, stereo main plus two default-inactive stereo auxiliary
 inputs, one stereo output. All input display names intentionally match. Native
 activateBus is tracked and processing refuses inactive admitted slots. DSP is

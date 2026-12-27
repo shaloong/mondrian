@@ -7,18 +7,21 @@ struct OncePendingResolver {
     calls: Arc<AtomicUsize>,
     queries: Arc<AtomicUsize>,
     observed: crate::NativeObservedRequest,
+    during_process: bool,
 }
 struct OncePendingFactory {
     pending: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
     queries: Arc<AtomicUsize>,
     observed: crate::NativeObservedRequest,
+    during_process: bool,
 }
 struct OncePendingProcessor {
     pending: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
     queries: Arc<AtomicUsize>,
     observed: crate::NativeObservedRequest,
+    during_process: bool,
 }
 impl AudioProcessorResolver for OncePendingResolver {
     fn prepare(
@@ -30,13 +33,21 @@ impl AudioProcessorResolver for OncePendingResolver {
             calls: Arc::clone(&self.calls),
             queries: Arc::clone(&self.queries),
             observed: self.observed,
+            during_process: self.during_process,
         }))
     }
 }
 impl AudioProcessorFactory for OncePendingFactory {
     fn execution_contract(&self) -> AudioProcessorExecutionContract {
-        AudioProcessorExecutionContract::new(0, AudioProcessorTail::None, false, true, true, 0)
-            .expect("actual stateless test processor")
+        AudioProcessorExecutionContract::new(
+            0,
+            AudioProcessorTail::None,
+            self.during_process,
+            true,
+            true,
+            0,
+        )
+        .expect("actual test processor")
     }
     fn create(
         &self,
@@ -47,6 +58,7 @@ impl AudioProcessorFactory for OncePendingFactory {
             calls: Arc::clone(&self.calls),
             queries: Arc::clone(&self.queries),
             observed: self.observed,
+            during_process: self.during_process,
         }))
     }
 }
@@ -58,7 +70,10 @@ impl AudioProcessor for OncePendingProcessor {
         &mut self,
     ) -> Result<Option<crate::NativeObservedRequest>, AudioProcessorHostError> {
         self.queries.fetch_add(1, Ordering::SeqCst);
-        Ok(self.pending.swap(false, Ordering::SeqCst).then_some(self.observed))
+        Ok(
+            (!self.during_process && self.pending.swap(false, Ordering::SeqCst))
+                .then_some(self.observed),
+        )
     }
     fn process(
         &mut self,
@@ -67,6 +82,9 @@ impl AudioProcessor for OncePendingProcessor {
         _parameters: AudioParameterEventBatch<'_>,
     ) -> Result<(), AudioProcessorHostError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.during_process && self.pending.swap(false, Ordering::SeqCst) {
+            return Err(AudioProcessorHostError::ReprepareRequired(self.observed));
+        }
         Ok(())
     }
 }
@@ -78,13 +96,17 @@ fn fixture() -> (
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
 ) {
-    fixture_with_request(crate::NativeObservedRequest::RequestOnly(
-        mondrian_core::NativeAudioReprepareRequest::ClapRestart,
-    ))
+    fixture_with_request(
+        crate::NativeObservedRequest::RequestOnly(
+            mondrian_core::NativeAudioReprepareRequest::ClapRestart,
+        ),
+        false,
+    )
 }
 
 fn fixture_with_request(
     observed: crate::NativeObservedRequest,
+    during_process: bool,
 ) -> (
     AudioRenderSession,
     Arc<PreparedAudioPlan>,
@@ -108,6 +130,7 @@ fn fixture_with_request(
         calls: Arc::clone(&calls),
         queries: Arc::clone(&queries),
         observed,
+        during_process,
     };
     let contract = prepared(&sequence_with_audio_clip(), 16).contract();
     let plan = Arc::new(
@@ -291,6 +314,7 @@ fn assert_public_canceled_preflight(nested: bool, has_pending: bool) {
     let queries = Arc::new(AtomicUsize::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
     let processors = OncePendingResolver {
+        during_process: false,
         pending: Arc::clone(&pending),
         calls: Arc::clone(&calls),
         queries: Arc::clone(&queries),
@@ -366,7 +390,7 @@ fn native_pending_ticket_preserves_first_cohort_without_querying_a_later_identit
         )
         .unwrap(),
     );
-    let (mut session, _plan, _pending, calls, queries) = fixture_with_request(observed);
+    let (mut session, _plan, _pending, calls, queries) = fixture_with_request(observed, false);
     let mut source = RampSource::default();
     let request = AudioRenderRequest {
         transport_activity: None,
@@ -395,4 +419,44 @@ fn native_pending_ticket_preserves_first_cohort_without_querying_a_later_identit
     assert_eq!(source.block_reads, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(output, vec![61.0; 8]);
+}
+
+#[test]
+fn native_block_deferral_seals_its_occurrence_without_repoll_or_pcm() {
+    let observed = crate::NativeObservedRequest::Cohort(
+        crate::NativeRequestCohort::new(
+            37,
+            mondrian_core::NativeAudioReprepareRequest::Vst3ObservedLatencyChange,
+        )
+        .unwrap(),
+    );
+    let (mut session, plan, _pending, calls, queries) = fixture_with_request(observed, true);
+    let request = AudioRenderRequest {
+        transport_activity: None,
+        start_sample: 0,
+        frames: 8,
+    };
+    let epoch = AudioContinuityEpoch::new(1);
+    session
+        .enter_state(AudioStateEntry { epoch, start_sample: request.start_sample })
+        .unwrap();
+    let mut source = RampSource::default();
+    let mut output = [73.0; 8];
+    let first = session.render_into(&mut source, request, &mut output);
+    let Err(AudioExecutionError::ReprepareRequired(ticket)) = first else {
+        panic!("expected the retained block deferral, got {first:?}");
+    };
+    assert_eq!(ticket.occurrence, plan.schedule.processors[0].occurrence);
+    assert_eq!(ticket.request, observed);
+    assert_eq!(ticket.continuity_epoch, Some(epoch));
+    assert!(session.native_reprepare_lane_count(ticket).is_ok());
+    assert_eq!(output, [0.0; 8]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let first_queries = queries.load(Ordering::SeqCst);
+    assert_eq!(
+        session.render_into(&mut source, request, &mut output),
+        Err(AudioExecutionError::ReprepareRequired(ticket))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(queries.load(Ordering::SeqCst), first_queries);
 }

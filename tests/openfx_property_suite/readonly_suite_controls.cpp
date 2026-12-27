@@ -10,6 +10,9 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <new>
 #include <string>
 
 namespace P = OFX::Host::Property;
@@ -179,15 +182,15 @@ template<class Ops> static void typed(Checks& c, const OfxPropertySuiteV1& s,
   const auto* source_alias = dynamic_cast<typename Ops::Alias*>(set.fetchProperty(ro));
   c.expect(source_alias != nullptr, std::string(ro) + ".actual-typed-alias");
   if (source_alias) {
-    alias_copy.addProperty(new typename Ops::Alias(*source_alias));
+    alias_copy.addProperty(std::make_unique<typename Ops::Alias>(*source_alias));
     c.expect(alias_copy.fetchProperty(ro)->getPluginReadOnly(), std::string(ro) + ".alias-copy-flag");
     c.status(s.propReset(alias_copy.getHandle(), ro), kOfxStatErrValue, std::string(ro) + ".alias-copy-reset-refusal");
     values<Ops>(c, s, alias_copy, ro, host[0], host[1], std::string(ro) + ".alias-copy-unchanged");
   }
 
   P::Set direct;
-  direct.addProperty(new typename Ops::Alias(ro, 2, true, Ops::initial(0)));
-  direct.addProperty(new typename Ops::Alias(rw, 2, false, Ops::initial(0)));
+  direct.addProperty(std::make_unique<typename Ops::Alias>(ro, 2, true, Ops::initial(0)));
+  direct.addProperty(std::make_unique<typename Ops::Alias>(rw, 2, false, Ops::initial(0)));
   c.expect(direct.fetchProperty(ro)->getPluginReadOnly(), std::string(ro) + ".direct-ctor-flag");
   c.expect(!direct.fetchProperty(rw)->getPluginReadOnly(), std::string(rw) + ".direct-ctor-flag");
   c.status(Ops::scalar(s, direct.getHandle(), ro, replacement[0]), kOfxStatErrValue, std::string(ro) + ".direct-ctor-refusal");
@@ -293,9 +296,149 @@ static void pixel_pointer(Checks& c, const OfxPropertySuiteV1& s) {
   c.expect(image.getIntProperty(kOfxImagePropRowBytes) == 16 && image.getIntProperty(kOfxImagePropBounds, 2) == 1, "image.metadata-kept");
 }
 
+static void setter_inputs(Checks& c, const OfxPropertySuiteV1& s) {
+  P::Set set(specs);
+  const auto h = set.getHandle();
+  c.status(s.propSetString(h, "rw.string", 0, nullptr), kOfxStatErrValue, "null scalar string");
+  const char* invalid[] = {"valid prefix", nullptr};
+  c.status(s.propSetStringN(h, "rw.string", 2, invalid), kOfxStatErrValue, "null string item");
+  values<StringOps>(c, s, set, "rw.string", "base", "base", "invalid batch leaves property intact");
+  c.status(s.propSetInt(h, nullptr, 0, 7), kOfxStatErrUnknown, "null property name");
+  c.status(s.propSetIntN(h, nullptr, 0, nullptr), kOfxStatErrUnknown, "null batch property name");
+
+  c.status(s.propSetIntN(h, "rw.int", 2, nullptr), kOfxStatErrValue, "null int array");
+  c.status(s.propSetDoubleN(h, "rw.double", 2, nullptr), kOfxStatErrValue, "null double array");
+  c.status(s.propSetStringN(h, "rw.string", 2, nullptr), kOfxStatErrValue, "null string array");
+  c.status(s.propSetPointerN(h, "rw.pointer", 2, nullptr), kOfxStatErrValue, "null pointer array");
+  c.status(s.propSetPointer(h, "rw.pointer", 0, nullptr), kOfxStatOK, "nullable pointer value");
+  c.status(s.propSetStringN(h, "rw.string", 3, nullptr), kOfxStatErrBadIndex, "dimension checked before input");
+
+  // Reverse two references obtained from the property itself. Assigning
+  // element zero must not invalidate the still-unread second input.
+  const char* initial[] = {"a", "longer source value"};
+  c.status(s.propSetStringN(h, "rw.string", 2, initial), kOfxStatOK, "initialize strings");
+  char* borrowed[2] = {};
+  c.status(s.propGetStringN(h, "rw.string", 2, borrowed), kOfxStatOK, "borrow string entries");
+  const char* reverse[] = {borrowed[1], borrowed[0]};
+  c.status(s.propSetStringN(h, "rw.string", 2, reverse), kOfxStatOK, "self-aliased prefix");
+  values<StringOps>(c, s, set, "rw.string", initial[1], initial[0], "reversed strings");
+
+  set.addProperty(std::make_unique<P::String>("var.string", 0, false, ""));
+  c.status(s.propSetStringN(h, "var.string", 2, initial), kOfxStatOK, "grow variable property");
+  c.status(s.propGetStringN(h, "var.string", 2, borrowed), kOfxStatOK, "borrow variable strings");
+  const char* retained[] = {borrowed[1]};
+  c.status(s.propSetStringN(h, "var.string", 1, retained), kOfxStatOK, "shrink from borrowed suffix");
+  char* actual = nullptr;
+  c.status(s.propGetString(h, "var.string", 0, &actual), kOfxStatOK, "read retained value");
+  c.expect(StringOps::same(actual, initial[1]), "retained value before invalidating input");
+  c.status(s.propSetStringN(h, "var.string", 0, nullptr), kOfxStatOK, "zero-count shrink");
+  int dimension = -1;
+  c.status(s.propGetDimension(h, "var.string", &dimension), kOfxStatOK, "read empty dimension");
+  c.expect(dimension == 0, "variable property cleared");
+  c.status(s.propSetString(h, "var.string", (std::numeric_limits<int>::max)(), "x"),
+           kOfxStatErrBadIndex, "unrepresentable scalar dimension");
+  c.status(s.propGetDimension(h, "var.string", &dimension), kOfxStatOK, "dimension after bad index");
+  c.expect(dimension == 0, "oversize scalar leaves dimension intact");
+}
+
+static void reassertion(Checks& c, const OfxPropertySuiteV1& suite) {
+  constexpr char name[] = "depth";
+  const char* first = kOfxBitDepthFloat;
+  const char* different = kOfxBitDepthByte;
+  P::Set set;
+  auto* property = set.addProperty(std::make_unique<P::String>(name, 1, true, first));
+  auto h = set.getHandle();
+  c.status(suite.propSetString(h, name, 0, first), kOfxStatErrValue, "ordinary readonly rejects same value");
+  property->allowPluginReassertion();
+  char* borrowed = nullptr;
+  c.status(suite.propGetString(h, name, 0, &borrowed), kOfxStatOK, "borrow depth before reassertion");
+  c.status(suite.propSetString(h, name, 0, borrowed), kOfxStatOK, "scalar reassertion accepts borrowed value");
+  c.status(suite.propSetStringN(h, name, 1, &first), kOfxStatOK, "bulk scalar reassertion accepts current value");
+  c.status(suite.propSetString(h, name, 0, different), kOfxStatErrValue, "scalar reassertion rejects change");
+  c.status(suite.propSetStringN(h, name, 1, &different), kOfxStatErrValue, "bulk reassertion rejects change");
+  c.status(suite.propSetString(h, name, 1, first), kOfxStatErrValue, "scalar reassertion rejects wrong index");
+  c.status(suite.propSetStringN(h, name, 2, &first), kOfxStatErrValue, "bulk reassertion rejects wrong count");
+  c.status(suite.propSetString(h, name, 0, nullptr), kOfxStatErrValue, "scalar reassertion rejects null input");
+  c.status(suite.propReset(h, name), kOfxStatErrValue, "reassertion does not permit reset");
+  char* current = nullptr;
+  c.status(suite.propGetString(h, name, 0, &current), kOfxStatOK, "read unchanged depth after all attempts");
+  c.expect(current == borrowed && StringOps::same(current, first), "reassertion preserves string identity and value");
+}
+
+static void numericReassertion(Checks& c, const OfxPropertySuiteV1& suite) {
+  struct CountChanges final : P::NotifyHook {
+    int calls = 0;
+    void notify(const std::string&, bool, int) override { ++calls; }
+  } notification;
+  constexpr char name[] = "display.max";
+  constexpr double expected = 1.0, different = 2.0;
+  P::Set set;
+  auto* property = set.addProperty(std::make_unique<P::Double>(name, 1, true, expected));
+  property->addNotifyHook(&notification);
+  auto handle = set.getHandle();
+  c.status(suite.propSetDouble(handle, name, 0, expected), kOfxStatErrValue, "strict numeric readonly");
+  property->allowPluginReassertion();
+  c.status(suite.propSetDouble(handle, name, 0, expected), kOfxStatOK, "numeric same value");
+  c.status(suite.propSetDoubleN(handle, name, 1, &expected), kOfxStatOK, "numeric bulk same value");
+  c.status(suite.propSetDouble(handle, name, 0, different), kOfxStatErrValue, "numeric different value");
+  c.status(suite.propSetDouble(handle, name, 0, std::numeric_limits<double>::quiet_NaN()),
+           kOfxStatErrValue, "numeric non-finite argument");
+  c.status(suite.propSetDouble(handle, name, 1, expected), kOfxStatErrValue, "numeric wrong index");
+  c.status(suite.propSetDoubleN(handle, name, 2, &expected), kOfxStatErrValue, "numeric wrong count");
+  c.status(suite.propSetDoubleN(handle, name, 1, nullptr), kOfxStatErrValue, "numeric null values");
+  c.status(suite.propReset(handle, name), kOfxStatErrValue, "numeric reset denied");
+  double value = 0;
+  c.status(suite.propGetDouble(handle, name, 0, &value), kOfxStatOK, "numeric readback");
+  c.expect(value == expected && notification.calls == 0, "numeric reassertion is not a mutation");
+}
+
+namespace {
+class TrackedProperty final : public P::Int {
+  int& live;
+  bool failCopy;
+
+public:
+  TrackedProperty(const char* name, int& live, bool failCopy)
+    : P::Int(name, 1, false, 0), live(live), failCopy(failCopy) { ++live; }
+  TrackedProperty(const TrackedProperty& other)
+    : P::Int(other), live(other.live), failCopy(other.failCopy) { ++live; }
+  ~TrackedProperty() override { --live; }
+
+  std::unique_ptr<P::Property> deepCopy() const override {
+    if (failCopy) throw std::bad_alloc();
+    return std::make_unique<TrackedProperty>(*this);
+  }
+};
+
+void copy_ownership(Checks& checks) {
+  int live = 0;
+  bool threw = false;
+  {
+    P::Set source;
+    auto* original = source.addProperty(std::make_unique<TrackedProperty>("first", live, false));
+    {
+      P::Set copy(source);
+      checks.expect(live == 2 && copy.fetchProperty("first") != original,
+                    "set copy owns an independent property");
+    }
+    checks.expect(live == 1, "set copy releases its own property");
+    source.addProperty(std::make_unique<TrackedProperty>("second", live, true));
+    try { P::Set copy(source); }
+    catch (const std::bad_alloc&) { threw = true; }
+    checks.expect(threw && live == 2 && source.fetchProperty("first") == original,
+                  "failed copy releases its prefix and preserves the source");
+    auto* replacement = source.addProperty(std::make_unique<TrackedProperty>("first", live, false));
+    checks.expect(live == 2 && source.fetchProperty("first") == replacement,
+                  "inserting by name releases the replaced property once");
+  }
+  checks.expect(live == 0, "set destruction releases every remaining property");
+}
+}
+
 int main() {
   Checks c;
-  constexpr unsigned expected_checks = 456;
+  copy_ownership(c);
+  constexpr unsigned expected_checks = 516;
   bool normal_completed = false;
   const auto* suite = static_cast<const OfxPropertySuiteV1*>(P::GetSuite(1));
   c.expect(suite != nullptr, "actual-suite-v1");
@@ -303,6 +446,9 @@ int main() {
   if (!suite) { return 1; }
   try {
     typed<IntOps>(c, *suite, "ro.int", "rw.int");
+    setter_inputs(c, *suite);
+    reassertion(c, *suite);
+    numericReassertion(c, *suite);
     typed<DoubleOps>(c, *suite, "ro.double", "rw.double");
     typed<StringOps>(c, *suite, "ro.string", "rw.string");
     typed<PointerOps>(c, *suite, "ro.pointer", "rw.pointer");

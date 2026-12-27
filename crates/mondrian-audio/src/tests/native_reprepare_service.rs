@@ -442,6 +442,9 @@ fn retained_restart_control(preparation: Preparation) {
         let mut expected = vec![mode];
         expected.extend_from_slice(&0.5_f32.to_le_bytes());
         expected.push(1);
+        if mode == 7 {
+            expected.push(b'P');
+        }
         assert_eq!(
             runtime.native_reprepare_configuration(&operation).unwrap(),
             expected
@@ -1301,7 +1304,7 @@ fn retained_restart_delivery_control() {
             .expect("service consumes the exact actual pending Session ticket");
         let mut expected = vec![7];
         expected.extend_from_slice(&0.5_f32.to_le_bytes());
-        expected.push(1);
+        expected.extend_from_slice(&[1, b'P']);
         assert_eq!(
             delivery.native_reprepare_configuration(&operation).unwrap(),
             expected

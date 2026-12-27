@@ -211,10 +211,10 @@ fn restart_detector_width(qualification: Qualification) {
         if !installs {
             assert!(matches!(
                 outcome,
-                Err(NativeAudioReprepareError::AudioInputChangeRequired)
+                Err(NativeAudioReprepareError::AudioPortChangeRequired)
             ));
             let proposal = *runtime
-                .native_reprepare_audio_input_proposal(ticket)
+                .native_reprepare_audio_port_proposal(ticket)
                 .expect("same retained inactive observation");
             let NativeObservedRequest::Cohort(cohort) = ticket.request else {
                 panic!("exact cohort");
@@ -222,7 +222,7 @@ fn restart_detector_width(qualification: Qualification) {
             assert_eq!(proposal.observed_cohort, cohort);
             assert_eq!(
                 proposal
-                    .ports()
+                    .inputs()
                     .map(|port| (port.native_id, port.channel_layout, port.is_main))
                     .collect::<Vec<_>>(),
                 [
@@ -233,14 +233,14 @@ fn restart_detector_width(qualification: Qualification) {
             );
             let mut unrelated = ticket;
             unrelated.continuity_epoch = Some(AudioContinuityEpoch::new(99));
-            assert!(runtime.native_reprepare_audio_input_proposal(unrelated).is_err());
+            assert!(runtime.native_reprepare_audio_port_proposal(unrelated).is_err());
             assert_eq!(cursors(&runtime), held);
             verifier.validate(&claim).unwrap();
             assert_eq!(runtime.observe_native_owner_object(lease).unwrap(), object);
             if qualification == Qualification::Capture {
                 let before = runtime.resource_footprint();
                 assert!(runtime
-                    .capture_native_reprepare_audio_inputs(ticket, &cancellation)
+                    .capture_native_reprepare_audio_ports(ticket, &cancellation)
                     .is_err());
                 assert_eq!(runtime.resource_footprint(), before);
             }
@@ -252,12 +252,12 @@ fn restart_detector_width(qualification: Qualification) {
                 let canceled = ExecutionCancellationToken::new();
                 canceled.cancel();
                 assert!(matches!(
-                    runtime.stage_native_reprepare_audio_input_buffers(ticket, &canceled),
+                    runtime.stage_native_reprepare_audio_port_buffers(ticket, &canceled),
                     Err(NativeAudioReprepareError::Cancelled)
                 ));
                 assert_eq!(runtime.resource_footprint(), before);
                 let receipt = runtime
-                    .stage_native_reprepare_audio_input_buffers(ticket, &cancellation)
+                    .stage_native_reprepare_audio_port_buffers(ticket, &cancellation)
                     .expect("Root-admitted real replacement input owners");
                 assert_eq!(receipt.request.proposal, proposal);
                 assert_eq!(receipt.request.max_block_frames, 4);
@@ -275,7 +275,7 @@ fn restart_detector_width(qualification: Qualification) {
                     before.fixed_resident_bytes + receipt.reservation_bytes
                 );
                 assert!(runtime
-                    .stage_native_reprepare_audio_input_buffers(ticket, &cancellation)
+                    .stage_native_reprepare_audio_port_buffers(ticket, &cancellation)
                     .is_err());
                 assert_eq!(
                     runtime.resource_footprint(),
@@ -293,21 +293,22 @@ fn restart_detector_width(qualification: Qualification) {
                 let canceled = ExecutionCancellationToken::new();
                 canceled.cancel();
                 assert!(matches!(
-                    runtime.stage_native_reprepare_audio_input_mapping(ticket, &canceled),
+                    runtime.stage_native_reprepare_audio_port_mapping(ticket, &canceled),
                     Err(NativeAudioReprepareError::Cancelled)
                 ));
                 assert_eq!(runtime.resource_footprint(), before);
                 assert!(runtime
-                    .stage_native_reprepare_audio_input_mapping(unrelated, &cancellation)
+                    .stage_native_reprepare_audio_port_mapping(unrelated, &cancellation)
                     .is_err());
                 assert_eq!(runtime.resource_footprint(), before);
                 let receipt = runtime
-                    .stage_native_reprepare_audio_input_mapping(ticket, &cancellation)
+                    .stage_native_reprepare_audio_port_mapping(ticket, &cancellation)
                     .expect("both real same-child shared mappings and backing acknowledgement");
-                assert_eq!(receipt.request.buffers.request.proposal, proposal);
+                assert!(matches!(receipt.request.basis,
+                    crate::NativeAudioPortMappingBasis::Pcm(buffers) if buffers.request.proposal == proposal));
                 assert_eq!(receipt.request.channel_layout, AudioChannelLayout::Stereo);
                 assert_eq!(receipt.request.parameter_lane_count, 0);
-                assert_eq!(receipt.request.auxiliary_output_count, 0);
+                assert_eq!(receipt.request.auxiliary_output_channels, 0);
                 assert!(receipt.shared_bytes >= 4 * (2 + 2 + 2) * 4);
                 let bound = receipt.request.mapping_grant_bytes;
                 assert!(receipt.parent_owner_bytes >= receipt.shared_bytes);
@@ -322,7 +323,7 @@ fn restart_detector_width(qualification: Qualification) {
                     before.fixed_resident_bytes + bound
                 );
                 assert!(runtime
-                    .stage_native_reprepare_audio_input_mapping(ticket, &cancellation)
+                    .stage_native_reprepare_audio_port_mapping(ticket, &cancellation)
                     .is_err());
                 assert_eq!(
                     runtime.resource_footprint(),
@@ -338,15 +339,15 @@ fn restart_detector_width(qualification: Qualification) {
                 let canceled = ExecutionCancellationToken::new();
                 canceled.cancel();
                 assert!(matches!(
-                    runtime.capture_native_reprepare_audio_inputs(ticket, &canceled),
+                    runtime.capture_native_reprepare_audio_ports(ticket, &canceled),
                     Err(NativeAudioReprepareError::Cancelled)
                 ));
                 assert!(runtime
-                    .capture_native_reprepare_audio_inputs(unrelated, &cancellation)
+                    .capture_native_reprepare_audio_ports(unrelated, &cancellation)
                     .is_err());
                 assert_eq!(runtime.resource_footprint(), before);
                 let operation = runtime
-                    .capture_native_reprepare_audio_inputs(ticket, &cancellation)
+                    .capture_native_reprepare_audio_ports(ticket, &cancellation)
                     .expect("same-instance activation and actual state/latency/tail");
                 let facts = operation.configuration_identity();
                 assert_eq!(facts.serviced_cohort, cohort);
@@ -369,7 +370,7 @@ fn restart_detector_width(qualification: Qualification) {
                     "all reservations stay held"
                 );
                 assert!(runtime
-                    .capture_native_reprepare_audio_inputs(ticket, &cancellation)
+                    .capture_native_reprepare_audio_ports(ticket, &cancellation)
                     .is_err());
                 let prepared = runtime
                     .prepare_native_reprepare_plan(&operation, verifier.clone(), &cancellation)
@@ -419,7 +420,7 @@ fn restart_detector_width(qualification: Qualification) {
                 .unwrap();
             assert_ne!(replacement_claim.generation(), claim.generation());
             assert!(
-                runtime.native_reprepare_audio_input_proposal(ticket).is_err(),
+                runtime.native_reprepare_audio_port_proposal(ticket).is_err(),
                 "a real Source revocation cannot be revived by a retained observation"
             );
             return;
@@ -478,94 +479,107 @@ fn restart_detector_width(qualification: Qualification) {
                 qualification,
                 Qualification::RefuseCas | Qualification::LostCommitReply
             ) {
-                let unrelated = AudioOwnerInstallationSource::new();
-                let (other_registration, _) = unrelated.register().unwrap();
-                if qualification == Qualification::RefuseCas {
-                    authorization = unrelated
+                let failed = {
+                    // Consume only the caller's facts here; the retained
+                    // candidate remains owned by the Runtime.
+                    let refused_operation = operation;
+                    let unrelated = AudioOwnerInstallationSource::new();
+                    let (other_registration, _) = unrelated.register().unwrap();
+                    if qualification == Qualification::RefuseCas {
+                        authorization = unrelated
+                            .authorize_runtime_installation(
+                                unrelated.reserve_install(&other_registration, None).unwrap(),
+                            )
+                            .unwrap();
+                    }
+                    let result = runtime.install_native_reprepare_plan(
+                        &refused_operation,
+                        &mut authorization,
+                        &cancellation,
+                    );
+                    match result {
+                        Err(NativeAudioReprepareError::Owner(
+                            AudioNativeOwnerError::Installation(
+                                mondrian_core::AudioOwnerInstallationError::WrongRegistration,
+                            ),
+                        )) if qualification == Qualification::RefuseCas => {}
+                        Err(NativeAudioReprepareError::Processor(
+                            AudioProcessorHostError::WorkerFailed {
+                                operation: "configuration seed commit",
+                                detail,
+                            },
+                        )) if qualification == Qualification::LostCommitReply => {
+                            assert!(
+                                detail.contains("test discarded authenticated seed commit reply")
+                            );
+                            assert!(lost_reply
+                                .as_ref()
+                                .unwrap()
+                                .load(std::sync::atomic::Ordering::SeqCst));
+                        }
+                        Ok(_) => panic!("unexpected installation after a late failure"),
+                        Err(error) => panic!("exact late failure was not reached: {error:?}"),
+                    }
+                    verifier.validate(&claim).unwrap();
+                    assert_eq!(
+                        source.current_claim().unwrap().unwrap().generation(),
+                        claim.generation()
+                    );
+                    assert_eq!(cursors(&runtime), held);
+                    assert_eq!(
+                        runtime.native_owner_lease(current_lease.address()).unwrap(),
+                        current_lease
+                    );
+                    if qualification != Qualification::LostCommitReply {
+                        assert_eq!(
+                            runtime.observe_native_owner_object(current_lease).unwrap(),
+                            object
+                        );
+                    }
+                    let failed = runtime.resource_footprint();
+                    assert_eq!(
+                        failed.fixed_resident_bytes,
+                        before_install.fixed_resident_bytes + expected_state.len()
+                    );
+                    let mut retry = source
                         .authorize_runtime_installation(
-                            unrelated.reserve_install(&other_registration, None).unwrap(),
+                            source.reserve_install(&registration, Some(&claim)).unwrap(),
                         )
                         .unwrap();
-                }
-                let result = runtime.install_native_reprepare_plan(
-                    &operation,
-                    &mut authorization,
-                    &cancellation,
-                );
-                match result {
-                    Err(NativeAudioReprepareError::Owner(AudioNativeOwnerError::Installation(
-                        mondrian_core::AudioOwnerInstallationError::WrongRegistration,
-                    ))) if qualification == Qualification::RefuseCas => {}
-                    Err(NativeAudioReprepareError::Processor(
-                        AudioProcessorHostError::WorkerFailed {
-                            operation: "configuration seed commit",
-                            detail,
-                        },
-                    )) if qualification == Qualification::LostCommitReply => {
-                        assert!(detail.contains("test discarded authenticated seed commit reply"));
-                        assert!(lost_reply
-                            .as_ref()
-                            .unwrap()
-                            .load(std::sync::atomic::Ordering::SeqCst));
-                    }
-                    Ok(_) => panic!("unexpected installation after a late failure"),
-                    Err(error) => panic!("exact late failure was not reached: {error:?}"),
-                }
-                verifier.validate(&claim).unwrap();
-                assert_eq!(
-                    source.current_claim().unwrap().unwrap().generation(),
-                    claim.generation()
-                );
-                assert_eq!(cursors(&runtime), held);
-                assert_eq!(
-                    runtime.native_owner_lease(current_lease.address()).unwrap(),
-                    current_lease
-                );
-                if qualification != Qualification::LostCommitReply {
+                    assert!(matches!(
+                        runtime.install_native_reprepare_plan(
+                            &refused_operation,
+                            &mut retry,
+                            &cancellation
+                        ),
+                        Err(NativeAudioReprepareError::Admission(
+                            "restart installation already attempted or not prepared"
+                        ))
+                    ));
+                    assert_eq!(runtime.resource_footprint(), failed);
+                    pcm.fill(99.0);
                     assert_eq!(
-                        runtime.observe_native_owner_object(current_lease).unwrap(),
-                        object
+                        runtime.render_into(
+                            AudioRenderRequest {
+                                transport_activity: None,
+                                start_sample: start,
+                                frames: 4
+                            },
+                            &mut pcm
+                        ),
+                        Err(AudioExecutionError::ReprepareRequired(ticket))
                     );
-                }
-                let failed = runtime.resource_footprint();
-                assert_eq!(
-                    failed.fixed_resident_bytes,
-                    before_install.fixed_resident_bytes + expected_state.len()
-                );
-                let mut retry = source
-                    .authorize_runtime_installation(
-                        source.reserve_install(&registration, Some(&claim)).unwrap(),
-                    )
-                    .unwrap();
-                assert!(matches!(
-                    runtime.install_native_reprepare_plan(&operation, &mut retry, &cancellation),
-                    Err(NativeAudioReprepareError::Admission(
-                        "restart installation already attempted or not prepared"
-                    ))
-                ));
-                assert_eq!(runtime.resource_footprint(), failed);
-                pcm.fill(99.0);
-                assert_eq!(
-                    runtime.render_into(
-                        AudioRenderRequest {
-                            transport_activity: None,
-                            start_sample: start,
-                            frames: 4
-                        },
-                        &mut pcm
-                    ),
-                    Err(AudioExecutionError::ReprepareRequired(ticket))
-                );
-                assert_eq!(
-                    runtime.enter_state(AudioStateEntry {
-                        epoch: AudioContinuityEpoch::new(2),
-                        start_sample: start
-                    }),
-                    Err(AudioExecutionError::ReprepareRequired(ticket))
-                );
-                assert_eq!(pcm, [99.0; 8]);
-                assert_eq!(cursors(&runtime), held);
-                drop(operation);
+                    assert_eq!(
+                        runtime.enter_state(AudioStateEntry {
+                            epoch: AudioContinuityEpoch::new(2),
+                            start_sample: start
+                        }),
+                        Err(AudioExecutionError::ReprepareRequired(ticket))
+                    );
+                    assert_eq!(pcm, [99.0; 8]);
+                    assert_eq!(cursors(&runtime), held);
+                    failed
+                };
                 assert_eq!(runtime.resource_footprint(), failed);
                 assert_eq!(serde_json::to_value(&sequence).unwrap(), author_before);
                 return;

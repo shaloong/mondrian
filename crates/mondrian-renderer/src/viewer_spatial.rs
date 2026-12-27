@@ -79,18 +79,27 @@ fn fs_downsample(in: VsOut) -> @location(0) vec4<f32> {
     let input_size = vec2<i32>(uniforms.input_output_size.xy);
     let dst = vec2<i32>(in.position.xy);
     let base = dst * 2;
+    let associated = uniforms.axis_flags.y != 0u;
     var sum = vec4<f32>(0.0);
     var count = 0.0;
     for (var y = 0; y < 2; y = y + 1) {
         for (var x = 0; x < 2; x = x + 1) {
             let coordinate = base + vec2<i32>(x, y);
             if (coordinate.x < input_size.x && coordinate.y < input_size.y) {
-                sum += to_premultiplied(textureLoad(source_tex, coordinate, 0));
+                var sample = textureLoad(source_tex, coordinate, 0);
+                if (!associated) {
+                    sample = to_premultiplied(sample);
+                }
+                sum += sample;
                 count += 1.0;
             }
         }
     }
-    return from_premultiplied(sum / max(count, 1.0));
+    let average = sum / max(count, 1.0);
+    if (associated) {
+        return average;
+    }
+    return from_premultiplied(average);
 }
 
 @fragment
@@ -228,6 +237,12 @@ impl GpuViewerSpatialPlan {
             ColorFrameDescriptor {
                 width: output_width,
                 height: output_height,
+                // The signed Lanczos kernel can extend alpha beyond coverage.
+                alpha: if descriptor.alpha.is_premultiplied() {
+                    ColorFrameAlpha::PremultipliedFloat
+                } else {
+                    descriptor.alpha
+                },
                 ..descriptor
             },
             product_gpu_working_texture_format(),
@@ -265,10 +280,8 @@ fn validate_spatial_request(
             actual: input.texture_format(),
         });
     }
-    if !descriptor.alpha.is_coverage() || !descriptor.alpha.is_straight_compatible() {
-        return Err(GpuViewerSpatialPlanError::InputNotStraightCompatibleAlpha {
-            actual: descriptor.alpha,
-        });
+    if descriptor.alpha == ColorFrameAlpha::StraightFloat {
+        return Err(GpuViewerSpatialPlanError::UnsupportedInputAlpha { actual: descriptor.alpha });
     }
     let source_width = f64::from(descriptor.width) * f64::from(source_rect.width);
     let source_height = f64::from(descriptor.height) * f64::from(source_rect.height);
@@ -312,9 +325,11 @@ pub enum GpuViewerSpatialPlanError {
         /// Rejected storage format.
         actual: GpuColorFrameTextureFormat,
     },
-    /// Public Viewer spatial input must use straight or opaque coverage.
-    #[error("Viewer spatial input must carry straight-compatible coverage, got {actual:?}")]
-    InputNotStraightCompatibleAlpha {
+    /// Extended independent alpha cannot represent every reconstructed pixel.
+    #[error(
+        "Viewer spatial input alpha cannot be reconstructed in this representation: {actual:?}"
+    )]
+    UnsupportedInputAlpha {
         /// Rejected RGB/coverage association.
         actual: ColorFrameAlpha,
     },
@@ -479,6 +494,7 @@ impl GpuViewerSpatialRuntime {
                 selected_width,
                 selected_height,
                 &resource.resource().texture_view,
+                selected_alpha,
             );
             self.prefilters.push(resource);
             selected_view = &self
@@ -508,7 +524,7 @@ impl GpuViewerSpatialRuntime {
             &self.resource_pool,
             ids,
             plan.input.descriptor().color_space,
-            ColorFrameAlpha::PremultipliedCoverage,
+            ColorFrameAlpha::PremultipliedFloat,
             output_width,
             selected_height,
             "viewer-working-spatial-horizontal",
@@ -780,6 +796,7 @@ impl GpuViewerSpatialPipeline {
         input_width: u32,
         input_height: u32,
         output: &wgpu::TextureView,
+        alpha: ColorFrameAlpha,
     ) {
         let uniforms = SpatialUniforms {
             input_output_size: [
@@ -788,7 +805,7 @@ impl GpuViewerSpatialPipeline {
                 input_width.div_ceil(2),
                 input_height.div_ceil(2),
             ],
-            axis_flags: [0; 4],
+            axis_flags: spatial_axis_flags(SpatialAxis::Horizontal, alpha, alpha),
             source_rect: [0.0, 0.0, 1.0, 1.0],
         };
         self.record_pass(device, encoder, input, output, &uniforms, &self.downsample);
@@ -990,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_rejects_premultiplied_public_working_input() {
+    fn plan_rejects_extended_independent_alpha() {
         let mut ids = GpuColorFrameIdAllocator::new(1).expect("frame id allocator");
         let input = GpuColorFrameHandle::new(
             ids.allocate().expect("input frame id"),
@@ -1001,17 +1018,17 @@ mod tests {
                 domain: ColorFrameDomain::Working,
                 encoding: ColorFrameEncoding::LinearFloat,
                 residency: ColorFrameResidency::Gpu,
-                alpha: ColorFrameAlpha::PremultipliedCoverage,
+                alpha: ColorFrameAlpha::StraightFloat,
             },
             GpuColorFrameTextureFormat::Rgba32Float,
-            "premultiplied-public-input",
+            "extended-independent-input",
         )
         .expect("structurally valid GPU handle");
 
         assert!(matches!(
             GpuViewerSpatialPlan::new(&mut ids, input, ViewerSourceRect::FULL, 2, 2),
-            Err(GpuViewerSpatialPlanError::InputNotStraightCompatibleAlpha {
-                actual: ColorFrameAlpha::PremultipliedCoverage
+            Err(GpuViewerSpatialPlanError::UnsupportedInputAlpha {
+                actual: ColorFrameAlpha::StraightFloat
             })
         ));
     }
@@ -1158,6 +1175,40 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn gpu_spatial_preserves_associated_light_through_prefilter_and_crop() {
+        // Exact box mean of one period. Alpha cancels without cancelling the RGB.
+        let fixture = [
+            [4.0, -2.0, 0.5, -0.5],
+            [2.0, -1.0, 0.25, 0.5],
+            [4.0, -2.0, 0.5, -0.5],
+            [2.0, -1.0, 0.25, 0.5],
+        ];
+        let data = (0..16)
+            .flat_map(|y| (0..16).flat_map(move |x| fixture[(y % 2) * 2 + x % 2]))
+            .collect();
+        let Some((actual, diagnostics)) = run_spatial_with_alpha(
+            16,
+            16,
+            data,
+            ViewerSourceRect { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+            1,
+            1,
+            ColorFrameAlpha::PremultipliedFloat,
+        )
+        .await
+        else {
+            return;
+        };
+        assert!(diagnostics.prefilter_passes > 0);
+        assert_eq!(diagnostics.lanczos_passes, 2);
+        let expected = [3.0, -1.5, 0.375, 0.0];
+        assert_eq!(actual.len(), expected.len());
+        for (value, expected) in actual.into_iter().zip(expected) {
+            assert!((value - expected).abs() <= 2.0e-6, "{value} != {expected}");
         }
     }
 
@@ -1653,6 +1704,27 @@ mod tests {
         output_width: u32,
         output_height: u32,
     ) -> Option<(Vec<f32>, GpuViewerSpatialRuntimeDiagnostics)> {
+        run_spatial_with_alpha(
+            width,
+            height,
+            data,
+            source_rect,
+            output_width,
+            output_height,
+            ColorFrameAlpha::StraightCoverage,
+        )
+        .await
+    }
+
+    async fn run_spatial_with_alpha(
+        width: u32,
+        height: u32,
+        data: Vec<f32>,
+        source_rect: ViewerSourceRect,
+        output_width: u32,
+        output_height: u32,
+        alpha: ColorFrameAlpha,
+    ) -> Option<(Vec<f32>, GpuViewerSpatialRuntimeDiagnostics)> {
         let Ok(context) = crate::GpuContext::new().await else {
             eprintln!("skipping Viewer spatial GPU test: no adapter available");
             return None;
@@ -1663,7 +1735,7 @@ mod tests {
         );
         let frame = crate::CpuColorFrame::working(WorkingRgbaF32Frame {
             sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
-            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            alpha,
             width,
             height,
             data: data
@@ -1699,6 +1771,14 @@ mod tests {
                 output_height,
             )
             .expect("record Viewer spatial pass");
+        assert_eq!(
+            output.descriptor().alpha,
+            if alpha.is_premultiplied() {
+                ColorFrameAlpha::PremultipliedFloat
+            } else {
+                alpha
+            },
+        );
         assert!(runtime.output(&output).is_some());
         let output_resource =
             runtime.take_output(&output).expect("transfer retained spatial output");

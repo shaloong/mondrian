@@ -5,8 +5,8 @@ use mondrian_core::{
 };
 use mondrian_timeline::audio::{
     AudioComponentChannelMapping, AudioFadeCurve, AudioNote, AudioNoteTarget,
-    AudioProcessorDefinitionRef, AudioProcessorParameter, AudioRouteDestination, AudioRouteSource,
-    AudioTransitionCurve,
+    AudioProcessorDefinitionRef, AudioProcessorNoteRoute, AudioProcessorParameter,
+    AudioRouteDestination, AudioRouteSource, AudioTransitionCurve,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -219,6 +219,7 @@ pub(crate) struct CompiledNoteLane {
 /// without constructing or publishing an incomplete executable Program.
 #[derive(Clone, Copy)]
 pub(crate) struct CompiledAudioGraph<'a> {
+    pub(crate) musical_timeline: Option<&'a mondrian_core::MusicalTimeline>,
     pub(crate) contributions: &'a [CompiledAudioContribution],
     pub(crate) processing_scopes: &'a BTreeMap<AudioProcessingScopeId, CompiledProcessingScope>,
     pub(crate) transitions: &'a [CompiledTransition],
@@ -228,30 +229,24 @@ pub(crate) struct CompiledAudioGraph<'a> {
     pub(crate) output: &'a CompiledChannelStrip,
     pub(crate) routes: &'a [CompiledRoute],
     pub(crate) sidechain_routes: &'a [CompiledProcessorSidechainRoute],
+    pub(crate) note_routes: &'a [AudioProcessorNoteRoute],
 }
 
 impl CompiledAudioGraph<'_> {
-    /// Pure selected-graph capability admission, shared by direct Plan and
-    /// Runtime preparation before any source or foreign factory is accessed.
-    pub(crate) fn admit_musical_transport(
-        self,
-        reference: Option<mondrian_core::MusicalTimeReference>,
-    ) -> Result<(), crate::AudioCompileError> {
-        if reference.is_none() {
-            return Ok(());
-        }
-        // Direct PreparedAudioPlan callers have no dependency closure service.
-        // Refuse the selected nested projection before preparing any factory;
-        // Runtime additionally checks descendant references across its closure.
-        if self.contributions.iter().any(|contribution| {
-            matches!(
-                contribution.source,
-                CompiledAudioSource::NestedOutput { .. }
-            )
-        }) {
-            return Err(crate::AudioCompileError::SemanticProjectionNotExecutableYet);
-        }
-        Ok(())
+    /// The selected active Track rack is the sole authority for a Note target.
+    /// This borrows only common graph facts, including pruned/bypassed racks.
+    pub(crate) fn note_target_processor(
+        &self,
+        target: &AudioNoteTarget,
+    ) -> Option<&CompiledProcessor> {
+        let channel = self.track_channels.get(&target.track_id)?;
+        channel
+            .strip
+            .pre_fader
+            .processors
+            .iter()
+            .chain(&channel.strip.post_fader.processors)
+            .find(|processor| processor.instance_id == target.processor_id)
     }
 }
 
@@ -260,14 +255,54 @@ impl CompiledAudioGraph<'_> {
 pub(crate) struct CompiledNoteStorageRequest {
     pub(crate) lanes: usize,
     pub(crate) events: usize,
+    pub(crate) expression_points: usize,
+    pub(crate) modulation_curves: usize,
     pub(crate) key_bytes: usize,
     pub(crate) compiler_bytes: usize,
+}
+
+/// Shared authored rows stay alive with the compiled score. Count their
+/// backing conservatively, including spare capacity on the author snapshot.
+pub(crate) fn note_expression_extent(notes: &[AudioNote]) -> Option<(usize, usize, usize)> {
+    use mondrian_timeline::audio::{
+        AudioNoteExpressionKind, AudioNoteExpressionPoint, AudioNoteParameterModulation,
+    };
+    use std::alloc::Layout;
+    let mut points = 0usize;
+    let mut curves = 0usize;
+    let mut bytes = 0usize;
+    for note in notes {
+        let modulations = note.parameter_modulations.as_ref();
+        if let Some(modulations) = modulations {
+            curves = curves.checked_add(modulations.len())?;
+            bytes = bytes.checked_add(
+                Layout::array::<AudioNoteParameterModulation>(modulations.capacity())
+                    .ok()?
+                    .size(),
+            )?;
+            for curve in modulations {
+                bytes = bytes.checked_add(curve.parameter.storage_owner().capacity())?;
+            }
+        }
+        let expressions = AudioNoteExpressionKind::ALL.map(|kind| note.expression(kind).1);
+        for curve in expressions
+            .into_iter()
+            .flatten()
+            .chain(modulations.into_iter().flatten().map(|curve| &curve.points))
+        {
+            points = points.checked_add(curve.len())?;
+            bytes = bytes.checked_add(
+                Layout::array::<AudioNoteExpressionPoint>(curve.capacity()).ok()?.size(),
+            )?;
+        }
+    }
+    Some((points, curves, bytes))
 }
 
 /// Context-independent exact-time semantic Signal Closure.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledAudioProgram {
-    pub(crate) musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    pub(crate) musical_timeline: Option<mondrian_core::MusicalTimeline>,
     pub(crate) output_id: ProgramOutputId,
     pub(crate) contributions: Vec<CompiledAudioContribution>,
     pub(crate) processing_scopes: BTreeMap<AudioProcessingScopeId, CompiledProcessingScope>,
@@ -278,6 +313,7 @@ pub struct CompiledAudioProgram {
     pub(crate) output: CompiledChannelStrip,
     pub(crate) routes: Vec<CompiledRoute>,
     pub(crate) sidechain_routes: Vec<CompiledProcessorSidechainRoute>,
+    pub(crate) note_routes: Vec<AudioProcessorNoteRoute>,
     pub(crate) note_lanes: Vec<CompiledNoteLane>,
 }
 
@@ -303,13 +339,20 @@ impl AudioProgramExecutionDemand {
 }
 
 impl CompiledAudioProgram {
-    /// Musical reference of this local Sequence, not an inherited root clock.
-    pub const fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
-        self.musical_time_reference
+    /// The constant reference for a Sequence without tempo changes.
+    pub fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
+        self.musical_timeline()
+            .and_then(mondrian_core::MusicalTimeline::constant_reference)
+    }
+
+    /// Authored musical timeline of the owning Sequence.
+    pub fn musical_timeline(&self) -> Option<&mondrian_core::MusicalTimeline> {
+        self.musical_timeline.as_ref()
     }
 
     pub(crate) fn graph(&self) -> CompiledAudioGraph<'_> {
         CompiledAudioGraph {
+            musical_timeline: self.musical_timeline(),
             contributions: &self.contributions,
             processing_scopes: &self.processing_scopes,
             transitions: &self.transitions,
@@ -319,6 +362,7 @@ impl CompiledAudioProgram {
             output: &self.output,
             routes: &self.routes,
             sidechain_routes: &self.sidechain_routes,
+            note_routes: &self.note_routes,
         }
     }
 
@@ -341,11 +385,47 @@ impl CompiledAudioProgram {
             let note_bytes = Layout::array::<AudioNote>(lane.notes.capacity())
                 .map_err(|_| ExtentOverflow)?
                 .size();
+            let (_, _, expression_bytes) =
+                note_expression_extent(&lane.notes).ok_or(ExtentOverflow)?;
             bytes
                 .checked_add(note_bytes)
+                .and_then(|bytes| bytes.checked_add(expression_bytes))
                 .and_then(|bytes| bytes.checked_add(lane.target.input_port_key.capacity()))
                 .ok_or(ExtentOverflow)
         })
+    }
+
+    pub(crate) fn retained_note_storage_request(
+        &self,
+    ) -> Result<CompiledNoteStorageRequest, crate::AudioResourceFootprintError> {
+        use crate::AudioResourceFootprintError::ExtentOverflow;
+        let mut request = CompiledNoteStorageRequest {
+            lanes: 0,
+            events: 0,
+            expression_points: 0,
+            modulation_curves: 0,
+            key_bytes: 0,
+            compiler_bytes: self.compiled_note_payload_bytes()?,
+        };
+        for lane in self.note_lanes.iter().filter(|lane| !lane.notes.is_empty()) {
+            let (points, curves, _) = note_expression_extent(&lane.notes).ok_or(ExtentOverflow)?;
+            request.expression_points =
+                request.expression_points.checked_add(points).ok_or(ExtentOverflow)?;
+            request.modulation_curves =
+                request.modulation_curves.checked_add(curves).ok_or(ExtentOverflow)?;
+            request.lanes = request.lanes.checked_add(1).ok_or(ExtentOverflow)?;
+            request.events = lane
+                .notes
+                .len()
+                .checked_mul(2)
+                .and_then(|count| request.events.checked_add(count))
+                .ok_or(ExtentOverflow)?;
+            request.key_bytes = request
+                .key_bytes
+                .checked_add(lane.target.input_port_key.len())
+                .ok_or(ExtentOverflow)?;
+        }
+        Ok(request)
     }
 
     /// Public output produced by this Signal Closure.
@@ -396,7 +476,7 @@ pub struct AudioRenderContract {
     pub max_block_frames: usize,
     /// Realtime or offline processor contract.
     pub processing_mode: AudioProcessingMode,
-    /// Maximum processor-private bytes retained by one prepared Session.
+    /// Maximum processor-private scratch and hosted Note state in one prepared Session.
     pub processor_session_scratch_budget_bytes: usize,
     /// Maximum internal frames evaluated before Timeline-aligned public PCM.
     pub public_output_lookahead_budget_frames: usize,
@@ -415,7 +495,7 @@ impl AudioRenderContract {
         Ok(())
     }
 
-    /// Conservative default admission budget for processor-private Session state.
+    /// Conservative default admission budget for processor scratch and hosted Note state.
     pub const DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES: usize = 256 * 1024 * 1024;
     /// Conservative default admission budget for public-output lookahead.
     pub const DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES: usize = 480_000;

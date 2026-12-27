@@ -493,6 +493,16 @@ endpoint uncertainties still hand off fail-closed. A reprime must therefore
 pass the normal phase-aligned handoff gate instead of reusing callback
 consumption accumulated against an old anchor.
 
+WASAPI observations carry the signed difference between device position and
+its correlated monotonic timestamp. The Engine compares the two observations
+it actually received, which can span several device callbacks. A negative
+correlation change contributes only to the regression bound. A positive change
+contributes only to the advance bound. The existing uncertainty policy limits
+either change. The per-observation error still covers query and sample
+quantization, and portable outputs without correlated device positions use
+their existing callback uncertainty. Native control holds use the same
+comparison.
+
 ### Master selection
 
 - A healthy audio stream with reliable consumed-sample evidence selects Audio
@@ -603,6 +613,22 @@ Each demand includes:
 - stale-frame permission;
 - cancellation token scoped to epoch/demand.
 
+An epoch carries process-local transport identity and a transport-local
+revision. Transactional Engine clones preserve their lineage; independently
+created Program and Source transports cannot authorize each other's Frame
+Deliveries or preparation, even at equal frame and revision coordinates.
+The numeric revision is diagnostic; publication compares the full epoch.
+
+The single Viewer selects the active transport slot. Program and Source retain
+independent exact cursors and marks. Source is a transient Sequence projection
+over the same project Asset Library, color resources and proxy policy. Only
+the active Engine drives the shared Preview runtime and Audio Playback
+renderer. Switching first quiesces the outgoing audio graph, then exchanges
+the active and parked Engines. Program author transactions resolve their own
+parked position while Source is active. Source scrub gestures retain an
+exact origin for cancellation, coalesce interactive seeks and always settle
+the final captured frame through the active demand authority.
+
 The Engine emits demands based on clock position plus a bounded lookahead.
 Priming owns its independent `priming_limit`. Once Running, the current Frame
 Demand deadline is the earlier of (a) the target frame's next exact media-frame
@@ -649,6 +675,16 @@ loop; only a new command or another authoritative transport transition can
 establish new presentation authority.
 
 ## Frame request scheduling
+
+For slow CPU effects during forward 1× Window playback, nearby working-frame
+costs can move a speculative request up to six frames ahead. A missed first
+frame can seed the estimate. Neither a measurement nor a completed speculative
+frame grants presentation authority. Seek, raster and quality changes must
+revalidate the target. During independent CPU raster growth, retirement may
+overlap replacement only if the idle processor opts in and both owners fit
+the existing budgets. Software decode can retain a distinct predecessor in
+place of a proven duplicate. Only actual drain confirms the last frame's
+finite end.
 
 `mondrian-core::execution_work` defines the small cross-domain Interface used
 to compare execution reports: `ExecutionPriority`, an opaque
@@ -3003,10 +3039,10 @@ and OS memory remain separate coverage; this is not whole-process physical peak
 or realtime acceptance. A persisted-frame cache and Viewer may conservatively
 charge shared storage under their own grants while both retain it.
 
-### Decoder-proved native picture reuse
+### Decoder-proved picture reuse
 
 The App Frame Store adapter may serve another exact source target from a resident
-native picture only when the complete physical decode and presentation contract
+CPU or native picture only when the complete physical decode and presentation contract
 is unchanged. Media retains the concrete stream origin, time base and field
 selection scale. Covering and strict-predecessor targets use the same exact
 projection as decoder selection. Interior reuse requires an observed successor
@@ -3019,4 +3055,5 @@ returns the original payload and allocation lease, touches its existing LRU entr
 and protects that allocation for the new current demand. It creates no alias
 entry, pixel transfer or additional decoder resource charge. The App rebinds the
 complete request identity and temporal receipt using the existing media identity
-function; the native surface and its original decode provenance remain shared.
+function. The decoded pixels or native surface remain shared, including any lazy
+working-color materialization of the CPU source.

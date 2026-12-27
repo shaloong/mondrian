@@ -293,6 +293,7 @@ fn cpu_auxiliary_adjustment_keeps_the_existing_effect_pass_mix() {
         opacity: 0.5,
         blend_policy: mondrian_core::EffectPassBlendPolicy::Mix,
         frame_seed: 0,
+        processor_input_plan: None,
     };
     assert_pixel(
         render(

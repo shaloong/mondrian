@@ -94,19 +94,12 @@ fn capture_nondefault_state(
         let state = handle
             .get_extension::<PluginState>()
             .ok_or_else(|| unavailable("diagnostic plugin has no State extension"))?;
-        let mut writer = BoundedStateWriter::default();
+        let mut writer = configuration_writer()?;
         let saved = state.save(&handle, &mut writer);
-        if writer.exceeded || writer.bytes.len() > MAX_CAPTURED_STATE_BYTES {
-            return Err(invalid("CLAP state exceeds the capture limit"));
-        }
+        let bytes = writer.finish().map_err(|_| invalid("CLAP state exceeds the capture limit"))?;
         saved.map_err(|error| unavailable(format!("CLAP state capture failed: {error}")))?;
         // Some(empty) is a successful real save, not absence of State support.
-        Ok(CapturedState {
-            parameter_count,
-            before,
-            after_value,
-            bytes: writer.bytes,
-        })
+        Ok(CapturedState { parameter_count, before, after_value, bytes })
     })();
     drop(instance);
     result
@@ -386,8 +379,9 @@ mod owned_abi_controls {
                 Mode::Overflow => {
                     // Deliberately swallow the writer error: its sticky limit
                     // must still reject the partial state after native success.
-                    for _ in 0..17 {
-                        let _ = output.write_all(&[7; 4096]);
+                    let block = [7; 4096];
+                    for _ in 0..=MAX_CAPTURED_STATE_BYTES / block.len() {
+                        let _ = output.write_all(&block);
                     }
                     Ok(())
                 }

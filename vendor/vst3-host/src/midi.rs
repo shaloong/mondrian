@@ -488,7 +488,7 @@ pub enum NoteExpressionType {
 
 impl NoteExpressionType {
     /// The VST3 `NoteExpressionTypeID` for this dimension.
-    pub(crate) fn type_id(self) -> u32 {
+    pub const fn type_id(self) -> u32 {
         match self {
             NoteExpressionType::Volume => 0,
             NoteExpressionType::Pan => 1,
@@ -540,6 +540,38 @@ pub struct NoteExpressionInfo {
     pub is_one_shot: bool,
     /// Whether the value is absolute (vs relative to the note's base).
     pub is_absolute: bool,
+}
+
+/// Bounds allocation and controller calls for a single event input channel.
+pub(crate) const MAX_NOTE_EXPRESSIONS_PER_CHANNEL: usize = 4096;
+
+pub(crate) fn validate_note_expression_rows(
+    expressions: &[NoteExpressionInfo],
+) -> crate::Result<()> {
+    use crate::Error;
+    if expressions.len() > MAX_NOTE_EXPRESSIONS_PER_CHANNEL {
+        return Err(Error::Other(
+            "Note Expression metadata capacity exceeded".into(),
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    ids.try_reserve(expressions.len())
+        .map_err(|_| Error::NativeEvent(crate::error::NativeEventError::Allocation))?;
+    for info in expressions {
+        let id = info.kind.type_id();
+        if id == u32::MAX
+            || !ids.insert(id)
+            || !(0.0..=1.0).contains(&info.min)
+            || !(info.min..=1.0).contains(&info.max)
+            || !(info.min..=info.max).contains(&info.default_value)
+            || info.step_count < 0
+        {
+            return Err(Error::Other(format!(
+                "invalid Note Expression metadata for type {id}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl MidiEvent {

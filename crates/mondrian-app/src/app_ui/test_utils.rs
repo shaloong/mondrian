@@ -214,6 +214,7 @@ pub(crate) fn native_sidechain_source_action(
     source: mondrian_timeline::audio::AudioRouteSource,
     bus_key: &str,
     retained_route: Option<mondrian_core::AudioRouteId>,
+    expected_names: (&str, Option<&str>),
 ) -> mondrian_editor_state::Action {
     use super::audio_automation::AudioAutomationTimeContext;
     use super::audio_processor_rack::{bind_processor_input_queries, project_audio_processor_rack};
@@ -251,6 +252,8 @@ pub(crate) fn native_sidechain_source_action(
             time_context,
         )];
         bind_processor_input_queries(&mut racks, state, &localizer, None);
+        let query = racks[0].processors[0].input_query.as_ref().expect("actual Rack observation");
+        assert_eq!(query.main_input_name.as_deref(), expected_names.1);
         let input = racks[0].processors[0]
             .sidechain_inputs
             .iter()
@@ -258,7 +261,7 @@ pub(crate) fn native_sidechain_source_action(
             .expect("real named input control");
         assert_eq!(
             input.label,
-            localizer.format_text("audio-sidechain-input", "identity", "压缩探测 🙂")
+            localizer.format_text("audio-sidechain-input", "identity", expected_names.0)
         );
         let option = input
             .options
@@ -348,4 +351,52 @@ pub(crate) fn primary_text_modifiers() -> Modifiers {
         meta: cfg!(target_os = "macos"),
         ..Modifiers::none()
     }
+}
+
+pub(crate) fn projected_processor_output_route_label(
+    state: &crate::app::AppState,
+    route_id: mondrian_core::AudioRouteId,
+) -> String {
+    let localizer = super::localization::Localizer::new(super::localization::AppUiLocale::EnUs)
+        .expect("mixer locale");
+    super::audio_mixer::AudioMixerPanelModel::from_app_state(state, &localizer)
+        .channels
+        .into_iter()
+        .flat_map(|channel| channel.outbound_routes)
+        .find(|route| route.route_id == route_id)
+        .expect("actual outbound mixer route")
+        .source_port_label
+}
+
+pub(crate) fn projected_sidechain_route_labels(
+    state: &crate::app::AppState,
+    route_id: mondrian_core::AudioRouteId,
+) -> (String, String) {
+    let localizer = super::localization::Localizer::new(super::localization::AppUiLocale::EnUs)
+        .expect("mixer locale");
+    let route = super::audio_mixer::AudioMixerPanelModel::from_app_state(state, &localizer)
+        .channels
+        .into_iter()
+        .flat_map(|channel| channel.processor_racks)
+        .flat_map(|rack| rack.processors)
+        .flat_map(|processor| processor.sidechain_routes)
+        .find(|route| route.route_id == route_id)
+        .expect("actual retained sidechain route");
+    (route.source_label, route.label)
+}
+
+pub(crate) fn projected_native_editor_control(
+    state: &crate::app::AppState,
+    instance: mondrian_core::AudioProcessorInstanceId,
+) -> super::audio_processor_rack::AudioNativeEditorControlModel {
+    let localizer = super::localization::Localizer::new(super::localization::AppUiLocale::EnUs)
+        .expect("mixer locale");
+    super::audio_mixer::AudioMixerPanelModel::from_app_state(state, &localizer)
+        .channels
+        .into_iter()
+        .flat_map(|channel| channel.processor_racks)
+        .flat_map(|rack| rack.processors)
+        .find(|processor| processor.processor_id == instance)
+        .and_then(|processor| processor.native_editor)
+        .expect("actual Rack native editor control")
 }

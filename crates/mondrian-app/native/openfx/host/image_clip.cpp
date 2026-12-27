@@ -28,47 +28,53 @@
 #include "host_descriptor.h"
 #include "effect_instance.h"
 #include "image_clip.h"
+#include "sparse_output_raster.h"
 
 namespace MondrianOpenFx {
-  FrameImage::FrameImage(FilterClipInstance &clip, OfxTime time, int view)
+  FrameImage::FrameImage(FilterClipInstance &clip, const SourceFrameView& source,
+                         size_t sourceIndex, const OfxRectI& bounds)
     : OFX::Host::ImageEffect::Image(clip) /// this ctor will set basic props on the image
     , _frame(clip.frameState())
-    , _data(NULL)
   {
     const auto& state = clip.frameState();
-    SourceFrameView source{};
-    size_t sourceIndex = 0;
-    if (!clip.isOutput() && (!state.sourceFrame(time, source, sourceIndex) || !source.pixels)) {
-      throw OFX::Host::Property::Exception(kOfxStatErrUnsupported);
-    }
-    const OfxRectI bounds = clip.isOutput() ? state.outputPixelRod :
-        OfxRectI{source.x, source.y, source.x + source.width, source.y + source.height};
-    const int width = bounds.x2 - bounds.x1;
-    const int height = bounds.y2 - bounds.y1;
-    // Each fetch owns an independent property handle; both clips borrow the
-    // active frame mapping, which outlives every legal action-scoped handle.
-    _data = clip.isOutput() ? state.output : const_cast<OfxRGBAColourF*>(source.pixels);
+    const OfxRectI rod = clip.isOutput() ? state.outputPixelRod :
+        OfxRectI{source.rod.x1, source.rod.y1, source.rod.x2, source.rod.y2};
+    const OfxRectI stored = clip.isOutput() ? rod :
+        OfxRectI{source.x,source.y,source.x+source.width,source.y+source.height};
+    const int width = stored.x2 - stored.x1;
+    const size_t pixelBytes = clip.isOutput() ? state.outputPixelBytes() :
+        packedPixelBytes(state.namedInputs.configured() ? componentsFromName(clip.getComponents())
+                                                       : MONDRIAN_OPENFX_FLOAT_COMPONENT_RGBA,
+                         depthFromName(clip.getPixelDepth()));
+    const size_t rowBytes = width * pixelBytes;
+    // Each fetch gets its own properties and borrows the invocation backing.
+    // View bounds may shrink without changing the storage stride.
+    const auto* data = static_cast<const unsigned char*>(
+        clip.isOutput() ? static_cast<const void*>(state.output) : source.pixels);
 
     // Image-owned metadata identifies this binding, not its reusable address.
     if (clip.isOutput()) { setStringProperty(kOfxImagePropUniqueIdentifier, state.outputIdentifier); }
-    else if (sourceIndex == 0) { setStringProperty(kOfxImagePropUniqueIdentifier, state.sourceIdentifier); }
-    else { setStringProperty(kOfxImagePropUniqueIdentifier, state.sourceIdentifier + ":set:" +
-        std::to_string(state.sourceBindingRevision) + ":sample:" + std::to_string(sourceIndex)); }
+    else if (!state.namedInputs.configured() && sourceIndex == 0) { setStringProperty(kOfxImagePropUniqueIdentifier, state.sourceIdentifier); }
+    else { setStringProperty(kOfxImagePropUniqueIdentifier, state.inputIdentifier(clip.getName(), sourceIndex)); }
     setStringProperty(kOfxImagePropField, kOfxImageFieldNone);
 
-    // render scale x and y of 1.0
-    setDoubleProperty(kOfxImageEffectPropRenderScale, 1.0, 0);
-    setDoubleProperty(kOfxImageEffectPropRenderScale, 1.0, 1);
+    setDoublePropertyN(kOfxImageEffectPropRenderScale, state.info.render_scale, 2);
 
-    // data ptr
-    setPointerProperty(kOfxImagePropData, _data + (height - 1) * width);
+    if (const auto* device = state.deviceImages) {
+      setPointerProperty(kOfxImagePropData, clip.isOutput() ? device->outputBuffer : device->sourceBuffer);
+      setIntProperty(kOfxImagePropRowBytes, static_cast<int>(rowBytes));
+    } else {
+      const auto* origin = data + size_t(stored.y2 - 1 - bounds.y1) * rowBytes
+                                + size_t(bounds.x1 - stored.x1) * pixelBytes;
+      setPointerProperty(kOfxImagePropData, const_cast<unsigned char*>(origin));
+      setIntProperty(kOfxImagePropRowBytes, -static_cast<int>(rowBytes));
+    }
 
     // bounds and rod
-    setIntPropertyN(kOfxImagePropBounds, &bounds.x1, 4);
-    setIntPropertyN(kOfxImagePropRegionOfDefinition, &bounds.x1, 4);
-
-    // row bytes
-    setIntProperty(kOfxImagePropRowBytes, -width * sizeof(OfxRGBAColourF));
+    const int imageBounds[]{bounds.x1, bounds.y1, bounds.x2, bounds.y2};
+    const int imageRod[]{rod.x1, rod.y1, rod.x2, rod.y2};
+    setIntPropertyN(kOfxImagePropBounds, imageBounds, 4);
+    setIntPropertyN(kOfxImagePropRegionOfDefinition, imageRod, 4);
     _frame.imageHandles.fetch_add(1);
   }
 
@@ -78,7 +84,6 @@ namespace MondrianOpenFx {
     : OFX::Host::ImageEffect::ClipInstance(effect, *desc)
     , _effect(effect)
     , _name(desc->getName())
-    , _outputFetched(false)
   {
   }
 
@@ -87,11 +92,63 @@ namespace MondrianOpenFx {
     return _effect->frameState();
   }
 
-  void FilterClipInstance::beginFrame()
+  void FilterClipInstance::resetOutputInitialization()
   {
-    _outputFetched = false;
-    // The caller supplied a new Output address for this frame. No image
-    // wrapper or native raster survives an action or owns mapped storage.
+    // The next Output fetch initializes its own writable region. No image
+    // handles may be held across attempts.
+    _outputInitialization = OutputInitialization::None;
+  }
+
+  void FilterClipInstance::initializeOutput(const OfxRectI& bounds)
+  {
+    if (_outputInitialization == OutputInitialization::Full) { return; }
+    const auto& frame = frameState();
+    const auto& rod = frame.outputPixelRod;
+    const auto& window = frame.outputRenderWindow;
+    const bool wider = bounds.x1 < window.x1 || bounds.y1 < window.y1 ||
+                       bounds.x2 > window.x2 || bounds.y2 > window.y2;
+    if (!wider && _outputInitialization == OutputInitialization::Window) { return; }
+
+    auto* diagnostic = frame.renderDiagnostic;
+    const auto started = diagnostic ? DiagnosticClock::now() : DiagnosticClock::time_point{};
+    uint64_t cleared = 0;
+    const auto clear = [&](const OfxRectI& region) {
+      frame.visitOutputRows(region, [&](auto* first, size_t count) noexcept {
+        const size_t bytes = count * frame.outputPixelBytes();
+        std::memset(first, 0, bytes);
+        cleared += bytes;
+        return true;
+      });
+    };
+    if (!wider) {
+      clear(window);
+      _outputInitialization = sameRegion(window, rod) ? OutputInitialization::Full
+                                                      : OutputInitialization::Window;
+    } else {
+      if (_outputInitialization == OutputInitialization::None) {
+        clear(rod);
+      } else {
+        // A larger view can coexist with earlier handles. Initialize the
+        // outside bands once without touching their already exposed window.
+        clear({rod.x1, rod.y1, rod.x2, window.y1});
+        clear({rod.x1, window.y2, rod.x2, rod.y2});
+        clear({rod.x1, window.y1, window.x1, window.y2});
+        clear({window.x2, window.y1, rod.x2, window.y2});
+      }
+      _outputInitialization = OutputInitialization::Full;
+    }
+    if (diagnostic) {
+      ++diagnostic->output_clear_calls;
+      diagnostic->output_pixel_bytes = frame.outputPixelBytes();
+      diagnostic->output_clear_bytes += cleared;
+      uint64_t elapsed = 0;
+      if (!diagnosticNanoseconds(started, elapsed) ||
+          elapsed > std::numeric_limits<uint64_t>::max() - diagnostic->output_clear_ns) {
+        diagnostic->counter_overflowed = 1;
+      } else {
+        diagnostic->output_clear_ns += elapsed;
+      }
+    }
   }
 
   FilterClipInstance::~FilterClipInstance() = default;
@@ -123,7 +180,9 @@ namespace MondrianOpenFx {
     static const std::string straight(kOfxImageUnPreMultiplied);
     static const std::string associated(kOfxImagePreMultiplied);
     static const std::string opaque(kOfxImageOpaque);
-    switch (frameState().info.source_alpha) {
+    const auto* input = frameState().namedInputs.metadata(_name);
+    if (input && getComponents() == kOfxImageComponentRGB) { return opaque; }
+    switch (input ? input->alpha : frameState().info.source_alpha) {
       case 1: return associated;
       case 2: return opaque;
       default: return straight; // loadFrame admitted exactly one known ABI value.
@@ -135,7 +194,8 @@ namespace MondrianOpenFx {
   //  The pixel aspect ratio of a clip or image.
   double FilterClipInstance::getAspectRatio() const
   {
-    return frameState().info.pixel_aspect_ratio;
+    const auto* input = frameState().namedInputs.metadata(_name);
+    return input ? input->par : frameState().info.pixel_aspect_ratio;
   }
 
   // Frame Rate -
@@ -149,8 +209,16 @@ namespace MondrianOpenFx {
   //  The frame range over which a clip has images.
   void FilterClipInstance::getFrameRange(double &startFrame, double &endFrame) const
   {
-    startFrame = frameState().info.first_frame;
-    endFrame = frameState().info.last_frame;
+    if (isOutput() && _effect->getContext() == kOfxImageEffectContextGeneral) {
+      const auto* effect = dynamic_cast<const FilterEffectInstance*>(_effect);
+      if (!effect) { throw OFX::Host::Property::Exception(kOfxStatErrBadHandle); }
+      const auto range = effect->outputTimeDomain();
+      startFrame = range.min; endFrame = range.max;
+      return;
+    }
+    const auto* input = frameState().namedInputs.metadata(_name);
+    startFrame = input ? input->first : frameState().info.first_frame;
+    endFrame = input ? input->last : frameState().info.last_frame;
   }
 
   /// Field Order - Which spatial field occurs temporally first in a frame.
@@ -171,9 +239,13 @@ namespace MondrianOpenFx {
   {
     // Connection belongs to the selected owner context, not a transient frame
     // borrow. Generator inputs remain disconnected even when named Source.
+    if (frameState().namedInputs.configured()) {
+      return isOutput() || frameState().namedInputs.metadata(_name) != nullptr;
+    }
     return _name == kOfxImageEffectOutputClipName ||
         (_name == kOfxImageEffectSimpleSourceClipName &&
-         _effect->getContext() == kOfxImageEffectContextFilter);
+          (_effect->getContext() == kOfxImageEffectContextFilter ||
+           _effect->getContext() == kOfxImageEffectContextRetimer));
   }
 
   // Unmapped Frame Rate -
@@ -190,8 +262,7 @@ namespace MondrianOpenFx {
   // this is applicable only to hosts and plugins that allow a plugin to change frame rates
   void FilterClipInstance::getUnmappedFrameRange(double &unmappedStartFrame, double &unmappedEndFrame) const
   {
-    unmappedStartFrame = frameState().info.first_frame;
-    unmappedEndFrame = frameState().info.last_frame;
+    getFrameRange(unmappedStartFrame, unmappedEndFrame);
   }
 
   // Continuous Samples -
@@ -200,7 +271,7 @@ namespace MondrianOpenFx {
   //  1 if the images can only be sampled continuously (eg: the clip is in fact an animating roto spline and can be rendered anywhen).
   bool FilterClipInstance::getContinuousSamples() const
   {
-    return false;
+    return isOutput() && _effect->continuousSamples();
   }
 
 
@@ -208,21 +279,64 @@ namespace MondrianOpenFx {
   OfxRectD FilterClipInstance::getRegionOfDefinition(OfxTime time) const
   {
     if (isOutput()) { return _effect->outputRegionOfDefinition(time); }
-    // This input has no image outside its declared temporal domain. Its RoD is
-    // known to be empty; no Source fetch or pixel/time substitution is needed.
-    // Preserve failures for unknown in-range inputs, invalid time and memory.
-    if (getConnected() && std::isfinite(time) &&
-        (time < frameState().info.first_frame || time > frameState().info.last_frame)) {
-      return OfxRectD{0, 0, 0, 0};
-    }
-    SourceFrameView source{};
-    size_t index = 0;
+    // Nominal FrameRange is not proof of image absence. Ask the original
+    // producer for geometry; only its actual empty result establishes no RoD.
+    MondrianOpenFxSourceGeometry source{};
     int failure = kOfxStatFailed;
-    if (!getConnected() || !frameState().sourceFrame(time, source, index, &failure)) {
+    if (!getConnected() || !frameState().sourceGeometry(_name, time, source, &failure)) {
       throw OFX::Host::Property::Exception(failure);
     }
-    return OfxRectD{source.x * source.pixelAspectRatio, static_cast<double>(source.y),
-        (source.x + source.width) * source.pixelAspectRatio, static_cast<double>(source.y + source.height)};
+    return sourceCanonicalRegion(source.canonical_rod);
+  }
+
+  bool FilterClipInstance::resolveCpuSource(OfxTime time, const OfxRectD* region,
+                                           SourceFrameView& source, size_t& index,
+                                           OfxRectI& bounds) const {
+    const auto& frame = frameState();
+    int failure = kOfxStatFailed;
+    // Full fetches preserve the allocation/lookup boundary. Explicit tiled
+    // requests resolve only geometry before asking for their clipped pixels.
+    const bool tiled = region && _effect->supportsTiles() && supportsTiles();
+    OfxRectI requested{};
+    if (tiled) {
+      MondrianOpenFxSourceGeometry geometry{};
+      if (!frame.sourceGeometry(_name,time,geometry,&failure)) {
+        if (failure == kOfxStatErrMemory) { throw OFX::Host::Property::Exception(failure); }
+        return false;
+      }
+      const OfxRectI rod{geometry.x,geometry.y,geometry.x+geometry.width,geometry.y+geometry.height};
+      if (!imageViewBounds(rod, geometry.pixelAspectRatio, frame.renderScale(), region,
+                          true, requested, sourceCanonicalRegion(geometry.canonical_rod))) {
+        return false;
+      }
+    }
+    const int components = frame.namedInputs.configured() ? componentsFromName(getComponents())
+                                                          : MONDRIAN_OPENFX_FLOAT_COMPONENT_RGBA;
+    const int depth = depthFromName(getPixelDepth());
+    if (!packedPixelBytes(components, depth) ||
+        !frame.sourceFrame(_name, time, source, index, &failure, tiled ? &requested : nullptr, components, depth) ||
+        !source.pixels) {
+      if (failure == kOfxStatErrMemory) { throw OFX::Host::Property::Exception(failure); }
+      return false;
+    }
+    const OfxRectI rod{source.rod.x1,source.rod.y1,source.rod.x2,source.rod.y2};
+    // Full-image fetches need no capability property lookup/allocation before
+    // their image owner. Keep the existing allocation-failure boundary intact.
+    if (!imageViewBounds(rod, source.pixelAspectRatio, frame.renderScale(), region,
+                        tiled, bounds, sourceCanonicalRegion(source.canonical_rod))) {
+      return false;
+    }
+    if (bounds.x1 < source.x || bounds.y1 < source.y ||
+        int64_t(bounds.x2) > int64_t(source.x)+source.width ||
+        int64_t(bounds.y2) > int64_t(source.y)+source.height) {return false;}
+    return true;
+  }
+
+  void FilterClipInstance::prefetchSource(OfxTime time, const OfxRectD* region) const {
+    SourceFrameView source{};
+    size_t index = 0;
+    OfxRectI bounds{};
+    resolveCpuSource(time, region, source, index, bounds);
   }
 
   /// override this to fill in the image at the given time.
@@ -234,40 +348,60 @@ namespace MondrianOpenFx {
   OFX::Host::ImageEffect::Image* FilterClipInstance::getImage(OfxTime time, const OfxRectD *optionalBounds)
   {
     const auto& frame = frameState();
-    if (!getConnected() || !frame.imagesAvailable || (!isOutput() && !frame.input) ||
-        (isOutput() && (!frame.output || !frame.outputAvailable || !frame.outputRodReady || frame.outputPixelCount == 0 || time != frame.info.frame)) || !std::isfinite(time)) {
+    if (!getConnected() || !frame.imagesAvailable || (!isOutput() && !frame.hasInput(_name)) ||
+        (isOutput() && (!(frame.output || (frame.deviceImages && frame.deviceImages->outputBuffer)) ||
+            !frame.outputAvailable || !frame.outputRodReady || frame.outputPixelCount == 0 ||
+            time != frame.info.frame)) || !std::isfinite(time)) {
       return nullptr;
     }
     if (!isOutput() && time != frame.info.frame &&
         (!_effect->temporalAccess() || !temporalAccess())) { return nullptr; }
-    if (!isOutput()) {
-      SourceFrameView source{};
-      size_t index = 0;
-      int failure = kOfxStatFailed;
-      if (!frame.sourceFrame(time, source, index, &failure) || !source.pixels) {
-        if (failure == kOfxStatErrMemory) { throw OFX::Host::Property::Exception(failure); }
-        return nullptr;
+    SourceFrameView source{};
+    size_t index = 0;
+    if (const auto* device = frame.deviceImages) {
+      // Device image data names the whole allocation. The current Source was
+      // already resolved, priced and uploaded before entering plugin code.
+      if (!isOutput()) {
+        if (time != frame.info.frame || _name != kOfxImageEffectSimpleSourceClipName) { return nullptr; }
+        return new FrameImage(*this, device->source, device->sourceIndex,
+                              {0, 0, frame.info.width, frame.info.height});
       }
-    }
-    if (isOutput()) {
       std::lock_guard<std::mutex> lock(_outputFetchMutex);
-      auto* image = new FrameImage(*this, time);
-      // Initialize only when the current render actually requests Output.
-      // An unfetched/denied frame never writes the caller's staging buffer.
-      if (!_outputFetched) {
-        auto* diagnostic = frame.renderDiagnostic;
-        const auto started = diagnostic ? DiagnosticClock::now() : DiagnosticClock::time_point{};
-        std::fill(frame.output, frame.output + frame.outputPixelCount, OfxRGBAColourF{0, 0, 0, 0});
-        if (diagnostic) {
-          diagnostic->output_clear_calls = 1;
-          diagnostic->output_clear_bytes = frame.outputPixelCount * sizeof(OfxRGBAColourF);
-          if (!diagnosticNanoseconds(started, diagnostic->output_clear_ns)) { diagnostic->counter_overflowed = 1; }
-        }
-        _outputFetched = true;
-      }
+      auto* image = new FrameImage(*this, source, index, frame.outputPixelRod);
+      // The device allocation was initialized before the action.
+      _outputInitialization = OutputInitialization::Full;
       return image;
     }
-    return new FrameImage(*this, time);
+    OfxRectI bounds = frame.outputRenderWindow;
+    if (!isOutput()) {
+      const OfxRectD* region = optionalBounds;
+      if (!region && frame.outputAvailable) { region = frame.inputRenderRoi(_name); }
+      if (!resolveCpuSource(time, region, source, index, bounds)) { return nullptr; }
+    }
+    if (isOutput()) {
+      // A tiled Output fetch borrows a view of the same staged raster. The
+      // view changes Bounds and Data; RoD, stride and lifetime stay frame-owned.
+      if (optionalBounds && _effect->supportsTiles() && supportsTiles() &&
+          !imageViewBounds(frame.outputPixelRod, getAspectRatio(), frame.renderScale(),
+                           optionalBounds, true, bounds, frame.outputCanonicalRod)) {
+        return nullptr;
+      }
+      std::lock_guard<std::mutex> lock(_outputFetchMutex);
+      if (frame.sparseOutput) {
+        if (!frame.sparseOutput->expose(bounds)) {
+          throw OFX::Host::Property::Exception(kOfxStatErrMemory);
+        }
+        // Each exposed page is initially zero. Earlier overlapping handles
+        // remain writable and their contents must survive this fetch.
+        auto* image = new FrameImage(*this, source, index, bounds);
+        _outputInitialization = OutputInitialization::Window;
+        return image;
+      }
+      auto* image = new FrameImage(*this, source, index, bounds);
+      initializeOutput(bounds);
+      return image;
+    }
+    return new FrameImage(*this, source, index, bounds);
   }
 
 } // MondrianOpenFx

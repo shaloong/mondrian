@@ -8,7 +8,7 @@
 
 ### 0.1 产品主线
 
-Mondrian 不应与 Resolve、Premiere 比“AI 功能数量”，而应集中形成一条可被用户感知、又能由小团队支撑的主线：
+Mondrian 的分析与剪辑工作流应围绕以下主线展开。
 
 **本地优先的可编辑分析资产 → 可信的粗剪与局部修复 → 所有结果可回退、可修正、可复算。**
 
@@ -17,7 +17,7 @@ Mondrian 不应与 Resolve、Premiere 比“AI 功能数量”，而应集中形
 1. **中文/多语素材理解与文本粗剪**：转写、词级定位、删字即剪片、全文搜索、视觉语义搜索、OCR 搜索；
 2. **可信的运动选区与变速**：把现有平面/平移 Mask 跟踪产品化，再接 SAM 2.1 Roto 和 RIFE 变速，统一失败提示、局部重算和确定性回退。
 
-这两组工作流能分别对标 Premiere/Resolve 的高频生产力功能，又能用“中文、OCR、全本地、可检查分析证据”形成差异。
+这两组工作流优先支持中文、OCR、本地处理和可复查的分析证据。
 
 ### 0.2 优先级结论
 
@@ -27,7 +27,7 @@ Mondrian 不应与 Resolve、Premiere 比“AI 功能数量”，而应集中形
 | P0 | ASR + 词级对齐 + 文本剪辑 | **集成模型，自研编辑语义与 UX** | 形成第一个完整英雄工作流 |
 | P0 | 现有 Mask 跟踪产品化 | **深化已有实现** | 失败帧可见、锚点重跟、人工修正不丢失 |
 | P0 | 场景切分、响度、多机位同步基础 | **经典算法优先** | 为搜索、Retime、多机位提供确定性底座 |
-| P1 | 本地视觉/文本/OCR 联合搜索 | **SigLIP 2 + OCR + 自研索引/排序** | 中文搜索优于 Premiere 当前仅英语视觉查询的空档 |
+| P1 | 本地视觉/文本/OCR 联合搜索 | **SigLIP 2 + OCR + 自研索引/排序** | 验证中文搜索和屏幕文字检索的准确率 |
 | P1 | SAM 2.1 交互 Roto | **可替换后端，先 SAM 2.1** | 点/框提示、双向传播、局部纠错、可编辑 Mask 输出 |
 | P1 | RIFE 变速补帧 | **先垂直集成，不先造通用光流平台** | 2×/4× 慢放、cut 门控、失败回退、代理/导出双档 |
 | P1 | 2D 稳定 | **复用现有轨迹，自研路径与裁切优化** | 先交付确定性稳定，再由失败集决定 mesh/flow |
@@ -46,7 +46,7 @@ Mondrian 不应与 Resolve、Premiere 比“AI 功能数量”，而应集中形
 
 原报告的“P0 全 CPU”也不成立。ASR 可以提供 CPU 保底，但语义搜索、SAM、RIFE 的有竞争力体验都需要硬件加速。正确产品承诺是：**基础编辑不依赖 ML；分析功能有 CPU/通用加速保底；高质量档按能力显式开放。**
 
-### 0.4 怎样接近或超过竞品
+### 0.4 工作流质量与失败恢复
 
 | 工作流 | 近期“追平”标准 | Mondrian 应争取的“超过”点 | 不投入的方向 |
 |---|---|---|---|
@@ -57,7 +57,7 @@ Mondrian 不应与 Resolve、Premiere 比“AI 功能数量”，而应集中形
 | 稳定 | 2D 路径平滑与自动裁切 | 支持一组真实相机后的 gyro + rolling shutter 联合校正 | 一开始承诺所有相机遥测格式 |
 | 深度/Relight | 可缓存深度、景深/雾/选区 | Depth AOV 是可复用标准资产，Relight 确定性且可关键帧 | 逐帧生成式重打光 |
 
-竞争优势应落在完整工作流和失败恢复，不落在“默认模型比竞品多一个版本”。Resolve 21 已把内容搜索、具体人脸搜索、剧本组装和语音生成做进产品（[Blackmagic Resolve 21](https://www.blackmagicdesign.com/products/davinciresolve/whatsnew)）；Premiere 已经有本地 Media Intelligence、文本剪辑和云端 Extend。功能名称层面的空白很少，剩下的机会是中文、本地、透明证据和深度编辑语义。
+用中文素材检索、失败后恢复编辑和证据回查评估完整工作流。
 
 ## 1. 决策约束与评估方法
 
@@ -111,7 +111,7 @@ AnalysisArtifact
 - `.mdp` 保存可复算 recipe、用户采纳的编辑结果和必要的人工修正；
 - 用户修订过的 transcript 是 author data，原始 ASR 假设仍是 derived artifact；
 - 搜索 embedding、稠密 flow、深度帧不进入项目文件；
-- 可选 sidecar 用于跨项目/机器复用，但必须绑定完整媒体 fingerprint 和 schema；Adobe 也把本地分析结果放在 cache 或 `.prmi` sidecar，而不是把模型状态混入时间线语义（[Adobe Media Intelligence](https://helpx.adobe.com/lu_en/premiere-pro/using/media-intelligence-and-search-panel.html)）。
+- 可选 sidecar 用于跨项目和机器复用，必须绑定完整媒体 fingerprint 和 schema。模型状态留在分析层。
 - 大产物按约 8–32 帧或 64–256 MiB 切 immutable shard；每个 shard 可原子写入，但只有完整 manifest 才能发布“成功”。取消、超时和 superseded attempt 产生的部分 shard 不得被上层解释为完整结果。
 
 ### 2.3 共享什么，不共享什么
@@ -185,7 +185,7 @@ Windows 路线：
 
 ### 3.2 搜索：视觉、台词、OCR 三路融合，不做“大模型问答”
 
-Premiere 的视觉搜索在设备本地运行、结果可缓存，但官方截至 2025 文档仍只支持英语视觉查询；2026 文档也说明它不识别/标注具体人物（[Adobe 文档](https://helpx.adobe.com/lu_en/premiere-pro/using/media-intelligence-and-search-panel.html)、[2026 FAQ](https://helpx.adobe.com/fr/premiere/desktop/organize-media/file-organization/media-intelligence-and-search-panel.html)）。Mondrian 的现实差异点是中文、OCR 和透明的三路证据，不是再做一个聊天框。
+中文检索应分别呈现视觉、文本和 OCR 证据，并允许用户定位到原始片段。
 
 #### 明确选型
 
@@ -253,7 +253,7 @@ SEA-RAFT 有不确定度输出、BSD-3 且比 RAFT 更高效，适合作为未�
 
 - 2D 默认档：复用现有平面轨迹，路径平滑 + 自动裁切/缩放 + 用户 smooth/crop 控制；
 - mesh warp 只有在 2D 基准明确出现前景/背景视差失败后再做；
-- gyro 路线仍有质量价值，但已经不是无人覆盖的市场空白。Gyroflow 已公开 Resolve/Nuke/Vegas 的 OFX 以及 Adobe 工作流插件（[Gyroflow](https://github.com/gyroflow/gyroflow)、[Gyroflow plugins](https://github.com/gyroflow/gyroflow-plugins)）；
+- 陀螺仪数据可用于运动轨迹估计。可参考 [Gyroflow](https://github.com/gyroflow/gyroflow) 及其 [插件](https://github.com/gyroflow/gyroflow-plugins) 的数据接入方式。
 - 近期先支持“用户安装 Gyroflow → 外部分析/烘焙稳定媒体 → 作为新 Asset 回到 Mondrian”的明确工作流，或交换项目/遥测，不分发其 GPL 核心；
 - 只有该工作流使用率和用户摩擦证明值得内建时，再自研一个格式族。工程量主要在遥测格式、时间对齐、镜头标定、逐行曝光和相机样本库，不是姿态积分公式；
 - 自研时先只承诺一个格式族和一组真实相机，经过 30/60 分钟时间漂移、不同裁切/电子防抖和 VFR 素材验证后再扩展。
@@ -270,7 +270,7 @@ SEA-RAFT 有不确定度输出、BSD-3 且比 RAFT 更高效，适合作为未�
 4. 说话人分离用于检索与 SmartSwitch，但不作为文本剪辑 v1 的阻塞条件；
 5. stem separation、音乐 Remix、V2A、改口型后置。
 
-Premiere 2026 已将生成音乐、音效和声景放入 beta（[Adobe 文档](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-with-generative-ai/add-generated-music-to-your-timeline.html)），跟进这类功能需要持续模型/API 成本，不能成为 Mondrian 小团队的近期护城河。
+生成音乐、音效和声景需要持续的模型与服务成本，近期优先完善已有音频工作流。
 
 估算：响度 + 同步 3–4 工程人月；对白增强 3–5；可靠 SmartSwitch 5–8。
 
@@ -301,8 +301,8 @@ SmartSwitch 也不能简化成 Light-ASD：
 - 先交付 Depth AOV、景深、雾、深度选区，再做 normal 推导和确定性光源；
 - 深度缓存必须是代理分辨率、按需时间 chunk/tile、带预算的 LRU。1080p 单通道 FP16 约 4.15 MB/帧，一小时 30 fps 已约 448 GB；绝不能默认把整片全分辨率 EXR 写盘。flow 的体积更高，更需按区间和消费者需求生成；
 - 不承诺单帧 metric depth 等于可用于精确 CG 合成的摄像机几何；
-- 首版产品名应是 Surface Relight / Light Shaping，不声称重建材质、移除原光或产生物理正确投影阴影；Blackmagic 自身也把 Relight 描述为由深度幻觉塑造现有照明，而非真实 3D 几何（[Resolve 18.5 guide](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_18.5_Beta_New_Features_Guide.pdf)）；
-- 逐帧扩散 Relight 不进主链路，但 2026 的 LiveLight 已报告流式长视频和实时级结果，应纳入质量对标。其 MIT 仓库并不自动覆盖 Stable Diffusion/VAE/depth 等外部权重链，未审完前不打包（[LiveLight](https://github.com/mayuelala/LiveLight)）。
+- 首版使用 Surface Relight / Light Shaping 表述基于深度的照明调整。材质重建、原光移除和物理投影阴影超出该方法的能力范围。
+- 逐帧扩散 Relight 不进主链路，但 2026 的 LiveLight 已报告流式长视频和实时级结果，应纳入质量评估。其 MIT 仓库并不自动覆盖 Stable Diffusion/VAE/depth 等外部权重链，未审完前不打包（[LiveLight](https://github.com/mayuelala/LiveLight)）。
 
 #### Camera Solve
 
@@ -326,7 +326,7 @@ SmartSwitch 也不能简化成 Light-ASD：
 
 近期只做确定性 deband、deflicker、程序化 grain 和轻量时域降噪。重型超分/修复建立离线对比 harness，只有用户愿意为其等待、目标语料显著胜过经典基线、且能用单个可分发模型覆盖主要机器时再产品化。
 
-生成式只保留 provider 接口。Adobe 官方明确 Extend 需要把 1.5–3 秒片段发到云端，视频最多延长 2 秒、音频 10 秒，并存在 8-bit 输出和地区不可用等限制（[Adobe Generative Extend FAQ](https://helpx.adobe.com/ca/premiere/desktop/edit-projects/edit-with-generative-ai/generative-extend-faq.html)）；但 2026-07/08 的 Premiere beta 已进一步加入 Generate Media Tool，在时间线上生成视频、音效、音乐和 soundscape，因此“生成式已经只收敛为 2 秒 Extend”也不再是完整竞品事实（[Adobe Generate Media](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-with-generative-ai/generative-media-tool-overview.html)）。
+生成式功能近期只保留 provider 接口。接入前评估上传范围、处理时长、输出位深、地区可用性和持续成本。
 
 Mondrian 仍应坚持补丁型入口，因为它能限制成本和失败范围。云端 provider 必须逐任务显示上传范围和预估成本，生成结果作为新媒体 Asset，并记录 provider/model/prompt/seed/hash/费用与来源声明；普通项目语义不能依赖云模型仍在线。端侧 Wan 2.2 只保留实验包：官方 TI2V-5B 的 5 秒 720p 在 RTX 4090 仍约需数分钟，不是面向普通用户的默认隐私档（[Wan 2.2 model card](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B)）。
 
@@ -493,7 +493,7 @@ AI-BOM 可映射到 SPDX 3.0 AI Profile，签名可使用 Sigstore/cosign 的 bl
 | 学习点跟踪升级 | 每 100 帧人工修正次数相对经典 provider 降低 ≥30%，12 GB GPU 可运行 | 留在内部 benchmark，不进默认模型包 |
 | Roto | 中位人工修正 ≤1 次/100 帧；低可信区间能覆盖 ≥90% 灾难失败 | 停止全片传播承诺，缩短区间或保留实验功能 |
 | RIFE Retime | 2× 慢放盲测优于 frame blend ≥70%；灾难 artifact 检出召回 ≥90% | 只保留 frame blend 或明确 beta |
-| 2D Stabilize | 相对未稳定盲测偏好 ≥80%；与 Resolve 偏好率不低于 45%，额外裁切不高 3 个百分点 | 优化路径/裁切；不靠 mesh/flow 掩盖全局策略问题 |
+| 2D Stabilize | 相对未稳定盲测偏好 ≥80%；与固定参考输出相比的盲测偏好率不低于 45%，额外裁切不高 3 个百分点 | 优化路径/裁切；不靠 mesh/flow 掩盖全局策略问题 |
 | 联合搜索 | 500 条中文真实查询 Recall@10 ≥90%，索引后查询 p95 <100 ms | 优先改抽帧、OCR 去重和融合排序，不升级更大 embedding |
 | 多机位同步 | 中位偏差 ≤10 ms、P95 ≤20 ms；2 小时残余漂移 ≤20 ms；错误自动同步 <1% | 标红低相关段并要求用户锚点，不强行同步 |
 | Camera Solve | 适用镜头成功率 ≥80%，中位重投影误差 <0.7 px、P95 <1.5 px | 保持外部交换/spike，不产品化 |
@@ -520,8 +520,8 @@ AI-BOM 可映射到 SPDX 3.0 AI Profile，签名可使用 Sigstore/cosign 的 bl
 | NC 模型可作 teacher 自研规避 | 删除默认建议，必须逐许可证与法务确认训练/输出权利 |
 | 画质增强绑定一长串 SOTA | 先建真实退化评测与确定性修复；重型模型通过用户等待意愿和目标语料 gate |
 | 智能音频全链路纯 MIT | 分开审代码、权重、对齐器和说话人模型；SenseVoice/pyannote 等均有独立条款 |
-| 生成式已收敛为 2 秒 Extend | 补丁型仍适合 Mondrian，但竞品已扩展到视频、音乐、音效和 soundscape 生成 |
-| Resolve 式 Relight 1–2 人月达 80% | 改称 Light Shaping；先 depth effects，再以用户盲测决定是否扩展 Relight |
+| 生成式只覆盖短片段延长 | 先评估局部修补，视频和音频生成另行验证成本与适用范围 |
+| 短期内实现完整重打光 | 先验证基于深度的局部照明调整，再以用户盲测决定是否扩展 |
 | Mocha OEM 通道成熟 | 公开资料不足以证明可采购 OEM SDK；优先外部交换，内部 tracker 连续不达标才询价 |
 | 端侧 + 买断是技术路线 | 改为 local-first 能力原则；商业定价与模型/API 成本独立决策 |
 
@@ -531,4 +531,4 @@ AI-BOM 可映射到 SPDX 3.0 AI Profile，签名可使用 Sigstore/cosign 的 bl
 
 如果只能选一个视觉差异项，先把**现有平面 Mask 跟踪做到可救、可修、可重算**，再根据用户失败素材在 SAM 2.1 Roto 与 RIFE Retime 中选一个产品化。第二年的押注由真实使用数据在稳定/gyro 外部工作流与 Depth/Light Shaping 之间选择，不从零训练视觉大模型。
 
-Mondrian 最可能超越竞品的地方，不是单次推理分数，而是：分析资产拥有精确来源与版本、失败可见、修正不丢、后台工作不伤播放、任何结果最终都通过同一 authoring transaction 和 Preview/Export 语义。这正是现有架构已经具备、而应继续放大的优势。
+验收时检查分析资产来源与版本、失败提示、修正持久化和后台任务对播放的影响。所有结果都经过同一套创作事务和预览、导出流程。

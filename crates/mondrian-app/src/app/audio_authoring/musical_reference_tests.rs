@@ -5,7 +5,10 @@ use crate::app::product_action::{
 };
 use crate::app::ui_actions::sequence_set_musical_time_reference_action;
 use crate::app::AppState;
-use mondrian_core::{MusicalTimeReference, MusicalTimeSignature, SequenceId, TimelineTime};
+use mondrian_core::{
+    MusicalMeterChange, MusicalTempoChange, MusicalTimeReference, MusicalTimeSignature,
+    MusicalTimeline, SequenceId, TimelineTime,
+};
 use mondrian_editor_state::Action;
 use mondrian_timeline::Sequence;
 
@@ -21,7 +24,7 @@ fn reference() -> MusicalTimeReference {
 fn action(sequence_id: SequenceId, reference: Option<MusicalTimeReference>) -> Action {
     sequence_set_musical_time_reference_action(SequenceSetMusicalTimeReferencePayload {
         sequence_id,
-        reference,
+        reference: reference.map(Into::into),
     })
 }
 
@@ -34,16 +37,36 @@ fn musical_reference_public_edit_history_and_archive_preserve_unrelated_author_s
     let initial = state.project_author_generation();
     let binding = state.current_audio_playback_author_binding().unwrap();
     let before_revision = state.active_sequence().unwrap().revision;
-    let reference = reference();
+    let steps = [
+        MusicalTempoChange::new(TimelineTime::new(-2, 1).unwrap(), TimelineTime::ONE).unwrap(),
+        MusicalTempoChange::new(
+            TimelineTime::new(1, 3).unwrap(),
+            TimelineTime::new(1, 2).unwrap(),
+        )
+        .unwrap(),
+    ];
+    let timeline = MusicalTimeline::with_tempo_changes(reference(), steps.into())
+        .unwrap()
+        .with_meter_changes(
+            vec![MusicalMeterChange {
+                time: steps[1].time(),
+                signature: MusicalTimeSignature::new(5, 4).unwrap(),
+            }]
+            .into(),
+        )
+        .unwrap();
     let typed = ProductAction::Sequence(SequenceProductAction::SetMusicalTimeReference(
-        SequenceSetMusicalTimeReferencePayload { sequence_id: id, reference: Some(reference) },
+        SequenceSetMusicalTimeReferencePayload {
+            sequence_id: id,
+            reference: Some(timeline.clone()),
+        },
     ));
     assert!(state.product_action_availability().allows(&typed));
     assert_eq!(
         ProductAction::decode_external(&typed.clone().into_external_action()).unwrap(),
         Some(typed.clone())
     );
-    state.dispatch_action(action(id, Some(reference))).unwrap();
+    state.dispatch_action(typed.clone().into_external_action()).unwrap();
     assert_eq!(state.project_author_generation(), initial + 1);
     assert!(!state.product_action_availability().allows(&typed));
     assert_ne!(
@@ -51,11 +74,11 @@ fn musical_reference_public_edit_history_and_archive_preserve_unrelated_author_s
         binding
     );
     let mut expected = sequence.clone();
-    expected.audio_program.musical_time_reference = Some(reference);
+    expected.audio_program.musical_timeline = Some(timeline.clone());
     assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&expected));
     assert!(state.active_sequence().unwrap().revision > before_revision);
     let history = state.authoring.as_ref().unwrap().history().diagnostics();
-    state.dispatch_action(action(id, Some(reference))).unwrap();
+    state.dispatch_action(typed.into_external_action()).unwrap();
     assert_eq!(state.project_author_generation(), initial + 1);
     assert_eq!(
         state.authoring.as_ref().unwrap().history().diagnostics(),
@@ -71,13 +94,13 @@ fn musical_reference_public_edit_history_and_archive_preserve_unrelated_author_s
     assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&expected));
     state.dispatch_action(action(id, None)).unwrap();
     assert_eq!(
-        state.active_sequence().unwrap().audio_program.musical_time_reference,
+        state.active_sequence().unwrap().audio_program.musical_timeline,
         None
     );
     assert!(state.undo_timeline().unwrap());
     assert_eq!(
-        state.active_sequence().unwrap().audio_program.musical_time_reference,
-        Some(reference)
+        state.active_sequence().unwrap().audio_program.musical_timeline,
+        Some(timeline)
     );
 
     let directory = tempfile::tempdir().unwrap();
@@ -142,11 +165,11 @@ fn musical_reference_action_keeps_explicit_owner_after_navigation() {
     state.dispatch_action(retained).unwrap();
     assert_eq!(state.active_sequence_id(), Some(second));
     assert_eq!(
-        state.active_sequence().unwrap().audio_program.musical_time_reference,
+        state.active_sequence().unwrap().audio_program.musical_time_reference(),
         None
     );
     assert_eq!(
-        state.sequence_by_id(first).unwrap().audio_program.musical_time_reference,
+        state.sequence_by_id(first).unwrap().audio_program.musical_time_reference(),
         Some(reference())
     );
 }

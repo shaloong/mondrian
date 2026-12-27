@@ -5,6 +5,7 @@
 pub mod atlas;
 pub mod font;
 pub mod layout;
+mod paint_cache;
 pub mod render;
 pub mod single_line;
 

@@ -441,7 +441,12 @@ impl OwnedWindowsHandle {
     fn new(raw: windows_sys::Win32::Foundation::HANDLE) -> Option<Self> {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
-        (!raw.is_null() && raw != INVALID_HANDLE_VALUE).then_some(Self(raw))
+        // Ownership starts only after admission; eagerly constructing a rejected
+        // owner would close the failed handle and overwrite its creation error.
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        Some(Self(raw))
     }
 
     fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
@@ -525,6 +530,60 @@ mod tests {
         ];
 
         assert!(checked_aggregate_process_memory(&processes).is_err());
+    }
+
+    #[test]
+    fn rejected_windows_memory_handles_preserve_creation_error() {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, INVALID_HANDLE_VALUE,
+        };
+
+        for (raw, expected) in [
+            (std::ptr::null_mut(), ERROR_ACCESS_DENIED),
+            (INVALID_HANDLE_VALUE, ERROR_BAD_LENGTH),
+        ] {
+            // SAFETY: these APIs only access the calling test thread's error slot.
+            unsafe { SetLastError(expected) };
+            let rejected = OwnedWindowsHandle::new(raw);
+            let observed = unsafe { GetLastError() };
+            assert!(
+                rejected.is_none(),
+                "failed creation cannot acquire handle ownership"
+            );
+            assert_eq!(
+                observed, expected,
+                "refusal must not close an invalid handle"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_process_memory_open_reports_original_windows_error() {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
+        };
+
+        // Windows reserves PID0 for the System Idle Process: OpenProcess must
+        // fail. Compare the real API error, independent of project defaults.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        let expected = std::io::Error::last_os_error();
+        assert!(raw.is_null());
+        assert_eq!(
+            expected.raw_os_error(),
+            Some(ERROR_INVALID_PARAMETER as i32)
+        );
+        let actual = open_process_for_memory(0).err().expect("reserved PID must refuse");
+        assert!(
+            actual.ends_with(&expected.to_string()),
+            "adapter must preserve the creation error: expected {expected}, observed {actual}"
+        );
     }
 
     #[test]

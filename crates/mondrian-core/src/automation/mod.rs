@@ -3,11 +3,17 @@
 //! 提供共享的关键帧轨道、动态属性值、属性包和 mutation API，
 //! 让内建属性、效果参数和未来 Extension 属性走同一条链路。
 
+mod bytes;
 mod mask_correspondence;
+mod parametric;
 mod query;
+pub use bytes::{ParameterBytes, ParameterBytesTooLarge, MAX_PARAMETER_BYTES};
 pub use mask_correspondence::{
     MaskCorrespondenceError, MaskCorrespondenceInterpolation, MaskCorrespondencePoint,
     MaskCorrespondencePoints, MAX_MASK_CORRESPONDENCE_POINTS,
+};
+pub use parametric::{
+    ParametricCurveError, ParametricCurves, ParametricPoint, ParametricPointEdit,
 };
 pub use query::{AutomationQueryError, AutomationQueryTime, PreparedPropertyQuery};
 
@@ -119,6 +125,8 @@ pub enum PropertyValue {
     Vec4([f32; 4]),
     /// A bounded normalized transfer curve edited as stable ordered control points.
     Curve(NormalizedCurve),
+    /// Ordered multi-channel curves with a provider-defined input domain.
+    ParametricCurves(ParametricCurves),
     /// A bounded set of include/exclude samples for a three-dimensional color qualifier.
     QualifierSamples(QualifierSampleSet),
     Enum(String),
@@ -126,6 +134,7 @@ pub enum PropertyValue {
     /// A picture source address with static, exact retiming; resolved by the host.
     VisualSource(crate::VisualSourceReference),
     Text(String),
+    Bytes(ParameterBytes),
     /// A stable reference to a mask owned by the same clip, or an unbound field.
     MaskReference(Option<crate::MaskId>),
     /// Stable editable pairs on two mask contours.
@@ -155,11 +164,13 @@ pub enum PropertyValueType {
     Color,
     Vec4,
     Curve,
+    ParametricCurves,
     QualifierSamples,
     Enum,
     Resource,
     VisualSource,
     Text,
+    Bytes,
     MaskReference,
     MaskCorrespondencePoints,
 }
@@ -645,11 +656,23 @@ pub struct AnimatablePropertyUiMetadata {
     pub group_name: Option<String>,
     #[serde(default)]
     pub supports_spatial: bool,
+    /// Definition default for user edits before instance presentation is available.
+    #[serde(default)]
+    pub initially_disabled: bool,
+    /// Retain the parameter in author state without exposing a generic Inspector control.
+    #[serde(default)]
+    pub hidden_in_inspector: bool,
     /// Definition-owned order within one Inspector group.
     ///
     /// `None` preserves deterministic address ordering for older author data.
     #[serde(default)]
     pub display_order: Option<u32>,
+    /// Optional provider captions in transfer-curve channel order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parametric_channel_labels: Option<AuthoringList<String>>,
+    /// Native parameter name when the provider declares a curve background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parametric_background: Option<String>,
 }
 
 /// Definition-owned text editor shape, independent from the current value.
@@ -694,6 +717,9 @@ pub struct ParameterSchema {
     pub allowed_interpolations: Vec<ParameterInterpolation>,
     /// Stable choices for `PropertyValue::Enum`; empty for other value types.
     pub enum_options: Vec<ParameterEnumOption>,
+    /// Where an enum's executable membership is resolved.
+    #[serde(default)]
+    pub enum_domain: ParameterEnumDomain,
     /// Whether a value change can invalidate rendered or analysed output.
     pub cache_impact: ParameterCacheImpact,
 }
@@ -703,7 +729,12 @@ impl ParameterSchema {
     pub fn v1(parameter_id: ParameterId, default_value: PropertyValue) -> Self {
         let message_id = format!("{}.label", parameter_id.as_str());
         let value_type = default_value.value_type();
-        let is_animatable = value_type.supports_animation();
+        // Whole-value keys are an explicit capability of the effect.
+        let is_animatable = value_type.supports_animation()
+            && !matches!(
+                value_type,
+                PropertyValueType::Bytes | PropertyValueType::ParametricCurves
+            );
         let allowed_interpolations = if matches!(
             value_type,
             PropertyValueType::Bool
@@ -711,6 +742,7 @@ impl ParameterSchema {
                 | PropertyValueType::IntVec2
                 | PropertyValueType::IntVec3
                 | PropertyValueType::Curve
+                | PropertyValueType::ParametricCurves
                 | PropertyValueType::QualifierSamples
                 | PropertyValueType::Enum
                 | PropertyValueType::Resource
@@ -718,6 +750,7 @@ impl ParameterSchema {
                 | PropertyValueType::MaskReference
                 | PropertyValueType::MaskCorrespondencePoints
                 | PropertyValueType::Text
+                | PropertyValueType::Bytes
         ) {
             vec![ParameterInterpolation::Hold]
         } else {
@@ -742,6 +775,7 @@ impl ParameterSchema {
             resource: (value_type == PropertyValueType::Resource)
                 .then(ParameterResourceContract::all_bindings),
             enum_options: Vec::new(),
+            enum_domain: ParameterEnumDomain::Declared,
             cache_impact: if matches!(
                 value_type,
                 PropertyValueType::VisualSource | PropertyValueType::MaskReference
@@ -807,6 +841,24 @@ impl ParameterSchema {
         self
     }
 
+    fn admits_enum_key(&self, key: &str) -> bool {
+        match self.enum_domain {
+            ParameterEnumDomain::Declared => {
+                self.enum_options.iter().any(|option| option.key == key)
+            }
+            ParameterEnumDomain::Instance { max_key_bytes } => {
+                key.len() <= usize::from(max_key_bytes)
+                    && !key.trim().is_empty()
+                    && !key.chars().any(char::is_control)
+            }
+            ParameterEnumDomain::InstanceOrdinal { max_options } => {
+                (key == "0" || !key.starts_with('0'))
+                    && key.bytes().all(|byte| byte.is_ascii_digit())
+                    && key.parse::<u16>().is_ok_and(|ordinal| ordinal < max_options)
+            }
+        }
+    }
+
     /// Declare whether instances may carry automation.
     pub fn with_animatable(mut self, is_animatable: bool) -> Self {
         self.is_animatable = is_animatable;
@@ -852,6 +904,7 @@ impl ParameterSchema {
             self.value_type,
             PropertyValueType::Bool
                 | PropertyValueType::Curve
+                | PropertyValueType::ParametricCurves
                 | PropertyValueType::QualifierSamples
                 | PropertyValueType::Enum
                 | PropertyValueType::Resource
@@ -859,6 +912,7 @@ impl ParameterSchema {
                 | PropertyValueType::MaskReference
                 | PropertyValueType::MaskCorrespondencePoints
                 | PropertyValueType::Text
+                | PropertyValueType::Bytes
         ) && self.allowed_interpolations != [ParameterInterpolation::Hold]
         {
             return Err(ParameterSchemaError::InterpolationTypeMismatch);
@@ -868,6 +922,7 @@ impl ParameterSchema {
                 self.value_type,
                 PropertyValueType::Bool
                     | PropertyValueType::Curve
+                    | PropertyValueType::ParametricCurves
                     | PropertyValueType::QualifierSamples
                     | PropertyValueType::Enum
                     | PropertyValueType::Resource
@@ -875,6 +930,7 @@ impl ParameterSchema {
                     | PropertyValueType::MaskReference
                     | PropertyValueType::MaskCorrespondencePoints
                     | PropertyValueType::Text
+                    | PropertyValueType::Bytes
             ) {
                 return Err(ParameterSchemaError::NumericContractTypeMismatch);
             }
@@ -925,10 +981,30 @@ impl ParameterSchema {
         }
         let mut choice_keys = std::collections::BTreeSet::new();
         let mut display_ranks = std::collections::BTreeSet::new();
+        let valid_enum_domain = match self.enum_domain {
+            ParameterEnumDomain::Declared => true,
+            ParameterEnumDomain::Instance { max_key_bytes } => {
+                self.value_type == PropertyValueType::Enum && max_key_bytes != 0
+            }
+            ParameterEnumDomain::InstanceOrdinal { max_options } => {
+                self.value_type == PropertyValueType::Enum
+                    && max_options != 0
+                    && self
+                        .enum_options
+                        .iter()
+                        .enumerate()
+                        .all(|(index, option)| option.key.parse::<usize>() == Ok(index))
+            }
+        };
+        if !valid_enum_domain {
+            return Err(ParameterSchemaError::InvalidInstanceEnumDomain);
+        }
         for option in &self.enum_options {
             if option.key.trim().is_empty()
                 || option.display_name.trim().is_empty()
                 || option.message_id.trim().is_empty()
+                || (self.enum_domain != ParameterEnumDomain::Declared
+                    && !self.admits_enum_key(&option.key))
             {
                 return Err(ParameterSchemaError::InvalidEnumOption);
             }
@@ -999,6 +1075,21 @@ impl ParameterSchema {
     }
 }
 
+/// Membership for a parameter whose value is a stable choice key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParameterEnumDomain {
+    /// The definition contains every valid key.
+    #[default]
+    Declared,
+    /// The definition supplies an initial menu. The executing instance
+    /// validates membership. Projects retain the bounded string identity.
+    Instance { max_key_bytes: u16 },
+    /// Initial labels correspond to contiguous zero-based ordinals. Projects
+    /// retain canonical decimal keys; the executing instance admits the index.
+    InstanceOrdinal { max_options: u16 },
+}
+
 /// Unit and interpretation attached to a numeric parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1017,6 +1108,8 @@ pub enum ParameterUnit {
     Milliseconds,
     /// Exact integer audio sample frames on the active Evaluation Grid.
     Samples,
+    /// Fractional frame values on the parameter provider's time base.
+    Frames,
 }
 
 /// Closed numeric interval used by hard and soft parameter bounds.
@@ -1395,6 +1488,9 @@ pub enum ParameterInvalidValuePolicy {
 /// Invalid static or externally supplied parameter schema metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParameterSchemaError {
+    /// Only enum parameters may defer membership to their executing instance.
+    #[error("invalid instance enum domain")]
+    InvalidInstanceEnumDomain,
     #[error("parameter schema version must be greater than zero")]
     ZeroSchemaVersion,
     #[error("parameter message ID cannot be empty")]
@@ -1438,6 +1534,8 @@ pub enum ParameterSchemaError {
     NumericChannelCountMismatch { expected: usize, actual: usize },
     #[error("descriptor value type does not match its default value")]
     ValueTypeMismatch,
+    #[error("parametric channel labels do not match the parameter value")]
+    ParametricChannelLabelsMismatch,
     #[error("parameter value type cannot be animated")]
     UnsupportedAnimationType,
     #[error("parameter interpolation modes are incompatible with its value type")]
@@ -1501,6 +1599,7 @@ impl PropertyValue {
             Self::Color(_) => "color",
             Self::Vec4(_) => "vec4",
             Self::Curve(_) => "curve",
+            Self::ParametricCurves(_) => "parametric_curves",
             Self::QualifierSamples(_) => "qualifier_samples",
             Self::Enum(_) => "enum",
             Self::Resource(_) => "resource",
@@ -1508,6 +1607,7 @@ impl PropertyValue {
             Self::MaskReference(_) => "mask_reference",
             Self::MaskCorrespondencePoints(_) => "mask_correspondence_points",
             Self::Text(_) => "text",
+            Self::Bytes(_) => "bytes",
         }
     }
 
@@ -1528,6 +1628,7 @@ impl PropertyValue {
             Self::Color(_) => PropertyValueType::Color,
             Self::Vec4(_) => PropertyValueType::Vec4,
             Self::Curve(_) => PropertyValueType::Curve,
+            Self::ParametricCurves(_) => PropertyValueType::ParametricCurves,
             Self::QualifierSamples(_) => PropertyValueType::QualifierSamples,
             Self::Enum(_) => PropertyValueType::Enum,
             Self::Resource(_) => PropertyValueType::Resource,
@@ -1535,6 +1636,7 @@ impl PropertyValue {
             Self::MaskReference(_) => PropertyValueType::MaskReference,
             Self::MaskCorrespondencePoints(_) => PropertyValueType::MaskCorrespondencePoints,
             Self::Text(_) => PropertyValueType::Text,
+            Self::Bytes(_) => PropertyValueType::Bytes,
         }
     }
 
@@ -1613,13 +1715,15 @@ impl PropertyValue {
             ],
             Self::Vec4(value) => value.iter().map(|component| *component as f64).collect(),
             Self::Curve(_)
+            | Self::ParametricCurves(_)
             | Self::QualifierSamples(_)
             | Self::Enum(_)
             | Self::Resource(_)
+            | Self::Text(_)
+            | Self::Bytes(_)
             | Self::VisualSource(_)
             | Self::MaskReference(_)
-            | Self::MaskCorrespondencePoints(_)
-            | Self::Text(_) => vec![],
+            | Self::MaskCorrespondencePoints(_) => vec![],
         }
     }
 
@@ -1681,13 +1785,15 @@ impl PropertyValue {
                 channel_values.get(3).copied().unwrap_or(0.0) as f32,
             ]),
             PropertyValueType::Curve
+            | PropertyValueType::ParametricCurves
             | PropertyValueType::QualifierSamples
             | PropertyValueType::Enum
             | PropertyValueType::Resource
+            | PropertyValueType::Text
+            | PropertyValueType::Bytes
             | PropertyValueType::VisualSource
             | PropertyValueType::MaskReference
-            | PropertyValueType::MaskCorrespondencePoints
-            | PropertyValueType::Text => fallback.clone(),
+            | PropertyValueType::MaskCorrespondencePoints => fallback.clone(),
         }
     }
 }
@@ -1706,14 +1812,14 @@ impl PropertyValueType {
             Self::Vec2 | Self::DoubleVec2 | Self::IntVec2 => 2,
             Self::Vec3 | Self::DoubleVec3 | Self::DoubleRgb | Self::IntVec3 => 3,
             Self::Color | Self::Vec4 | Self::DoubleColor => 4,
-            Self::Enum => 1,
+            Self::Enum | Self::Bytes | Self::ParametricCurves => 1,
             Self::Curve
             | Self::QualifierSamples
             | Self::Resource
+            | Self::Text
             | Self::VisualSource
             | Self::MaskReference
-            | Self::MaskCorrespondencePoints
-            | Self::Text => 0,
+            | Self::MaskCorrespondencePoints => 0,
         }
     }
 
@@ -1735,13 +1841,15 @@ impl PropertyValueType {
         match self {
             Self::Bool
             | Self::Curve
+            | Self::ParametricCurves
             | Self::QualifierSamples
             | Self::Enum
             | Self::Resource
+            | Self::Text
+            | Self::Bytes
             | Self::VisualSource
             | Self::MaskReference
-            | Self::MaskCorrespondencePoints
-            | Self::Text => InterpolationType::Hold,
+            | Self::MaskCorrespondencePoints => InterpolationType::Hold,
             _ => interpolation,
         }
     }
@@ -1903,27 +2011,43 @@ impl PropertyDescriptor {
 
     /// Validate the relationship between value type, default value and schema.
     pub fn validate(&self) -> std::result::Result<(), ParameterSchemaError> {
-        self.schema.validate()
+        self.schema.validate()?;
+        if let Some(labels) = &self.ui_metadata.parametric_channel_labels
+            && !matches!(&self.schema.default_value, PropertyValue::ParametricCurves(curves)
+                if !labels.is_empty() && labels.len() <= curves.channels().len()
+                    && labels.iter().all(|label| !label.contains('\0')))
+        {
+            return Err(ParameterSchemaError::ParametricChannelLabelsMismatch);
+        }
+        Ok(())
     }
 }
 
 /// Canonical scalar channel key, retaining exact integer author bits.
 /// Floating execution coordinates are derived explicitly at numeric seams.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum AnimationChannelValue {
     /// Finite continuous author value (including exactly representable vectors).
     Number(f64),
     /// Exact signed integer author value.
     Integer(i64),
+    /// Exact instance-defined key, held until the next keyframe.
+    Choice(String),
+    /// Immutable opaque payload, held until the next keyframe.
+    Bytes(ParameterBytes),
+    /// Immutable transfer shape. One timeline key covers all of its input curves.
+    ParametricCurves(ParametricCurves),
 }
 
 impl AnimationChannelValue {
-    /// Project into numeric execution or UI geometry; wide integers can round.
-    pub fn projection(self) -> f64 {
+    /// Project into curve geometry. Opaque and instance-defined values use a
+    /// categorical lane and are evaluated through the exact held value.
+    pub fn projection(&self) -> f64 {
         match self {
-            Self::Number(value) => value,
-            Self::Integer(value) => value as f64,
+            Self::Number(value) => *value,
+            Self::Integer(value) => *value as f64,
+            Self::Choice(_) | Self::Bytes(_) | Self::ParametricCurves(_) => 0.0,
         }
     }
 }
@@ -1936,6 +2060,9 @@ impl crate::AuthoringFootprint for AnimationChannelValue {
         match self {
             Self::Number(value) => collector.collect(value),
             Self::Integer(value) => collector.collect(value),
+            Self::Choice(key) => collector.collect(key),
+            Self::Bytes(value) => collector.collect(value),
+            Self::ParametricCurves(value) => collector.collect(value),
         }
     }
 }
@@ -2215,12 +2342,27 @@ impl AnimatedProperty {
                     ));
                 }
                 previous_time = Some(keyframe.time);
+                let instance_choice =
+                    self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared;
                 if matches!(keyframe.value, AnimationChannelValue::Integer(_))
                     != (self.value_type() == PropertyValueType::Int)
+                    || matches!(keyframe.value, AnimationChannelValue::Choice(_)) != instance_choice
+                    || matches!(keyframe.value, AnimationChannelValue::Bytes(_))
+                        != (self.value_type() == PropertyValueType::Bytes)
+                    || matches!(keyframe.value, AnimationChannelValue::ParametricCurves(_))
+                        != (self.value_type() == PropertyValueType::ParametricCurves)
                 {
                     return Err(parameter_value_error(
                         &self.descriptor.path,
                         "channel scalar kind does not match its property",
+                    ));
+                }
+                if let AnimationChannelValue::Choice(key) = &keyframe.value
+                    && !self.descriptor.schema.admits_enum_key(key)
+                {
+                    return Err(parameter_value_error(
+                        &self.descriptor.path,
+                        "invalid instance enum keyframe",
                     ));
                 }
                 if let AnimationChannelValue::Integer(value) = keyframe.value
@@ -2231,6 +2373,13 @@ impl AnimatedProperty {
                         "persisted integer key lies outside hard bounds",
                     ));
                 }
+                if let AnimationChannelValue::ParametricCurves(curves) = &keyframe.value {
+                    ensure_value_compatible(
+                        &self.descriptor.path,
+                        &self.descriptor.schema.default_value,
+                        &PropertyValue::ParametricCurves(curves.clone()),
+                    )?;
+                }
                 let value =
                     self.normalize_numeric_channel(expected_index, keyframe.value.projection())?;
                 if value != keyframe.value.projection() {
@@ -2239,7 +2388,8 @@ impl AnimatedProperty {
                         "persisted keyframe lies outside the parameter hard range",
                     ));
                 }
-                if matches!(self.value_type(), PropertyValueType::Enum)
+                if self.value_type() == PropertyValueType::Enum
+                    && !instance_choice
                     && (value.fract() != 0.0
                         || value < 0.0
                         || value as usize >= self.descriptor.schema.enum_options.len())
@@ -2420,6 +2570,26 @@ impl AnimatedProperty {
         &self,
         ids: &[KeyframeId],
     ) -> Result<Vec<Vec<Keyframe<AnimationChannelValue>>>> {
+        self.capture_keyframe_groups(ids)?
+            .into_iter()
+            .map(|members| {
+                if members.len() != self.channel_count() {
+                    return Err(parameter_value_error(
+                        &self.descriptor.path,
+                        "incomplete selected key",
+                    ));
+                }
+                Ok(members.into_iter().map(|member| member.keyframe).collect())
+            })
+            .collect()
+    }
+
+    /// Capture every participating channel for the selected stable identities.
+    /// Independent identities at the same time retain separate group membership.
+    pub fn capture_keyframe_groups(
+        &self,
+        ids: &[KeyframeId],
+    ) -> Result<Vec<Vec<IndexedChannelKeyframe>>> {
         let requested: HashSet<_> = ids.iter().copied().collect();
         if requested.is_empty() || requested.len() != ids.len() {
             return Err(parameter_value_error(
@@ -2428,27 +2598,28 @@ impl AnimatedProperty {
             ));
         }
         let mut groups: HashMap<_, Vec<_>> = HashMap::with_capacity(ids.len());
-        for channel in &self.channels {
-            for key in channel.keyframes() {
-                if requested.contains(&key.id) {
-                    groups.entry(key.id).or_default().push(key.clone());
+        for (channel_index, channel) in self.channels.iter().enumerate() {
+            for keyframe in channel.keyframes() {
+                if requested.contains(&keyframe.id) {
+                    groups
+                        .entry(keyframe.id)
+                        .or_default()
+                        .push(IndexedChannelKeyframe { channel_index, keyframe: keyframe.clone() });
                 }
             }
         }
         ids.iter()
             .map(|id| {
-                let keys = groups.remove(id).ok_or_else(|| {
+                let members = groups.remove(id).ok_or_else(|| {
                     parameter_value_error(&self.descriptor.path, "missing selected key")
                 })?;
-                if keys.len() != self.channel_count()
-                    || keys.iter().any(|key| key.time != keys[0].time)
-                {
+                if members.iter().any(|member| member.keyframe.time != members[0].keyframe.time) {
                     return Err(parameter_value_error(
                         &self.descriptor.path,
-                        "incomplete selected key",
+                        "inconsistent selected key time",
                     ));
                 }
-                Ok(keys)
+                Ok(members)
             })
             .collect()
     }
@@ -2503,15 +2674,14 @@ impl AnimatedProperty {
     }
 
     fn evaluate_channels(&self, time: TimelineTime) -> PropertyValue {
-        if self.value_type() == PropertyValueType::Int
-            && self.descriptor.schema.allowed_interpolations == [ParameterInterpolation::Hold]
+        if self.uses_exact_hold_channel()
             && let Some(channel) = self.channels.first()
             && !channel.keyframes.is_empty()
         {
             let index = channel.keyframes.partition_point(|key| key.time <= time).saturating_sub(1);
-            if let AnimationChannelValue::Integer(value) = channel.keyframes[index].value {
-                return PropertyValue::Int(value);
-            }
+            return self
+                .exact_hold_value_at_index(index)
+                .unwrap_or_else(|| self.static_value.clone());
         }
         let fallback = self
             .value_to_channel_values(&self.static_value)
@@ -2525,6 +2695,28 @@ impl AnimatedProperty {
             })
             .collect::<Vec<_>>();
         self.value_from_channel_values(&channels, &self.static_value)
+    }
+
+    fn uses_exact_hold_channel(&self) -> bool {
+        (self.value_type() == PropertyValueType::Int
+            && self.descriptor.schema.allowed_interpolations == [ParameterInterpolation::Hold])
+            || self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared
+            || matches!(
+                self.value_type(),
+                PropertyValueType::Bytes | PropertyValueType::ParametricCurves
+            )
+    }
+
+    fn exact_hold_value_at_index(&self, index: usize) -> Option<PropertyValue> {
+        match &self.channels.first()?.keyframes.get(index)?.value {
+            AnimationChannelValue::Integer(value) => Some(PropertyValue::Int(*value)),
+            AnimationChannelValue::Choice(key) => Some(PropertyValue::Enum(key.clone())),
+            AnimationChannelValue::Bytes(value) => Some(PropertyValue::Bytes(value.clone())),
+            AnimationChannelValue::ParametricCurves(value) => {
+                Some(PropertyValue::ParametricCurves(value.clone()))
+            }
+            AnimationChannelValue::Number(_) => None,
+        }
     }
 
     /// Return the definition's first admitted interpolation for new author keys.
@@ -2619,13 +2811,11 @@ impl AnimatedProperty {
         interpolation: InterpolationType,
     ) -> Result<()> {
         let value = self.normalize_value(value)?;
-        let channel_values = self.value_to_channel_values(&value)?;
-        let updates = channel_values.into_iter().enumerate().collect::<Vec<(usize, f64)>>();
         if self.animation_enabled
             && self.descriptor.schema.is_animatable
             && !self.channels.is_empty()
         {
-            if matches!(value, PropertyValue::Int(_)) {
+            if self.uses_exact_hold_channel() || matches!(value, PropertyValue::Int(_)) {
                 self.ensure_interpolation_allowed(interpolation.parameter_interpolation())?;
                 let mut key = self
                     .keyframe_at(time)
@@ -2633,6 +2823,11 @@ impl AnimatedProperty {
                 key.value = value;
                 self.set_exact_keyframe(key)
             } else {
+                let updates = self
+                    .value_to_channel_values(&value)?
+                    .into_iter()
+                    .enumerate()
+                    .collect::<Vec<_>>();
                 self.write_channels(time, &updates, interpolation)
             }
         } else {
@@ -2706,6 +2901,64 @@ impl AnimatedProperty {
         Ok(())
     }
 
+    /// Numeric curve editing domain. A declared schema contract owns hard limits;
+    /// otherwise the parameter's representable scalar type supplies them.
+    pub fn numeric_curve_contract(&self, channel_index: usize) -> Option<ParameterNumericContract> {
+        if !self.descriptor.schema.is_animatable || self.channel(channel_index).is_none() {
+            return None;
+        }
+        let (min, max, step) = match self.value_type() {
+            PropertyValueType::Float
+            | PropertyValueType::Vec2
+            | PropertyValueType::Vec3
+            | PropertyValueType::Vec4 => (-f64::from(f32::MAX), f64::from(f32::MAX), None),
+            PropertyValueType::Double
+            | PropertyValueType::DoubleVec2
+            | PropertyValueType::DoubleVec3 => (-f64::MAX, f64::MAX, None),
+            PropertyValueType::Int => (i64::MIN as f64, i64::MAX as f64, Some(1.0)),
+            _ => return None,
+        };
+        if let Some(contracts) = &self.descriptor.schema.numeric {
+            return contracts.get(channel_index).copied();
+        }
+        ParameterNumericContract::closed(min, max, step, ParameterInvalidValuePolicy::Clamp).ok()
+    }
+
+    /// Resolve an exact channel edit without creating another animation model.
+    pub fn edit_channel_keyframes(
+        &mut self,
+        channel_index: usize,
+        edit: ChannelKeyframeEdit,
+    ) -> Result<()> {
+        self.numeric_curve_contract(channel_index).ok_or_else(|| {
+            parameter_value_error(&self.descriptor.path, "channel has no numeric curve domain")
+        })?;
+        match edit {
+            ChannelKeyframeEdit::SetKey { keyframe } => {
+                self.set_channel_keyframe_with_group(channel_index, keyframe, true)
+            }
+            ChannelKeyframeEdit::Translate { keyframe_ids, time_delta, value_offset } => self
+                .transform_selected_keyframes(
+                    &keyframe_ids,
+                    time_delta,
+                    value_offset.map(|offset| (channel_index, offset.delta, offset.steps)),
+                    KeyframeSelectionScope::Channel(channel_index),
+                ),
+            ChannelKeyframeEdit::Remove { keyframe_ids, retain_time } => self
+                .remove_selected_keyframes(
+                    &keyframe_ids,
+                    retain_time,
+                    KeyframeSelectionScope::Channel(channel_index),
+                ),
+            ChannelKeyframeEdit::Interpolation { keyframe_ids, interpolation } => self
+                .update_selected_keyframes_interpolation(
+                    &keyframe_ids,
+                    interpolation,
+                    KeyframeSelectionScope::Channel(channel_index),
+                ),
+        }
+    }
+
     /// Atomically insert or move one canonical channel key by stable identity.
     ///
     /// The channel author value retains its numeric precision, independently of
@@ -2717,7 +2970,16 @@ impl AnimatedProperty {
     pub fn set_channel_keyframe(
         &mut self,
         channel_index: usize,
+        keyframe: Keyframe<AnimationChannelValue>,
+    ) -> Result<()> {
+        self.set_channel_keyframe_with_group(channel_index, keyframe, false)
+    }
+
+    fn set_channel_keyframe_with_group(
+        &mut self,
+        channel_index: usize,
         mut keyframe: Keyframe<AnimationChannelValue>,
+        move_group: bool,
     ) -> Result<()> {
         self.admit_channels(|candidate| {
             if !candidate.descriptor.schema.is_animatable {
@@ -2733,6 +2995,33 @@ impl AnimatedProperty {
                 ));
             }
             candidate.admit_channel_keyframe(channel_index, &mut keyframe)?;
+            if move_group
+                && candidate.channels[channel_index]
+                    .keyframes
+                    .iter()
+                    .any(|existing| existing.id == keyframe.id && existing.time != keyframe.time)
+            {
+                for (index, channel) in candidate.channels.iter_mut().enumerate() {
+                    if index == channel_index {
+                        continue;
+                    }
+                    if let Some(key_index) =
+                        channel.keyframes.iter().position(|key| key.id == keyframe.id)
+                    {
+                        if channel
+                            .keyframe_at(keyframe.time)
+                            .is_some_and(|key| key.id != keyframe.id)
+                        {
+                            return Err(parameter_value_error(
+                                &candidate.descriptor.path,
+                                "key group collides with an unselected key",
+                            ));
+                        }
+                        channel.keyframes[key_index].time = keyframe.time;
+                        channel.keyframes.sort_by_key(|key| key.time);
+                    }
+                }
+            }
             let channel = &mut candidate.channels[channel_index];
             if channel.keyframe_at(keyframe.time).is_some_and(|key| key.id != keyframe.id) {
                 return Err(parameter_value_error(
@@ -2757,28 +3046,62 @@ impl AnimatedProperty {
     /// incomplete groups and invalid values leave the entire property unchanged.
     pub fn paste_complete_keyframes(
         &mut self,
-        mut groups: Vec<Vec<Keyframe<AnimationChannelValue>>>,
+        groups: Vec<Vec<Keyframe<AnimationChannelValue>>>,
+    ) -> Result<()> {
+        if groups.iter().any(|keys| keys.len() != self.channel_count()) {
+            return Err(parameter_value_error(
+                &self.descriptor.path,
+                "invalid complete key batch",
+            ));
+        }
+        self.paste_keyframe_groups(
+            groups
+                .into_iter()
+                .map(|keys| {
+                    keys.into_iter()
+                        .enumerate()
+                        .map(|(channel_index, keyframe)| IndexedChannelKeyframe {
+                            channel_index,
+                            keyframe,
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// Replace exactly the addressed channel/time slots in one atomic batch.
+    /// All new group members agree on identity and owner time. Distinct groups
+    /// may share a time only if their channel memberships do not overlap.
+    pub fn paste_keyframe_groups(
+        &mut self,
+        groups: Vec<Vec<IndexedChannelKeyframe>>,
     ) -> Result<()> {
         self.admit_channels(|candidate| {
             let invalid =
-                || parameter_value_error(&candidate.descriptor.path, "invalid complete key batch");
+                || parameter_value_error(&candidate.descriptor.path, "invalid key group batch");
             if !candidate.descriptor.schema.is_animatable || groups.is_empty() {
                 return Err(invalid());
             }
             let mut ids = HashMap::with_capacity(groups.len());
-            let mut times = HashSet::with_capacity(groups.len());
-            for keys in &mut groups {
-                let first = keys.first().ok_or_else(invalid)?;
-                let (id, time) = (first.id, first.time);
-                if keys.len() != candidate.channel_count()
-                    || ids.insert(id, time).is_some()
-                    || !times.insert(time)
-                    || keys.iter().any(|key| key.id != id || key.time != time)
-                {
+            let mut destinations = HashSet::new();
+            let mut by_channel = vec![Vec::new(); candidate.channel_count()];
+            for members in groups {
+                let first = members.first().ok_or_else(invalid)?;
+                let (id, time) = (first.keyframe.id, first.keyframe.time);
+                if ids.insert(id, time).is_some() {
                     return Err(invalid());
                 }
-                for (index, key) in keys.iter_mut().enumerate() {
-                    candidate.admit_channel_keyframe(index, key)?;
+                for IndexedChannelKeyframe { channel_index, mut keyframe } in members {
+                    if channel_index >= candidate.channel_count()
+                        || keyframe.id != id
+                        || keyframe.time != time
+                        || !destinations.insert((channel_index, time))
+                    {
+                        return Err(invalid());
+                    }
+                    candidate.admit_channel_keyframe(channel_index, &mut keyframe)?;
+                    by_channel[channel_index].push(keyframe);
                 }
             }
             for (index, channel) in candidate.channels.iter_mut().enumerate() {
@@ -2792,8 +3115,8 @@ impl AnimatedProperty {
                         "key identity already belongs to another time",
                     ));
                 }
-                channel.keyframes.retain(|key| !times.contains(&key.time));
-                channel.keyframes.extend(groups.iter().map(|keys| keys[index].clone()));
+                channel.keyframes.retain(|key| !destinations.contains(&(index, key.time)));
+                channel.keyframes.extend(std::mem::take(&mut by_channel[index]));
                 channel.keyframes.sort_by_key(|key| key.time);
             }
             candidate.animation_enabled = true;
@@ -2812,9 +3135,9 @@ impl AnimatedProperty {
             keyframe.interp_out,
         )?;
         self.ensure_interpolation_allowed(channel_keyframe_interpolation_type(keyframe))?;
-        keyframe.value = match (self.value_type(), keyframe.value) {
+        keyframe.value = match (self.value_type(), &keyframe.value) {
             (PropertyValueType::Int, AnimationChannelValue::Integer(value)) => {
-                let PropertyValue::Int(value) = self.normalize_value(PropertyValue::Int(value))?
+                let PropertyValue::Int(value) = self.normalize_value(PropertyValue::Int(*value))?
                 else {
                     return Err(parameter_value_error(
                         &self.descriptor.path,
@@ -2823,14 +3146,52 @@ impl AnimatedProperty {
                 };
                 AnimationChannelValue::Integer(value)
             }
-            (PropertyValueType::Int, _) | (_, AnimationChannelValue::Integer(_)) => {
+            (PropertyValueType::Enum, AnimationChannelValue::Choice(key))
+                if self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared
+                    && self.descriptor.schema.admits_enum_key(key) =>
+            {
+                return Ok(())
+            }
+            (PropertyValueType::Bytes, AnimationChannelValue::Bytes(_)) => return Ok(()),
+            (
+                PropertyValueType::ParametricCurves,
+                AnimationChannelValue::ParametricCurves(curves),
+            ) => {
+                return ensure_value_compatible(
+                    &self.descriptor.path,
+                    &self.descriptor.schema.default_value,
+                    &PropertyValue::ParametricCurves(curves.clone()),
+                );
+            }
+            (
+                PropertyValueType::Int
+                | PropertyValueType::Bytes
+                | PropertyValueType::ParametricCurves,
+                _,
+            )
+            | (
+                _,
+                AnimationChannelValue::Integer(_)
+                | AnimationChannelValue::Bytes(_)
+                | AnimationChannelValue::ParametricCurves(_),
+            ) => {
                 return Err(parameter_value_error(
                     &self.descriptor.path,
                     "channel scalar kind does not match its property",
                 ));
             }
-            (_, AnimationChannelValue::Number(value)) => {
-                AnimationChannelValue::Number(self.normalize_numeric_channel(channel_index, value)?)
+            (_, AnimationChannelValue::Number(value))
+                if self.descriptor.schema.enum_domain == ParameterEnumDomain::Declared =>
+            {
+                AnimationChannelValue::Number(
+                    self.normalize_numeric_channel(channel_index, *value)?,
+                )
+            }
+            _ => {
+                return Err(parameter_value_error(
+                    &self.descriptor.path,
+                    "channel scalar kind or choice key does not match its property",
+                ));
             }
         };
         Ok(())
@@ -2932,6 +3293,16 @@ impl AnimatedProperty {
         channel_values: &[(usize, f64)],
         interpolation: InterpolationType,
     ) -> Result<()> {
+        if matches!(
+            self.value_type(),
+            PropertyValueType::Bytes | PropertyValueType::ParametricCurves
+        ) || self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared
+        {
+            return Err(parameter_value_error(
+                &self.descriptor.path,
+                "categorical channel writes require a typed value",
+            ));
+        }
         validate_channel_updates(
             self.value_type().channel_count(),
             channel_values,
@@ -3008,54 +3379,65 @@ impl AnimatedProperty {
         ids: &[KeyframeId],
         retain_time: TimelineTime,
     ) -> Result<()> {
+        self.remove_selected_keyframes(ids, retain_time, KeyframeSelectionScope::Complete)
+    }
+
+    /// Remove every member of selected stable identities, including partial groups.
+    pub fn remove_keyframe_groups(
+        &mut self,
+        ids: &[KeyframeId],
+        retain_time: TimelineTime,
+    ) -> Result<()> {
+        self.remove_selected_keyframes(ids, retain_time, KeyframeSelectionScope::Group)
+    }
+
+    fn remove_selected_keyframes(
+        &mut self,
+        ids: &[KeyframeId],
+        retain_time: TimelineTime,
+        selection_scope: KeyframeSelectionScope,
+    ) -> Result<()> {
         self.admit_channels(|candidate| {
-            let identities = ids.iter().copied().collect::<std::collections::HashSet<_>>();
-            if ids.is_empty() || identities.len() != ids.len() {
-                return Err(parameter_value_error(
-                    &candidate.descriptor.path,
-                    "key selection must be nonempty and unique",
-                ));
-            }
-            let times = candidate
-                .channels
-                .first()
-                .into_iter()
-                .flat_map(|channel| &channel.keyframes)
-                .filter(|key| identities.contains(&key.id))
-                .filter(|key| {
-                    candidate.channels.iter().skip(1).all(|channel| {
-                        channel
-                            .keyframes
-                            .binary_search_by_key(&key.time, |other| other.time)
-                            .ok()
-                            .is_some_and(|index| channel.keyframes[index].id == key.id)
-                    })
-                })
-                .map(|key| key.time)
-                .collect::<std::collections::HashSet<_>>();
-            if times.len() != ids.len() {
-                return Err(parameter_value_error(
-                    &candidate.descriptor.path,
-                    "key selection contains a stale or incomplete key",
-                ));
-            }
+            let identities = candidate.resolve_keyframe_selection(ids, selection_scope)?;
             let retained = candidate.evaluate(retain_time);
-            for channel in &mut candidate.channels {
-                channel.keyframes.retain(|key| !times.contains(&key.time));
+            let multi_channel = candidate.channel_count() > 1;
+            let mut fallback = if multi_channel {
+                candidate.value_to_channel_values(&candidate.static_value)?
+            } else {
+                Vec::new()
+            };
+            let sampled = if multi_channel {
+                candidate.value_to_channel_values(&retained)?
+            } else {
+                Vec::new()
+            };
+            let mut revised_fallback = false;
+            for (index, channel) in candidate.channels.iter_mut().enumerate() {
+                let had_keys = !channel.keyframes.is_empty();
+                channel.keyframes.retain(|key| !identities.contains(&key.id));
+                if had_keys && channel.keyframes.is_empty() && multi_channel {
+                    fallback[index] = sampled[index];
+                    revised_fallback = true;
+                }
             }
             if candidate.channels.iter().all(|channel| channel.keyframes.is_empty()) {
                 candidate.static_value = retained;
                 candidate.animation_enabled = false;
                 Ok(())
             } else {
+                if revised_fallback {
+                    candidate.static_value =
+                        candidate.value_from_channel_values(&fallback, &candidate.static_value);
+                }
                 candidate.normalize_channels()
             }
         })
     }
 
-    fn complete_keyframe_selection(
+    fn resolve_keyframe_selection(
         &self,
         ids: &[KeyframeId],
+        selection_scope: KeyframeSelectionScope,
     ) -> Result<std::collections::HashSet<KeyframeId>> {
         let identities = ids.iter().copied().collect::<std::collections::HashSet<_>>();
         if ids.is_empty() || identities.len() != ids.len() {
@@ -3063,6 +3445,36 @@ impl AnimatedProperty {
                 &self.descriptor.path,
                 "key selection must be nonempty and unique",
             ));
+        }
+        if let KeyframeSelectionScope::Channel(index) = selection_scope {
+            let channel = self.channel(index).ok_or_else(|| {
+                parameter_value_error(&self.descriptor.path, "author channel does not exist")
+            })?;
+            if channel.keyframes.iter().filter(|key| identities.contains(&key.id)).count()
+                != ids.len()
+            {
+                return Err(parameter_value_error(
+                    &self.descriptor.path,
+                    "channel selection contains a stale key",
+                ));
+            }
+            return Ok(identities);
+        }
+        if matches!(selection_scope, KeyframeSelectionScope::Group) {
+            let present: HashSet<_> = self
+                .channels
+                .iter()
+                .flat_map(|channel| &channel.keyframes)
+                .filter(|key| identities.contains(&key.id))
+                .map(|key| key.id)
+                .collect();
+            if present != identities {
+                return Err(parameter_value_error(
+                    &self.descriptor.path,
+                    "key selection contains a stale identity",
+                ));
+            }
+            return Ok(identities);
         }
         let complete = self
             .channels
@@ -3103,6 +3515,7 @@ impl AnimatedProperty {
             ids,
             TimelineTime::ZERO,
             Some((channel_index, delta, steps)),
+            KeyframeSelectionScope::Complete,
         )
     }
 
@@ -3110,7 +3523,7 @@ impl AnimatedProperty {
     /// All channels move together and validate the final topology before publication.
     /// Typed scalar values are never evaluated or reconstructed through a float projection.
     pub fn shift_keyframes(&mut self, ids: &[KeyframeId], delta: TimelineTime) -> Result<()> {
-        self.transform_selected_keyframes(ids, delta, None)
+        self.transform_selected_keyframes(ids, delta, None, KeyframeSelectionScope::Complete)
     }
 
     /// Translate complete keys in every channel and offset one numeric channel atomically.
@@ -3128,6 +3541,7 @@ impl AnimatedProperty {
             ids,
             time_delta,
             Some((channel_index, value_delta, steps)),
+            KeyframeSelectionScope::Complete,
         )
     }
 
@@ -3136,25 +3550,30 @@ impl AnimatedProperty {
         ids: &[KeyframeId],
         time_delta: TimelineTime,
         value_edit: Option<(usize, f64, i8)>,
+        selection_scope: KeyframeSelectionScope,
     ) -> Result<()> {
         self.validate()?;
         self.admit_channels(|candidate| {
-            let identities = candidate.complete_keyframe_selection(ids)?;
+            let identities = candidate.resolve_keyframe_selection(ids, selection_scope)?;
             let mut value_changed = false;
             if let Some((channel_index, delta, steps)) = value_edit {
-                let contract = candidate
-                    .descriptor
-                    .schema
-                    .numeric
-                    .as_ref()
-                    .and_then(|contracts| contracts.get(channel_index))
-                    .copied()
-                    .ok_or_else(|| {
-                        parameter_value_error(
-                            &candidate.descriptor.path,
-                            "numeric channel contract is absent",
-                        )
-                    })?;
+                let contract = if matches!(selection_scope, KeyframeSelectionScope::Channel(_)) {
+                    candidate.numeric_curve_contract(channel_index)
+                } else {
+                    candidate
+                        .descriptor
+                        .schema
+                        .numeric
+                        .as_ref()
+                        .and_then(|contracts| contracts.get(channel_index))
+                        .copied()
+                }
+                .ok_or_else(|| {
+                    parameter_value_error(
+                        &candidate.descriptor.path,
+                        "numeric channel contract is absent",
+                    )
+                })?;
                 let channel = candidate.channels.get_mut(channel_index).ok_or_else(|| {
                     parameter_value_error(&candidate.descriptor.path, "numeric channel is absent")
                 })?;
@@ -3164,16 +3583,26 @@ impl AnimatedProperty {
                     .enumerate()
                     .filter(|(_, key)| identities.contains(&key.id))
                     .map(|(index, key)| {
-                        (
+                        Ok((
                             index,
-                            match key.value {
-                                AnimationChannelValue::Integer(value) => PropertyValue::Int(value),
+                            match &key.value {
+                                AnimationChannelValue::Integer(value) => PropertyValue::Int(*value),
                                 AnimationChannelValue::Number(value) => {
-                                    PropertyValue::Double(value)
+                                    PropertyValue::Double(*value)
+                                }
+                                AnimationChannelValue::Choice(_)
+                                | AnimationChannelValue::Bytes(_)
+                                | AnimationChannelValue::ParametricCurves(_) => {
+                                    return Err(parameter_value_error(
+                                        &candidate.descriptor.path,
+                                        "categorical keys have no numeric increment",
+                                    ))
                                 }
                             },
-                        )
+                        ))
                     })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
                     .unzip();
                 let shifted = contract.offset_scalars(&values, delta, steps).ok_or_else(|| {
                     parameter_value_error(
@@ -3287,9 +3716,22 @@ impl AnimatedProperty {
         ids: &[KeyframeId],
         interpolation: InterpolationType,
     ) -> Result<()> {
+        self.update_selected_keyframes_interpolation(
+            ids,
+            interpolation,
+            KeyframeSelectionScope::Complete,
+        )
+    }
+
+    fn update_selected_keyframes_interpolation(
+        &mut self,
+        ids: &[KeyframeId],
+        interpolation: InterpolationType,
+        selection_scope: KeyframeSelectionScope,
+    ) -> Result<()> {
         self.validate()?;
         self.admit_channels(|candidate| {
-            let identities = candidate.complete_keyframe_selection(ids)?;
+            let identities = candidate.resolve_keyframe_selection(ids, selection_scope)?;
             if !candidate.descriptor.schema.is_animatable
                 || !candidate.value_type().supports_animation()
             {
@@ -3300,7 +3742,10 @@ impl AnimatedProperty {
             }
             let normalized = candidate.value_type().normalized_interpolation(interpolation);
             candidate.ensure_interpolation_allowed(normalized.parameter_interpolation())?;
-            for channel in &mut candidate.channels {
+            for (index, channel) in candidate.channels.iter_mut().enumerate() {
+                if matches!(selection_scope, KeyframeSelectionScope::Channel(selected) if selected != index) {
+                    continue;
+                }
                 for key in &mut channel.keyframes {
                     if identities.contains(&key.id) {
                         apply_keyframe_interpolation(key, normalized);
@@ -3649,13 +4094,15 @@ impl AnimatedProperty {
                 parameter_value_error(&self.descriptor.path, &error.to_string())
             })?;
         }
-        if let PropertyValue::Enum(key) = &value
-            && !self.descriptor.schema.enum_options.iter().any(|option| option.key == *key)
-        {
-            return Err(parameter_value_error(
-                &self.descriptor.path,
-                &format!("unknown enum key `{key}`"),
-            ));
+        if let PropertyValue::Enum(key) = &value {
+            return if self.descriptor.schema.admits_enum_key(key) {
+                Ok(value)
+            } else {
+                Err(parameter_value_error(
+                    &self.descriptor.path,
+                    &format!("invalid enum key `{key}`"),
+                ))
+            };
         }
         if let PropertyValue::Int(integer) = value {
             self.value_to_channel_values(&PropertyValue::Int(integer))?;
@@ -3696,11 +4143,26 @@ impl AnimatedProperty {
         &self,
         value: &PropertyValue,
     ) -> Result<Vec<AnimationChannelValue>> {
-        let numeric = self.value_to_channel_values(value)?;
-        Ok(match value {
-            PropertyValue::Int(value) => vec![AnimationChannelValue::Integer(*value)],
-            _ => numeric.into_iter().map(AnimationChannelValue::Number).collect(),
-        })
+        match value {
+            PropertyValue::Int(value) => {
+                self.value_to_channel_values(&PropertyValue::Int(*value))?;
+                Ok(vec![AnimationChannelValue::Integer(*value)])
+            }
+            PropertyValue::Enum(key)
+                if self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared =>
+            {
+                Ok(vec![AnimationChannelValue::Choice(key.clone())])
+            }
+            PropertyValue::Bytes(value) => Ok(vec![AnimationChannelValue::Bytes(value.clone())]),
+            PropertyValue::ParametricCurves(value) => {
+                Ok(vec![AnimationChannelValue::ParametricCurves(value.clone())])
+            }
+            _ => Ok(self
+                .value_to_channel_values(value)?
+                .into_iter()
+                .map(AnimationChannelValue::Number)
+                .collect()),
+        }
     }
 
     fn value_to_channel_values(&self, value: &PropertyValue) -> Result<Vec<f64>> {
@@ -3886,9 +4348,17 @@ impl AnimatedProperty {
                 self.ensure_path(&path)?;
                 self.set_channel_keyframe(channel_index, keyframe)
             }
+            PropertyMutation::EditChannelKeyframes { path, channel_index, edit } => {
+                self.ensure_path(&path)?;
+                self.edit_channel_keyframes(channel_index, edit)
+            }
             PropertyMutation::PasteCompleteKeyframes { path, keyframes } => {
                 self.ensure_path(&path)?;
                 self.paste_complete_keyframes(keyframes)
+            }
+            PropertyMutation::PasteKeyframeGroups { path, keyframes } => {
+                self.ensure_path(&path)?;
+                self.paste_keyframe_groups(keyframes)
             }
             PropertyMutation::EditKeyframe { path, keyframe_id, time, value } => {
                 self.ensure_path(&path)?;
@@ -3903,6 +4373,10 @@ impl AnimatedProperty {
             PropertyMutation::RemoveKeyframes { path, keyframe_ids, retain_time } => {
                 self.ensure_path(&path)?;
                 self.remove_keyframes(&keyframe_ids, retain_time)
+            }
+            PropertyMutation::RemoveKeyframeGroups { path, keyframe_ids, retain_time } => {
+                self.ensure_path(&path)?;
+                self.remove_keyframe_groups(&keyframe_ids, retain_time)
             }
             PropertyMutation::ShiftKeyframes { path, keyframe_ids, delta } => {
                 self.ensure_path(&path)?;
@@ -4055,6 +4529,12 @@ pub enum ParameterValueWrite {
         /// Unique component indices and their values in canonical author units.
         channel_values: Vec<(usize, f64)>,
     },
+    /// Change one transfer-curve knot in canonical, time-independent coordinates.
+    ParametricPoint {
+        parameter: AnimationParameterAddress,
+        channel: usize,
+        edit: ParametricPointEdit,
+    },
 }
 
 impl ParameterValueWrite {
@@ -4063,6 +4543,7 @@ impl ParameterValueWrite {
         match self {
             Self::Value { parameter, .. }
             | Self::Channels { parameter, .. }
+            | Self::ParametricPoint { parameter, .. }
             | Self::ResetToDefault { parameter } => parameter,
         }
     }
@@ -4087,6 +4568,20 @@ impl PropertyBag {
 
     pub fn property(&self, path: &str) -> Option<&AnimatedProperty> {
         self.properties.get(path)
+    }
+
+    /// Remap clip-local mask references after a placement-local identity fork.
+    pub fn remap_mask_references(
+        &mut self,
+        mut remap: impl FnMut(crate::MaskId) -> Option<crate::MaskId>,
+    ) {
+        for property in self.properties.values_mut() {
+            if let PropertyValue::MaskReference(Some(mask_id)) = &mut property.static_value
+                && let Some(replacement) = remap(*mask_id)
+            {
+                *mask_id = replacement;
+            }
+        }
     }
 
     /// Resolve one property through its stable instance and schema identity.
@@ -4201,6 +4696,25 @@ impl PropertyBag {
             }
             ParameterValueWrite::Channels { parameter, channel_values } => {
                 self.prepare_channel_write_by_address(parameter, time, channel_values)
+            }
+            ParameterValueWrite::ParametricPoint { parameter, channel, edit } => {
+                let (path, property) = self.property_by_address(parameter).ok_or_else(|| {
+                    parameter_value_error(
+                        parameter.parameter_id.as_str(),
+                        "parameter is unavailable",
+                    )
+                })?;
+                let PropertyValue::ParametricCurves(curves) = property.evaluate(time) else {
+                    return Err(parameter_value_error(path, "expected parametric curves"));
+                };
+                let edited = curves
+                    .edit_point(*channel, *edit)
+                    .map_err(|error| parameter_value_error(path, &error.to_string()))?;
+                self.prepare_value_write_by_address(
+                    parameter,
+                    time,
+                    PropertyValue::ParametricCurves(edited),
+                )
             }
         }
     }
@@ -4340,18 +4854,18 @@ impl PropertyBag {
         }
     }
 
-    /// Remap bound mask references when the owning clip forks its mask identities.
-    pub fn remap_mask_references(
-        &mut self,
-        mut remap: impl FnMut(crate::MaskId) -> Option<crate::MaskId>,
-    ) {
-        for property in self.properties.values_mut() {
-            if let PropertyValue::MaskReference(Some(mask_id)) = &mut property.static_value
-                && let Some(replacement) = remap(*mask_id)
-            {
-                *mask_id = replacement;
-            }
-        }
+    pub(crate) fn fork_author_identities_in_namespace(&mut self, from: &str, to: &str) {
+        self.properties = std::mem::take(&mut self.properties)
+            .into_iter()
+            .map(|(mut path, mut property)| {
+                property.fork_author_identities();
+                if let Some(suffix) = path.strip_prefix(from) {
+                    path = format!("{to}{suffix}");
+                    property.descriptor.path.clone_from(&path);
+                }
+                (path, property)
+            })
+            .collect();
     }
 
     /// Validate every property before accepting deserialized author state.
@@ -4528,8 +5042,14 @@ impl PropertyBag {
             PropertyMutation::SetChannelKeyframe { path, channel_index, keyframe } => {
                 self.require_property_mut(&path)?.set_channel_keyframe(channel_index, keyframe)
             }
+            PropertyMutation::EditChannelKeyframes { path, channel_index, edit } => {
+                self.require_property_mut(&path)?.edit_channel_keyframes(channel_index, edit)
+            }
             PropertyMutation::PasteCompleteKeyframes { path, keyframes } => {
                 self.require_property_mut(&path)?.paste_complete_keyframes(keyframes)
+            }
+            PropertyMutation::PasteKeyframeGroups { path, keyframes } => {
+                self.require_property_mut(&path)?.paste_keyframe_groups(keyframes)
             }
             PropertyMutation::EditKeyframe { path, keyframe_id, time, value } => {
                 self.edit_keyframe(&path, keyframe_id, time, value)
@@ -4538,6 +5058,9 @@ impl PropertyBag {
             PropertyMutation::RemoveKeyframes { path, keyframe_ids, retain_time } => {
                 self.require_property_mut(&path)?.remove_keyframes(&keyframe_ids, retain_time)
             }
+            PropertyMutation::RemoveKeyframeGroups { path, keyframe_ids, retain_time } => self
+                .require_property_mut(&path)?
+                .remove_keyframe_groups(&keyframe_ids, retain_time),
             PropertyMutation::ShiftKeyframes { path, keyframe_ids, delta } => {
                 self.require_property_mut(&path)?.shift_keyframes(&keyframe_ids, delta)
             }
@@ -4628,6 +5151,52 @@ impl PropertyBag {
     }
 }
 
+/// One canonical member of a logical key group. Its schema index is explicit:
+/// unrelated keys can occupy the same owner time in other channels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexedChannelKeyframe {
+    pub channel_index: usize,
+    pub keyframe: Keyframe<AnimationChannelValue>,
+}
+
+#[derive(Clone, Copy)]
+enum KeyframeSelectionScope {
+    Complete,
+    Channel(usize),
+    Group,
+}
+
+/// Author-unit displacement for a numeric curve selection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ChannelValueOffset {
+    pub delta: f64,
+    pub steps: i8,
+}
+
+/// An edit of one declared numeric channel. Time translation and deletion
+/// address every member of the selected logical key identities; value and
+/// interpolation changes address only this channel. Independent keys remain
+/// independent even when they have the same author time as another channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ChannelKeyframeEdit {
+    SetKey {
+        keyframe: Keyframe<AnimationChannelValue>,
+    },
+    Translate {
+        keyframe_ids: Vec<KeyframeId>,
+        time_delta: TimelineTime,
+        value_offset: Option<ChannelValueOffset>,
+    },
+    Remove {
+        keyframe_ids: Vec<KeyframeId>,
+        retain_time: TimelineTime,
+    },
+    Interpolation {
+        keyframe_ids: Vec<KeyframeId>,
+        interpolation: InterpolationType,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PropertyMutation {
     DefineProperty(PropertyDescriptor),
@@ -4648,12 +5217,23 @@ pub enum PropertyMutation {
         /// Exact author value, identity, time and interpolation metadata.
         keyframe: Keyframe<AnimationChannelValue>,
     },
+    /// Edit a selected numeric channel with stable logical key identity.
+    EditChannelKeyframes {
+        path: String,
+        channel_index: usize,
+        edit: ChannelKeyframeEdit,
+    },
     /// Paste complete raw channel groups with one final-topology normalization.
     PasteCompleteKeyframes {
         /// Current owner-resolved property path.
         path: String,
         /// Each group contains every declared channel in schema order.
         keyframes: Vec<Vec<Keyframe<AnimationChannelValue>>>,
+    },
+    /// Paste complete or partial logical groups, preserving explicit membership.
+    PasteKeyframeGroups {
+        path: String,
+        keyframes: Vec<Vec<IndexedChannelKeyframe>>,
     },
     /// Atomically change one complete key's time and value by stable identity.
     EditKeyframe {
@@ -4673,6 +5253,12 @@ pub enum PropertyMutation {
         /// Nonempty unique complete key identities.
         keyframe_ids: Vec<KeyframeId>,
         /// Exact owner time sampled before deleting the final keys.
+        retain_time: TimelineTime,
+    },
+    /// Remove complete or partial logical groups by stable identity.
+    RemoveKeyframeGroups {
+        path: String,
+        keyframe_ids: Vec<KeyframeId>,
         retain_time: TimelineTime,
     },
     /// Translate complete stable keys together without reconstructing typed values.
@@ -4790,10 +5376,13 @@ impl PropertyMutation {
             Self::SetStaticValue { path, .. }
             | Self::SetKeyframe { path, .. }
             | Self::SetChannelKeyframe { path, .. }
+            | Self::EditChannelKeyframes { path, .. }
             | Self::PasteCompleteKeyframes { path, .. }
+            | Self::PasteKeyframeGroups { path, .. }
             | Self::EditKeyframe { path, .. }
             | Self::RemoveKeyframe { path, .. }
             | Self::RemoveKeyframes { path, .. }
+            | Self::RemoveKeyframeGroups { path, .. }
             | Self::ShiftKeyframes { path, .. }
             | Self::TransformKeyframes { path, .. }
             | Self::OffsetKeyframeValues { path, .. }
@@ -4827,8 +5416,14 @@ impl PropertyMutation {
             SetChannelKeyframe { path, channel_index, keyframe } => {
                 SetChannelKeyframe { path: f(path), channel_index, keyframe }
             }
+            EditChannelKeyframes { path, channel_index, edit } => {
+                EditChannelKeyframes { path: f(path), channel_index, edit }
+            }
             PasteCompleteKeyframes { path, keyframes } => {
                 PasteCompleteKeyframes { path: f(path), keyframes }
+            }
+            PasteKeyframeGroups { path, keyframes } => {
+                PasteKeyframeGroups { path: f(path), keyframes }
             }
             EditKeyframe { path, keyframe_id, time, value } => {
                 EditKeyframe { path: f(path), keyframe_id, time, value }
@@ -4836,6 +5431,9 @@ impl PropertyMutation {
             RemoveKeyframe { path, time } => RemoveKeyframe { path: f(path), time },
             RemoveKeyframes { path, keyframe_ids, retain_time } => {
                 RemoveKeyframes { path: f(path), keyframe_ids, retain_time }
+            }
+            RemoveKeyframeGroups { path, keyframe_ids, retain_time } => {
+                RemoveKeyframeGroups { path: f(path), keyframe_ids, retain_time }
             }
             ShiftKeyframes { path, keyframe_ids, delta } => {
                 ShiftKeyframes { path: f(path), keyframe_ids, delta }
@@ -4923,6 +5521,16 @@ fn ensure_value_compatible(
     expected: &PropertyValue,
     actual: &PropertyValue,
 ) -> Result<()> {
+    if let (PropertyValue::ParametricCurves(expected), PropertyValue::ParametricCurves(actual)) =
+        (expected, actual)
+        && (expected.domain() != actual.domain()
+            || expected.channels().len() != actual.channels().len())
+    {
+        return Err(parameter_value_error(
+            path,
+            "parametric curve domain or channel count changed",
+        ));
+    }
     if expected.same_variant(actual) {
         Ok(())
     } else {
@@ -5231,13 +5839,15 @@ impl crate::AuthoringFootprint for PropertyValueType {
             | Self::Color
             | Self::Vec4
             | Self::Curve
+            | Self::ParametricCurves
             | Self::QualifierSamples
             | Self::Enum
             | Self::Resource
+            | Self::Text
+            | Self::Bytes
             | Self::VisualSource
             | Self::MaskReference
-            | Self::MaskCorrespondencePoints
-            | Self::Text => Ok(()),
+            | Self::MaskCorrespondencePoints => Ok(()),
         }
     }
 }
@@ -5258,7 +5868,8 @@ impl crate::AuthoringFootprint for ParameterUnit {
             | Self::Nits
             | Self::Decibels
             | Self::Milliseconds
-            | Self::Samples => Ok(()),
+            | Self::Samples
+            | Self::Frames => Ok(()),
         }
     }
 }
@@ -5317,9 +5928,11 @@ impl crate::AuthoringFootprint for PropertyValue {
     ) -> std::result::Result<(), crate::AuthoringFootprintError> {
         match self {
             Self::Enum(value) | Self::Text(value) => collector.collect(value),
+            Self::Bytes(value) => collector.collect(value),
             Self::Resource(reference) => collector.collect(reference),
             Self::VisualSource(reference) => collector.collect(reference),
             Self::Curve(curve) => collector.collect(&curve.points),
+            Self::ParametricCurves(curves) => collector.collect(curves),
             Self::QualifierSamples(samples) => collector.collect(&samples.0),
             Self::MaskCorrespondencePoints(points) => collector.collect(points),
             Self::Bool(_)
@@ -5402,8 +6015,18 @@ impl crate::AuthoringFootprint for AnimatablePropertyUiMetadata {
         &self,
         collector: &mut crate::AuthoringFootprintCollector,
     ) -> std::result::Result<(), crate::AuthoringFootprintError> {
-        let Self { group_name, supports_spatial: _, display_order: _ } = self;
-        collector.collect(group_name)
+        let Self {
+            group_name,
+            supports_spatial: _,
+            initially_disabled: _,
+            hidden_in_inspector: _,
+            display_order: _,
+            parametric_channel_labels,
+            parametric_background,
+        } = self;
+        collector.collect(group_name)?;
+        collector.collect(parametric_channel_labels)?;
+        collector.collect(parametric_background)
     }
 }
 
@@ -5444,6 +6067,7 @@ impl crate::AuthoringFootprint for ParameterSchema {
             resource,
             allowed_interpolations,
             enum_options,
+            enum_domain: _,
             cache_impact: _,
         } = self;
         collector.collect(parameter_id)?;
@@ -8306,6 +8930,104 @@ mod tests {
                 InterpolationType::Hold
             )
             .is_err());
+    }
+
+    #[test]
+    fn instance_choice_uses_stable_keys_in_static_values_and_held_channels() {
+        let declared = PropertyDescriptor::new(
+            "vendor.mode",
+            "Mode",
+            PropertyValue::Enum("vendor.initial".into()),
+        )
+        .with_enum_options(vec![ParameterEnumOption::new(
+            "vendor.initial",
+            "Initial",
+            "vendor.mode.initial",
+        )]);
+        let runtime = PropertyValue::Enum("vendor.β".into());
+        assert!(AnimatedProperty::from_descriptor(declared.clone())
+            .set_static_value(runtime.clone())
+            .is_err());
+
+        let mut instance = declared;
+        instance.schema.enum_domain = ParameterEnumDomain::Instance { max_key_bytes: 32 };
+        instance.validate().expect("instance enum descriptor");
+        let mut property = AnimatedProperty::from_descriptor(instance);
+        property
+            .write_value(tt(1), runtime.clone(), InterpolationType::Hold)
+            .expect("static instance key");
+        property.enable_animation(tt(1)).expect("hold the current instance key");
+        let initial = property.descriptor.schema.default_value.clone();
+        property.write_value(tt(3), initial.clone(), InterpolationType::Hold).unwrap();
+        assert_eq!(
+            property.channel(0).unwrap().keyframes()[0].value,
+            AnimationChannelValue::Choice("vendor.β".into())
+        );
+        let key_id = property.keyframe_at(tt(1)).unwrap().id;
+        let invalid = PropertyValue::Enum("invalid\0key".into());
+        assert!(property.write_value(tt(2), invalid, InterpolationType::Hold).is_err());
+        assert!(property.write_channels(tt(2), &[(0, 0.0)], InterpolationType::Hold).is_err());
+
+        let serialized = serde_json::to_vec(&property).unwrap();
+        let restored: AnimatedProperty = serde_json::from_slice(&serialized).unwrap();
+        restored.validate().expect("persisted keys retain their kind and bounds");
+        assert_eq!(restored, property);
+        assert_eq!(restored.keyframe_by_id(key_id).unwrap().value, runtime);
+        assert_eq!(restored.evaluate(tt(2)), runtime);
+        assert_eq!(restored.evaluate(tt(3)), initial);
+        let prepared = PreparedPropertyQuery::prepare(&restored, crate::TimeScale::ONE).unwrap();
+        let before_end = (tt(2).to_f64() + tt(3).to_f64()) / 2.0;
+        for (time, expected) in [
+            (0.0, runtime.clone()),
+            (before_end, runtime),
+            (tt(3).to_f64(), initial),
+        ] {
+            assert_eq!(
+                prepared.evaluate(AutomationQueryTime::new(time).unwrap()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn instance_ordinal_enum_keeps_hold_keys_beyond_the_initial_menu() {
+        let mut descriptor =
+            PropertyDescriptor::new("vendor.mode", "Mode", PropertyValue::Enum("0".into()))
+                .with_enum_options(vec![ParameterEnumOption::new("0", "Default", "mode.0")]);
+        descriptor.schema.enum_domain = ParameterEnumDomain::InstanceOrdinal { max_options: 4 };
+        descriptor.validate().unwrap();
+        let mut property = AnimatedProperty::from_descriptor(descriptor.clone());
+        property.enable_animation(tt(1)).unwrap();
+        let grown = PropertyValue::Enum("3".into());
+        property.write_value(tt(3), grown.clone(), InterpolationType::Hold).unwrap();
+        for key in ["", "03", "+3", "-1", "4", "３"] {
+            assert!(
+                property
+                    .write_value(
+                        tt(2),
+                        PropertyValue::Enum(key.into()),
+                        InterpolationType::Hold,
+                    )
+                    .is_err(),
+                "{key:?}"
+            );
+        }
+
+        let restored: AnimatedProperty =
+            serde_json::from_slice(&serde_json::to_vec(&property).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored, property);
+        assert_eq!(restored.evaluate(tt(2)), descriptor.schema.default_value);
+        assert_eq!(restored.evaluate(tt(3)), grown);
+        let prepared = PreparedPropertyQuery::prepare(&restored, crate::TimeScale::ONE).unwrap();
+        assert_eq!(
+            prepared.evaluate(AutomationQueryTime::new(tt(3).to_f64()).unwrap()).unwrap(),
+            grown
+        );
+
+        let mut invalid = descriptor;
+        invalid.schema.enum_options.push(ParameterEnumOption::new("2", "Gap", "mode.2"));
+        assert!(invalid.validate().is_err());
     }
 
     #[test]
