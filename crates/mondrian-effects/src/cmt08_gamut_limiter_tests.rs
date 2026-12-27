@@ -6,8 +6,9 @@
 //! transfer function, rotate current primaries -> working linear -> limiting
 //! primaries, hard clip the target, rotate back and re-encode. The Stage A
 //! menus are the bounded 7 gamut + 6 SDR transfer-function subset plus
-//! `Use timeline`, DaVinci Wide Gamut and five Stage A transfer functions;
-//! this is not a Resolve pixel-parity claim, not a full RCM menu and not a GPU
+//! `Use timeline`, DaVinci Wide Gamut, the Stage A transfer functions and the
+//! Stage B1 ARRI Wide Gamut 3/4 + LogC3 EI 800/LogC4 camera package; this is
+//! not a Resolve pixel-parity claim, not a full RCM menu and not a GPU
 //! implementation.
 
 use std::hash::Hasher;
@@ -24,9 +25,9 @@ use crate::{
     EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
     EffectWorkingPrecision, GamutCompressionGrade, GamutLimiterDialect, GamutLimiterError,
-    GamutLimiterGamma, GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamma,
-    GamutLimiterResolvedGamut, GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER,
-    GAMUT_LIMITER_V2_PARAMETER_IDS,
+    GamutLimiterGamma, GamutLimiterGamut, GamutLimiterGrade, GamutLimiterParameters,
+    GamutLimiterResolvedGamma, GamutLimiterResolvedGamut,
+    GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER, GAMUT_LIMITER_V2_PARAMETER_IDS,
 };
 use mondrian_core::{
     ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType, TimelineTime,
@@ -268,15 +269,15 @@ fn matrix_vec(matrix: [[f32; 3]; 3], rgb: [f32; 3]) -> [f32; 3] {
     })
 }
 
-/// Rewrites one fresh v2.1 node's three menu schemas to the requested enum
-/// option counts. `[8, 7, 8]` is the frozen v2.0 fingerprint; any other mix
-/// models a malformed or mixed-generation bag.
+/// Rewrites one fresh Stage B1 node's three menu schemas to the requested enum
+/// option counts. `[8, 7, 8]` is the frozen v2.0 fingerprint, `[9, 12, 9]` the
+/// frozen Stage A fingerprint; any other mix models a mixed-generation bag.
 fn truncate_menu_options(effect: &EffectNode, option_counts: [usize; 3]) -> EffectNode {
     let mut value = serde_json::to_value(effect).expect("serialize fresh v2 node");
     for ((parameter, full_count), retained) in [
-        ("current_gamut", 9_usize),
-        ("current_gamma", 12),
-        ("limiting_gamut", 9),
+        ("current_gamut", 11_usize),
+        ("current_gamma", 14),
+        ("limiting_gamut", 11),
     ]
     .into_iter()
     .zip(option_counts)
@@ -295,6 +296,12 @@ fn truncate_menu_options(effect: &EffectNode, option_counts: [usize; 3]) -> Effe
 /// their old 8/7/8 option prefixes.
 fn frozen_v20_menus(effect: &EffectNode) -> EffectNode {
     truncate_menu_options(effect, [8, 7, 8])
+}
+
+/// The frozen Stage A schema generation: the fresh 11/14/11 menus truncated to
+/// their old 9/12/9 option prefixes.
+fn frozen_stage_a_menus(effect: &EffectNode) -> EffectNode {
+    truncate_menu_options(effect, [9, 12, 9])
 }
 
 fn run_frame_in(
@@ -503,8 +510,9 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
     assert_eq!(amount_contract.hard_range.max, 1.0);
     assert_eq!(amount_contract.step, Some(0.01));
 
-    // The bounded Stage A menu vocabulary: timeline + 7 gamuts + DWG,
-    // timeline + 6 SDR gammas + five Stage A transfer functions.
+    // The bounded Stage A/B1 menu vocabulary: timeline + 7 gamuts + DWG +
+    // ARRI Wide Gamut 3/4, timeline + 6 SDR gammas + five Stage A transfer
+    // functions + ARRI LogC3/LogC4.
     let gamut_menu = [
         ("timeline", "Use timeline"),
         ("rec709", "Rec.709"),
@@ -515,6 +523,8 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         ("aces_ap1", "ACES AP1"),
         ("aces_ap0", "ACES AP0"),
         ("davinci_wide_gamut", "DaVinci Wide Gamut"),
+        ("arri_wide_gamut3", "ARRI Wide Gamut 3"),
+        ("arri_wide_gamut4", "ARRI Wide Gamut 4"),
     ];
     let gamma_menu = [
         ("timeline", "Use timeline"),
@@ -529,6 +539,8 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         ("davinci_intermediate", "DaVinci Intermediate"),
         ("st2084", "ST2084"),
         ("rec2100_hlg", "Rec.2100 HLG"),
+        ("arri_logc3", "ARRI LogC3"),
+        ("arri_logc4", "ARRI LogC4"),
     ];
     for (parameter, expected) in [
         ("current_gamut", &gamut_menu[..]),
@@ -552,8 +564,24 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         option_pairs("current_gamut").len()
             + option_pairs("current_gamma").len()
             + option_pairs("limiting_gamut").len(),
-        30
+        36
     );
+    assert_eq!(GamutLimiterGamut::ALL.len(), 11);
+    assert_eq!(GamutLimiterGamma::ALL.len(), 14);
+    for (key, gamut) in [
+        ("arri_wide_gamut3", GamutLimiterGamut::ArriWideGamut3),
+        ("arri_wide_gamut4", GamutLimiterGamut::ArriWideGamut4),
+    ] {
+        assert_eq!(GamutLimiterGamut::from_key(key), Some(gamut));
+        assert_eq!(gamut.as_key(), key);
+    }
+    for (key, gamma) in [
+        ("arri_logc3", GamutLimiterGamma::ArriLogc3),
+        ("arri_logc4", GamutLimiterGamma::ArriLogc4),
+    ] {
+        assert_eq!(GamutLimiterGamma::from_key(key), Some(gamma));
+        assert_eq!(gamma.as_key(), key);
+    }
 
     // Frozen legacy schema: exactly the old amount descriptor, identical to the
     // amount row kept in the fresh bag; no v2 key is ever backfilled.
@@ -1437,6 +1465,8 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
         ("current_gamut", "p3d65"),
         ("current_gamut", "aces_ap0"),
         ("current_gamut", "davinci_wide_gamut"),
+        ("current_gamut", "arri_wide_gamut3"),
+        ("current_gamut", "arri_wide_gamut4"),
         ("current_gamma", "srgb"),
         ("current_gamma", "gamma_2_4"),
         ("current_gamma", "gamma_2_5"),
@@ -1444,9 +1474,13 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
         ("current_gamma", "davinci_intermediate"),
         ("current_gamma", "st2084"),
         ("current_gamma", "rec2100_hlg"),
+        ("current_gamma", "arri_logc3"),
+        ("current_gamma", "arri_logc4"),
         ("limiting_gamut", "p3d65"),
         ("limiting_gamut", "rec2020"),
         ("limiting_gamut", "davinci_wide_gamut"),
+        ("limiting_gamut", "arri_wide_gamut3"),
+        ("limiting_gamut", "arri_wide_gamut4"),
     ] {
         let changed = fresh_node(&[(parameter, menu(key))]);
         assert_ne!(node_grade(&changed), default_grade, "{parameter}={key}");
@@ -1498,10 +1532,33 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
         ("davinci_intermediate", 9),
         ("st2084", 10),
         ("rec2100_hlg", 11),
+        ("arri_logc3", 12),
+        ("arri_logc4", 13),
     ] {
         let node = fresh_node(&[("current_gamma", menu(gamma))]);
         let bytes = op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&node) });
         assert_eq!(bytes[2], tag, "current_gamma tag for {gamma}");
+    }
+
+    // Stage B1 appends gamut tags 9/10 and gamma tags 12/13 inside the same
+    // menu hash state; the op tag stays 196 and the old tag bytes above are
+    // unchanged.
+    let b1_tags = fresh_node(&[
+        ("current_gamut", menu("arri_wide_gamut3")),
+        ("current_gamma", menu("arri_logc4")),
+        ("limiting_gamut", menu("arri_wide_gamut4")),
+    ]);
+    assert_eq!(
+        &op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&b1_tags) })[..4],
+        &[196, 9, 13, 10]
+    );
+    for (key, tag) in [("arri_wide_gamut3", 9_u8), ("arri_wide_gamut4", 10)] {
+        for parameter in ["current_gamut", "limiting_gamut"] {
+            let node = fresh_node(&[(parameter, menu(key))]);
+            let bytes = op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&node) });
+            let tag_index = if parameter == "current_gamut" { 1 } else { 3 };
+            assert_eq!(bytes[tag_index], tag, "{parameter} tag for {key}");
+        }
     }
 
     // Legacy tag bytes stay pinned exactly as before Stage A.
@@ -2243,13 +2300,421 @@ fn stage_a_gamma_2_5_is_signed_power_with_the_frozen_endpoints() {
 }
 
 #[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_b1_arri_wide_gamut_matrices_neutrals_and_interconversion_match_the_contract() {
+    let awg3 = GamutLimiterResolvedGamut::ArriWideGamut3;
+    let awg4 = GamutLimiterResolvedGamut::ArriWideGamut4;
+    let p3d65 = GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::P3D65);
+
+    for gamut in [awg3, awg4] {
+        assert_eq!(gamut.white(), (0.3127, 0.3290));
+    }
+    let awg3_rgb_to_xyz = awg3.rgb_to_xyz();
+    assert_eq!(
+        awg3_rgb_to_xyz,
+        [
+            [0.638_008, 0.214_704, 0.097_744],
+            [0.291_954, 0.823_841, -0.115_795],
+            [0.002_798, -0.067_034, 1.153_294],
+        ]
+    );
+    let awg4_rgb_to_xyz = awg4.rgb_to_xyz();
+    assert_eq!(
+        awg4_rgb_to_xyz,
+        [
+            [0.704_858_3, 0.129_760_3, 0.115_837_31],
+            [0.254_524_18, 0.781_477_73, -0.036_001_91],
+            [0.0, 0.0, 1.089_057_8],
+        ]
+    );
+    for (name, rgb_to_xyz, xyz_to_rgb) in [
+        ("AWG3", awg3_rgb_to_xyz, awg3.xyz_to_rgb()),
+        ("AWG4", awg4_rgb_to_xyz, awg4.xyz_to_rgb()),
+    ] {
+        for (row, expected) in rgb_to_xyz.iter().zip([0.950_455_93_f32, 1.0, 1.089_057_75]) {
+            let sum: f32 = row.iter().sum();
+            assert!(
+                (sum - expected).abs() <= 1.0e-6,
+                "{name} row sum {sum} must equal D65 XYZ {expected}"
+            );
+        }
+        let identity = matrix3_mul(xyz_to_rgb, rgb_to_xyz);
+        for (row, expected_row) in
+            identity.iter().zip([[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        {
+            for (actual, expected) in row.iter().zip(expected_row) {
+                assert!(
+                    (actual - expected).abs() <= 1.0e-5,
+                    "{name} RGB<->XYZ inverse identity: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    // f64 references for the ARRI matrices relative to D65 P3 and each other.
+    let assert_matrix_near = |actual: [[f32; 3]; 3], expected: [[f32; 3]; 3], label: &str| {
+        for (row, expected_row) in actual.iter().zip(expected) {
+            for (value, expected_value) in row.iter().zip(expected_row) {
+                assert!(
+                    (value - expected_value).abs() <= 1.0e-4,
+                    "{label}: {value} vs {expected_value}"
+                );
+            }
+        }
+    };
+    assert_matrix_near(
+        matrix3_mul(awg4.xyz_to_rgb(), awg3.rgb_to_xyz()),
+        [
+            [0.889_256, 0.128_898, -0.018_155],
+            [0.084_083, 1.009_392, -0.093_475],
+            [0.002_569, -0.061_552, 1.058_983],
+        ],
+        "AWG3 -> AWG4",
+    );
+    assert_matrix_near(
+        matrix3_mul(awg3.xyz_to_rgb(), awg4.rgb_to_xyz()),
+        [
+            [1.138_221, -0.144_940, 0.006_719],
+            [-0.095_585, 1.008_229, 0.087_357],
+            [-0.008_317, 0.058_954, 0.949_363],
+        ],
+        "AWG4 -> AWG3",
+    );
+    assert_matrix_near(
+        matrix3_mul(awg3.xyz_to_rgb(), p3d65.rgb_to_xyz()),
+        [
+            [0.760_019, 0.132_483, 0.107_498],
+            [0.008_408, 0.804_728, 0.186_864],
+            [-0.001_355, 0.085_570, 0.915_785],
+        ],
+        "P3-D65 -> AWG3",
+    );
+    assert_matrix_near(
+        matrix3_mul(p3d65.xyz_to_rgb(), awg3.rgb_to_xyz()),
+        [
+            [1.317_823, -0.204_953, -0.112_870],
+            [-0.014_538, 1.272_477, -0.257_939],
+            [0.003_308, -0.119_202, 1.115_893],
+        ],
+        "AWG3 -> P3-D65",
+    );
+    assert_matrix_near(
+        matrix3_mul(awg4.xyz_to_rgb(), p3d65.rgb_to_xyz()),
+        [
+            [0.676_960, 0.219_986, 0.103_054],
+            [0.072_519, 0.815_427, 0.112_054],
+            [0.0, 0.041_424, 0.958_576],
+        ],
+        "P3-D65 -> AWG4",
+    );
+    assert_matrix_near(
+        matrix3_mul(p3d65.xyz_to_rgb(), awg4.rgb_to_xyz()),
+        [
+            [1.520_503, -0.404_299, -0.116_204],
+            [-0.136_032, 1.269_848, -0.133_816],
+            [0.005_879, -0.054_876, 1.048_997],
+        ],
+        "AWG4 -> P3-D65",
+    );
+
+    // AWG3 -> AWG4 pixels: neutral stays neutral, in-cube samples round-trip
+    // through the inverse conversion, saturated green clips on the AWG4 cube.
+    let awg3_to_awg4_node = fresh_limiter("arri_wide_gamut3", "linear", "arri_wide_gamut4");
+    let awg3_to_awg4 = node_grade(&awg3_to_awg4_node);
+    assert_eq!(awg3_to_awg4.resolved_current_gamut(), awg3);
+    assert_eq!(awg3_to_awg4.resolved_limiting_gamut(), awg4);
+    assert!(!awg3_to_awg4.encoded_clamp());
+    assert_eq!(awg3_to_awg4.clip_bounds(), (0.0, 1.0));
+    assert_rgb_close(
+        awg3_to_awg4.apply([0.5, 0.5, 0.5]),
+        [0.5, 0.5, 0.5],
+        2.0e-5,
+        "AWG3 -> AWG4 neutral",
+    );
+    assert_rgb_close(
+        awg3_to_awg4.apply([0.0, 1.0, 0.0]),
+        [0.001_775, 0.995_908, 0.057_882],
+        2.0e-4,
+        "AWG3 -> AWG4 clipped green",
+    );
+    assert_rgb_close(
+        awg3_to_awg4.apply([1.0, 0.0, 0.0]),
+        [1.0, 0.0, 0.0],
+        2.0e-5,
+        "AWG3 -> AWG4 in-cube red",
+    );
+
+    let awg4_to_awg3_node = fresh_limiter("arri_wide_gamut4", "linear", "arri_wide_gamut3");
+    let awg4_to_awg3 = node_grade(&awg4_to_awg3_node);
+    assert_eq!(awg4_to_awg3.resolved_current_gamut(), awg4);
+    assert_eq!(awg4_to_awg3.resolved_limiting_gamut(), awg3);
+    for sample in [[0.2, 0.8, 0.4], [0.5, 0.25, 0.1], [0.1, 0.5, 0.8]] {
+        assert_rgb_close(
+            awg4_to_awg3.apply(sample),
+            sample,
+            2.0e-5,
+            "AWG4 -> AWG3 in-cube round trip",
+        );
+        assert_rgb_close(
+            awg3_to_awg4.apply(awg4_to_awg3.apply(sample)),
+            sample,
+            2.0e-5,
+            "AWG4 -> AWG3 -> AWG4 interconversion round trip",
+        );
+    }
+    assert_rgb_close(
+        awg4_to_awg3.apply([0.0, 1.0, 0.0]),
+        [0.127_828, 1.003_881, 0.000_879],
+        2.0e-4,
+        "AWG4 -> AWG3 clipped green",
+    );
+
+    // The explicit pair compiles to the same pixels in every working space.
+    let samples = [
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.5, 0.5, 0.5],
+        [0.2, 0.8, 0.4],
+    ];
+    for node in [&awg3_to_awg4_node, &awg4_to_awg3_node] {
+        let baseline = node_grade_in(node, WorkingColorSpace::LinearRec709);
+        for working in [
+            WorkingColorSpace::LinearRec2020,
+            WorkingColorSpace::LinearP3D65,
+            WorkingColorSpace::AcesCg,
+        ] {
+            let grade = node_grade_in(node, working);
+            for sample in samples {
+                assert_rgb_close(
+                    grade.apply(sample),
+                    baseline.apply(sample),
+                    1.0e-5,
+                    "ARRI explicit pair independent of working space",
+                );
+            }
+        }
+    }
+
+    // Same-gamut ARRI fast path is an exact channel clamp.
+    for (name, node) in [
+        (
+            "AWG3",
+            fresh_limiter("arri_wide_gamut3", "linear", "arri_wide_gamut3"),
+        ),
+        (
+            "AWG4",
+            fresh_limiter("arri_wide_gamut4", "linear", "arri_wide_gamut4"),
+        ),
+    ] {
+        let same = node_grade(&node);
+        assert_eq!(same.apply([1.25, -0.1, 0.5]), [1.0, 0.0, 0.5], "{name}");
+        assert_eq!(same.apply([0.5, 0.25, 0.1]), [0.5, 0.25, 0.1], "{name}");
+    }
+    // Working-space `timeline` still resolves to the CMT-02 working primaries,
+    // never to an ARRI gamut.
+    assert_eq!(
+        GamutLimiterGamut::Timeline.resolve(WorkingColorSpace::LinearRec2020),
+        GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::Rec2020)
+    );
+}
+
+#[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_b1_arri_logc3_ei800_curve_bounds_and_reference_vectors_match_the_contract() {
+    let gamma = GamutLimiterGamma::ArriLogc3.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::ArriLogc3);
+    let bounds = gamma.clip_bounds();
+    assert_eq!(
+        bounds,
+        (gamma.decode_rgb([0.0; 3])[0], gamma.decode_rgb([1.0; 3])[0])
+    );
+    assert!(
+        (bounds.0 + 0.017_290_418_3).abs() <= 1.0e-7,
+        "ARRI LogC3 lower bound {bounds:?}"
+    );
+    assert!(
+        (bounds.1 - 55.079_576_7).abs() <= 1.0e-4,
+        "ARRI LogC3 upper bound {bounds:?}"
+    );
+    assert!((gamma.encode_rgb([0.18; 3])[0] - 0.391_006_832_0).abs() <= 2.0e-7);
+    assert!((gamma.encode_rgb([1.0; 3])[0] - 0.570_631_558_1).abs() <= 2.0e-7);
+    assert!((gamma.encode_rgb([0.0; 3])[0] - 0.092_809).abs() <= 1.0e-7);
+    let near_gray = gamma.decode_rgb([0.391; 3])[0];
+    assert!((near_gray - 0.179_987_946_3).abs() <= 1.0e-6);
+    assert!((near_gray - 0.18).abs() <= 2.0e-5);
+    assert!((gamma.decode_rgb([0.149_658; 3])[0] - 0.010_591).abs() <= 1.0e-6);
+    assert!((gamma.decode_rgb([0.0; 3])[0] + 0.017_290_418_3).abs() <= 1.0e-7);
+    assert!((gamma.decode_rgb([1.0; 3])[0] - 55.079_576_7).abs() <= 1.0e-4);
+    assert_rgb_close(
+        gamma.encode_rgb([bounds.0; 3]),
+        [0.0; 3],
+        1.0e-6,
+        "ARRI LogC3 lower bound encodes to code 0",
+    );
+    assert_rgb_close(
+        gamma.encode_rgb([bounds.1; 3]),
+        [1.0; 3],
+        1.0e-6,
+        "ARRI LogC3 upper bound encodes to code 1",
+    );
+
+    let same = node_grade(&fresh_limiter("rec709", "arri_logc3", "rec709"));
+    assert!(!same.encoded_clamp());
+    assert_eq!(same.clip_bounds(), bounds);
+    for code in [0.0_f32, 0.02, 0.18, 0.5, 0.8, 1.0] {
+        let output = same.apply([code; 3]);
+        for channel in output {
+            assert!(
+                (channel - code).abs() <= 1.0e-6,
+                "ARRI LogC3 round trip of {code}: {channel}"
+            );
+        }
+    }
+    // Code 0.8 decodes to several stops above linear 1.0; a linear [0,1] clamp
+    // would collapse it to encode(1.0) = 0.5706, not 0.8.
+    assert!(
+        (same.apply([0.8; 3])[0] - 0.8).abs() <= 1.0e-6,
+        "ARRI LogC3 code 0.8 must survive outside the linear [0,1] cube"
+    );
+    assert_rgb_close(
+        same.apply([-0.2, 2.0, 0.5]),
+        [0.0, 1.0, 0.5],
+        1.0e-6,
+        "ARRI LogC3 code clamp",
+    );
+
+    // f64 reference for Rec.2020 -> P3-D65 with the LogC3 EI 800 curve.
+    let node = fresh_limiter("rec2020", "arri_logc3", "p3d65");
+    let cross = node_grade(&node);
+    let green = [0.826_404, 0.993_559, 0.565_458];
+    assert_rgb_close(
+        cross.apply([0.0, 1.0, 0.0]),
+        green,
+        2.0e-4,
+        "ARRI LogC3 Rec.2020 -> P3-D65 green",
+    );
+    let frame = run_frame(&node, &[[0.0, 1.0, 0.0, 1.0]], 1, 1, tt(0));
+    assert_rgb_close(
+        [frame[0][0], frame[0][1], frame[0][2]],
+        green,
+        2.0e-4,
+        "ARRI LogC3 graph green",
+    );
+    assert_rgb_close(
+        cross.apply([1.0, 0.0, 0.0]),
+        [0.969_678, 0.668_610, 0.296_252],
+        2.0e-4,
+        "ARRI LogC3 Rec.2020 -> P3-D65 red",
+    );
+}
+
+#[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_b1_arri_logc4_curve_bounds_and_reference_vectors_match_the_contract() {
+    let gamma = GamutLimiterGamma::ArriLogc4.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::ArriLogc4);
+    let bounds = gamma.clip_bounds();
+    assert_eq!(
+        bounds,
+        (gamma.decode_rgb([0.0; 3])[0], gamma.decode_rgb([1.0; 3])[0])
+    );
+    assert!(
+        (bounds.0 + 0.018_056_996_1).abs() <= 1.0e-7,
+        "ARRI LogC4 lower bound {bounds:?}"
+    );
+    assert!(
+        (bounds.1 - 469.8).abs() <= 1.0e-3,
+        "ARRI LogC4 upper bound {bounds:?}"
+    );
+    assert!((gamma.decode_rgb([0.0; 3])[0] + 0.018_056_996_1).abs() <= 1.0e-7);
+    assert!((gamma.decode_rgb([1.0; 3])[0] - 469.8).abs() <= 1.0e-3);
+    assert!((gamma.encode_rgb([0.0; 3])[0] - 0.092_864_125_1).abs() <= 2.0e-7);
+    assert!((gamma.encode_rgb([0.18; 3])[0] - 0.278_395_836_5).abs() <= 2.0e-7);
+    assert!((gamma.encode_rgb([1.0; 3])[0] - 0.427_519_364_8).abs() <= 2.0e-7);
+    let near_gray = gamma.decode_rgb([0.2784; 3])[0];
+    assert!((near_gray - 0.180_009_294_3).abs() <= 1.0e-6);
+    assert!((near_gray - 0.18).abs() <= 2.0e-5);
+    assert_rgb_close(
+        gamma.encode_rgb([bounds.0; 3]),
+        [0.0; 3],
+        1.0e-6,
+        "ARRI LogC4 lower bound encodes to code 0",
+    );
+    assert_rgb_close(
+        gamma.encode_rgb([bounds.1; 3]),
+        [1.0; 3],
+        1.0e-6,
+        "ARRI LogC4 upper bound encodes to code 1",
+    );
+    // Below code 0 the LogC4 decode extends linearly with slope s and passes
+    // through the t intercept; the encode is its exact inverse.
+    assert!(
+        (gamma.decode_rgb([-0.1; 3])[0] + 0.029_416_716_9).abs() <= 1.0e-6,
+        "ARRI LogC4 linear negative-code extension"
+    );
+
+    let same = node_grade(&fresh_limiter("rec709", "arri_logc4", "rec709"));
+    assert!(!same.encoded_clamp());
+    assert_eq!(same.clip_bounds(), bounds);
+    for code in [0.0_f32, 0.02, 0.18, 0.5, 0.8, 1.0] {
+        let output = same.apply([code; 3]);
+        for channel in output {
+            assert!(
+                (channel - code).abs() <= 1.0e-6,
+                "ARRI LogC4 round trip of {code}: {channel}"
+            );
+        }
+    }
+    // Code 0.8 and code 1.0 are high-light values above linear 1.0; the encoded
+    // code domain keeps them at 0.8 and 1.0 instead of clamping to code 0.4275.
+    assert!(
+        (same.apply([0.8; 3])[0] - 0.8).abs() <= 1.0e-6,
+        "ARRI LogC4 code 0.8 must survive outside the linear [0,1] cube"
+    );
+    assert!(
+        (same.apply([1.0; 3])[0] - 1.0).abs() <= 1.0e-6,
+        "ARRI LogC4 code 1.0 must survive"
+    );
+    assert_rgb_close(
+        same.apply([-0.2, 2.0, 0.5]),
+        [0.0, 1.0, 0.5],
+        1.0e-6,
+        "ARRI LogC4 code clamp",
+    );
+
+    // f64 reference for Rec.2020 -> P3-D65 with the LogC4 curve.
+    let node = fresh_limiter("rec2020", "arri_logc4", "p3d65");
+    let cross = node_grade(&node);
+    let green = [0.848_900, 0.994_393, 0.622_481];
+    assert_rgb_close(
+        cross.apply([0.0, 1.0, 0.0]),
+        green,
+        2.0e-4,
+        "ARRI LogC4 Rec.2020 -> P3-D65 green",
+    );
+    let frame = run_frame(&node, &[[0.0, 1.0, 0.0, 1.0]], 1, 1, tt(0));
+    assert_rgb_close(
+        [frame[0][0], frame[0][1], frame[0][2]],
+        green,
+        2.0e-4,
+        "ARRI LogC4 graph green",
+    );
+    assert_rgb_close(
+        cross.apply([1.0, 0.0, 0.0]),
+        [0.973_601, 0.711_758, 0.397_481],
+        2.0e-4,
+        "ARRI LogC4 Rec.2020 -> P3-D65 red",
+    );
+}
+
+#[test]
 fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
     let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
     let fresh_default = fresh_node(&[]);
     let default_grade = node_grade(&fresh_default);
 
     // The default v2.0 node keeps its old 8/7/8 option lists, validates, and
-    // produces exactly the fresh v2.1 default grade, op hash and pixels.
+    // produces exactly the fresh Stage B1 default grade, op hash and pixels.
     let old_default = frozen_v20_menus(&fresh_default);
     assert_eq!(old_default.properties.iter().count(), 4);
     assert!(gamut_compression_uses_limiter_dialect(&old_default));
@@ -2316,15 +2781,17 @@ fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
         );
     }
 
-    // Fresh v2.1 accepts both old keys and new Stage A keys.
+    // Fresh Stage B1 accepts old, Stage A and Stage B1 keys.
     for node in [
         fresh_limiter("rec709", "gamma_2_4", "aces_ap0"),
         fresh_limiter("davinci_wide_gamut", "acescct", "davinci_wide_gamut"),
         fresh_limiter("rec2020", "rec2100_hlg", "p3d65"),
+        fresh_limiter("arri_wide_gamut3", "arri_logc3", "arri_wide_gamut4"),
+        fresh_limiter("arri_wide_gamut4", "arri_logc4", "p3d65"),
     ] {
         crate::prepared::validate_effect_schema_in_project(&node, &definition, None)
-            .expect("fresh v2.1 schema validates");
-        build(&node).expect("fresh v2.1 node builds");
+            .expect("fresh Stage B1 schema validates");
+        build(&node).expect("fresh Stage B1 node builds");
     }
 
     // A new key paired with the old schema is rejected by the prepared schema
@@ -2365,6 +2832,36 @@ fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
             "davinci_wide_gamut",
             fresh_limiter("rec709", "linear", "davinci_wide_gamut"),
         ),
+        (
+            "current_gamut",
+            "arri_wide_gamut3",
+            fresh_limiter("arri_wide_gamut3", "linear", "p3d65"),
+        ),
+        (
+            "current_gamut",
+            "arri_wide_gamut4",
+            fresh_limiter("arri_wide_gamut4", "linear", "p3d65"),
+        ),
+        (
+            "current_gamma",
+            "arri_logc3",
+            fresh_limiter("rec709", "arri_logc3", "rec709"),
+        ),
+        (
+            "current_gamma",
+            "arri_logc4",
+            fresh_limiter("rec709", "arri_logc4", "rec709"),
+        ),
+        (
+            "limiting_gamut",
+            "arri_wide_gamut3",
+            fresh_limiter("rec709", "linear", "arri_wide_gamut3"),
+        ),
+        (
+            "limiting_gamut",
+            "arri_wide_gamut4",
+            fresh_limiter("rec709", "linear", "arri_wide_gamut4"),
+        ),
     ] {
         let old_schema_new_key = frozen_v20_menus(&node);
         let error = crate::prepared::validate_effect_schema_in_project(
@@ -2382,8 +2879,20 @@ fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
         invalid(&build_error, new_key);
     }
 
-    // Mixed old/fresh menu-schema generations fail closed as one unit.
-    for counts in [[8, 12, 8], [9, 7, 9], [8, 7, 9], [9, 12, 8]] {
+    // Mixed menu-schema generations fail closed as one unit, including mixes
+    // between v2.0, Stage A and the fresh Stage B1 11/14/11 schema.
+    for counts in [
+        [8, 12, 8],
+        [9, 7, 9],
+        [8, 7, 9],
+        [9, 12, 8],
+        [9, 14, 9],
+        [11, 12, 11],
+        [11, 14, 9],
+        [9, 14, 11],
+        [8, 14, 11],
+        [11, 7, 11],
+    ] {
         let mixed = truncate_menu_options(&fresh_default, counts);
         let error = crate::prepared::validate_effect_schema_in_project(&mixed, &definition, None)
             .expect_err("mixed menu schema generations must fail");
@@ -2416,6 +2925,186 @@ fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
     let old_partial = remove(&old_default, "limiting_gamut");
     let error = crate::prepared::validate_effect_schema_in_project(&old_partial, &definition, None)
         .expect_err("partial old-schema bag fails");
+    invalid(&error, "missing parameter");
+    invalid(&error, "limiting_gamut");
+}
+
+#[test]
+fn frozen_stage_a_gamut_limiter_schemas_stay_accepted_without_rewriting() {
+    let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
+    let fresh_default = fresh_node(&[]);
+    let default_grade = node_grade(&fresh_default);
+
+    // The default Stage A node keeps its 9/12/9 option lists, validates, and
+    // produces exactly the fresh Stage B1 default grade, op hash and pixels.
+    let old_default = frozen_stage_a_menus(&fresh_default);
+    assert_eq!(old_default.properties.iter().count(), 4);
+    assert!(gamut_compression_uses_limiter_dialect(&old_default));
+    assert_eq!(
+        gamut_limiter_dialect(&old_default),
+        Ok(GamutLimiterDialect::Limiter)
+    );
+    crate::prepared::validate_effect_schema_in_project(&old_default, &definition, None)
+        .expect("frozen Stage A default schema validates");
+    assert_eq!(node_grade(&old_default), default_grade);
+    assert_eq!(signature(&old_default), signature(&fresh_default));
+    assert_eq!(
+        &op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_default) })[..4],
+        &[196, 0, 0, 0]
+    );
+    let pixels = test_frame(9, 7);
+    assert_eq!(
+        run_frame(&old_default, &pixels, 9, 7, tt(0)),
+        run_frame(&fresh_default, &pixels, 9, 7, tt(0))
+    );
+
+    // A Stage A node with Stage A menu keys validates, compiles and hashes /
+    // renders exactly like the fresh schema carrying those same keys.
+    let fresh_stage_a_keys = fresh_limiter("davinci_wide_gamut", "rec2100_hlg", "aces_ap0");
+    let old_stage_a_keys = frozen_stage_a_menus(&fresh_stage_a_keys);
+    crate::prepared::validate_effect_schema_in_project(&old_stage_a_keys, &definition, None)
+        .expect("frozen Stage A old-key schema validates");
+    assert_eq!(
+        node_grade(&old_stage_a_keys),
+        node_grade(&fresh_stage_a_keys)
+    );
+    assert_eq!(signature(&old_stage_a_keys), signature(&fresh_stage_a_keys));
+    assert_eq!(
+        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_stage_a_keys) })[..4],
+        [196, 8, 11, 7]
+    );
+    assert_eq!(
+        run_frame(&old_stage_a_keys, &pixels, 9, 7, tt(0)),
+        run_frame(&fresh_stage_a_keys, &pixels, 9, 7, tt(0))
+    );
+
+    // Validation and graph building never rewrite the stored bag: the three
+    // menu schemas stay 9/12/9 and there is no backfill of Stage B1 options.
+    let old_json = serde_json::to_value(&old_stage_a_keys).expect("serialize Stage A node");
+    let _graph = build(&old_stage_a_keys).expect("frozen Stage A node builds");
+    assert_eq!(
+        serde_json::to_value(&old_stage_a_keys).expect("serialize Stage A node after build"),
+        old_json
+    );
+    assert_eq!(
+        old_json["properties"]["properties"].as_object().expect("property map").len(),
+        4,
+        "Stage A bag keeps amount + three menus"
+    );
+    for (parameter, old_count) in [
+        ("current_gamut", 9_usize),
+        ("current_gamma", 12),
+        ("limiting_gamut", 9),
+    ] {
+        assert_eq!(
+            old_json["properties"]["properties"][path(parameter)]["descriptor"]["schema"]
+                ["enum_options"]
+                .as_array()
+                .expect("old enum options")
+                .len(),
+            old_count,
+            "Stage A {parameter} keeps its old option list"
+        );
+        let schema = &old_stage_a_keys
+            .properties
+            .property(&path(parameter))
+            .expect("stored Stage A menu")
+            .descriptor
+            .schema;
+        assert!(
+            schema.enum_options.iter().all(|option| !option.key.starts_with("arri_")),
+            "Stage A {parameter} must not backfill ARRI options"
+        );
+    }
+
+    // Fresh Stage B1 accepts Stage A keys and the new ARRI keys.
+    for node in [
+        fresh_limiter("davinci_wide_gamut", "acescct", "p3d65"),
+        fresh_limiter("arri_wide_gamut3", "arri_logc3", "arri_wide_gamut4"),
+        fresh_limiter("arri_wide_gamut4", "arri_logc4", "p3d65"),
+    ] {
+        crate::prepared::validate_effect_schema_in_project(&node, &definition, None)
+            .expect("fresh Stage B1 schema validates");
+        build(&node).expect("fresh Stage B1 node builds");
+    }
+
+    // A Stage B1 key paired with the Stage A schema is rejected by the prepared
+    // schema gate even though `from_key` knows it.
+    for (parameter, new_key, node) in [
+        (
+            "current_gamut",
+            "arri_wide_gamut3",
+            fresh_limiter("arri_wide_gamut3", "linear", "p3d65"),
+        ),
+        (
+            "current_gamut",
+            "arri_wide_gamut4",
+            fresh_limiter("arri_wide_gamut4", "linear", "p3d65"),
+        ),
+        (
+            "current_gamma",
+            "arri_logc3",
+            fresh_limiter("rec709", "arri_logc3", "rec709"),
+        ),
+        (
+            "current_gamma",
+            "arri_logc4",
+            fresh_limiter("rec709", "arri_logc4", "rec709"),
+        ),
+        (
+            "limiting_gamut",
+            "arri_wide_gamut3",
+            fresh_limiter("rec709", "linear", "arri_wide_gamut3"),
+        ),
+        (
+            "limiting_gamut",
+            "arri_wide_gamut4",
+            fresh_limiter("rec709", "linear", "arri_wide_gamut4"),
+        ),
+    ] {
+        let stage_a_schema_new_key = frozen_stage_a_menus(&node);
+        let error = crate::prepared::validate_effect_schema_in_project(
+            &stage_a_schema_new_key,
+            &definition,
+            None,
+        )
+        .expect_err("new key with frozen Stage A schema must be rejected");
+        invalid(&error, parameter);
+        invalid(&error, new_key);
+        invalid(&error, "Stage A");
+        invalid(&error, "frozen Stage A");
+        let build_error =
+            build(&stage_a_schema_new_key).expect_err("new key with Stage A schema fails graph");
+        invalid(&build_error, parameter);
+        invalid(&build_error, new_key);
+    }
+
+    // Stage A bags fail closed for wrong types, unknown options and missing
+    // menu descriptors.
+    let stage_a_float = replace(
+        &old_default,
+        "current_gamma",
+        serde_json::json!({"Float": 0.5}),
+    );
+    let error =
+        crate::prepared::validate_effect_schema_in_project(&stage_a_float, &definition, None)
+            .expect_err("wrong type with Stage A schema fails");
+    invalid(&error, "current_gamma");
+    invalid(&error, "unsupported value type");
+    let stage_a_unknown = replace(
+        &old_default,
+        "current_gamma",
+        serde_json::json!({"Enum": "gamma_2_3"}),
+    );
+    let error =
+        crate::prepared::validate_effect_schema_in_project(&stage_a_unknown, &definition, None)
+            .expect_err("unknown option with Stage A schema fails");
+    invalid(&error, "current_gamma");
+    invalid(&error, "unknown menu option");
+    let stage_a_partial = remove(&old_default, "limiting_gamut");
+    let error =
+        crate::prepared::validate_effect_schema_in_project(&stage_a_partial, &definition, None)
+            .expect_err("partial Stage A bag fails");
     invalid(&error, "missing parameter");
     invalid(&error, "limiting_gamut");
 }

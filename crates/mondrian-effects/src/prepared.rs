@@ -1485,13 +1485,15 @@ pub(crate) fn validate_effect_schema_in_project(
             }
         })?;
         if dialect == crate::GamutLimiterDialect::Limiter {
-            // CMT-08 Stage A expands the three menus from 8/7/8 to 9/12/9
-            // options. Fresh v2.0 nodes persisted the old enum option lists, so
-            // this gate accepts either of two frozen schema generations: the
-            // fresh schema, or the fresh schema with each menu's options
-            // truncated to the frozen v2.0 prefix. All three menus must come
-            // from the same generation, and a v2.0 menu may only store one of
-            // its own old options (a new key with an old schema is rejected,
+            // CMT-08 Stage A expanded the three menus from 8/7/8 to 9/12/9
+            // options and Stage B1 expanded them again to 11/14/11. Nodes saved
+            // before each expansion carry the older enum option lists, so this
+            // gate accepts a complete generation from any of three fingerprints:
+            // the fresh Stage B1 schema, the fresh schema truncated to the
+            // frozen Stage A prefix (9/12/9), or the fresh schema truncated to
+            // the frozen v2.0 prefix (8/7/8). All three menus must come from
+            // the same generation, and a frozen menu may only store one of its
+            // own old options (a newer key with an old schema is rejected,
             // even though the fresh `from_key` parser knows it). The stored
             // bag is never rewritten, backfilled or migrated.
             let current_gamut_id = crate::EffectType::GamutCompression
@@ -1503,16 +1505,12 @@ pub(crate) fn validate_effect_schema_in_project(
             let limiting_gamut_id = crate::EffectType::GamutCompression
                 .parameter_id("limiting_gamut")
                 .expect("builtin Gamut Compression limiting_gamut identity");
-            let frozen_v20_menu_prefixes = [
-                (&current_gamut_id, 8usize),
-                (&current_gamma_id, 7),
-                (&limiting_gamut_id, 8),
-            ];
-            let frozen_option_count = |parameter_id: &mondrian_core::ParameterId| -> Option<usize> {
-                frozen_v20_menu_prefixes
-                    .iter()
-                    .find_map(|(menu_id, count)| (parameter_id == *menu_id).then_some(*count))
+            let menu_parameter_ids = [&current_gamut_id, &current_gamma_id, &limiting_gamut_id];
+            let menu_index = |parameter_id: &mondrian_core::ParameterId| -> Option<usize> {
+                menu_parameter_ids.iter().position(|menu_id| *menu_id == parameter_id)
             };
+            let frozen_menu_generations =
+                crate::gamut_limiter::GAMUT_LIMITER_FROZEN_MENU_GENERATIONS;
             let missing = expected
                 .keys()
                 .filter(|parameter_id| !actual.contains_key(*parameter_id))
@@ -1532,8 +1530,14 @@ pub(crate) fn validate_effect_schema_in_project(
                     ),
                 });
             }
+            let mixed_generation_error = EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: "Gamut Limiter menu schemas are mixed across schema generations (v2.0, Stage A and fresh Stage B1); all three menus must use one schema generation".to_owned(),
+            };
             let mut fresh_menus = 0usize;
-            let mut frozen_v20_menus = 0usize;
+            let mut frozen_menus_by_generation =
+                [0usize; crate::gamut_limiter::GAMUT_LIMITER_FROZEN_MENU_GENERATIONS.len()];
             for (parameter_id, actual_schema) in &actual {
                 let Some(expected_schema) = expected.get(parameter_id) else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
@@ -1543,12 +1547,12 @@ pub(crate) fn validate_effect_schema_in_project(
                     });
                 };
                 if *actual_schema == *expected_schema {
-                    if frozen_option_count(parameter_id).is_some() {
+                    if menu_index(parameter_id).is_some() {
                         fresh_menus += 1;
                     }
                     continue;
                 }
-                let Some(old_option_count) = frozen_option_count(parameter_id) else {
+                let Some(parameter_menu) = menu_index(parameter_id) else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
@@ -1557,11 +1561,16 @@ pub(crate) fn validate_effect_schema_in_project(
                         ),
                     });
                 };
-                // The frozen v2.0 fingerprint is exactly the current menu
-                // schema with its enum options truncated to the old prefix.
-                let mut frozen_schema = (**expected_schema).clone();
-                frozen_schema.enum_options.truncate(old_option_count);
-                if **actual_schema != frozen_schema {
+                // Each frozen fingerprint is exactly the current menu schema
+                // with its enum options truncated to that generation's prefix.
+                let matched_generation = frozen_menu_generations.iter().enumerate().find_map(
+                    |(generation_index, (_, old_option_counts))| {
+                        let mut frozen_schema = (**expected_schema).clone();
+                        frozen_schema.enum_options.truncate(old_option_counts[parameter_menu]);
+                        (**actual_schema == frozen_schema).then_some(generation_index)
+                    },
+                );
+                let Some(generation_index) = matched_generation else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
@@ -1569,21 +1578,29 @@ pub(crate) fn validate_effect_schema_in_project(
                             "parameter schema `{parameter_id}` differs from the bound definition"
                         ),
                     });
-                }
-                frozen_v20_menus += 1;
+                };
+                frozen_menus_by_generation[generation_index] += 1;
             }
-            if frozen_v20_menus != 0 {
-                if frozen_v20_menus != frozen_v20_menu_prefixes.len() || fresh_menus != 0 {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: "Gamut Limiter v2.0 menu schemas are mixed with fresh Stage A menu schemas; all three menus must use one schema generation".to_owned(),
-                    });
-                }
-                // A v2.0 schema only admits its old option keys at the zero
-                // instant. Wrong types still fall through to the typed grade
-                // validation below, which fails closed with the parameter name.
-                for (parameter_id, old_option_count) in &frozen_v20_menu_prefixes {
+            let frozen_menus: usize = frozen_menus_by_generation.iter().sum();
+            if frozen_menus != 0 {
+                let generation_index = if fresh_menus == 0 {
+                    frozen_menus_by_generation
+                        .iter()
+                        .position(|count| *count == menu_parameter_ids.len())
+                } else {
+                    None
+                };
+                let Some(generation_index) = generation_index else {
+                    return Err(mixed_generation_error);
+                };
+                let (generation_label, old_option_counts) =
+                    frozen_menu_generations[generation_index];
+                // A frozen generation only admits its own option keys at the
+                // zero instant. Wrong types still fall through to the typed
+                // grade validation below, which fails closed with the parameter
+                // name.
+                for (parameter_menu, parameter_id) in menu_parameter_ids.iter().enumerate() {
+                    let old_option_count = old_option_counts[parameter_menu];
                     let Some(PropertyValue::Enum(key)) =
                         effect.evaluate_parameter(parameter_id, TimelineTime::ZERO)
                     else {
@@ -1591,14 +1608,14 @@ pub(crate) fn validate_effect_schema_in_project(
                     };
                     let allowed = expected
                         .get(*parameter_id)
-                        .map(|schema| &schema.enum_options[..*old_option_count])
+                        .map(|schema| &schema.enum_options[..old_option_count])
                         .unwrap_or(&[]);
                     if !allowed.iter().any(|option| option.key == key) {
                         return Err(EffectGraphBuildError::InvalidAuthorState {
                             effect_key: effect.effect_type.key(),
                             effect_id: effect.id,
                             reason: format!(
-                                "Gamut Limiter v2.0 menu `{parameter_id}` stores `{key}`, which is an unknown menu option not available in the frozen v2.0 menu schema"
+                                "Gamut Limiter {generation_label} menu `{parameter_id}` stores `{key}`, which is an unknown menu option not available in the frozen {generation_label} menu schema"
                             ),
                         });
                     }

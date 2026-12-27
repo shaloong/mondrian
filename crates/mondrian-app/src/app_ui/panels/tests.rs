@@ -6319,13 +6319,21 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             .iter()
             .map(|property| property.enum_labels.len())
             .collect::<Vec<_>>(),
-        [9, 12, 9]
+        [11, 14, 11]
     );
     assert_eq!(gamut.properties[0].enum_labels["timeline"], "使用时间线");
     assert_eq!(gamut.properties[0].enum_labels["aces_ap0"], "ACES AP0");
     assert_eq!(
         gamut.properties[0].enum_labels["davinci_wide_gamut"],
         "DaVinci Wide Gamut"
+    );
+    assert_eq!(
+        gamut.properties[0].enum_labels["arri_wide_gamut3"],
+        "ARRI Wide Gamut 3"
+    );
+    assert_eq!(
+        gamut.properties[0].enum_labels["arri_wide_gamut4"],
+        "ARRI Wide Gamut 4"
     );
     assert_eq!(gamut.properties[1].enum_labels["timeline"], "使用时间线");
     assert_eq!(gamut.properties[1].enum_labels["gamma_2_2"], "Gamma 2.2");
@@ -6340,10 +6348,20 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
         gamut.properties[1].enum_labels["rec2100_hlg"],
         "Rec.2100 HLG"
     );
+    assert_eq!(gamut.properties[1].enum_labels["arri_logc3"], "ARRI LogC3");
+    assert_eq!(gamut.properties[1].enum_labels["arri_logc4"], "ARRI LogC4");
     assert_eq!(gamut.properties[2].enum_labels["p3d65"], "P3 D65");
     assert_eq!(
         gamut.properties[2].enum_labels["davinci_wide_gamut"],
         "DaVinci Wide Gamut"
+    );
+    assert_eq!(
+        gamut.properties[2].enum_labels["arri_wide_gamut3"],
+        "ARRI Wide Gamut 3"
+    );
+    assert_eq!(
+        gamut.properties[2].enum_labels["arri_wide_gamut4"],
+        "ARRI Wide Gamut 4"
     );
     assert!(
         gamut.properties.iter().all(|property| property.label != "强度"),
@@ -6427,18 +6445,19 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             .properties
             .iter()
             .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id)
-            .map(|(path, _)| path.clone())
+            .map(|(path, _)| path.to_string())
             .expect("stored menu path");
         (stored_path, old_option_count)
     })
     .collect::<Vec<_>>();
     let mut old_v20 = serde_json::to_value(&*effect).expect("serialize fresh v2");
-    for (property_path, old_option_count) in stored_paths {
+    let fresh_json = old_v20.clone();
+    for (property_path, old_option_count) in &stored_paths {
         let options = old_v20["properties"]["properties"][property_path]["descriptor"]["schema"]
             ["enum_options"]
             .as_array_mut()
             .expect("menu enum options");
-        options.truncate(old_option_count);
+        options.truncate(*old_option_count);
     }
     *effect = serde_json::from_value(old_v20).expect("deserialize frozen v2.0 schema");
     let v20_models = AppUiPanelModels::from_app_state(&state);
@@ -6455,15 +6474,75 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
     assert!(
         v20_gamut.properties[0].enum_labels.contains_key("aces_ap0")
             && !v20_gamut.properties[0].enum_labels.contains_key("davinci_wide_gamut")
+            && !v20_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut3")
+            && !v20_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut4")
     );
     assert!(
         v20_gamut.properties[1].enum_labels.contains_key("gamma_2_6")
             && !v20_gamut.properties[1].enum_labels.contains_key("gamma_2_5")
             && !v20_gamut.properties[1].enum_labels.contains_key("rec2100_hlg")
+            && !v20_gamut.properties[1].enum_labels.contains_key("arri_logc3")
+            && !v20_gamut.properties[1].enum_labels.contains_key("arri_logc4")
     );
     assert!(
         v20_gamut.properties[2].enum_labels.contains_key("aces_ap0")
             && !v20_gamut.properties[2].enum_labels.contains_key("davinci_wide_gamut")
+            && !v20_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut3")
+            && !v20_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut4")
+    );
+
+    // A Stage A node persisted the 9/12/9 menu schemas (with DWG and five
+    // transfer functions appended). It still shows those menus only, without
+    // the Stage B1 ARRI entries.
+    let mut old_stage_a = fresh_json;
+    for (property_path, old_v20_option_count) in &stored_paths {
+        let stage_a_option_count = match old_v20_option_count {
+            8 => 9_usize,
+            7 => 12,
+            _ => unreachable!("v2.0 stored menu counts"),
+        };
+        let options = old_stage_a["properties"]["properties"][property_path]["descriptor"]
+            ["schema"]["enum_options"]
+            .as_array_mut()
+            .expect("menu enum options");
+        options.truncate(stage_a_option_count);
+    }
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Gamut Compression");
+    *effect = serde_json::from_value(old_stage_a).expect("deserialize frozen Stage A schema");
+    let stage_a_models = AppUiPanelModels::from_app_state(&state);
+    let stage_a_gamut = &stage_a_models.inspector.effects[0];
+    assert_eq!(
+        stage_a_gamut
+            .properties
+            .iter()
+            .map(|property| property.enum_labels.len())
+            .collect::<Vec<_>>(),
+        [9, 12, 9],
+        "Stage A Inspector keeps its stored 9/12/9 menu options"
+    );
+    assert!(
+        stage_a_gamut.properties[0].enum_labels.contains_key("davinci_wide_gamut")
+            && !stage_a_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut3")
+            && !stage_a_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut4")
+    );
+    assert!(
+        stage_a_gamut.properties[1].enum_labels.contains_key("rec2100_hlg")
+            && !stage_a_gamut.properties[1].enum_labels.contains_key("arri_logc3")
+            && !stage_a_gamut.properties[1].enum_labels.contains_key("arri_logc4")
+    );
+    assert!(
+        stage_a_gamut.properties[2].enum_labels.contains_key("davinci_wide_gamut")
+            && !stage_a_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut3")
+            && !stage_a_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut4")
     );
 
     // Reopen the stored node as the frozen legacy amount-only dialect: the

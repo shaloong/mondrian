@@ -3726,7 +3726,7 @@ mod tests {
             "fresh Gamut Compression carries the legacy amount plus the three CMT-08 menus"
         );
 
-        // Three non-animatable menu rows with 9/12/9 Stage A options, all
+        // Three non-animatable menu rows with 11/14/11 Stage B1 options, all
         // defaulting to the bounded `timeline` key. The old amount stays stored
         // and inert.
         assert_eq!(
@@ -3740,9 +3740,9 @@ mod tests {
             "mondrian.effect.builtin.gamut_compression.amount"
         );
         for (parameter, option_count, default_key) in [
-            ("current_gamut", 9usize, "timeline"),
-            ("current_gamma", 12, "timeline"),
-            ("limiting_gamut", 9, "timeline"),
+            ("current_gamut", 11usize, "timeline"),
+            ("current_gamma", 14, "timeline"),
+            ("limiting_gamut", 11, "timeline"),
         ] {
             let row = effect
                 .properties
@@ -3802,7 +3802,7 @@ mod tests {
             );
         }
 
-        // Every one of the 30 option keys resolves through the builtin
+        // Every one of the 36 option keys resolves through the builtin
         // `builtin.gamut_compression.` allowlist, not through its raw key.
         let gamut_options = [
             ("timeline", "使用时间线", "Use timeline"),
@@ -3818,6 +3818,8 @@ mod tests {
                 "DaVinci Wide Gamut",
                 "DaVinci Wide Gamut",
             ),
+            ("arri_wide_gamut3", "ARRI Wide Gamut 3", "ARRI Wide Gamut 3"),
+            ("arri_wide_gamut4", "ARRI Wide Gamut 4", "ARRI Wide Gamut 4"),
         ];
         let gamma_options = [
             ("timeline", "使用时间线", "Use timeline"),
@@ -3836,6 +3838,8 @@ mod tests {
             ),
             ("st2084", "ST2084", "ST2084"),
             ("rec2100_hlg", "Rec.2100 HLG", "Rec.2100 HLG"),
+            ("arri_logc3", "ARRI LogC3", "ARRI LogC3"),
+            ("arri_logc4", "ARRI LogC4", "ARRI LogC4"),
         ];
         let mut option_keys = BTreeSet::new();
         for parameter in ["current_gamut", "limiting_gamut"] {
@@ -3868,7 +3872,7 @@ mod tests {
             );
             option_keys.insert(format!("parameter-{}", address.replace(['.', '_'], "-")));
         }
-        assert_eq!(option_keys.len(), 30, "9 + 12 + 9 option copy addresses");
+        assert_eq!(option_keys.len(), 36, "11 + 14 + 11 option copy addresses");
 
         // The new group heading maps and localizes; the legacy 色域压缩 group
         // and the old 强度 label stay registered for amount-only nodes.
@@ -3925,7 +3929,7 @@ mod tests {
             "Gamut compression"
         );
 
-        // Both catalogs carry the 34 new CMT-08 keys and retain the legacy copy.
+        // Both catalogs carry the 40 new CMT-08 keys and retain the legacy copy.
         let mut new_keys = BTreeSet::new();
         new_keys.insert("parameter-group-gamut-limiter".to_owned());
         for parameter in ["current_gamut", "current_gamma", "limiting_gamut"] {
@@ -3935,7 +3939,7 @@ mod tests {
             ));
         }
         new_keys.extend(option_keys.iter().cloned());
-        assert_eq!(new_keys.len(), 34, "3 labels + 30 options + 1 group");
+        assert_eq!(new_keys.len(), 40, "3 labels + 36 options + 1 group");
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
             assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
             let keys = catalog
@@ -4543,8 +4547,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5540,
-                "{locale} raw catalog ids after COL-01 Stage C"
+                5546,
+                "{locale} raw catalog ids after CMT-08 Stage B1"
             );
         }
     }
@@ -4666,8 +4670,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5540,
-                "{locale} raw catalog ids after COL-01 Stage C"
+                5546,
+                "{locale} raw catalog ids after CMT-08 Stage B1"
             );
             assert_eq!(
                 keys.iter()
@@ -5709,8 +5713,8 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5540,
-            "{locale} raw catalog ids after COL-01 Stage C"
+            5546,
+            "{locale} raw catalog ids after CMT-08 Stage B1"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
@@ -6301,8 +6305,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5540,
-            "{locale} raw catalog ids after COL-01 Stage C"
+            5546,
+            "{locale} raw catalog ids after CMT-08 Stage B1"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
