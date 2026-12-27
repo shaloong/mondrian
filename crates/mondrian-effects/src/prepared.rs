@@ -1482,6 +1482,34 @@ pub(crate) fn validate_effect_schema_in_project(
             }
         })?;
         if dialect == crate::GamutLimiterDialect::Limiter {
+            // CMT-08 Stage A expands the three menus from 8/7/8 to 9/12/9
+            // options. Fresh v2.0 nodes persisted the old enum option lists, so
+            // this gate accepts either of two frozen schema generations: the
+            // fresh schema, or the fresh schema with each menu's options
+            // truncated to the frozen v2.0 prefix. All three menus must come
+            // from the same generation, and a v2.0 menu may only store one of
+            // its own old options (a new key with an old schema is rejected,
+            // even though the fresh `from_key` parser knows it). The stored
+            // bag is never rewritten, backfilled or migrated.
+            let current_gamut_id = crate::EffectType::GamutCompression
+                .parameter_id("current_gamut")
+                .expect("builtin Gamut Compression current_gamut identity");
+            let current_gamma_id = crate::EffectType::GamutCompression
+                .parameter_id("current_gamma")
+                .expect("builtin Gamut Compression current_gamma identity");
+            let limiting_gamut_id = crate::EffectType::GamutCompression
+                .parameter_id("limiting_gamut")
+                .expect("builtin Gamut Compression limiting_gamut identity");
+            let frozen_v20_menu_prefixes = [
+                (&current_gamut_id, 8usize),
+                (&current_gamma_id, 7),
+                (&limiting_gamut_id, 8),
+            ];
+            let frozen_option_count = |parameter_id: &mondrian_core::ParameterId| -> Option<usize> {
+                frozen_v20_menu_prefixes
+                    .iter()
+                    .find_map(|(menu_id, count)| (parameter_id == *menu_id).then_some(*count))
+            };
             let missing = expected
                 .keys()
                 .filter(|parameter_id| !actual.contains_key(*parameter_id))
@@ -1501,6 +1529,8 @@ pub(crate) fn validate_effect_schema_in_project(
                     ),
                 });
             }
+            let mut fresh_menus = 0usize;
+            let mut frozen_v20_menus = 0usize;
             for (parameter_id, actual_schema) in &actual {
                 let Some(expected_schema) = expected.get(parameter_id) else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
@@ -1509,7 +1539,13 @@ pub(crate) fn validate_effect_schema_in_project(
                         reason: format!("missing parameter schema `{parameter_id}`"),
                     });
                 };
-                if *actual_schema != *expected_schema {
+                if *actual_schema == *expected_schema {
+                    if frozen_option_count(parameter_id).is_some() {
+                        fresh_menus += 1;
+                    }
+                    continue;
+                }
+                let Some(old_option_count) = frozen_option_count(parameter_id) else {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
                         effect_key: effect.effect_type.key(),
                         effect_id: effect.id,
@@ -1517,6 +1553,52 @@ pub(crate) fn validate_effect_schema_in_project(
                             "parameter schema `{parameter_id}` differs from the bound definition"
                         ),
                     });
+                };
+                // The frozen v2.0 fingerprint is exactly the current menu
+                // schema with its enum options truncated to the old prefix.
+                let mut frozen_schema = (**expected_schema).clone();
+                frozen_schema.enum_options.truncate(old_option_count);
+                if **actual_schema != frozen_schema {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "parameter schema `{parameter_id}` differs from the bound definition"
+                        ),
+                    });
+                }
+                frozen_v20_menus += 1;
+            }
+            if frozen_v20_menus != 0 {
+                if frozen_v20_menus != frozen_v20_menu_prefixes.len() || fresh_menus != 0 {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "Gamut Limiter v2.0 menu schemas are mixed with fresh Stage A menu schemas; all three menus must use one schema generation".to_owned(),
+                    });
+                }
+                // A v2.0 schema only admits its old option keys at the zero
+                // instant. Wrong types still fall through to the typed grade
+                // validation below, which fails closed with the parameter name.
+                for (parameter_id, old_option_count) in &frozen_v20_menu_prefixes {
+                    let Some(PropertyValue::Enum(key)) =
+                        effect.evaluate_parameter(parameter_id, TimelineTime::ZERO)
+                    else {
+                        continue;
+                    };
+                    let allowed = expected
+                        .get(*parameter_id)
+                        .map(|schema| &schema.enum_options[..*old_option_count])
+                        .unwrap_or(&[]);
+                    if !allowed.iter().any(|option| option.key == key) {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "Gamut Limiter v2.0 menu `{parameter_id}` stores `{key}`, which is an unknown menu option not available in the frozen v2.0 menu schema"
+                            ),
+                        });
+                    }
                 }
             }
             crate::gamut_limiter::gamut_limiter_grade_from_node(

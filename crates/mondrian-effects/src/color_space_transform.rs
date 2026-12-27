@@ -845,7 +845,7 @@ pub(crate) fn encode_transfer(value: f32, gamma: ColorSpaceTransformGamma) -> f3
 }
 
 /// A power that keeps the sign of its input.
-fn signed_pow(value: f32, exponent: f32) -> f32 {
+pub(crate) fn signed_pow(value: f32, exponent: f32) -> f32 {
     if value < 0.0 {
         -((-value).powf(exponent))
     } else {

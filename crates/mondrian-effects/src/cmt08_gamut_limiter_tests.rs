@@ -4,13 +4,15 @@
 //!
 //! This is the disclosed Mondrian clean-room contract: decode the chosen
 //! transfer function, rotate current primaries -> working linear -> limiting
-//! primaries, hard clip the target linear RGB cube, rotate back and re-encode.
-//! The supported menus are the bounded 7 gamut + 6 transfer-function subset
-//! plus `Use timeline`; this is not a Resolve pixel-parity claim, not a full
-//! RCM menu and not a GPU implementation.
+//! primaries, hard clip the target, rotate back and re-encode. The Stage A
+//! menus are the bounded 7 gamut + 6 SDR transfer-function subset plus
+//! `Use timeline`, DaVinci Wide Gamut and five Stage A transfer functions;
+//! this is not a Resolve pixel-parity claim, not a full RCM menu and not a GPU
+//! implementation.
 
 use std::hash::Hasher;
 
+use crate::color_space_transform::matrix3_mul;
 use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32, build_effect_render_graph,
     compile_clip_effect_graph, compile_reference_effect_graph,
@@ -22,8 +24,9 @@ use crate::{
     EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
     EffectWorkingPrecision, GamutCompressionGrade, GamutLimiterDialect, GamutLimiterError,
-    GamutLimiterGamma, GamutLimiterGrade, GamutLimiterParameters,
-    GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER, GAMUT_LIMITER_V2_PARAMETER_IDS,
+    GamutLimiterGamma, GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamma,
+    GamutLimiterResolvedGamut, GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER,
+    GAMUT_LIMITER_V2_PARAMETER_IDS,
 };
 use mondrian_core::{
     ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType, TimelineTime,
@@ -259,6 +262,41 @@ fn assert_rgb_close(actual: [f32; 3], expected: [f32; 3], tolerance: f32, label:
     }
 }
 
+fn matrix_vec(matrix: [[f32; 3]; 3], rgb: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|row| {
+        matrix[row][0] * rgb[0] + matrix[row][1] * rgb[1] + matrix[row][2] * rgb[2]
+    })
+}
+
+/// Rewrites one fresh v2.1 node's three menu schemas to the requested enum
+/// option counts. `[8, 7, 8]` is the frozen v2.0 fingerprint; any other mix
+/// models a malformed or mixed-generation bag.
+fn truncate_menu_options(effect: &EffectNode, option_counts: [usize; 3]) -> EffectNode {
+    let mut value = serde_json::to_value(effect).expect("serialize fresh v2 node");
+    for ((parameter, full_count), retained) in [
+        ("current_gamut", 9_usize),
+        ("current_gamma", 12),
+        ("limiting_gamut", 9),
+    ]
+    .into_iter()
+    .zip(option_counts)
+    {
+        let options = value["properties"]["properties"][path(parameter)]["descriptor"]["schema"]
+            ["enum_options"]
+            .as_array_mut()
+            .expect("menu enum options");
+        assert_eq!(options.len(), full_count, "{parameter} fresh option count");
+        options.truncate(retained);
+    }
+    serde_json::from_value(value).expect("deserialize truncated v2 menu schemas")
+}
+
+/// The frozen v2.0 schema generation: the fresh 9/12/9 menus truncated to
+/// their old 8/7/8 option prefixes.
+fn frozen_v20_menus(effect: &EffectNode) -> EffectNode {
+    truncate_menu_options(effect, [8, 7, 8])
+}
+
 fn run_frame_in(
     effect: &EffectNode,
     pixels: &[[f32; 4]],
@@ -465,7 +503,8 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
     assert_eq!(amount_contract.hard_range.max, 1.0);
     assert_eq!(amount_contract.step, Some(0.01));
 
-    // The bounded menu vocabulary: timeline + 7 gamuts, timeline + 6 gammas.
+    // The bounded Stage A menu vocabulary: timeline + 7 gamuts + DWG,
+    // timeline + 6 SDR gammas + five Stage A transfer functions.
     let gamut_menu = [
         ("timeline", "Use timeline"),
         ("rec709", "Rec.709"),
@@ -475,6 +514,7 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         ("rec2020", "Rec.2020"),
         ("aces_ap1", "ACES AP1"),
         ("aces_ap0", "ACES AP0"),
+        ("davinci_wide_gamut", "DaVinci Wide Gamut"),
     ];
     let gamma_menu = [
         ("timeline", "Use timeline"),
@@ -484,6 +524,11 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         ("gamma_2_2", "Gamma 2.2"),
         ("gamma_2_4", "Gamma 2.4"),
         ("gamma_2_6", "Gamma 2.6"),
+        ("gamma_2_5", "Gamma 2.5"),
+        ("acescct", "ACEScct"),
+        ("davinci_intermediate", "DaVinci Intermediate"),
+        ("st2084", "ST2084"),
+        ("rec2100_hlg", "Rec.2100 HLG"),
     ];
     for (parameter, expected) in [
         ("current_gamut", &gamut_menu[..]),
@@ -507,7 +552,7 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         option_pairs("current_gamut").len()
             + option_pairs("current_gamma").len()
             + option_pairs("limiting_gamut").len(),
-        23
+        30
     );
 
     // Frozen legacy schema: exactly the old amount descriptor, identical to the
@@ -1037,11 +1082,11 @@ fn gamut_limiter_cpu_graph_matches_numeric_reference_vectors() {
     let grade = node_grade_in(&rec2020_to_p3d65, WorkingColorSpace::LinearRec2020);
     assert_eq!(
         grade.resolved_current_gamut(),
-        crate::ColorSpaceTransformSpace::Rec2020
+        GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::Rec2020)
     );
     assert_eq!(
         grade.resolved_limiting_gamut(),
-        crate::ColorSpaceTransformSpace::P3D65
+        GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::P3D65)
     );
     let pixels = [[0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.5]];
     let output = run_frame_in(
@@ -1391,10 +1436,17 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
     for (parameter, key) in [
         ("current_gamut", "p3d65"),
         ("current_gamut", "aces_ap0"),
+        ("current_gamut", "davinci_wide_gamut"),
         ("current_gamma", "srgb"),
         ("current_gamma", "gamma_2_4"),
+        ("current_gamma", "gamma_2_5"),
+        ("current_gamma", "acescct"),
+        ("current_gamma", "davinci_intermediate"),
+        ("current_gamma", "st2084"),
+        ("current_gamma", "rec2100_hlg"),
         ("limiting_gamut", "p3d65"),
         ("limiting_gamut", "rec2020"),
+        ("limiting_gamut", "davinci_wide_gamut"),
     ] {
         let changed = fresh_node(&[(parameter, menu(key))]);
         assert_ne!(node_grade(&changed), default_grade, "{parameter}={key}");
@@ -1429,6 +1481,39 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
         op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&menu_changed) });
     assert_eq!(&changed_bytes[..4], &[196, 1, 2, 3]);
     assert_ne!(changed_bytes, default_bytes);
+
+    // Stage A appends tags 8 and 8..11 inside the existing menu state only:
+    // the op tag stays 196 and the legacy tag bytes above are unchanged.
+    let new_tags = fresh_node(&[
+        ("current_gamut", menu("davinci_wide_gamut")),
+        ("current_gamma", menu("rec2100_hlg")),
+        ("limiting_gamut", menu("davinci_wide_gamut")),
+    ]);
+    let new_tag_bytes =
+        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&new_tags) });
+    assert_eq!(&new_tag_bytes[..4], &[196, 8, 11, 8]);
+    for (gamma, tag) in [
+        ("gamma_2_5", 7_u8),
+        ("acescct", 8),
+        ("davinci_intermediate", 9),
+        ("st2084", 10),
+        ("rec2100_hlg", 11),
+    ] {
+        let node = fresh_node(&[("current_gamma", menu(gamma))]);
+        let bytes = op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&node) });
+        assert_eq!(bytes[2], tag, "current_gamma tag for {gamma}");
+    }
+
+    // Legacy tag bytes stay pinned exactly as before Stage A.
+    let legacy_tags = fresh_node(&[
+        ("current_gamut", menu("aces_ap0")),
+        ("current_gamma", menu("gamma_2_6")),
+        ("limiting_gamut", menu("aces_ap1")),
+    ]);
+    assert_eq!(
+        &op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&legacy_tags) })[..4],
+        &[196, 7, 6, 6]
+    );
 
     // The legacy amount is inert in v2: editing it changes neither pixels nor
     // the grade, op hash or cache signature.
@@ -1685,4 +1770,652 @@ fn cancellation_chunking_alpha_and_non_finite_edges_hold_at_graph_and_kernel_lev
         graph_expected,
         "graph applies the same positive-coverage gate as the frame kernel"
     );
+}
+
+#[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_a_davinci_wide_gamut_matches_whitepaper_matrices_and_reference_vectors() {
+    let dwg = GamutLimiterResolvedGamut::DavinciWideGamut;
+    let p3d65 = GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::P3D65);
+
+    assert_eq!(dwg.white(), (0.3127, 0.3290));
+    let rgb_to_xyz = dwg.rgb_to_xyz();
+    assert_eq!(
+        rgb_to_xyz,
+        [
+            [0.700_622_4, 0.148_774_82, 0.101_058_72],
+            [0.274_118_5, 0.873_631_9, -0.147_750_41],
+            [-0.098_962_91, -0.137_895_33, 1.325_915_9],
+        ]
+    );
+    for (row, expected) in rgb_to_xyz.iter().zip([0.950_455_93_f32, 1.0, 1.089_057_75]) {
+        let sum: f32 = row.iter().sum();
+        assert!(
+            (sum - expected).abs() <= 1.0e-6,
+            "DWG row sum {sum} must equal D65 XYZ {expected}"
+        );
+    }
+    let identity = matrix3_mul(dwg.xyz_to_rgb(), rgb_to_xyz);
+    for (row, expected_row) in
+        identity.iter().zip([[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    {
+        for (actual, expected) in row.iter().zip(expected_row) {
+            assert!(
+                (actual - expected).abs() <= 1.0e-5,
+                "DWG RGB<->XYZ inverse identity: {actual} vs {expected}"
+            );
+        }
+    }
+
+    let dwg_to_p3d65 = matrix3_mul(p3d65.xyz_to_rgb(), rgb_to_xyz);
+    let expected_dwg_to_p3d65 = [
+        [1.531_543_951, -0.387_185_044, -0.144_358_812],
+        [-0.100_317_833, 1.413_254_841, -0.312_937_034],
+        [-0.090_461_936, -0.193_163_602, 1.283_625_492],
+    ];
+    for (row, expected_row) in dwg_to_p3d65.iter().zip(expected_dwg_to_p3d65) {
+        for (actual, expected) in row.iter().zip(expected_row) {
+            assert!(
+                (actual - expected).abs() <= 1.0e-4,
+                "DWG -> P3-D65 matrix: {actual} vs {expected}"
+            );
+        }
+    }
+    let p3d65_to_dwg = matrix3_mul(dwg.xyz_to_rgb(), p3d65.rgb_to_xyz());
+    let expected_p3d65_to_dwg = [
+        [0.673_517_159, 0.201_591_537, 0.124_891_252],
+        [0.060_329_126, 0.750_034_187, 0.189_636_710],
+        [0.056_543_796, 0.127_074_187, 0.816_382_053],
+    ];
+    for (row, expected_row) in p3d65_to_dwg.iter().zip(expected_p3d65_to_dwg) {
+        for (actual, expected) in row.iter().zip(expected_row) {
+            assert!(
+                (actual - expected).abs() <= 1.0e-4,
+                "P3-D65 -> DWG matrix: {actual} vs {expected}"
+            );
+        }
+    }
+
+    let node = fresh_limiter("davinci_wide_gamut", "linear", "p3d65");
+    let grade = node_grade(&node);
+    assert_eq!(grade.resolved_current_gamut(), dwg);
+    assert_eq!(grade.resolved_limiting_gamut(), p3d65);
+    assert_rgb_close(
+        grade.apply([0.0, 1.0, 0.0]),
+        [0.201_592, 0.750_034, 0.127_074],
+        1.0e-4,
+        "DWG -> P3-D65 green",
+    );
+    assert_rgb_close(
+        grade.apply([1.0, 0.0, 0.0]),
+        [0.673_517, 0.060_329, 0.056_544],
+        1.0e-4,
+        "DWG -> P3-D65 red",
+    );
+    assert_rgb_close(
+        grade.apply([0.5, 0.5, 0.5]),
+        [0.5, 0.5, 0.5],
+        2.0e-5,
+        "DWG neutral",
+    );
+
+    let pixels = [
+        [0.0, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.5, 0.75],
+    ];
+    let frame = run_frame(&node, &pixels, 3, 1, tt(0));
+    assert_rgb_close(
+        frame[0][..3].try_into().expect("rgb"),
+        [0.201_592, 0.750_034, 0.127_074],
+        1.0e-4,
+        "DWG green graph",
+    );
+    assert_rgb_close(
+        frame[1][..3].try_into().expect("rgb"),
+        [0.673_517, 0.060_329, 0.056_544],
+        1.0e-4,
+        "DWG red graph",
+    );
+    assert_rgb_close(
+        frame[2][..3].try_into().expect("rgb"),
+        [0.5, 0.5, 0.5],
+        2.0e-5,
+        "DWG neutral graph",
+    );
+
+    // The explicit pair compiles to the same pixels for every working space.
+    let samples = [
+        [0.0, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+        [0.2, 0.8, 0.4, 1.0],
+        [0.8, 0.2, 0.1, 1.0],
+    ];
+    let baseline = run_frame_in(
+        &node,
+        &samples,
+        5,
+        1,
+        tt(0),
+        WorkingColorSpace::LinearRec709,
+    );
+    for working in [
+        WorkingColorSpace::LinearRec2020,
+        WorkingColorSpace::LinearP3D65,
+        WorkingColorSpace::AcesCg,
+    ] {
+        let output = run_frame_in(&node, &samples, 5, 1, tt(0), working);
+        assert_close(
+            &output,
+            &baseline,
+            1.0e-5,
+            &format!("DWG explicit pair independent of {working:?}"),
+        );
+    }
+
+    // Same-gamut DWG skips the matrices and is an exact channel clamp.
+    let same = node_grade(&fresh_limiter(
+        "davinci_wide_gamut",
+        "linear",
+        "davinci_wide_gamut",
+    ));
+    assert_eq!(same.resolved_current_gamut(), dwg);
+    assert_eq!(same.resolved_limiting_gamut(), dwg);
+    assert_eq!(same.apply([1.25, -0.1, 0.5]), [1.0, 0.0, 0.5]);
+    assert_eq!(same.apply([0.5, 0.25, 0.1]), [0.5, 0.25, 0.1]);
+}
+
+#[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_a_acescct_curve_bounds_and_reference_vectors_match_the_contract() {
+    let gamma = GamutLimiterGamma::Acescct.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::Acescct);
+    let bounds = gamma.clip_bounds();
+    assert!(
+        (bounds.0 + 0.006_916_877_6).abs() <= 1.0e-6,
+        "ACEScct lower bound {bounds:?}"
+    );
+    assert!(
+        (bounds.1 - 222.860_944_2).abs() <= 1.0e-4,
+        "ACEScct upper bound {bounds:?}"
+    );
+    assert!((gamma.encode_rgb([0.18; 3])[0] - 0.413_588_402_5).abs() <= 1.0e-7);
+    assert!((gamma.encode_rgb([0.0; 3])[0] - 0.072_905_534_2).abs() <= 1.0e-7);
+    assert!((gamma.decode_rgb([0.0; 3])[0] + 0.006_916_877_6).abs() <= 1.0e-7);
+    assert!((gamma.decode_rgb([1.0; 3])[0] - 222.860_944_2).abs() <= 1.0e-4);
+    assert!((gamma.decode_rgb([0.155_251_141_552_511; 3])[0] - 0.007_812_5).abs() <= 1.0e-6);
+
+    let same = node_grade(&fresh_limiter("rec709", "acescct", "rec709"));
+    assert!(!same.encoded_clamp());
+    assert_eq!(same.clip_bounds(), bounds);
+    for value in [0.0_f32, 0.02, 0.18, 0.5, 0.8, 1.0] {
+        let output = same.apply([value; 3]);
+        for channel in output {
+            assert!(
+                (channel - value).abs() <= 1.0e-6,
+                "ACEScct round trip of {value}: {channel}"
+            );
+        }
+    }
+    // Code 0.8 decodes to linear 19.65, so the old linear [0,1] clamp would
+    // collapse it to code 1.0; the code-domain contract keeps it at 0.8.
+    assert!(
+        (same.apply([0.8; 3])[0] - 0.8).abs() <= 1.0e-6,
+        "ACEScct code 0.8 must survive outside the linear [0,1] cube"
+    );
+    assert_rgb_close(
+        same.apply([-0.2, 2.0, 0.5]),
+        [0.0, 1.0, 0.5],
+        1.0e-6,
+        "ACEScct code clamp",
+    );
+
+    let node = fresh_limiter("rec2020", "acescct", "p3d65");
+    let cross = node_grade(&node);
+    let expected = [0.866_880, 0.995_060, 0.667_201];
+    assert_rgb_close(
+        cross.apply([0.0, 1.0, 0.0]),
+        expected,
+        2.0e-4,
+        "ACEScct Rec.2020 -> P3-D65",
+    );
+    let frame = run_frame(&node, &[[0.0, 1.0, 0.0, 1.0]], 1, 1, tt(0));
+    assert_rgb_close(
+        [frame[0][0], frame[0][1], frame[0][2]],
+        expected,
+        2.0e-4,
+        "ACEScct graph",
+    );
+}
+
+#[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_a_davinci_intermediate_curve_bounds_and_reference_vectors_match_the_contract() {
+    let gamma = GamutLimiterGamma::DavinciIntermediate.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::DavinciIntermediate);
+    let bounds = gamma.clip_bounds();
+    assert_eq!(bounds.0, 0.0);
+    assert!(
+        (bounds.1 - 100.000_012_3).abs() <= 1.0e-3,
+        "DaVinci Intermediate upper bound {bounds:?}"
+    );
+    for (linear, expected) in [
+        (0.18_f32, 0.336_043_272_4_f32),
+        (1.0, 0.513_837_441_1),
+        (10.0, 0.756_598_982_8),
+        (100.0, 1.0),
+    ] {
+        let encoded = gamma.encode_rgb([linear; 3])[0];
+        assert!(
+            (encoded - expected).abs() <= 1.0e-6,
+            "DaVinci Intermediate encode({linear}) = {encoded}, expected {expected}"
+        );
+    }
+    assert!((gamma.decode_rgb([1.0; 3])[0] - 100.000_012_3).abs() <= 1.0e-3);
+    assert!((gamma.encode_rgb([0.0; 3])[0] - 0.0).abs() <= 1.0e-7);
+
+    let same = node_grade(&fresh_limiter("rec709", "davinci_intermediate", "rec709"));
+    assert!(!same.encoded_clamp());
+    assert_eq!(same.clip_bounds(), bounds);
+    for value in [0.0_f32, 0.02, 0.18, 0.5, 0.8, 1.0] {
+        let output = same.apply([value; 3]);
+        for channel in output {
+            assert!(
+                (channel - value).abs() <= 1.0e-6,
+                "DaVinci Intermediate round trip of {value}: {channel}"
+            );
+        }
+    }
+    // Code 0.8 and code 1.0 are both dark-on-linear values above 1.0; a linear
+    // [0,1] clamp would turn code 0.8 into encode(1.0) = 0.5138, not 0.8.
+    assert!(
+        (same.apply([0.8; 3])[0] - 0.8).abs() <= 1.0e-6,
+        "DaVinci Intermediate code 0.8 must survive"
+    );
+    assert!(
+        (same.apply([1.0; 3])[0] - 1.0).abs() <= 1.0e-6,
+        "DaVinci Intermediate code 1.0 must survive"
+    );
+    assert_rgb_close(
+        same.apply([-0.2, 2.0, 0.5]),
+        [0.0, 1.0, 0.5],
+        1.0e-6,
+        "DaVinci Intermediate code clamp",
+    );
+
+    let node = fresh_limiter("rec2020", "davinci_intermediate", "p3d65");
+    let cross = node_grade(&node);
+    let expected = [0.829_108, 0.993_658, 0.573_283];
+    assert_rgb_close(
+        cross.apply([0.0, 1.0, 0.0]),
+        expected,
+        2.0e-4,
+        "DaVinci Intermediate Rec.2020 -> P3-D65",
+    );
+    let frame = run_frame(&node, &[[0.0, 1.0, 0.0, 1.0]], 1, 1, tt(0));
+    assert_rgb_close(
+        [frame[0][0], frame[0][1], frame[0][2]],
+        expected,
+        2.0e-4,
+        "DaVinci Intermediate graph",
+    );
+}
+
+#[test]
+#[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
+fn stage_a_st2084_curve_bounds_and_reference_vectors_match_the_contract() {
+    let gamma = GamutLimiterGamma::St2084.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::St2084);
+    let bounds = gamma.clip_bounds();
+    assert_eq!(bounds.0, 0.0);
+    assert!((bounds.1 - 1.0).abs() <= 1.0e-7);
+    for (nits, expected) in [
+        (100.0_f32, 0.508_078_4_f32),
+        (1000.0, 0.751_827_1),
+        (10_000.0, 1.0),
+    ] {
+        let encoded = gamma.encode_rgb([nits / 10_000.0; 3])[0];
+        assert!(
+            (encoded - expected).abs() <= 1.0e-6,
+            "ST2084 {nits} nit code {encoded}, expected {expected}"
+        );
+    }
+    assert!((gamma.decode_rgb([0.508_078_4; 3])[0] - 0.01).abs() <= 1.0e-6);
+    assert_eq!(gamma.decode_rgb([-0.2; 3]), [0.0; 3]);
+    assert_eq!(gamma.decode_rgb([2.0; 3]), [1.0; 3]);
+    assert_eq!(gamma.decode_rgb([0.0; 3]), [0.0; 3]);
+    assert_eq!(gamma.decode_rgb([1.0; 3]), [1.0; 3]);
+    assert!((gamma.encode_rgb([-1.0; 3])[0] - 0.000_000_73).abs() <= 1.0e-6);
+    assert_eq!(gamma.encode_rgb([2.0; 3]), [1.0; 3]);
+
+    let same = node_grade(&fresh_limiter("rec709", "st2084", "rec709"));
+    assert!(!same.encoded_clamp());
+    assert_eq!(same.clip_bounds(), bounds);
+    for value in [0.0_f32, 0.02, 0.18, 0.5, 0.8, 1.0] {
+        let output = same.apply([value; 3]);
+        for channel in output {
+            assert!(
+                (channel - value).abs() <= 1.0e-6,
+                "ST2084 round trip of {value}: {channel}"
+            );
+        }
+    }
+    assert_rgb_close(
+        same.apply([-0.2, 2.0, 0.5]),
+        [0.0, 1.0, 0.5],
+        1.0e-6,
+        "ST2084 code clamp",
+    );
+    assert_eq!(same.apply([10.0; 3]), [1.0; 3]);
+
+    let node = fresh_limiter("rec2020", "st2084", "p3d65");
+    let cross = node_grade(&node);
+    let expected = [0.826_658, 0.993_714, 0.565_833];
+    assert_rgb_close(
+        cross.apply([0.0, 1.0, 0.0]),
+        expected,
+        2.0e-4,
+        "ST2084 Rec.2020 -> P3-D65",
+    );
+    let frame = run_frame(&node, &[[0.0, 1.0, 0.0, 1.0]], 1, 1, tt(0));
+    assert_rgb_close(
+        [frame[0][0], frame[0][1], frame[0][2]],
+        expected,
+        2.0e-4,
+        "ST2084 graph",
+    );
+}
+
+#[test]
+fn stage_a_rec2100_hlg_ootf_bounds_and_reference_vectors_match_the_contract() {
+    let gamma = GamutLimiterGamma::Rec2100Hlg.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::Rec2100Hlg);
+    assert_rgb_close(
+        gamma.encode_rgb([0.5, 0.2, 0.1]),
+        [0.912_078, 0.737_227, 0.593_308],
+        1.0e-5,
+        "HLG OETF reference",
+    );
+    let red_code = gamma.encode_rgb([1.0, 0.0, 0.0]);
+    assert!(
+        red_code[0] > 1.0,
+        "pure display red must encode above code 1: {red_code:?}"
+    );
+    assert_rgb_close(red_code, [1.040_708, 0.0, 0.0], 1.0e-5, "HLG red code");
+    assert!(red_code.iter().all(|value| value.is_finite()));
+    assert_eq!(gamma.decode_rgb([0.0; 3]), [0.0; 3]);
+    assert_eq!(gamma.encode_rgb([0.0; 3]), [0.0; 3]);
+    assert_eq!(gamma.encode_rgb([-1.0; 3]), [0.0; 3]);
+    assert!(
+        gamma.encode_rgb([f32::MAX; 3]).iter().all(|value| value.is_finite()),
+        "finite huge HLG target must not leak non-finite codes"
+    );
+
+    let same = node_grade(&fresh_limiter("rec709", "rec2100_hlg", "rec709"));
+    assert!(same.encoded_clamp());
+    assert_eq!(same.clip_bounds(), (0.0, 1.0));
+    for code in [0.1_f32, 0.5, 0.75, 1.0] {
+        assert_eq!(
+            same.apply([code; 3]),
+            [code; 3],
+            "HLG same-gamut neutral code {code} must be bit-identical"
+        );
+    }
+    assert_eq!(same.apply([-0.2, 2.0, 0.5]), [0.0, 1.0, 0.5]);
+
+    let node = fresh_limiter("rec2020", "rec2100_hlg", "p3d65");
+    let cross = node_grade(&node);
+    let green = cross.apply([0.0, 1.0, 0.0]);
+    assert_rgb_close(
+        green,
+        [0.691_786, 0.988_390, 0.229_410],
+        2.0e-4,
+        "HLG Rec.2020 -> P3-D65 green",
+    );
+    let frame = run_frame(&node, &[[0.0, 1.0, 0.0, 1.0]], 1, 1, tt(0));
+    assert_rgb_close(
+        [frame[0][0], frame[0][1], frame[0][2]],
+        green,
+        1.0e-6,
+        "HLG graph matches the grade",
+    );
+
+    // Show the target code really crosses 1.0 and is clamped in code space:
+    // the unclamped target red code is 1.0449, and the limiter output stays
+    // inside code [0,1].
+    let rec2020 = GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::Rec2020);
+    let p3d65 = GamutLimiterResolvedGamut::Cmt02(crate::ColorSpaceTransformSpace::P3D65);
+    let rec2020_to_p3d65 = matrix3_mul(p3d65.xyz_to_rgb(), rec2020.rgb_to_xyz());
+    let target_red = gamma.encode_rgb(matrix_vec(
+        rec2020_to_p3d65,
+        gamma.decode_rgb([1.0, 0.0, 0.0]),
+    ));
+    assert!(
+        target_red[0] > 1.0,
+        "unclamped HLG target red code {target_red:?} must exceed 1"
+    );
+    let target_green = gamma.encode_rgb(matrix_vec(
+        rec2020_to_p3d65,
+        gamma.decode_rgb([0.0, 1.0, 0.0]),
+    ));
+    assert!(
+        target_green[1] > 1.0,
+        "unclamped HLG target green code {target_green:?} must exceed 1"
+    );
+    let red = cross.apply([1.0, 0.0, 0.0]);
+    assert!(
+        red.iter().all(|channel| channel.is_finite() && *channel <= 1.0),
+        "HLG target-code clamp must keep the final output in [0,1]: {red:?}"
+    );
+    assert_rgb_close(
+        red,
+        [0.952_288, 0.374_841, 0.066_289],
+        2.0e-4,
+        "HLG Rec.2020 -> P3-D65 saturated red",
+    );
+}
+
+#[test]
+fn stage_a_gamma_2_5_is_signed_power_with_the_frozen_endpoints() {
+    let gamma = GamutLimiterGamma::Gamma25.resolve();
+    assert_eq!(gamma, GamutLimiterResolvedGamma::Gamma25);
+    assert_eq!(gamma.clip_bounds(), (0.0, 1.0));
+    let grade = node_grade(&fresh_limiter("rec709", "gamma_2_5", "rec709"));
+    assert!(!grade.encoded_clamp());
+    for value in [0.0_f32, 0.02, 0.18, 0.5, 0.8, 1.0] {
+        let output = grade.apply([value; 3]);
+        for channel in output {
+            assert!(
+                (channel - value).abs() <= 1.0e-6,
+                "Gamma 2.5 round trip of {value}: {channel}"
+            );
+        }
+    }
+    assert_rgb_close(
+        grade.apply([-0.2, 2.0, 0.5]),
+        [0.0, 1.0, 0.5],
+        1.0e-6,
+        "Gamma 2.5 clamp",
+    );
+    assert!((gamma.decode_rgb([-0.2; 3])[0] + 0.2_f32.powf(2.5)).abs() <= 1.0e-7);
+    assert!((gamma.encode_rgb([-0.2; 3])[0] + 0.2_f32.powf(0.4)).abs() <= 1.0e-7);
+}
+
+#[test]
+fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
+    let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
+    let fresh_default = fresh_node(&[]);
+    let default_grade = node_grade(&fresh_default);
+
+    // The default v2.0 node keeps its old 8/7/8 option lists, validates, and
+    // produces exactly the fresh v2.1 default grade, op hash and pixels.
+    let old_default = frozen_v20_menus(&fresh_default);
+    assert_eq!(old_default.properties.iter().count(), 4);
+    assert!(gamut_compression_uses_limiter_dialect(&old_default));
+    assert_eq!(
+        gamut_limiter_dialect(&old_default),
+        Ok(GamutLimiterDialect::Limiter)
+    );
+    crate::prepared::validate_effect_schema_in_project(&old_default, &definition, None)
+        .expect("frozen v2.0 default schema validates");
+    assert_eq!(node_grade(&old_default), default_grade);
+    assert_eq!(signature(&old_default), signature(&fresh_default));
+    let old_default_bytes =
+        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_default) });
+    assert_eq!(&old_default_bytes[..4], &[196, 0, 0, 0]);
+    let pixels = test_frame(9, 7);
+    assert_eq!(
+        run_frame(&old_default, &pixels, 9, 7, tt(0)),
+        run_frame(&fresh_default, &pixels, 9, 7, tt(0))
+    );
+
+    // Old nodes with old menu keys still compile and hash exactly like the
+    // fresh schema carrying those same old keys.
+    let fresh_old_keys = fresh_limiter("rec709", "gamma_2_4", "aces_ap0");
+    let old_old_keys = frozen_v20_menus(&fresh_old_keys);
+    crate::prepared::validate_effect_schema_in_project(&old_old_keys, &definition, None)
+        .expect("frozen v2.0 old-key schema validates");
+    assert_eq!(node_grade(&old_old_keys), node_grade(&fresh_old_keys));
+    assert_eq!(signature(&old_old_keys), signature(&fresh_old_keys));
+    assert_eq!(
+        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_old_keys) })[..4],
+        [196, 1, 5, 7]
+    );
+    assert_eq!(
+        run_frame(&old_old_keys, &pixels, 9, 7, tt(0)),
+        run_frame(&fresh_old_keys, &pixels, 9, 7, tt(0))
+    );
+
+    // Validation and graph building never rewrite the stored bag: the three
+    // menu schemas stay 8/7/8 and there is no backfill of new options.
+    let old_json = serde_json::to_value(&old_old_keys).expect("serialize v2.0 node");
+    let _graph = build(&old_old_keys).expect("frozen v2.0 node builds");
+    assert_eq!(
+        serde_json::to_value(&old_old_keys).expect("serialize v2.0 node after build"),
+        old_json
+    );
+    assert_eq!(
+        old_json["properties"]["properties"].as_object().expect("property map").len(),
+        4,
+        "v2.0 bag keeps amount + three menus"
+    );
+    for (parameter, old_count) in [
+        ("current_gamut", 8_usize),
+        ("current_gamma", 7),
+        ("limiting_gamut", 8),
+    ] {
+        assert_eq!(
+            old_json["properties"]["properties"][path(parameter)]["descriptor"]["schema"]
+                ["enum_options"]
+                .as_array()
+                .expect("old enum options")
+                .len(),
+            old_count,
+            "v2.0 {parameter} keeps its old option list"
+        );
+    }
+
+    // Fresh v2.1 accepts both old keys and new Stage A keys.
+    for node in [
+        fresh_limiter("rec709", "gamma_2_4", "aces_ap0"),
+        fresh_limiter("davinci_wide_gamut", "acescct", "davinci_wide_gamut"),
+        fresh_limiter("rec2020", "rec2100_hlg", "p3d65"),
+    ] {
+        crate::prepared::validate_effect_schema_in_project(&node, &definition, None)
+            .expect("fresh v2.1 schema validates");
+        build(&node).expect("fresh v2.1 node builds");
+    }
+
+    // A new key paired with the old schema is rejected by the prepared schema
+    // gate even though `from_key` knows it.
+    for (parameter, new_key, node) in [
+        (
+            "current_gamut",
+            "davinci_wide_gamut",
+            fresh_limiter("davinci_wide_gamut", "linear", "p3d65"),
+        ),
+        (
+            "current_gamma",
+            "gamma_2_5",
+            fresh_limiter("rec709", "gamma_2_5", "rec709"),
+        ),
+        (
+            "current_gamma",
+            "acescct",
+            fresh_limiter("rec709", "acescct", "rec709"),
+        ),
+        (
+            "current_gamma",
+            "davinci_intermediate",
+            fresh_limiter("rec709", "davinci_intermediate", "rec709"),
+        ),
+        (
+            "current_gamma",
+            "st2084",
+            fresh_limiter("rec709", "st2084", "rec709"),
+        ),
+        (
+            "current_gamma",
+            "rec2100_hlg",
+            fresh_limiter("rec709", "rec2100_hlg", "rec709"),
+        ),
+        (
+            "limiting_gamut",
+            "davinci_wide_gamut",
+            fresh_limiter("rec709", "linear", "davinci_wide_gamut"),
+        ),
+    ] {
+        let old_schema_new_key = frozen_v20_menus(&node);
+        let error = crate::prepared::validate_effect_schema_in_project(
+            &old_schema_new_key,
+            &definition,
+            None,
+        )
+        .expect_err("new key with frozen v2.0 schema must be rejected");
+        invalid(&error, parameter);
+        invalid(&error, new_key);
+        invalid(&error, "frozen v2.0");
+        let build_error =
+            build(&old_schema_new_key).expect_err("new key with old schema fails graph");
+        invalid(&build_error, parameter);
+        invalid(&build_error, new_key);
+    }
+
+    // Mixed old/fresh menu-schema generations fail closed as one unit.
+    for counts in [[8, 12, 8], [9, 7, 9], [8, 7, 9], [9, 12, 8]] {
+        let mixed = truncate_menu_options(&fresh_default, counts);
+        let error = crate::prepared::validate_effect_schema_in_project(&mixed, &definition, None)
+            .expect_err("mixed menu schema generations must fail");
+        invalid(&error, "mixed");
+        invalid(&error, "schema generation");
+        let build_error = build(&mixed).expect_err("mixed menu schema generations fail graph");
+        invalid(&build_error, "mixed");
+    }
+
+    // Old-schema bags still fail closed for wrong types, unknown options and
+    // missing menu descriptors.
+    let old_float = replace(
+        &old_default,
+        "current_gamma",
+        serde_json::json!({"Float": 0.5}),
+    );
+    let error = crate::prepared::validate_effect_schema_in_project(&old_float, &definition, None)
+        .expect_err("wrong type with old schema fails");
+    invalid(&error, "current_gamma");
+    invalid(&error, "unsupported value type");
+    let old_unknown = replace(
+        &old_default,
+        "current_gamma",
+        serde_json::json!({"Enum": "gamma_2_3"}),
+    );
+    let error = crate::prepared::validate_effect_schema_in_project(&old_unknown, &definition, None)
+        .expect_err("unknown option with old schema fails");
+    invalid(&error, "current_gamma");
+    invalid(&error, "unknown menu option");
+    let old_partial = remove(&old_default, "limiting_gamut");
+    let error = crate::prepared::validate_effect_schema_in_project(&old_partial, &definition, None)
+        .expect_err("partial old-schema bag fails");
+    invalid(&error, "missing parameter");
+    invalid(&error, "limiting_gamut");
 }

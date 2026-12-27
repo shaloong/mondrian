@@ -827,8 +827,9 @@ pub use film_grain::{
 pub use gamut_limiter::{
     gamut_compression_uses_limiter_dialect, gamut_limiter_dialect, gamut_limiter_frame_f32,
     gamut_limiter_grade_from_node, GamutLimiterDialect, GamutLimiterError, GamutLimiterGamma,
-    GamutLimiterGamut, GamutLimiterGrade, GamutLimiterParameters,
-    GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER, GAMUT_LIMITER_V2_PARAMETER_IDS,
+    GamutLimiterGamut, GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamma,
+    GamutLimiterResolvedGamut, GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER,
+    GAMUT_LIMITER_V2_PARAMETER_IDS,
 };
 pub use gamut_mapping::{GamutCompressionGrade, GamutMappingError, HighlightRecoveryGrade};
 pub use gamut_mapping_effect::{

@@ -17,29 +17,42 @@
 //! `InvalidAuthorState`; nothing is defaulted, inferred or auto-upgraded.
 //!
 //! This is a **Mondrian clean-room product contract**, not a Resolve pixel
-//! parity claim. The supported menus are deliberately bounded to the seven
-//! existing colour-space primaries (plus `Use timeline`) and the six existing
-//! SDR transfer functions (plus `Use timeline`). PQ, HLG, log, camera gamuts,
-//! DaVinci Wide Gamut, ACEScc/cct and GPU execution are not provided.
+//! parity claim. Stage A expands the bounded menu subset to nine gamuts
+//! (`Use timeline` + seven existing primaries + DaVinci Wide Gamut) and twelve
+//! transfer functions (`Use timeline` + six existing SDR curves + Gamma 2.5,
+//! ACEScct, DaVinci Intermediate, ST2084 and Rec.2100 HLG). The remaining host
+//! menus (camera gamuts/logs, PQ nit variants, HLG variants, ACEScc, non-RGB
+//! models, GPU execution) are still not provided.
 //!
 //! CPU Float32 pipeline, per pixel:
 //! decode `current_gamma` -> current gamut primaries -> working linear RGB ->
-//! limiting gamut primaries -> hard clamp target linear RGB to `[0, 1]` ->
-//! back through working primaries -> current primaries -> encode
-//! `current_gamma`. White-point differences always use the shared CAT02
-//! adaptation. Alpha is straight and never changed; RGB with a non-finite
-//! channel is returned unchanged. When current and limiting gamuts resolve to
-//! the same primaries the current-gamut matrices are skipped and the decoded
-//! channels are clamped directly, so the linear default timeline is an exact
-//! per-channel clamp.
+//! limiting gamut primaries -> hard clamp target -> back through working
+//! primaries -> current primaries -> encode `current_gamma`. White-point
+//! differences always use the shared CAT02 adaptation. Alpha is straight and
+//! never changed; RGB with a non-finite channel is returned unchanged. When
+//! current and limiting gamuts resolve to the same primaries the current-gamut
+//! matrices are skipped and the decoded channels are clamped directly, so the
+//! linear default timeline is an exact per-channel clamp.
+//!
+//! The six original CMT-02 SDR gammas keep their frozen target-linear `[0, 1]`
+//! clamp on the old f32 path, so old pixels are bit-identical. The Stage A
+//! gammas clamp the **target gamut's encoded code domain** to `[0, 1]`: the
+//! separable gammas clamp target linear light to `[decode(0), decode(1)]`, and
+//! Rec.2100 HLG encodes the target, clamps its non-separable code, then decodes
+//! it again. This clamp domain is a Mondrian clean-room product contract, not
+//! a measured Resolve clip domain. The Stage A log/PQ/HLG scalar curves are
+//! evaluated in f64 for reference accuracy and rounded back to f32 samples;
+//! the pixel pipeline, matrices and op storage stay f32 (Gamma 2.5 reuses the
+//! f32 signed power helper).
 
 use std::hash::{Hash, Hasher};
 
 use mondrian_core::{PropertyValue, TimelineTime, WorkingColorSpace};
 
 use crate::color_space_transform::{
-    cat02_matrix, decode_transfer, encode_transfer, matrix3_mul, space_rgb_to_xyz,
-    space_xyz_to_rgb, ColorSpaceTransformGamma, ColorSpaceTransformSpace, Matrix3,
+    cat02_matrix, decode_transfer, encode_transfer, matrix3_inverse, matrix3_mul, signed_pow,
+    space_rgb_to_xyz, space_xyz_to_rgb, ColorSpaceTransformGamma, ColorSpaceTransformSpace,
+    Matrix3,
 };
 use crate::coverage::has_positive_coverage;
 use crate::{EffectNode, EffectType};
@@ -51,7 +64,8 @@ pub const GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER: &str = "amount";
 pub const GAMUT_LIMITER_V2_PARAMETER_IDS: [&str; 3] =
     ["current_gamut", "current_gamma", "limiting_gamut"];
 
-/// Current-gamut menu: `Use timeline` plus the seven existing primaries.
+/// Current-gamut menu: `Use timeline`, the seven existing primaries and the
+/// Stage A clean-room DaVinci Wide Gamut entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GamutLimiterGamut {
     /// Resolve to the working color space primaries (linear working default).
@@ -70,6 +84,8 @@ pub enum GamutLimiterGamut {
     AcesAp1,
     /// ACES AP0 primaries, ACES white.
     AcesAp0,
+    /// DaVinci Wide Gamut primaries, D65 white (Stage A).
+    DavinciWideGamut,
 }
 
 impl GamutLimiterGamut {
@@ -77,7 +93,7 @@ impl GamutLimiterGamut {
     pub const DEFAULT: Self = Self::Timeline;
 
     /// Every gamut menu entry, in workbook order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Timeline,
         Self::Rec709,
         Self::Srgb,
@@ -86,6 +102,7 @@ impl GamutLimiterGamut {
         Self::Rec2020,
         Self::AcesAp1,
         Self::AcesAp0,
+        Self::DavinciWideGamut,
     ];
 
     /// The stable menu key stored by the schema.
@@ -99,6 +116,7 @@ impl GamutLimiterGamut {
             Self::Rec2020 => "rec2020",
             Self::AcesAp1 => "aces_ap1",
             Self::AcesAp0 => "aces_ap0",
+            Self::DavinciWideGamut => "davinci_wide_gamut",
         }
     }
 
@@ -113,6 +131,7 @@ impl GamutLimiterGamut {
             Self::Rec2020 => "Rec.2020",
             Self::AcesAp1 => "ACES AP1",
             Self::AcesAp0 => "ACES AP0",
+            Self::DavinciWideGamut => "DaVinci Wide Gamut",
         }
     }
 
@@ -127,6 +146,7 @@ impl GamutLimiterGamut {
             Self::Rec2020 => 5,
             Self::AcesAp1 => 6,
             Self::AcesAp0 => 7,
+            Self::DavinciWideGamut => 8,
         }
     }
 
@@ -136,29 +156,30 @@ impl GamutLimiterGamut {
     }
 
     /// Resolves `Use timeline` to the working-space primaries; explicit entries
-    /// map straight to the existing CMT-02 primaries.
-    pub const fn resolve(self, working_color_space: WorkingColorSpace) -> ColorSpaceTransformSpace {
+    /// map straight to the existing CMT-02 primaries or to the Stage A
+    /// DaVinci Wide Gamut primaries.
+    pub const fn resolve(
+        self,
+        working_color_space: WorkingColorSpace,
+    ) -> GamutLimiterResolvedGamut {
         match self {
-            Self::Timeline => match working_color_space {
-                WorkingColorSpace::LinearRec709 => ColorSpaceTransformSpace::Rec709,
-                WorkingColorSpace::LinearRec2020 => ColorSpaceTransformSpace::Rec2020,
-                WorkingColorSpace::LinearP3D65 => ColorSpaceTransformSpace::P3D65,
-                WorkingColorSpace::AcesCg => ColorSpaceTransformSpace::AcesAp1,
-            },
-            Self::Rec709 => ColorSpaceTransformSpace::Rec709,
-            Self::Srgb => ColorSpaceTransformSpace::Srgb,
-            Self::P3D65 => ColorSpaceTransformSpace::P3D65,
-            Self::P3Dci => ColorSpaceTransformSpace::P3Dci,
-            Self::Rec2020 => ColorSpaceTransformSpace::Rec2020,
-            Self::AcesAp1 => ColorSpaceTransformSpace::AcesAp1,
-            Self::AcesAp0 => ColorSpaceTransformSpace::AcesAp0,
+            Self::Timeline => working_color_space_to_gamut_space(working_color_space),
+            Self::Rec709 => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Rec709),
+            Self::Srgb => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Srgb),
+            Self::P3D65 => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::P3D65),
+            Self::P3Dci => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::P3Dci),
+            Self::Rec2020 => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Rec2020),
+            Self::AcesAp1 => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::AcesAp1),
+            Self::AcesAp0 => GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::AcesAp0),
+            Self::DavinciWideGamut => GamutLimiterResolvedGamut::DavinciWideGamut,
         }
     }
 }
 
-/// Current-gamma menu: `Use timeline` plus the six existing SDR transfer
-/// functions. `Use timeline` resolves to Linear because the Mondrian working
-/// buffer is scene-linear and carries no timeline transfer function.
+/// Current-gamma menu: `Use timeline`, the six existing SDR transfer functions
+/// and the five Stage A clean-room transfer functions. `Use timeline` resolves
+/// to Linear because the Mondrian working buffer is scene-linear and carries
+/// no timeline transfer function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GamutLimiterGamma {
     /// Resolve to Linear (see module docs).
@@ -175,6 +196,16 @@ pub enum GamutLimiterGamma {
     Gamma24,
     /// A pure 2.6 power curve.
     Gamma26,
+    /// A pure 2.5 power curve (Stage A).
+    Gamma25,
+    /// The ACEScct log transfer function (Stage A).
+    Acescct,
+    /// The DaVinci Intermediate log transfer function (Stage A).
+    DavinciIntermediate,
+    /// The SMPTE ST 2084 Perceptual Quantizer EOTF (Stage A).
+    St2084,
+    /// The ITU-R BT.2100 Rec.2100 HLG OETF/OOTF (Stage A).
+    Rec2100Hlg,
 }
 
 impl GamutLimiterGamma {
@@ -182,7 +213,7 @@ impl GamutLimiterGamma {
     pub const DEFAULT: Self = Self::Timeline;
 
     /// Every gamma menu entry, in workbook order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 12] = [
         Self::Timeline,
         Self::Linear,
         Self::Srgb,
@@ -190,6 +221,11 @@ impl GamutLimiterGamma {
         Self::Gamma22,
         Self::Gamma24,
         Self::Gamma26,
+        Self::Gamma25,
+        Self::Acescct,
+        Self::DavinciIntermediate,
+        Self::St2084,
+        Self::Rec2100Hlg,
     ];
 
     /// The stable menu key stored by the schema.
@@ -202,6 +238,11 @@ impl GamutLimiterGamma {
             Self::Gamma22 => "gamma_2_2",
             Self::Gamma24 => "gamma_2_4",
             Self::Gamma26 => "gamma_2_6",
+            Self::Gamma25 => "gamma_2_5",
+            Self::Acescct => "acescct",
+            Self::DavinciIntermediate => "davinci_intermediate",
+            Self::St2084 => "st2084",
+            Self::Rec2100Hlg => "rec2100_hlg",
         }
     }
 
@@ -215,6 +256,11 @@ impl GamutLimiterGamma {
             Self::Gamma22 => "Gamma 2.2",
             Self::Gamma24 => "Gamma 2.4",
             Self::Gamma26 => "Gamma 2.6",
+            Self::Gamma25 => "Gamma 2.5",
+            Self::Acescct => "ACEScct",
+            Self::DavinciIntermediate => "DaVinci Intermediate",
+            Self::St2084 => "ST2084",
+            Self::Rec2100Hlg => "Rec.2100 HLG",
         }
     }
 
@@ -228,6 +274,11 @@ impl GamutLimiterGamma {
             Self::Gamma22 => 4,
             Self::Gamma24 => 5,
             Self::Gamma26 => 6,
+            Self::Gamma25 => 7,
+            Self::Acescct => 8,
+            Self::DavinciIntermediate => 9,
+            Self::St2084 => 10,
+            Self::Rec2100Hlg => 11,
         }
     }
 
@@ -237,17 +288,303 @@ impl GamutLimiterGamma {
     }
 
     /// Resolves `Use timeline` to Linear; explicit entries map to the existing
-    /// CMT-02 transfer functions.
-    pub const fn resolve(self) -> ColorSpaceTransformGamma {
+    /// CMT-02 transfer functions or to the Stage A clean-room transfer
+    /// functions.
+    pub const fn resolve(self) -> GamutLimiterResolvedGamma {
         match self {
-            Self::Timeline | Self::Linear => ColorSpaceTransformGamma::Linear,
-            Self::Srgb => ColorSpaceTransformGamma::Srgb,
-            Self::Rec709 => ColorSpaceTransformGamma::Rec709,
-            Self::Gamma22 => ColorSpaceTransformGamma::Gamma22,
-            Self::Gamma24 => ColorSpaceTransformGamma::Gamma24,
-            Self::Gamma26 => ColorSpaceTransformGamma::Gamma26,
+            Self::Timeline | Self::Linear => {
+                GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+            }
+            Self::Srgb => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Srgb),
+            Self::Rec709 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Rec709),
+            Self::Gamma22 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma22),
+            Self::Gamma24 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma24),
+            Self::Gamma26 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma26),
+            Self::Gamma25 => GamutLimiterResolvedGamma::Gamma25,
+            Self::Acescct => GamutLimiterResolvedGamma::Acescct,
+            Self::DavinciIntermediate => GamutLimiterResolvedGamma::DavinciIntermediate,
+            Self::St2084 => GamutLimiterResolvedGamma::St2084,
+            Self::Rec2100Hlg => GamutLimiterResolvedGamma::Rec2100Hlg,
         }
     }
+}
+
+/// A `current_gamut` or `limiting_gamut` selection resolved to its primaries,
+/// including the Stage A clean-room DaVinci Wide Gamut entry that is not part
+/// of the CMT-02 space enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GamutLimiterResolvedGamut {
+    /// One of the existing CMT-02 primaries/white-point identities.
+    Cmt02(ColorSpaceTransformSpace),
+    /// DaVinci Wide Gamut primaries with a D65 white (Stage A).
+    DavinciWideGamut,
+}
+
+impl GamutLimiterResolvedGamut {
+    /// White point of the primaries as CIE 1931 x and y.
+    pub(crate) const fn white(self) -> (f32, f32) {
+        match self {
+            Self::Cmt02(space) => space.white(),
+            Self::DavinciWideGamut => DAVINCI_WIDE_GAMUT_WHITE,
+        }
+    }
+
+    /// Row-major RGB -> XYZ matrix relative to the resolved white point.
+    pub(crate) fn rgb_to_xyz(self) -> Matrix3 {
+        match self {
+            Self::Cmt02(space) => space_rgb_to_xyz(space),
+            Self::DavinciWideGamut => DAVINCI_WIDE_GAMUT_RGB_TO_XYZ,
+        }
+    }
+
+    /// Row-major XYZ -> RGB matrix relative to the resolved white point.
+    pub(crate) fn xyz_to_rgb(self) -> Matrix3 {
+        match self {
+            Self::Cmt02(space) => space_xyz_to_rgb(space),
+            Self::DavinciWideGamut => matrix3_inverse(DAVINCI_WIDE_GAMUT_RGB_TO_XYZ),
+        }
+    }
+}
+
+/// A `current_gamma` selection resolved to its transfer function, including the
+/// five Stage A clean-room curves that are not part of the CMT-02 gamma enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GamutLimiterResolvedGamma {
+    /// One of the existing CMT-02 transfer functions (the frozen SDR set).
+    Cmt02(ColorSpaceTransformGamma),
+    /// A pure 2.5 power curve with signed extension (Stage A).
+    Gamma25,
+    /// The ACEScct log transfer function (Stage A).
+    Acescct,
+    /// The DaVinci Intermediate log transfer function (Stage A).
+    DavinciIntermediate,
+    /// The SMPTE ST 2084 Perceptual Quantizer EOTF (Stage A).
+    St2084,
+    /// The ITU-R BT.2100 Rec.2100 HLG OETF/OOTF (Stage A).
+    Rec2100Hlg,
+}
+
+impl GamutLimiterResolvedGamma {
+    /// Decodes one RGB sample from the current gamma into scene-linear light.
+    pub(crate) fn decode_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Cmt02(gamma) => rgb.map(|value| decode_transfer(value, gamma)),
+            Self::Gamma25 => rgb.map(|value| signed_pow(value, 2.5)),
+            Self::Acescct => rgb.map(decode_acescct),
+            Self::DavinciIntermediate => rgb.map(decode_davinci_intermediate),
+            Self::St2084 => rgb.map(decode_st2084),
+            Self::Rec2100Hlg => decode_rec2100_hlg(rgb),
+        }
+    }
+
+    /// Encodes one RGB sample from linear light back to the current gamma.
+    pub(crate) fn encode_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Cmt02(gamma) => rgb.map(|value| encode_transfer(value, gamma)),
+            Self::Gamma25 => rgb.map(|value| signed_pow(value, 1.0 / 2.5)),
+            Self::Acescct => rgb.map(encode_acescct),
+            Self::DavinciIntermediate => rgb.map(encode_davinci_intermediate),
+            Self::St2084 => rgb.map(encode_st2084),
+            Self::Rec2100Hlg => encode_rec2100_hlg(rgb),
+        }
+    }
+
+    /// The target-linear clamp bounds equivalent to the encoded code domain
+    /// `[0, 1]` for a separable gamma. HLG clamps its code explicitly instead
+    /// (`uses_code_clamp`), so the returned `[0, 1]` is only its code domain.
+    pub(crate) fn clip_bounds(self) -> (f32, f32) {
+        match self {
+            Self::Cmt02(_) => (0.0, 1.0),
+            Self::Gamma25 => (signed_pow(0.0, 2.5), signed_pow(1.0, 2.5)),
+            Self::Acescct => (decode_acescct(0.0), decode_acescct(1.0)),
+            Self::DavinciIntermediate => (
+                decode_davinci_intermediate(0.0),
+                decode_davinci_intermediate(1.0),
+            ),
+            Self::St2084 => (decode_st2084(0.0), decode_st2084(1.0)),
+            Self::Rec2100Hlg => (0.0, 1.0),
+        }
+    }
+
+    /// True when the limiter must clamp the encoded target code directly
+    /// because the transfer function's OOTF is not separable per channel.
+    pub(crate) const fn uses_code_clamp(self) -> bool {
+        matches!(self, Self::Rec2100Hlg)
+    }
+}
+
+/// DaVinci Wide Gamut white point (D65, CIE 1931 x/y).
+const DAVINCI_WIDE_GAMUT_WHITE: (f32, f32) = (0.3127, 0.3290);
+
+/// DaVinci Wide Gamut RGB -> XYZ matrix, BMD *Wide Gamut Intermediate* v1.1
+/// (2021-07-31) p.3, row-major. Its rows sum to the D65 XYZ white point.
+const DAVINCI_WIDE_GAMUT_RGB_TO_XYZ: Matrix3 = [
+    [0.700_622_4, 0.148_774_82, 0.101_058_72],
+    [0.274_118_5, 0.873_631_9, -0.147_750_41],
+    [-0.098_962_91, -0.137_895_33, 1.325_915_9],
+];
+
+/// ACEScct (ACES S-2016-001) curve constants.
+const ACESCCT_LINEAR_SLOPE: f64 = 10.540_237_741_654_5;
+const ACESCCT_LINEAR_OFFSET: f64 = 0.072_905_534_195_835_5;
+const ACESCCT_LOG_SCALE: f64 = 17.52;
+const ACESCCT_LOG_OFFSET: f64 = 9.72;
+const ACESCCT_LINEAR_CUT: f64 = 0.007_812_5;
+const ACESCCT_CODE_CUT: f64 = 0.155_251_141_552_511;
+
+fn decode_acescct(value: f32) -> f32 {
+    let value = f64::from(value);
+    let decoded = if value <= ACESCCT_CODE_CUT {
+        (value - ACESCCT_LINEAR_OFFSET) / ACESCCT_LINEAR_SLOPE
+    } else {
+        2.0_f64.powf(value * ACESCCT_LOG_SCALE - ACESCCT_LOG_OFFSET)
+    };
+    decoded as f32
+}
+
+fn encode_acescct(value: f32) -> f32 {
+    let value = f64::from(value);
+    let encoded = if value <= ACESCCT_LINEAR_CUT {
+        ACESCCT_LINEAR_SLOPE * value + ACESCCT_LINEAR_OFFSET
+    } else {
+        (value.log2() + ACESCCT_LOG_OFFSET) / ACESCCT_LOG_SCALE
+    };
+    encoded as f32
+}
+
+/// DaVinci Intermediate curve constants, BMD *Wide Gamut Intermediate* v1.1
+/// (2021-07-31) p.4.
+const DAVINCI_INTERMEDIATE_A: f64 = 0.0075;
+const DAVINCI_INTERMEDIATE_B: f64 = 7.0;
+const DAVINCI_INTERMEDIATE_C: f64 = 0.073_292_48;
+const DAVINCI_INTERMEDIATE_M: f64 = 10.444_268_55;
+const DAVINCI_INTERMEDIATE_LINEAR_CUT: f64 = 0.002_624_09;
+const DAVINCI_INTERMEDIATE_LOG_CUT: f64 = 0.027_406_68;
+
+fn decode_davinci_intermediate(value: f32) -> f32 {
+    let value = f64::from(value);
+    let decoded = if value <= DAVINCI_INTERMEDIATE_LOG_CUT {
+        value / DAVINCI_INTERMEDIATE_M
+    } else {
+        2.0_f64.powf(value / DAVINCI_INTERMEDIATE_C - DAVINCI_INTERMEDIATE_B)
+            - DAVINCI_INTERMEDIATE_A
+    };
+    decoded as f32
+}
+
+fn encode_davinci_intermediate(value: f32) -> f32 {
+    let value = f64::from(value);
+    let encoded = if value <= DAVINCI_INTERMEDIATE_LINEAR_CUT {
+        value * DAVINCI_INTERMEDIATE_M
+    } else {
+        ((value + DAVINCI_INTERMEDIATE_A).log2() + DAVINCI_INTERMEDIATE_B) * DAVINCI_INTERMEDIATE_C
+    };
+    encoded as f32
+}
+
+/// SMPTE ST 2084 / ITU-R BT.2100 PQ EOTF constants (`1.0 = 10000 nits`).
+const ST2084_M1: f64 = 2610.0 / 16384.0;
+const ST2084_M2: f64 = 2523.0 / 4096.0 * 128.0;
+const ST2084_C1: f64 = 3424.0 / 4096.0;
+const ST2084_C2: f64 = 2413.0 / 4096.0 * 32.0;
+const ST2084_C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+fn decode_st2084(value: f32) -> f32 {
+    let code = f64::from(clamp_code(value));
+    let p = code.powf(1.0 / ST2084_M2);
+    let numerator = (p - ST2084_C1).max(0.0);
+    let denominator = ST2084_C2 - ST2084_C3 * p;
+    ((numerator / denominator).powf(1.0 / ST2084_M1)) as f32
+}
+
+fn encode_st2084(value: f32) -> f32 {
+    let linear = f64::from(value);
+    let linear = if linear.is_nan() {
+        0.0
+    } else {
+        linear.clamp(0.0, 1.0)
+    };
+    let p = linear.powf(ST2084_M1);
+    let encoded = ((ST2084_C1 + ST2084_C2 * p) / (1.0 + ST2084_C3 * p)).powf(ST2084_M2);
+    encoded as f32
+}
+
+/// ITU-R BT.2100 Table 5 Rec.2100 HLG OETF/OOTF constants (1000-nit nominal).
+const REC2100_HLG_A: f64 = 0.178_832_77;
+const REC2100_HLG_B: f64 = 0.284_668_92;
+const REC2100_HLG_C: f64 = 0.559_910_73;
+const REC2100_HLG_RED: f64 = 0.2627;
+const REC2100_HLG_GREEN: f64 = 0.6780;
+const REC2100_HLG_BLUE: f64 = 0.0593;
+
+fn hlg_oetf(value: f64) -> f64 {
+    if value <= 1.0 / 12.0 {
+        (3.0 * value).sqrt()
+    } else {
+        REC2100_HLG_A * (12.0 * value - REC2100_HLG_B).ln() + REC2100_HLG_C
+    }
+}
+
+fn hlg_inverse_oetf(value: f64) -> f64 {
+    if value <= 0.5 {
+        value * value / 3.0
+    } else {
+        (((value - REC2100_HLG_C) / REC2100_HLG_A).exp() + REC2100_HLG_B) / 12.0
+    }
+}
+
+/// Decodes Rec.2100 HLG code to display-linear light: clamp the code to
+/// `[0, 1]`, inverse-OETF, then apply the BT.2020-luma OOTF `Ys^0.2` per
+/// channel. A zero scene luminance maps to zero display light.
+fn decode_rec2100_hlg(rgb: [f32; 3]) -> [f32; 3] {
+    let excitation = rgb.map(|value| hlg_inverse_oetf(f64::from(clamp_code(value))));
+    let luminance = REC2100_HLG_RED * excitation[0]
+        + REC2100_HLG_GREEN * excitation[1]
+        + REC2100_HLG_BLUE * excitation[2];
+    let scale = if luminance > 0.0 {
+        luminance.powf(0.2)
+    } else {
+        0.0
+    };
+    excitation.map(|value| (value * scale) as f32)
+}
+
+/// Encodes display-linear light to Rec.2100 HLG: negative channels become zero,
+/// then the inverse OOTF `L_i / Yd^(1/6)` and the OETF are applied. The code is
+/// not clamped here; the limiter clamps the target code to `[0, 1]` explicitly.
+/// A zero display luminance maps to zero code, and a non-finite luminance
+/// overflow still resolves to a finite lower/upper code.
+fn encode_rec2100_hlg(rgb: [f32; 3]) -> [f32; 3] {
+    let linear = rgb.map(|value| {
+        let value = f64::from(value);
+        if value.is_nan() || value < 0.0 {
+            0.0
+        } else {
+            value
+        }
+    });
+    let luminance =
+        REC2100_HLG_RED * linear[0] + REC2100_HLG_GREEN * linear[1] + REC2100_HLG_BLUE * linear[2];
+    let excitation = if luminance <= 0.0 {
+        [0.0; 3]
+    } else if luminance.is_infinite() {
+        linear.map(|value| if value > 0.0 { f64::INFINITY } else { 0.0 })
+    } else {
+        let scale = luminance.powf(1.0 / 6.0);
+        if scale <= 0.0 {
+            [0.0; 3]
+        } else {
+            linear.map(|value| value / scale)
+        }
+    };
+    excitation.map(|value| {
+        let code = hlg_oetf(value);
+        if code.is_nan() {
+            0.0
+        } else {
+            code as f32
+        }
+    })
 }
 
 /// The three authored menu selections of a fresh Gamut Limiter node.
@@ -414,9 +751,11 @@ pub fn gamut_limiter_dialect(
 pub struct GamutLimiterGrade {
     parameters: GamutLimiterParameters,
     working_color_space: WorkingColorSpace,
-    resolved_current_gamut: ColorSpaceTransformSpace,
-    resolved_current_gamma: ColorSpaceTransformGamma,
-    resolved_limiting_gamut: ColorSpaceTransformSpace,
+    resolved_current_gamut: GamutLimiterResolvedGamut,
+    resolved_current_gamma: GamutLimiterResolvedGamma,
+    resolved_limiting_gamut: GamutLimiterResolvedGamut,
+    clip_bounds: (f32, f32),
+    encoded_clamp: bool,
     current_to_working: Option<Matrix3>,
     working_to_limit: Option<Matrix3>,
     limit_to_working: Option<Matrix3>,
@@ -431,6 +770,8 @@ impl GamutLimiterGrade {
         let resolved_current_gamma = parameters.current_gamma.resolve();
         let resolved_limiting_gamut = parameters.limiting_gamut.resolve(working_color_space);
         let working = working_color_space_to_gamut_space(working_color_space);
+        let clip_bounds = resolved_current_gamma.clip_bounds();
+        let encoded_clamp = resolved_current_gamma.uses_code_clamp();
         let same_gamut = resolved_current_gamut == resolved_limiting_gamut;
         let (current_to_working, working_to_limit, limit_to_working, working_to_current) =
             if same_gamut {
@@ -449,6 +790,8 @@ impl GamutLimiterGrade {
             resolved_current_gamut,
             resolved_current_gamma,
             resolved_limiting_gamut,
+            clip_bounds,
+            encoded_clamp,
             current_to_working,
             working_to_limit,
             limit_to_working,
@@ -467,18 +810,31 @@ impl GamutLimiterGrade {
     }
 
     /// `current_gamut` resolved to primaries (`timeline` -> working primaries).
-    pub const fn resolved_current_gamut(&self) -> ColorSpaceTransformSpace {
+    pub const fn resolved_current_gamut(&self) -> GamutLimiterResolvedGamut {
         self.resolved_current_gamut
     }
 
     /// `current_gamma` resolved to a transfer function (`timeline` -> Linear).
-    pub const fn resolved_current_gamma(&self) -> ColorSpaceTransformGamma {
+    pub const fn resolved_current_gamma(&self) -> GamutLimiterResolvedGamma {
         self.resolved_current_gamma
     }
 
     /// `limiting_gamut` resolved to primaries (`timeline` -> working primaries).
-    pub const fn resolved_limiting_gamut(&self) -> ColorSpaceTransformSpace {
+    pub const fn resolved_limiting_gamut(&self) -> GamutLimiterResolvedGamut {
         self.resolved_limiting_gamut
+    }
+
+    /// Target-linear clamp bounds equivalent to the encoded code domain
+    /// `[0, 1]` for a separable gamma. For `encoded_clamp` (Rec.2100 HLG) the
+    /// limiter clamps the encoded target code directly instead.
+    pub const fn clip_bounds(&self) -> (f32, f32) {
+        self.clip_bounds
+    }
+
+    /// True when the limiter clamps the encoded target code directly because
+    /// the gamma's OOTF is not separable per channel (Rec.2100 HLG only).
+    pub const fn encoded_clamp(&self) -> bool {
+        self.encoded_clamp
     }
 
     /// Planner weight: one decode/clamp/encode pass with up to four matrices.
@@ -496,79 +852,158 @@ impl GamutLimiterGrade {
         self.working_color_space.hash(state);
     }
 
-    /// Applies the clean-room CPU f32 pipeline to one straight RGB sample.
+    /// Applies the clean-room CPU pipeline to one straight RGB sample.
     ///
     /// Any non-finite input channel returns the sample unchanged. Finite input
-    /// channels are decoded, moved to the limiting gamut's linear RGB, hard
-    /// clamped to `[0, 1]`, moved back and re-encoded with the same gamma.
+    /// channels are decoded, moved to the limiting gamut, hard clamped, moved
+    /// back and re-encoded with the same gamma. The six original SDR gammas
+    /// clamp target linear light to `[0, 1]`; the Stage A gammas clamp the
+    /// target gamut's encoded code domain to `[0, 1]` instead (`decode(0)` ..
+    /// `decode(1)` for separable curves, or encode/clamp/decode for HLG).
     #[inline]
     pub fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
         if rgb.iter().any(|value| !value.is_finite()) {
             return rgb;
         }
         let gamma = self.resolved_current_gamma;
-        let decoded = rgb.map(|value| decode_transfer(value, gamma));
-        let limited = if self.resolved_current_gamut == self.resolved_limiting_gamut {
-            // Same gamut on both sides: no primaries change, so the target cube
-            // is simply the decoded cube. This is the exact default timeline
-            // clamp and avoids a pointless working-space round trip.
-            decoded.map(clamp_target)
-        } else {
-            let mut linear = decoded;
-            if let Some(matrix) = self.current_to_working {
-                linear = mul3(matrix, linear);
+        let same_gamut = self.resolved_current_gamut == self.resolved_limiting_gamut;
+        match gamma {
+            GamutLimiterResolvedGamma::Rec2100Hlg => {
+                // HLG's OOTF is not separable per channel: encode the target
+                // linear light, clamp the code to [0, 1], then decode the
+                // clamped code again.
+                if same_gamut {
+                    return rgb.map(clamp_code);
+                }
+                let mut linear = gamma.decode_rgb(rgb);
+                if let Some(matrix) = self.current_to_working {
+                    linear = mul3(matrix, linear);
+                }
+                if let Some(matrix) = self.working_to_limit {
+                    linear = mul3(matrix, linear);
+                }
+                let target_code = gamma.encode_rgb(linear).map(clamp_code);
+                linear = gamma.decode_rgb(target_code);
+                if let Some(matrix) = self.limit_to_working {
+                    linear = mul3(matrix, linear);
+                }
+                if let Some(matrix) = self.working_to_current {
+                    linear = mul3(matrix, linear);
+                }
+                gamma.encode_rgb(linear)
             }
-            if let Some(matrix) = self.working_to_limit {
-                linear = mul3(matrix, linear);
+            GamutLimiterResolvedGamma::Cmt02(cmt_gamma) => {
+                // Frozen legacy family: unchanged decode -> clamp target linear
+                // `[0, 1]` -> encode path, kept bit-identical to HEAD.
+                let decoded = rgb.map(|value| decode_transfer(value, cmt_gamma));
+                let limited = if same_gamut {
+                    decoded.map(clamp_target)
+                } else {
+                    let mut linear = decoded;
+                    if let Some(matrix) = self.current_to_working {
+                        linear = mul3(matrix, linear);
+                    }
+                    if let Some(matrix) = self.working_to_limit {
+                        linear = mul3(matrix, linear);
+                    }
+                    linear = linear.map(clamp_target);
+                    if let Some(matrix) = self.limit_to_working {
+                        linear = mul3(matrix, linear);
+                    }
+                    if let Some(matrix) = self.working_to_current {
+                        linear = mul3(matrix, linear);
+                    }
+                    linear
+                };
+                limited.map(|value| encode_transfer(value, cmt_gamma))
             }
-            linear = linear.map(clamp_target);
-            if let Some(matrix) = self.limit_to_working {
-                linear = mul3(matrix, linear);
+            _ => {
+                // Stage A separable gammas: clamp the target linear cube to the
+                // bounds that are equivalent to encoded code [0, 1].
+                let decoded = gamma.decode_rgb(rgb);
+                let limited = if same_gamut {
+                    decoded.map(|value| clamp_bounds(value, self.clip_bounds))
+                } else {
+                    let mut linear = decoded;
+                    if let Some(matrix) = self.current_to_working {
+                        linear = mul3(matrix, linear);
+                    }
+                    if let Some(matrix) = self.working_to_limit {
+                        linear = mul3(matrix, linear);
+                    }
+                    linear = linear.map(|value| clamp_bounds(value, self.clip_bounds));
+                    if let Some(matrix) = self.limit_to_working {
+                        linear = mul3(matrix, linear);
+                    }
+                    if let Some(matrix) = self.working_to_current {
+                        linear = mul3(matrix, linear);
+                    }
+                    linear
+                };
+                gamma.encode_rgb(limited)
             }
-            if let Some(matrix) = self.working_to_current {
-                linear = mul3(matrix, linear);
-            }
-            linear
-        };
-        limited.map(|value| encode_transfer(value, gamma))
+        }
     }
 }
 
 /// Maps the scene-linear working space to its primaries/white identity.
 const fn working_color_space_to_gamut_space(
     working_color_space: WorkingColorSpace,
-) -> ColorSpaceTransformSpace {
-    match working_color_space {
+) -> GamutLimiterResolvedGamut {
+    GamutLimiterResolvedGamut::Cmt02(match working_color_space {
         WorkingColorSpace::LinearRec709 => ColorSpaceTransformSpace::Rec709,
         WorkingColorSpace::LinearRec2020 => ColorSpaceTransformSpace::Rec2020,
         WorkingColorSpace::LinearP3D65 => ColorSpaceTransformSpace::P3D65,
         WorkingColorSpace::AcesCg => ColorSpaceTransformSpace::AcesAp1,
-    }
+    })
 }
 
 /// Composes the row-major `A -> B` primaries matrix exactly like CMT-02:
 /// `xyz_to_rgb(B) * [CAT02(A.white, B.white) *] rgb_to_xyz(A)`. `None` when
 /// both ends are the same primaries identity.
-fn gamut_matrix(from: ColorSpaceTransformSpace, to: ColorSpaceTransformSpace) -> Option<Matrix3> {
+fn gamut_matrix(from: GamutLimiterResolvedGamut, to: GamutLimiterResolvedGamut) -> Option<Matrix3> {
     if from == to {
         return None;
     }
-    let rgb_to_xyz = space_rgb_to_xyz(from);
+    let rgb_to_xyz = from.rgb_to_xyz();
     let xyz = if from.white() != to.white() {
         matrix3_mul(cat02_matrix(from.white(), to.white()), rgb_to_xyz)
     } else {
         rgb_to_xyz
     };
-    Some(matrix3_mul(space_xyz_to_rgb(to), xyz))
+    Some(matrix3_mul(to.xyz_to_rgb(), xyz))
 }
 
-/// Hard-clips one target linear channel to `[0, 1]`.
+/// Hard-clips one legacy SDR target linear channel to `[0, 1]`.
 ///
 /// A finite huge input can overflow opposing matrix terms to NaN; mapping that
 /// undefined value to the lower boundary keeps finite input finite instead of
 /// propagating NaN out of the clamp.
 #[inline]
 fn clamp_target(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// Hard-clips one Stage A separable target linear channel to the bounds that
+/// equal the encoded code domain `[0, 1]`. A NaN from an overflowing finite
+/// input maps to the lower boundary, matching the legacy clamp rule.
+#[inline]
+fn clamp_bounds(value: f32, bounds: (f32, f32)) -> f32 {
+    if value.is_nan() {
+        bounds.0
+    } else {
+        value.clamp(bounds.0, bounds.1)
+    }
+}
+
+/// Clamps one encoded target code channel to `[0, 1]`; NaN maps to the lower
+/// boundary so finite inputs can never leak a NaN out of the HLG code clamp.
+#[inline]
+fn clamp_code(value: f32) -> f32 {
     if value.is_nan() {
         0.0
     } else {
@@ -639,9 +1074,62 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
     if effect.effect_type != EffectType::GamutCompression {
         return None;
     }
+    if let Some(reason) = frozen_v20_menu_option_violation(effect) {
+        return Some(reason);
+    }
     gamut_limiter_grade_from_node(effect, TimelineTime::ZERO, WorkingColorSpace::LinearRec709)
         .err()
         .map(|error| error.to_string())
+}
+
+/// Checks the CMT-08 v2.0 frozen-schema membership rule: a bag whose three menu
+/// schemas are the old 8/7/8 option prefixes may only store old option keys.
+/// The generic property-value validation already rejects a new key against its
+/// stored old option list; this helper gives the prepared gate a parameter-named
+/// frozen-schema reason and keeps the membership rule explicit before the
+/// schema-generation checks in `prepared.rs`.
+pub(crate) fn frozen_v20_menu_option_violation(effect: &EffectNode) -> Option<String> {
+    if effect.effect_type != EffectType::GamutCompression {
+        return None;
+    }
+    let gamut_keys = GamutLimiterGamut::ALL.map(GamutLimiterGamut::as_key);
+    let gamma_keys = GamutLimiterGamma::ALL.map(GamutLimiterGamma::as_key);
+    let menus: [(&'static str, usize, &[&'static str]); 3] = [
+        ("current_gamut", 8, &gamut_keys[..8]),
+        ("current_gamma", 7, &gamma_keys[..7]),
+        ("limiting_gamut", 8, &gamut_keys[..8]),
+    ];
+    for (parameter, old_count, fresh_keys) in menus {
+        let parameter_id = gamut_compression_parameter_id(parameter);
+        let Some((_, property)) = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id)
+        else {
+            continue;
+        };
+        let schema = &property.descriptor.schema;
+        if schema.enum_options.len() != old_count
+            || !schema
+                .enum_options
+                .iter()
+                .zip(fresh_keys)
+                .all(|(option, key)| option.key == *key)
+        {
+            continue;
+        }
+        let Some(PropertyValue::Enum(key)) =
+            effect.evaluate_parameter(&parameter_id, TimelineTime::ZERO)
+        else {
+            continue;
+        };
+        if !schema.enum_options.iter().any(|option| option.key == key) {
+            return Some(format!(
+                "Gamut Limiter v2.0 menu `{parameter_id}` stores `{key}`, which is an unknown menu option not available in the frozen v2.0 menu schema"
+            ));
+        }
+    }
+    None
 }
 
 /// Independent CPU reference frame entry: applies one compiled grade in place.
@@ -705,7 +1193,17 @@ mod tests {
         assert_eq!(GamutLimiterGamma::DEFAULT, GamutLimiterGamma::Timeline);
         assert_eq!(
             GamutLimiterGamut::ALL.map(GamutLimiterGamut::as_key),
-            ["timeline", "rec709", "srgb", "p3d65", "p3dci", "rec2020", "aces_ap1", "aces_ap0"]
+            [
+                "timeline",
+                "rec709",
+                "srgb",
+                "p3d65",
+                "p3dci",
+                "rec2020",
+                "aces_ap1",
+                "aces_ap0",
+                "davinci_wide_gamut",
+            ]
         );
         assert_eq!(
             GamutLimiterGamma::ALL.map(GamutLimiterGamma::as_key),
@@ -716,7 +1214,12 @@ mod tests {
                 "rec709",
                 "gamma_2_2",
                 "gamma_2_4",
-                "gamma_2_6"
+                "gamma_2_6",
+                "gamma_2_5",
+                "acescct",
+                "davinci_intermediate",
+                "st2084",
+                "rec2100_hlg",
             ]
         );
         for (tag, gamut) in GamutLimiterGamut::ALL.into_iter().enumerate() {
@@ -730,7 +1233,11 @@ mod tests {
             assert!(!gamma.caption().is_empty());
         }
         assert_eq!(GamutLimiterGamut::from_key("auto"), None);
+        assert_eq!(GamutLimiterGamut::from_key("dwg"), None);
+        assert_eq!(GamutLimiterGamut::from_key("p3d60"), None);
         assert_eq!(GamutLimiterGamma::from_key("pq"), None);
+        assert_eq!(GamutLimiterGamma::from_key("aces_cc"), None);
+        assert_eq!(GamutLimiterGamma::from_key("arib_std_b67"), None);
         assert_eq!(
             GamutLimiterParameters::default(),
             GamutLimiterParameters::documented_defaults()
@@ -750,17 +1257,20 @@ mod tests {
         for (working, expected) in [
             (
                 WorkingColorSpace::LinearRec709,
-                ColorSpaceTransformSpace::Rec709,
+                GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Rec709),
             ),
             (
                 WorkingColorSpace::LinearRec2020,
-                ColorSpaceTransformSpace::Rec2020,
+                GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Rec2020),
             ),
             (
                 WorkingColorSpace::LinearP3D65,
-                ColorSpaceTransformSpace::P3D65,
+                GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::P3D65),
             ),
-            (WorkingColorSpace::AcesCg, ColorSpaceTransformSpace::AcesAp1),
+            (
+                WorkingColorSpace::AcesCg,
+                GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::AcesAp1),
+            ),
         ] {
             assert_eq!(GamutLimiterGamut::Timeline.resolve(working), expected);
         }
@@ -775,19 +1285,43 @@ mod tests {
         ] {
             assert_eq!(
                 gamut.resolve(WorkingColorSpace::LinearRec709),
-                ColorSpaceTransformSpace::from_key(gamut.as_key()).expect("existing CMT-02 gamut")
+                GamutLimiterResolvedGamut::Cmt02(
+                    ColorSpaceTransformSpace::from_key(gamut.as_key())
+                        .expect("existing CMT-02 gamut")
+                )
             );
         }
+        assert_eq!(
+            GamutLimiterGamut::DavinciWideGamut.resolve(WorkingColorSpace::LinearRec709),
+            GamutLimiterResolvedGamut::DavinciWideGamut
+        );
         for gamma in GamutLimiterGamma::ALL {
             let expected = match gamma {
                 GamutLimiterGamma::Timeline | GamutLimiterGamma::Linear => {
-                    ColorSpaceTransformGamma::Linear
+                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
                 }
-                GamutLimiterGamma::Srgb => ColorSpaceTransformGamma::Srgb,
-                GamutLimiterGamma::Rec709 => ColorSpaceTransformGamma::Rec709,
-                GamutLimiterGamma::Gamma22 => ColorSpaceTransformGamma::Gamma22,
-                GamutLimiterGamma::Gamma24 => ColorSpaceTransformGamma::Gamma24,
-                GamutLimiterGamma::Gamma26 => ColorSpaceTransformGamma::Gamma26,
+                GamutLimiterGamma::Srgb => {
+                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Srgb)
+                }
+                GamutLimiterGamma::Rec709 => {
+                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Rec709)
+                }
+                GamutLimiterGamma::Gamma22 => {
+                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma22)
+                }
+                GamutLimiterGamma::Gamma24 => {
+                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma24)
+                }
+                GamutLimiterGamma::Gamma26 => {
+                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma26)
+                }
+                GamutLimiterGamma::Gamma25 => GamutLimiterResolvedGamma::Gamma25,
+                GamutLimiterGamma::Acescct => GamutLimiterResolvedGamma::Acescct,
+                GamutLimiterGamma::DavinciIntermediate => {
+                    GamutLimiterResolvedGamma::DavinciIntermediate
+                }
+                GamutLimiterGamma::St2084 => GamutLimiterResolvedGamma::St2084,
+                GamutLimiterGamma::Rec2100Hlg => GamutLimiterResolvedGamma::Rec2100Hlg,
             };
             assert_eq!(gamma.resolve(), expected);
         }
@@ -797,16 +1331,18 @@ mod tests {
         );
         assert_eq!(
             default.resolved_current_gamut(),
-            ColorSpaceTransformSpace::Rec709
+            GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Rec709)
         );
         assert_eq!(
             default.resolved_current_gamma(),
-            ColorSpaceTransformGamma::Linear
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(
             default.resolved_limiting_gamut(),
-            ColorSpaceTransformSpace::Rec709
+            GamutLimiterResolvedGamut::Cmt02(ColorSpaceTransformSpace::Rec709)
         );
+        assert_eq!(default.clip_bounds(), (0.0, 1.0));
+        assert!(!default.encoded_clamp());
         assert_eq!(default.estimated_cost(), 2);
     }
 

@@ -3720,8 +3720,9 @@ mod tests {
             "fresh Gamut Compression carries the legacy amount plus the three CMT-08 menus"
         );
 
-        // Three non-animatable menu rows with 8/7/8 options, all defaulting to
-        // the bounded `timeline` key. The old amount stays stored and inert.
+        // Three non-animatable menu rows with 9/12/9 Stage A options, all
+        // defaulting to the bounded `timeline` key. The old amount stays stored
+        // and inert.
         assert_eq!(
             effect
                 .properties
@@ -3733,9 +3734,9 @@ mod tests {
             "mondrian.effect.builtin.gamut_compression.amount"
         );
         for (parameter, option_count, default_key) in [
-            ("current_gamut", 8usize, "timeline"),
-            ("current_gamma", 7, "timeline"),
-            ("limiting_gamut", 8, "timeline"),
+            ("current_gamut", 9usize, "timeline"),
+            ("current_gamma", 12, "timeline"),
+            ("limiting_gamut", 9, "timeline"),
         ] {
             let row = effect
                 .properties
@@ -3795,7 +3796,7 @@ mod tests {
             );
         }
 
-        // Every one of the 23 option keys resolves through the builtin
+        // Every one of the 30 option keys resolves through the builtin
         // `builtin.gamut_compression.` allowlist, not through its raw key.
         let gamut_options = [
             ("timeline", "使用时间线", "Use timeline"),
@@ -3806,6 +3807,11 @@ mod tests {
             ("rec2020", "Rec.2020", "Rec.2020"),
             ("aces_ap1", "ACES AP1", "ACES AP1"),
             ("aces_ap0", "ACES AP0", "ACES AP0"),
+            (
+                "davinci_wide_gamut",
+                "DaVinci Wide Gamut",
+                "DaVinci Wide Gamut",
+            ),
         ];
         let gamma_options = [
             ("timeline", "使用时间线", "Use timeline"),
@@ -3815,6 +3821,15 @@ mod tests {
             ("gamma_2_2", "Gamma 2.2", "Gamma 2.2"),
             ("gamma_2_4", "Gamma 2.4", "Gamma 2.4"),
             ("gamma_2_6", "Gamma 2.6", "Gamma 2.6"),
+            ("gamma_2_5", "Gamma 2.5", "Gamma 2.5"),
+            ("acescct", "ACEScct", "ACEScct"),
+            (
+                "davinci_intermediate",
+                "DaVinci Intermediate",
+                "DaVinci Intermediate",
+            ),
+            ("st2084", "ST2084", "ST2084"),
+            ("rec2100_hlg", "Rec.2100 HLG", "Rec.2100 HLG"),
         ];
         let mut option_keys = BTreeSet::new();
         for parameter in ["current_gamut", "limiting_gamut"] {
@@ -3847,7 +3862,7 @@ mod tests {
             );
             option_keys.insert(format!("parameter-{}", address.replace(['.', '_'], "-")));
         }
-        assert_eq!(option_keys.len(), 23, "8 + 7 + 8 option copy addresses");
+        assert_eq!(option_keys.len(), 30, "9 + 12 + 9 option copy addresses");
 
         // The new group heading maps and localizes; the legacy 色域压缩 group
         // and the old 强度 label stay registered for amount-only nodes.
@@ -3904,7 +3919,7 @@ mod tests {
             "Gamut compression"
         );
 
-        // Both catalogs carry the 27 new CMT-08 keys and retain the legacy copy.
+        // Both catalogs carry the 34 new CMT-08 keys and retain the legacy copy.
         let mut new_keys = BTreeSet::new();
         new_keys.insert("parameter-group-gamut-limiter".to_owned());
         for parameter in ["current_gamut", "current_gamma", "limiting_gamut"] {
@@ -3914,7 +3929,7 @@ mod tests {
             ));
         }
         new_keys.extend(option_keys.iter().cloned());
-        assert_eq!(new_keys.len(), 27, "3 labels + 23 options + 1 group");
+        assert_eq!(new_keys.len(), 34, "3 labels + 30 options + 1 group");
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
             assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
             let keys = catalog
@@ -4522,8 +4537,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5484,
-                "{locale} raw catalog ids after FLM-01 Stage D"
+                5491,
+                "{locale} raw catalog ids after CMT-08 Stage A"
             );
         }
     }
@@ -4645,8 +4660,8 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 keys.len(),
-                5484,
-                "{locale} raw catalog ids after FLM-01 Stage D"
+                5491,
+                "{locale} raw catalog ids after CMT-08 Stage A"
             );
             assert_eq!(
                 keys.iter()
@@ -5611,8 +5626,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             .collect::<BTreeSet<_>>();
         assert_eq!(
             keys.len(),
-            5484,
-            "{locale} raw catalog ids after FLM-01 Stage D"
+            5491,
+            "{locale} raw catalog ids after CMT-08 Stage A"
         );
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
