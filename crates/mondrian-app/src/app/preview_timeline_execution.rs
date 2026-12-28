@@ -1302,20 +1302,6 @@ impl std::fmt::Debug for PreparedPreviewTimelineWork {
     }
 }
 
-type ProcessorMediaBinding = (
-    Arc<mondrian_renderer::PreparedTimelineClipInputPlan>,
-    super::preview_access_mode::MediaPreviewKey,
-);
-
-fn ready_preview_media_key(
-    frame: &PreviewTimelineMediaFrame,
-) -> Option<&super::preview_access_mode::MediaPreviewKey> {
-    match frame {
-        PreviewTimelineMediaFrame::Ready(frame) => frame.source_key(),
-        _ => None,
-    }
-}
-
 impl PreparedPreviewTimelineWork {
     pub(crate) fn clean_plate_evidence(&self) -> Option<&Arc<CleanPlateSourceEvidence>> {
         self.clean_plate_evidence.as_ref()
@@ -1363,109 +1349,6 @@ impl PreparedPreviewTimelineWork {
             self.auxiliary_preparation_bytes,
             self.auxiliary_work_reservation.get(),
         )
-    }
-
-    fn collect_processor_source_bindings<'key>(
-        closure: &PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>,
-        mut lookup: impl FnMut(
-            &PreviewTimelineMediaRequest,
-        ) -> Option<&'key super::preview_access_mode::MediaPreviewKey>,
-        bindings: &mut Vec<ProcessorMediaBinding>,
-    ) -> Result<(), PreviewUnavailability> {
-        let mut bind = |plan: Arc<mondrian_renderer::PreparedTimelineClipInputPlan>,
-                        request: PreviewTimelineMediaRequest| {
-            let key = lookup(&request).ok_or_else(|| {
-                PreviewUnavailability::failed(
-                    PreviewOutputStage::TimelineEvaluation,
-                    "prepared processor input lost its original media source key",
-                )
-            })?;
-            bindings.push((plan, key.clone()));
-            Ok::<_, PreviewUnavailability>(())
-        };
-        for node in closure.nodes() {
-            let color = node.color_context();
-            let resolution = node.execution_resolution();
-            for batch in node.evaluation().temporal_batches() {
-                if !batch.graph().requires_processor_input_service() {
-                    continue;
-                }
-                let input_plan = Arc::new(
-                    node.program()
-                        .clip_processor_input_plan(
-                            batch.placement(),
-                            node.evaluation().execution_request(),
-                        )
-                        .map_err(|error| {
-                            PreviewUnavailability::failed(
-                                PreviewOutputStage::TimelineEvaluation,
-                                error.to_string(),
-                            )
-                        })?,
-                );
-                for demand in batch.source_demands() {
-                    if let TimelineTemporalSource::Media {
-                        asset_id,
-                        source_sample,
-                        color_space_override,
-                        alpha_interpretation,
-                        picture_overrides,
-                        auto_tone_map,
-                    } = demand.source
-                    {
-                        bind(
-                            Arc::clone(&input_plan),
-                            preview_temporal_media_request(
-                                asset_id,
-                                source_sample,
-                                color_space_override,
-                                alpha_interpretation,
-                                picture_overrides,
-                                auto_tone_map,
-                                resolution,
-                                color,
-                                batch.graph().image_scale_requirement(),
-                            ),
-                        )?;
-                    }
-                }
-            }
-            let routes = node.evaluation().payload();
-            let mut media = |media: &TimelineMediaPlan| -> Result<(), PreviewUnavailability> {
-                let plan = routes
-                    .processor_input_plan_for(media.placement, &media.effect_graph)
-                    .map_err(|error| {
-                        PreviewUnavailability::failed(
-                            PreviewOutputStage::TimelineEvaluation,
-                            error.to_string(),
-                        )
-                    })?;
-                if let Some(plan) = plan {
-                    let request = preview_node_media_request(node, media).map_err(|error| {
-                        PreviewUnavailability::failed(
-                            PreviewOutputStage::TimelineEvaluation,
-                            error.to_string(),
-                        )
-                    })?;
-                    bind(Arc::clone(plan), request)?;
-                }
-                Ok(())
-            };
-            for element in &node.evaluation().plan().elements {
-                match element {
-                    TimelineRenderPlanElement::Media(input) => media(input)?,
-                    TimelineRenderPlanElement::CrossDissolve(transition) => {
-                        for input in [&transition.left, &transition.right] {
-                            if let TimelineTransitionInputPlan::Media(input) = input {
-                                media(input)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Keep the exact editor and Question authority out of an approximate task.
@@ -1746,6 +1629,7 @@ impl PreparedPreviewTimelineWork {
         self.execute_prepared(scratch, control, client, None, blocked, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn execute_with_references(
         &self,
         scratch: &RefCell<TimelineCompositeScratch>,
@@ -3818,6 +3702,7 @@ enum PreparedPreviewSourceDemand {
     Media {
         request: PreviewTimelineMediaRequest,
         role: PreviewMediaSourceRole,
+        #[cfg_attr(not(test), allow(dead_code))]
         root_composite_input: bool,
     },
     BasicTitle(PreviewTimelineTitleRequest),

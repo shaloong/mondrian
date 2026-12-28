@@ -29,6 +29,7 @@ fn borrowed_raster_keeps_its_reference_and_rejects_equal_area_shape_mismatch() {
         &graph,
         17,
         crate::EffectProcessorInputRegion::FullFrame,
+        &[],
         &mut 0,
         &mut EffectProcessorControl::uncancelled(),
     )
@@ -50,6 +51,7 @@ fn borrowed_raster_keeps_its_reference_and_rejects_equal_area_shape_mismatch() {
         &graph,
         17,
         crate::EffectProcessorInputRegion::FullFrame,
+        &[],
         &mut 0,
         &mut EffectProcessorControl::uncancelled(),
     )

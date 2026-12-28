@@ -78,7 +78,6 @@ impl PreparedVisualRangeClosure {
             color,
             child_canvas_policy,
             None,
-            HashMap::new(),
             |id| Ok(self.program(id).cloned()),
             |program, invocation| {
                 evaluate(

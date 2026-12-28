@@ -1205,7 +1205,6 @@ fn prepare_bound_visual_frame_closure_with_root<T>(
         request.root_color_context,
         request.child_canvas_policy,
         clip_input,
-        sequence_index.clone(),
         |id| {
             let Some(sequence) = sequence_index.get(&id).copied() else {
                 return Ok(None);
@@ -1235,7 +1234,6 @@ pub(crate) fn prepare_visual_frame_closure_from_programs<T>(
     color: ProgramColorContext,
     child_canvas_policy: PreparedVisualChildCanvasPolicy,
     clip_input: Option<&PreparedClipEffectInputSample>,
-    sequence_index: HashMap<SequenceId, &Sequence>,
     mut resolve_program: impl FnMut(
         SequenceId,
     ) -> Result<
@@ -1251,7 +1249,6 @@ pub(crate) fn prepare_visual_frame_closure_from_programs<T>(
         return Err(PreparedVisualFrameClosureError::NegativeRootFrame { frame: position.frame });
     }
     let mut builder = PreparedVisualFrameClosureBuilder {
-        sequence_index,
         child_canvas_policy,
         resolve_program: &mut resolve_program,
         evaluate: &mut evaluate,
@@ -1428,7 +1425,6 @@ pub fn prepare_nested_visual_frame_closure<T>(
         )
     };
     let mut builder = PreparedVisualFrameClosureBuilder {
-        sequence_index: HashMap::new(),
         child_canvas_policy,
         resolve_program: &mut frozen_resolver,
         evaluate: &mut invocation_evaluate,
@@ -1449,8 +1445,7 @@ pub fn prepare_nested_visual_frame_closure<T>(
     Ok(PreparedVisualFrameClosure { root, nodes: builder.nodes })
 }
 
-struct PreparedVisualFrameClosureBuilder<'a, 's, T, Evaluate> {
-    sequence_index: HashMap<SequenceId, &'s Sequence>,
+struct PreparedVisualFrameClosureBuilder<'a, T, Evaluate> {
     child_canvas_policy: PreparedVisualChildCanvasPolicy,
     resolve_program: &'a mut dyn FnMut(
         SequenceId,
@@ -1465,7 +1460,7 @@ struct PreparedVisualFrameClosureBuilder<'a, 's, T, Evaluate> {
     clip_effect_input_samples: usize,
 }
 
-impl<'a, 's, T, Evaluate> PreparedVisualFrameClosureBuilder<'a, 's, T, Evaluate>
+impl<'a, T, Evaluate> PreparedVisualFrameClosureBuilder<'a, T, Evaluate>
 where
     Evaluate: FnMut(
         &Arc<PreparedVisualProgram>,
@@ -2076,10 +2071,6 @@ where
             PreparedVisualFrameTarget::ClipEffectInput(&input),
         )?;
         Ok(PreparedAuxiliaryVisualSource::Child { child, time })
-    }
-
-    fn sequence(&self, id: SequenceId) -> Option<&'s Sequence> {
-        self.sequence_index.get(&id).copied()
     }
 
     fn program(

@@ -1758,6 +1758,25 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
+impl EffectRenderOp {
+    /// Scalar Float32 operations that own the complete raster layout and may
+    /// change extent/origin. This is the single capability predicate for that
+    /// path; the scalar executor dispatches only operations admitted here.
+    pub(crate) fn is_scalar_f32_spatial(&self) -> bool {
+        matches!(
+            self,
+            EffectRenderOp::GrowBounds { .. }
+                | EffectRenderOp::DetailPreservingUpscale { .. }
+                | EffectRenderOp::Liquify { .. }
+                | EffectRenderOp::DeadPixelFixer { .. }
+                | EffectRenderOp::Paint { .. }
+                | EffectRenderOp::FilmDamage { .. }
+                | EffectRenderOp::AdvancedLightning { .. }
+                | EffectRenderOp::Glass { .. }
+        )
+    }
+}
+
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::Qualifier { qualifier } = op {
         return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);

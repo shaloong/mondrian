@@ -495,6 +495,7 @@ fn migrate_document_v35_to_v36(mut value: serde_json::Value) -> anyhow::Result<s
     Ok(value)
 }
 
+#[cfg(test)]
 fn visit_document_titles(
     value: &mut serde_json::Value,
     schema: u32,

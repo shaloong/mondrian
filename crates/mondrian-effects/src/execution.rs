@@ -2624,18 +2624,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 peak_working_bytes,
                                 control,
                             )?;
-                            let scalar_spatial = matches!(
-                                op,
-                                EffectRenderOp::GrowBounds { .. }
-                                    | EffectRenderOp::DetailPreservingUpscale { .. }
-                                    | EffectRenderOp::Liquify { .. }
-                                    | EffectRenderOp::DeadPixelFixer { .. }
-                                    | EffectRenderOp::Paint { .. }
-                                    | EffectRenderOp::FilmDamage { .. }
-                                    | EffectRenderOp::AdvancedLightning { .. }
-                                    | EffectRenderOp::Glass { .. }
-                            );
-                            if scalar_spatial {
+                            if op.is_scalar_f32_spatial() {
                                 let old_bytes = source.retained_bytes();
                                 let source_sampling = layout.sampling();
                                 let source_format = layout.format();

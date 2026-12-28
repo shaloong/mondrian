@@ -1347,13 +1347,13 @@ impl PreviewTimelineProcessorSources<'_, '_> {
             control,
         )
     }
-
 }
 
 impl PreviewProcessorSourceClient<'_> {
     /// Ask Runtime for one already-bound source wave within the original job.
     /// The returned frames own their leases until the caller releases the wave.
     /// Reference roots may release current attribution between calls.
+    #[cfg(test)]
     pub(crate) fn request_frozen_frames(
         &mut self,
         keys: &[MediaPreviewKey],
@@ -1588,7 +1588,6 @@ impl PreviewProcessorSourceClient<'_> {
             }
         }
     }
-
 }
 
 /// One original Preview node borrows the existing transport and CPU owner. The

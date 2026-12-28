@@ -46,9 +46,6 @@ impl AuxiliaryPreviewFallback {
     pub const fn cause(&self) -> AuxiliaryPreviewFallbackCause {
         self.cause
     }
-    pub(crate) fn heap_bytes_estimate(&self) -> usize {
-        self.parameter_id.storage_owner().capacity()
-    }
 }
 
 /// Witness emitted only by the real typed-input builder, never by an error string.

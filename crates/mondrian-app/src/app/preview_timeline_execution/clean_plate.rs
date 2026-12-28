@@ -124,35 +124,6 @@ impl Plan {
             }
         }
     }
-
-    pub(super) fn collect_processor_source_bindings(
-        &self,
-        bindings: &mut Vec<ProcessorMediaBinding>,
-    ) -> Result<(), PreviewUnavailability> {
-        for plate in self.plates.values() {
-            for reference in plate.references.values() {
-                PreparedPreviewTimelineWork::collect_processor_source_bindings(
-                    &reference.closure,
-                    |request| {
-                        reference
-                            .media
-                            .iter()
-                            .find_map(|(candidate, key)| (candidate == request).then_some(key))
-                            .or_else(|| {
-                                reference
-                                    .sources
-                                    .media
-                                    .get(request)
-                                    .and_then(ready_preview_media_key)
-                            })
-                    },
-                    bindings,
-                )?;
-                reference.plates.collect_processor_source_bindings(bindings)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 struct Plate {
