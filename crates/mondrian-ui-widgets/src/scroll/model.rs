@@ -2,7 +2,7 @@ use glam::Vec2;
 use mondrian_ui_core::types::{Rect, Size};
 use mondrian_ui_theme::{Theme, ThemePreset};
 
-/// Axes that a [`ScrollView`] may scroll.
+/// Axes that a [`ScrollView`](crate::ScrollView) may scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ScrollAxes {
