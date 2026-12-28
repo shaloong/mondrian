@@ -20,10 +20,8 @@
 //!   pixel, and the measured CPU row-band implementation already beats a
 //!   gather-based GPU pass. Callers must keep that pass on the CPU.
 
-// The layer compositor owns the execution seam and starts driving these passes
-// in the follow-up slice; until then the executor is exercised by its own GPU
-// parity tests only.
-#![allow(dead_code)]
+mod pipelines;
+use pipelines::{Kernel, Pipelines};
 
 use mondrian_effects::{
     AuxiliaryCoordinateMapping, AuxiliaryFilter, AuxiliaryOutOfBounds, EffectGpuSpatialPass,
@@ -78,2897 +76,15 @@ pub(crate) struct EffectSpatialGpu {
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
-    box_blur: wgpu::RenderPipeline,
-    find_edges: wgpu::RenderPipeline,
-    emboss: wgpu::RenderPipeline,
-    color_emboss: wgpu::RenderPipeline,
-    radial_blur: wgpu::RenderPipeline,
-    offset: wgpu::RenderPipeline,
-    twirl: wgpu::RenderPipeline,
-    spherize: wgpu::RenderPipeline,
-    vr_rotate_sphere: wgpu::RenderPipeline,
-    vr_sphere_to_plane: wgpu::RenderPipeline,
-    vr_project_2d: wgpu::RenderPipeline,
-    magnify: wgpu::RenderPipeline,
-    dent: wgpu::RenderPipeline,
-    warp: wgpu::RenderPipeline,
-    grid_warp: wgpu::RenderPipeline,
-    wire_removal: wgpu::RenderPipeline,
-    roughen_edges: wgpu::RenderPipeline,
-    mirror: wgpu::RenderPipeline,
-    polar_coordinates: wgpu::RenderPipeline,
-    lens_distortion: wgpu::RenderPipeline,
-    chromatic_aberration_removal: wgpu::RenderPipeline,
-    deinterlace: wgpu::RenderPipeline,
-    watercolor: wgpu::RenderPipeline,
-    highlight: wgpu::RenderPipeline,
-    radial_shadow: wgpu::RenderPipeline,
-    abstraction_horizontal: wgpu::RenderPipeline,
-    abstraction_vertical: wgpu::RenderPipeline,
-    abstraction: wgpu::RenderPipeline,
-    cartoon_horizontal: wgpu::RenderPipeline,
-    cartoon_vertical: wgpu::RenderPipeline,
-    cartoon: wgpu::RenderPipeline,
-    film_look_horizontal: wgpu::RenderPipeline,
-    film_look_vertical: wgpu::RenderPipeline,
-    film_look: wgpu::RenderPipeline,
-    zoom_blur: wgpu::RenderPipeline,
-    page_turn: wgpu::RenderPipeline,
-    basic_3d: wgpu::RenderPipeline,
-    camera_view: wgpu::RenderPipeline,
-    grow_bounds: wgpu::RenderPipeline,
-    blanking_fill_horizontal: wgpu::RenderPipeline,
-    blanking_fill_vertical: wgpu::RenderPipeline,
-    blanking_fill_warp: wgpu::RenderPipeline,
-    flip: wgpu::RenderPipeline,
-    ripple: wgpu::RenderPipeline,
-    wave_warp: wgpu::RenderPipeline,
-    transform: wgpu::RenderPipeline,
-    corner_pin: wgpu::RenderPipeline,
-    stabilization_warp: wgpu::RenderPipeline,
-    turbulent_displace: wgpu::RenderPipeline,
-    lens_flare: wgpu::RenderPipeline,
-    bulge: wgpu::RenderPipeline,
-    split: wgpu::RenderPipeline,
-    linear_color_key: wgpu::RenderPipeline,
-    color_offset: wgpu::RenderPipeline,
-    convolution: wgpu::RenderPipeline,
-    deband: wgpu::RenderPipeline,
-    unsharp_mask: wgpu::RenderPipeline,
-    glow_extract: wgpu::RenderPipeline,
-    glow_composite: wgpu::RenderPipeline,
-    fractal_noise: wgpu::RenderPipeline,
-    keylight_key: wgpu::RenderPipeline,
-    keylight_erode: wgpu::RenderPipeline,
-    keylight_composite: wgpu::RenderPipeline,
-    matte_refine_cleanup: wgpu::RenderPipeline,
-    matte_refine_smooth: wgpu::RenderPipeline,
-    matte_refine_feather: wgpu::RenderPipeline,
-    matte_refine_composite: wgpu::RenderPipeline,
-    choker_composite: wgpu::RenderPipeline,
-    key_cleaner_composite: wgpu::RenderPipeline,
-    inner_outer_key_matte: wgpu::RenderPipeline,
-    inner_outer_key_choke_horizontal: wgpu::RenderPipeline,
-    inner_outer_key_choke_vertical: wgpu::RenderPipeline,
-    inner_outer_key_feather_horizontal: wgpu::RenderPipeline,
-    inner_outer_key_feather: wgpu::RenderPipeline,
-    inner_outer_key_composite: wgpu::RenderPipeline,
-    smart_blur: wgpu::RenderPipeline,
-    spatial_grain: wgpu::RenderPipeline,
-    minimax: wgpu::RenderPipeline,
-    channel_blur: wgpu::RenderPipeline,
-    median: wgpu::RenderPipeline,
-    dust_scratches: wgpu::RenderPipeline,
-    selective_color: wgpu::RenderPipeline,
-    stroke: wgpu::RenderPipeline,
-    bezier_warp: wgpu::RenderPipeline,
-    fill_matte: wgpu::RenderPipeline,
-    channel_combiner_layer: wgpu::RenderPipeline,
-    set_matte: wgpu::RenderPipeline,
-    displacement_map: wgpu::RenderPipeline,
-    difference_matte_horizontal: wgpu::RenderPipeline,
-    difference_matte: wgpu::RenderPipeline,
-    blend: wgpu::RenderPipeline,
-    compound_arithmetic: wgpu::RenderPipeline,
-    calculations: wgpu::RenderPipeline,
-    set_channels: wgpu::RenderPipeline,
-    anaglyph_stereo: wgpu::RenderPipeline,
-    compound_blur: wgpu::RenderPipeline,
-    texturize: wgpu::RenderPipeline,
-    picture_in_picture: wgpu::RenderPipeline,
-    temporal_blend: wgpu::RenderPipeline,
-    bindings: wgpu::BindGroupLayout,
-    composite_bindings: wgpu::BindGroupLayout,
-    fractal_noise_bindings: wgpu::BindGroupLayout,
-    selective_color_bindings: wgpu::BindGroupLayout,
-    stroke_bindings: wgpu::BindGroupLayout,
-    bezier_warp_bindings: wgpu::BindGroupLayout,
-    picture_in_picture_bindings: wgpu::BindGroupLayout,
+    pipelines: Pipelines,
 }
 
 impl EffectSpatialGpu {
-    /// Build the spatial pass pipelines for one device.
+    /// Attach a spatial executor to one compositor device. The first recording
+    /// of each kernel initializes just that kernel and its shared dependencies.
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.shader"),
-            source: wgpu::ShaderSource::Wgsl(SPATIAL_EFFECT_SHADER.into()),
-        });
-        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.layout"),
-            bind_group_layouts: &[Some(&bindings)],
-            immediate_size: 0,
-        });
-        let box_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.box-blur"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_box_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let find_edges = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.find-edges"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_find_edges"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let emboss = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.emboss"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_emboss"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let color_emboss = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.color-emboss"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_color_emboss"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let convolution = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.convolution"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_convolution"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let radial_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.radial-blur"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_radial_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let offset = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.offset"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_offset"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let twirl = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.twirl"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_twirl"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let spherize = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.spherize"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_spherize"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let vr_rotate_sphere = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.vr_rotate_sphere"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_vr_rotate_sphere"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let vr_sphere_to_plane = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.vr_sphere_to_plane"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_vr_sphere_to_plane"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let vr_project_2d = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.vr_project_2d"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_vr_project_2d"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let magnify = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.magnify"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_magnify"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let dent = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.dent"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_dent"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let warp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.warp"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_warp"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let grid_warp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.grid-warp"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_grid_warp"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let wire_removal = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.wire-removal"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_wire_removal"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let roughen_edges = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.roughen-edges"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_roughen_edges"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let mirror = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.mirror"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mirror"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let polar_coordinates = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.polar-coordinates"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_polar"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let lens_distortion = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.lens-distortion"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_lens_distortion"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let chromatic_aberration_removal =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mondrian.effect-spatial.chromatic-aberration-removal"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_chromatic_aberration_removal"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    cull_mode: None,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        let deinterlace = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.deinterlace"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_deinterlace"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let watercolor = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.watercolor"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_watercolor"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let highlight = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.highlight"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_highlight"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let radial_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.radial-shadow"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_radial_shadow"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let zoom_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.zoom-blur"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_zoom_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let page_turn = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.page-turn"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_page_turn"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let abstraction_horizontal =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mondrian.effect-spatial.abstraction_horizontal"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_abstraction_horizontal"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    cull_mode: None,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        let abstraction_vertical = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.abstraction_vertical"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_abstraction_vertical"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let abstraction = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.abstraction"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_abstraction"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Cartoon reuses abstraction's separable tent for its two pre-blur
-        // planes, then a combine pass that reads both the original frame and
-        // the vertical plane.
-        let cartoon_horizontal = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.cartoon_horizontal"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_cartoon_horizontal"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let cartoon_vertical = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.cartoon_vertical"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_cartoon_vertical"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Film look also uses two separable tent planes, but its taps carry the
-        // highlight extraction and the plane is not premultiplied, so it needs
-        // its own entry points rather than abstraction's or cartoon's.
-        let film_look_horizontal = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.film-look-horizontal"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_film_look_horizontal"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let film_look_vertical = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.film-look-vertical"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_film_look_vertical"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let basic_3d = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.basic-3d"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_basic_3d"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let camera_view = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.camera-view"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_camera_view"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let flip = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.flip"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_flip"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let ripple = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.ripple"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_ripple"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let wave_warp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.wave-warp"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_wave_warp"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let transform = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.transform"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_transform"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let remap_pipeline = |label, entry_point| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    strip_index_format: None,
-                    cull_mode: None,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let corner_pin = remap_pipeline("mondrian.effect-spatial.corner-pin", "fs_corner_pin");
-        let stabilization_warp = remap_pipeline(
-            "mondrian.effect-spatial.stabilization-warp",
-            "fs_stabilization_warp",
-        );
-        let turbulent_displace = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.turbulent-displace"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_turbulent_displace"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let lens_flare = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.lens-flare"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_lens_flare"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let bulge = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.bulge"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_bulge"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let linear_color_key = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.linear_color_key"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_linear_color_key"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let color_offset = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.color_offset"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_color_offset"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let grow_bounds = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.grow-bounds"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_grow_bounds"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let split = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.split"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_split"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.composite-shader"),
-            source: wgpu::ShaderSource::Wgsl(spatial_composite_shader_source().into()),
-        });
-        let composite_bindings =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.composite-bindings"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.composite-layout"),
-            bind_group_layouts: &[Some(&composite_bindings)],
-            immediate_size: 0,
-        });
-        // The cartoon combine pass needs the original frame *and* the vertical
-        // blur plane, so it lives on the two-texture composite layout.
-        let cartoon = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.cartoon"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_cartoon"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // The film look combine reads the original frame and the vertical bloom
-        // plane, so it belongs on the two-texture composite layout as well.
-        let film_look = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.film-look"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_film_look"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let blanking_fill_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.blanking-fill"),
-            source: wgpu::ShaderSource::Wgsl(blanking_fill_shader_source().into()),
-        });
-        let blanking_fill_pipeline = |label, entry| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&composite_layout),
-                vertex: wgpu::VertexState {
-                    module: &blanking_fill_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &blanking_fill_shader,
-                    entry_point: Some(entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let blanking_fill_horizontal = blanking_fill_pipeline(
-            "mondrian.effect-spatial.blanking-fill-horizontal",
-            "fs_horizontal",
-        );
-        let blanking_fill_vertical = blanking_fill_pipeline(
-            "mondrian.effect-spatial.blanking-fill-vertical",
-            "fs_vertical",
-        );
-        let blanking_fill_warp =
-            blanking_fill_pipeline("mondrian.effect-spatial.blanking-fill-warp", "fs_warp");
-        let auxiliary_pipeline = |label, entry_point| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&composite_layout),
-                vertex: wgpu::VertexState {
-                    module: &composite_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_shader,
-                    entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let fill_matte = auxiliary_pipeline("mondrian.effect-spatial.fill-matte", "fs_fill_matte");
-        let channel_combiner_layer = auxiliary_pipeline(
-            "mondrian.effect-spatial.channel-combiner-layer",
-            "fs_channel_combiner_layer",
-        );
-        let set_matte = auxiliary_pipeline("mondrian.effect-spatial.set-matte", "fs_set_matte");
-        let displacement_map = auxiliary_pipeline(
-            "mondrian.effect-spatial.displacement-map",
-            "fs_displacement_map",
-        );
-        let temporal_blend = auxiliary_pipeline(
-            "mondrian.effect-spatial.temporal-blend",
-            "fs_temporal_blend",
-        );
-        let difference_matte_horizontal = auxiliary_pipeline(
-            "mondrian.effect-spatial.difference-matte-horizontal",
-            "fs_difference_matte_h",
-        );
-        let difference_matte = auxiliary_pipeline(
-            "mondrian.effect-spatial.difference-matte",
-            "fs_difference_matte",
-        );
-        let blend = auxiliary_pipeline("mondrian.effect-spatial.blend", "fs_blend");
-        let compound_arithmetic = auxiliary_pipeline(
-            "mondrian.effect-spatial.compound-arithmetic",
-            "fs_compound_arithmetic",
-        );
-        let compound_blur =
-            auxiliary_pipeline("mondrian.effect-spatial.compound-blur", "fs_compound_blur");
-        let calculations =
-            auxiliary_pipeline("mondrian.effect-spatial.calculations", "fs_calculations");
-        let set_channels =
-            auxiliary_pipeline("mondrian.effect-spatial.set-channels", "fs_set_channels");
-        let anaglyph_stereo = auxiliary_pipeline(
-            "mondrian.effect-spatial.anaglyph-stereo",
-            "fs_anaglyph_stereo",
-        );
-        let texturize = auxiliary_pipeline("mondrian.effect-spatial.texturize", "fs_texturize");
-        // Inner/outer key (KEY-03) writes the matte as a scalar plane and
-        // ping-pongs it between two scratch textures; the matte draw reads the
-        // frame, the choke and feather draws read the plane, and the last draw
-        // folds the vertical feather (or the plain composite) into the
-        // destination. Every draw needs one texture per input and only the shared
-        // uniform, so they all reuse the composite layout.
-        let inner_outer_key_matte = auxiliary_pipeline(
-            "mondrian.effect-spatial.inner-outer-key-matte",
-            "fs_inner_outer_matte",
-        );
-        let inner_outer_key_choke_horizontal = auxiliary_pipeline(
-            "mondrian.effect-spatial.inner-outer-key-choke-horizontal",
-            "fs_inner_outer_choke_h",
-        );
-        let inner_outer_key_choke_vertical = auxiliary_pipeline(
-            "mondrian.effect-spatial.inner-outer-key-choke-vertical",
-            "fs_inner_outer_choke_v",
-        );
-        let inner_outer_key_feather_horizontal = auxiliary_pipeline(
-            "mondrian.effect-spatial.inner-outer-key-feather-horizontal",
-            "fs_inner_outer_feather_h",
-        );
-        let inner_outer_key_feather = auxiliary_pipeline(
-            "mondrian.effect-spatial.inner-outer-key-feather",
-            "fs_inner_outer_feather_v",
-        );
-        let inner_outer_key_composite = auxiliary_pipeline(
-            "mondrian.effect-spatial.inner-outer-key-composite",
-            "fs_inner_outer_composite",
-        );
-        // Picture in picture publishes a second uniform block beside the one
-        // every composite pass shares (design §5). The shared bind group layout
-        // stops at binding 2, so the pass carries its own group whose fourth
-        // entry is that block; the fragment entry point is the only stage that
-        // declares it, and wgpu validates pipeline layouts per entry point.
-        let picture_in_picture_bindings =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.picture-in-picture-bindings"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let picture_in_picture_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.picture-in-picture-layout"),
-                bind_group_layouts: &[Some(&picture_in_picture_bindings)],
-                immediate_size: 0,
-            });
-        let picture_in_picture = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.picture-in-picture"),
-            layout: Some(&picture_in_picture_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_picture_in_picture"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let deband = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.deband"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_deband"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let unsharp_mask = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.unsharp-mask"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_unsharp_mask"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let glow_extract = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.glow-extract"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_glow_extract"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let glow_composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.glow-composite"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_glow_composite"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Keylight keys the source into a matte, erodes that matte with a
-        // separable min filter, and composites the despilled source against it.
-        let keylight_key = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.keylight-key"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_keylight_key"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let keylight_erode = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.keylight-erode"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_keylight_erode"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let keylight_composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.keylight-composite"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_keylight_composite"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Matte refine cleans the edge colour, smooths and shifts the carried
-        // matte, feathers it, and composites the cleaned source against it.
-        let matte_refine_cleanup = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.matte-refine-cleanup"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_matte_refine_cleanup"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let matte_refine_smooth = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.matte-refine-smooth"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_matte_refine_smooth"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let matte_refine_feather = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.matte-refine-feather"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_matte_refine_feather"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let matte_refine_composite =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mondrian.effect-spatial.matte-refine-composite"),
-                layout: Some(&composite_layout),
-                vertex: wgpu::VertexState {
-                    module: &composite_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_shader,
-                    entry_point: Some("fs_matte_refine_composite"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    strip_index_format: None,
-                    cull_mode: None,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        // The choker composite keeps the source colour verbatim and swaps in the
-        // morphed alpha: no view map, no contrast, no premultiply in the shader.
-        let choker_composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.choker-composite"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_choker_composite"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // The key cleaner composite finishes the separable chain: it averages the
-        // eroded matte down the column, re-steepens it and blends it back by
-        // strength, while the source colour passes through untouched.
-        let key_cleaner_composite =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mondrian.effect-spatial.key-cleaner-composite"),
-                layout: Some(&composite_layout),
-                vertex: wgpu::VertexState {
-                    module: &composite_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_shader,
-                    entry_point: Some("fs_key_cleaner_composite"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    strip_index_format: None,
-                    cull_mode: None,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        // Smart blur runs one separable axis per draw: the gate always reads the
-        // untouched source (binding 0) while the average reads the pass input
-        // (binding 1), so the horizontal draw binds the source twice.
-        let smart_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.smart-blur"),
-            layout: Some(&composite_layout),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_smart_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let spatial_grain = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.grain"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_spatial_grain"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::TextureFormat::Rgba32Float.into())],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Minimax runs one separable minimum or maximum step per pass and writes
-        // straight into the scratch ping-pong: no separate composite stage.
-        let minimax = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.minimax"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_minimax"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Channel blur runs one separable box-blur step per pass and writes
-        // straight into the scratch ping-pong: no separate composite stage.
-        let channel_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.channel-blur"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_channel_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Median writes the selected window median straight into the scratch
-        // frame: one pass, no composite stage.
-        let median = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.median"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_median"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Dust & scratches reuses the median gather and gates its result, so it
-        // writes the repaired pixel straight into the scratch frame as well.
-        let dust_scratches = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.dust-scratches"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_dust_scratches"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Fractal noise needs twenty-six scalars, so the shared uniform struct is
-        // too small: the stage gets its own shader module, bind group layout, and
-        // uniform payload instead of a sixth `extra` vector.
-        let fractal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.fractal-noise-shader"),
-            source: wgpu::ShaderSource::Wgsl(SPATIAL_FRACTAL_NOISE_SHADER.into()),
-        });
-        let fractal_noise_bindings =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.fractal-noise-bindings"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let fractal_noise_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.fractal-noise-layout"),
-            bind_group_layouts: &[Some(&fractal_noise_bindings)],
-            immediate_size: 0,
-        });
-        let fractal_noise = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.fractal-noise"),
-            layout: Some(&fractal_noise_layout),
-            vertex: wgpu::VertexState {
-                module: &fractal_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &fractal_shader,
-                entry_point: Some("fs_fractal_noise"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // Selective colour needs a 160-byte payload: sixteen control bytes and
-        // the nine folded delta rows. The shared uniform struct is far too
-        // small, so the stage gets its own shader module, bind group layout, and
-        // uniform instead of another `extra` vector.
-        let selective_color_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.selective-color-shader"),
-            source: wgpu::ShaderSource::Wgsl(SPATIAL_SELECTIVE_COLOR_SHADER.into()),
-        });
-        let selective_color_bindings =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.selective-color-bindings"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
-                                SelectiveColorUniform,
-                            >()
-                                as u64),
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let selective_color_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.selective-color-layout"),
-                bind_group_layouts: &[Some(&selective_color_bindings)],
-                immediate_size: 0,
-            });
-        let selective_color = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.selective-color"),
-            layout: Some(&selective_color_layout),
-            vertex: wgpu::VertexState {
-                module: &selective_color_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &selective_color_shader,
-                entry_point: Some("fs_selective_color"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // The stroke band reads a neighbourhood and carries a forty-eight byte
-        // payload that the shared uniform cannot hold, so the stage gets its own
-        // shader module, bind group layout, and pipeline.
-        let stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.stroke-shader"),
-            source: wgpu::ShaderSource::Wgsl(SPATIAL_STROKE_SHADER.into()),
-        });
-        let stroke_bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.stroke-bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<StrokeUniform>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let stroke_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.stroke-layout"),
-            bind_group_layouts: &[Some(&stroke_bindings)],
-            immediate_size: 0,
-        });
-        let stroke = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.stroke"),
-            layout: Some(&stroke_layout),
-            vertex: wgpu::VertexState {
-                module: &stroke_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &stroke_shader,
-                entry_point: Some("fs_stroke"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        // The bezier warp inverts a Coons patch per fragment and carries a
-        // hundred-and-twenty-eight byte payload, so it also gets its own shader
-        // module, bind group layout, and pipeline.
-        let bezier_warp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mondrian.effect-spatial.bezier-warp-shader"),
-            source: wgpu::ShaderSource::Wgsl(SPATIAL_BEZIER_WARP_SHADER.into()),
-        });
-        let bezier_warp_bindings =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mondrian.effect-spatial.bezier-warp-bindings"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
-                                BezierWarpUniform,
-                            >()
-                                as u64),
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let bezier_warp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mondrian.effect-spatial.bezier-warp-layout"),
-            bind_group_layouts: &[Some(&bezier_warp_bindings)],
-            immediate_size: 0,
-        });
-        let bezier_warp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mondrian.effect-spatial.bezier-warp"),
-            layout: Some(&bezier_warp_layout),
-            vertex: wgpu::VertexState {
-                module: &bezier_warp_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &bezier_warp_shader,
-                entry_point: Some("fs_bezier_warp"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba32Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         Self {
-            box_blur,
-            emboss,
-            color_emboss,
-            radial_blur,
-            offset,
-            twirl,
-            spherize,
-            vr_rotate_sphere,
-            vr_sphere_to_plane,
-            vr_project_2d,
-            magnify,
-            dent,
-            warp,
-            grid_warp,
-            wire_removal,
-            roughen_edges,
-            mirror,
-            polar_coordinates,
-            lens_distortion,
-            chromatic_aberration_removal,
-            deinterlace,
-            watercolor,
-            highlight,
-            radial_shadow,
-            abstraction_horizontal,
-            abstraction_vertical,
-            abstraction,
-            cartoon_horizontal,
-            cartoon_vertical,
-            cartoon,
-            film_look_horizontal,
-            film_look_vertical,
-            film_look,
-            zoom_blur,
-            page_turn,
-            basic_3d,
-            camera_view,
-            grow_bounds,
-            blanking_fill_horizontal,
-            blanking_fill_vertical,
-            blanking_fill_warp,
-            flip,
-            ripple,
-            wave_warp,
-            transform,
-            corner_pin,
-            stabilization_warp,
-            turbulent_displace,
-            lens_flare,
-            bulge,
-            split,
-            linear_color_key,
-            color_offset,
-            convolution,
-            deband,
-            unsharp_mask,
-            glow_extract,
-            glow_composite,
-            fractal_noise,
-            find_edges,
-            keylight_key,
-            keylight_erode,
-            keylight_composite,
-            matte_refine_cleanup,
-            matte_refine_smooth,
-            matte_refine_feather,
-            matte_refine_composite,
-            choker_composite,
-            key_cleaner_composite,
-            inner_outer_key_matte,
-            inner_outer_key_choke_horizontal,
-            inner_outer_key_choke_vertical,
-            inner_outer_key_feather_horizontal,
-            inner_outer_key_feather,
-            inner_outer_key_composite,
-            smart_blur,
-            spatial_grain,
+            pipelines: Pipelines::new(device),
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
             mask_path_stroke: std::sync::OnceLock::new(),
@@ -2984,35 +100,6 @@ impl EffectSpatialGpu {
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
-            minimax,
-            channel_blur,
-            median,
-            dust_scratches,
-            selective_color,
-            stroke,
-            bezier_warp,
-            fill_matte,
-            channel_combiner_layer,
-            set_matte,
-            displacement_map,
-            difference_matte_horizontal,
-            difference_matte,
-            blend,
-            compound_arithmetic,
-            calculations,
-            set_channels,
-            anaglyph_stereo,
-            compound_blur,
-            texturize,
-            picture_in_picture,
-            temporal_blend,
-            bindings,
-            composite_bindings,
-            fractal_noise_bindings,
-            selective_color_bindings,
-            stroke_bindings,
-            bezier_warp_bindings,
-            picture_in_picture_bindings,
         }
     }
 
@@ -3044,7 +131,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.bulge,
+            Kernel::Bulge,
             &input_view,
             &output_view,
             &uniform,
@@ -3080,7 +167,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.linear_color_key,
+            Kernel::LinearColorKey,
             &input_view,
             &output_view,
             &uniform,
@@ -3116,7 +203,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.color_offset,
+            Kernel::ColorOffset,
             &input_view,
             &output_view,
             &uniform,
@@ -3152,7 +239,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.split,
+            Kernel::Split,
             &input_view,
             &output_view,
             &uniform,
@@ -3187,7 +274,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.flip,
+            Kernel::Flip,
             &input_view,
             &output_view,
             &uniforms,
@@ -3222,7 +309,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.ripple,
+            Kernel::Ripple,
             &input_view,
             &output_view,
             &uniforms,
@@ -3257,7 +344,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.wave_warp,
+            Kernel::WaveWarp,
             &input_view,
             &output_view,
             &uniforms,
@@ -3296,7 +383,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.transform,
+            Kernel::Transform,
             &input_view,
             &output_view,
             &uniforms,
@@ -3335,7 +422,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.corner_pin,
+            Kernel::CornerPin,
             &input_view,
             &output_view,
             &uniforms,
@@ -3371,7 +458,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.turbulent_displace,
+            Kernel::TurbulentDisplace,
             &input_view,
             &output_view,
             &uniforms,
@@ -3398,7 +485,14 @@ impl EffectSpatialGpu {
         }
         let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_fractal_noise_pass(device, encoder, &input_view, &output_view, uniform);
+        self.record_pass(
+            device,
+            encoder,
+            Kernel::FractalNoise,
+            &input_view,
+            &output_view,
+            uniform,
+        );
         Ok(destination.clone())
     }
     /// Records the selective colour pass.
@@ -3422,7 +516,14 @@ impl EffectSpatialGpu {
         let uniform = SelectiveColorUniform { control: [method, 0, 0, 0], deltas };
         let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_selective_color_pass(device, encoder, &input_view, &output_view, &uniform);
+        self.record_pass(
+            device,
+            encoder,
+            Kernel::SelectiveColor,
+            &input_view,
+            &output_view,
+            &uniform,
+        );
         Ok(destination.clone())
     }
     /// Records the stroke pass.
@@ -3446,7 +547,14 @@ impl EffectSpatialGpu {
         let uniform = StrokeUniform { control, color, geometry };
         let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_stroke_pass(device, encoder, &input_view, &output_view, &uniform);
+        self.record_pass(
+            device,
+            encoder,
+            Kernel::Stroke,
+            &input_view,
+            &output_view,
+            &uniform,
+        );
         Ok(destination.clone())
     }
     /// Records the bezier warp pass.
@@ -3474,7 +582,14 @@ impl EffectSpatialGpu {
         };
         let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_bezier_warp_pass(device, encoder, &input_view, &output_view, &uniform);
+        self.record_pass(
+            device,
+            encoder,
+            Kernel::BezierWarp,
+            &input_view,
+            &output_view,
+            &uniform,
+        );
         Ok(destination.clone())
     }
     /// Records the lens distortion pass.
@@ -3505,7 +620,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.lens_distortion,
+            Kernel::LensDistortion,
             &input_view,
             &output_view,
             &uniforms,
@@ -3534,7 +649,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.chromatic_aberration_removal,
+            Kernel::ChromaticAberrationRemoval,
             &input_view,
             &output_view,
             &uniforms,
@@ -3563,7 +678,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.deinterlace,
+            Kernel::Deinterlace,
             &input_view,
             &output_view,
             &uniforms,
@@ -3592,7 +707,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.watercolor,
+            Kernel::Watercolor,
             &input_view,
             &output_view,
             &uniforms,
@@ -3621,7 +736,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.highlight,
+            Kernel::Highlight,
             &input_view,
             &output_view,
             &uniforms,
@@ -3652,7 +767,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.radial_shadow,
+            Kernel::RadialShadow,
             &input_view,
             &output_view,
             &uniforms,
@@ -3688,7 +803,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.zoom_blur,
+            Kernel::ZoomBlur,
             &input_view,
             &output_view,
             &uniforms,
@@ -3725,7 +840,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.page_turn,
+            Kernel::PageTurn,
             &input_view,
             &output_view,
             &uniforms,
@@ -3768,7 +883,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.abstraction_horizontal,
+            Kernel::AbstractionHorizontal,
             &source_view,
             &horizontal_view,
             &blur_uniform,
@@ -3776,7 +891,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.abstraction_vertical,
+            Kernel::AbstractionVertical,
             &horizontal_view,
             &vertical_view,
             &blur_uniform,
@@ -3794,7 +909,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.abstraction,
+            Kernel::Abstraction,
             &vertical_view,
             &destination_view,
             &redraw_uniform,
@@ -3845,7 +960,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.cartoon_horizontal,
+            Kernel::CartoonHorizontal,
             &source_view,
             &horizontal_view,
             &blur_uniform,
@@ -3853,7 +968,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.cartoon_vertical,
+            Kernel::CartoonVertical,
             &horizontal_view,
             &vertical_view,
             &blur_uniform,
@@ -3865,7 +980,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.cartoon,
+            Kernel::Cartoon,
             &source_view,
             &vertical_view,
             &destination_view,
@@ -3917,7 +1032,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.film_look_horizontal,
+            Kernel::FilmLookHorizontal,
             &source_view,
             &horizontal_view,
             &blur_uniform,
@@ -3925,7 +1040,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.film_look_vertical,
+            Kernel::FilmLookVertical,
             &horizontal_view,
             &vertical_view,
             &blur_uniform,
@@ -3950,7 +1065,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.film_look,
+            Kernel::FilmLook,
             &source_view,
             &vertical_view,
             &destination_view,
@@ -3987,7 +1102,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.lens_flare,
+            Kernel::LensFlare,
             &input_view,
             &output_view,
             &uniform,
@@ -4087,7 +1202,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.difference_matte,
+                Kernel::DifferenceMatte,
                 &primary_view,
                 &auxiliary_view,
                 &output_view,
@@ -4114,7 +1229,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.difference_matte_horizontal,
+            Kernel::DifferenceMatteHorizontal,
             &primary_view,
             &auxiliary_view,
             &intermediate_view,
@@ -4125,7 +1240,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.difference_matte,
+            Kernel::DifferenceMatte,
             &primary_view,
             &intermediate_view,
             &output_view,
@@ -4214,7 +1329,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.blend,
+            Kernel::Blend,
             &primary_view,
             &auxiliary_view,
             &output_view,
@@ -4300,7 +1415,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.compound_arithmetic,
+            Kernel::CompoundArithmetic,
             &primary_view,
             &auxiliary_view,
             &output_view,
@@ -4390,7 +1505,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.compound_blur,
+            Kernel::CompoundBlur,
             &primary_view,
             &auxiliary_view,
             &output_view,
@@ -4478,7 +1593,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.texturize,
+            Kernel::Texturize,
             &primary_view,
             &auxiliary_view,
             &output_view,
@@ -4631,21 +1746,21 @@ impl EffectSpatialGpu {
         }
         let channel_pass = match *pass {
             EffectGpuSpatialPass::Calculations { grade, sampling, .. } => Some((
-                &self.calculations,
+                Kernel::Calculations,
                 grade.gpu_controls(),
                 sampling,
                 "calculations_output_extent",
                 "calculations_transform",
             )),
             EffectGpuSpatialPass::SetChannels { grade, sampling, .. } => Some((
-                &self.set_channels,
+                Kernel::SetChannels,
                 grade.gpu_controls(),
                 sampling,
                 "set_channels_output_extent",
                 "set_channels_transform",
             )),
             EffectGpuSpatialPass::AnaglyphStereo { grade, sampling, .. } => Some((
-                &self.anaglyph_stereo,
+                Kernel::AnaglyphStereo,
                 grade.gpu_controls(),
                 sampling,
                 "anaglyph_stereo_output_extent",
@@ -4726,7 +1841,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::FillMatte { grade, sampling, .. } => {
                 let [red, green, blue] = grade.color();
                 (
-                    &self.fill_matte,
+                    Kernel::FillMatte,
                     sampling,
                     [
                         grade.feather_x(),
@@ -4740,7 +1855,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::ChannelCombinerLayer { grade, sampling, .. } => {
                 let ([_, slots, flags, _], controls) = grade.gpu_controls();
                 (
-                    &self.channel_combiner_layer,
+                    Kernel::ChannelCombinerLayer,
                     sampling,
                     [slots as f32, flags as f32, 0.0, 0.0],
                     controls,
@@ -4751,7 +1866,7 @@ impl EffectSpatialGpu {
                 extra[2] = f32::from(u8::from(sampling.is_none()));
                 extra[3] = f32::from(u8::from(output_matte));
                 (
-                    &self.set_matte,
+                    Kernel::SetMatte,
                     sampling.unwrap_or_else(|| grade.sampling()),
                     params,
                     extra,
@@ -4760,7 +1875,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::DisplacementMap { grade, sampling, .. } => {
                 let (controls, mut modes) = grade.gpu_controls();
                 modes[2] = f32::from(u8::from(grade.is_identity()));
-                (&self.displacement_map, sampling, modes, controls)
+                (Kernel::DisplacementMap, sampling, modes, controls)
             }
             _ => return Err(EffectSpatialGpuError::UnsupportedPass(pass.name())),
         };
@@ -4858,7 +1973,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.temporal_blend,
+            Kernel::TemporalBlend,
             &left_view,
             &right_view,
             &output,
@@ -5155,7 +2270,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.spatial_grain,
+                    Kernel::SpatialGrain,
                     &source.create_view(&Default::default()),
                     &destination.create_view(&Default::default()),
                     &uniforms,
@@ -5761,7 +2876,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.stabilization_warp,
+                    Kernel::StabilizationWarp,
                     &input,
                     &output,
                     &uniforms,
@@ -5860,7 +2975,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.basic_3d,
+                    Kernel::Basic3D,
                     &input_view,
                     &output_view,
                     &uniforms,
@@ -5886,7 +3001,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.camera_view,
+                    Kernel::CameraView,
                     &input_view,
                     &output_view,
                     &uniforms,
@@ -5922,7 +3037,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.grow_bounds,
+                    Kernel::GrowBounds,
                     &input_view,
                     &output_view,
                     &uniforms,
@@ -6096,7 +3211,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.box_blur,
+                    Kernel::BoxBlur,
                     input_view,
                     &output_view,
                     &uniform,
@@ -6139,7 +3254,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.find_edges,
+            Kernel::FindEdges,
             &input_view,
             &output_view,
             &uniform,
@@ -6178,7 +3293,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.emboss,
+            Kernel::Emboss,
             &input_view,
             &output_view,
             &uniform,
@@ -6211,7 +3326,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.color_emboss,
+            Kernel::ColorEmboss,
             &input_view,
             &output_view,
             &uniform,
@@ -6262,7 +3377,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.spherize,
+            Kernel::Spherize,
             &input_view,
             &output_view,
             &uniform,
@@ -6306,7 +3421,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.vr_rotate_sphere,
+            Kernel::VrRotateSphere,
             &input_view,
             &output_view,
             &uniform,
@@ -6347,7 +3462,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.vr_sphere_to_plane,
+            Kernel::VrSphereToPlane,
             &input_view,
             &output_view,
             &uniform,
@@ -6390,7 +3505,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.vr_project_2d,
+            Kernel::VrProject2D,
             &input_view,
             &output_view,
             &uniform,
@@ -6433,7 +3548,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.magnify,
+            Kernel::Magnify,
             &input_view,
             &output_view,
             &uniform,
@@ -6473,7 +3588,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.dent,
+            Kernel::Dent,
             &input_view,
             &output_view,
             &uniform,
@@ -6513,7 +3628,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.warp,
+            Kernel::Warp,
             &input_view,
             &output_view,
             &uniform,
@@ -6553,7 +3668,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.grid_warp,
+            Kernel::GridWarp,
             &input_view,
             &output_view,
             &uniform,
@@ -6834,7 +3949,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.wire_removal,
+            Kernel::WireRemoval,
             &input_view,
             &output_view,
             &uniform,
@@ -6872,7 +3987,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.roughen_edges,
+            Kernel::RoughenEdges,
             &input_view,
             &output_view,
             &uniform,
@@ -6910,7 +4025,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.polar_coordinates,
+            Kernel::PolarCoordinates,
             &input_view,
             &output_view,
             &uniform,
@@ -6948,7 +4063,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.mirror,
+            Kernel::Mirror,
             &input_view,
             &output_view,
             &uniform,
@@ -6988,7 +4103,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.twirl,
+            Kernel::Twirl,
             &input_view,
             &output_view,
             &uniform,
@@ -7021,7 +4136,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.offset,
+            Kernel::Offset,
             &input_view,
             &output_view,
             &uniform,
@@ -7055,7 +4170,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.radial_blur,
+            Kernel::RadialBlur,
             &input_view,
             &output_view,
             &uniform,
@@ -7097,31 +4212,33 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.convolution,
+            Kernel::Convolution,
             &input_view,
             &output_view,
             &uniform,
         );
         Ok(destination.clone())
     }
-    fn record_pass(
+
+    fn record_pass<T: bytemuck::Pod>(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: Kernel,
         input: &wgpu::TextureView,
         output: &wgpu::TextureView,
-        uniforms: &SpatialPassUniform,
+        uniforms: &T,
     ) {
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mondrian.effect-spatial.uniforms"),
             contents: bytemuck::bytes_of(uniforms),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.bind-group"),
-            layout: &self.bindings,
-            entries: &[
+        self.pipelines.draw(
+            encoder,
+            pipeline,
+            output,
+            &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(input),
@@ -7131,220 +4248,9 @@ impl EffectSpatialGpu {
                     resource: uniform_buffer.as_entire_binding(),
                 },
             ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
+        );
     }
 
-    /// Records one fractal noise pass with the stage's own bind group layout.
-    fn record_fractal_noise_pass(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        input: &wgpu::TextureView,
-        output: &wgpu::TextureView,
-        uniforms: &FractalNoiseUniform,
-    ) {
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mondrian.effect-spatial.fractal-noise-uniforms"),
-            contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.fractal-noise-bind-group"),
-            layout: &self.fractal_noise_bindings,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.fractal-noise-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.fractal_noise);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
-    }
-
-    fn record_selective_color_pass(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        input: &wgpu::TextureView,
-        output: &wgpu::TextureView,
-        uniforms: &SelectiveColorUniform,
-    ) {
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mondrian.effect-spatial.selective-color-uniforms"),
-            contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.selective-color-bind-group"),
-            layout: &self.selective_color_bindings,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.selective-color-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.selective_color);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
-    }
-
-    fn record_stroke_pass(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        input: &wgpu::TextureView,
-        output: &wgpu::TextureView,
-        uniforms: &StrokeUniform,
-    ) {
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mondrian.effect-spatial.stroke-uniforms"),
-            contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.stroke-bind-group"),
-            layout: &self.stroke_bindings,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.stroke-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.stroke);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
-    }
-
-    fn record_bezier_warp_pass(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        input: &wgpu::TextureView,
-        output: &wgpu::TextureView,
-        uniforms: &BezierWarpUniform,
-    ) {
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mondrian.effect-spatial.bezier-warp-uniforms"),
-            contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.bezier-warp-bind-group"),
-            layout: &self.bezier_warp_bindings,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.bezier-warp-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.bezier_warp);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
-    }
     fn record_unsharp_mask(
         &self,
         device: &wgpu::Device,
@@ -7370,7 +4276,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.unsharp_mask,
+                Kernel::UnsharpMask,
                 &source_view,
                 &source_view,
                 &destination_view,
@@ -7393,7 +4299,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.unsharp_mask,
+            Kernel::UnsharpMask,
             &source_view,
             &alternate_view,
             &destination_view,
@@ -7453,7 +4359,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.box_blur,
+                Kernel::BoxBlur,
                 if first { source } else { vertical_target },
                 horizontal_target,
                 &horizontal,
@@ -7471,7 +4377,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.box_blur,
+                Kernel::BoxBlur,
                 horizontal_target,
                 vertical_target,
                 &vertical,
@@ -7528,7 +4434,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.box_blur,
+            Kernel::BoxBlur,
             &source_view,
             &horizontal_view,
             &horizontal,
@@ -7548,7 +4454,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.box_blur,
+            Kernel::BoxBlur,
             &horizontal_view,
             &vertical_view,
             &vertical,
@@ -7565,7 +4471,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.deband,
+            Kernel::Deband,
             &source_view,
             &vertical_view,
             &destination_view,
@@ -7610,7 +4516,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.glow_extract,
+            Kernel::GlowExtract,
             &source_view,
             &glow_view,
             &extract,
@@ -7661,7 +4567,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.box_blur,
+                    Kernel::BoxBlur,
                     &input_view,
                     &output_view,
                     &uniform,
@@ -7684,7 +4590,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.glow_composite,
+            Kernel::GlowComposite,
             &source_view,
             &glow_view,
             &destination_view,
@@ -7757,7 +4663,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.box_blur,
+                    Kernel::BoxBlur,
                     &input_view,
                     &output_view,
                     &uniform,
@@ -7774,7 +4680,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.keylight_key,
+            Kernel::KeylightKey,
             &key_input_view,
             &matte_view,
             &key,
@@ -7798,7 +4704,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.keylight_erode,
+                Kernel::KeylightErode,
                 &input_view,
                 &output_view,
                 &uniform,
@@ -7816,7 +4722,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.keylight_erode,
+                Kernel::KeylightErode,
                 &input_view,
                 &output_view,
                 &uniform,
@@ -7860,7 +4766,7 @@ impl EffectSpatialGpu {
                 self.record_pass(
                     device,
                     encoder,
-                    &self.box_blur,
+                    Kernel::BoxBlur,
                     &input_view,
                     &output_view,
                     &uniform,
@@ -7875,7 +4781,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.keylight_composite,
+            Kernel::KeylightComposite,
             &source_view,
             &matte_view,
             &destination_view,
@@ -7922,7 +4828,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.matte_refine_cleanup,
+                Kernel::MatteRefineCleanup,
                 &source_view,
                 &output_view,
                 &uniform,
@@ -7944,7 +4850,7 @@ impl EffectSpatialGpu {
                     self.record_matte_pass(
                         device,
                         encoder,
-                        &self.matte_refine_smooth,
+                        Kernel::MatteRefineSmooth,
                         source,
                         scratch,
                         &mut matte,
@@ -7963,7 +4869,7 @@ impl EffectSpatialGpu {
                 self.record_matte_pass(
                     device,
                     encoder,
-                    &self.keylight_erode,
+                    Kernel::KeylightErode,
                     source,
                     scratch,
                     &mut matte,
@@ -7981,7 +4887,7 @@ impl EffectSpatialGpu {
                 self.record_matte_pass(
                     device,
                     encoder,
-                    &self.keylight_erode,
+                    Kernel::KeylightErode,
                     source,
                     scratch,
                     &mut matte,
@@ -8000,7 +4906,7 @@ impl EffectSpatialGpu {
                     self.record_matte_pass(
                         device,
                         encoder,
-                        &self.matte_refine_smooth,
+                        Kernel::MatteRefineSmooth,
                         source,
                         scratch,
                         &mut matte,
@@ -8028,7 +4934,7 @@ impl EffectSpatialGpu {
                     self.record_matte_pass(
                         device,
                         encoder,
-                        &self.matte_refine_feather,
+                        Kernel::MatteRefineFeather,
                         source,
                         scratch,
                         &mut matte,
@@ -8060,7 +4966,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.matte_refine_composite,
+            Kernel::MatteRefineComposite,
             &colour_view,
             &auxiliary_view,
             &destination_view,
@@ -8108,7 +5014,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.keylight_erode,
+            Kernel::KeylightErode,
             &source_view,
             &horizontal_view,
             &horizontal,
@@ -8125,7 +5031,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.keylight_erode,
+            Kernel::KeylightErode,
             &horizontal_view,
             &matte_view,
             &vertical,
@@ -8143,7 +5049,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.choker_composite,
+            Kernel::ChokerComposite,
             &source_view,
             &auxiliary_view,
             &destination_view,
@@ -8199,7 +5105,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.keylight_erode,
+            Kernel::KeylightErode,
             &source_view,
             &horizontal_view,
             &horizontal,
@@ -8215,7 +5121,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.keylight_erode,
+            Kernel::KeylightErode,
             &horizontal_view,
             &vertical_view,
             &vertical,
@@ -8236,7 +5142,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.box_blur,
+                Kernel::BoxBlur,
                 &vertical_view,
                 &softened_texture,
                 &horizontal_box,
@@ -8257,7 +5163,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.key_cleaner_composite,
+            Kernel::KeyCleanerComposite,
             &source_view,
             &softened_view,
             &destination_view,
@@ -8311,7 +5217,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.inner_outer_key_matte,
+            Kernel::InnerOuterKeyMatte,
             &source_view,
             &source_view,
             &first_plane,
@@ -8339,7 +5245,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.inner_outer_key_choke_horizontal,
+                Kernel::InnerOuterKeyChokeHorizontal,
                 &first_plane,
                 &first_plane,
                 &second_plane,
@@ -8348,7 +5254,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.inner_outer_key_choke_vertical,
+                Kernel::InnerOuterKeyChokeVertical,
                 &second_plane,
                 &second_plane,
                 &first_plane,
@@ -8372,7 +5278,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.inner_outer_key_feather_horizontal,
+                Kernel::InnerOuterKeyFeatherHorizontal,
                 &first_plane,
                 &first_plane,
                 &second_plane,
@@ -8385,7 +5291,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.inner_outer_key_feather,
+                Kernel::InnerOuterKeyFeather,
                 &source_view,
                 &second_plane,
                 &destination_view,
@@ -8407,7 +5313,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.inner_outer_key_composite,
+                Kernel::InnerOuterKeyComposite,
                 &source_view,
                 &first_plane,
                 &destination_view,
@@ -8492,7 +5398,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.smart_blur,
+            Kernel::SmartBlur,
             &source_view,
             &source_view,
             &horizontal_view,
@@ -8509,7 +5415,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.smart_blur,
+            Kernel::SmartBlur,
             &source_view,
             &horizontal_view,
             &destination_view,
@@ -8572,7 +5478,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.minimax,
+                Kernel::Minimax,
                 &input_view,
                 &output_view,
                 &uniform,
@@ -8640,7 +5546,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                &self.channel_blur,
+                Kernel::ChannelBlur,
                 &input_view,
                 &output_view,
                 &uniform,
@@ -8689,7 +5595,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.median,
+            Kernel::Median,
             &input_view,
             &output_view,
             &uniform,
@@ -8744,7 +5650,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            &self.dust_scratches,
+            Kernel::DustScratches,
             &input_view,
             &output_view,
             &uniform,
@@ -8761,7 +5667,7 @@ impl EffectSpatialGpu {
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: Kernel,
         source: &wgpu::Texture,
         scratch: &[wgpu::Texture],
         matte: &mut Option<usize>,
@@ -8814,7 +5720,7 @@ impl EffectSpatialGpu {
             self.record_composite_pass(
                 device,
                 encoder,
-                &self.blanking_fill_warp,
+                Kernel::BlankingFillWarp,
                 &original,
                 &original,
                 &first_view,
@@ -8827,7 +5733,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.blanking_fill_horizontal,
+            Kernel::BlankingFillHorizontal,
             &original,
             &original,
             &first_view,
@@ -8836,7 +5742,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            &self.blanking_fill_vertical,
+            Kernel::BlankingFillVertical,
             &original,
             &first_view,
             &output_view,
@@ -8851,7 +5757,7 @@ impl EffectSpatialGpu {
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: Kernel,
         original: &wgpu::TextureView,
         auxiliary: &wgpu::TextureView,
         output: &wgpu::TextureView,
@@ -8862,10 +5768,11 @@ impl EffectSpatialGpu {
             contents: bytemuck::bytes_of(uniforms),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.composite-bind-group"),
-            layout: &self.composite_bindings,
-            entries: &[
+        self.pipelines.draw(
+            encoder,
+            pipeline,
+            output,
+            &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(original),
@@ -8879,26 +5786,7 @@ impl EffectSpatialGpu {
                     resource: uniform_buffer.as_entire_binding(),
                 },
             ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.composite-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
+        );
     }
 
     /// Records the picture in picture pass over the original frame.
@@ -8931,10 +5819,11 @@ impl EffectSpatialGpu {
                 contents: bytemuck::bytes_of(picture_in_picture),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mondrian.effect-spatial.picture-in-picture-bind-group"),
-            layout: &self.picture_in_picture_bindings,
-            entries: &[
+        self.pipelines.draw(
+            encoder,
+            Kernel::PictureInPicture,
+            output,
+            &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(original),
@@ -8952,26 +5841,7 @@ impl EffectSpatialGpu {
                     resource: picture_in_picture_buffer.as_entire_binding(),
                 },
             ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mondrian.effect-spatial.picture-in-picture-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.picture_in_picture);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
+        );
     }
 }
 
@@ -9103,3306 +5973,7 @@ struct BezierWarpUniform {
     /// `x` is the solver step count; the rest is reserved.
     control: [f32; 4],
 }
-const SPATIAL_EFFECT_SHADER: &str = r#"
-struct Uniforms {
-    size: vec4<f32>,
-    params: vec4<f32>,
-    extra: vec4<f32>,
-    aces: vec4<f32>,
-    extra1: vec4<f32>,
-};
-
-@group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> uniforms: Uniforms;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    var positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>(-1.0,  1.0),
-        vec2<f32>( 1.0,  1.0),
-    );
-    var out: VsOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-fn frame_dims() -> vec2<i32> {
-    return vec2<i32>(uniforms.size.xy);
-}
-
-fn load_clamped(p: vec2<i32>) -> vec4<f32> {
-    let limit = frame_dims() - vec2<i32>(1);
-    return textureLoad(src, clamp(p, vec2<i32>(0), limit), 0);
-}
-
-fn grain_finite_rgba(pixel: vec4<f32>) -> bool {
-    let mask = vec4<u32>(0x7f800000u);
-    return all((bitcast<vec4<u32>>(pixel) & mask) != mask);
-}
-
-fn grain_fade(value: f32) -> f32 {
-    let t = clamp(value, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn grain_residual(index: vec2<i32>, center: vec4<f32>, spacing: i32) -> vec3<f32> {
-    var weighted_delta = vec3<f32>(0.0);
-    var total = 0.0;
-    for (var y = -1; y <= 1; y += 1) {
-        let wy = select(1.0, uniforms.extra.w, y == 0);
-        for (var x = -1; x <= 1; x += 1) {
-            let tap = load_clamped(index + vec2<i32>(x, y) * spacing);
-            if tap.a <= 0.0 || !grain_finite_rgba(tap) {
-                continue;
-            }
-            let delta = center.rgb - tap.rgb;
-            let floor_sigma = 0.0001 * max(max(abs(center.rgb), abs(tap.rgb)), vec3<f32>(1.0));
-            let distances = abs(delta) / max(uniforms.params.rgb, floor_sigma);
-            let distance = max(max(distances.x, distances.y), distances.z);
-            let wx = select(1.0, uniforms.extra.w, x == 0);
-            let weight = wy * wx * min(tap.a, 1.0) * (1.0 - grain_fade((distance - 3.5) / 3.5));
-            if weight > 0.0 {
-                total += weight;
-                weighted_delta += delta * weight;
-            }
-        }
-    }
-    if total > 0.0 {
-        return weighted_delta / total;
-    }
-    return vec3<f32>(0.0);
-}
-
-@fragment
-fn fs_spatial_grain(in: VsOut) -> @location(0) vec4<f32> {
-    let index = vec2<i32>(in.position.xy);
-    let center = load_clamped(index);
-    if center.a <= 0.0 || !grain_finite_rgba(center) || all(uniforms.aces.rgb == vec3<f32>(0.0)) {
-        return center;
-    }
-    let radius_mix = uniforms.params.w;
-    var detail = vec3<f32>(0.0);
-    if radius_mix < 1.0 {
-        detail += grain_residual(index, center, 1) * (1.0 - radius_mix);
-    }
-    if radius_mix > 0.0 {
-        detail += grain_residual(index, center, 2) * radius_mix;
-    }
-    var correction = vec3<f32>(0.0);
-    for (var c = 0u; c < 3u; c += 1u) {
-        if uniforms.aces[c] > 0.0 && (bitcast<u32>(detail[c]) & 0x7f800000u) != 0x7f800000u {
-            correction[c] = detail[c] * uniforms.aces[c] * (1.0 - grain_fade(abs(detail[c]) / uniforms.extra[c] - 1.0));
-        }
-    }
-    if uniforms.aces.w != 1.0 {
-        let luma = (correction.r * 0.2126 + correction.g * 0.7152) + correction.b * 0.0722;
-        correction = vec3<f32>(luma) + (correction - vec3<f32>(luma)) * uniforms.aces.w;
-    }
-    let value = center.rgb - correction;
-    let finite = (bitcast<vec3<u32>>(value) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u);
-    let enabled = select(center.rgb, value, uniforms.aces.rgb > vec3<f32>(0.0));
-    return vec4<f32>(select(center.rgb, enabled, finite), center.a);
-}
-
-fn load_clamped_from(texture: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
-    let limit = frame_dims() - vec2<i32>(1);
-    return textureLoad(texture, clamp(p, vec2<i32>(0), limit), 0);
-}
-
-fn load_window(p: vec2<i32>, repeat_edge: bool) -> vec4<f32> {
-    let dims = frame_dims();
-    if (!repeat_edge && (p.x < 0 || p.y < 0 || p.x >= dims.x || p.y >= dims.y)) {
-        return vec4<f32>(0.0);
-    }
-    return load_clamped(p);
-}
-
-@fragment
-fn fs_grow_bounds(in: VsOut) -> @location(0) vec4<f32> {
-    let padding = vec2<i32>(i32(uniforms.params.x));
-    return load_window(vec2<i32>(in.position.xy) - padding, false);
-}
-
-fn premultiply(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    return vec4<f32>(sample.rgb * alpha, alpha);
-}
-fn unpremultiply(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(sample.rgb / alpha, alpha);
-}
-
-@fragment
-fn fs_box_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let axis = uniforms.params.y;
-    let whole = i32(uniforms.params.z);
-    let fraction = uniforms.params.w;
-    let repeat_edge = uniforms.extra.y > 0.5;
-    let premultiply_input = uniforms.extra.z > 0.5;
-
-    var sum = vec4<f32>(0.0);
-    for (var offset = -whole; offset <= whole; offset = offset + 1) {
-        var sample_at = pixel;
-        if (axis < 0.5) {
-            sample_at.x = sample_at.x + offset;
-        } else {
-            sample_at.y = sample_at.y + offset;
-        }
-        var sample = load_window(sample_at, repeat_edge);
-        if (premultiply_input) {
-            sample = premultiply(sample);
-        }
-        sum = sum + sample;
-    }
-    if (fraction > 0.0) {
-        var outer_a = pixel;
-        var outer_b = pixel;
-        if (axis < 0.5) {
-            outer_a.x = outer_a.x + whole + 1;
-            outer_b.x = outer_b.x - whole - 1;
-        } else {
-            outer_a.y = outer_a.y + whole + 1;
-            outer_b.y = outer_b.y - whole - 1;
-        }
-        var sample_a = load_window(outer_a, repeat_edge);
-        var sample_b = load_window(outer_b, repeat_edge);
-        if (premultiply_input) {
-            sample_a = premultiply(sample_a);
-            sample_b = premultiply(sample_b);
-        }
-        sum = sum + fraction * (sample_a + sample_b);
-    }
-    var result = sum / max(uniforms.extra.x, 1.0);
-    if (uniforms.extra.w > 0.5) {
-        result = unpremultiply(result);
-    }
-    return result;
-}
-// The glow extraction turns the straight-alpha source into the straight-alpha
-// glow layer the blur passes then spread. Every branch mirrors
-// `GlowGrade::extract` so the CPU and GPU paths evaluate the same expression.
-@fragment
-fn fs_glow_extract(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let sample = load_clamped(pixel);
-    let alpha = sample.a;
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let luminance = dot(
-        sample.rgb,
-        vec3<f32>(uniforms.params.y, uniforms.params.z, uniforms.params.w),
-    );
-    let based_on = u32(round(uniforms.extra.x));
-    let signal = select(luminance, clamp(alpha, 0.0, 1.0), based_on == 1u);
-    let threshold = clamp(uniforms.params.x, 0.0, 1.0);
-    var threshold_weight = 0.0;
-    if (threshold < 1.0) {
-        threshold_weight = clamp((signal - threshold) / (1.0 - threshold), 0.0, 1.0);
-    }
-    var weight = threshold_weight;
-    var colour = sample.rgb;
-    if (based_on == 1u) {
-        colour = vec3<f32>(1.0, 1.0, 1.0);
-    } else if (based_on == 2u) {
-        weight = max(threshold_weight, alpha);
-    }
-    let colours = u32(round(uniforms.extra.y));
-    let midpoint = uniforms.extra.z;
-    var tint = colour;
-    if (colours == 1u) {
-        let ramp_low = 0.5 * signal / midpoint;
-        let ramp_high = 0.5 + 0.5 * (signal - midpoint) / (1.0 - midpoint);
-        let ramp = select(ramp_high, ramp_low, signal < midpoint);
-        tint = mix(uniforms.aces.rgb, uniforms.extra1.rgb, ramp);
-    } else if (colours == 2u) {
-        let phase = uniforms.extra.w + signal * uniforms.aces.a;
-        tint = mix(uniforms.aces.rgb, uniforms.extra1.rgb, fract(phase));
-    }
-    return vec4<f32>(tint, weight);
-}
-// The key pass pulls the matte out of the screen colour. Every branch mirrors
-// `KeylightGrade::matte_of_rgb` so the CPU and GPU paths evaluate the same
-// expression, and the matte lands in every channel so later stages can read it
-// from `.x` without an alpha convention.
-@fragment
-fn fs_keylight_key(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let sample = load_clamped(pixel);
-    let key_channel = u32(round(uniforms.extra.x));
-    var other_a = 1u;
-    var other_b = 2u;
-    if (key_channel == 1u) {
-        other_a = 0u;
-        other_b = 2u;
-    } else if (key_channel == 2u) {
-        other_a = 0u;
-        other_b = 1u;
-    }
-    let balance = uniforms.params.y;
-    let reference = balance * sample.rgb[other_a]
-        + (1.0 - balance) * sample.rgb[other_b]
-        + uniforms.extra.z
-        - 0.5;
-    let separation = max(uniforms.aces[key_channel], 0.01);
-    let raw = clamp(
-        1.0 - uniforms.params.x * (sample.rgb[key_channel] - reference) / separation,
-        0.0,
-        1.0,
-    );
-    let inner = uniforms.params.z;
-    let outer = uniforms.params.w;
-    var matte = clamp((raw - inner) / max(outer - inner, 0.0001), 0.0, 1.0);
-    if (sample.a <= 0.0) {
-        matte = 0.0;
-    }
-    return vec4<f32>(matte, matte, matte, 1.0);
-}
-
-// The matte filters read either the frame alpha (the first matte pass, before a
-// matte texture exists) or the matte channel every later pass writes.
-fn matte_alpha_at(p: vec2<i32>, read_frame: bool) -> f32 {
-    let sample = load_clamped(p);
-    return select(sample.x, sample.a, read_frame);
-}
-
-// The same alpha gradient the CPU `matte_edge_strength` computes: the clamped
-// four-neighbourhood difference drives how far the smooth radius shrinks.
-fn matte_edge_strength(pixel: vec2<i32>, read_frame: bool) -> f32 {
-    let left = matte_alpha_at(pixel + vec2<i32>(-1, 0), read_frame);
-    let right = matte_alpha_at(pixel + vec2<i32>(1, 0), read_frame);
-    let up = matte_alpha_at(pixel + vec2<i32>(0, -1), read_frame);
-    let down = matte_alpha_at(pixel + vec2<i32>(0, 1), read_frame);
-    let horizontal = 0.5 * (right - left);
-    let vertical = 0.5 * (down - up);
-    return clamp(2.0 * (abs(horizontal) + abs(vertical)), 0.0, 1.0);
-}
-
-// The edge colour cleanup samples eight taps at the authored radius and mixes
-// the straight colour of the tap with the largest alpha into the soft pixel.
-// `params` carries `[radius, clean_amount / 100, 0, 0]`; opaque and transparent
-// pixels are returned untouched, exactly like `clean_edge_colours`.
-@fragment
-fn fs_matte_refine_cleanup(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped(pixel);
-    if (source.a <= 0.0 || source.a >= 1.0) {
-        return source;
-    }
-    let radius = i32(round(uniforms.params.x));
-    let amount = uniforms.params.y;
-    var taps = array<vec2<i32>, 8>(
-        vec2<i32>(-1, 0),
-        vec2<i32>(1, 0),
-        vec2<i32>(0, -1),
-        vec2<i32>(0, 1),
-        vec2<i32>(-1, -1),
-        vec2<i32>(1, -1),
-        vec2<i32>(-1, 1),
-        vec2<i32>(1, 1),
-    );
-    var best_alpha = -1.0;
-    var best = source.rgb;
-    for (var index = 0; index < 8; index = index + 1) {
-        let tap = load_clamped(pixel + taps[index] * radius);
-        if (tap.a > best_alpha) {
-            best_alpha = tap.a;
-            best = tap.rgb;
-        }
-    }
-    if (best_alpha <= 0.0) {
-        return source;
-    }
-    let cleaned = source.rgb + (best - source.rgb) * amount;
-    return vec4<f32>(cleaned, source.a);
-}
-
-// The smooth pass averages the matte over a per-pixel radius. `params` carries
-// `[max_radius, axis, edge_detail, read_frame_alpha]`, and the radius shrinks to
-// `max * (1 - edge_detail * strength)` where the alpha gradient is strong. The
-// per-pixel radius is why this cannot reuse `fs_box_blur`.
-@fragment
-fn fs_matte_refine_smooth(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let max_radius = uniforms.params.x;
-    let axis = uniforms.params.y;
-    let edge_detail = clamp(uniforms.params.z, 0.0, 1.0);
-    let read_frame = uniforms.params.w > 0.5;
-    let strength = matte_edge_strength(pixel, read_frame);
-    let radius = i32(clamp(
-        round(max_radius * (1.0 - edge_detail * strength)),
-        0.0,
-        max_radius,
-    ));
-    var sum = 0.0;
-    var count = 0.0;
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        var sample_at = pixel;
-        if (axis < 0.5) {
-            sample_at.x = sample_at.x + offset;
-        } else {
-            sample_at.y = sample_at.y + offset;
-        }
-        sum = sum + matte_alpha_at(sample_at, read_frame);
-        count = count + 1.0;
-    }
-    let value = sum / count;
-    return vec4<f32>(value, value, value, 1.0);
-}
-
-// The feather is the same separable box kernel as `fs_box_blur`, but it reads
-// the matte alpha (frame alpha on the first matte pass) and writes the matte
-// back into every channel. `params` carries `[0, axis, whole, fraction]`,
-// `extra` `[normalization, 1, 0, 0]`, and `extra1.x` the read-frame flag.
-@fragment
-fn fs_matte_refine_feather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let axis = uniforms.params.y;
-    let whole = i32(uniforms.params.z);
-    let fraction = uniforms.params.w;
-    let read_frame = uniforms.extra1.x > 0.5;
-    var sum = 0.0;
-    for (var offset = -whole; offset <= whole; offset = offset + 1) {
-        var sample_at = pixel;
-        if (axis < 0.5) {
-            sample_at.x = sample_at.x + offset;
-        } else {
-            sample_at.y = sample_at.y + offset;
-        }
-        sum = sum + matte_alpha_at(sample_at, read_frame);
-    }
-    if (fraction > 0.0) {
-        var outer_a = pixel;
-        var outer_b = pixel;
-        if (axis < 0.5) {
-            outer_a.x = outer_a.x + whole + 1;
-            outer_b.x = outer_b.x - whole - 1;
-        } else {
-            outer_a.y = outer_a.y + whole + 1;
-            outer_b.y = outer_b.y - whole - 1;
-        }
-        sum = sum
-            + fraction
-                * (matte_alpha_at(outer_a, read_frame) + matte_alpha_at(outer_b, read_frame));
-    }
-    let value = sum / max(uniforms.extra.x, 1.0);
-    return vec4<f32>(value, value, value, 1.0);
-}
-
-// The morphology pass is the separable minimum (keylight's shrink) or maximum
-// (matte refine's grow) of the matte over `2r + 1` taps. `params` carries
-// `[radius, axis, mode, read_frame_alpha]`; `mode` 0 is the min filter keylight
-// records, 1 is the max filter matte refine uses to grow the matte. Keylight
-// passes 0 in both spare cells, so its behaviour is unchanged.
-@fragment
-fn fs_keylight_erode(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let axis = uniforms.params.y;
-    let radius = i32(round(uniforms.params.x));
-    let dilate = uniforms.params.z > 0.5;
-    let read_frame = uniforms.params.w > 0.5;
-    var matte = select(1.0, 0.0, dilate);
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        var sample_at = pixel;
-        if (axis < 0.5) {
-            sample_at.x = sample_at.x + offset;
-        } else {
-            sample_at.y = sample_at.y + offset;
-        }
-        let value = matte_alpha_at(sample_at, read_frame);
-        matte = select(min(matte, value), max(matte, value), dilate);
-    }
-    return vec4<f32>(matte, matte, matte, 1.0);
-}
-
-// The minimax pass is the separable minimum or maximum over `2r + 1` taps of
-// the selected channels. `params` is `[radius, axis, extreme, channel_mask]`
-// with axis 0 horizontal / 1 vertical, extreme 0 minimum / 1 maximum, and the
-// mask bits 1 red, 2 green, 4 blue, 8 alpha. `extra.x` is the
-// "don't shrink edges" switch: a minimum pass drops the alpha bit, so the
-// matte is never eroded, while every maximum pass keeps the authored mask.
-@fragment
-fn fs_minimax(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radius = i32(round(uniforms.params.x));
-    let horizontal = uniforms.params.y < 0.5;
-    let maximum = uniforms.params.z > 0.5;
-    var mask = u32(uniforms.params.w);
-    if (uniforms.extra.x >= 0.5 && !maximum) {
-        mask = mask & 7u;
-    }
-    let step = select(vec2<i32>(0, 1), vec2<i32>(1, 0), horizontal);
-    var value = load_clamped_from(src, pixel);
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        let sample_value = load_clamped_from(src, pixel + step * offset);
-        if ((mask & 1u) != 0u) {
-            value.r = select(min(value.r, sample_value.r), max(value.r, sample_value.r), maximum);
-        }
-        if ((mask & 2u) != 0u) {
-            value.g = select(min(value.g, sample_value.g), max(value.g, sample_value.g), maximum);
-        }
-        if ((mask & 4u) != 0u) {
-            value.b = select(min(value.b, sample_value.b), max(value.b, sample_value.b), maximum);
-        }
-        if ((mask & 8u) != 0u) {
-            value.a = select(min(value.a, sample_value.a), max(value.a, sample_value.a), maximum);
-        }
-    }
-    return value;
-}
-
-// The channel blur pass is one separable box blur over red, green, blue and
-// alpha independently. `params` holds the four rounded radii in pixels and
-// `extra` is `[repeat_edge, axis, 0, 0]` with axis 0 horizontal / 1 vertical.
-// One traversal serves every channel: a tap joins a channel's window when its
-// offset is inside that channel's radius, and the divisor stays `2r + 1` even
-// when the tap falls outside the frame, so the transparent-edge mode darkens
-// the border instead of renormalising it.
-@fragment
-fn fs_channel_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radii = vec4<i32>(round(uniforms.params));
-    let horizontal = uniforms.extra.y < 0.5;
-    let repeat_edge = uniforms.extra.x >= 0.5;
-    let axis_step = select(vec2<i32>(0, 1), vec2<i32>(1, 0), horizontal);
-    let max_radius = max(max(radii.x, radii.y), max(radii.z, radii.w));
-    var sums = vec4<f32>(0.0);
-    for (var offset = -max_radius; offset <= max_radius; offset = offset + 1) {
-        let tap = load_window(pixel + axis_step * offset, repeat_edge);
-        let away = vec4<f32>(abs(f32(offset)));
-        let inside = select(vec4<f32>(0.0), vec4<f32>(1.0), away <= vec4<f32>(radii));
-        sums = sums + select(vec4<f32>(0.0), tap, inside > vec4<f32>(0.5));
-    }
-    return sums / (2.0 * vec4<f32>(radii) + vec4<f32>(1.0));
-}
-
-// The median pass selects the exact per-channel median of the `(2r + 1)^2`
-// window in the 8-bit domain: `bin = round(clamp01(value) * 255)`. Selection is
-// bit-serial: eight rounds build the answer from the high bit down, and each
-// round counts how many taps fall below the candidate bin. The count never
-// exceeds 255, so comparisons against `rank` stay exact. `params` is
-// `[radius_pixels, operate_on_alpha, 0, 0]`; the alpha channel joins the
-// selection only when the toggle is on, otherwise the centre alpha is copied
-// bit for bit from the straight-alpha source.
-fn median_bin_of(value: f32) -> u32 {
-    // NaN has no ordering, so it lands in the lowest bin, like clamp01 does.
-    let safe = select(value, 0.0, value != value);
-    return u32(round(clamp(safe, 0.0, 1.0) * 255.0));
-}
-
-// Selects the per-channel median of the `(2 * radius + 1)^2` window centred on
-// `pixel`. The bit-serial loop is the whole of the median kernel, shared by the
-// median pass and the dust & scratches gate.
-fn median_window(pixel: vec2<i32>, radius: i32) -> vec4<f32> {
-    let side = 2 * radius + 1;
-    let count = u32(side * side);
-    let rank = (count + 1u) / 2u - 1u;
-    var prefix = vec4<u32>(0u);
-    for (var bit = 7; bit >= 0; bit = bit - 1) {
-        let candidate = prefix | vec4<u32>(1u << u32(bit));
-        var below = vec4<u32>(0u);
-        for (var dy = -radius; dy <= radius; dy = dy + 1) {
-            for (var dx = -radius; dx <= radius; dx = dx + 1) {
-                let aim = load_clamped_from(src, pixel + vec2<i32>(dx, dy));
-                let q = vec4<u32>(
-                    median_bin_of(aim.r),
-                    median_bin_of(aim.g),
-                    median_bin_of(aim.b),
-                    median_bin_of(aim.a),
-                );
-                below = below + select(vec4<u32>(0u), vec4<u32>(1u), q < candidate);
-            }
-        }
-        prefix = select(prefix, candidate, below <= vec4<u32>(rank));
-    }
-    return vec4<f32>(
-        f32(prefix.r),
-        f32(prefix.g),
-        f32(prefix.b),
-        f32(prefix.a),
-    ) / 255.0;
-}
-
-@fragment
-fn fs_median(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radius = i32(round(uniforms.params.x));
-    let on_alpha = uniforms.params.y >= 0.5;
-    let centre = load_clamped_from(src, pixel);
-    let selected = median_window(pixel, radius);
-    return vec4<f32>(selected.rgb, select(centre.a, selected.a, on_alpha));
-}
-
-// The dust & scratches pass keeps the centre pixel unless it deviates from the
-// median of its window by more than the threshold, in which case the median
-// replaces it. `params` is `[radius_pixels, threshold, operate_on_alpha, 0]`.
-// The gate quantises the centre exactly like the selection does, so a threshold
-// of zero repairs exactly the pixels the median itself would move.
-@fragment
-fn fs_dust_scratches(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radius = i32(round(uniforms.params.x));
-    let threshold = uniforms.params.y;
-    let on_alpha = uniforms.params.z >= 0.5;
-    let centre = load_clamped_from(src, pixel);
-    let med = median_window(pixel, radius);
-    let gated = select(vec4<f32>(0.0), clamp(centre, vec4<f32>(0.0), vec4<f32>(1.0)), centre == centre);
-    let rgb_delta = max(max(abs(gated.r - med.r), abs(gated.g - med.g)), abs(gated.b - med.b));
-    let alpha_delta = select(0.0, abs(gated.a - med.a), on_alpha);
-    let repair = max(rgb_delta, alpha_delta) > threshold;
-    return vec4<f32>(
-        select(centre.rgb, med.rgb, repair),
-        select(centre.a, med.a, repair && on_alpha),
-    );
-}
-
-fn sobel_magnitude(pixel: vec2<i32>) -> f32 {
-    let top_left = premultiply(load_clamped(pixel + vec2<i32>(-1, -1)));
-    let top_center = premultiply(load_clamped(pixel + vec2<i32>(0, -1)));
-    let top_right = premultiply(load_clamped(pixel + vec2<i32>(1, -1)));
-    let middle_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 0)));
-    let middle_right = premultiply(load_clamped(pixel + vec2<i32>(1, 0)));
-    let bottom_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 1)));
-    let bottom_center = premultiply(load_clamped(pixel + vec2<i32>(0, 1)));
-    let bottom_right = premultiply(load_clamped(pixel + vec2<i32>(1, 1)));
-    var magnitude = 0.0;
-    for (var channel = 0; channel < 3; channel = channel + 1) {
-        let gx = (top_right[channel] + 2.0 * middle_right[channel] + bottom_right[channel])
-            - (top_left[channel] + 2.0 * middle_left[channel] + bottom_left[channel]);
-        let gy = (bottom_left[channel] + 2.0 * bottom_center[channel] + bottom_right[channel])
-            - (top_left[channel] + 2.0 * top_center[channel] + top_right[channel]);
-        magnitude = magnitude + gx * gx + gy * gy;
-    }
-    return sqrt(magnitude);
-}
-
-@fragment
-fn fs_find_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(floor(position.xy));
-    let center = premultiply(load_clamped(pixel));
-    if (center.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    var magnitude = 0.0;
-    if (pixel.x > 0 && pixel.y > 0 && pixel.x + 1 < dims.x && pixel.y + 1 < dims.y) {
-        magnitude = sobel_magnitude(pixel);
-    }
-    let edge = select(1.0 - magnitude, magnitude, uniforms.params.y > 0.5);
-    let blend = clamp(uniforms.params.x, 0.0, 1.0);
-    let mixed = edge * (1.0 - blend) + center.rgb * blend;
-    return unpremultiply(vec4<f32>(mixed, center.a));
-}
-
-@fragment
-fn fs_emboss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(floor(position.xy));
-    let center = premultiply(load_clamped(pixel));
-    if (center.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let coefficients = uniforms.extra.xyz;
-    var derivative = 0.0;
-    let left = premultiply(load_clamped(pixel + vec2<i32>(-1, 0)));
-    let right = premultiply(load_clamped(pixel + vec2<i32>(1, 0)));
-    let top = premultiply(load_clamped(pixel + vec2<i32>(0, -1)));
-    let bottom = premultiply(load_clamped(pixel + vec2<i32>(0, 1)));
-    let top_left = premultiply(load_clamped(pixel + vec2<i32>(-1, -1)));
-    let top_right = premultiply(load_clamped(pixel + vec2<i32>(1, -1)));
-    let bottom_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 1)));
-    let bottom_right = premultiply(load_clamped(pixel + vec2<i32>(1, 1)));
-    var horizontal = 0.0;
-    var vertical = 0.0;
-    for (var channel = 0; channel < 3; channel = channel + 1) {
-        let weight = coefficients[channel];
-        horizontal = horizontal
-            + weight * ((top_right[channel] + 2.0 * right[channel] + bottom_right[channel])
-                - (top_left[channel] + 2.0 * left[channel] + bottom_left[channel]));
-        vertical = vertical
-            + weight * ((bottom_left[channel] + 2.0 * bottom[channel] + bottom_right[channel])
-                - (top_left[channel] + 2.0 * top[channel] + top_right[channel]));
-    }
-    derivative = horizontal * uniforms.params.x - vertical * uniforms.params.y;
-    let value = 0.5 + derivative * uniforms.params.z;
-    let blend = clamp(uniforms.params.w, 0.0, 1.0);
-    let mixed = vec3<f32>(value) * (1.0 - blend) + center.rgb * blend;
-    return unpremultiply(vec4<f32>(mixed, center.a));
-}
-
-@fragment
-fn fs_color_emboss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let center = premultiply(load_clamped(pixel));
-    if (center.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let left = premultiply(load_clamped(pixel + vec2<i32>(-1, 0)));
-    let right = premultiply(load_clamped(pixel + vec2<i32>(1, 0)));
-    let top = premultiply(load_clamped(pixel + vec2<i32>(0, -1)));
-    let bottom = premultiply(load_clamped(pixel + vec2<i32>(0, 1)));
-    let top_left = premultiply(load_clamped(pixel + vec2<i32>(-1, -1)));
-    let top_right = premultiply(load_clamped(pixel + vec2<i32>(1, -1)));
-    let bottom_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 1)));
-    let bottom_right = premultiply(load_clamped(pixel + vec2<i32>(1, 1)));
-    let horizontal = (top_right.rgb + 2.0 * right.rgb + bottom_right.rgb)
-        - (top_left.rgb + 2.0 * left.rgb + bottom_left.rgb);
-    let vertical = (bottom_left.rgb + 2.0 * bottom.rgb + bottom_right.rgb)
-        - (top_left.rgb + 2.0 * top.rgb + top_right.rgb);
-    let derivative = horizontal * uniforms.params.x - vertical * uniforms.params.y;
-    let value = vec3<f32>(0.5) + derivative * uniforms.params.z;
-    let blend = clamp(uniforms.params.w, 0.0, 1.0);
-    let mixed = value * (1.0 - blend) + center.rgb * blend;
-    return unpremultiply(vec4<f32>(mixed, center.a));
-}
-
-
-fn radial_hash_jitter(seed: u32, x: u32, y: u32) -> f32 {
-    var hash = seed + x * 0x9E3779B9u + y * 0x85EBCA6Bu;
-    hash = hash ^ (hash >> 16u);
-    hash = hash * 0x7FEB352Du;
-    hash = hash ^ (hash >> 15u);
-    return f32((hash >> 8u) & 0xFFFFu) / 65535.0 - 0.5;
-}
-
-fn sample_bilinear_premultiplied(x: f32, y: f32) -> vec4<f32> {
-    let limit = frame_dims() - vec2<i32>(1);
-    let limit_f = vec2<f32>(f32(limit.x), f32(limit.y));
-    let p = clamp(vec2<f32>(x, y), vec2<f32>(0.0), limit_f);
-    let base = floor(p);
-    let frac = p - base;
-    let x0 = i32(base.x);
-    let y0 = i32(base.y);
-    let x1 = min(x0 + 1, limit.x);
-    let y1 = min(y0 + 1, limit.y);
-    let top_left = premultiply(textureLoad(src, vec2<i32>(x0, y0), 0));
-    let top_right = premultiply(textureLoad(src, vec2<i32>(x1, y0), 0));
-    let bottom_left = premultiply(textureLoad(src, vec2<i32>(x0, y1), 0));
-    let bottom_right = premultiply(textureLoad(src, vec2<i32>(x1, y1), 0));
-    let top = top_left + (top_right - top_left) * frac.x;
-    let bottom = bottom_left + (bottom_right - bottom_left) * frac.x;
-    return top + (bottom - top) * frac.y;
-}
-
-@fragment
-fn fs_convolution(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = premultiply(load_clamped(pixel));
-    let kernel = array<f32, 9>(
-        uniforms.params.x,
-        uniforms.params.y,
-        uniforms.params.z,
-        uniforms.params.w,
-        uniforms.extra.x,
-        uniforms.extra.y,
-        uniforms.extra.z,
-        uniforms.extra.w,
-        uniforms.aces.x,
-    );
-    var filtered = vec4<f32>(0.0);
-    for (var index = 0; index < 9; index = index + 1) {
-        let offset = vec2<i32>(index % 3 - 1, index / 3 - 1);
-        filtered = filtered + kernel[index] * premultiply(load_clamped(pixel + offset));
-    }
-    if (uniforms.aces.y > 0.5) {
-        filtered = abs(filtered);
-    }
-    let blend = clamp(uniforms.aces.z, 0.0, 1.0);
-    let mixed = filtered * (1.0 - blend) + centre * blend;
-    return unpremultiply(mixed);
-}
-fn wrap_index(value: i32, extent: i32) -> i32 {
-    if (extent <= 1) {
-        return 0;
-    }
-    let rest = value % extent;
-    if (rest < 0) {
-        return rest + extent;
-    }
-    return rest;
-}
-
-fn sample_bilinear_wrapped(fragment: vec2<f32>) -> vec4<f32> {
-    let dims = frame_dims();
-    let base = floor(fragment);
-    let frac = fragment - base;
-    let x0 = i32(base.x);
-    let y0 = i32(base.y);
-    let top_left = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0, dims.x), wrap_index(y0, dims.y)), 0));
-    let top_right = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0 + 1, dims.x), wrap_index(y0, dims.y)), 0));
-    let bottom_left = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0, dims.x), wrap_index(y0 + 1, dims.y)), 0));
-    let bottom_right = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0 + 1, dims.x), wrap_index(y0 + 1, dims.y)), 0));
-    let top = top_left + (top_right - top_left) * frac.x;
-    let bottom = bottom_left + (bottom_right - bottom_left) * frac.x;
-    return top + (bottom - top) * frac.y;
-}
-
-@fragment
-fn fs_spherize(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z;
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = length(delta);
-    if (radius <= 0.0 || distance >= radius || distance <= 0.0) {
-        return load_clamped(pixel);
-    }
-    let sample_distance = radius * asin(distance / radius) / 1.5707963267948966;
-    let scale = sample_distance / distance;
-    let sample_x = centre.x + delta.x * scale;
-    let sample_y = centre.y + delta.y * scale;
-    return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
-}
-
-@fragment
-fn fs_vr_rotate_sphere(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let frame_layout = uniforms.extra.z;
-    let eye_w = max(uniforms.extra1.z, 1.0);
-    let eye_h = max(uniforms.extra1.w, 1.0);
-    var origin = vec2<f32>(0.0, 0.0);
-    if (frame_layout > 0.5 && frame_layout < 1.5) {
-        origin = vec2<f32>(0.0, select(0.0, eye_h, position.y >= eye_h));
-    } else if (frame_layout > 1.5) {
-        origin = vec2<f32>(select(0.0, eye_w, position.x >= eye_w), 0.0);
-    }
-    // The CPU converts its pixel centre with `(column + 0.5) / eye`, so the
-    // eye-local index is the same subtraction here; `position.xy` is already
-    // the pixel centre, hence no extra half-pixel shift.
-    let local = vec2<f32>(f32(pixel.x), f32(pixel.y)) - origin;
-    let u = (local.x + 0.5) / eye_w;
-    let v = (local.y + 0.5) / eye_h;
-    let h_fov = uniforms.params.x;
-    let v_fov = uniforms.params.y;
-    let lon_dst = (u - 0.5) * h_fov;
-    let lat_dst = (0.5 - v) * v_fov;
-    let cos_lat = cos(lat_dst);
-    let d_dst = vec3<f32>(cos_lat * sin(lon_dst), sin(lat_dst), cos_lat * cos(lon_dst));
-    let pitch = uniforms.params.z;
-    let yaw = uniforms.params.w;
-    let roll = uniforms.extra.x;
-    let sp = sin(pitch);
-    let cp = cos(pitch);
-    let sy = sin(yaw);
-    let cy = cos(yaw);
-    let sr = sin(roll);
-    let cr = cos(roll);
-    // R = Rz(roll) * Ry(yaw) * Rx(pitch), row by row.
-    let r00 = cr * cy;
-    let r01 = cr * sy * sp - sr * cp;
-    let r02 = cr * sy * cp + sr * sp;
-    let r10 = sr * cy;
-    let r11 = sr * sy * sp + cr * cp;
-    let r12 = sr * sy * cp - cr * sp;
-    let r20 = -sy;
-    let r21 = cy * sp;
-    let r22 = cy * cp;
-    // Forward samples with R (the camera-to-world rotation); inverted samples
-    // with its transpose. Negating the angles would be the wrong matrix.
-    let invert = uniforms.extra.y > 0.5;
-    let x_forward = r00 * d_dst.x + r01 * d_dst.y + r02 * d_dst.z;
-    let x_inverse = r00 * d_dst.x + r10 * d_dst.y + r20 * d_dst.z;
-    let y_forward = r10 * d_dst.x + r11 * d_dst.y + r12 * d_dst.z;
-    let y_inverse = r01 * d_dst.x + r11 * d_dst.y + r21 * d_dst.z;
-    let z_forward = r20 * d_dst.x + r21 * d_dst.y + r22 * d_dst.z;
-    let z_inverse = r02 * d_dst.x + r12 * d_dst.y + r22 * d_dst.z;
-    let d_src = vec3<f32>(
-        select(x_forward, x_inverse, invert),
-        select(y_forward, y_inverse, invert),
-        select(z_forward, z_inverse, invert),
-    );
-    let lon_src = atan2(d_src.x, d_src.z);
-    let lat_src = asin(clamp(d_src.y, -1.0, 1.0));
-    var u_src = lon_src / h_fov + 0.5;
-    let v_src = 0.5 - lat_src / v_fov;
-    if (uniforms.extra.w > 0.5) {
-        // Wrap the column, not the longitude: folding the longitude into
-        // [0, 2*pi) first would leave u in [0.5, 1.5).
-        u_src = u_src - floor(u_src);
-    }
-    let raw = vec2<f32>(u_src * eye_w - 0.5 + origin.x, v_src * eye_h - 0.5 + origin.y);
-    // Each eye samples only its own sub-frame, matching the CPU tap clamp.
-    let tap = clamp(raw, origin, origin + vec2<f32>(eye_w - 1.0, eye_h - 1.0));
-    return unpremultiply(sample_bilinear_premultiplied(tap.x, tap.y));
-}
-
-@fragment
-fn fs_vr_sphere_to_plane(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    // `position.xy` is already the pixel centre, so dividing by the frame size
-    // gives the same `(column + 0.5) / width` parameterisation as the CPU.
-    let size = uniforms.size.xy;
-    let u = position.x / size.x;
-    let v = position.y / size.y;
-    // The field of view is a full angle; its tangent is computed once on the
-    // CPU because the shader must not call tan().
-    let focal = uniforms.params.y;
-    let ax = (2.0 * u - 1.0) * focal;
-    let ay = (1.0 - 2.0 * v) * focal * uniforms.extra.y;
-    let ray_length = sqrt(ax * ax + ay * ay + 1.0);
-    let d_dst = vec3<f32>(ax / ray_length, ay / ray_length, 1.0 / ray_length);
-    let pitch = uniforms.params.z;
-    let yaw = uniforms.params.w;
-    let roll = uniforms.extra.x;
-    let sp = sin(pitch);
-    let cp = cos(pitch);
-    let sy = sin(yaw);
-    let cy = cos(yaw);
-    let sr = sin(roll);
-    let cr = cos(roll);
-    // R = Rz(roll) * Ry(yaw) * Rx(pitch), row by row.
-    let r00 = cr * cy;
-    let r01 = cr * sy * sp - sr * cp;
-    let r02 = cr * sy * cp + sr * sp;
-    let r10 = sr * cy;
-    let r11 = sr * sy * sp + cr * cp;
-    let r12 = sr * sy * cp - cr * sp;
-    let r20 = -sy;
-    let r21 = cy * sp;
-    let r22 = cy * cp;
-    // Forward samples with R (the camera-to-world rotation); inverted samples
-    // with its transpose. Negating the angles would be the wrong matrix.
-    let invert = uniforms.extra.z > 0.5;
-    let x_forward = r00 * d_dst.x + r01 * d_dst.y + r02 * d_dst.z;
-    let x_inverse = r00 * d_dst.x + r10 * d_dst.y + r20 * d_dst.z;
-    let y_forward = r10 * d_dst.x + r11 * d_dst.y + r12 * d_dst.z;
-    let y_inverse = r01 * d_dst.x + r11 * d_dst.y + r21 * d_dst.z;
-    let z_forward = r20 * d_dst.x + r21 * d_dst.y + r22 * d_dst.z;
-    let z_inverse = r02 * d_dst.x + r12 * d_dst.y + r22 * d_dst.z;
-    let d_src = vec3<f32>(
-        select(x_forward, x_inverse, invert),
-        select(y_forward, y_inverse, invert),
-        select(z_forward, z_inverse, invert),
-    );
-    let lon_src = atan2(d_src.x, d_src.z);
-    let lat_src = asin(clamp(d_src.y, -1.0, 1.0));
-    // The source is the whole 360 x 180 equirectangular frame: the seam clamps
-    // to the last column instead of wrapping around.
-    let tap = vec2<f32>(
-        (lon_src / 6.2831855 + 0.5) * size.x - 0.5,
-        (0.5 - lat_src / 3.1415927) * size.y - 0.5,
-    );
-    return unpremultiply(sample_bilinear_premultiplied(tap.x, tap.y));
-}
-
-@fragment
-fn fs_vr_project_2d(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let base = load_clamped(pixel);
-    let frame_layout = uniforms.extra1.w;
-    // `VrFrameLayout::eye_size` divides with truncation, so the shader must use
-    // integer division rather than a floating point half.
-    let full_width = u32(uniforms.size.x);
-    let full_height = u32(uniforms.size.y);
-    let eye_width = f32(select(full_width, full_width / 2u, frame_layout > 1.5));
-    let eye_height = f32(select(full_height, full_height / 2u, frame_layout > 0.5 && frame_layout < 1.5));
-    var origin = vec2<f32>(0.0, 0.0);
-    if (frame_layout > 0.5 && frame_layout < 1.5) {
-        origin = vec2<f32>(0.0, select(0.0, eye_height, position.y >= eye_height));
-    } else if (frame_layout > 1.5) {
-        origin = vec2<f32>(select(0.0, eye_width, position.x >= eye_width), 0.0);
-    }
-    let local = position.xy - origin;
-    // The CPU walks only the eye sub-frame: an odd trailing row or column
-    // belongs to no eye and is left bit-identical.
-    if (local.x >= eye_width || local.y >= eye_height) {
-        return base;
-    }
-    let u = local.x / eye_width;
-    let v = local.y / eye_height;
-    let longitude = (u - 0.5) * uniforms.params.x;
-    let latitude = (0.5 - v) * uniforms.params.y;
-    let cos_latitude = cos(latitude);
-    let direction = vec3<f32>(
-        cos_latitude * sin(longitude),
-        sin(latitude),
-        cos_latitude * cos(longitude),
-    );
-    // Projection pose, row by row: R_p = Rz(roll) * Ry(yaw) * Rx(pitch).
-    let projection_pitch = uniforms.extra1.x;
-    let projection_yaw = uniforms.extra1.y;
-    let projection_roll = uniforms.extra1.z;
-    let pp = sin(projection_pitch);
-    let qp = cos(projection_pitch);
-    let py = sin(projection_yaw);
-    let qy = cos(projection_yaw);
-    let pr = sin(projection_roll);
-    let qr = cos(projection_roll);
-    let p00 = qr * qy;
-    let p01 = qr * py * pp - pr * qp;
-    let p02 = qr * py * qp + pr * pp;
-    let p10 = pr * qy;
-    let p11 = pr * py * pp + qr * qp;
-    let p12 = pr * py * qp - qr * pp;
-    let p20 = -py;
-    let p21 = qy * pp;
-    let p22 = qy * qp;
-    // The mapping is destination to source, so both poses sample with the real
-    // transpose of the pose matrix, never with negated angles.
-    let q = vec3<f32>(
-        p00 * direction.x + p10 * direction.y + p20 * direction.z,
-        p01 * direction.x + p11 * direction.y + p21 * direction.z,
-        p02 * direction.x + p12 * direction.y + p22 * direction.z,
-    );
-    if (q.z <= 0.0) {
-        return base;
-    }
-    let patch_x = q.x / q.z;
-    let patch_y = q.y / q.z;
-    let half_extent = max(uniforms.params.z, 1.0e-6);
-    if (abs(patch_x) > half_extent || abs(patch_y) > half_extent) {
-        return base;
-    }
-    // Source card pose, row by row: R_s = Rz(roll) * Ry(yaw) * Rx(pitch).
-    let source_pitch = uniforms.extra.x;
-    let source_yaw = uniforms.extra.y;
-    let source_roll = uniforms.extra.z;
-    let sp = sin(source_pitch);
-    let cp = cos(source_pitch);
-    let sy = sin(source_yaw);
-    let cy = cos(source_yaw);
-    let sr = sin(source_roll);
-    let cr = cos(source_roll);
-    let s00 = cr * cy;
-    let s01 = cr * sy * sp - sr * cp;
-    let s02 = cr * sy * cp + sr * sp;
-    let s10 = sr * cy;
-    let s11 = sr * sy * sp + cr * cp;
-    let s12 = sr * sy * cp - cr * sp;
-    let s20 = -sy;
-    let s21 = cy * sp;
-    let s22 = cy * cp;
-    let s = vec3<f32>(
-        s00 * patch_x + s10 * patch_y + s20,
-        s01 * patch_x + s11 * patch_y + s21,
-        s02 * patch_x + s12 * patch_y + s22,
-    );
-    if (s.z <= 0.0) {
-        return base;
-    }
-    let source_x = s.x / s.z;
-    let source_y = s.y / s.z;
-    let denominator = 2.0 * half_extent;
-    let u_source = 0.5 + (source_x - uniforms.params.w) / denominator;
-    let v_source = 0.5 - source_y / denominator;
-    let raw_tap = origin + vec2<f32>(u_source * eye_width - 0.5, v_source * eye_height - 0.5);
-    // Each eye samples only its own sub-frame, matching the CPU tap clamp.
-    let tap_pos = clamp(raw_tap, origin, origin + vec2<f32>(eye_width - 1.0, eye_height - 1.0));
-    let patch_sample = unpremultiply(sample_bilinear_premultiplied(tap_pos.x, tap_pos.y));
-    // Feather is measured on the destination patch, which is square, so the
-    // normalized radius uses the larger axis instead of the Euclidean length.
-    let radius = max(abs(patch_x), abs(patch_y)) / half_extent;
-    let edge = 1.0 - radius;
-    if (edge <= 0.0) {
-        return base;
-    }
-    let feather = uniforms.extra.w;
-    var weight = 1.0;
-    if (feather > 0.0) {
-        let t = clamp(edge / feather, 0.0, 1.0);
-        weight = t * t * (3.0 - 2.0 * t);
-    }
-    if (weight <= 0.0) {
-        return base;
-    }
-    // Same over composite as `blend_rgba_f32_pixel(..., BlendMode::Normal)`.
-    let base_alpha = clamp(base.a, 0.0, 1.0);
-    let blend_alpha = clamp(patch_sample.a * weight, 0.0, 1.0);
-    if (blend_alpha <= 0.0) {
-        return base;
-    }
-    if (base_alpha <= 0.0) {
-        return vec4<f32>(patch_sample.rgb, blend_alpha);
-    }
-    let out_alpha = blend_alpha + base_alpha * (1.0 - blend_alpha);
-    if (out_alpha <= 0.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
-    let out_rgb =
-        (patch_sample.rgb * blend_alpha + base.rgb * base_alpha * (1.0 - blend_alpha)) / out_alpha;
-    return vec4<f32>(out_rgb, out_alpha);
-}
-
-fn dent_radius() -> f32 {
-    return uniforms.params.z * min(uniforms.size.x, uniforms.size.y);
-}
-
-@fragment
-fn fs_dent(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let radius = dent_radius();
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = sqrt(dot(delta, delta));
-    if (radius <= 0.0 || distance >= radius || distance <= 1.0e-6) {
-        return load_clamped(pixel);
-    }
-    let u = distance / radius;
-    let base = 1.0 - u * u;
-    let falloff = select(base * base, 1.0, uniforms.extra.y > 0.5);
-    let direction = select(-1.0, 1.0, uniforms.extra.x < 0.5);
-    let scale = 1.0 + direction * uniforms.params.w * falloff;
-    let sample = centre + delta * scale;
-    return unpremultiply(sample_bilinear_premultiplied(sample.x, sample.y));
-}
-
-/// Arc profile of one warp style as a cubic in the across-axis coordinate.
-///
-/// `shape = (1 - v^2) * (n0 + v * (n1 + v * n2))`, matching the CPU table.
-fn warp_coefficients(style: u32) -> vec3<f32> {
-    switch style {
-        case 0u: {
-            return vec3<f32>(1.0, 0.0, 0.0);
-        }
-        case 1u: {
-            return vec3<f32>(0.84375, -0.84375, 0.0);
-        }
-        case 2u: {
-            return vec3<f32>(0.84375, 0.84375, 0.0);
-        }
-        case 3u: {
-            return vec3<f32>(1.0, 0.0, 1.0);
-        }
-        case 4u: {
-            return vec3<f32>(1.0, 0.0, 0.5);
-        }
-        case 5u: {
-            return vec3<f32>(0.8969201, -0.8969201, -0.8969201);
-        }
-        case 6u: {
-            return vec3<f32>(0.8969201, 0.8969201, -0.8969201);
-        }
-        case 7u: {
-            return vec3<f32>(0.0, 2.5980762, 0.0);
-        }
-        case 8u: {
-            return vec3<f32>(1.0, 0.0, -3.0);
-        }
-        case 9u: {
-            return vec3<f32>(0.8802741, -0.6602056, 0.2200685);
-        }
-        case 10u: {
-            return vec3<f32>(0.8802741, 0.6602056, 0.2200685);
-        }
-        case 11u: {
-            return vec3<f32>(0.8888889, 0.0, 1.7777778);
-        }
-        case 12u: {
-            return vec3<f32>(0.9807181, 0.2451795, 0.2451795);
-        }
-        case 13u: {
-            return vec3<f32>(1.0, 0.0, -2.0);
-        }
-        case 14u: {
-            return vec3<f32>(0.4825708, 1.9302833, -0.4825708);
-        }
-        default: {
-            return vec3<f32>(0.0, 0.0, 0.0);
-        }
-    }
-}
-
-@fragment
-fn fs_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    if (uniforms.size.x < 2.0 || uniforms.size.y < 2.0) {
-        return load_clamped(pixel);
-    }
-    if (abs(uniforms.params.x) <= 1.0e-6
-        && abs(uniforms.params.y) <= 1.0e-6
-        && abs(uniforms.params.z) <= 1.0e-6) {
-        return load_clamped(pixel);
-    }
-    let cx = (uniforms.size.x - 1.0) * 0.5;
-    let cy = (uniforms.size.y - 1.0) * 0.5;
-    let swap = uniforms.extra.x >= 0.5;
-    let p = vec2<f32>(pixel);
-    let s = select(p.y, p.x, swap);
-    let t = select(p.x, p.y, swap);
-    let cs = select(cy, cx, swap);
-    let ct = select(cx, cy, swap);
-    let hs = cs;
-    let ht = ct;
-    if (hs <= 0.0 || ht <= 0.0) {
-        return load_clamped(pixel);
-    }
-    let kt = select(uniforms.params.y, uniforms.params.z, swap);
-    let ks = select(uniforms.params.z, uniforms.params.y, swap);
-    let vs = (s - cs) / hs;
-    let gt = 1.0 + (kt / 100.0) * 0.5 * (1.0 - vs * vs);
-    let t1 = ct + (t - ct) * gt;
-    let vt = (t1 - ct) / ht;
-    let gs = 1.0 + (ks / 100.0) * 0.5 * (1.0 - vt * vt);
-    let c = warp_coefficients(u32(uniforms.params.w));
-    let w = 1.0 - vt * vt;
-    let shape = w * (c.x + vt * (c.y + vt * c.z));
-    let s1 = cs + (s - cs) * gs - ((uniforms.params.x / 100.0) * hs) * shape;
-    let sample = select(vec2<f32>(t1, s1), vec2<f32>(s1, t1), swap);
-    return unpremultiply(sample_bilinear_premultiplied(sample.x, sample.y));
-}
-/// Smooths the per-cell blend between the two neighbouring corner offsets.
-fn grid_warp_blend(z: f32, alpha: f32) -> f32 {
-    let z2 = z * z;
-    return (1.0 - alpha) * z + alpha * (3.0 * z2 - 2.0 * z2 * z);
-}
-
-/// Checkerboard displacement of one cell corner, pinned on the outer ring.
-fn grid_warp_vertex_displacement(
-    i: i32,
-    j: i32,
-    nx: i32,
-    ny: i32,
-    amplitude: f32,
-) -> vec2<f32> {
-    if (i == 0 || j == 0 || i == nx || j == ny) {
-        return vec2<f32>(0.0, 0.0);
-    }
-    let sign = select(1.0, -1.0, ((i + j) & 1) == 1);
-    return vec2<f32>(amplitude * sign, -amplitude * sign);
-}
-
-@fragment
-fn fs_grid_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let cell_w = uniforms.params.x;
-    let cell_h = uniforms.params.y;
-    let nx = i32(uniforms.extra.x);
-    let ny = i32(uniforms.extra.y);
-    if (cell_w <= 0.0 || cell_h <= 0.0 || nx < 1 || ny < 1) {
-        return load_clamped(vec2<i32>(floor(position.xy)));
-    }
-    let u = position.x / cell_w;
-    let v = position.y / cell_h;
-    let k = clamp(floor(u), 0.0, f32(nx) - 1.0);
-    let l = clamp(floor(v), 0.0, f32(ny) - 1.0);
-    let s = u - k;
-    let t = v - l;
-    let alpha = uniforms.params.z;
-    let ws = grid_warp_blend(s, alpha);
-    let wt = grid_warp_blend(t, alpha);
-    let w0s = 1.0 - ws;
-    let w1s = ws;
-    let w0t = 1.0 - wt;
-    let w1t = wt;
-    let i0 = i32(k);
-    let j0 = i32(l);
-    let amplitude = uniforms.params.w * min(cell_w, cell_h);
-    let d00 = grid_warp_vertex_displacement(i0, j0, nx, ny, amplitude);
-    let d10 = grid_warp_vertex_displacement(i0 + 1, j0, nx, ny, amplitude);
-    let d01 = grid_warp_vertex_displacement(i0, j0 + 1, nx, ny, amplitude);
-    let d11 = grid_warp_vertex_displacement(i0 + 1, j0 + 1, nx, ny, amplitude);
-    let disp = w0s * w0t * d00 + w1s * w0t * d10 + w0s * w1t * d01 + w1s * w1t * d11;
-    let q = position.xy + disp;
-    return unpremultiply(sample_bilinear_premultiplied(q.x - 0.5, q.y - 0.5));
-}
-fn sample_nearest_premultiplied(x: f32, y: f32) -> vec4<f32> {
-    let limit = uniforms.size.xy - vec2<f32>(1.0);
-    let rounded = clamp(vec2<f32>(floor(x + 0.5), floor(y + 0.5)), vec2<f32>(0.0), limit);
-    return premultiply(load_clamped(vec2<i32>(rounded)));
-}
-
-/// Ellipse-normalised magnification for one bulge sample.
-fn bulge_magnification(distance: f32, height: f32, taper: f32, rim_pixels: f32) -> f32 {
-    let factor = exp2(height);
-    if (distance <= 1.0) {
-        let falloff = 1.0 - distance * distance;
-        return 1.0 + (factor - 1.0) * falloff * falloff;
-    }
-    if (taper <= 1.0e-6 || rim_pixels <= 1.0e-6) {
-        return 1.0;
-    }
-    let beyond = (distance - 1.0) * rim_pixels;
-    if (beyond >= taper) {
-        return 1.0;
-    }
-    let falloff = 1.0 - beyond / taper;
-    return 1.0 + (factor - 1.0) * falloff * falloff;
-}
-
-/// Maps one destination coordinate back into the source frame.
-fn bulge_sample_position(coordinate: vec2<f32>) -> vec2<f32> {
-    let centre = uniforms.params.xy;
-    let radius = vec2<f32>(max(uniforms.params.z, 1.0e-6), max(uniforms.params.w, 1.0e-6));
-    let height = uniforms.extra.x;
-    let taper = uniforms.extra.y;
-    let pinned = uniforms.extra.w > 0.5;
-    let delta = coordinate - centre;
-    let normalized = delta / radius;
-    let distance = length(normalized);
-    if (distance <= 1.0e-6) {
-        return coordinate;
-    }
-    if (pinned && distance > 1.0) {
-        return centre + normalized / distance * radius;
-    }
-    let rim = min(radius.x, radius.y);
-    let magnification = max(bulge_magnification(distance, height, taper, rim), 1.0e-6);
-    return centre + delta / magnification;
-}
-
-/// Normalised chromaticity `(r, g) / (r + g + b)` with the same fallback as the CPU key.
-fn linear_key_chromaticity(rgb: vec3<f32>) -> vec2<f32> {
-    let total = rgb.r + rgb.g + rgb.b;
-    if (abs(total) <= 1.0e-6) {
-        return vec2<f32>(0.0, 0.0);
-    }
-    return vec2<f32>(rgb.r / total, rgb.g / total);
-}
-
-/// Coverage the pixel keeps: `0` fully keyed away, `1` untouched.
-fn linear_key_coverage(rgb: vec3<f32>) -> f32 {
-    let key = uniforms.params.xyz;
-    let tolerance = uniforms.params.w;
-    let softness = uniforms.extra.x;
-    let mode = u32(uniforms.extra.y);
-    let operation = u32(uniforms.extra.z);
-    var distance = 0.0;
-    if (mode == 0u) {
-        let difference = abs(rgb - key);
-        distance = max(difference.r, max(difference.g, difference.b));
-    } else if (mode == 1u) {
-        distance = abs(rgb.g - key.g);
-    } else if (mode == 2u) {
-        distance = abs(rgb.b - key.b);
-    } else {
-        distance = length(linear_key_chromaticity(rgb) - linear_key_chromaticity(key));
-    }
-    var near = 0.0;
-    if (softness <= 0.0) {
-        if (distance <= tolerance) {
-            near = 0.0;
-        } else {
-            near = 1.0;
-        }
-    } else {
-        let ramp = clamp((distance - tolerance) / softness, 0.0, 1.0);
-        near = ramp * ramp * (3.0 - 2.0 * ramp);
-    }
-    if (operation == 0u) {
-        return near;
-    }
-    return 1.0 - near;
-}
-
-/// Linear colour key: moves coverage only, leaving the authored colour untouched.
-/// Resolves one source column for the colour offset, matching the CPU index rules.
-fn color_offset_index(value: f32, extent: f32, overflow: f32) -> i32 {
-    let limit = max(extent - 1.0, 0.0);
-    if (overflow < 1.5) {
-        let floored = floor(value);
-        let wrapped = floored - floor(floored / extent) * extent;
-        return i32(clamp(wrapped, 0.0, limit));
-    }
-    if (overflow < 2.5) {
-        return i32(floor(clamp(value, 0.0, limit) + 0.5));
-    }
-    let period = max(2.0 * limit, 1.0);
-    let floored = floor(value);
-    let folded = floored - floor(floored / period) * period;
-    if (folded <= limit) {
-        return i32(clamp(folded, 0.0, limit));
-    }
-    return i32(clamp(period - folded, 0.0, limit));
-}
-
-/// Reads one channel at a fractional column with bilinear interpolation.
-fn color_offset_channel(column: f32, row: i32, channel: i32) -> f32 {
-    let width = uniforms.size.x;
-    let overflow = uniforms.params.w;
-    let left = floor(column);
-    let fraction = column - left;
-    let low = load_clamped(vec2<i32>(color_offset_index(left, width, overflow), row))[channel];
-    let high = load_clamped(vec2<i32>(color_offset_index(left + 1.0, width, overflow), row))[channel];
-    return mix(low, high, fraction);
-}
-
-@fragment
-fn fs_color_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let original = load_clamped(pixel);
-    if (original.a <= 0.0) {
-        return original;
-    }
-    let column = f32(pixel.x);
-    let shifted = vec3<f32>(
-        color_offset_channel(column - uniforms.params.x, pixel.y, 0),
-        color_offset_channel(column - uniforms.params.y, pixel.y, 1),
-        color_offset_channel(column - uniforms.params.z, pixel.y, 2),
-    );
-    return vec4<f32>(shifted, original.a);
-}
-@fragment
-fn fs_linear_color_key(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(max(position.xy, vec2<f32>(0.0))));
-    let sample = load_clamped(pixel);
-    if (sample.a <= 0.0) {
-        return sample;
-    }
-    return vec4<f32>(sample.rgb, sample.a * linear_key_coverage(sample.rgb));
-}
-
-/// Split: samples one side of the authored line and slides it along the normal.
-@fragment
-fn fs_split(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = position.xy - vec2<f32>(0.5);
-    let line = vec2<f32>(
-        uniforms.params.z - uniforms.params.x,
-        uniforms.params.w - uniforms.params.y,
-    );
-    let line_length = max(length(line), 1.0e-6);
-    let normal = vec2<f32>(-line.y / line_length, line.x / line_length);
-    let offset = pixel - vec2<f32>(uniforms.params.x, uniforms.params.y);
-    let signed = dot(offset, normal);
-    let half = uniforms.extra.x * 0.5;
-    let shift = select(-half, half, signed >= 0.0);
-    let sampled = pixel - normal * shift;
-    return unpremultiply(sample_bilinear_premultiplied(sampled.x, sampled.y));
-}
-
-/// Wire removal: clones from a parallel displacement across the authored line.
-@fragment
-fn fs_wire_removal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = position.xy - vec2<f32>(0.5);
-    let a = vec2<f32>(uniforms.params.x, uniforms.params.y);
-    let line = vec2<f32>(
-        uniforms.params.z - uniforms.params.x,
-        uniforms.params.w - uniforms.params.y,
-    );
-    let line_length = max(length(line), 1.0e-6);
-    let tangent = line / line_length;
-    let normal = vec2<f32>(-tangent.y, tangent.x);
-    let thickness = uniforms.extra.x;
-    let signed = dot(pixel - a, normal);
-    if (abs(signed) > thickness * 0.5) {
-        return load_clamped(vec2<i32>(floor(pixel)));
-    }
-    let k = 2.0 * uniforms.extra.y - 1.0;
-    let direction = normalize(normal + tangent * k);
-    let displacement = thickness;
-    let style = u32(uniforms.extra.w + 0.5);
-    var clone = pixel + direction * displacement;
-    if (style == 1u) {
-        clone = pixel - direction * displacement;
-    }
-    if (style == 3u) {
-        let side = select(-1.0, 1.0, signed >= 0.0);
-        clone = pixel - side * direction * displacement;
-    }
-    let mirrored = pixel - 2.0 * signed * normal;
-    let aim = mix(clone, mirrored, uniforms.extra.z);
-    if (style == 2u) {
-        let other = pixel - direction * displacement;
-        let aim_b = mix(other, mirrored, uniforms.extra.z);
-        return unpremultiply(
-            0.5 * (sample_bilinear_premultiplied(aim.x, aim.y)
-                 + sample_bilinear_premultiplied(aim_b.x, aim_b.y)),
-        );
-    }
-    return unpremultiply(sample_bilinear_premultiplied(aim.x, aim.y));
-}
-
-// Roughen edges: grows the silhouette along its own alpha gradient and styles
-// the new rim. The field and coverage arithmetic follow
-// `mondrian_effects::roughen_edges` in the same f32 order.
-fn re_smoothstep01(value: f32) -> f32 {
-    let t = clamp(value, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-/// One octave of the roughen edges value noise: the integer octave folds into
-/// the salt exactly like the CPU lattice.
-fn re_value_noise(x: f32, y: f32, z: i32, salt: u32) -> f32 {
-    let octave_salt = salt ^ (bitcast<u32>(z) * 0x27D4EB2Fu);
-    return turbulent_value_noise(x, y, octave_salt, false);
-}
-
-fn re_fbm(u: f32, v: f32, z: i32, complexity: u32, salt: u32) -> f32 {
-    var total = 0.0;
-    var total_weight = 0.0;
-    var amplitude = 1.0;
-    var frequency = 1.0;
-    for (var octave = 0u; octave < complexity; octave = octave + 1u) {
-        let index = f32(octave);
-        total = total
-            + amplitude
-                * re_value_noise(
-                    u * frequency + 17.0 * index,
-                    v * frequency + 31.0 * index,
-                    z,
-                    salt ^ (octave * 0x85EBCA6Bu),
-                );
-        total_weight = total_weight + amplitude;
-        amplitude = amplitude * 0.5;
-        frequency = frequency * 2.0;
-    }
-    return total / total_weight;
-}
-
-fn re_field(u: f32, v: f32, salt: u32, t: f32) -> f32 {
-    let z = floor(t);
-    let weight = t - z;
-    let blend = weight * weight * (3.0 - 2.0 * weight);
-    let base = i32(z);
-    let complexity = u32(uniforms.extra.w + 0.5);
-    let first = re_fbm(u, v, base, complexity, salt);
-    let second = re_fbm(u, v, base + 1, complexity, salt);
-    return (1.0 - blend) * first + blend * second;
-}
-
-@fragment
-fn fs_roughen_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = position.xy - vec2<f32>(0.5);
-    let index = vec2<i32>(pixel);
-    let centre = load_clamped(index);
-    let border = uniforms.params.x;
-    if (border <= 0.0) {
-        return centre;
-    }
-    let left = load_clamped(index + vec2<i32>(-1, 0)).a;
-    let right = load_clamped(index + vec2<i32>(1, 0)).a;
-    let up = load_clamped(index + vec2<i32>(0, -1)).a;
-    let down = load_clamped(index + vec2<i32>(0, 1)).a;
-    let gradient_x = (right - left) * 0.5;
-    let gradient_y = (down - up) * 0.5;
-    let gradient = sqrt(gradient_x * gradient_x + gradient_y * gradient_y);
-    if (gradient <= 1.0e-6) {
-        return centre;
-    }
-
-    let feature = 100.0 * uniforms.params.w / 1000.0;
-    let stretch_x = max(1.0 + uniforms.extra.x / 100.0, 0.05);
-    let u = (pixel.x + uniforms.extra.y) / (feature * stretch_x);
-    let v = (pixel.y + uniforms.extra.z) / feature;
-    let salt = 0x8F3A2C17u ^ (u32(uniforms.aces.w + 0.5) * 0x9E3779B9u);
-    var t = uniforms.aces.x / 360.0;
-    if (uniforms.aces.y > 0.5) {
-        let cycle = uniforms.aces.z;
-        t = t - cycle * floor(t / cycle);
-    }
-
-    let field = re_field(u, v, salt, t);
-    let displacement = border * (1.0 + (0.5 * (field + 1.0) - 1.0) * uniforms.params.z);
-    let aim = vec2<f32>(
-        pixel.x + displacement * (gradient_x / gradient),
-        pixel.y + displacement * (gradient_y / gradient),
-    );
-    let sampled = sample_bilinear_premultiplied(aim.x, aim.y);
-    let sampled_alpha = sampled.a;
-
-    let sharpening = (uniforms.params.y - 1.0) / 9.0;
-    let strength = displacement / border;
-    let hardened = sampled_alpha
-        + sharpening * strength * (re_smoothstep01(sampled_alpha) - sampled_alpha);
-    let grown_alpha = max(centre.a, clamp(hardened, 0.0, 1.0));
-    let grown = clamp(grown_alpha - centre.a, 0.0, 1.0);
-
-    let menu = u32(uniforms.extra1.x + 0.5);
-    let base = (menu - 1u) / 2u;
-    var amount = grown;
-    if (base == 1u) {
-        let rust = re_value_noise(
-            u * 3.0 + 5.0,
-            v * 3.0 + 11.0,
-            i32(floor(t)),
-            salt ^ 0x51ED2701u,
-        );
-        amount = grown * (0.35 + 0.65 * (0.5 * (rust + 1.0)));
-    } else if (base == 2u) {
-        amount = floor(grown * 4.0 + 0.5) / 4.0;
-    } else if (base == 3u) {
-        amount = re_smoothstep01((grown - 0.35) / 0.30);
-    }
-
-    let final_alpha = clamp(centre.a + amount, 0.0, 1.0);
-    let own = sampled.rgb / max(sampled_alpha, 1.0e-6);
-    let fill = amount / max(final_alpha, 1.0e-6);
-    let tint = uniforms.extra1.yzw;
-    let aim_colour = select(own, tint, ((menu - 1u) % 2u) == 1u);
-    let blended = final_alpha * mix(own, aim_colour, fill);
-    return unpremultiply(vec4<f32>(blended, final_alpha));
-}
-
-/// Bulge: magnifies an elliptical region of the frame.
-@fragment
-fn fs_bulge(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = position.xy - vec2<f32>(0.5);
-    let antialias = uniforms.extra.z > 0.5;
-    let offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.25, -0.25),
-        vec2<f32>(0.25, -0.25),
-        vec2<f32>(-0.25, 0.25),
-        vec2<f32>(0.25, 0.25),
-    );
-    var accumulated = vec4<f32>(0.0);
-    var taps = 1.0;
-    if (antialias) {
-        taps = 4.0;
-        for (var index = 0; index < 4; index = index + 1) {
-            let sampled = bulge_sample_position(pixel + offsets[index]);
-            accumulated += sample_bilinear_premultiplied(sampled.x, sampled.y);
-        }
-    } else {
-        let sampled = bulge_sample_position(pixel);
-        accumulated = sample_bilinear_premultiplied(sampled.x, sampled.y);
-    }
-    return unpremultiply(accumulated / taps);
-}
-
-/// Ghost position along the light-centre axis for one lens preset.
-fn flare_ghost_position(index: i32, kind: i32) -> f32 {
-    if (kind == 2) {
-        let positions = array<f32, 3>(0.55, 1.15, 1.70);
-        return positions[index];
-    }
-    if (kind == 3) {
-        let positions = array<f32, 2>(0.80, 1.60);
-        return positions[index];
-    }
-    let positions = array<f32, 5>(0.45, 0.95, 1.40, 1.85, 2.35);
-    return positions[index];
-}
-
-/// Ghost radius, as a fraction of the smaller frame dimension.
-fn flare_ghost_radius(index: i32, kind: i32) -> f32 {
-    if (kind == 2) {
-        let radii = array<f32, 3>(0.045, 0.024, 0.080);
-        return radii[index];
-    }
-    if (kind == 3) {
-        let radii = array<f32, 2>(0.120, 0.180);
-        return radii[index];
-    }
-    let radii = array<f32, 5>(0.030, 0.016, 0.055, 0.022, 0.070);
-    return radii[index];
-}
-
-/// Ghost tint for one lens preset.
-fn flare_ghost_tint(index: i32, kind: i32) -> vec3<f32> {
-    if (kind == 2) {
-        let tints = array<vec3<f32>, 3>(
-            vec3<f32>(1.00, 0.75, 0.35),
-            vec3<f32>(1.00, 0.60, 0.25),
-            vec3<f32>(0.95, 0.55, 0.30),
-        );
-        return tints[index];
-    }
-    if (kind == 3) {
-        let tints = array<vec3<f32>, 2>(
-            vec3<f32>(0.85, 0.85, 1.00),
-            vec3<f32>(0.70, 0.80, 1.00),
-        );
-        return tints[index];
-    }
-    let tints = array<vec3<f32>, 5>(
-        vec3<f32>(0.55, 0.70, 1.00),
-        vec3<f32>(0.70, 0.85, 1.00),
-        vec3<f32>(0.45, 0.75, 0.95),
-        vec3<f32>(0.80, 0.90, 1.00),
-        vec3<f32>(0.35, 0.55, 0.90),
-    );
-    return tints[index];
-}
-
-/// Number of ghosts one lens preset draws.
-fn flare_ghost_count(kind: i32) -> i32 {
-    if (kind == 2) {
-        return 3;
-    }
-    if (kind == 3) {
-        return 2;
-    }
-    return 5;
-}
-
-/// Light emitted by the flare at one pixel, in linear light.
-fn flare_emission(coordinate: vec2<f32>) -> vec3<f32> {
-    let dims = uniforms.size.xy;
-    if (dims.x <= 0.0 || dims.y <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let scale = min(dims.x, dims.y);
-    let frame_centre = dims * 0.5;
-    let light = uniforms.params.xy;
-    let kind = i32(round(uniforms.extra.x));
-
-    var core_radius = 0.045;
-    var core_tint = vec3<f32>(0.95, 0.97, 1.00);
-    var streak_length = 0.35;
-    var streak_thickness = 0.012;
-    if (kind == 2) {
-        core_radius = 0.060;
-        core_tint = vec3<f32>(1.00, 0.92, 0.78);
-        streak_length = 0.25;
-        streak_thickness = 0.008;
-    } else if (kind == 3) {
-        core_radius = 0.035;
-        core_tint = vec3<f32>(1.00, 0.96, 0.90);
-        streak_length = 0.55;
-        streak_thickness = 0.010;
-    }
-
-    var emission = vec3<f32>(0.0);
-
-    let core = exp(-0.5 * pow(length(coordinate - light) / max(core_radius * scale, 1.0e-6), 2.0));
-    emission += core_tint * core;
-
-    let across = abs(coordinate.y - light.y) / max(streak_thickness * scale, 1.0e-6);
-    let along = abs(coordinate.x - light.x) / max(streak_length * dims.x, 1.0e-6);
-    if (across < 4.0 && along < 1.0) {
-        let streak = exp(-0.5 * across * across) * pow(1.0 - along, 2.0);
-        emission += core_tint * streak * 0.85;
-    }
-
-    let axis = light - frame_centre;
-    let count = flare_ghost_count(kind);
-    for (var index = 0; index < 5; index = index + 1) {
-        if (index >= count) {
-            break;
-        }
-        let position = flare_ghost_position(index, kind);
-        let ghost_centre = frame_centre + axis * (position - 1.0);
-        let radius = flare_ghost_radius(index, kind) * scale;
-        let separation = length(coordinate - ghost_centre);
-        if (separation >= radius) {
-            continue;
-        }
-        let normalized = separation / max(radius, 1.0e-6);
-        let disc = 1.0 - smoothstep(0.6, 1.0, normalized);
-        emission += flare_ghost_tint(index, kind) * disc * 0.35;
-    }
-
-    return emission;
-}
-
-/// Lens flare: adds camera flare light over the source frame.
-fn lens_half_extent(direction: u32) -> f32 {
-    if (direction == 1u) {
-        return uniforms.size.x * 0.5;
-    }
-    if (direction == 2u) {
-        return uniforms.size.y * 0.5;
-    }
-    return length(uniforms.size.xy) * 0.5;
-}
-
-fn lens_map_radius(radius: f32, focal: f32, invert: bool) -> f32 {
-    if (invert) {
-        return focal * tan(radius / focal);
-    }
-    return focal * atan(radius / focal);
-}
-
-fn lens_resize_scale(focal: f32, direction: u32, resize: u32, invert: bool) -> f32 {
-    if (resize == 1u) {
-        return 1.0;
-    }
-    let corner = length(uniforms.size.xy * 0.5);
-    let mapped = lens_map_radius(corner, focal, invert);
-    if (mapped <= 1.0e-9) {
-        return 1.0;
-    }
-    let gain = corner / mapped;
-    if (resize == 2u) {
-        return gain;
-    }
-    if (resize == 3u) {
-        return mapped / corner;
-    }
-    return max(gain, 1.0);
-}
-
-fn lens_sample_position(column: f32, row: f32, focal: f32, scale: f32, invert: bool) -> vec2<f32> {
-    let centre = uniforms.params.xy;
-    let delta = vec2<f32>(column, row) - centre;
-    let radius = length(delta);
-    if (radius <= 1.0e-9) {
-        return centre;
-    }
-    let mapped = lens_map_radius(radius, focal, invert) * scale;
-    return centre + delta * (mapped / radius);
-}
-
-fn ripple_displacement(distance: f32, radius: f32) -> f32 {
-    let normalized = distance / radius;
-    let envelope = 1.0 - normalized * normalized;
-    let wavelength = max(uniforms.extra.x, 1.0e-6);
-    let angle = 6.283185307179586 * (distance / wavelength - uniforms.extra.z);
-    var wave = sin(angle);
-    if (uniforms.params.w < 1.5) {
-        wave = 0.5 + 0.5 * wave;
-    }
-    return uniforms.extra.y * envelope * envelope * wave;
-}
-
-@fragment
-fn fs_ripple(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z * min(uniforms.size.x, uniforms.size.y);
-    if (uniforms.extra.y <= 1.0e-6 || radius <= 0.0) {
-        return load_clamped(pixel);
-    }
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = length(delta);
-    if (distance <= 0.0 || distance >= radius) {
-        return unpremultiply(premultiply(load_clamped(pixel)));
-    }
-    let displacement = ripple_displacement(distance, radius);
-    let scale = (distance + displacement) / distance;
-    let sample = centre + delta * scale;
-    return unpremultiply(sample_bilinear_premultiplied(sample.x, sample.y));
-}
-
-@fragment
-fn fs_flip(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = uniforms.params.xy;
-    let weight = clamp(uniforms.params.z, 0.0, 1.0);
-    let axis = uniforms.params.w;
-    let column = f32(pixel.x);
-    let row = f32(pixel.y);
-    var sample_x = column;
-    var sample_y = row;
-    if (axis > 1.5 && axis < 2.5) {
-        sample_x = 2.0 * centre.x - column;
-    } else if (axis >= 2.5) {
-        sample_x = 2.0 * centre.x - column;
-        sample_y = 2.0 * centre.y - row;
-    } else {
-        sample_y = 2.0 * centre.y - row;
-    }
-    let flipped = sample_bilinear_premultiplied(sample_x, sample_y);
-    let original = premultiply(load_clamped(pixel));
-    let mixed = original * (1.0 - weight) + flipped * weight;
-    return unpremultiply(mixed);
-}
-
-fn wave_warp_smoothstep01(value: f32) -> f32 {
-    let clamped = clamp(value, 0.0, 1.0);
-    return clamped * clamped * (3.0 - 2.0 * clamped);
-}
-
-fn wave_warp_noise_unit(cell: i32) -> f32 {
-    let mixed = bitcast<u32>(cell) * 2654435761u;
-    let rotated = ((mixed << 13u) | (mixed >> 19u)) ^ 0x9e3779b9u;
-    return f32(rotated >> 8u) / 16777215.0;
-}
-
-fn wave_warp_value(wave_type: u32, turns: f32) -> f32 {
-    let cell = floor(turns);
-    let fraction = turns - cell;
-    if (wave_type == 0u) {
-        return sin(6.283185307179586 * fraction);
-    }
-    if (wave_type == 1u) {
-        if (fraction < 0.5) {
-            return 1.0;
-        }
-        return -1.0;
-    }
-    if (wave_type == 2u) {
-        return 1.0 - 4.0 * abs(fraction - 0.5);
-    }
-    if (wave_type == 3u) {
-        return 2.0 * fraction - 1.0;
-    }
-    if (wave_type == 4u) {
-        let offset = 2.0 * fraction - 1.0;
-        return 2.0 * sqrt(max(1.0 - offset * offset, 0.0)) - 1.0;
-    }
-    if (wave_type == 5u) {
-        let offset = 2.0 * fraction - 1.0;
-        return sqrt(max(1.0 - offset * offset, 0.0));
-    }
-    if (wave_type == 6u) {
-        let offset = 2.0 * fraction - 1.0;
-        return 1.0 - 2.0 * sqrt(max(1.0 - offset * offset, 0.0));
-    }
-    if (wave_type == 7u) {
-        return 2.0 * wave_warp_noise_unit(i32(cell)) - 1.0;
-    }
-    let left = wave_warp_noise_unit(i32(cell));
-    let right = wave_warp_noise_unit(i32(cell) + 1);
-    return 2.0 * (left + (right - left) * wave_warp_smoothstep01(fraction)) - 1.0;
-}
-
-fn wave_warp_pin_damping(pin: u32, coord: vec2<f32>) -> f32 {
-    let dims = vec2<f32>(frame_dims());
-    let normalized = (coord + vec2<f32>(0.5, 0.5)) / dims;
-    let margin = 0.2;
-    let left = wave_warp_smoothstep01(normalized.x / margin);
-    let right = wave_warp_smoothstep01((1.0 - normalized.x) / margin);
-    let top = wave_warp_smoothstep01(normalized.y / margin);
-    let bottom = wave_warp_smoothstep01((1.0 - normalized.y) / margin);
-    if (pin == 0u) {
-        return 1.0;
-    }
-    if (pin == 1u) {
-        return min(min(left, right), min(top, bottom));
-    }
-    if (pin == 2u) {
-        let centre = 0.5 * (dims - vec2<f32>(1.0, 1.0));
-        let radius = 0.25 * min(dims.x, dims.y);
-        return wave_warp_smoothstep01(length(coord - centre) / radius);
-    }
-    if (pin == 3u) {
-        return left;
-    }
-    if (pin == 4u) {
-        return top;
-    }
-    if (pin == 5u) {
-        return right;
-    }
-    if (pin == 6u) {
-        return bottom;
-    }
-    if (pin == 7u) {
-        return min(top, bottom);
-    }
-    return min(left, right);
-}
-
-@fragment
-fn fs_wave_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let crest = uniforms.params.x;
-    if (abs(crest) <= 1.0e-9) {
-        return load_clamped(pixel);
-    }
-    let wavelength = max(uniforms.params.y, 1.0e-6);
-    let direction = uniforms.params.z;
-    let phase = uniforms.params.w;
-    let axis = vec2<f32>(sin(direction), -cos(direction));
-    let wave_type = u32(uniforms.extra.x + 0.5);
-    let pin = u32(uniforms.extra.y + 0.5);
-    let samples = max(u32(uniforms.extra.z + 0.5), 1u);
-    let step = 1.0 / f32(samples);
-    let origin = position.xy - vec2<f32>(0.5, 0.5);
-    var accumulated = vec4<f32>(0.0);
-    for (var sample_row = 0u; sample_row < samples; sample_row = sample_row + 1u) {
-        let offset_y = (f32(sample_row) + 0.5) * step - 0.5;
-        for (var sample_column = 0u; sample_column < samples; sample_column = sample_column + 1u) {
-            let offset_x = (f32(sample_column) + 0.5) * step - 0.5;
-            let coord = origin + vec2<f32>(offset_x, offset_y);
-            let along = dot(coord, axis);
-            let damping = wave_warp_pin_damping(pin, coord);
-            let displacement =
-                crest * wave_warp_value(wave_type, along / wavelength - phase) * damping;
-            let sample = coord + axis * displacement;
-            accumulated = accumulated + sample_bilinear_premultiplied(sample.x, sample.y);
-        }
-    }
-    return unpremultiply(accumulated * (step * step));
-}
-
-@fragment
-fn fs_transform(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let samples = max(u32(uniforms.extra.w + 0.5), 1u);
-    let step = 1.0 / f32(samples);
-    let opacity = uniforms.extra.z;
-    // `position.xy` is index + 0.5, so subtracting the half texel yields the
-    // continuous pixel-centre coordinates the inverse matrix expects.
-    let p = position.xy - vec2<f32>(0.5, 0.5);
-    let c = 0.5 * (uniforms.size.xy - vec2<f32>(1.0, 1.0));
-    let origin = p - c;
-    var accumulated = vec4<f32>(0.0);
-    for (var sample_row = 0u; sample_row < samples; sample_row = sample_row + 1u) {
-        let offset_y = (f32(sample_row) + 0.5) * step - 0.5;
-        for (var sample_column = 0u; sample_column < samples; sample_column = sample_column + 1u) {
-            let offset_x = (f32(sample_column) + 0.5) * step - 0.5;
-            let v = origin + vec2<f32>(offset_x, offset_y);
-            let sample_x =
-                uniforms.params.x * v.x + uniforms.params.y * v.y + uniforms.params.z + c.x;
-            let sample_y =
-                uniforms.params.w * v.x + uniforms.extra.x * v.y + uniforms.extra.y + c.y;
-            accumulated = accumulated + sample_bilinear_premultiplied(sample_x, sample_y);
-        }
-    }
-    return unpremultiply(accumulated * (step * step) * opacity);
-}
-
-@fragment
-fn fs_corner_pin(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    // `position.xy` is index + 0.5, so subtracting the half texel yields the
-    // continuous pixel-centre coordinates the inverse homography expects.
-    let p = position.xy - vec2<f32>(0.5, 0.5);
-    let denom = max(uniforms.size.xy - vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 1.0));
-    let d = p / denom;
-    // `params` holds [i00, i01, i02, i10] and `extra` holds
-    // [i11, i12, i20, i21]; `i22` is normalized to one.
-    let third = uniforms.extra.z * d.x + uniforms.extra.w * d.y + 1.0;
-    if (abs(third) <= 1.0e-12) {
-        return vec4<f32>(0.0);
-    }
-    let s = vec2<f32>(
-        (uniforms.params.x * d.x + uniforms.params.y * d.y + uniforms.params.z) / third,
-        (uniforms.params.w * d.x + uniforms.extra.x * d.y + uniforms.extra.y) / third,
-    );
-    if (s.x < -1.0e-6 || s.x > 1.0 + 1.0e-6 || s.y < -1.0e-6 || s.y > 1.0 + 1.0e-6) {
-        return vec4<f32>(0.0);
-    }
-    // Fold the denormalisation back into the numerator and sample in source
-    // pixel space directly. Reconstructing `s * denom` costs a second f32
-    // rounding of about one micro-pixel, which is enough for a fully
-    // transparent pixel to pick up a sliver of its neighbour and unpremultiply
-    // that sliver into a visible colour.
-    let sample = vec2<f32>(
-        (uniforms.params.x * p.x
-            + uniforms.params.y * p.y * (denom.x / denom.y)
-            + uniforms.params.z * denom.x)
-            / third,
-        (uniforms.params.w * p.x * (denom.y / denom.x)
-            + uniforms.extra.x * p.y
-            + uniforms.extra.y * denom.y)
-            / third,
-    );
-    return unpremultiply(sample_bilinear_premultiplied(sample.x, sample.y));
-}
-
-@fragment
-fn fs_stabilization_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    if uniforms.params.x == 0.0 {
-        return vec4(0.0);
-    }
-    let size = uniforms.size.xy;
-    let center = size * 0.5;
-    let offset = uniforms.params.yz * size;
-    let source_center = (position.xy - center) * uniforms.params.x + center + offset;
-    let epsilon = size * 1.0e-6;
-    if !(all(source_center >= -epsilon) && all(source_center <= size + epsilon)) {
-        return vec4(0.0);
-    }
-    let p = source_center - vec2(0.5);
-    return unpremultiply(sample_bilinear_premultiplied(p.x, p.y));
-}
-
-// The turbulent displace field. The hash, the octave sum and the displacement
-// formulas are transcribed from `mondrian_effects::turbulent_displace` in the
-// same f32 arithmetic order, because a single different rounding of the field
-// is amplified by the pixel-scale displacement.
-fn turbulent_hash(x: u32, y: u32, salt: u32) -> u32 {
-    var hash = x * 0x9E3779B9u ^ y * 0x85EBCA6Bu ^ salt;
-    hash = hash ^ (hash >> 16u);
-    hash = hash * 0x7FEB352Du;
-    hash = hash ^ (hash >> 15u);
-    hash = hash * 0x846CA68Bu;
-    return hash ^ (hash >> 16u);
-}
-
-fn turbulent_sample_value(hash: u32) -> f32 {
-    let bits = (hash >> 8u) & 0xFFFFu;
-    return f32(bits) / 65535.0 * 2.0 - 1.0;
-}
-
-fn turbulent_weight(t: f32, smoother: bool) -> f32 {
-    if (smoother) {
-        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-    }
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn turbulent_value_noise(x: f32, y: f32, salt: u32, smoother: bool) -> f32 {
-    let cell_x = floor(x);
-    let cell_y = floor(y);
-    let fraction_x = x - cell_x;
-    let fraction_y = y - cell_y;
-    let weight_x = turbulent_weight(fraction_x, smoother);
-    let weight_y = turbulent_weight(fraction_y, smoother);
-    let x0 = bitcast<u32>(i32(cell_x));
-    let y0 = bitcast<u32>(i32(cell_y));
-    let x1 = bitcast<u32>(i32(cell_x) + 1);
-    let y1 = bitcast<u32>(i32(cell_y) + 1);
-    let top_left = turbulent_sample_value(turbulent_hash(x0, y0, salt));
-    let top_right = turbulent_sample_value(turbulent_hash(x1, y0, salt));
-    let bottom_left = turbulent_sample_value(turbulent_hash(x0, y1, salt));
-    let bottom_right = turbulent_sample_value(turbulent_hash(x1, y1, salt));
-    let top = top_left + (top_right - top_left) * weight_x;
-    let bottom = bottom_left + (bottom_right - bottom_left) * weight_x;
-    return top + (bottom - top) * weight_y;
-}
-
-fn turbulent_field(u: f32, v: f32, salt: u32, complexity: u32, smoother: bool) -> f32 {
-    var octaves = max(complexity, 1u);
-    if (smoother) {
-        octaves = max(complexity / 2u, 1u);
-    }
-    var total = 0.0;
-    var total_weight = 0.0;
-    var amplitude = 0.5;
-    var frequency = 1.0;
-    for (var octave = 0u; octave < octaves; octave = octave + 1u) {
-        let octave_salt = salt ^ (octave * 0x9E3779B9u);
-        total = total
-            + amplitude * turbulent_value_noise(u * frequency, v * frequency, octave_salt, smoother);
-        total_weight = total_weight + amplitude;
-        frequency = frequency * 2.0;
-        amplitude = amplitude * 0.5;
-    }
-    return total / total_weight;
-}
-
-fn turbulent_smoothstep01(value: f32) -> f32 {
-    let t = clamp(value, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn turbulent_pin_damping(pin: u32, coord: vec2<f32>) -> f32 {
-    let dims = vec2<f32>(frame_dims());
-    let normalized = (coord + vec2<f32>(0.5, 0.5)) / dims;
-    let margin = 0.2;
-    let left = turbulent_smoothstep01(normalized.x / margin);
-    let right = turbulent_smoothstep01((1.0 - normalized.x) / margin);
-    let top = turbulent_smoothstep01(normalized.y / margin);
-    let bottom = turbulent_smoothstep01((1.0 - normalized.y) / margin);
-    if (pin == 0u) {
-        return 1.0;
-    }
-    if (pin == 1u) {
-        return min(min(left, right), min(top, bottom));
-    }
-    if (pin == 2u) {
-        let centre = 0.5 * (dims - vec2<f32>(1.0, 1.0));
-        let radius = 0.25 * min(dims.x, dims.y);
-        return turbulent_smoothstep01(length(coord - centre) / radius);
-    }
-    if (pin == 3u) {
-        return left;
-    }
-    if (pin == 4u) {
-        return top;
-    }
-    if (pin == 5u) {
-        return right;
-    }
-    if (pin == 6u) {
-        return bottom;
-    }
-    if (pin == 7u) {
-        return min(top, bottom);
-    }
-    return min(left, right);
-}
-
-// Reflect one coordinate about the frame edges, applied once.
-fn turbulent_mirror(value: f32, extent: f32) -> f32 {
-    if (value < 0.0) {
-        return -value;
-    }
-    if (value > extent) {
-        return 2.0 * extent - value;
-    }
-    return value;
-}
-
-struct TurbulentField {
-    kind: u32,
-    amount: f32,
-    size_: f32,
-    offset: vec2<f32>,
-    evolution: vec2<f32>,
-    salt: u32,
-    complexity: u32,
-    smoother: bool,
-    centre: vec2<f32>,
-    pin: u32,
-};
-
-fn turbulent_domain(field: TurbulentField, coord: vec2<f32>) -> vec2<f32> {
-    return (coord - field.offset) / field.size_ + field.evolution;
-}
-
-fn turbulent_eval(field: TurbulentField, u: f32, v: f32) -> f32 {
-    return turbulent_field(u, v, field.salt, field.complexity, field.smoother);
-}
-
-fn turbulent_displacement(field: TurbulentField, coord: vec2<f32>) -> vec2<f32> {
-    let uv = turbulent_domain(field, coord);
-    let u = uv.x;
-    let v = uv.y;
-    if (field.kind == 0u || field.kind == 3u) {
-        // The gradient of the field in domain units, so the warp follows the
-        // contour of the noise instead of stretching along one axis. The
-        // quotient is not multiplied by `size_`: one domain unit is `size_`
-        // pixels wide, and scaling by it would turn the default grade into a
-        // thousands-of-pixels smear instead of the tens `amount` promises.
-        let h = 0.001;
-        let difference_x = turbulent_eval(field, u + h, v) - turbulent_eval(field, u - h, v);
-        let difference_y = turbulent_eval(field, u, v + h) - turbulent_eval(field, u, v - h);
-        return vec2<f32>(
-            field.amount * 0.5 * difference_x / (2.0 * h),
-            field.amount * 0.5 * difference_y / (2.0 * h),
-        );
-    }
-    if (field.kind == 1u || field.kind == 4u) {
-        let radial = (coord - field.centre) / max(length(coord - field.centre), 1.0e-6);
-        return radial * field.amount * turbulent_eval(field, u, v);
-    }
-    if (field.kind == 2u || field.kind == 5u) {
-        let radial = (coord - field.centre) / max(length(coord - field.centre), 1.0e-6);
-        let value = turbulent_eval(field, u, v);
-        return vec2<f32>(-radial.y * field.amount * value, radial.x * field.amount * value);
-    }
-    if (field.kind == 6u) {
-        return vec2<f32>(0.0, field.amount * turbulent_eval(field, u, v));
-    }
-    if (field.kind == 7u) {
-        return vec2<f32>(field.amount * turbulent_eval(field, u, v), 0.0);
-    }
-    return vec2<f32>(
-        field.amount * turbulent_eval(field, u, v),
-        field.amount * turbulent_eval(field, u + 5.2, v + 1.3),
-    );
-}
-
-@fragment
-fn fs_turbulent_displace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let amount = uniforms.params.x;
-    if (amount == 0.0) {
-        return load_clamped(pixel);
-    }
-    let dims = vec2<f32>(frame_dims());
-    // `position.xy` is index + 0.5, so subtracting the half texel yields the
-    // continuous pixel-centre coordinates the field is defined on.
-    let p = position.xy - vec2<f32>(0.5, 0.5);
-    let evolution = uniforms.extra.x;
-    let cycle = uniforms.extra.z;
-    var evolution_offset = vec2<f32>(evolution * 2.0, evolution * 0.618);
-    if (cycle > 0.0) {
-        let theta = 6.283185307179586 * evolution * cycle;
-        evolution_offset = vec2<f32>(cos(theta), sin(theta));
-    }
-    let kind = u32(uniforms.aces.x + 0.5);
-    let field = TurbulentField(
-        kind,
-        amount,
-        uniforms.params.y,
-        uniforms.params.zw,
-        evolution_offset,
-        0x85EBCA6Bu ^ u32(uniforms.aces.y + 0.5),
-        u32(uniforms.extra.y + 0.5),
-        kind == 3u || kind == 4u || kind == 5u,
-        0.5 * (dims - vec2<f32>(1.0, 1.0)),
-        u32(uniforms.extra.w + 0.5),
-    );
-    let samples = max(u32(uniforms.aces.w + 0.5), 1u);
-    let step = 1.0 / f32(samples);
-    let resize_layer = uniforms.aces.z;
-    var accumulated = vec4<f32>(0.0);
-    for (var sample_row = 0u; sample_row < samples; sample_row = sample_row + 1u) {
-        let offset_y = (f32(sample_row) + 0.5) * step - 0.5;
-        for (var sample_column = 0u; sample_column < samples; sample_column = sample_column + 1u) {
-            let offset_x = (f32(sample_column) + 0.5) * step - 0.5;
-            let coord = p + vec2<f32>(offset_x, offset_y);
-            let damping = turbulent_pin_damping(field.pin, coord);
-            let warped = coord + turbulent_displacement(field, coord) * damping;
-            let clamped = sample_bilinear_premultiplied(warped.x, warped.y);
-            var sample = clamped;
-            if (resize_layer > 0.0) {
-                let mirrored_target = vec2<f32>(
-                    turbulent_mirror(warped.x, dims.x - 1.0),
-                    turbulent_mirror(warped.y, dims.y - 1.0),
-                );
-                let mirrored =
-                    sample_bilinear_premultiplied(mirrored_target.x, mirrored_target.y);
-                if (resize_layer >= 1.0) {
-                    sample = mirrored;
-                } else {
-                    sample = mix(clamped, mirrored, resize_layer);
-                }
-            }
-            accumulated = accumulated + sample;
-        }
-    }
-    return unpremultiply(accumulated * (step * step));
-}
-
-@fragment
-fn fs_lens_distortion(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let original = load_clamped(pixel);
-    let field_of_view = uniforms.params.z;
-    if (field_of_view <= 1.0e-6) {
-        return original;
-    }
-    let direction = u32(uniforms.extra.x + 0.5);
-    let resize = u32(uniforms.extra.y + 0.5);
-    let invert = uniforms.params.w > 0.5;
-    let half_extent = lens_half_extent(direction);
-    let half_angle = field_of_view * 3.141592653589793 / 360.0;
-    let focal = half_extent / tan(half_angle);
-    let scale = lens_resize_scale(focal, direction, resize, invert);
-    let base = position.xy - vec2<f32>(0.5);
-    let taps: i32 = select(1, 2, uniforms.extra.z > 0.5);
-    let step = 1.0 / f32(taps);
-    var accumulated = vec4<f32>(0.0);
-    for (var sub_y = 0; sub_y < taps; sub_y = sub_y + 1) {
-        for (var sub_x = 0; sub_x < taps; sub_x = sub_x + 1) {
-            let offset = (vec2<f32>(f32(sub_x) + 0.5, f32(sub_y) + 0.5)) * step - vec2<f32>(0.5);
-            let destination = base + offset;
-            let source = lens_sample_position(destination.x, destination.y, focal, scale, invert);
-            accumulated += sample_bilinear_premultiplied(source.x, source.y);
-        }
-    }
-    return unpremultiply(accumulated / f32(taps * taps));
-}
-@fragment
-fn fs_chromatic_aberration_removal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = floor(position.xy);
-    let original = load_clamped(vec2<i32>(pixel));
-    let extent = uniforms.size.xy;
-    let amounts = uniforms.params.zw;
-    if (any(extent < vec2<f32>(2.0)) || all(abs(amounts) <= vec2<f32>(1.0e-6)) || !(original.a > 0.0)) {
-        return original;
-    }
-
-    let centre = uniforms.params.xy * extent - vec2<f32>(0.5);
-    let delta = pixel - centre;
-    let distance = length(delta);
-    if (distance == 0.0) {
-        return original;
-    }
-    let edges = max(abs(centre), abs(extent - vec2<f32>(1.0) - centre));
-    let radius = max(max(edges.x, edges.y), 1.0);
-    let direction = delta / distance;
-    let weight = 1.0 + uniforms.extra.x / 10.0 * min(distance / radius, 1.0);
-    let shift = dot(amounts, direction * direction) / radius * weight;
-    if (shift == 0.0) {
-        return original;
-    }
-    let red_position = centre + delta * max(1.0 + shift, 0.25);
-    let blue_position = centre + delta * max(1.0 - shift, 0.25);
-    let red_sample = sample_bilinear_premultiplied(red_position.x, red_position.y);
-    let blue_sample = sample_bilinear_premultiplied(blue_position.x, blue_position.y);
-    var result = original;
-    if (red_sample.a > 0.0) {
-        result.r = red_sample.r / red_sample.a;
-    }
-    if (blue_sample.a > 0.0) {
-        result.b = blue_sample.b / blue_sample.a;
-    }
-    return result;
-}
-
-
-// The deinterlace pass keeps the retained even rows and rebuilds each odd row
-// from the even rows above and below it. Tap `k` reaches `2k - 1` rows away and
-// weighs `1 / (2k - 1)`, matching the CPU kernel exactly. `params` is
-// `[softness, taps, 0, 0]`.
-// The guide value of one straight sample. The CPU kernel treats a sample with
-// no coverage as a zero guide, so the shader does the same.
-fn watercolor_guide(sample: vec4<f32>, channel: f32) -> f32 {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return 0.0;
-    }
-    let tag = i32(round(channel));
-    if (tag <= 0) {
-        return 0.2126 * sample.r + 0.7152 * sample.g + 0.0722 * sample.b;
-    }
-    if (tag == 1) {
-        return sample.r;
-    }
-    if (tag == 2) {
-        return sample.g;
-    }
-    return sample.b;
-}
-
-// A guide-gated diffusion over the authored square window. Tap weights are
-// `1 / (1 + d^2)` times `1 / (1 + (delta guide / edge scale)^2)` and the
-// diffusion is mixed over the centre by the authored smoothness, exactly like
-// the CPU kernel. `params` is `[channel tag, radius, edge scale, smoothness]`.
-// One separable tent pass over `params.x` pixels; `axis` is 0 for rows and 1
-// for columns. The weights are `1 / (1 + d^2)`, premultiplied, then normalised.
-fn abstraction_blur(pixel: vec2<i32>, axis: f32) -> vec4<f32> {
-    let radius = i32(round(uniforms.params.x));
-    if (radius <= 0) {
-        return load_clamped(pixel);
-    }
-    var sum = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        var at = pixel;
-        if (axis < 0.5) {
-            at.x = at.x + offset;
-        } else {
-            at.y = at.y + offset;
-        }
-        let weight = 1.0 / (1.0 + f32(offset * offset));
-        sum += premultiply(load_clamped(at)) * weight;
-        weight_sum += weight;
-    }
-    if (weight_sum <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return unpremultiply(sum / weight_sum);
-}
-
-fn abstraction_luma(sample: vec4<f32>) -> f32 {
-    return 0.2126 * sample.r + 0.7152 * sample.g + 0.0722 * sample.b;
-}
-
-@fragment
-fn fs_abstraction_horizontal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return abstraction_blur(vec2<i32>(floor(position.xy)), 0.0);
-}
-
-@fragment
-fn fs_abstraction_vertical(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return abstraction_blur(vec2<i32>(floor(position.xy)), 1.0);
-}
-
-// `params` is `[radius, bins, iterations, quantize control]`, `extra` is
-// `[smoothness, softness, quantize flag, edge control]` and `aces` is
-// `[draw edges, edge strength, edge threshold, 0]`.
-@fragment
-fn fs_abstraction(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = load_clamped(pixel);
-    let alpha = clamp(centre.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    var result = centre.rgb;
-    if (uniforms.extra.z > 0.5) {
-        let bins = uniforms.params.y;
-        let iterations = i32(round(uniforms.params.z));
-        let control = uniforms.params.w;
-        var quantised = clamp(centre.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-        for (var step = 0; step < iterations; step = step + 1) {
-            let snapped = floor(quantised * bins + vec3<f32>(0.5)) / bins;
-            quantised = quantised + (snapped - quantised) * control;
-        }
-        result = result + (quantised - result) * uniforms.extra.x;
-        result = result + (centre.rgb - result) * uniforms.extra.y;
-    }
-    if (uniforms.aces.x > 0.5) {
-        let left = load_clamped(pixel + vec2<i32>(-1, 0));
-        let right = load_clamped(pixel + vec2<i32>(1, 0));
-        let above = load_clamped(pixel + vec2<i32>(0, -1));
-        let below = load_clamped(pixel + vec2<i32>(0, 1));
-        let gradient_x = abstraction_luma(right) - abstraction_luma(left);
-        let gradient_y = abstraction_luma(below) - abstraction_luma(above);
-        let magnitude = abs(gradient_x) + abs(gradient_y);
-        let mask = smoothstep(uniforms.aces.z, uniforms.aces.z + 0.1, magnitude);
-        let darken = clamp(uniforms.aces.y * mask, 0.0, 1.0) * uniforms.extra.w;
-        result = result * (1.0 - darken);
-    }
-    return vec4<f32>(result, alpha);
-}
-
-// The cartoon pre-blur is abstraction's separable tent, but the cartoon
-// kernel reads the authored radius alone: `params` is `[radius, steps,
-// smoothness, detail threshold]` and only `params.x` is meaningful here.
-// One separable tent pass over `params.x` pixels; `axis` is 0 for rows and 1
-// for columns. The weights are `1 / (1 + d^2)`, premultiplied, then normalised.
-fn cartoon_tent(pixel: vec2<i32>, axis: f32) -> vec4<f32> {
-    let radius = i32(round(uniforms.params.x));
-    if (radius <= 0) {
-        return load_clamped(pixel);
-    }
-    var sum = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        var at = pixel;
-        if (axis < 0.5) {
-            at.x = at.x + offset;
-        } else {
-            at.y = at.y + offset;
-        }
-        let weight = 1.0 / (1.0 + f32(offset * offset));
-        sum += premultiply(load_clamped(at)) * weight;
-        weight_sum += weight;
-    }
-    if (weight_sum <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return unpremultiply(sum / weight_sum);
-}
-
-@fragment
-fn fs_cartoon_horizontal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return cartoon_tent(vec2<i32>(floor(position.xy)), 0.0);
-}
-
-@fragment
-fn fs_cartoon_vertical(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return cartoon_tent(vec2<i32>(floor(position.xy)), 1.0);
-}
-
-// The film look bloom plane is the CPU kernel's highlight extraction: the
-// straight colour of each texel, scaled by the smoothstep highlight energy.
-// `.rgb` is the energy-weighted colour and `.w` the energy itself. Unlike the
-// cartoon tent this plane is never premultiplied, because the combine divides
-// `.rgb` by `.w` instead of un-premultiplying by alpha.
-fn film_look_extract(pixel: vec2<i32>) -> vec4<f32> {
-    let source = unpremultiply(load_clamped(pixel));
-    let luma = dot(source.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let energy = smoothstep(0.6, 1.2, luma);
-    return vec4<f32>(source.rgb * energy, energy);
-}
-
-fn film_look_radius() -> i32 {
-    return i32(round(uniforms.extra.z));
-}
-
-// Horizontal pass: extract and blur along the rows, writing the plane.
-@fragment
-fn fs_film_look_horizontal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radius = film_look_radius();
-    if (radius <= 0) {
-        return film_look_extract(pixel);
-    }
-    var sum = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        let weight = 1.0 / (1.0 + f32(offset * offset));
-        sum += film_look_extract(pixel + vec2<i32>(offset, 0)) * weight;
-        weight_sum += weight;
-    }
-    return sum / weight_sum;
-}
-
-// Vertical pass: blur the already-extracted plane along the columns. The plane
-// is averaged as-is; both `.rgb` and `.w` are weighted, exactly like the CPU.
-@fragment
-fn fs_film_look_vertical(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radius = film_look_radius();
-    if (radius <= 0) {
-        return load_clamped(pixel);
-    }
-    var sum = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var offset = -radius; offset <= radius; offset = offset + 1) {
-        let weight = 1.0 / (1.0 + f32(offset * offset));
-        sum += load_clamped(pixel + vec2<i32>(0, offset)) * weight;
-        weight_sum += weight;
-    }
-    return sum / weight_sum;
-}
-
-// One bilinear read in pixel coordinates, clamped to the frame edge. The CPU
-// kernel samples the straight-alpha texels directly, so the shader does too.
-fn highlight_bilinear(pixel: vec2<i32>, offset: vec2<f32>) -> vec3<f32> {
-    let dims = frame_dims();
-    let last = vec2<f32>(f32(dims.x - 1), f32(dims.y - 1));
-    let point = clamp(vec2<f32>(pixel) + vec2<f32>(0.5) + offset, vec2<f32>(0.0), last);
-    let base = floor(point);
-    let fraction = point - base;
-    let left = i32(base.x);
-    let top = i32(base.y);
-    let right = min(left + 1, dims.x - 1);
-    let bottom = min(top + 1, dims.y - 1);
-    let top_left = load_clamped(vec2<i32>(left, top)).rgb;
-    let top_right = load_clamped(vec2<i32>(right, top)).rgb;
-    let bottom_left = load_clamped(vec2<i32>(left, bottom)).rgb;
-    let bottom_right = load_clamped(vec2<i32>(right, bottom)).rgb;
-    let upper = top_left + (top_right - top_left) * fraction.x;
-    let lower = bottom_left + (bottom_right - bottom_left) * fraction.x;
-    return upper + (lower - upper) * fraction.y;
-}
-
-// `params` is `[alpha_scale, low, high, length_px]`, `extra` is
-// `[cos angle, sin angle, curve, merge]`, `aces` is
-// `[red scale, green scale, blue scale, colour scale]` and `extra1.x` is the
-// sample count. Every sample is a bilinear read along the authored ray, gated by
-// the threshold window and weighted by the distance falloff, matching the CPU
-// kernel.
-@fragment
-fn fs_highlight(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let base = load_clamped(pixel);
-    if (base.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let points = max(i32(round(uniforms.extra1.x)), 1);
-    let length_px = uniforms.params.w;
-    let low = uniforms.params.y;
-    let high = max(uniforms.params.z, low + 0.0001);
-    let direction = vec2<f32>(uniforms.extra.x, uniforms.extra.y);
-    let scale = vec3<f32>(uniforms.aces.x, uniforms.aces.y, uniforms.aces.z) * uniforms.aces.w;
-    var accumulated = vec3<f32>(0.0);
-    var coverage = 0.0;
-    for (var sample = 1; sample <= points; sample = sample + 1) {
-        let t = f32(sample) / f32(points);
-        let read = highlight_bilinear(pixel, direction * (length_px * t));
-        let luma = 0.2126 * read.r + 0.7152 * read.g + 0.0722 * read.b;
-        let ramp = clamp((luma - low) / (high - low), 0.0, 1.0);
-        let highlight = ramp * ramp * (3.0 - 2.0 * ramp);
-        let weight = pow(highlight, uniforms.extra.z) * (1.0 - 0.5 * t);
-        accumulated = accumulated + read * weight * scale;
-        coverage = max(coverage, weight);
-    }
-    let average = 1.0 / f32(points);
-    let alpha_scale = clamp(uniforms.params.x, 0.0, 1.0);
-    if (uniforms.extra.w >= 0.5) {
-        return vec4<f32>(base.rgb + accumulated * average * alpha_scale, base.a);
-    }
-    let opacity = clamp(coverage * alpha_scale, 0.0, 1.0);
-    return vec4<f32>(accumulated * average * alpha_scale, base.a * opacity);
-}
-
-// One bilinear straight-alpha read in pixel coordinates, clamped to the frame
-// edge. The CPU kernel samples the straight texels directly, so this does not
-// premultiply.
-fn radial_shadow_bilinear(point: vec2<f32>) -> vec4<f32> {
-    let dims = frame_dims();
-    let last = vec2<f32>(f32(dims.x - 1), f32(dims.y - 1));
-    let clamped = clamp(point, vec2<f32>(0.0), last);
-    let base = floor(clamped);
-    let fraction = clamped - base;
-    let left = i32(base.x);
-    let top = i32(base.y);
-    let right = min(left + 1, dims.x - 1);
-    let bottom = min(top + 1, dims.y - 1);
-    let top_left = load_clamped(vec2<i32>(left, top));
-    let top_right = load_clamped(vec2<i32>(right, top));
-    let bottom_left = load_clamped(vec2<i32>(left, bottom));
-    let bottom_right = load_clamped(vec2<i32>(right, bottom));
-    let upper = top_left * (1.0 - fraction.x) + top_right * fraction.x;
-    let lower = bottom_left * (1.0 - fraction.x) + bottom_right * fraction.x;
-    return upper * (1.0 - fraction.y) + lower * fraction.y;
-}
-
-// Projects the pixel centre onto the shadow plane and averages the taps.
-// `params` is `[light x, light y, projection scale, softness radius]`; the
-// light stays normalized until it is scaled by the pass geometry. With a
-// softness radius the kernel averages a centre tap of weight four and eight
-// ring taps of weight one, for a total weight of twelve.
-fn radial_shadow_sample(pixel: vec2<i32>) -> vec4<f32> {
-    let dims = uniforms.size.xy;
-    let light = uniforms.params.xy * dims;
-    let position = vec2<f32>(pixel) + vec2<f32>(0.5);
-    let centre = light + (position - light) * uniforms.params.z;
-    let soft_radius = uniforms.params.w;
-    if (soft_radius <= 0.0) {
-        return radial_shadow_bilinear(centre);
-    }
-    let angles = array<f32, 8>(
-        0.0,
-        0.7853982,
-        1.5707964,
-        2.3561945,
-        3.1415927,
-        3.926991,
-        4.712389,
-        5.4977875,
-    );
-    var result = radial_shadow_bilinear(centre) * 4.0;
-    for (var tap = 0; tap < 8; tap = tap + 1) {
-        let angle = angles[tap];
-        let offset = vec2<f32>(cos(angle), sin(angle)) * soft_radius;
-        result = result + radial_shadow_bilinear(centre + offset);
-    }
-    return result / 12.0;
-}
-
-// Zoom blur (BLR-05) sweeps taps from the pixel towards the authored centre
-// and averages them with the ramp the CPU kernel uses. Every tap filters the
-// frame through its premultiplied coverage so a transparent neighbour cannot
-// bleed colour into the average.
-fn zoom_blur_mirror(value: f32, maximum: f32) -> f32 {
-    if (maximum <= 0.0) {
-        return 0.0;
-    }
-    let period = 2.0 * maximum;
-    let folded = abs(value) % period;
-    if (folded > maximum) {
-        return period - folded;
-    }
-    return folded;
-}
-
-// One frame texel in premultiplied coverage.
-fn zoom_blur_premultiplied(pixel: vec2<i32>) -> vec4<f32> {
-    let straight = load_clamped(pixel);
-    let coverage = clamp(straight.a, 0.0, 1.0);
-    return vec4<f32>(straight.rgb * coverage, coverage);
-}
-
-// Bilinear read of the premultiplied frame, returned in straight alpha.
-fn zoom_blur_bilinear(point: vec2<f32>) -> vec4<f32> {
-    let dims = frame_dims();
-    let last = vec2<f32>(f32(dims.x - 1), f32(dims.y - 1));
-    let clamped = clamp(point, vec2<f32>(0.0), last);
-    let base = floor(clamped);
-    let fraction = clamped - base;
-    let left = i32(base.x);
-    let top = i32(base.y);
-    let right = min(left + 1, dims.x - 1);
-    let bottom = min(top + 1, dims.y - 1);
-    let top_left = zoom_blur_premultiplied(vec2<i32>(left, top));
-    let top_right = zoom_blur_premultiplied(vec2<i32>(right, top));
-    let bottom_left = zoom_blur_premultiplied(vec2<i32>(left, bottom));
-    let bottom_right = zoom_blur_premultiplied(vec2<i32>(right, bottom));
-    let upper = top_left + (top_right - top_left) * fraction.x;
-    let lower = bottom_left + (bottom_right - bottom_left) * fraction.x;
-    let averaged = upper + (lower - upper) * fraction.y;
-    let coverage = clamp(averaged.a, 0.0, 1.0);
-    if (coverage <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(averaged.rgb / coverage, coverage);
-}
-
-// Bilinear tap in straight alpha, honouring the authored border rule.
-fn zoom_blur_sample(point: vec2<f32>) -> vec4<f32> {
-    let dims = frame_dims();
-    let last = vec2<f32>(f32(dims.x - 1), f32(dims.y - 1));
-    let border = uniforms.extra1.x;
-    if (border >= 2.5) {
-        let outside = point.x < -0.5 || point.x > last.x + 0.5
-            || point.y < -0.5 || point.y > last.y + 0.5;
-        if (outside) {
-            if (border < 3.5) {
-                return vec4<f32>(0.0);
-            }
-            return vec4<f32>(1.0);
-        }
-    }
-    var filtered = point;
-    if (border >= 1.5 && border < 2.5) {
-        filtered = vec2<f32>(
-            zoom_blur_mirror(point.x, last.x),
-            zoom_blur_mirror(point.y, last.y),
-        );
-    }
-    return zoom_blur_bilinear(clamp(filtered, vec2<f32>(0.0), last));
-}
-
-// `params` is `[smoothness, zoom, centre exclusion, 0]`, `extra` is
-// `[centre x, centre y, blur type tag, quality tag]`, `aces` is
-// `[red gain, green gain, blue gain, alpha gain]` and `extra1` is
-// `[border tag, alpha blur tag, 0, 0]`. The authored centre is a fraction of
-// the frame and shifts by half a pixel to address pixel centres.
-@fragment
-fn fs_zoom_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped(pixel);
-    let dims = uniforms.size.xy;
-    let centre = vec2<f32>(
-        uniforms.extra.x * dims.x - 0.5,
-        uniforms.extra.y * dims.y - 0.5,
-    );
-    let dx = f32(pixel.x) - centre.x;
-    let dy = f32(pixel.y) - centre.y;
-    let diagonal = sqrt(dims.x * dims.x + dims.y * dims.y);
-    let exclusion = uniforms.params.z * 0.5 * diagonal;
-    if (sqrt(dx * dx + dy * dy) <= exclusion) {
-        return source;
-    }
-    let linear = uniforms.extra.z >= 1.5;
-    let taps: i32 = select(24, 8, uniforms.extra.w >= 1.5);
-    var weight_sum = 0.0;
-    var blurred = vec4<f32>(0.0);
-    for (var index = 0; index < taps; index = index + 1) {
-        let t = f32(index) / f32(taps - 1);
-        let weight = select(1.0 - uniforms.params.x * t, 1.0, linear);
-        weight_sum = weight_sum + weight;
-        if (weight <= 0.0) {
-            continue;
-        }
-        let shape = select(t * t, t, linear);
-        let scale = 1.0 - uniforms.params.y * shape;
-        let sample = zoom_blur_sample(vec2<f32>(
-            centre.x + dx * scale,
-            centre.y + dy * scale,
-        ));
-        blurred = blurred + sample * weight;
-    }
-    var inverse_weight = 0.0;
-    if (weight_sum > 0.0) {
-        inverse_weight = 1.0 / weight_sum;
-    }
-    let average = blurred * inverse_weight;
-    return vec4<f32>(
-        source.rgb + (average.rgb - source.rgb) * uniforms.aces.rgb,
-        select(source.a, source.a + (average.a - source.a) * uniforms.aces.w, uniforms.extra1.y >= 0.5),
-    );
-}
-
-// Page turn (DST-18) lifts the sheet along the authored fold line: past the
-// cylinder the page has left the frame, the roll band shows the back of the
-// sheet bent around the radius, and the flat strip folded over the line shows
-// the back flat. Every back tap filters the premultiplied frame so transparent
-// neighbours cannot bleed colour into the paper.
-fn page_turn_premultiplied(pixel: vec2<i32>) -> vec4<f32> {
-    let straight = load_clamped(pixel);
-    let coverage = clamp(straight.a, 0.0, 1.0);
-    return vec4<f32>(straight.rgb * coverage, coverage);
-}
-
-// Bilinear read of the premultiplied frame, returned in straight alpha. The
-// fold geometry clamps to the frame, so no border rule is needed.
-fn page_turn_bilinear(point: vec2<f32>) -> vec4<f32> {
-    let dims = frame_dims();
-    let last = vec2<f32>(f32(dims.x - 1), f32(dims.y - 1));
-    let clamped = clamp(point, vec2<f32>(0.0), last);
-    let base = floor(clamped);
-    let fraction = clamped - base;
-    let left = i32(base.x);
-    let top = i32(base.y);
-    let right = min(left + 1, dims.x - 1);
-    let bottom = min(top + 1, dims.y - 1);
-    let top_left = page_turn_premultiplied(vec2<i32>(left, top));
-    let top_right = page_turn_premultiplied(vec2<i32>(right, top));
-    let bottom_left = page_turn_premultiplied(vec2<i32>(left, bottom));
-    let bottom_right = page_turn_premultiplied(vec2<i32>(right, bottom));
-    let upper = top_left + (top_right - top_left) * fraction.x;
-    let lower = bottom_left + (bottom_right - bottom_left) * fraction.x;
-    let averaged = upper + (lower - upper) * fraction.y;
-    let coverage = clamp(averaged.a, 0.0, 1.0);
-    if (coverage <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(averaged.rgb / coverage, coverage);
-}
-
-// `params` is `[fold point x, fold point y, normal x, normal y]` in pixel
-// index space, `extra` is `[fold radius, lifted span, light x, light y]`,
-// `aces` is `[paper r, paper g, paper b, back opacity]` and `extra1` is
-// `[render tag, light z, 0, 0]`. Render tag 1 keeps the back over the kept
-// front, 2 draws only the back and 3 only the kept front.
-@fragment
-fn fs_page_turn(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped(pixel);
-    let lifted = uniforms.extra.y;
-    if (lifted <= 0.0) {
-        // The fold line sits outside the frame: the sheet stays flat.
-        return source;
-    }
-    let point = uniforms.params.xy;
-    let normal = uniforms.params.zw;
-    let along = vec2<f32>(normal.y, -normal.x);
-    let radius = uniforms.extra.x;
-    let roll_span = 3.1415927 * radius;
-    let flat_span = max(lifted - roll_span, 0.0);
-    let light = normalize(vec3<f32>(
-        uniforms.extra.z,
-        uniforms.extra.w,
-        uniforms.extra1.y,
-    ));
-    let normal_light = normal.x * light.x + normal.y * light.y;
-    let relative = vec2<f32>(f32(pixel.x), f32(pixel.y)) - point;
-    // The CPU kernel sums two separately rounded products, so a pixel whose
-    // products cancel exactly sits at `u == 0` and stays on the front when
-    // there is no flat strip. A fused multiply-add would turn that exact zero
-    // into a rounding-sized positive offset and wrongly roll the fold line, so
-    // the cancellation is detected on the products themselves and pinned to
-    // zero before the partition tests.
-    let folded_x = relative.x * normal.x;
-    let folded_y = relative.y * normal.y;
-    let distance = select(folded_x + folded_y, 0.0, folded_x == -folded_y);
-    if (distance > radius) {
-        // Past the cylinder: the sheet has lifted off the frame.
-        return vec4<f32>(0.0);
-    }
-    var folded = false;
-    var back_dot = 0.0;
-    var source_distance = 0.0;
-    if (distance > 0.0) {
-        let ratio = clamp(distance / radius, 0.0, 1.0);
-        let angle = 3.1415927 - asin(ratio);
-        source_distance = min(radius * angle, lifted);
-        back_dot = sin(angle) * normal_light - cos(angle) * light.z;
-        folded = true;
-    } else if (flat_span > 0.0 && distance >= -flat_span) {
-        source_distance = min(roll_span - distance, lifted);
-        back_dot = light.z;
-        folded = true;
-    }
-    let render_tag = uniforms.extra1.x;
-    if (folded) {
-        if (render_tag > 2.5) {
-            // FrontPage: the folded back is not drawn.
-            return vec4<f32>(0.0);
-        }
-        let shade = 0.55 + 0.45 * max(0.0, back_dot);
-        let along_distance = dot(relative, along);
-        let tap = page_turn_bilinear(point + along * along_distance - normal * source_distance);
-        return vec4<f32>(uniforms.aces.rgb * shade, tap.a * uniforms.aces.w);
-    }
-    if (render_tag > 1.5 && render_tag < 2.5) {
-        // BackPage: the kept front is transparent.
-        return vec4<f32>(0.0);
-    }
-    return source;
-}
-
-// `params` is `[light x, light y, projection scale, softness radius]`, `extra`
-// is `[shadow rgb, opacity]` and `aces` is `[render tag, colour influence,
-// shadow only, 0]`. Render tag 1 is the regular shadow and 2 the glass edge.
-// The composite mirrors the CPU kernel: straight-alpha source-over written as
-// the premultiplied sum divided by the output alpha.
-@fragment
-fn fs_radial_shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped(pixel);
-    let sample = radial_shadow_sample(pixel);
-    let shadow_alpha = sample.a * uniforms.extra.w;
-    var shade = uniforms.extra.rgb;
-    if (uniforms.aces.x >= 1.5) {
-        shade = shade + (sample.rgb - shade) * uniforms.aces.y;
-    }
-    if (uniforms.aces.z >= 0.5) {
-        if (shadow_alpha > 0.0) {
-            return vec4<f32>(shade, shadow_alpha);
-        }
-        return vec4<f32>(0.0);
-    }
-    let source_alpha = clamp(source.a, 0.0, 1.0);
-    let clamped_shadow = clamp(shadow_alpha, 0.0, 1.0);
-    let out_alpha = source_alpha + clamped_shadow * (1.0 - source_alpha);
-    if (out_alpha <= 1.1920929e-7) {
-        return vec4<f32>(0.0);
-    }
-    let source_value = source.rgb * source_alpha;
-    let shade_value = shade * clamped_shadow * (1.0 - source_alpha);
-    return vec4<f32>((source_value + shade_value) / out_alpha, out_alpha);
-}
-
-@fragment
-fn fs_watercolor(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let channel = uniforms.params.x;
-    let radius = i32(round(uniforms.params.y));
-    let edge_scale = uniforms.params.z;
-    let mix = clamp(uniforms.params.w, 0.0, 1.0);
-    let centre = load_clamped(pixel);
-    let centre_guide = watercolor_guide(centre, channel);
-    var sum = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var offset_y = -radius; offset_y <= radius; offset_y = offset_y + 1) {
-        for (var offset_x = -radius; offset_x <= radius; offset_x = offset_x + 1) {
-            let sample = load_clamped(pixel + vec2<i32>(offset_x, offset_y));
-            let distance = f32(offset_x * offset_x + offset_y * offset_y);
-            let spatial = 1.0 / (1.0 + distance);
-            let scaled = (watercolor_guide(sample, channel) - centre_guide) / edge_scale;
-            let edge = 1.0 / (1.0 + scaled * scaled);
-            let weight = spatial * edge;
-            sum += premultiply(sample) * weight;
-            weight_sum += weight;
-        }
-    }
-    if (weight_sum <= 0.0) {
-        return centre;
-    }
-    let diffused = unpremultiply(sum / weight_sum);
-    return unpremultiply(
-        premultiply(centre) * (1.0 - mix) + premultiply(diffused) * mix
-    );
-}
-
-@fragment
-fn fs_deinterlace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let dims = frame_dims();
-    if (pixel.y % 2 == 0) {
-        return load_clamped(pixel);
-    }
-    let taps = i32(round(uniforms.params.y));
-    var accumulated = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var tap = 1; tap <= taps; tap = tap + 1) {
-        let distance = 2 * tap - 1;
-        let weight = 1.0 / f32(distance);
-        for (var direction = -1; direction <= 1; direction = direction + 2) {
-            let row = pixel.y + direction * distance;
-            if (row < 0 || row >= dims.y) {
-                continue;
-            }
-            accumulated += premultiply(load_clamped(vec2<i32>(pixel.x, row))) * weight;
-            weight_sum += weight;
-        }
-    }
-    if (weight_sum <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return unpremultiply(accumulated / weight_sum);
-}
-
-@fragment
-fn fs_basic_3d(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let centre = uniforms.size.xy * 0.5;
-    let inverse_focal_length = uniforms.params.w;
-    let pixel_centre = floor(position.xy) + vec2<f32>(0.5);
-    let destination = (pixel_centre - centre) * inverse_focal_length;
-    let homogeneous = vec3<f32>(destination, 1.0);
-    let reciprocal_depth = dot(uniforms.aces.xyz, homogeneous);
-    if (!(reciprocal_depth > 0.0 && reciprocal_depth < uniforms.aces.w)) {
-        return vec4<f32>(0.0);
-    }
-    let source_point = vec2<f32>(
-        dot(uniforms.params.xyz, homogeneous),
-        dot(uniforms.extra.xyz, homogeneous)
-    ) / reciprocal_depth;
-    let bounds = centre * inverse_focal_length + vec2<f32>(uniforms.extra1.w);
-    if (!all(abs(source_point) <= bounds)) {
-        return vec4<f32>(0.0);
-    }
-    let focal_length = max(uniforms.size.x, uniforms.size.y);
-    let texel = centre + source_point * focal_length - vec2<f32>(0.5);
-    let sample = unpremultiply(sample_bilinear_premultiplied(texel.x, texel.y));
-    let strength = uniforms.extra.w;
-    if (strength > 0.0 && sample.a > 0.0) {
-        let light_direction = normalize(vec3<f32>(0.35, -0.45, -1.0));
-        let view_direction = normalize(vec3<f32>(-destination, -1.0));
-        let face = uniforms.extra1.xyz;
-        let normal = select(face, -face, dot(face, view_direction) < 0.0);
-        let alignment = max(dot(normal, normalize(light_direction + view_direction)), 0.0);
-        let squared = alignment * alignment;
-        let fourth = squared * squared;
-        return vec4<f32>(sample.rgb + vec3<f32>(strength * (fourth * fourth)), sample.a);
-    }
-    return sample;
-}
-
-@fragment
-fn fs_camera_view(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let centre = uniforms.size.xy * 0.5;
-    let inverse_focal_reference = uniforms.params.z;
-    let min_depth = uniforms.params.w;
-    let centre_texel = centre - vec2<f32>(0.5);
-    let destination = floor(position.xy) - centre_texel;
-    let normalized = destination * inverse_focal_reference;
-    let depth = dot(uniforms.aces.xyz, vec3<f32>(normalized, 1.0));
-    if (uniforms.aces.z <= min_depth || depth <= min_depth) {
-        return uniforms.extra1;
-    }
-    let source_offset = vec2<f32>(
-        dot(uniforms.params.xy, destination),
-        dot(uniforms.extra.xy, destination)
-    ) / depth;
-    let bounds = centre + vec2<f32>(uniforms.extra.z);
-    if (!all(abs(source_offset) <= bounds)) {
-        return uniforms.extra1;
-    }
-    let texel = centre_texel + source_offset;
-    return unpremultiply(sample_bilinear_premultiplied(texel.x, texel.y));
-}
-
-@fragment
-fn fs_lens_flare(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let sample = load_clamped(vec2<i32>(position.xy));
-    let coverage = clamp(sample.a, 0.0, 1.0);
-    if (coverage <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    // Light is added in the premultiplied domain, so transparent pixels never
-    // glow and coverage is never invented; the texture carries straight alpha.
-    let emission = flare_emission(position.xy) * uniforms.params.z * (1.0 - uniforms.params.w);
-    return vec4<f32>(sample.rgb + emission / coverage, coverage);
-}
-@fragment
-fn fs_polar(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let size = uniforms.size.xy;
-    let centre = size * 0.5;
-    let position_f = vec2<f32>(f32(pixel.x), f32(pixel.y));
-    var source_position = vec2<f32>(0.0);
-    if (uniforms.params.x < 1.5) {
-        let angle = position_f.x / size.x * 6.283185307179586;
-        let radius = position_f.y;
-        source_position = centre + vec2<f32>(radius * cos(angle), radius * sin(angle));
-    } else {
-        let delta = position_f - centre;
-        let radius = length(delta);
-        var fraction = atan2(delta.y, delta.x) / 6.283185307179586;
-        if (fraction < 0.0) {
-            fraction = fraction + 1.0;
-        }
-        source_position = vec2<f32>(fraction * size.x, radius);
-    }
-    if (uniforms.params.y < 0.5) {
-        return unpremultiply(sample_nearest_premultiplied(source_position.x, source_position.y));
-    }
-    return unpremultiply(sample_bilinear_premultiplied(source_position.x, source_position.y));
-}
-@fragment
-fn fs_mirror(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let angle = radians(uniforms.params.z);
-    let normal = vec2<f32>(-sin(angle), cos(angle));
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let signed = dot(delta, normal);
-    if (signed >= 0.0) {
-        return load_clamped(pixel);
-    }
-    let sample_x = f32(pixel.x) - 2.0 * signed * normal.x;
-    let sample_y = f32(pixel.y) - 2.0 * signed * normal.y;
-    return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
-}
-@fragment
-fn fs_twirl(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z * f32(min(dims.x, dims.y));
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = length(delta);
-    if (radius <= 0.0 || distance >= radius) {
-        return load_clamped(pixel);
-    }
-    let normalized = distance / radius;
-    let falloff = 1.0 - normalized * normalized;
-    let rotation = radians(uniforms.params.w) * falloff * falloff;
-    let sine = sin(rotation);
-    let cosine = cos(rotation);
-    let sample_x = centre.x + delta.x * cosine + delta.y * sine;
-    let sample_y = centre.y - delta.x * sine + delta.y * cosine;
-    return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
-}
-@fragment
-fn fs_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let centre = premultiply(load_clamped(pixel));
-    let fragment = vec2<f32>(f32(pixel.x), f32(pixel.y)) - uniforms.params.xy;
-    let shifted = sample_bilinear_wrapped(fragment);
-    let blend = clamp(uniforms.params.z, 0.0, 1.0);
-    return unpremultiply(shifted * (1.0 - blend) + centre * blend);
-}
-@fragment
-fn fs_radial_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = uniforms.params.xy;
-    let mode = uniforms.params.w;
-    let amount = uniforms.extra.x;
-    let seed = u32(max(uniforms.extra.y, 0.0));
-    let taps = max(i32(uniforms.params.z), 1);
-    let weight = 1.0 / f32(taps);
-    let tap_step = 2.0 / f32(taps);
-    // Half of the authored sweep, in the same units as the CPU kernel:
-    // 0.36 degrees per amount unit for spin, ln(1 + 0.002 * amount) for zoom.
-    let half_span = amount * 0.003141592653589793;
-    let log_span = log(1.0 + amount * 0.002) * 0.5;
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let jitter = radial_hash_jitter(seed, u32(pixel.x), u32(pixel.y));
-    var sum = vec4<f32>(0.0);
-    for (var tap = 0; tap < taps; tap = tap + 1) {
-        let base = (f32(tap) + 0.5) * tap_step - 1.0;
-        let along = clamp(base + jitter * tap_step, -1.0, 1.0);
-        var sample_at = vec2<f32>(0.0);
-        if (mode < 1.5) {
-            let angle = along * half_span;
-            let c = cos(angle);
-            let s = sin(angle);
-            sample_at = centre + vec2<f32>(delta.x * c - delta.y * s, delta.x * s + delta.y * c);
-        } else {
-            let scale = exp(along * log_span);
-            sample_at = centre + delta * scale;
-        }
-        sum = sum + sample_bilinear_premultiplied(sample_at.x, sample_at.y);
-    }
-    return unpremultiply(sum * weight);
-}
-
-// The blend helpers below mirror the compositor's WGSL helpers in
-// `crates/mondrian-renderer/src/gpu_compositor.rs` and the CPU
-// `blend_mode_rgb` they were written against; they must stay in sync.
-fn blend_lum(color: vec3<f32>) -> f32 {
-    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
-    let luminance = blend_lum(color);
-    let minimum = min(color.r, min(color.g, color.b));
-    let maximum = max(color.r, max(color.g, color.b));
-    if (minimum < 0.0) {
-        let span = luminance - minimum;
-        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
-    }
-    if (maximum > 1.0) {
-        let span = maximum - luminance;
-        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
-    }
-    return color;
-}
-
-fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
-    if (color.r == color.g && color.g == color.b) {
-        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
-    }
-    return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
-}
-
-fn blend_sat(color: vec3<f32>) -> f32 {
-    return max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-}
-
-fn set_blend_sat(color: vec3<f32>, target_sat: f32) -> vec3<f32> {
-    var result = vec3<f32>(0.0);
-    let minimum = min(color.r, min(color.g, color.b));
-    let maximum = max(color.r, max(color.g, color.b));
-    if (maximum <= minimum) {
-        return result;
-    }
-    let scale = target_sat / (maximum - minimum);
-    if (color.r <= color.g && color.r <= color.b) {
-        if (color.g <= color.b) {
-            result = vec3<f32>(0.0, (color.g - minimum) * scale, target_sat);
-        } else {
-            result = vec3<f32>(0.0, target_sat, (color.b - minimum) * scale);
-        }
-    } else if (color.g <= color.r && color.g <= color.b) {
-        if (color.r <= color.b) {
-            result = vec3<f32>((color.r - minimum) * scale, 0.0, target_sat);
-        } else {
-            result = vec3<f32>(target_sat, 0.0, (color.b - minimum) * scale);
-        }
-    } else if (color.r <= color.g) {
-        result = vec3<f32>((color.r - minimum) * scale, target_sat, 0.0);
-    } else {
-        result = vec3<f32>(target_sat, (color.g - minimum) * scale, 0.0);
-    }
-    return result;
-}
-
-fn blend_channel(mode: u32, base: f32, blend: f32) -> f32 {
-    if (mode == 2u) { return base * blend; }
-    if (mode == 3u) { return 1.0 - (1.0 - base) * (1.0 - blend); }
-    if (mode == 4u) {
-        return select(1.0 - 2.0 * (1.0 - base) * (1.0 - blend), 2.0 * base * blend, base <= 0.5);
-    }
-    if (mode == 5u) { return min(base, blend); }
-    if (mode == 6u) { return max(base, blend); }
-    if (mode == 7u) {
-        if (blend >= 0.999) { return 1.0; }
-        return clamp(base / (1.0 - blend), 0.0, 1.0);
-    }
-    if (mode == 8u) {
-        if (blend <= 0.001) { return 0.0; }
-        return clamp(1.0 - (1.0 - base) / blend, 0.0, 1.0);
-    }
-    if (mode == 9u) {
-        return select(1.0 - 2.0 * (1.0 - base) * (1.0 - blend), 2.0 * base * blend, blend <= 0.5);
-    }
-    if (mode == 10u) {
-        if (blend <= 0.5) { return base - (1.0 - 2.0 * blend) * base * (1.0 - base); }
-        var curved = ((16.0 * base - 12.0) * base + 4.0) * base;
-        if (base > 0.25) { curved = sqrt(base); }
-        return base + (2.0 * blend - 1.0) * (curved - base);
-    }
-    if (mode == 11u) { return abs(base - blend); }
-    if (mode == 12u) { return base + blend - 2.0 * base * blend; }
-    if (mode == 13u) { return clamp(base - blend, 0.0, 1.0); }
-    if (mode == 16u) { return clamp(base + blend - 1.0, 0.0, 1.0); }
-    if (mode == 17u) { return clamp(base + blend, 0.0, 1.0); }
-    if (mode == 18u) {
-        if (blend <= 0.5) {
-            if (blend <= 0.001) { return 0.0; }
-            return clamp(1.0 - (1.0 - base) / (2.0 * blend), 0.0, 1.0);
-        }
-        if (blend >= 0.999) { return 1.0; }
-        return clamp(base / (2.0 * (1.0 - blend)), 0.0, 1.0);
-    }
-    if (mode == 19u) { return clamp(base + 2.0 * blend - 1.0, 0.0, 1.0); }
-    if (mode == 20u) { return select(max(base, 2.0 * (blend - 0.5)), min(base, 2.0 * blend), blend <= 0.5); }
-    if (mode == 21u) { return select(1.0, 0.0, base + blend < 1.0); }
-    if (mode == 22u) {
-        if (blend <= 0.001) { return 1.0; }
-        return clamp(base / blend, 0.0, 1.0);
-    }
-    return blend;
-}
-
-fn blend_rgb(mode: u32, base: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
-    if (mode == 14u) { return select(base, blend, blend_lum(blend) < blend_lum(base)); }
-    if (mode == 15u) { return select(base, blend, blend_lum(blend) > blend_lum(base)); }
-    if (mode == 23u) { return set_blend_lum(set_blend_sat(blend, blend_sat(base)), blend_lum(base)); }
-    if (mode == 24u) { return set_blend_lum(set_blend_sat(base, blend_sat(blend)), blend_lum(base)); }
-    if (mode == 25u) { return set_blend_lum(blend, blend_lum(base)); }
-    if (mode == 26u) { return set_blend_lum(base, blend_lum(blend)); }
-    return vec3<f32>(
-        blend_channel(mode, base.r, blend.r),
-        blend_channel(mode, base.g, blend.g),
-        blend_channel(mode, base.b, blend.b),
-    );
-}
-
-// The magnify lens mirrors `apply_magnify_f32_controlled`: the inverse map is a
-// contraction by the magnification, the feather ramps inward from the rim, and
-// the supersampled footprint is averaged in premultiplied space before one
-// un-premultiply and the same blend composite the CPU path performs.
-@fragment
-fn fs_magnify(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let base = load_clamped(pixel);
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z;
-    let magnification = uniforms.params.w;
-    let feather = uniforms.extra.x;
-    let opacity = uniforms.extra.y;
-    let square = uniforms.extra.z > 0.5;
-    let authored_density = u32(round(uniforms.extra.w));
-    let density = clamp(authored_density, 1u, 4u);
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = select(
-        sqrt(delta.x * delta.x + delta.y * delta.y),
-        max(abs(delta.x), abs(delta.y)),
-        square,
-    );
-    var weight = 0.0;
-    if (feather <= 0.0) {
-        if (distance < radius) {
-            weight = 1.0;
-        }
-    } else {
-        let t = clamp((radius - distance) / feather, 0.0, 1.0);
-        weight = t * t * (3.0 - 2.0 * t);
-    }
-    let blend_opacity = clamp(opacity * weight, 0.0, 1.0);
-    if (weight <= 0.0 || radius <= 0.0 || magnification <= 0.0 || blend_opacity <= 0.0) {
-        return base;
-    }
-    let inverse_magnification = 1.0 / magnification;
-    var accumulated = vec4<f32>(0.0);
-    let taps = f32(density * density);
-    for (var index_x = 0u; index_x < density; index_x = index_x + 1u) {
-        for (var index_y = 0u; index_y < density; index_y = index_y + 1u) {
-            let offset_x = (f32(index_x) + 0.5) / f32(density) - 0.5;
-            let offset_y = (f32(index_y) + 0.5) / f32(density) - 0.5;
-            let tap_x = centre.x + (delta.x + offset_x) * inverse_magnification;
-            let tap_y = centre.y + (delta.y + offset_y) * inverse_magnification;
-            accumulated = accumulated + sample_bilinear_premultiplied(tap_x, tap_y);
-        }
-    }
-    let magnified = unpremultiply(accumulated / taps);
-    let base_alpha = clamp(base.a, 0.0, 1.0);
-    let magnified_alpha = clamp(magnified.a * blend_opacity, 0.0, 1.0);
-    if (magnified_alpha <= 0.0) {
-        return base;
-    }
-    if (base_alpha <= 0.0) {
-        return vec4<f32>(magnified.rgb, magnified_alpha);
-    }
-    let mode = u32(round(uniforms.aces.x));
-    let blended = blend_rgb(mode, base.rgb, magnified.rgb);
-    let out_alpha = magnified_alpha + base_alpha * (1.0 - magnified_alpha);
-    if (out_alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let out_rgb =
-        (blended * magnified_alpha + base.rgb * base_alpha * (1.0 - magnified_alpha)) / out_alpha;
-    return vec4<f32>(out_rgb, out_alpha);
-}
-"#;
+const SPATIAL_EFFECT_SHADER: &str = include_str!("spatial_pass_gpu/effect.wgsl");
 
 fn blanking_fill_shader_source() -> String {
     let weights = mondrian_effects::BLANKING_FILL_BLUR_WEIGHTS
@@ -12411,202 +5982,7 @@ fn blanking_fill_shader_source() -> String {
     format!("const BLUR_WEIGHTS = array<f32, 9>({weights});\n{BLANKING_FILL_SHADER}",)
 }
 
-const BLANKING_FILL_SHADER: &str = r#"
-struct Uniforms {
-    raster: vec4<f32>,
-    source_rect: vec4<f32>,
-    foreground_rect: vec4<f32>,
-    source_texels: vec4<f32>,
-    geometry: vec4<f32>,
-    fade: vec4<f32>,
-    shadow: vec4<f32>,
-    shadow_geometry: vec4<f32>,
-    stretch: vec4<f32>,
-};
-
-@group(0) @binding(0) var original: texture_2d<f32>;
-@group(0) @binding(1) var horizontal: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> uniforms: Uniforms;
-
-@vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
-    let positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0)
-    );
-    return vec4<f32>(positions[index], 0.0, 1.0);
-}
-
-fn associated_sample(plane: texture_2d<f32>, texel: vec2<i32>, straight: bool) -> vec4<f32> {
-    let sample = textureLoad(plane, texel, 0);
-    if (straight) {
-        let alpha = clamp(sample.a, 0.0, 1.0);
-        return vec4<f32>(sample.rgb * alpha, alpha);
-    }
-    return sample;
-}
-
-fn sample_bilinear(plane: texture_2d<f32>, texel: vec2<f32>, straight: bool) -> vec4<f32> {
-    let limit = vec2<i32>(textureDimensions(plane)) - vec2<i32>(1);
-    let position = clamp(texel, vec2<f32>(0.0), vec2<f32>(limit));
-    let lower = floor(position);
-    let fraction = position - lower;
-    let base = vec2<i32>(lower);
-    let next = min(base + vec2<i32>(1), limit);
-    let a = associated_sample(plane, base, straight);
-    let b = associated_sample(plane, vec2<i32>(next.x, base.y), straight);
-    let c = associated_sample(plane, vec2<i32>(base.x, next.y), straight);
-    let d = associated_sample(plane, next, straight);
-    let top = a + (b - a) * fraction.x;
-    let bottom = c + (d - c) * fraction.x;
-    return top + (bottom - top) * fraction.y;
-}
-
-fn unassociate(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(sample.rgb / alpha, alpha);
-}
-
-fn sample_source(position: vec2<f32>) -> vec4<f32> {
-    let texel = clamp(position - vec2<f32>(0.5), uniforms.source_texels.xy, uniforms.source_texels.zw);
-    return sample_bilinear(original, texel, true);
-}
-
-fn rect_contains(rect: vec4<f32>, position: vec2<f32>) -> bool {
-    return all(position >= rect.xy) && all(position <= rect.zw);
-}
-
-fn centre(rect: vec4<f32>) -> vec2<f32> {
-    return (rect.xy + rect.zw) * 0.5;
-}
-
-fn foreground_position(position: vec2<f32>) -> vec2<f32> {
-    let source_centre = centre(uniforms.source_rect);
-    let foreground_centre = centre(uniforms.foreground_rect);
-    if (uniforms.raster.z == 1.0 && all(source_centre == foreground_centre)) {
-        return position;
-    }
-    return source_centre + (position - foreground_centre) * uniforms.raster.z;
-}
-
-fn background_position(position: vec2<f32>) -> vec2<f32> {
-    if (uniforms.geometry.w == 5.0) {
-        let rect = uniforms.foreground_rect;
-        let size = rect.zw - rect.xy;
-        let cycle = (position - rect.xy) / size;
-        let wrapped = cycle - floor(cycle * 0.5) * 2.0;
-        let folded = 1.0 - abs(wrapped - 1.0);
-        return foreground_position(rect.xy + size * folded);
-    }
-    return centre(uniforms.source_rect)
-        + (position - uniforms.raster.xy * 0.5) * uniforms.geometry.xy * uniforms.raster.z;
-}
-
-fn warp_position(position: vec2<f32>) -> vec2<f32> {
-    let rect = uniforms.foreground_rect;
-    let inner_min = rect.xy + uniforms.stretch.xy;
-    let inner_max = rect.zw - uniforms.stretch.zw;
-    let low = rect.xy + position / max(inner_min, vec2<f32>(1.0e-8)) * (inner_min - rect.xy);
-    let high = rect.zw - (uniforms.raster.xy - position)
-        / max(uniforms.raster.xy - inner_max, vec2<f32>(1.0e-8)) * (rect.zw - inner_max);
-    let warped = select(position, low, position < inner_min);
-    return foreground_position(select(warped, high, position > inner_max));
-}
-
-fn cubic(value: f32) -> f32 {
-    return value * value * (3.0 - 2.0 * value);
-}
-
-fn foreground_weight(position: vec2<f32>) -> f32 {
-    let rect = uniforms.foreground_rect;
-    if (!rect_contains(rect, position)) {
-        return 0.0;
-    }
-    let feather = uniforms.geometry.z;
-    if (feather == 0.0) {
-        return 1.0;
-    }
-    let inside = min(position - rect.xy, rect.zw - position);
-    return cubic(clamp(min(inside.x, inside.y) / feather, 0.0, 1.0));
-}
-
-fn composite_background(background: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
-    let fade = uniforms.fade;
-    let faded = background * (1.0 - fade.a) + vec4<f32>(fade.rgb, 1.0) * fade.a;
-    let shadow = uniforms.shadow;
-    if (shadow.a == 0.0) {
-        return faded;
-    }
-    let rect = uniforms.foreground_rect;
-    let half_size = (rect.zw - rect.xy) * 0.5;
-    let delta = abs(position - (centre(rect) + uniforms.shadow_geometry.xy)) - half_size;
-    let distance = length(max(delta, vec2<f32>(0.0))) + min(max(delta.x, delta.y), 0.0);
-    let softness = uniforms.shadow_geometry.z;
-    var coverage = select(0.0, 1.0, distance <= 0.0);
-    if (softness > 0.0) {
-        coverage = 1.0 - cubic(clamp(distance / softness, 0.0, 1.0));
-    }
-    let alpha = coverage * shadow.a;
-    return vec4<f32>(shadow.rgb, 1.0) * alpha + faded * (1.0 - alpha);
-}
-
-@fragment
-fn fs_horizontal(@builtin(position) fragment: vec4<f32>) -> @location(0) vec4<f32> {
-    let position = floor(fragment.xy) + vec2<f32>(0.5);
-    let step_size = uniforms.raster.w;
-    if (step_size == 0.0) {
-        return sample_source(background_position(position));
-    }
-    var background = vec4<f32>(0.0);
-    for (var index = 0u; index < 9u; index += 1u) {
-        let offset = (f32(index) - 4.0) * step_size;
-        let x = clamp(position.x + offset, 0.5, uniforms.raster.x - 0.5);
-        background += sample_source(background_position(vec2<f32>(x, position.y))) * BLUR_WEIGHTS[index];
-    }
-    return background;
-}
-
-@fragment
-fn fs_vertical(@builtin(position) fragment: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = floor(fragment.xy);
-    let position = texel + vec2<f32>(0.5);
-    let foreground = foreground_position(position);
-    let weight = foreground_weight(position);
-    if (weight == 1.0) {
-        if (all(foreground == position) && rect_contains(uniforms.source_texels, texel)) {
-            return textureLoad(original, vec2<i32>(texel), 0);
-        }
-        return unassociate(sample_source(foreground));
-    }
-    let step_size = uniforms.raster.w;
-    var background = vec4<f32>(0.0);
-    if (step_size == 0.0) {
-        background = textureLoad(horizontal, vec2<i32>(texel), 0);
-    } else {
-        for (var index = 0u; index < 9u; index += 1u) {
-            let offset = (f32(index) - 4.0) * step_size;
-            let sample = sample_bilinear(horizontal, texel + vec2<f32>(0.0, offset), false);
-            background += sample * BLUR_WEIGHTS[index];
-        }
-    }
-    let faded = composite_background(background, position);
-    return unassociate(faded * (1.0 - weight) + sample_source(foreground) * weight);
-}
-
-@fragment
-fn fs_warp(@builtin(position) fragment: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = floor(fragment.xy);
-    let position = texel + vec2<f32>(0.5);
-    let warped = warp_position(position);
-    if (all(warped == position) && rect_contains(uniforms.source_texels, texel)) {
-        return textureLoad(original, vec2<i32>(texel), 0);
-    }
-    return unassociate(sample_source(warped));
-}
-"#;
+const BLANKING_FILL_SHADER: &str = include_str!("spatial_pass_gpu/blanking_fill.wgsl");
 
 fn spatial_composite_shader_source() -> String {
     let taps = mondrian_effects::BILINEAR_TAPS
@@ -12644,851 +6020,7 @@ fn spatial_composite_shader_source() -> String {
 /// The blur passes leave the auxiliary texture premultiplied, so `fs_deband`
 /// premultiplies the original before the merge and unpremultiplies once at the
 /// end.
-const SPATIAL_COMPOSITE_SHADER: &str = r#"
-struct Uniforms {
-    size: vec4<f32>,
-    params: vec4<f32>,
-    extra: vec4<f32>,
-    aces: vec4<f32>,
-    extra1: vec4<f32>,
-};
-
-@group(0) @binding(0) var original_texture: texture_2d<f32>;
-@group(0) @binding(1) var auxiliary_texture: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> uniforms: Uniforms;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    var positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>(-1.0,  1.0),
-        vec2<f32>( 1.0,  1.0),
-    );
-    var out: VsOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-fn frame_dims() -> vec2<i32> {
-    return vec2<i32>(uniforms.size.xy);
-}
-
-fn periodic_texel(p: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
-    return (p % dims + dims) % dims;
-}
-
-fn auxiliary_texel(
-    p: vec2<i32>, dims: vec2<i32>, transparent: bool, associated: bool, wrap: bool,
-) -> vec4<f32> {
-    if (wrap) {
-        let pixel = textureLoad(auxiliary_texture, periodic_texel(p, dims), 0);
-        return premultiply(pixel);
-    }
-    if (transparent && (any(p < vec2<i32>(0)) || any(p >= dims))) {
-        return vec4<f32>(0.0);
-    }
-    let pixel = textureLoad(auxiliary_texture, clamp(p, vec2<i32>(0), dims - vec2<i32>(1)), 0);
-    if (associated) { return premultiply(pixel); }
-    return pixel;
-}
-
-fn auxiliary_weights(weight: vec2<f32>) -> vec4<f32> {
-    return vec4<f32>(
-        (1.0 - weight.x) * (1.0 - weight.y),
-        weight.x * (1.0 - weight.y),
-        (1.0 - weight.x) * weight.y,
-        weight.x * weight.y,
-    );
-}
-
-fn sample_auxiliary(primary_uv: vec2<f32>, associated: bool, wrap: bool) -> vec4<f32> {
-    let dims = vec2<i32>(textureDimensions(auxiliary_texture));
-    let extent = vec2<f32>(dims);
-    let transparent = uniforms.size.z != 0.0;
-    var uv = primary_uv;
-    if (uniforms.size.w != 0.0) {
-        uv = vec2<f32>(
-            uniforms.aces.x * uv.x + uniforms.aces.y * uv.y + uniforms.aces.z,
-            uniforms.extra1.x * uv.x + uniforms.extra1.y * uv.y + uniforms.extra1.z,
-        );
-    }
-    if (any(uv != uv) || any(abs(uv) > vec2<f32>(bitcast<f32>(AUX_FINITE_MAX_BITS)))) {
-        return vec4<f32>(0.0);
-    }
-    if (wrap) {
-        uv = fract(uv);
-    } else if (transparent) {
-        let border = vec2<f32>(AUX_PIXEL_CENTRE) / extent;
-        if (any(uv < -border) || any(uv > vec2<f32>(1.0) + border)) {
-            return vec4<f32>(0.0);
-        }
-    } else {
-        uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    }
-    let texel = uv * extent;
-    if (uniforms.params.w == 0.0) {
-        return auxiliary_texel(vec2<i32>(floor(texel)), dims, transparent, associated, wrap);
-    }
-    let position = texel - vec2<f32>(AUX_PIXEL_CENTRE);
-    let origin = floor(position);
-    let weights = auxiliary_weights(position - origin);
-    var result = vec4<f32>(0.0);
-    for (var tap = 0u; tap < 4u; tap += 1u) {
-        if (weights[tap] != 0.0) {
-            result += weights[tap] * auxiliary_texel(
-                vec2<i32>(origin) + AUX_BILINEAR_TAPS[tap], dims, transparent, associated, wrap,
-            );
-        }
-    }
-    return result;
-}
-
-fn fill_matte_axis(inset: f32, feather: f32) -> f32 {
-    if (feather <= 0.0) {
-        return 1.0;
-    }
-    return clamp(inset / feather, 0.0, 1.0);
-}
-
-@fragment
-fn fs_fill_matte(input: VsOut) -> @location(0) vec4<f32> {
-    let index = floor(input.position.xy);
-    let centre = index + vec2<f32>(AUX_PIXEL_CENTRE);
-    let extent = uniforms.size.xy;
-    let inset = min(centre, extent - centre);
-    let mask = clamp(sample_auxiliary(centre / extent, false, false).a, 0.0, 1.0);
-    var coverage = mask * (fill_matte_axis(inset.x, uniforms.params.x)
-        * fill_matte_axis(inset.y, uniforms.params.y));
-    if (uniforms.params.z != 0.0) {
-        coverage = 1.0 - coverage;
-    }
-    let fill_alpha = clamp(coverage * uniforms.extra.w, 0.0, 1.0);
-    let base = textureLoad(original_texture, vec2<i32>(index), 0);
-    if (fill_alpha <= 0.0) {
-        return base;
-    }
-    let base_alpha = clamp(base.a, 0.0, 1.0);
-    if (base_alpha <= 0.0) {
-        return vec4<f32>(uniforms.extra.xyz, fill_alpha);
-    }
-    let keep = 1.0 - fill_alpha;
-    let alpha = fill_alpha + base_alpha * keep;
-    let color = (uniforms.extra.xyz * fill_alpha + base.rgb * base_alpha * keep) / alpha;
-    return vec4<f32>(color, alpha);
-}
-
-@fragment
-fn fs_channel_combiner_layer(input: VsOut) -> @location(0) vec4<f32> {
-    let index = floor(input.position.xy);
-    let centre = index + vec2<f32>(AUX_PIXEL_CENTRE);
-    let primary = textureLoad(original_texture, vec2<i32>(index), 0);
-    let combined = channel_combiner_apply(
-        primary, sample_auxiliary(centre / uniforms.size.xy, false, false),
-        u32(uniforms.params.x), u32(uniforms.params.y), uniforms.extra,
-    );
-    return vec4<f32>(combined.rgb, clamp(combined.a, 0.0, 1.0));
-}
-
-fn set_matte_channel(pixel: vec4<f32>, channel: u32) -> f32 {
-    if (channel < 4u) { return pixel[channel]; }
-    if (channel == 4u) { return dot(pixel.rgb, vec3<f32>(0.299, 0.587, 0.114)); }
-    if (channel >= 9u) { return 0.0; }
-    if (channel == 8u) { return 1.0; }
-    let high = max(max(pixel.r, pixel.g), pixel.b);
-    let low = min(min(pixel.r, pixel.g), pixel.b);
-    let chroma = high - low;
-    let sum = high + low;
-    if (channel == 5u) {
-        if (chroma <= 0.0) { return 0.0; }
-        if (chroma > bitcast<f32>(AUX_FINITE_MAX_BITS)) {
-            let scale = max(abs(high), abs(low));
-            return invert_hue_of(pixel.rgb / scale, high / scale, high / scale - low / scale);
-        }
-        return invert_hue_of(pixel.rgb, high, chroma);
-    }
-    if (channel == 6u) { return sum * 0.5; }
-    if (sum <= 0.0 || sum >= 2.0) { return 0.0; }
-    return chroma * (1.0 - abs(1.0 - sum));
-}
-
-@fragment
-fn fs_set_matte(input: VsOut) -> @location(0) vec4<f32> {
-    let index = vec2<i32>(floor(input.position.xy));
-    let output_matte = uniforms.extra.w != 0.0;
-    var primary = vec4<f32>(0.0);
-    if (!output_matte) {
-        primary = textureLoad(original_texture, index, 0);
-    }
-    let associated = uniforms.extra.y != 0.0;
-    var matte: vec4<f32>;
-    if (uniforms.extra.z != 0.0) {
-        matte = primary;
-        if (associated) { matte = premultiply(matte); }
-    } else if (uniforms.extra.x != 0.0) {
-        let centre = vec2<f32>(index) + vec2<f32>(AUX_PIXEL_CENTRE);
-        matte = sample_auxiliary(centre / uniforms.size.xy, true, false);
-        if (!associated) { matte = unpremultiply(matte); }
-    } else {
-        let dims = vec2<i32>(textureDimensions(auxiliary_texture));
-        let offset = vec2<i32>(ceil(vec2<f32>(frame_dims() - dims) * 0.5));
-        matte = auxiliary_texel(index - offset, dims, true, associated, false);
-    }
-    var coverage = clamp(set_matte_channel(matte, u32(uniforms.params.x)), 0.0, 1.0);
-    if (uniforms.params.y != 0.0) { coverage = 1.0 - coverage; }
-    if (output_matte) { return vec4<f32>(0.0, 0.0, 0.0, coverage); }
-    if (uniforms.params.z != 0.0) { coverage *= clamp(primary.a, 0.0, 1.0); }
-    return vec4<f32>(primary.rgb, coverage);
-}
-
-// The auxiliary texture is read through its own binding, so the clamped load
-// has to take the texture as an argument instead of closing over `src`.
-fn load_clamped_from(texture: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
-    let limit = frame_dims() - vec2<i32>(1);
-    return textureLoad(texture, clamp(p, vec2<i32>(0), limit), 0);
-}
-
-fn premultiply(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    return vec4<f32>(sample.rgb * alpha, alpha);
-}
-
-fn unpremultiply(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(sample.rgb / alpha, alpha);
-}
-
-// Blend two instants of the same value. The CPU reference is
-// `mix_straight_rgba`: the weight and both coverages are clamped, colour
-// moves through premultiplied coverage, and only an exactly-zero result
-// canonicalizes the hidden RGB.
-@fragment
-fn fs_temporal_blend(input: VsOut) -> @location(0) vec4<f32> {
-    let index = vec2<i32>(floor(input.position.xy));
-    let left = textureLoad(original_texture, index, 0);
-    let right = textureLoad(auxiliary_texture, index, 0);
-    let weight = clamp(uniforms.params.x, 0.0, 1.0);
-    let left_alpha = clamp(left.a, 0.0, 1.0);
-    let right_alpha = clamp(right.a, 0.0, 1.0);
-    let alpha = left_alpha * (1.0 - weight) + right_alpha * weight;
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let colour = (left.rgb * left_alpha * (1.0 - weight)
-        + right.rgb * right_alpha * weight) / alpha;
-    return vec4<f32>(colour, alpha);
-}
-
-// The CPU hash is wrapping `u32` arithmetic, so the shader mirrors it bit for
-// bit: same salts, same shifts, same multipliers.
-fn deband_hash(x: u32, y: u32, salt: u32) -> u32 {
-    var hash = (x * 0x9E3779B9u) ^ (y * 0x85EBCA6Bu) ^ salt;
-    hash = hash ^ (hash >> 16u);
-    hash = hash * 0x7FEB352Du;
-    hash = hash ^ (hash >> 15u);
-    hash = hash * 0x846CA68Bu;
-    return hash ^ (hash >> 16u);
-}
-
-fn deband_unit_noise(x: u32, y: u32, salt: u32) -> f32 {
-    return f32(deband_hash(x, y, salt) >> 8u) / 16777216.0;
-}
-
-fn deband_luma(colour: vec3<f32>) -> f32 {
-    return dot(colour, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-@fragment
-fn fs_deband(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let original = premultiply(load_clamped_from(original_texture, pixel));
-    let blurred = load_clamped_from(auxiliary_texture, pixel);
-    let threshold = uniforms.params.x;
-    let amplitude = uniforms.params.z;
-    let difference = abs(deband_luma(original.rgb) - deband_luma(blurred.rgb));
-    var weight = 1.0;
-    if (threshold > 0.0) {
-        weight = clamp(1.0 - difference / threshold, 0.0, 1.0);
-    }
-    var mixed = mix(original, blurred, weight);
-    // Coverage is never a colour: the merge keeps the original alpha, so a
-    // transparent pixel cannot pick up the blurred coverage.
-    mixed = vec4<f32>(mixed.rgb, original.a);
-    if (weight > 0.0 && mixed.a > 0.0) {
-        let dither = amplitude
-            * (deband_unit_noise(u32(pixel.x), u32(pixel.y), 0x9E3779B9u)
-                - deband_unit_noise(u32(pixel.x), u32(pixel.y), 0x85EBCA6Bu));
-        mixed = vec4<f32>(mixed.rgb + vec3<f32>(dither), mixed.a);
-    }
-    return unpremultiply(mixed);
-}
-
-@fragment
-fn fs_unsharp_mask(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let original = load_clamped_from(original_texture, pixel);
-    let gain = uniforms.params.x;
-    if (gain == 0.0 || original.a <= 0.0) {
-        return original;
-    }
-    let blurred = unpremultiply(load_clamped_from(auxiliary_texture, pixel));
-    let difference = original.rgb - blurred.rgb;
-    let sharpened = original.rgb + difference * gain;
-    let rgb = select(original.rgb, sharpened, abs(difference) > vec3<f32>(uniforms.params.y));
-    return vec4<f32>(rgb, original.a);
-}
-
-// Cartoon luma ignores hidden colour on fully transparent samples, exactly
-// like the CPU `luma` helper.
-fn cartoon_luma(sample: vec4<f32>) -> f32 {
-    if (clamp(sample.a, 0.0, 1.0) <= 0.0) {
-        return 0.0;
-    }
-    return dot(sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-// The cartoon combine pass. Binding 0 is the original frame and binding 1 the
-// vertical tent plane. `params` is `[radius, steps, smoothness, detail
-// threshold]`, `extra` is `[edge threshold, edge reach, edge softness, edge
-// opacity]` and `aces` is `[render tag, edge gain, edge black level, edge
-// contrast]`.
-@fragment
-fn fs_cartoon(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped_from(original_texture, pixel);
-    let alpha = clamp(source.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let base = load_clamped_from(auxiliary_texture, pixel);
-    let steps = uniforms.params.y;
-    let smoothness = uniforms.params.z;
-    let detail_threshold = uniforms.params.w;
-    // Detail is the luma distance between the original frame and the blurred
-    // plane; `keep` pulls the unquantised original back where it is high.
-    let detail = abs(cartoon_luma(source) - cartoon_luma(base));
-    let keep = smoothstep(detail_threshold, detail_threshold + 0.001, detail);
-    let clamped_base = clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    let snapped = clamp(
-        floor(clamped_base * steps + vec3<f32>(0.5)) / steps,
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-    let quantised = base.rgb + (snapped - base.rgb) * smoothness;
-    let fill = quantised + (source.rgb - quantised) * keep;
-
-    let render_tag = i32(round(uniforms.aces.x));
-    var result = fill;
-    if (render_tag == 2) {
-        result = source.rgb;
-    }
-    if (render_tag >= 2) {
-        // A cross gradient on the blurred plane, sampled `extra.y` pixels away
-        // and clamped to the frame edge.
-        let reach = i32(round(uniforms.extra.y));
-        let left = cartoon_luma(load_clamped_from(auxiliary_texture, pixel + vec2<i32>(-reach, 0)));
-        let right = cartoon_luma(load_clamped_from(auxiliary_texture, pixel + vec2<i32>(reach, 0)));
-        let above = cartoon_luma(load_clamped_from(auxiliary_texture, pixel + vec2<i32>(0, -reach)));
-        let below = cartoon_luma(load_clamped_from(auxiliary_texture, pixel + vec2<i32>(0, reach)));
-        let gradient = abs(right - left) + abs(below - above);
-        let enhance = max(1.0 + uniforms.aces.y, 0.0);
-        let low = uniforms.extra.x * (1.0 - uniforms.extra.z);
-        let high = uniforms.extra.x * (1.0 + uniforms.extra.z) + 0.0001;
-        let mask = smoothstep(low, high, gradient * enhance);
-        let darken = clamp(
-            clamp(mask * uniforms.aces.w, 0.0, 1.0) * uniforms.extra.w + uniforms.aces.z,
-            0.0,
-            1.0,
-        );
-        result = result * (1.0 - darken);
-    }
-    return vec4<f32>(result, alpha);
-}
-
-// The film look combine pass. Binding 0 is the original frame, binding 1 the
-// vertical bloom plane whose `.w` is the accumulated highlight energy and
-// `.rgb` the energy-weighted colour. `params` is `[strength, contrast, fade,
-// saturation]`, `extra` is `[glow gain, halation gain, radius, grain seed]`,
-// `aces` is `[shadow r, shadow g, shadow b, grain amplitude]` and `extra1` is
-// `[highlight r, highlight g, highlight b, 0]`.
-//
-// The grain seed travels as an exact u32 split across `size.z` and `size.w`:
-// the `extra.w` cell carries the documented `u32` seed cast to f32, but a u32
-// near 4e9 cannot round-trip through f32, so the exact seed is split there too.
-fn film_look_luma(colour: vec3<f32>) -> f32 {
-    return dot(colour, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-fn film_look_noise(seed: u32, x: u32, y: u32) -> f32 {
-    var hash = seed ^ (x * 0x9E3779B1u) ^ (y * 0x85EBCA6Bu);
-    hash = hash ^ (hash >> 16u);
-    hash = hash * 0x7FEB352Du;
-    hash = hash ^ (hash >> 15u);
-    hash = hash * 0x846CA68Bu;
-    hash = hash ^ (hash >> 16u);
-    return f32(hash) / f32(0xFFFFFFFFu) * 2.0 - 1.0;
-}
-
-@fragment
-fn fs_film_look(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source_pixel = load_clamped_from(original_texture, pixel);
-    let strength = uniforms.params.x;
-    if (strength <= 0.0) {
-        return source_pixel;
-    }
-    let alpha = clamp(source_pixel.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let source = source_pixel.rgb / alpha;
-    let source_luma = film_look_luma(source);
-    let tone = smoothstep(0.15, 0.85, source_luma);
-    let shadow = uniforms.aces.rgb;
-    let highlight = uniforms.extra1.rgb;
-    let gain = shadow + (highlight - shadow) * tone;
-    var graded = source * gain;
-    graded = vec3<f32>(source_luma) + (graded - vec3<f32>(source_luma)) * uniforms.params.w;
-    let contrast = clamp(uniforms.params.y, -0.95, 2.0);
-    graded = (graded - vec3<f32>(0.18)) * (1.0 + contrast) + vec3<f32>(0.18);
-    let lift = uniforms.params.z * 0.35;
-    graded = graded * (1.0 - lift) + vec3<f32>(0.12 * lift);
-
-    let grain_amount = uniforms.aces.w;
-    if (grain_amount > 0.0) {
-        let seed = u32(uniforms.size.z) | (u32(uniforms.size.w) << 16u);
-        let noise = film_look_noise(seed, u32(pixel.x), u32(pixel.y));
-        let falloff = 1.0 - 0.6 * clamp(source_luma, 0.0, 1.0);
-        graded += vec3<f32>(noise * grain_amount * falloff);
-    }
-
-    let bloom = load_clamped_from(auxiliary_texture, pixel);
-    let bloom_amount = bloom.w;
-    if (bloom_amount > 0.0) {
-        let bloom_rgb = bloom.rgb / max(bloom_amount, 1e-4);
-        if (uniforms.extra.x > 0.0) {
-            graded += bloom_rgb * uniforms.extra.x * bloom_amount;
-        }
-        if (uniforms.extra.y > 0.0) {
-            graded += vec3<f32>(1.0, 0.32, 0.26) * uniforms.extra.y * bloom_amount;
-        }
-    }
-
-    // The CPU kernel mixes first and clamps the mixed colour to zero after,
-    // so the clamp here is on the mix rather than on the graded colour.
-    let mixed = source + (graded - source) * strength;
-    let out = max(mixed, vec3<f32>(0.0));
-    return vec4<f32>(out * alpha, alpha);
-}
-
-// The blend helpers below mirror the compositor's WGSL helpers in
-// `crates/mondrian-renderer/src/gpu_compositor.rs` and the CPU
-// `blend_mode_rgb` they were written against; they must stay in sync.
-fn blend_lum(color: vec3<f32>) -> f32 {
-    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
-    let luminance = blend_lum(color);
-    let minimum = min(color.r, min(color.g, color.b));
-    let maximum = max(color.r, max(color.g, color.b));
-    if (minimum < 0.0) {
-        let span = luminance - minimum;
-        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
-    }
-    if (maximum > 1.0) {
-        let span = maximum - luminance;
-        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
-    }
-    return color;
-}
-
-fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
-    if (color.r == color.g && color.g == color.b) {
-        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
-    }
-    return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
-}
-
-fn blend_sat(color: vec3<f32>) -> f32 {
-    return max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-}
-
-fn set_blend_sat(color: vec3<f32>, target_sat: f32) -> vec3<f32> {
-    var result = vec3<f32>(0.0);
-    let minimum = min(color.r, min(color.g, color.b));
-    let maximum = max(color.r, max(color.g, color.b));
-    if (maximum <= minimum) {
-        return result;
-    }
-    let scale = target_sat / (maximum - minimum);
-    if (color.r <= color.g && color.r <= color.b) {
-        if (color.g <= color.b) {
-            result = vec3<f32>(0.0, (color.g - minimum) * scale, target_sat);
-        } else {
-            result = vec3<f32>(0.0, target_sat, (color.b - minimum) * scale);
-        }
-    } else if (color.g <= color.r && color.g <= color.b) {
-        if (color.r <= color.b) {
-            result = vec3<f32>((color.r - minimum) * scale, 0.0, target_sat);
-        } else {
-            result = vec3<f32>(target_sat, 0.0, (color.b - minimum) * scale);
-        }
-    } else if (color.r <= color.g) {
-        result = vec3<f32>((color.r - minimum) * scale, target_sat, 0.0);
-    } else {
-        result = vec3<f32>(target_sat, (color.g - minimum) * scale, 0.0);
-    }
-    return result;
-}
-
-fn blend_channel(mode: u32, base: f32, blend: f32) -> f32 {
-    if (mode == 2u) { return base * blend; }
-    if (mode == 3u) { return 1.0 - (1.0 - base) * (1.0 - blend); }
-    if (mode == 4u) {
-        return select(1.0 - 2.0 * (1.0 - base) * (1.0 - blend), 2.0 * base * blend, base <= 0.5);
-    }
-    if (mode == 5u) { return min(base, blend); }
-    if (mode == 6u) { return max(base, blend); }
-    if (mode == 7u) {
-        if (blend >= 0.999) { return 1.0; }
-        return clamp(base / (1.0 - blend), 0.0, 1.0);
-    }
-    if (mode == 8u) {
-        if (blend <= 0.001) { return 0.0; }
-        return clamp(1.0 - (1.0 - base) / blend, 0.0, 1.0);
-    }
-    if (mode == 9u) {
-        return select(1.0 - 2.0 * (1.0 - base) * (1.0 - blend), 2.0 * base * blend, blend <= 0.5);
-    }
-    if (mode == 10u) {
-        if (blend <= 0.5) { return base - (1.0 - 2.0 * blend) * base * (1.0 - base); }
-        var curved = ((16.0 * base - 12.0) * base + 4.0) * base;
-        if (base > 0.25) { curved = sqrt(base); }
-        return base + (2.0 * blend - 1.0) * (curved - base);
-    }
-    if (mode == 11u) { return abs(base - blend); }
-    if (mode == 12u) { return base + blend - 2.0 * base * blend; }
-    if (mode == 13u) { return clamp(base - blend, 0.0, 1.0); }
-    if (mode == 16u) { return clamp(base + blend - 1.0, 0.0, 1.0); }
-    if (mode == 17u) { return clamp(base + blend, 0.0, 1.0); }
-    if (mode == 18u) {
-        if (blend <= 0.5) {
-            if (blend <= 0.001) { return 0.0; }
-            return clamp(1.0 - (1.0 - base) / (2.0 * blend), 0.0, 1.0);
-        }
-        if (blend >= 0.999) { return 1.0; }
-        return clamp(base / (2.0 * (1.0 - blend)), 0.0, 1.0);
-    }
-    if (mode == 19u) { return clamp(base + 2.0 * blend - 1.0, 0.0, 1.0); }
-    if (mode == 20u) { return select(max(base, 2.0 * (blend - 0.5)), min(base, 2.0 * blend), blend <= 0.5); }
-    if (mode == 21u) { return select(1.0, 0.0, base + blend < 1.0); }
-    if (mode == 22u) {
-        if (blend <= 0.001) { return 1.0; }
-        return clamp(base / blend, 0.0, 1.0);
-    }
-    return blend;
-}
-
-fn blend_rgb(mode: u32, base: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
-    if (mode == 14u) { return select(base, blend, blend_lum(blend) < blend_lum(base)); }
-    if (mode == 15u) { return select(base, blend, blend_lum(blend) > blend_lum(base)); }
-    if (mode == 23u) { return set_blend_lum(set_blend_sat(blend, blend_sat(base)), blend_lum(base)); }
-    if (mode == 24u) { return set_blend_lum(set_blend_sat(base, blend_sat(blend)), blend_lum(base)); }
-    if (mode == 25u) { return set_blend_lum(blend, blend_lum(base)); }
-    if (mode == 26u) { return set_blend_lum(base, blend_lum(blend)); }
-    return vec3<f32>(
-        blend_channel(mode, base.r, blend.r),
-        blend_channel(mode, base.g, blend.g),
-        blend_channel(mode, base.b, blend.b),
-    );
-}
-
-// Alpha glow gives the edge its own coverage so it is visible outside the source.
-fn composite_alpha_glow(
-    source: vec4<f32>,
-    glow: vec4<f32>,
-    intensity: f32,
-    mode: u32,
-    composite: u32,
-) -> vec4<f32> {
-    let source_alpha = clamp(source.a, 0.0, 1.0);
-    let threshold = clamp(uniforms.extra.y, 0.0, 1.0);
-    var center_mask = 0.0;
-    if (threshold < 1.0) {
-        center_mask = clamp((source_alpha - threshold) / (1.0 - threshold), 0.0, 1.0);
-    }
-    let edge = abs(glow.a - center_mask);
-    if (edge <= 1.0e-6 || intensity == 0.0) {
-        return select(source, vec4<f32>(0.0), composite == 2u);
-    }
-    let glow_alpha = min(edge, 1.0) * min(intensity, 1.0);
-    let glow_rgb = glow.rgb * max(intensity, 1.0);
-    if (composite == 2u || source_alpha == 0.0) {
-        return vec4<f32>(glow_rgb, glow_alpha);
-    }
-    let behind = composite == 1u;
-    let base = select(source.rgb, glow_rgb, behind);
-    let front = select(glow_rgb, source.rgb, behind);
-    let base_alpha = select(source_alpha, glow_alpha, behind);
-    let front_alpha = select(glow_alpha, source_alpha, behind);
-    let base_only = base_alpha * (1.0 - front_alpha);
-    let front_only = front_alpha * (1.0 - base_alpha);
-    let overlap = base_alpha * front_alpha;
-    let alpha = front_alpha + base_only;
-    let rgb = (base * base_only + front * front_only + blend_rgb(mode, base, front) * overlap)
-        / alpha;
-    return vec4<f32>(rgb, alpha);
-}
-
-// The colour modes preserve source coverage and blend the weighted radiance.
-@fragment
-fn fs_glow_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped_from(original_texture, pixel);
-    let glow = load_clamped_from(auxiliary_texture, pixel);
-    let intensity = uniforms.params.x;
-    let mode = u32(round(uniforms.params.y));
-    let composite = u32(round(uniforms.params.z));
-    if (uniforms.extra.x == 1.0) {
-        return composite_alpha_glow(source, glow, intensity, mode, composite);
-    }
-    if (source.a <= 0.0) {
-        return source;
-    }
-    let contribution = glow.rgb * glow.a * intensity;
-    var blended = contribution;
-    if (composite == 0u) {
-        blended = blend_rgb(mode, source.rgb, contribution);
-    } else if (composite == 1u) {
-        blended = blend_rgb(mode, contribution, source.rgb);
-    }
-    return vec4<f32>(blended, source.a);
-}
-
-// The keylight composite applies the matte to the original source. Every branch
-// mirrors `KeylightGrade::composite`: a pixel without coverage is returned
-// untouched, and the despill strips the key channel of the output colour.
-@fragment
-fn fs_keylight_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped_from(original_texture, pixel);
-    let matte = load_clamped_from(auxiliary_texture, pixel).x;
-    if (source.a <= 0.0) {
-        return source;
-    }
-    let display = u32(round(uniforms.params.x));
-    let despill = uniforms.params.y;
-    let key_channel = u32(round(uniforms.params.z));
-    if (display == 1u) {
-        return vec4<f32>(matte, matte, matte, 1.0);
-    }
-    if (display == 3u) {
-        return vec4<f32>(source.rgb, 1.0 - matte);
-    }
-    var other_a = 1u;
-    var other_b = 2u;
-    if (key_channel == 1u) {
-        other_a = 0u;
-        other_b = 2u;
-    } else if (key_channel == 2u) {
-        other_a = 0u;
-        other_b = 1u;
-    }
-    let bias = uniforms.extra.x;
-    let balance = uniforms.extra1.x;
-    let reference = balance * source.rgb[other_a]
-        + (1.0 - balance) * source.rgb[other_b]
-        + bias;
-    let stripped = max(
-        source.rgb[key_channel]
-            - despill * max(0.0, source.rgb[key_channel] - (reference - bias)),
-        0.0,
-    );
-    var colour = source.rgb;
-    colour[key_channel] = stripped;
-    var alpha = source.a;
-    if (display == 0u) {
-        alpha = source.a * matte;
-    } else {
-        alpha = 1.0;
-    }
-    return vec4<f32>(colour, alpha);
-}
-
-// The choker composite keeps the source colour verbatim and swaps in the alpha
-// the morphology passes produced. The matte plane replicates the coverage into
-// every channel, so `.x` is the alpha and there is no view map or contrast: a
-// fully transparent source pixel still receives the dilated coverage.
-@fragment
-fn fs_choker_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped_from(original_texture, pixel);
-    let matte = load_clamped_from(auxiliary_texture, pixel).x;
-    return vec4<f32>(source.rgb, matte);
-}
-
-// The key cleaner composite finishes the separable chain over the eroded matte:
-// `params` carries `[blur_pixels, contrast, strength, 0]`. The vertical half of
-// the box average runs here so the eroded plane only has to be written once, and
-// the re-steepened matte is blended back against the source alpha by strength.
-// The source colour is returned verbatim, because the effect never reads it.
-//
-// Every expression mirrors `key_cleaner.rs`: the sum runs from `-blur` to
-// `+blur` with the same divisor, and the curve is the same clamp-then-smoothstep
-// so a zero-strength frame is bit-identical to the input.
-@fragment
-fn fs_key_cleaner_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped_from(original_texture, pixel);
-    let blur_pixels = i32(uniforms.params.x);
-    let contrast = uniforms.params.y;
-    let strength = uniforms.params.z;
-    var sum = 0.0;
-    for (var offset = -blur_pixels; offset <= blur_pixels; offset = offset + 1) {
-        let sample_at = pixel + vec2<i32>(0, offset);
-        sum = sum + load_clamped_from(auxiliary_texture, sample_at).x;
-    }
-    let divisor = f32(2 * blur_pixels + 1);
-    let softened = sum / divisor;
-    let t = clamp((softened - 0.25) / 0.5, 0.0, 1.0);
-    let sharpened = t * t * (3.0 - 2.0 * t);
-    let contrasted = softened * (1.0 - contrast) + sharpened * contrast;
-    let alpha = mix(source.a, contrasted, strength);
-    return vec4<f32>(source.rgb, alpha);
-}
-
-// Smart blur: one separable axis per draw. `params` carries
-// `[radius, threshold_fraction, mode, axis]`. Binding 0 is always the untouched
-// source, because both draws gate against it; binding 1 is the pass input.
-// Every expression mirrors `smart_blur.rs`: the weight is a fractional box of
-// `2*radius+1` taps, the gate is `<=`, and the divisor is the sum of the gated
-// weights (the centre tap always passes, so it can never be zero).
-fn smart_blur_weight(distance: f32, radius: f32) -> f32 {
-    let whole = floor(radius);
-    let magnitude = abs(distance);
-    if (magnitude <= whole) {
-        return 1.0;
-    }
-    if (magnitude == whole + 1.0) {
-        return radius - whole;
-    }
-    return 0.0;
-}
-
-@fragment
-fn fs_smart_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let radius = clamp(uniforms.params.x, 0.1, 100.0);
-    let threshold = clamp(uniforms.params.y, 0.001, 1.0);
-    let mode = i32(uniforms.params.z + 0.5);
-    let vertical = uniforms.params.w > 0.5;
-    let whole = i32(floor(radius));
-    let centre_luma = deband_luma(premultiply(load_clamped_from(original_texture, pixel)).rgb);
-    let source_alpha = load_clamped_from(original_texture, pixel).a;
-    var sum = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var offset = -whole - 1; offset <= whole + 1; offset = offset + 1) {
-        let weight = smart_blur_weight(f32(offset), radius);
-        if (weight <= 0.0) {
-            continue;
-        }
-        let sample_at = pixel + select(vec2<i32>(0, offset), vec2<i32>(offset, 0), !vertical);
-        let gate_luma = deband_luma(premultiply(load_clamped_from(original_texture, sample_at)).rgb);
-        let gated = select(0.0, 1.0, abs(gate_luma - centre_luma) <= threshold);
-        let combined = weight * gated;
-        // Draw A averages the source, which is straight alpha and has to be
-        // premultiplied here. Draw B averages the horizontal plane, which is
-        // already premultiplied, so premultiplying again would square the
-        // coverage and pull the edge estimate far away from the CPU kernel.
-        let sample = load_clamped_from(auxiliary_texture, sample_at);
-        sum = sum + select(premultiply(sample), sample, vertical) * combined;
-        weight_sum = weight_sum + combined;
-    }
-    let blurred = sum / weight_sum;
-    // Mode zero is reserved for the horizontal pass: it has to leave the plain
-    // premultiplied mean in the intermediate plane, so the vertical pass can
-    // finish the separable average before any composite runs.
-    if (mode == 0) {
-        return blurred;
-    }
-    let edge = clamp(4.0 * abs(centre_luma - deband_luma(blurred.rgb)), 0.0, 1.0);
-    if (mode == 2) {
-        if (source_alpha <= 0.0) {
-            return vec4<f32>(0.0);
-        }
-        return vec4<f32>(edge, edge, edge, source_alpha);
-    }
-    let alpha = clamp(blurred.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let colour = blurred.rgb / alpha;
-    if (mode == 3) {
-        return vec4<f32>(
-            colour.r + edge * (1.0 - colour.r),
-            colour.g + edge * (1.0 - colour.g),
-            colour.b + edge * (1.0 - colour.b),
-            alpha,
-        );
-    }
-    return vec4<f32>(colour, alpha);
-}
-
-// The matte refine composite writes the (optionally cleaned) source colour with
-// the refined matte as alpha. `params` carries
-// `[view_map, view_edge_region, contrast, read_frame_alpha]`; the map view wins
-// over the edge-region view, exactly like `MatteRefineGrade::composite`.
-fn matte_alpha_from(texture: texture_2d<f32>, p: vec2<i32>, read_frame: bool) -> f32 {
-    let sample = load_clamped_from(texture, p);
-    return select(sample.x, sample.a, read_frame);
-}
-
-fn matte_edge_strength_from(texture: texture_2d<f32>, pixel: vec2<i32>, read_frame: bool) -> f32 {
-    let left = matte_alpha_from(texture, pixel + vec2<i32>(-1, 0), read_frame);
-    let right = matte_alpha_from(texture, pixel + vec2<i32>(1, 0), read_frame);
-    let up = matte_alpha_from(texture, pixel + vec2<i32>(0, -1), read_frame);
-    let down = matte_alpha_from(texture, pixel + vec2<i32>(0, 1), read_frame);
-    let horizontal = 0.5 * (right - left);
-    let vertical = 0.5 * (down - up);
-    return clamp(2.0 * (abs(horizontal) + abs(vertical)), 0.0, 1.0);
-}
-
-@fragment
-fn fs_matte_refine_composite(
-    @builtin(position) position: vec4<f32>,
-) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = load_clamped_from(original_texture, pixel);
-    let read_frame = uniforms.params.w > 0.5;
-    let matte = matte_alpha_from(auxiliary_texture, pixel, read_frame);
-    let view_map = uniforms.params.x > 0.5;
-    let view_edge_region = uniforms.params.y > 0.5;
-    let contrast = uniforms.params.z;
-    var alpha = matte;
-    if (contrast > 0.0) {
-        let factor = 1.0 + contrast / 50.0;
-        alpha = clamp((alpha - 0.5) * factor + 0.5, 0.0, 1.0);
-    }
-    if (view_map) {
-        return vec4<f32>(alpha, alpha, alpha, 1.0);
-    }
-    if (view_edge_region) {
-        let strength = matte_edge_strength_from(auxiliary_texture, pixel, read_frame);
-        return vec4<f32>(source.rgb, strength);
-    }
-    return vec4<f32>(source.rgb, alpha);
-}
-"#;
+const SPATIAL_COMPOSITE_SHADER: &str = include_str!("spatial_pass_gpu/composite.wgsl");
 
 // The fractal noise generator needs twenty-six scalars, more than the shared
 // `Uniforms` payload carries, so it gets its own shader module, bind group
@@ -13500,395 +6032,7 @@ fn fs_matte_refine_composite(
 // `noise_sample` from `crates/mondrian-effects/src/noise.rs`, and the blend
 // helpers restate the ones in `SPATIAL_COMPOSITE_SHADER`; WGSL has no imports,
 // so all three copies have to be kept in sync by hand.
-const SPATIAL_FRACTAL_NOISE_SHADER: &str = r#"
-struct FractalUniforms {
-    size: vec4<f32>,
-    params: vec4<f32>,
-    extra0: vec4<f32>,
-    extra1: vec4<f32>,
-    extra2: vec4<f32>,
-    extra3: vec4<f32>,
-    extra4: vec4<f32>,
-    extra5: vec4<f32>,
-};
-
-@group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> uniforms: FractalUniforms;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    var positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, 1.0),
-    );
-    var out: VsOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-const FEATURE_PIXELS: f32 = 100.0;
-const DEGREES_TO_RADIANS: f32 = 0.017453292;
-const OCTAVE_SALT_STEP: u32 = 0x9E3779B9u;
-const SEED_BASE: u32 = 0x85EBCA6Bu;
-const SWIRLY_STEP_COS: f32 = 0.8660254;
-const SWIRLY_STEP_SIN: f32 = 0.5;
-
-fn fractal_hash(x: u32, y: u32, salt: u32) -> u32 {
-    var hash = x * 0x9E3779B9u ^ y * 0x85EBCA6Bu ^ salt;
-    hash = hash ^ (hash >> 16u);
-    hash = hash * 0x7FEB352Du;
-    hash = hash ^ (hash >> 15u);
-    hash = hash * 0x846CA68Bu;
-    return hash ^ (hash >> 16u);
-}
-
-fn fractal_sample(x: u32, y: u32, salt: u32) -> f32 {
-    let bits = (fractal_hash(x, y, salt) >> 8u) & 0xFFFFu;
-    return f32(bits) / 65535.0 * 2.0 - 1.0;
-}
-
-fn fractal_rotate(x: f32, y: f32, rotation_cos: f32, rotation_sin: f32) -> vec2<f32> {
-    return vec2<f32>(x * rotation_cos - y * rotation_sin, x * rotation_sin + y * rotation_cos);
-}
-
-fn fractal_advance_rotation(rotation_cos: f32, rotation_sin: f32, step_cos: f32, step_sin: f32) -> vec2<f32> {
-    return vec2<f32>(
-        rotation_cos * step_cos - rotation_sin * step_sin,
-        rotation_cos * step_sin + rotation_sin * step_cos,
-    );
-}
-
-fn fractal_smooth_step(edge0: f32, edge1: f32, value: f32) -> f32 {
-    let t = clamp((value - edge0) / (edge1 - edge0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn fractal_terraced(value: f32) -> f32 {
-    let scaled = value * 4.0;
-    let floored = floor(scaled);
-    let fraction = scaled - floored;
-    return clamp(floored / 4.0 + fractal_smooth_step(0.0, 0.25, fraction) * 0.125, 0.0, 1.0);
-}
-
-fn fractal_soft_clamp(value: f32) -> f32 {
-    let distance = value - 0.5;
-    var sign_value = 1.0;
-    if (distance < 0.0) {
-        sign_value = -1.0;
-    }
-    let denominator = 1.0 - exp(-2.0);
-    let saturation = 1.0 - exp(-2.0 * abs(distance));
-    return 0.5 + 0.5 * sign_value * saturation / denominator;
-}
-
-// Returns the floor of `value` converted numerically (not by reinterpreting the
-// float bit pattern) and the fractional part, matching the CPU `cell_of`.
-fn fractal_cell(value: f32) -> vec2<f32> {
-    let floored = floor(value);
-    return vec2<f32>(f32(i32(floored)), value - floored);
-}
-
-fn fractal_neighbour(cell: u32, offset: i32) -> u32 {
-    return bitcast<u32>(i32(cell) + offset);
-}
-
-fn fractal_interpolation_weight(noise_type: u32, fraction: f32) -> f32 {
-    if (noise_type == 0u) {
-        return fraction * fraction * (3.0 - 2.0 * fraction);
-    }
-    return fraction;
-}
-
-fn fractal_catmull_rom_weights(fraction: f32) -> vec4<f32> {
-    let squared = fraction * fraction;
-    let cubed = squared * fraction;
-    return vec4<f32>(
-        -0.5 * cubed + squared - 0.5 * fraction,
-        1.5 * cubed - 2.5 * squared + 1.0,
-        -1.5 * cubed + 2.0 * squared + 0.5 * fraction,
-        0.5 * cubed - 0.5 * squared,
-    );
-}
-
-fn fractal_sample_noise(x: f32, y: f32, noise_type: u32, salt: u32) -> f32 {
-    let cell_x = fractal_cell(x);
-    let cell_y = fractal_cell(y);
-    let base_x = bitcast<u32>(i32(cell_x.x));
-    let base_y = bitcast<u32>(i32(cell_y.x));
-    if (noise_type == 2u) {
-        let weights_x = fractal_catmull_rom_weights(cell_x.y);
-        let weights_y = fractal_catmull_rom_weights(cell_y.y);
-        var sum = 0.0;
-        for (var row = 0; row < 4; row = row + 1) {
-            for (var column = 0; column < 4; column = column + 1) {
-                sum = sum + weights_x[column] * weights_y[row]
-                    * fractal_sample(fractal_neighbour(base_x, column - 1), fractal_neighbour(base_y, row - 1), salt);
-            }
-        }
-        return sum;
-    }
-    let weight_x = fractal_interpolation_weight(noise_type, cell_x.y);
-    let weight_y = fractal_interpolation_weight(noise_type, cell_y.y);
-    let top_left = fractal_sample(base_x, base_y, salt);
-    let top_right = fractal_sample(fractal_neighbour(base_x, 1), base_y, salt);
-    let bottom_left = fractal_sample(base_x, fractal_neighbour(base_y, 1), salt);
-    let bottom_right = fractal_sample(fractal_neighbour(base_x, 1), fractal_neighbour(base_y, 1), salt);
-    let top = top_left + (top_right - top_left) * weight_x;
-    let bottom = bottom_left + (bottom_right - bottom_left) * weight_x;
-    return top + (bottom - top) * weight_y;
-}
-
-fn fractal_field(position: vec2<f32>, fractal_type: u32, noise_type: u32) -> f32 {
-    let complexity = u32(round(uniforms.extra1.y));
-    let seed_hash = SEED_BASE ^ u32(round(uniforms.extra4.z));
-    let sub_influence = uniforms.extra1.z;
-    let lacunarity = uniforms.extra1.w;
-    let sub_rotation = vec2<f32>(uniforms.extra2.x, uniforms.extra2.y);
-    let sub_offset = vec2<f32>(uniforms.extra2.z, uniforms.extra2.w);
-    let evolution_radians = uniforms.extra1.x * 360.0 * DEGREES_TO_RADIANS;
-    let evolution = vec2<f32>(cos(evolution_radians), sin(evolution_radians));
-    var amplitude = 1.0;
-    var total = 0.0;
-    var frequency = 1.0;
-    var offset = vec2<f32>(0.0, 0.0);
-    var rotation = vec2<f32>(1.0, 0.0);
-    var field = 0.0;
-    if (fractal_type == 8u) {
-        field = 1.0;
-    }
-    for (var octave = 0u; octave < complexity; octave = octave + 1u) {
-        let local = fractal_rotate(
-            (position * frequency + offset).x,
-            (position * frequency + offset).y,
-            rotation.x,
-            rotation.y,
-        );
-        let index = f32(octave);
-        let salt = seed_hash ^ (octave * OCTAVE_SALT_STEP);
-        let sample = fractal_sample_noise(
-            local.x + evolution.x * 0.5 * index,
-            local.y + evolution.y * 0.5 * index,
-            noise_type,
-            salt,
-        );
-        if (fractal_type == 0u || fractal_type == 5u) {
-            field = field + amplitude * sample;
-        } else if (fractal_type == 1u || fractal_type == 3u) {
-            field = field + amplitude * abs(sample * 2.0 - 1.0);
-        } else if (fractal_type == 2u) {
-            field = max(field, amplitude * abs(sample * 2.0 - 1.0));
-        } else if (fractal_type == 4u) {
-            field = max(field, amplitude * sample);
-        } else if (fractal_type == 6u) {
-            field = field + amplitude * fractal_terraced(sample);
-        } else if (fractal_type == 7u) {
-            field = field + amplitude * (1.0 - abs(sample * 2.0 - 1.0));
-        } else {
-            field = field * (0.5 + 0.5 * sample);
-        }
-        total = total + amplitude;
-        if (fractal_type == 3u) {
-            amplitude = amplitude * (sub_influence * sub_influence);
-        } else {
-            amplitude = amplitude * sub_influence;
-        }
-        frequency = frequency * lacunarity;
-        rotation = fractal_advance_rotation(rotation.x, rotation.y, sub_rotation.x, sub_rotation.y);
-        if (fractal_type == 5u) {
-            rotation = fractal_advance_rotation(rotation.x, rotation.y, SWIRLY_STEP_COS, SWIRLY_STEP_SIN);
-        }
-        offset = offset + sub_offset;
-    }
-    if (fractal_type == 8u) {
-        return field;
-    }
-    return field / max(total, 0.000001);
-}
-
-fn fractal_grade(value: f32, overflow: u32, invert: bool, contrast_gain: f32, brightness_offset: f32) -> f32 {
-    var graded = value;
-    if (overflow == 0u) {
-        graded = clamp(graded, 0.0, 1.0);
-    } else if (overflow == 1u) {
-        graded = fractal_soft_clamp(graded);
-    } else {
-        graded = graded - floor(graded);
-    }
-    if (invert) {
-        graded = 1.0 - graded;
-    }
-    return (graded - 0.5) * contrast_gain + 0.5 + brightness_offset;
-}
-
-fn blend_lum(color: vec3<f32>) -> f32 {
-    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
-    let luminance = blend_lum(color);
-    let minimum = min(color.r, min(color.g, color.b));
-    let maximum = max(color.r, max(color.g, color.b));
-    if (minimum < 0.0) {
-        let span = luminance - minimum;
-        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
-    }
-    if (maximum > 1.0) {
-        let span = maximum - luminance;
-        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
-    }
-    return color;
-}
-
-fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
-    if (color.r == color.g && color.g == color.b) {
-        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
-    }
-    return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
-}
-
-fn blend_sat(color: vec3<f32>) -> f32 {
-    return max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-}
-
-fn set_blend_sat(color: vec3<f32>, target_sat: f32) -> vec3<f32> {
-    var result = vec3<f32>(0.0);
-    let minimum = min(color.r, min(color.g, color.b));
-    let maximum = max(color.r, max(color.g, color.b));
-    if (maximum <= minimum) {
-        return result;
-    }
-    let scale = target_sat / (maximum - minimum);
-    if (color.r <= color.g && color.r <= color.b) {
-        if (color.g <= color.b) {
-            result = vec3<f32>(0.0, (color.g - minimum) * scale, target_sat);
-        } else {
-            result = vec3<f32>(0.0, target_sat, (color.b - minimum) * scale);
-        }
-    } else if (color.g <= color.r && color.g <= color.b) {
-        if (color.r <= color.b) {
-            result = vec3<f32>((color.r - minimum) * scale, 0.0, target_sat);
-        } else {
-            result = vec3<f32>(target_sat, 0.0, (color.b - minimum) * scale);
-        }
-    } else if (color.r <= color.g) {
-        result = vec3<f32>((color.r - minimum) * scale, target_sat, 0.0);
-    } else {
-        result = vec3<f32>(target_sat, (color.g - minimum) * scale, 0.0);
-    }
-    return result;
-}
-
-fn blend_channel(mode: u32, base: f32, blend: f32) -> f32 {
-    if (mode == 2u) { return base * blend; }
-    if (mode == 3u) { return 1.0 - (1.0 - base) * (1.0 - blend); }
-    if (mode == 4u) {
-        return select(1.0 - 2.0 * (1.0 - base) * (1.0 - blend), 2.0 * base * blend, base <= 0.5);
-    }
-    if (mode == 5u) { return min(base, blend); }
-    if (mode == 6u) { return max(base, blend); }
-    if (mode == 7u) {
-        if (blend >= 0.999) { return 1.0; }
-        return clamp(base / (1.0 - blend), 0.0, 1.0);
-    }
-    if (mode == 8u) {
-        if (blend <= 0.001) { return 0.0; }
-        return clamp(1.0 - (1.0 - base) / blend, 0.0, 1.0);
-    }
-    if (mode == 9u) {
-        return select(1.0 - 2.0 * (1.0 - base) * (1.0 - blend), 2.0 * base * blend, blend <= 0.5);
-    }
-    if (mode == 10u) {
-        if (blend <= 0.5) { return base - (1.0 - 2.0 * blend) * base * (1.0 - base); }
-        var curved = ((16.0 * base - 12.0) * base + 4.0) * base;
-        if (base > 0.25) { curved = sqrt(base); }
-        return base + (2.0 * blend - 1.0) * (curved - base);
-    }
-    if (mode == 11u) { return abs(base - blend); }
-    if (mode == 12u) { return base + blend - 2.0 * base * blend; }
-    if (mode == 13u) { return clamp(base - blend, 0.0, 1.0); }
-    if (mode == 16u) { return clamp(base + blend - 1.0, 0.0, 1.0); }
-    if (mode == 17u) { return clamp(base + blend, 0.0, 1.0); }
-    if (mode == 18u) {
-        if (blend <= 0.5) {
-            if (blend <= 0.001) { return 0.0; }
-            return clamp(1.0 - (1.0 - base) / (2.0 * blend), 0.0, 1.0);
-        }
-        if (blend >= 0.999) { return 1.0; }
-        return clamp(base / (2.0 * (1.0 - blend)), 0.0, 1.0);
-    }
-    if (mode == 19u) { return clamp(base + 2.0 * blend - 1.0, 0.0, 1.0); }
-    if (mode == 20u) { return select(max(base, 2.0 * (blend - 0.5)), min(base, 2.0 * blend), blend <= 0.5); }
-    if (mode == 21u) { return select(1.0, 0.0, base + blend < 1.0); }
-    if (mode == 22u) {
-        if (blend <= 0.001) { return 1.0; }
-        return clamp(base / blend, 0.0, 1.0);
-    }
-    return blend;
-}
-
-fn blend_rgb(mode: u32, base: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
-    if (mode == 14u) { return select(base, blend, blend_lum(blend) < blend_lum(base)); }
-    if (mode == 15u) { return select(base, blend, blend_lum(blend) > blend_lum(base)); }
-    if (mode == 23u) { return set_blend_lum(set_blend_sat(blend, blend_sat(base)), blend_lum(base)); }
-    if (mode == 24u) { return set_blend_lum(set_blend_sat(base, blend_sat(blend)), blend_lum(base)); }
-    if (mode == 25u) { return set_blend_lum(blend, blend_lum(base)); }
-    if (mode == 26u) { return set_blend_lum(base, blend_lum(blend)); }
-    return vec3<f32>(
-        blend_channel(mode, base.r, blend.r),
-        blend_channel(mode, base.g, blend.g),
-        blend_channel(mode, base.b, blend.b),
-    );
-}
-
-// Mirrors `FractalSetup::value_at` followed by its grade and composite steps: the
-// field is sampled in noise space, graded, blended over the source, and the
-// source alpha is always preserved. A fully transparent source pixel is returned
-// untouched, exactly like the CPU path.
-@fragment
-fn fs_fractal_noise(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let dims = vec2<i32>(uniforms.size.xy);
-    let clamped = clamp(pixel, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
-    let source = textureLoad(src, clamped, 0);
-    let centre_x = (uniforms.size.x - 1.0) * 0.5;
-    let centre_y = (uniforms.size.y - 1.0) * 0.5;
-    var x = (f32(clamped.x) - centre_x) / (FEATURE_PIXELS * uniforms.params.x);
-    var y = (f32(clamped.y) - centre_y) / (FEATURE_PIXELS * uniforms.params.y);
-    let centre_shift = uniforms.extra0.z / 10.0 * 0.5;
-    x = x + centre_shift;
-    y = y + centre_shift;
-    let rotated = fractal_rotate(x, y, uniforms.params.z, uniforms.params.w);
-    x = rotated.x + uniforms.extra0.x;
-    y = rotated.y + uniforms.extra0.y;
-    if (uniforms.extra0.w != 0.0) {
-        x = x + y * 0.5;
-    }
-    let fractal_type = u32(round(uniforms.extra3.z));
-    let noise_type = u32(round(uniforms.extra3.w));
-    let flags = u32(round(uniforms.extra4.y));
-    let graded = fractal_grade(
-        fractal_field(vec2<f32>(x, y), fractal_type, noise_type),
-        u32(round(uniforms.extra4.x)),
-        (flags & 1u) != 0u,
-        uniforms.extra3.x,
-        uniforms.extra3.y,
-    );
-    if (source.a <= 0.0) {
-        return source;
-    }
-    let blended = blend_rgb(u32(round(uniforms.extra5.x)), source.rgb, vec3<f32>(graded));
-    let rgb = source.rgb + (blended - source.rgb) * uniforms.extra4.w;
-    return vec4<f32>(rgb, source.a);
-}
-"#;
+const SPATIAL_FRACTAL_NOISE_SHADER: &str = include_str!("spatial_pass_gpu/fractal_noise.wgsl");
 
 /// The selective colour pass.
 ///
@@ -13897,133 +6041,7 @@ fn fs_fractal_noise(@builtin(position) position: vec4<f32>) -> @location(0) vec4
 /// bind group layout, and its own entry point. The arithmetic mirrors
 /// `mondrian_effects::selective_color` statement for statement, in the same
 /// order, so the CPU and the GPU resolve the same ink shift.
-const SPATIAL_SELECTIVE_COLOR_SHADER: &str = r#"
-struct SelectiveColorUniform {
-    control: vec4<u32>,
-    deltas: array<vec4<f32>, 9>,
-};
-
-@group(0) @binding(0) var sc_src: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> sc: SelectiveColorUniform;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    var positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, 1.0),
-    );
-    var out: VsOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-fn sc_smoothstep01(value: f32) -> f32 {
-    let clamped = clamp(value, 0.0, 1.0);
-    return clamped * clamped * (3.0 - 2.0 * clamped);
-}
-
-fn sc_hue(rgb: vec3<f32>, max_channel: f32, chroma: f32) -> f32 {
-    if (chroma <= 0.0) {
-        return 0.0;
-    }
-    var hue: f32;
-    if (max_channel == rgb.r) {
-        hue = 60.0 * ((rgb.g - rgb.b) / chroma);
-    } else if (max_channel == rgb.g) {
-        hue = 60.0 * ((rgb.b - rgb.r) / chroma + 2.0);
-    } else {
-        hue = 60.0 * ((rgb.r - rgb.g) / chroma + 4.0);
-    }
-    if (hue < 0.0) {
-        hue = hue + 360.0;
-    }
-    return hue;
-}
-
-fn sc_tent(hue: f32, centre: f32) -> f32 {
-    var distance = hue - centre;
-    distance = distance - 360.0 * round(distance / 360.0);
-    return max(0.0, 1.0 - abs(distance) / 60.0);
-}
-
-fn sc_relative(value: f32, delta: f32) -> f32 {
-    if (delta >= 0.0) {
-        return value + delta * (1.0 - value);
-    }
-    return value * (1.0 + delta);
-}
-
-fn sc_load(pixel: vec2<i32>) -> vec4<f32> {
-    let size = vec2<i32>(textureDimensions(sc_src));
-    let clamped = clamp(pixel, vec2<i32>(0, 0), size - vec2<i32>(1, 1));
-    return textureLoad(sc_src, clamped, 0);
-}
-
-@fragment
-fn fs_selective_color(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let source = sc_load(vec2<i32>(position.xy));
-    if (source.a <= 0.0) {
-        return source;
-    }
-    let rgb = source.rgb;
-    let max_channel = max(rgb.r, max(rgb.g, rgb.b));
-    let min_channel = min(rgb.r, min(rgb.g, rgb.b));
-    let chroma = max_channel - min_channel;
-    let luma = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
-    let gate = sc_smoothstep01((chroma - 0.02) / 0.08);
-    let hue = sc_hue(rgb, max_channel, chroma);
-    let white = sc_smoothstep01((luma - 0.5) / 0.5);
-    let black = sc_smoothstep01((0.5 - luma) / 0.5);
-
-    var weights: array<f32, 9>;
-    weights[0] = gate * sc_tent(hue, 0.0);
-    weights[1] = gate * sc_tent(hue, 60.0);
-    weights[2] = gate * sc_tent(hue, 120.0);
-    weights[3] = gate * sc_tent(hue, 180.0);
-    weights[4] = gate * sc_tent(hue, 240.0);
-    weights[5] = gate * sc_tent(hue, 300.0);
-    weights[6] = (1.0 - gate) * white;
-    weights[7] = (1.0 - gate) * (1.0 - white - black);
-    weights[8] = (1.0 - gate) * black;
-
-    var delta = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    for (var index: i32 = 0; index < 9; index = index + 1) {
-        delta = delta + weights[index] * sc.deltas[index];
-    }
-
-    let safe = max(max_channel, 0.000001);
-    let cmyk = vec4<f32>(
-        (safe - rgb.r) / safe,
-        (safe - rgb.g) / safe,
-        (safe - rgb.b) / safe,
-        1.0 - safe,
-    );
-    var ink: vec4<f32>;
-    if (sc.control.x == 1u) {
-        ink = vec4<f32>(
-            sc_relative(cmyk.x, delta.x),
-            sc_relative(cmyk.y, delta.y),
-            sc_relative(cmyk.z, delta.z),
-            sc_relative(cmyk.w, delta.w),
-        );
-    } else {
-        ink = cmyk + delta;
-    }
-    let shade = 1.0 - ink.w;
-    let graded = vec3<f32>(
-        clamp(shade * (1.0 - ink.x), 0.0, 1.0),
-        clamp(shade * (1.0 - ink.y), 0.0, 1.0),
-        clamp(shade * (1.0 - ink.z), 0.0, 1.0),
-    );
-    return vec4<f32>(graded, source.a);
-}
-"#;
+const SPATIAL_SELECTIVE_COLOR_SHADER: &str = include_str!("spatial_pass_gpu/selective_color.wgsl");
 
 /// The stroke pass.
 ///
@@ -14032,131 +6050,7 @@ fn fs_selective_color(@builtin(position) position: vec4<f32>) -> @location(0) ve
 /// and keeps the nearest hit. The arithmetic mirrors `mondrian_effects::stroke`
 /// statement for statement, in the same order, so the CPU and the GPU resolve
 /// the same band.
-const SPATIAL_STROKE_SHADER: &str = r#"
-struct StrokeUniform {
-    control: vec4<u32>,
-    color: vec4<f32>,
-    geometry: vec4<f32>,
-};
-
-@group(0) @binding(0) var st_src: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> st: StrokeUniform;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    var positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, 1.0),
-    );
-    var out: VsOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-fn st_direction(index: i32) -> vec2<f32> {
-    var directions = array<vec2<f32>, 8>(
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.70710677, 0.70710677),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(-0.70710677, 0.70710677),
-        vec2<f32>(-1.0, 0.0),
-        vec2<f32>(-0.70710677, -0.70710677),
-        vec2<f32>(0.0, -1.0),
-        vec2<f32>(0.70710677, -0.70710677),
-    );
-    return directions[index];
-}
-
-fn st_offset(direction: vec2<f32>, step: f32) -> vec2<i32> {
-    let offset = floor(direction * step + vec2<f32>(0.5, 0.5));
-    return vec2<i32>(offset);
-}
-
-fn st_load(pixel: vec2<i32>) -> vec4<f32> {
-    let size = vec2<i32>(textureDimensions(st_src));
-    let clamped = clamp(pixel, vec2<i32>(0, 0), size - vec2<i32>(1, 1));
-    return textureLoad(st_src, clamped, 0);
-}
-
-fn st_edge_distance(base: vec2<i32>, centre: f32, limit: f32) -> f32 {
-    var best = limit * 4.0;
-    for (var index: i32 = 0; index < 8; index = index + 1) {
-        let direction = st_direction(index);
-        var step = 1.0;
-        var low = 0.0;
-        var high = 0.0;
-        var found = false;
-        loop {
-            let sample = st_load(base + st_offset(direction, step));
-            if ((sample.a - 0.5) * (centre - 0.5) <= 0.0) {
-                high = step;
-                found = true;
-                break;
-            }
-            low = step;
-            if (step > limit + 1.0) {
-                break;
-            }
-            step = step * 2.0;
-        }
-        if (!found) {
-            continue;
-        }
-        for (var bisection: i32 = 0; bisection < 6; bisection = bisection + 1) {
-            let middle = (low + high) * 0.5;
-            let sample = st_load(base + st_offset(direction, middle));
-            if ((sample.a - 0.5) * (centre - 0.5) <= 0.0) {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
-        best = min(best, high);
-    }
-    return best;
-}
-
-@fragment
-fn fs_stroke(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let base = vec2<i32>(position.xy);
-    let source = st_load(base);
-    let brush = max(st.geometry.x, 0.0);
-    let opacity = clamp(st.color.w, 0.0, 1.0);
-    if (brush <= 0.0 || opacity <= 0.0) {
-        return source;
-    }
-    let radius = brush * 0.5;
-    let distance = st_edge_distance(base, source.a, radius + 1.0);
-    let hardness = clamp(st.geometry.y, 0.0, 0.95);
-    let soft = max(radius * (1.0 - hardness), 0.5);
-    let solid = max(radius - soft, 0.0);
-    var coverage = 0.0;
-    if (distance <= radius) {
-        coverage = 1.0 - clamp((distance - solid) / soft, 0.0, 1.0);
-    }
-    let stroke_alpha = coverage * opacity;
-    if (stroke_alpha <= 0.0) {
-        return source;
-    }
-    let colour = st.color.xyz;
-    if (st.control.x == 2u) {
-        return vec4<f32>(colour, stroke_alpha);
-    }
-    if (st.control.x == 3u) {
-        return vec4<f32>(source.rgb, source.a * stroke_alpha);
-    }
-    let source_weight = source.a * (1.0 - stroke_alpha);
-    let out_alpha = stroke_alpha + source_weight;
-    let premultiplied = colour * stroke_alpha + source.rgb * source_weight;
-    return vec4<f32>(premultiplied / out_alpha, out_alpha);
-}
-"#;
+const SPATIAL_STROKE_SHADER: &str = include_str!("spatial_pass_gpu/stroke.wgsl");
 
 /// The bezier warp pass.
 ///
@@ -14165,202 +6059,7 @@ fn fs_stroke(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 /// mirrors `mondrian_effects::bezier_warp` statement for statement, in the same
 /// order (in f32 instead of f64); a fragment whose solve fails or runs away
 /// copies its own source pixel, exactly like the kernel.
-const SPATIAL_BEZIER_WARP_SHADER: &str = r#"
-struct BezierWarpUniform {
-    size: vec4<f32>,
-    points: array<vec4<f32>, 6>,
-    control: vec4<f32>,
-};
-
-@group(0) @binding(0) var bw_src: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> bw: BezierWarpUniform;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    var positions = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, 1.0),
-    );
-    var out: VsOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-fn bw_point(index: i32) -> vec2<f32> {
-    let cell = bw.points[index / 2];
-    if ((index % 2) == 0) {
-        return cell.xy;
-    }
-    return cell.zw;
-}
-
-fn bw_cubic(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, p3: vec2<f32>, t: f32) -> vec2<f32> {
-    let inverse = 1.0 - t;
-    let a = inverse * inverse * inverse;
-    let b = 3.0 * inverse * inverse * t;
-    let c = 3.0 * inverse * t * t;
-    let d = t * t * t;
-    return a * p0 + b * p1 + c * p2 + d * p3;
-}
-
-fn bw_derivative(
-    p0: vec2<f32>,
-    p1: vec2<f32>,
-    p2: vec2<f32>,
-    p3: vec2<f32>,
-    t: f32,
-) -> vec2<f32> {
-    let inverse = 1.0 - t;
-    let a = 3.0 * inverse * inverse;
-    let b = 6.0 * inverse * t;
-    let c = 3.0 * t * t;
-    return a * (p1 - p0) + b * (p2 - p1) + c * (p3 - p2);
-}
-
-fn bw_top(parameter: f32) -> vec2<f32> {
-    return bw_cubic(bw_point(0), bw_point(1), bw_point(2), bw_point(3), parameter);
-}
-
-fn bw_bottom(parameter: f32) -> vec2<f32> {
-    return bw_cubic(bw_point(9), bw_point(8), bw_point(7), bw_point(6), parameter);
-}
-
-fn bw_left_side(parameter: f32) -> vec2<f32> {
-    return bw_cubic(bw_point(0), bw_point(11), bw_point(10), bw_point(9), parameter);
-}
-
-fn bw_right_side(parameter: f32) -> vec2<f32> {
-    return bw_cubic(bw_point(3), bw_point(4), bw_point(5), bw_point(6), parameter);
-}
-
-fn bw_patch(u: f32, v: f32) -> vec2<f32> {
-    let top = bw_top(u);
-    let bottom = bw_bottom(u);
-    let left = bw_left_side(v);
-    let right = bw_right_side(v);
-    let top_left = bw_point(0);
-    let top_right = bw_point(3);
-    let bottom_right = bw_point(6);
-    let bottom_left = bw_point(9);
-    let across = 1.0 - u;
-    let down = 1.0 - v;
-    return down * top + v * bottom + across * left + u * right
-        - (across * down * top_left
-            + u * down * top_right
-            + across * v * bottom_left
-            + u * v * bottom_right);
-}
-
-fn bw_patch_du(u: f32, v: f32) -> vec2<f32> {
-    let top = bw_derivative(bw_point(0), bw_point(1), bw_point(2), bw_point(3), u);
-    let bottom = bw_derivative(bw_point(9), bw_point(8), bw_point(7), bw_point(6), u);
-    let left = bw_left_side(v);
-    let right = bw_right_side(v);
-    let top_left = bw_point(0);
-    let top_right = bw_point(3);
-    let bottom_right = bw_point(6);
-    let bottom_left = bw_point(9);
-    let down = 1.0 - v;
-    return down * top + v * bottom - left + right
-        + (down * (top_left - top_right) + v * (bottom_left - bottom_right));
-}
-
-fn bw_patch_dv(u: f32, v: f32) -> vec2<f32> {
-    let top = bw_top(u);
-    let bottom = bw_bottom(u);
-    let left = bw_derivative(bw_point(0), bw_point(11), bw_point(10), bw_point(9), v);
-    let right = bw_derivative(bw_point(3), bw_point(4), bw_point(5), bw_point(6), v);
-    let top_left = bw_point(0);
-    let top_right = bw_point(3);
-    let bottom_right = bw_point(6);
-    let bottom_left = bw_point(9);
-    let across = 1.0 - u;
-    return across * left + u * right - top + bottom
-        + (across * (top_left - bottom_left) + u * (top_right - bottom_right));
-}
-
-fn bw_solve(goal: vec2<f32>, steps: u32) -> vec2<f32> {
-    var parameters = goal;
-    for (var iteration: u32 = 0u; iteration < steps; iteration = iteration + 1u) {
-        let mapped = bw_patch(parameters.x, parameters.y);
-        let residual = mapped - goal;
-        let du = bw_patch_du(parameters.x, parameters.y);
-        let dv = bw_patch_dv(parameters.x, parameters.y);
-        let determinant = du.x * dv.y - dv.x * du.y;
-        if (!(determinant > 0.0)) {
-            return vec2<f32>(-1.0, -1.0);
-        }
-        let step_u = (-residual.x * dv.y + residual.y * dv.x) / determinant;
-        let step_v = (-residual.y * du.x + residual.x * du.y) / determinant;
-        parameters = parameters + vec2<f32>(step_u, step_v);
-        if (!(parameters.x == parameters.x) || !(parameters.y == parameters.y)) {
-            return vec2<f32>(-1.0, -1.0);
-        }
-        if (abs(parameters.x) > 4.0 || abs(parameters.y) > 4.0) {
-            return vec2<f32>(-1.0, -1.0);
-        }
-    }
-    return clamp(parameters, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-}
-
-fn bw_load(pixel: vec2<i32>) -> vec4<f32> {
-    let limit = vec2<i32>(textureDimensions(bw_src)) - vec2<i32>(1, 1);
-    return textureLoad(bw_src, clamp(pixel, vec2<i32>(0, 0), limit), 0);
-}
-
-fn bw_premultiply(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    return vec4<f32>(sample.rgb * alpha, alpha);
-}
-
-fn bw_unpremultiply(sample: vec4<f32>) -> vec4<f32> {
-    let alpha = clamp(sample.a, 0.0, 1.0);
-    if (alpha <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(sample.rgb / alpha, alpha);
-}
-
-fn bw_sample(x: f32, y: f32) -> vec4<f32> {
-    let limit = vec2<i32>(textureDimensions(bw_src)) - vec2<i32>(1, 1);
-    let limit_f = vec2<f32>(f32(limit.x), f32(limit.y));
-    let p = clamp(vec2<f32>(x, y), vec2<f32>(0.0, 0.0), limit_f);
-    let base = floor(p);
-    let fraction = p - base;
-    let x0 = i32(base.x);
-    let y0 = i32(base.y);
-    let x1 = min(x0 + 1, limit.x);
-    let y1 = min(y0 + 1, limit.y);
-    let top_left = bw_premultiply(textureLoad(bw_src, vec2<i32>(x0, y0), 0));
-    let top_right = bw_premultiply(textureLoad(bw_src, vec2<i32>(x1, y0), 0));
-    let bottom_left = bw_premultiply(textureLoad(bw_src, vec2<i32>(x0, y1), 0));
-    let bottom_right = bw_premultiply(textureLoad(bw_src, vec2<i32>(x1, y1), 0));
-    let top = top_left + (top_right - top_left) * fraction.x;
-    let bottom = bottom_left + (bottom_right - bottom_left) * fraction.x;
-    return top + (bottom - top) * fraction.y;
-}
-
-@fragment
-fn fs_bezier_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let source = bw_load(pixel);
-    let frame = bw.size.xy;
-    let goal = vec2<f32>(f32(pixel.x) / frame.x, f32(pixel.y) / frame.y);
-    let steps = min(u32(bw.control.x), 13u);
-    let parameters = bw_solve(goal, steps);
-    if (!(parameters.x >= 0.0) || !(parameters.y >= 0.0)) {
-        return source;
-    }
-    let sample = bw_sample(parameters.x * frame.x, parameters.y * frame.y);
-    return bw_unpremultiply(sample);
-}
-"#;
+const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_warp.wgsl");
 
 #[cfg(test)]
 mod tests {
