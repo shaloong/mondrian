@@ -3711,6 +3711,28 @@ impl EffectExecutionSession {
         coverage: crate::EffectProcessorInputRegion,
         control: &mut crate::EffectProcessorControl<'_>,
     ) -> Result<crate::EffectFloatImageOutput, EffectFloatExecutionError> {
+        self.execute_compiled_image_coverage_from_frame_f32_with_auxiliary(
+            input,
+            compiled,
+            frame_seed,
+            coverage,
+            &[],
+            control,
+        )
+    }
+
+    /// Run the same complete-image schedule with the host-resolved inputs
+    /// of this occurrence. The session still owns admission, state and failure
+    /// retirement. Raster storage is borrowed for this call only.
+    pub fn execute_compiled_image_coverage_from_frame_f32_with_auxiliary(
+        &mut self,
+        input: crate::EffectFloatFrameView<'_>,
+        compiled: &CompiledEffectGraph,
+        frame_seed: i64,
+        coverage: crate::EffectProcessorInputRegion,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<crate::EffectFloatImageOutput, EffectFloatExecutionError> {
         let result = (|| {
             scalar_checkpoint(control)?;
             let held = input
@@ -3734,7 +3756,7 @@ impl EffectExecutionSession {
                 compiled,
                 frame_seed,
                 coverage,
-                &[],
+                auxiliary,
                 &mut 0,
                 control,
             )
@@ -4111,12 +4133,14 @@ pub(crate) fn execute_owned_float_pass(
 ) -> Result<crate::EffectFloatFrame, EffectFloatExecutionError> {
     base.view().validate_controlled(&mut || scalar_checkpoint(control))?;
     scalar_checkpoint(control)?;
-    admit_single_frame_execution(
-        compiled,
-        EffectProcessingBackend::Cpu,
-        EffectWorkingPrecision::Float32,
-    )
-    .map_err(EffectFloatExecutionError::ExecutionContract)?;
+    // A host-owned time sample can satisfy auxiliary time debt only. The
+    // callback still validates the exact slot set before any processor runs.
+    compiled
+        .admit_single_frame_backend_with_resolved_auxiliary(
+            EffectProcessingBackend::Cpu,
+            EffectWorkingPrecision::Float32,
+        )
+        .map_err(EffectFloatExecutionError::ExecutionContract)?;
     if base.is_empty() {
         return Ok(base);
     }
@@ -4130,12 +4154,15 @@ pub(crate) fn execute_owned_float_pass(
     {
         return Ok(base);
     }
+    let base_extent = base.extent();
+    let bounds = compiled.output_raster_bounds(base_extent)?;
     let input = base.view();
     let processed = if compiled.requires_processor_input_service() {
         control.with_pass_input(input, |control| process(input, control))
     } else {
         process(input, control)
     }?;
+    let processed = project_adjustment_raster(processed, bounds, base_extent, control)?;
     match blend_policy {
         crate::EffectPassBlendPolicy::Mix => {
             crate::mix_float_frames_controlled(&mut base, processed.view(), opacity, &mut || {
@@ -4257,7 +4284,7 @@ impl EffectExecutionSession {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_compiled_pass_rgba_f32_owned_with_auxiliary_and_domain_processor<F>(
         &mut self,
-        mut base: crate::EffectFloatFrame,
+        base: crate::EffectFloatFrame,
         compiled: &CompiledEffectGraph,
         opacity: f32,
         blend_policy: mondrian_core::EffectPassBlendPolicy,
@@ -4270,63 +4297,25 @@ impl EffectExecutionSession {
     where
         F: FnMut(&mut [[f32; 4]], EffectDomainTransition) -> Result<(), String>,
     {
-        if let Err(error) = base.view().validate_controlled(&mut || scalar_checkpoint(control)) {
-            return finish_scalar_attempt(self, control, Err(error));
-        }
-        if let Err(error) = scalar_checkpoint(control) {
-            return finish_scalar_attempt(self, control, Err(error));
-        }
-        compiled
-            .admit_single_frame_backend_with_resolved_auxiliary(
-                EffectProcessingBackend::Cpu,
-                EffectWorkingPrecision::Float32,
-            )
-            .map_err(EffectFloatExecutionError::ExecutionContract)?;
-        if base.is_empty() {
-            return Ok(base);
-        }
-        let policy = blend_policy;
-        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-            return Err(EffectFloatExecutionError::FrameContract(
-                crate::EffectFloatFrameError::InvalidOpacity,
-            ));
-        }
-        if !has_positive_coverage(opacity)
-            || (policy == crate::EffectPassBlendPolicy::Mix && compiled.graph().is_identity())
-        {
-            return Ok(base);
-        }
-
-        let base_extent = base.extent();
-        let bounds = compiled.output_raster_bounds(base_extent)?;
-        let processed = self.apply_compiled_rgba_f32_with_auxiliary_and_domain_processor(
-            base.view(),
+        let result = execute_owned_float_pass(
+            base,
             compiled,
+            opacity,
+            blend_policy,
             frame_seed,
-            auxiliary,
-            domain_cache_key,
-            processor,
             control,
-        )?;
-        let processed = project_adjustment_raster(processed, bounds, base_extent, control)?;
-        let blend_result = match policy {
-            crate::EffectPassBlendPolicy::Mix => crate::mix_float_frames_controlled(
-                &mut base,
-                processed.view(),
-                opacity,
-                &mut || scalar_checkpoint(control),
-            ),
-            crate::EffectPassBlendPolicy::Blend(mode) => crate::blend_float_frames_controlled(
-                &mut base,
-                processed.view(),
-                opacity,
-                mode,
-                frame_seed,
-                &mut || scalar_checkpoint(control),
-            ),
-        };
-
-        let result = blend_result.and_then(|()| scalar_checkpoint(control)).map(|()| base);
+            |input, control| {
+                self.apply_compiled_rgba_f32_with_auxiliary_and_domain_processor(
+                    input,
+                    compiled,
+                    frame_seed,
+                    auxiliary,
+                    domain_cache_key,
+                    processor,
+                    control,
+                )
+            },
+        );
         finish_scalar_attempt(self, control, result)
     }
 }

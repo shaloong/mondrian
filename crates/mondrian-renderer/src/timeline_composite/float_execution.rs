@@ -178,12 +178,13 @@ impl FloatGraphExecution<'_, '_, '_> {
         } else {
             let image = match self {
                 Self::Resident { effects, color, runtime, .. } => {
+                    let auxiliary = runtime.auxiliary_for(graph, input.extent())?;
                     let mut convert = |pixels: &mut [[f32; 4]], transition| {
                         runtime.process_transition(pixels, transition, color)
                     };
                     control.with_borrowed_domain_processor(&mut convert, |control| {
-                        effects.execute_compiled_image_coverage_from_frame_f32(
-                            input, graph, frame_seed, coverage, control,
+                        effects.execute_compiled_image_coverage_from_frame_f32_with_auxiliary(
+                            input, graph, frame_seed, coverage, auxiliary, control,
                         )
                     })?
                 }

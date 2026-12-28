@@ -1834,7 +1834,25 @@ impl CompiledEffectGraph {
         backend: crate::EffectProcessingBackend,
         precision: crate::EffectWorkingPrecision,
     ) -> Result<(), crate::EffectExecutionAdmissionError> {
-        match self.execution_envelope.admit_single_frame_backend(backend, precision) {
+        self.resolve_auxiliary_time(
+            self.execution_envelope.admit_single_frame_backend(backend, precision),
+        )
+    }
+
+    /// Complete-image admission checks mode and continuity independently.
+    /// Only a time demand proved to belong to host-resolved inputs may be
+    /// discharged. Binding validation still runs before invoking providers.
+    pub(crate) fn admit_resolved_frame_input(
+        &self,
+    ) -> Result<(), crate::EffectExecutionAdmissionError> {
+        self.resolve_auxiliary_time(self.execution_envelope.admit_current_frame_input())
+    }
+
+    fn resolve_auxiliary_time(
+        &self,
+        admission: Result<(), crate::EffectExecutionAdmissionError>,
+    ) -> Result<(), crate::EffectExecutionAdmissionError> {
+        match admission {
             Err(crate::EffectExecutionAdmissionError::TemporalInputRequired { .. })
                 if !self.requires_primary_temporal_execution() =>
             {

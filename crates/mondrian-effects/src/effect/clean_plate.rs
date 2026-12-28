@@ -164,6 +164,12 @@ mod tests {
             EffectTemporalInputExtent::CURRENT_FRAME,
         );
         assert!(!default.requires_primary_temporal_execution());
+        assert!(matches!(
+            default.execution_envelope().admit_current_frame_input(),
+            Err(crate::EffectExecutionAdmissionError::TemporalInputRequired { .. })
+        ));
+        default.admit_resolved_frame_input().unwrap();
+        default.admit_interactive_preview_image_graph().unwrap();
         assert!(default.input_history_binding(spec.slot()).is_none());
         assert!(default.auxiliary_source_binding(spec.slot()).is_none());
 

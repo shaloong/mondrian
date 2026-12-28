@@ -571,6 +571,10 @@ fn a02_definition_floor_is_unbounded_and_instances_specialise_by_temporal_capabi
     assert_eq!(zero_nodes[0].2.shifts(), &[TimelineTime::ZERO]);
     assert_eq!(stage_contract(&at_zero).temporal_input, expected_finite);
     assert!(at_zero.requires_primary_temporal_execution());
+    assert!(matches!(
+        at_zero.admit_resolved_frame_input(),
+        Err(crate::EffectExecutionAdmissionError::TemporalInputRequired { .. })
+    ));
     let at_two = animated_program.evaluate(tt(2, 25)).expect("animated nonzero");
     let two_nodes = temporal_nodes(&at_two);
     assert_eq!(two_nodes.len(), 1);
