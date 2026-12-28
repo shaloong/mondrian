@@ -3742,41 +3742,51 @@ mod tests {
 
     #[test]
     fn fresh_hsl_keyer_routes_the_complete_cpu_prefix_without_gpu_dispatch() {
-        // KEY-14: fresh `with_defaults(Qualifier)` is the 39-key HSL Keyer bag
-        // and must never reach the legacy GPU qualifier dispatch. It compiles
-        // CPU Float32 only and the heterogeneous planner keeps the complete
-        // graph (keyer + mask) in its CPU prefix with an empty GPU suffix.
+        // Both the frozen Stage-A bag and today's Stage-B controls are HSL
+        // Keyer inputs. Neither may dispatch the legacy GPU qualifier.
         let fresh = EffectNode::with_defaults(EffectType::Qualifier);
-        assert_eq!(fresh.properties.iter().count(), 39);
-        let compiled = mondrian_effects::compile_clip_effect_graph(
-            &[fresh],
-            &[],
-            TimelineTime::ZERO,
-            WORKING_SPACE,
-        )
-        .expect("compile fresh HSL Keyer");
-        assert!(
-            mondrian_effects::compiled_effect_graph_supports_rgba_f32(&compiled),
-            "fresh HSL Keyer must execute on the CPU Float32 path"
-        );
-        let capability =
-            HeterogeneousGpuExecutionCapability::scene_linear_f32().expect("renderer capability");
-        let prepared = PreparedHeterogeneousEffectWork::prepare(
-            compiled,
-            capability.environment(),
-            capability.request(EXTENT, generous_graph_budget()),
-        )
-        .expect("fresh HSL Keyer plans as a complete CPU graph");
-        assert!(!prepared.cpu_nodes().is_empty());
-        assert!(
-            prepared.gpu_suffix().node_ids().is_empty(),
-            "KEY-14 fresh nodes are CPU-only; there is no GPU qualifier dispatch"
-        );
-        assert!(prepared.gpu_suffix().steps().is_empty());
-        assert_eq!(
-            prepared.plan().output_materialization(),
-            prepared.gpu_suffix().input_materializations()[0]
-        );
+        let filters = ["pre_filter", "post_filter"]
+            .map(|name| EffectType::Qualifier.parameter_id(name).unwrap());
+        let mut stage_a = fresh.clone();
+        stage_a.properties = Default::default();
+        for (_, property) in fresh.properties.iter() {
+            if !filters.contains(property.descriptor.parameter_id()) {
+                stage_a.properties.upsert(property.clone());
+            }
+        }
+        assert_eq!(fresh.properties.iter().count(), 41);
+        assert_eq!(stage_a.properties.iter().count(), 39);
+        for fresh in [fresh, stage_a] {
+            let compiled = mondrian_effects::compile_clip_effect_graph(
+                &[fresh],
+                &[],
+                TimelineTime::ZERO,
+                WORKING_SPACE,
+            )
+            .expect("compile fresh HSL Keyer");
+            assert!(
+                mondrian_effects::compiled_effect_graph_supports_rgba_f32(&compiled),
+                "fresh HSL Keyer must execute on the CPU Float32 path"
+            );
+            let capability = HeterogeneousGpuExecutionCapability::scene_linear_f32()
+                .expect("renderer capability");
+            let prepared = PreparedHeterogeneousEffectWork::prepare(
+                compiled,
+                capability.environment(),
+                capability.request(EXTENT, generous_graph_budget()),
+            )
+            .expect("fresh HSL Keyer plans as a complete CPU graph");
+            assert!(!prepared.cpu_nodes().is_empty());
+            assert!(
+                prepared.gpu_suffix().node_ids().is_empty(),
+                "KEY-14 fresh nodes are CPU-only; there is no GPU qualifier dispatch"
+            );
+            assert!(prepared.gpu_suffix().steps().is_empty());
+            assert_eq!(
+                prepared.plan().output_materialization(),
+                prepared.gpu_suffix().input_materializations()[0]
+            );
+        }
     }
 
     fn test_input() -> Vec<[f32; 4]> {

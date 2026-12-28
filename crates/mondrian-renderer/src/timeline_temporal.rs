@@ -1970,7 +1970,7 @@ pub(crate) fn prepare_clip_effect_input_execution(
         }
         return Ok(prepared);
     };
-    let bind = |time, graph| bind_media_grain_graph(&media, time, graph, bind_media_graph);
+    let bind = |time, graph| bind_media_grain_graph(media, time, graph, bind_media_graph);
     if !graph_requires_temporal(&media.effect_graph)
         && !media.effect_graph.uses_source_grid_observation()
     {
@@ -1979,7 +1979,7 @@ pub(crate) fn prepare_clip_effect_input_execution(
             bind(placement.clip_time, Arc::clone(&media.effect_graph)).map_err(effect_error)?;
         return Ok(prepared);
     }
-    let context = media_temporal_context(program, &prepared.request, &media)?;
+    let context = media_temporal_context(program, &prepared.request, media)?;
     let frozen = input
         .prepare_temporal_program(
             program,

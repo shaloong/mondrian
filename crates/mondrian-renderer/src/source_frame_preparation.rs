@@ -997,7 +997,7 @@ mod tests {
             input_transform(),
             mondrian_core::ImageSampling::UNIT_SQUARE,
         )
-        .expect("premultiplied source normalization");
+        .expect("premultiplied linear source");
         let CpuSourceColorFrame::EncodedFloat(encoded) =
             prepared.color_managed_source().expect("color-managed source")
         else {
@@ -1007,7 +1007,8 @@ mod tests {
     }
 
     #[test]
-    fn preparation_normalizes_alpha_before_any_color_execution() {
+    fn preparation_keeps_proven_linear_association_and_normalizes_for_nonlinear_execution() {
+        mondrian_core::ocio::ensure_mondrian_default_ocio_loaded().expect("stock OCIO");
         let prepared = prepare_decoded_cpu_source_frame(
             decoded_float(
                 ColorSpace::LinearRec2020,
@@ -1024,7 +1025,43 @@ mod tests {
         else {
             panic!("linear source");
         };
-        assert_eq!(linear.data(), &[0.25, 0.5, 1.0, 0.5]);
+        assert_eq!(
+            linear.descriptor().alpha,
+            ColorFrameAlpha::PremultipliedFloat
+        );
+        assert_eq!(linear.data(), &[0.125, 0.25, 0.5, 0.5]);
+        let converted = prepared
+            .execute_cpu_with_session(&mut RenderCpuColorExecutionSession::default())
+            .unwrap()
+            .frame;
+        assert_eq!(
+            converted.descriptor().alpha,
+            ColorFrameAlpha::PremultipliedFloat
+        );
+        assert_eq!(converted.rgba_f32().data, [[0.125, 0.25, 0.5, 0.5]]);
+
+        // A non-linear source transform cannot commute with association.
+        // The same samples must be straight before executing that transform.
+        let prepared = prepare_decoded_cpu_source_frame(
+            decoded_float(
+                ColorSpace::Rec2100Hlg,
+                DecodedRgbaEncoding::SourceEncodedRgb,
+                vec![0.125, 0.25, 0.5, 0.5],
+            ),
+            AlphaInterpretation::Premultiplied,
+            input_transform(),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+        )
+        .expect("straight normalization before HLG decoding");
+        let Some(CpuSourceColorFrame::EncodedFloat(encoded)) = prepared.color_managed_source()
+        else {
+            panic!("expected the encoded float source");
+        };
+        assert_eq!(
+            encoded.descriptor().alpha,
+            ColorFrameAlpha::StraightCoverage
+        );
+        assert_eq!(encoded.rgba_f32().data, [[0.25, 0.5, 1.0, 0.5]]);
     }
 
     #[test]

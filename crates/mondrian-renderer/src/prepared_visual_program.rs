@@ -1939,22 +1939,22 @@ impl PreparedVisualProgram {
                 TimelineClipEndpointContext::Ordinary => {}
             }
             record_range_source(&clip.content, &mut reachability)?;
-            if let ClipContent::BasicTitle { title } = &clip.content {
-                if let Some(lines) = title.metadata_lines()? {
-                    let mut sound = lines
-                        .into_iter()
-                        .filter(|line| {
-                            line.enabled
-                                && line.field == mondrian_core::TitleMetadataField::SoundTimecode
-                        })
-                        .peekable();
-                    if sound.peek().is_some() {
-                        let window = self.sound_timecode_window(&clip)?;
-                        for line in sound {
-                            reachability.sound_timecode_components.extend(
-                                self.schedule.sound_timecode_dependencies(line.track_id, window),
-                            );
-                        }
+            if let ClipContent::BasicTitle { title } = &clip.content
+                && let Some(lines) = title.metadata_lines()?
+            {
+                let mut sound = lines
+                    .into_iter()
+                    .filter(|line| {
+                        line.enabled
+                            && line.field == mondrian_core::TitleMetadataField::SoundTimecode
+                    })
+                    .peekable();
+                if sound.peek().is_some() {
+                    let window = self.sound_timecode_window(&clip)?;
+                    for line in sound {
+                        reachability.sound_timecode_components.extend(
+                            self.schedule.sound_timecode_dependencies(line.track_id, window),
+                        );
                     }
                 }
             }

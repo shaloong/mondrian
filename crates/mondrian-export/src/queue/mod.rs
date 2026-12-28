@@ -5628,7 +5628,7 @@ fn execute_export_visual_frame_closure(
     );
     let gpu_supported = deliverable_or_resident
         && prepared_export_visual_closure_supports_gpu(
-            &closure,
+            closure,
             context.media,
             &mut context.visual_session.composite_scratch,
         );
