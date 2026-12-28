@@ -1078,7 +1078,7 @@ pub fn prepare_visual_frame_closure<T>(
 /// and Sequence revision checks.
 pub fn prepare_bound_visual_frame_closure<T>(
     request: PreparedVisualFrameClosureRequest<'_>,
-    mut resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
     mut evaluate: impl FnMut(
         &Arc<PreparedVisualProgram>,
         FramePosition,
@@ -1167,7 +1167,7 @@ fn prepare_bound_visual_frame_closure_with_root<T>(
     request: PreparedVisualFrameClosureRequest<'_>,
     clip_input: Option<&PreparedClipEffectInputSample>,
     mut resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
-    mut evaluate: impl FnMut(
+    evaluate: impl FnMut(
         &Arc<PreparedVisualProgram>,
         PreparedVisualFrameInvocation<'_>,
     ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
@@ -3172,7 +3172,7 @@ mod tests {
         else {
             panic!("early Y must retain its own cycle evidence");
         };
-        let [(late_key, PreparedAuxiliaryVisualSource::Child { child, .. })] =
+        let [(late_key, PreparedAuxiliaryVisualSource::Child { child, time, .. })] =
             late_y.auxiliary_visual_sources()
         else {
             panic!("later Y must retain the available X source");
@@ -3180,7 +3180,18 @@ mod tests {
         assert_eq!(early_key.address, late_key.address);
         assert_eq!(cycle, &[x_id, y_id, x_id]);
         let late_x = closure.node(*child).unwrap();
-        assert_eq!(late_x.time(), late_sample);
+        // The incoming target is 12.5 frames. Y samples the covering
+        // 25 fps cell, and its auxiliary must follow Y's selected instant.
+        assert_eq!(
+            root.bindings()[1].source_sample(),
+            SourceSampleTarget::covering(late_sample),
+        );
+        let selected = TimelineTime::new(12, 25).unwrap();
+        assert_eq!(late_y.frame(), 12);
+        assert_eq!(late_y.time(), selected);
+        assert_eq!(time.requested_time, selected);
+        assert_eq!(time.source_sample, Some(SourceSampleTarget::covering(selected)));
+        assert_eq!(late_x.time(), selected);
         assert!(late_x.bindings().is_empty());
         assert_eq!(closure.nodes().len(), 5);
         let mut adapter = AuxiliaryRecordingAdapter::default();

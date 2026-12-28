@@ -22,7 +22,7 @@ use mondrian_effects::{
     identity_compiled_effect_graph, CompiledEffectGraph, EffectExecutionContinuity,
     EffectExecutionSession, EffectFrameExtent, EffectPixelRoi, EffectTemporalExecutionError,
     EffectTemporalExecutionOutput, EffectTemporalExecutionRequest, EffectTemporalFrameDemandBatch,
-    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, EffectTemporalSpan,
+    EffectTemporalFrameProviderError, EffectTemporalFrameRequest,
     PreparedEffectTemporalExecution, PreparedTemporalFrameSet,
 };
 use std::sync::Arc;

@@ -3831,7 +3831,7 @@ mod tests {
             let kind = mondrian_effects::EffectType::BasicCorrection;
             let mut node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
             node.set_static_value_by_parameter(
-                &kind.parameter_id("exposure").unwrap(),
+                &kind.parameter_id("master_exposure").unwrap(),
                 PropertyValue::Float(0.5),
             )
             .unwrap();
