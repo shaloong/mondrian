@@ -403,49 +403,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 )
             })?;
         Ok(OrderedPreviewSources::new(
-            move |request| {
-                let asset = captured.get(&request.asset_id).ok_or_else(|| {
-                    blocked(format!(
-                        "asset {} is missing from the ordered Preview snapshot",
-                        request.asset_id
-                    ))
-                })?;
-                let unit = request.image_scale_requirement
-                    == mondrian_effects::EffectImageScaleRequirement::Unit;
-                let resolved = resolve_preview_media_source(PreviewMediaSourceRequest {
-                    asset,
-                    color_space_override: request.color_space_override,
-                    alpha_interpretation: request.alpha_interpretation,
-                    picture_overrides: request.picture_overrides,
-                    source_sample: request.source_sample,
-                    input_color: &request.input_color,
-                    // An asynchronous proxy promotion must not change the
-                    // physical source halfway through the ordered interval.
-                    prefer_proxy: false,
-                    request_missing_proxy_generation: false,
-                    proxy_config: &config,
-                    proxy_color: None,
-                    hardware_admission,
-                    cpu_working_required: true,
-                    representation_quality: if unit {
-                        mondrian_media::PreviewRepresentationQuality::Full
-                    } else {
-                        quality
-                    },
-                });
-                match resolved {
-                    PreviewMediaSourceOutcome::Ready(source) => Ok(source.key),
-                    PreviewMediaSourceOutcome::ColorRejected(source) => Err(blocked(format!(
-                        "asset {} input color interpretation was rejected: {}",
-                        source.asset_id,
-                        source.diagnostic.summary(),
-                    ))),
-                    PreviewMediaSourceOutcome::Unavailable(source) => Err(blocked(format!(
-                        "asset {} source is unavailable: {}",
-                        source.asset_id, source.reason,
-                    ))),
-                }
-            },
+            captured,
+            hardware_admission,
+            config,
+            quality,
+            self.grain_calibration.borrow().clone(),
             result,
         ))
     }

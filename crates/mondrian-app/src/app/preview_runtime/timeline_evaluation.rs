@@ -59,6 +59,19 @@ fn retarget_clean_plate_media(
     Ok(retargeted)
 }
 
+fn evaluation_projection(
+    evaluation: &ResolvedFrameEvaluation,
+) -> Option<&Arc<PreviewAuxiliaryProjectionContext>> {
+    crate::app::preview_auxiliary::resolved_auxiliary_projection(&evaluation.elements).or_else(
+        || {
+            evaluation.dependencies.iter().find_map(|dependency| match dependency {
+                EvaluationDependency::OrderedProjection(context) => Some(context),
+                _ => None,
+            })
+        },
+    )
+}
+
 impl<O: Clone> PreviewProductionRuntime<O> {
     /// Shared Asset authority for current evaluation, prefetch, and preroll.
     pub(super) fn resolve_auxiliary_asset(
@@ -138,7 +151,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     EvaluationDependency::GrainSource(key) => {
                         super::grain_calibration::grain_source_is_current(snapshot, key)
                     }
-                    EvaluationDependency::MediaProducer(_) => true,
+                    EvaluationDependency::MediaProducer(_)
+                    | EvaluationDependency::OrderedProjection(_) => true,
                     EvaluationDependency::CleanPlate(evidence) => {
                         self.clean_plate_sources_are_current(snapshot, proxy_demands, evidence)
                     }
@@ -188,7 +202,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 || (None, Arc::from([])),
                 |(prepared, dependencies)| (Some(prepared), dependencies),
             );
-        let (resolution, dependencies, pending_dependencies) = self.resolve_timeline(
+        let (resolution, mut dependencies, pending_dependencies) = self.resolve_timeline(
             snapshot,
             proxy_demands,
             PreviewTimelineFrameRequest::new(
@@ -225,6 +239,20 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         );
         match resolution {
             PreviewTimelineResolution::Ready(resolved) => {
+                if let Some(context) = resolved.ordered_projection {
+                    if !self.auxiliary_projection_sources_are_current(snapshot, &context) {
+                        return FrameResolutionOutcome::Unavailable(
+                            PreviewUnavailability::blocked(
+                                PreviewOutputStage::MediaResolution,
+                                "ordered auxiliary sources changed during Preview execution",
+                            ),
+                        );
+                    }
+                    dependencies.push(EvaluationDependency::OrderedProjection(context));
+                }
+                if let Some(plates) = resolved.ordered_plates {
+                    dependencies.push(EvaluationDependency::CleanPlate(plates));
+                }
                 if !dependencies.iter().all(|source| match source {
                     EvaluationDependency::CleanPlate(evidence) => {
                         self.clean_plate_sources_are_current(snapshot, proxy_demands, evidence)
@@ -368,9 +396,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         else {
             return;
         };
-        if let Some(context) =
-            crate::app::preview_auxiliary::resolved_auxiliary_projection(&evaluation.elements)
-        {
+        if let Some(context) = evaluation_projection(evaluation) {
             self.current_auxiliary_advisory.replace(Some(CurrentAuxiliaryAdvisory {
                 scope,
                 output_key: evaluation.output_key.clone(),
@@ -483,8 +509,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     ) -> bool {
         use crate::app::preview_auxiliary::PreviewAuxiliaryEvidence;
 
-        let projection =
-            crate::app::preview_auxiliary::resolved_auxiliary_projection(&evaluation.elements);
+        let projection = evaluation_projection(evaluation);
         if projection.is_some_and(|context| {
             !self.auxiliary_projection_sources_are_current(snapshot, context)
         }) {
@@ -705,8 +730,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let mut execute = |work: Arc<PreparedPreviewTimelineWork>| {
             {
                 let mut dependencies = media_dependencies.borrow_mut();
-                dependencies
-                    .retain(|dependency| !matches!(dependency, EvaluationDependency::CleanPlate(_)));
+                dependencies.retain(|dependency| {
+                    !matches!(dependency, EvaluationDependency::CleanPlate(_))
+                });
                 if let Some(evidence) = work.clean_plate_evidence() {
                     dependencies.push(EvaluationDependency::CleanPlate(Arc::clone(evidence)));
                 }

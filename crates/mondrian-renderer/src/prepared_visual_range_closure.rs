@@ -9,9 +9,9 @@
 use crate::prepared_visual_program::PreparedAuxiliaryRangeDependency;
 use crate::{
     prepared_visual_frame_closure::prepare_visual_frame_closure_from_programs, BasicTitleFontQuery,
-    PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure, PreparedVisualFrameClosureError,
-    PreparedVisualFrameEvaluation, PreparedVisualNestedRange, PreparedVisualProgram,
-    PreparedVisualProgramBinding,
+    PreparedClipEffectInputSample, PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure,
+    PreparedVisualFrameClosureError, PreparedVisualFrameEvaluation, PreparedVisualFrameInvocation,
+    PreparedVisualNestedRange, PreparedVisualProgram, PreparedVisualProgramBinding,
 };
 use mondrian_core::{
     AssetId, AudioSourceComponentId, ClipId, FramePosition, Resolution, SequenceId,
@@ -57,6 +57,36 @@ impl PreparedVisualRangeClosure {
             f32,
         ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
     ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+        self.prepare_frame_for_targets(
+            position,
+            resolution,
+            color,
+            child_canvas_policy,
+            |program, invocation| {
+                evaluate(
+                    program,
+                    invocation.position,
+                    invocation.resolution,
+                    invocation.color_context,
+                    invocation.preview_resolution_scale,
+                )
+            },
+        )
+    }
+
+    /// Prepare a range sample while retaining the precise target of every
+    /// invocation, including standalone Clips and historical Effect inputs.
+    pub fn prepare_frame_for_targets<T>(
+        &self,
+        position: FramePosition,
+        resolution: Resolution,
+        color: ProgramColorContext,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy,
+        evaluate: impl FnMut(
+            &Arc<PreparedVisualProgram>,
+            PreparedVisualFrameInvocation<'_>,
+        ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+    ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
         let time = TimelineTime::from_frame_position(position).map_err(|error| {
             PreparedVisualFrameClosureError::FrameTimeProjection {
                 sequence_id: self.root_sequence_id,
@@ -79,15 +109,32 @@ impl PreparedVisualRangeClosure {
             child_canvas_policy,
             None,
             |id| Ok(self.program(id).cloned()),
-            |program, invocation| {
-                evaluate(
-                    program,
-                    invocation.position,
-                    invocation.resolution,
-                    invocation.color_context,
-                    invocation.preview_resolution_scale,
-                )
-            },
+            evaluate,
+        )
+    }
+
+    /// Materialize an admitted reference prefix against this range's pinned
+    /// Programs. The Clip proof supplies its own owner, grid and sample time.
+    pub fn prepare_clip_effect_input<T>(
+        &self,
+        input: &PreparedClipEffectInputSample,
+        resolution: Resolution,
+        color: ProgramColorContext,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy,
+        evaluate: impl FnMut(
+            &Arc<PreparedVisualProgram>,
+            PreparedVisualFrameInvocation<'_>,
+        ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+    ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+        prepare_visual_frame_closure_from_programs(
+            input.sample().placement().sequence_id,
+            FramePosition::new(0, input.execution_grid()),
+            resolution,
+            color,
+            child_canvas_policy,
+            Some(input),
+            |id| Ok(self.program(id).cloned()),
+            evaluate,
         )
     }
 
@@ -846,11 +893,22 @@ where
             }
             VisualSourceReference::Clip { clip_id, retime } => {
                 let schedule = program.schedule();
+                use mondrian_timeline::visual_schedule::AuxiliaryClipAdmissionError as ClipError;
                 let proof = match dependency.placement {
                     Some(placement) => schedule.admit_auxiliary_clip(placement, clip_id),
                     None => schedule.admit_auxiliary_clip_for_grade(clip_id),
-                }
-                .map_err(|error| invalid(error.to_string()))?;
+                };
+                let proof = match proof {
+                    Ok(proof) => proof,
+                    // Preview projects these three recorder-proven absences at
+                    // the consumer. Strict programs still reject every failure.
+                    Err(
+                        ClipError::Unavailable { .. }
+                        | ClipError::NotEarlier { .. }
+                        | ClipError::NotIndependent { .. },
+                    ) if program.auxiliary_preview_enabled() => return Ok(()),
+                    Err(error) => return Err(invalid(error.to_string())),
+                };
                 if let Some((first, last)) =
                     project_auxiliary_window(retime, consumer, proof.available())
                         .map_err(|error| invalid(error.to_string()))?
@@ -875,12 +933,15 @@ where
                 }
             }
             VisualSourceReference::Sequence { sequence_id, retime } => {
-                let child = self.sequence_index.get(&sequence_id).copied().ok_or(
-                    PreparedVisualRangeClosureError::MissingAuxiliarySequence {
+                let Some(child) = self.sequence_index.get(&sequence_id).copied() else {
+                    if program.auxiliary_preview_enabled() {
+                        return Ok(());
+                    }
+                    return Err(PreparedVisualRangeClosureError::MissingAuxiliarySequence {
                         parent_sequence_id: sequence.id,
                         sequence_id,
-                    },
-                )?;
+                    });
+                };
                 let duration =
                     child.total_duration().map_err(|error| invalid(error.to_string()))?;
                 let available = TimelineTimeRange::new(TimelineTime::ZERO, duration)

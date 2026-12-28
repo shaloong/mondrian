@@ -181,6 +181,7 @@ pub(crate) enum EvaluationDependency {
     /// A fixed original-media sample whose profile affects the frame.
     GrainSource(MediaPreviewKey),
     CleanPlate(Arc<crate::app::preview_timeline_execution::CleanPlateSourceEvidence>),
+    OrderedProjection(Arc<crate::app::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryProjectionContext>),
 }
 
 impl PartialEq for EvaluationDependency {
@@ -189,6 +190,7 @@ impl PartialEq for EvaluationDependency {
             (Self::MediaProducer(a), Self::MediaProducer(b))
             | (Self::GrainSource(a), Self::GrainSource(b)) => a == b,
             (Self::CleanPlate(a), Self::CleanPlate(b)) => Arc::ptr_eq(a, b),
+            (Self::OrderedProjection(a), Self::OrderedProjection(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -199,7 +201,7 @@ impl EvaluationDependency {
     pub(super) const fn media_key(&self) -> Option<&MediaPreviewKey> {
         match self {
             Self::MediaProducer(key) | Self::GrainSource(key) => Some(key),
-            Self::CleanPlate(_) => None,
+            Self::CleanPlate(_) | Self::OrderedProjection(_) => None,
         }
     }
 }

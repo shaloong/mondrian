@@ -107,7 +107,7 @@ fn grey_with_exposure(asset: AssetId) -> Sequence {
     sequence
 }
 
-fn set_matte_source(
+pub(super) fn set_matte_source(
     root: &mut Sequence,
     reference: VisualSourceReference,
 ) -> mondrian_core::EffectId {
@@ -369,15 +369,13 @@ fn echo_preview_uses_each_temporal_auxiliary_context_after_seeking() {
         .flat_map(|context| context.notices.iter())
         .any(|notice| notice.fallback.effect_id() == matte_id));
     assert_eq!(pixels(&render(4, children, false)), mixed);
-    // Playback requests ordered continuity, but this graph also depends on an
-    // auxiliary Sequence. It must stay on the source-complete path rather
-    // than reaching OrderedPreview's media/title-only range worker.
+    // Requesting ordered playback still preserves the temporal samples of a
+    // stateless graph. The worker tests add an actual sequential occurrence.
     assert_eq!(pixels(&render(4, children, true)), mixed);
     assert_eq!(pixels(&render(2, children, true)), earlier);
 }
 
-#[test]
-fn historical_video_collage_preview_clamps_and_reuses_its_bound_prefix_after_seeking() {
+pub(super) fn historical_collage_sequence() -> Sequence {
     use mondrian_core::{Color, Keyframe, TimelineTime};
     let kind = EffectType::VideoCollage;
     let mut collage = instantiate_effect_node(kind.clone()).unwrap();
@@ -413,6 +411,13 @@ fn historical_video_collage_preview_clamps_and_reuses_its_bound_prefix_after_see
             color: Color::from_rgba8(40, 64, 80, 255),
         };
     sequence.video_tracks[0].clips[0].add_effect_node(collage);
+    sequence
+}
+
+#[test]
+fn historical_video_collage_preview_clamps_and_reuses_its_bound_prefix_after_seeking() {
+    use mondrian_core::TimelineTime;
+    let sequence = historical_collage_sequence();
     let programs = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
     let scratch = RefCell::new(TimelineCompositeScratch::default());
     let cancellation = ExecutionCancellationToken::new();

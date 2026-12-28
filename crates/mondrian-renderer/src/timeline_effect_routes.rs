@@ -128,8 +128,8 @@ pub struct PreparedTimelinePreviewEffectRoutes {
 impl PreparedTimelinePreviewEffectRoutes {
     /// Route every placement through the complete CPU compositor for ordered
     /// work. Keep graph admission and the route selection tied to the same node.
-    pub fn prepare_ordered(
-        node: &crate::PreparedVisualFrameNode<()>,
+    pub fn prepare_ordered<T>(
+        node: &crate::PreparedVisualFrameNode<T>,
         scratch: &TimelineCompositeScratch,
         preflight: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
     ) -> Result<Self, TimelinePreviewEffectRouteError> {

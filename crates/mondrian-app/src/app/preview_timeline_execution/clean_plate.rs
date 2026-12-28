@@ -117,14 +117,26 @@ struct Reference {
     plates: Plan,
 }
 
-struct Planner<'a, 'scope, 'media, 'aux, 'grain, MediaFrame, TitleFrame> {
-    graph: PreviewTimelineGraph<'scope>,
-    settings: &'a PreviewTimelineFrameRequest<'scope>,
-    freeze: &'a mut Option<&'media mut FreezeMedia<'media>>,
-    media: &'a mut MediaFrame,
-    title: &'a mut TitleFrame,
-    auxiliary: &'a mut Option<&'aux mut PreviewAuxiliaryAssetResolver<'aux>>,
-    grain: &'a mut Option<&'grain mut PreviewGrainGraphBinder<'grain>>,
+pub(super) struct ReferenceSources {
+    pub(super) closure: Arc<Closure>,
+    pub(super) sources: PreviewSourcePreparation,
+    pub(super) demands: Vec<PreparedPreviewSourceDemand>,
+}
+
+type PrepareReference<'a> = dyn FnMut(&Node, &PreparedClipEffectInputSample) -> Result<ReferenceSources, PreviewTimelineAbort>
+    + 'a;
+
+pub(super) enum Capture<'a> {
+    Frozen(&'a mut FreezeMedia<'a>),
+    Inline {
+        media: &'a mut dyn FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
+        title: &'a mut dyn FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
+    },
+}
+
+struct Planner<'a> {
+    prepare: &'a mut PrepareReference<'a>,
+    capture: Capture<'a>,
     remaining: u64,
     maximum_samples: usize,
     active: Vec<Stage>,
@@ -149,6 +161,48 @@ where
     MediaFrame: FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
     TitleFrame: FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
 {
+    let capture = match freeze.as_deref_mut() {
+        Some(freeze) => Capture::Frozen(freeze),
+        None => Capture::Inline { media, title },
+    };
+    prepare_with(closure, graph.scratch, capture, &mut |node, input| {
+        let sequence = std::iter::once(settings.root_sequence)
+            .chain(settings.sequences)
+            .find(|seq| seq.id == node.sequence_id() && seq.revision == node.sequence_revision())
+            .ok_or_else(|| {
+                history_error("Clean Plate owner missing from the frozen Preview snapshot")
+            })?;
+        let request = PreviewTimelineFrameRequest::new(
+            sequence,
+            settings.sequences,
+            node.frame(),
+            node.execution_resolution(),
+            settings.runtime_scale,
+            node.color_context().clone(),
+        )
+        .with_raster_requirement(settings.raster_requirement)
+        .with_title_assets(settings.title_assets.clone());
+        let mut prepared = prepare_preview_timeline_sources(graph, &request, Some(input), grain)?;
+        let demands = auxiliary_projection::prepare_sources(
+            &mut prepared,
+            graph,
+            &request,
+            auxiliary,
+            grain,
+        )?;
+        let PreviewPreparationState::Sources(sources) = prepared.state else {
+            unreachable!("references are prepared before dispatch")
+        };
+        Ok(ReferenceSources { closure: prepared.closure, sources, demands })
+    })
+}
+
+pub(super) fn prepare_with<'a>(
+    closure: &Closure,
+    scratch: &RefCell<TimelineCompositeScratch>,
+    capture: Capture<'a>,
+    prepare: &'a mut PrepareReference<'a>,
+) -> Result<Plan, PreviewTimelineAbort> {
     if !closure.nodes().iter().any(|node| {
         node.auxiliary_visual_sources()
             .iter()
@@ -156,16 +210,11 @@ where
     }) {
         return Ok(Plan::default());
     }
-    let remaining = graph.scratch.borrow().cpu_working_set_diagnostics().grant.max_active_bytes / 8;
+    let remaining = scratch.borrow().cpu_working_set_diagnostics().grant.max_active_bytes / 8;
     let maximum_samples = usize::try_from(remaining / REFERENCE_PLAN_BYTES).unwrap_or(usize::MAX);
     Planner {
-        graph,
-        settings,
-        freeze,
-        media,
-        title,
-        auxiliary,
-        grain,
+        prepare,
+        capture,
         remaining,
         maximum_samples,
         active: Vec::new(),
@@ -173,11 +222,7 @@ where
     .plan(closure)
 }
 
-impl<MediaFrame, TitleFrame> Planner<'_, '_, '_, '_, '_, MediaFrame, TitleFrame>
-where
-    MediaFrame: FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
-    TitleFrame: FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
-{
+impl Planner<'_> {
     fn plan(&mut self, closure: &Closure) -> Result<Plan, PreviewTimelineAbort> {
         let mut plan = Plan::default();
         for node in closure.nodes() {
@@ -257,7 +302,7 @@ where
         node: &Node,
         input: &PreparedClipEffectInputSample,
     ) -> Result<Reference, PreviewTimelineAbort> {
-        if self.graph.cancellation.is_canceled() {
+        if node.evaluation().execution_request().cancellation().is_canceled() {
             return Err(PreviewTimelineAbort::Unavailable(
                 PreviewUnavailability::stopped(
                     PreviewOutputStage::TimelineEvaluation,
@@ -266,37 +311,8 @@ where
             ));
         }
         self.charge(REFERENCE_PLAN_BYTES)?;
-        let sequence = std::iter::once(self.settings.root_sequence)
-            .chain(self.settings.sequences)
-            .find(|seq| seq.id == node.sequence_id() && seq.revision == node.sequence_revision())
-            .ok_or_else(|| {
-                history_error("Clean Plate owner missing from the frozen Preview snapshot")
-            })?;
-        let request = PreviewTimelineFrameRequest::new(
-            sequence,
-            self.settings.sequences,
-            node.frame(),
-            node.execution_resolution(),
-            self.settings.runtime_scale,
-            node.color_context().clone(),
-        )
-        .with_raster_requirement(self.settings.raster_requirement)
-        .with_title_assets(self.settings.title_assets.clone());
-        let mut prepared =
-            prepare_preview_timeline_sources(self.graph, &request, Some(input), self.grain)?;
-        let demands = auxiliary_projection::prepare_sources(
-            &mut prepared,
-            self.graph,
-            &request,
-            self.auxiliary,
-            self.grain,
-        )?;
-        self.charge(
-            (prepared.closure.len().saturating_sub(1) as u64).saturating_mul(REFERENCE_PLAN_BYTES),
-        )?;
-        let PreviewPreparationState::Sources(mut sources) = prepared.state else {
-            unreachable!("references are prepared before dispatch")
-        };
+        let ReferenceSources { closure, mut sources, demands } = (self.prepare)(node, input)?;
+        self.charge((closure.len().saturating_sub(1) as u64).saturating_mul(REFERENCE_PLAN_BYTES))?;
         let mut media = Vec::new();
         let mut seen = HashSet::new();
         let mut titles = HashMap::new();
@@ -314,20 +330,29 @@ where
                 }
                 PreparedPreviewSourceDemand::BasicTitle(request) => {
                     let key = request.identity();
-                    if self.freeze.is_some() {
-                        titles.entry(key).or_insert(request);
-                    } else if let Entry::Vacant(entry) = sources.titles.entry(key) {
-                        match (self.title)(request) {
-                            frame @ PreviewTimelineTitleFrame::Ready(_) => {
-                                entry.insert(frame);
-                            }
-                            PreviewTimelineTitleFrame::Pending => {
-                                return Err(PreviewTimelineAbort::Pending {
-                                    dependency: PreviewTimelinePendingDependency::BasicTitle(key),
-                                })
-                            }
-                            PreviewTimelineTitleFrame::Unavailable { reason } => {
-                                return Err(PreviewTimelineAbort::Unavailable(reason))
+                    match &mut self.capture {
+                        Capture::Frozen(_) => {
+                            titles.entry(key).or_insert(request);
+                            continue;
+                        }
+                        Capture::Inline { title, .. } => {
+                            let Entry::Vacant(entry) = sources.titles.entry(key) else {
+                                continue;
+                            };
+                            match title(request) {
+                                frame @ PreviewTimelineTitleFrame::Ready(_) => {
+                                    entry.insert(frame);
+                                }
+                                PreviewTimelineTitleFrame::Pending => {
+                                    return Err(PreviewTimelineAbort::Pending {
+                                        dependency: PreviewTimelinePendingDependency::BasicTitle(
+                                            key,
+                                        ),
+                                    })
+                                }
+                                PreviewTimelineTitleFrame::Unavailable { reason } => {
+                                    return Err(PreviewTimelineAbort::Unavailable(reason))
+                                }
                             }
                         }
                     }
@@ -337,15 +362,15 @@ where
             if !seen.insert(request.clone()) {
                 continue;
             }
-            if let Some(freeze) = self.freeze.as_deref_mut() {
+            if let Capture::Frozen(freeze) = &mut self.capture {
                 let mut cpu_request = request.clone();
                 cpu_request.cpu_working_required = true;
                 media.push((
                     request,
                     freeze(&cpu_request, validated).map_err(PreviewTimelineAbort::Unavailable)?,
                 ));
-            } else {
-                match (self.media)(request.clone()) {
+            } else if let Capture::Inline { media, .. } = &mut self.capture {
+                match media(request.clone()) {
                     PreviewTimelineMediaFrame::Ready(frame)
                         if frame.presentation_quality() == FramePresentationQuality::Ready =>
                     {
@@ -376,14 +401,8 @@ where
                 .title_bytes()
                 .ok_or_else(|| history_error("Clean Plate title byte count overflowed"))?,
         )?;
-        let plates = self.plan(&prepared.closure)?;
-        Ok(Reference {
-            closure: prepared.closure,
-            sources,
-            media,
-            titles,
-            plates,
-        })
+        let plates = self.plan(&closure)?;
+        Ok(Reference { closure, sources, media, titles, plates })
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), PreviewTimelineAbort> {

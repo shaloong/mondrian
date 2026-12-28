@@ -30,6 +30,15 @@ pub(crate) struct PreviewAuxiliaryProjectionContext {
     reservation: OnceLock<super::super::preview_auxiliary::PreviewAuxiliaryWorkReservation>,
 }
 
+impl std::fmt::Debug for PreviewAuxiliaryProjectionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewAuxiliaryProjectionContext")
+            .field("notices", &self.notices)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreviewAuxiliaryProjectionContext {
     pub(crate) fn hash_identity(&self, hasher: &mut impl std::hash::Hasher) {
         b"mondrian.preview.auxiliary-projection.v2".hash(hasher);
@@ -72,10 +81,68 @@ pub(super) type UnavailableVisualSources = HashMap<
     Vec<(Option<mondrian_core::ClipId>, VisualSourceReference)>,
 >;
 
+/// Rebuilding a projected program seals a new origin for its processor
+/// inputs. Keep the original view across preflight, DSP and playback turns,
+/// but only for the same base program and exact consumer decisions.
+#[derive(Default)]
+pub(super) struct OrderedProgramViews {
+    by_sequence: HashMap<SequenceId, Vec<OrderedProgramView>>,
+    retained: usize,
+}
+
+struct OrderedProgramView {
+    base: std::sync::Weak<PreparedVisualProgram>,
+    unavailable: Box<[VisualSourceReference]>,
+    scoped: Box<[(Option<mondrian_core::ClipId>, VisualSourceReference)]>,
+    program: Arc<PreparedVisualProgram>,
+}
+
+impl OrderedProgramViews {
+    pub(super) fn resolve(
+        &mut self,
+        projection: &SourceProjection,
+        program: &Arc<PreparedVisualProgram>,
+        path: &[PreparedVisualInstanceStep],
+    ) -> Result<Arc<PreparedVisualProgram>, String> {
+        let scoped = projection.unavailable_visual.get(path).map(Vec::as_slice).unwrap_or_default();
+        if scoped.is_empty() && projection.unavailable.is_empty() {
+            return Ok(Arc::clone(program));
+        }
+        let base = Arc::downgrade(program);
+        let entries = self.by_sequence.entry(program.sequence_id()).or_default();
+        if let Some(view) = entries.iter().find(|entry| {
+            entry.base.ptr_eq(&base)
+                && entry.unavailable.as_ref() == projection.unavailable
+                && entry.scoped.as_ref() == scoped
+        }) {
+            return Ok(Arc::clone(&view.program));
+        }
+        let view = projection.view(program, path)?;
+        let retained = self
+            .retained
+            .checked_add(view.retained_bytes_estimate())
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<OrderedProgramView>()))
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of_val(scoped)))
+            .and_then(|bytes| {
+                bytes.checked_add(std::mem::size_of_val(projection.unavailable.as_slice()))
+            })
+            .filter(|&bytes| bytes <= projection.maximum_bytes)
+            .ok_or("ordered Preview source views exceed the immutable-program metadata grant")?;
+        entries.push(OrderedProgramView {
+            base,
+            unavailable: projection.unavailable.as_slice().into(),
+            scoped: scoped.into(),
+            program: Arc::clone(&view),
+        });
+        self.retained = retained;
+        Ok(view)
+    }
+}
+
 impl SourceProjection {
     fn new(
         prepared: &PreviewTimelinePreparation,
-        graph: PreviewTimelineGraph<'_>,
+        maximum_bytes: usize,
         unavailable: Vec<VisualSourceReference>,
         unavailable_visual: UnavailableVisualSources,
     ) -> Self {
@@ -90,7 +157,7 @@ impl SourceProjection {
                 .unwrap()
                 .program()
                 .effect_registry_revision(),
-            maximum_bytes: graph.programs.borrow().diagnostics().max_retained_bytes,
+            maximum_bytes,
         }
     }
 
@@ -200,7 +267,7 @@ fn visit_graphs(
 
 fn original_queries(
     prepared: &PreviewTimelinePreparation,
-    graph: PreviewTimelineGraph<'_>,
+    scratch: &RefCell<TimelineCompositeScratch>,
 ) -> Result<Vec<PreparedPreviewSourceDemand>, PreviewTimelineAbort> {
     let mut requests = Vec::new();
     let mut seen = HashSet::new();
@@ -255,16 +322,14 @@ fn original_queries(
             if sample.placement() != target {
                 return Err(invalid("standalone Clip changed its original sample"));
             }
-            graph
-                .scratch
+            scratch
                 .borrow_mut()
                 .prepare_auxiliary_clip_frame_execution(program, request.clone(), &sample)
                 .map_err(|error| invalid(error.to_string()))?
                 .execution_plan()
                 .clone()
         } else {
-            let frame = graph
-                .scratch
+            let frame = scratch
                 .borrow_mut()
                 .prepare_timeline_frame_execution(program, request.clone())
                 .map_err(|error| invalid(error.to_string()))?;
@@ -372,6 +437,40 @@ pub(super) fn prepare_sources(
     resolver: &mut Option<&mut PreviewAuxiliaryAssetResolver<'_>>,
     grain_binding: &mut Option<&mut PreviewGrainGraphBinder<'_>>,
 ) -> Result<Vec<PreparedPreviewSourceDemand>, PreviewTimelineAbort> {
+    let maximum_bytes = graph.programs.borrow().diagnostics().max_retained_bytes;
+    prepare_sources_with(
+        prepared,
+        graph.scratch,
+        maximum_bytes,
+        resolver,
+        collect_prepared_visual_source_demands,
+        |projection, clip_input| {
+            prepare_preview_frame_closure_with_admission(
+                graph,
+                request,
+                clip_input,
+                PreviewClosureMode::Projected(projection),
+                grain_binding,
+            )
+            .map(|(closure, _)| closure)
+        },
+    )
+}
+
+/// Reach the same projection fixed point for an author snapshot or an
+/// immutable range. Ordered admission collects only auxiliary facts until
+/// the surviving occurrences can be admitted to the sequential schedule.
+pub(super) fn prepare_sources_with(
+    prepared: &mut PreviewTimelinePreparation,
+    scratch: &RefCell<TimelineCompositeScratch>,
+    maximum_bytes: usize,
+    resolver: &mut Option<&mut PreviewAuxiliaryAssetResolver<'_>>,
+    collect: impl Fn(&PreviewClosure) -> Result<Vec<PreparedPreviewSourceDemand>, PreviewUnavailability>,
+    mut reproject: impl FnMut(
+        &SourceProjection,
+        Option<&PreparedClipEffectInputSample>,
+    ) -> Result<PreviewClosure, PreviewTimelineAbort>,
+) -> Result<Vec<PreparedPreviewSourceDemand>, PreviewTimelineAbort> {
     let preview = prepared
         .original_closure
         .nodes()
@@ -379,7 +478,7 @@ pub(super) fn prepare_sources(
         .all(|node| node.program().auxiliary_preview_enabled());
     let mut queried = HashSet::new();
     for _ in 0..32 {
-        if graph.cancellation.is_canceled() {
+        if prepared.request().cancellation().is_canceled() {
             return Err(PreviewTimelineAbort::Unavailable(
                 PreviewUnavailability::stopped(
                     PreviewOutputStage::TimelineEvaluation,
@@ -391,7 +490,7 @@ pub(super) fn prepare_sources(
             && (!prepared.unavailable_auxiliary.is_empty()
                 || !prepared.unavailable_visual.is_empty())
         {
-            original_queries(prepared, graph)?
+            original_queries(prepared, scratch)?
         } else {
             prepared.demands.clone()
         };
@@ -404,18 +503,16 @@ pub(super) fn prepare_sources(
         let visual_changed = preview
             && record_unavailable_visual_sources(&prepared.closure, &mut unavailable_visual);
         if missing != prepared.unavailable_auxiliary || visual_changed {
-            let projection =
-                SourceProjection::new(prepared, graph, missing.clone(), unavailable_visual.clone());
+            let projection = SourceProjection::new(
+                prepared,
+                maximum_bytes,
+                missing.clone(),
+                unavailable_visual.clone(),
+            );
             let original = &prepared.original_closure;
             let clip_input =
                 original.node(original.root()).and_then(|root| root.clip_effect_input());
-            let closure = prepare_preview_frame_closure_with_projection(
-                graph,
-                request,
-                clip_input,
-                Some(&projection),
-                grain_binding,
-            )?;
+            let closure = reproject(&projection, clip_input)?;
             prepared.frozen_programs = projection.programs.into_inner();
             prepared.closure = Arc::new(closure);
             prepared.unavailable_auxiliary = missing;
@@ -427,8 +524,7 @@ pub(super) fn prepare_sources(
         {
             prepared.demands.clone()
         } else {
-            collect_prepared_visual_source_demands(&prepared.closure)
-                .map_err(PreviewTimelineAbort::Unavailable)?
+            collect(&prepared.closure).map_err(PreviewTimelineAbort::Unavailable)?
         };
         let current: HashSet<_> = queries
             .iter()

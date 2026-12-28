@@ -23,8 +23,11 @@ use mondrian_renderer::{
 use super::preview_access_mode::{
     MediaPreviewKey, MediaPreviewRequestIntent, PreviewMediaWorkPolicy,
 };
+use super::preview_auxiliary::{reserve_auxiliary_working_set, PreviewAuxiliaryWorkReservation};
+use super::preview_frame_store::PreviewFrameStoreAdapter;
 use super::preview_media_frame::MediaPreviewFrame;
 use super::preview_processor_feedback::PreviewProcessorFeedbackScope;
+use super::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryProjectionContext;
 use super::preview_timeline_execution::{PreviewTimelineMediaFrame, PreviewTimelineTitleFrame};
 use super::preview_title_task::PreviewTitleRasterRequest;
 use super::preview_unavailability::{PreviewOutputStage, PreviewUnavailability};
@@ -906,6 +909,11 @@ impl PreviewProcessorSourceWork {
 type SourceReply<T> = Result<T, PreviewUnavailability>;
 
 enum PreviewProcessorSourceDemand {
+    AuxiliaryWorkingSet {
+        bytes: usize,
+        projection: Option<Arc<PreviewAuxiliaryProjectionContext>>,
+        reply: mpsc::SyncSender<SourceReply<Option<PreviewAuxiliaryWorkReservation>>>,
+    },
     Media {
         keys: Vec<MediaPreviewKey>,
         ready: Vec<Option<MediaPreviewFrame>>,
@@ -938,6 +946,7 @@ impl std::fmt::Debug for PreviewProcessorSourceRequest {
             .field(
                 "sources",
                 &match &self.demand {
+                    PreviewProcessorSourceDemand::AuxiliaryWorkingSet { .. } => 0,
                     PreviewProcessorSourceDemand::Media { keys, .. } => keys.len(),
                     PreviewProcessorSourceDemand::Title { .. }
                     | PreviewProcessorSourceDemand::TitleMetadata { .. } => 1,
@@ -989,10 +998,28 @@ impl PreviewProcessorSourceRequest {
         true
     }
 
-    /// Poll through Runtime's ordinary admission path. Acquired frames are kept
-    /// across pending/admission retries, and no completion authority is created.
+    /// Media and title fixtures have no working-set authority.
+    #[cfg(test)]
     pub(crate) fn poll(
         &mut self,
+        fetch: impl FnMut(&MediaPreviewKey, PreviewMediaWorkPolicy) -> PreviewTimelineMediaFrame,
+        title: impl FnMut(&PreviewTitleRasterRequest) -> PreviewTimelineTitleFrame,
+        metadata: impl FnMut(
+            &PreviewTitleRasterRequest,
+        ) -> super::preview_title_task::PreviewTitleMetadataOutcome,
+    ) -> bool {
+        assert!(!matches!(
+            self.demand,
+            PreviewProcessorSourceDemand::AuxiliaryWorkingSet { .. }
+        ));
+        self.poll_with_store(&Default::default(), fetch, title, metadata)
+    }
+
+    /// Poll through Runtime's ordinary admission path. Acquired frames are kept
+    /// across pending/admission retries, and no completion authority is created.
+    pub(crate) fn poll_with_store(
+        &mut self,
+        store: &std::cell::RefCell<PreviewFrameStoreAdapter>,
         mut fetch: impl FnMut(&MediaPreviewKey, PreviewMediaWorkPolicy) -> PreviewTimelineMediaFrame,
         mut title: impl FnMut(&PreviewTitleRasterRequest) -> PreviewTimelineTitleFrame,
         mut metadata: impl FnMut(
@@ -1005,6 +1032,19 @@ impl PreviewProcessorSourceRequest {
         }
         self.retry_admission = false;
         let (keys, ready, reply) = match &mut self.demand {
+            PreviewProcessorSourceDemand::AuxiliaryWorkingSet { bytes, projection, reply } => {
+                let mut store = store.borrow_mut();
+                let result = (|| {
+                    if let Some(projection) = projection {
+                        projection.admit(&mut store)?;
+                    }
+                    reserve_auxiliary_working_set(&mut store, *bytes)
+                })();
+                if is_active() {
+                    let _ = reply.try_send(result);
+                }
+                return true;
+            }
             PreviewProcessorSourceDemand::Media { keys, ready, reply } => (keys, ready, reply),
             PreviewProcessorSourceDemand::Title { request, reply } => {
                 let result = title(request);
@@ -1389,6 +1429,27 @@ impl PreviewProcessorSourceClient<'_> {
         }
         self.fetch_source(policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::Media { ready: vec![None; keys.len()], keys, reply }
+        })
+    }
+
+    /// Only Runtime owns the Store. Charge the actual decoded domains of this
+    /// sample before any child or root can materialize working pixels.
+    pub(super) fn reserve_auxiliary(
+        &mut self,
+        bytes: usize,
+        projection: Option<&Arc<PreviewAuxiliaryProjectionContext>>,
+        deadline: Option<Instant>,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<Option<PreviewAuxiliaryWorkReservation>, EffectTemporalExecutionError> {
+        if bytes == 0 && projection.is_none() {
+            return Ok(None);
+        }
+        self.fetch_source(self.work.policy, deadline, control, |reply| {
+            PreviewProcessorSourceDemand::AuxiliaryWorkingSet {
+                bytes,
+                projection: projection.cloned(),
+                reply,
+            }
         })
     }
 

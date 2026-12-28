@@ -11,6 +11,9 @@ use std::time::Duration;
 #[path = "auxiliary_projection_tests.rs"]
 mod projection_tests;
 
+#[path = "ordered_tests.rs"]
+mod ordered_tests;
+
 fn planned(
     asset: &mondrian_assets::AssetRecord,
     request: &PreviewAuxiliaryAssetRequest,

@@ -3326,7 +3326,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             if !self.processor_source_scope_is_active(&request) {
                 continue;
             }
-            let done = request.poll(
+            let done = request.poll_with_store(
+                &self.frame_store,
                 |key, policy| self.media_frame_for_frozen_key(key.clone(), policy, true),
                 |request| {
                     self.title_task
@@ -4304,7 +4305,7 @@ pub(crate) use frame_evaluation::*;
 mod diagnostics;
 pub use diagnostics::*;
 mod evidence;
-mod grain_calibration;
+pub(super) mod grain_calibration;
 mod hardware_admission;
 mod media_adapter;
 mod presentation;

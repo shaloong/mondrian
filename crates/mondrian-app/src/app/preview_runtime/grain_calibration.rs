@@ -26,18 +26,19 @@ use crate::app::preview_unavailability::{PreviewOutputStage, PreviewUnavailabili
 
 const CACHE_CAPACITY: usize = 32;
 
-#[derive(Default)]
-pub(super) struct PreviewGrainCalibrationCache {
+#[derive(Clone, Default)]
+pub(in crate::app) struct PreviewGrainCalibrationCache {
     entries: VecDeque<CalibrationEntry>,
     revision: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PreviewGrainBindingUse<'a> {
+pub(in crate::app) enum PreviewGrainBindingUse<'a> {
     Materialize(&'a ExecutionCancellationToken),
     PrefetchPlan,
 }
 
+#[derive(Clone)]
 struct CalibrationEntry {
     source: MediaPreviewKey,
     settings: GrainCalibrationSettings,
@@ -70,7 +71,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         binding: PreviewGrainGraphBinding<'_>,
         graph: Arc<CompiledEffectGraph>,
         binding_use: PreviewGrainBindingUse<'_>,
-        mut observe_key: impl FnMut(&MediaPreviewKey, bool),
+        observe_key: impl FnMut(&MediaPreviewKey, bool),
     ) -> Result<Arc<CompiledEffectGraph>, PreviewTimelineAbort> {
         let media = binding.media;
         let blocked = |detail: String| {
@@ -84,6 +85,53 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             .get_asset(media.asset_id)
             .map_err(|error| blocked(error.to_string()))?
             .ok_or_else(|| blocked(format!("grain source Asset {} is missing", media.asset_id)))?;
+        let mut policy = self.media_source_work_policy(snapshot);
+        if matches!(policy.intent, MediaPreviewRequestIntent::Current(_))
+            && policy.access_mode == PreviewDecodeAccessMode::ScrubCursor
+        {
+            // Interactive calibration uses exact still decode. Playback stays
+            // in its admitted residency family with the same presentation deadline.
+            policy.access_mode = PreviewDecodeAccessMode::RandomAccessStillFrame;
+        }
+        PreviewGrainSource {
+            asset: &asset,
+            cache: &self.grain_calibration,
+            proxy_config: authoring.proxy().config(),
+            hardware: self.hardware_decode_admission.get(),
+        }
+        .bind(
+            binding,
+            graph,
+            binding_use,
+            |key| self.media_frame_for_frozen_key(key.clone(), policy, true),
+            observe_key,
+        )
+    }
+}
+
+/// Both live admission and the ordered worker calibrate the same exact
+/// original-grid picture. Only asset lookup and transport differ.
+pub(in crate::app) struct PreviewGrainSource<'a> {
+    pub asset: &'a mondrian_assets::AssetRecord,
+    pub cache: &'a std::cell::RefCell<PreviewGrainCalibrationCache>,
+    pub proxy_config: &'a mondrian_media::ProxyConfig,
+    pub hardware: crate::app::preview_hardware_admission::PreviewHardwareDecodeAdmissionState,
+}
+
+impl PreviewGrainSource<'_> {
+    pub fn bind(
+        &self,
+        binding: PreviewGrainGraphBinding<'_>,
+        graph: Arc<CompiledEffectGraph>,
+        binding_use: PreviewGrainBindingUse<'_>,
+        mut fetch: impl FnMut(&MediaPreviewKey) -> PreviewTimelineMediaFrame,
+        mut observe_key: impl FnMut(&MediaPreviewKey, bool),
+    ) -> Result<Arc<CompiledEffectGraph>, PreviewTimelineAbort> {
+        let media = binding.media;
+        let asset = self.asset;
+        let blocked = |detail: String| {
+            PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, detail)
+        };
         let stream =
             asset.media_probe().and_then(|probe| probe.primary_video()).ok_or_else(|| {
                 blocked(format!(
@@ -100,14 +148,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     ))
                 })?;
         let input_color = binding.color_context.media_input(media.auto_tone_map);
-        let mut policy = self.media_source_work_policy(snapshot);
-        if matches!(policy.intent, MediaPreviewRequestIntent::Current(_))
-            && policy.access_mode == PreviewDecodeAccessMode::ScrubCursor
-        {
-            // Interactive calibration uses exact still decode. Playback stays
-            // in its admitted residency family with the same presentation deadline.
-            policy.access_mode = PreviewDecodeAccessMode::RandomAccessStillFrame;
-        }
         let mut interruption = None;
         let result = graph.bind_grain_calibration_from_media(
             |request: GrainCalibrationRequest| {
@@ -118,7 +158,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     return Ok(None);
                 };
                 let source = resolve_preview_media_source(PreviewMediaSourceRequest {
-                    asset: &asset,
+                    asset,
                     color_space_override: media.color_space_override,
                     alpha_interpretation: media.alpha_interpretation,
                     picture_overrides: PictureInterpretationOverrides {
@@ -129,9 +169,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     input_color: &input_color,
                     prefer_proxy: false,
                     request_missing_proxy_generation: false,
-                    proxy_config: authoring.proxy().config(),
+                    proxy_config: self.proxy_config,
                     proxy_color: None,
-                    hardware_admission: self.hardware_decode_admission.get(),
+                    hardware_admission: self.hardware,
                     cpu_working_required: true,
                     representation_quality: PreviewRepresentationQuality::Full,
                 });
@@ -146,7 +186,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 };
                 let settings = request.settings();
                 let cached = {
-                    let mut cache = self.grain_calibration.borrow_mut();
+                    let mut cache = self.cache.borrow_mut();
                     cache.lookup(&key, settings)
                 };
                 if let Some(observation) = cached {
@@ -161,7 +201,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     observe_key(&key, false);
                     return Ok(None);
                 };
-                let frame = self.media_frame_for_frozen_key(key.clone(), policy, true);
+                let frame = fetch(&key);
                 observe_key(
                     &key,
                     matches!(&frame, PreviewTimelineMediaFrame::Pending { .. }),
@@ -210,7 +250,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     },
                     profile,
                 };
-                self.grain_calibration.borrow_mut().insert(key, settings, observation.clone());
+                self.cache.borrow_mut().insert(key, settings, observation.clone());
                 Ok(Some(observation))
             },
             |offset| {
