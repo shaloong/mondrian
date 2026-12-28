@@ -142,6 +142,7 @@ impl OrderedProgramViews {
 impl SourceProjection {
     fn new(
         prepared: &PreviewTimelinePreparation,
+        registry_revision: u64,
         maximum_bytes: usize,
         unavailable: Vec<VisualSourceReference>,
         unavailable_visual: UnavailableVisualSources,
@@ -151,12 +152,7 @@ impl SourceProjection {
             unavailable,
             unavailable_visual,
             unscoped_views: RefCell::new(HashMap::new()),
-            registry_revision: prepared
-                .original_closure
-                .node(prepared.original_closure.root())
-                .unwrap()
-                .program()
-                .effect_registry_revision(),
+            registry_revision,
             maximum_bytes,
         }
     }
@@ -503,16 +499,18 @@ pub(super) fn prepare_sources_with(
         let visual_changed = preview
             && record_unavailable_visual_sources(&prepared.closure, &mut unavailable_visual);
         if missing != prepared.unavailable_auxiliary || visual_changed {
+            let original = &prepared.original_closure;
+            let root = original.node(original.root()).ok_or_else(|| {
+                invalid("cannot reproject auxiliary inputs without the original root")
+            })?;
             let projection = SourceProjection::new(
                 prepared,
+                root.program().effect_registry_revision(),
                 maximum_bytes,
                 missing.clone(),
                 unavailable_visual.clone(),
             );
-            let original = &prepared.original_closure;
-            let clip_input =
-                original.node(original.root()).and_then(|root| root.clip_effect_input());
-            let closure = reproject(&projection, clip_input)?;
+            let closure = reproject(&projection, root.clip_effect_input())?;
             prepared.frozen_programs = projection.programs.into_inner();
             prepared.closure = Arc::new(closure);
             prepared.unavailable_auxiliary = missing;

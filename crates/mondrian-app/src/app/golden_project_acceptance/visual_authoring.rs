@@ -931,7 +931,7 @@ fn execute_visual_frame(state: &AppState, frame: i64) -> anyhow::Result<VisualEx
             _ => None,
         })
         .context("resolved Preview contains no Cross Dissolve input")
-        .and_then(|input| preview_transition_input_effect_signature(input.as_ref()))?;
+        .and_then(preview_transition_input_effect_signature)?;
     ensure!(
         preview_left_effect_evidence == export_left_effect_evidence,
         "Preview and Export compiled different Clip effect graphs or kernel nodes"

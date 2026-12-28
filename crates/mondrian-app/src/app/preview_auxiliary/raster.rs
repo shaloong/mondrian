@@ -309,8 +309,7 @@ pub(crate) fn preflight_auxiliary_composite(
             }
             ResolvedPreviewElement::CrossDissolve { left, right, .. } => {
                 for input in [left, right] {
-                    if let ResolvedPreviewTransitionInput::Media { frame, effect_graph, .. } =
-                        input.as_ref()
+                    if let ResolvedPreviewTransitionInput::Media { frame, effect_graph, .. } = input
                     {
                         media(frame, effect_graph)?;
                     }
@@ -335,7 +334,7 @@ pub(crate) fn preflight_auxiliary_composite(
                     if let ResolvedPreviewTransitionInput::SolidColor(layer)
                     | ResolvedPreviewTransitionInput::HeterogeneousSolidColor {
                         layer, ..
-                    } = input.as_ref()
+                    } = input
                     {
                         graph(&layer.effect_graph, canvas)?;
                     }

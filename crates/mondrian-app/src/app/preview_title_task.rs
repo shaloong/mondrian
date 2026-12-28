@@ -131,7 +131,7 @@ enum PreviewTitleTaskResult {
 
 enum PreviewTitleJob {
     Raster {
-        request: PreviewTitleRasterRequest,
+        request: Box<PreviewTitleRasterRequest>,
         with_pixels: bool,
     },
     FontCatalog,
@@ -319,8 +319,10 @@ impl PreviewTitleTask {
                 "Basic Title worker is unavailable".to_owned(),
             ));
         };
-        match jobs.try_send(PreviewTitleJob::Raster { request: request.into_owned(), with_pixels })
-        {
+        match jobs.try_send(PreviewTitleJob::Raster {
+            request: Box::new(request.into_owned()),
+            with_pixels,
+        }) {
             Ok(()) => {
                 self.completed_order.retain(|cached| *cached != identity);
                 self.cache.insert(

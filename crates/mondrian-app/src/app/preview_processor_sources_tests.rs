@@ -20,6 +20,43 @@ use mondrian_renderer::{
 mod named;
 
 #[test]
+fn source_transport_retries_the_same_request_until_disconnect() {
+    let fixture = source_scope_fixture();
+    let work = PreviewProcessorSourceWork::from_bindings(
+        fixture.policy,
+        [(fixture.original, fixture.key.clone())],
+    );
+    let scope = PreviewProcessorFeedbackScope {
+        key: None,
+        generation: 1,
+        epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
+    };
+    let mut addresses = Vec::new();
+    let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
+        assert!(request.is_active());
+        addresses.push(std::ptr::from_ref(request.as_ref()));
+        if addresses.len() < 3 {
+            Err(mpsc::TrySendError::Full(request))
+        } else {
+            Err(mpsc::TrySendError::Disconnected(request))
+        }
+    };
+    let result = PreviewProcessorSourceClient::new(scope, &work, &mut publish).fetch(
+        vec![fixture.key],
+        None,
+        &mut EffectProcessorControl::uncancelled(),
+    );
+    assert!(matches!(
+        result,
+        Err(EffectTemporalExecutionError::CustomProcessor(
+            mondrian_effects::EffectExecutionError::InputUnavailable { ref reason }
+        )) if reason.contains("transport disconnected")
+    ));
+    assert_eq!(addresses.len(), 3);
+    assert!(addresses.iter().all(|&address| address == addresses[0]));
+}
+
+#[test]
 fn expired_media_and_title_waits_refuse_before_transport_publication() {
     let fixture = source_scope_fixture();
     let work = PreviewProcessorSourceWork::from_bindings(
@@ -27,11 +64,7 @@ fn expired_media_and_title_waits_refuse_before_transport_publication() {
         [(fixture.original.clone(), fixture.key.clone())],
     );
     let published = std::cell::Cell::new(0);
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original bounded transport returns its owned request"
-    )]
-    let mut publish = |request: PreviewProcessorSourceRequest| {
+    let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
         published.set(published.get() + 1);
         Err(mpsc::TrySendError::Disconnected(request))
     };
@@ -153,11 +186,7 @@ fn source_wait_publishes_the_earliest_owner_deadline() {
             policy,
             [(fixture.original.clone(), fixture.key.clone())],
         );
-        #[expect(
-            clippy::result_large_err,
-            reason = "The original bounded transport returns its owned request"
-        )]
-        let mut publish = |request: PreviewProcessorSourceRequest| {
+        let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
             observed.push(request.policy.deadline);
             Err(mpsc::TrySendError::Disconnected(request))
         };
@@ -192,11 +221,7 @@ fn retired_source_wait_does_not_consume_queued_producer_reply() {
         [(fixture.original, fixture.key.clone())],
     );
     let pending = std::cell::RefCell::new(None);
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original bounded transport returns its owned request"
-    )]
-    let mut publish = |request: PreviewProcessorSourceRequest| {
+    let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
         assert!(pending.replace(Some(request)).is_none());
         Ok(())
     };
@@ -541,11 +566,7 @@ fn node_scoped_source_consumer_keeps_duplicate_instances_and_refuses_foreign_nod
         "an unscoped caller must still refuse conflicting original facts"
     );
     let mut published = Vec::new();
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original bounded transport returns its owned request on backpressure"
-    )]
-    let mut publish = |mut request: PreviewProcessorSourceRequest| {
+    let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
         let PreviewProcessorSourceDemand::Media { keys: requested_keys, .. } = &request.demand
         else {
             panic!("original media control requires media demand")
@@ -993,11 +1014,7 @@ fn processor_source_reuses_frozen_decode_origin_for_exact_historical_clip_scope(
             epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
         };
         let mut published = Vec::new();
-        #[expect(
-            clippy::result_large_err,
-            reason = "Matches production backpressure: the original owned request returns without allocating a rejection carrier"
-        )]
-        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
             let PreviewProcessorSourceDemand::Media { keys: requested_keys, .. } = &request.demand
             else {
                 panic!("original media control requires media demand")
@@ -1218,10 +1235,6 @@ fn processor_source_origin_refuses_foreign_jobs_and_conflicting_decode_recipes()
                 generation: owner.generation(),
                 epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
             };
-            #[expect(
-                clippy::result_large_err,
-                reason = "Matches production backpressure: the original owned request returns without allocating a rejection carrier"
-            )]
             let mut publish = |_| panic!("ambiguous source cannot publish decoder work");
             let mut client = PreviewProcessorSourceClient::new(scope, &conflicting, &mut publish);
             let error = client
@@ -1453,7 +1466,7 @@ fn processor_source_frozen_waves_retire_before_the_next_reference() {
         policy,
         [] as [(Arc<PreparedTimelineClipInputPlan>, MediaPreviewKey); 0],
     );
-    let mut publish = |mut request: PreviewProcessorSourceRequest| {
+    let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
         let mut store = store.borrow_mut();
         let key = {
             let PreviewProcessorSourceDemand::Media { keys, .. } = &request.demand else {
@@ -1504,7 +1517,7 @@ fn processor_source_frozen_waves_retire_before_the_next_reference() {
         1
     );
     assert!(store.borrow_mut().media_frame(&keys[0]).is_some());
-    let mut publish_wrong_sample = |mut request: PreviewProcessorSourceRequest| {
+    let mut publish_wrong_sample = |mut request: Box<PreviewProcessorSourceRequest>| {
         assert!(request.poll(
             |_, _| {
                 PreviewTimelineMediaFrame::Ready(test_frame().with_source_key(keys[0].clone()))

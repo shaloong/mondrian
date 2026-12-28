@@ -673,7 +673,7 @@ impl OrderedPreview {
                 unavailable_auxiliary: Vec::new(),
                 projection_context: None,
                 demands,
-                state: PreviewPreparationState::Sources(PreviewSourcePreparation::default()),
+                state: PreviewPreparationState::Sources(Box::default()),
                 author_snapshot: None,
                 graph_budget: self.graph_budget,
                 runtime_scale: self.runtime_scale,
@@ -698,7 +698,7 @@ impl OrderedPreview {
             drop(prepared.original_closure);
             (
                 Arc::unwrap_or_clone(prepared.closure),
-                sources,
+                *sources,
                 prepared.projection_context,
             )
         };

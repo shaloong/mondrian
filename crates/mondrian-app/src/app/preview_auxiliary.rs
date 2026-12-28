@@ -220,7 +220,7 @@ pub(crate) struct ResolvedPreviewAuxiliarySource {
 #[derive(PartialEq, Eq)]
 pub(crate) enum PreviewAuxiliaryEvidence {
     Asset(Box<ResolvedAuxiliaryAssetEvidence>),
-    Visual(ResolvedAuxiliaryVisualEvidence),
+    Visual(Box<ResolvedAuxiliaryVisualEvidence>),
 }
 
 #[derive(PartialEq, Eq)]

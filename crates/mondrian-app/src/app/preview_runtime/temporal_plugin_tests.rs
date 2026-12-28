@@ -535,20 +535,16 @@ fn complete_cpu_route_remains_authoritative_for_gpu_capable_source_pixels() {
         unreachable!()
     };
     let transition = [ResolvedPreviewElement::CrossDissolve {
-        left: Box::new(
-            crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Media {
-                frame,
-                opacity: 1.0,
-                blend_mode: BlendMode::Normal,
-                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                effect_graph,
-                prepared_effect_route,
-                frame_seed: 0,
-            },
-        ),
-        right: Box::new(
-            crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Transparent,
-        ),
+        left: crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Media {
+            frame: Box::new(frame),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_graph,
+            prepared_effect_route,
+            frame_seed: 0,
+        },
+        right: crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Transparent,
         progress: 0.5,
     }];
     assert_eq!(

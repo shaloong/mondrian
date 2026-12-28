@@ -725,11 +725,7 @@ fn original_preview_node_prepares_historical_named_pixels_on_the_existing_transp
                 Err(crate::app::preview_render_cache_identity::PreviewRenderCacheIdentityError::InvocationInputs)
             ), "an incomplete invocation dependency set is never a persistent cache identity");
         }
-        #[expect(
-            clippy::result_large_err,
-            reason = "Existing bounded source transport returns the original owned request on backpressure"
-        )]
-        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
             let PreviewProcessorSourceDemand::Media { keys: requested_keys, .. } = &request.demand
             else {
                 panic!("original media control requires media demand")

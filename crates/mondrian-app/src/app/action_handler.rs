@@ -3674,7 +3674,7 @@ mod tests {
         state.dispatch_action(change).unwrap();
         assert_eq!(
             state.active_sequence().unwrap().scene_lights.as_slice(),
-            &[light.clone()]
+            std::slice::from_ref(&light)
         );
         state.undo_timeline().unwrap();
         assert!(state.active_sequence().unwrap().scene_lights.is_empty());
@@ -9981,11 +9981,7 @@ mod tests {
             (state, clip_id, effect_id)
         }
 
-        fn effect_ref<'a>(
-            state: &'a AppState,
-            clip_id: ClipId,
-            effect_id: EffectId,
-        ) -> &'a EffectNode {
+        fn effect_ref(state: &AppState, clip_id: ClipId, effect_id: EffectId) -> &EffectNode {
             state
                 .active_sequence()
                 .expect("sequence")
@@ -9997,11 +9993,11 @@ mod tests {
                 .expect("effect")
         }
 
-        fn effect_mut<'a>(
-            state: &'a mut AppState,
+        fn effect_mut(
+            state: &mut AppState,
             clip_id: ClipId,
             effect_id: EffectId,
-        ) -> &'a mut EffectNode {
+        ) -> &mut EffectNode {
             state
                 .active_sequence_mut_uncommitted()
                 .expect("sequence")

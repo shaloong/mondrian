@@ -430,7 +430,7 @@ fn preview_clean_plate_dispatches_frozen_media_one_reference_at_a_time() {
     let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
         let sources = work.processor_sources(policy, |request| Ok(make_key(&request))).unwrap();
         let scope = PreviewProcessorFeedbackScope { key: None, generation: 0, epoch };
-        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
             let mut count = 0;
             assert!(request.poll(
                 |key, policy| {
@@ -2577,12 +2577,9 @@ fn temporal_transition_keeps_both_exact_endpoint_values() {
     else {
         panic!("both temporal endpoints must lower as their prepared pixel values");
     };
+    assert!(matches!(left, ResolvedPreviewTransitionInput::Media { .. }));
     assert!(matches!(
-        left.as_ref(),
-        ResolvedPreviewTransitionInput::Media { .. }
-    ));
-    assert!(matches!(
-        right.as_ref(),
+        right,
         ResolvedPreviewTransitionInput::Media { .. }
     ));
     assert_eq!(*progress, 0.5);

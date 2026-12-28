@@ -65,8 +65,8 @@ pub(crate) enum ResolvedPreviewElement {
         frame_seed: i64,
     },
     CrossDissolve {
-        left: Box<ResolvedPreviewTransitionInput>,
-        right: Box<ResolvedPreviewTransitionInput>,
+        left: ResolvedPreviewTransitionInput,
+        right: ResolvedPreviewTransitionInput,
         progress: f32,
     },
 }
@@ -99,7 +99,9 @@ pub(crate) enum ResolvedPreviewTransitionInput {
         prepared_route: Box<PreparedHeterogeneousEffectRoute>,
     },
     Media {
-        frame: MediaPreviewFrame,
+        // Keep the endpoints inline. Only a media endpoint needs to
+        // carry a large frame descriptor and its store lease.
+        frame: Box<MediaPreviewFrame>,
         opacity: f32,
         blend_mode: BlendMode,
         transform: [f32; 6],
@@ -1443,7 +1445,7 @@ pub(crate) fn resolved_preview_decode_execution(
             }
             ResolvedPreviewElement::CrossDissolve { left, right, .. } => {
                 for input in [left, right] {
-                    if let ResolvedPreviewTransitionInput::Media { frame, .. } = input.as_ref() {
+                    if let ResolvedPreviewTransitionInput::Media { frame, .. } = input {
                         summary.accumulate(frame.decode_execution());
                     }
                 }
@@ -1914,11 +1916,8 @@ mod heterogeneous_tests {
             unreachable!("Solid helper must retain its procedural route")
         };
         let transition = ResolvedPreviewElement::CrossDissolve {
-            left: Box::new(ResolvedPreviewTransitionInput::HeterogeneousSolidColor {
-                layer,
-                prepared_route,
-            }),
-            right: Box::new(ResolvedPreviewTransitionInput::Transparent),
+            left: ResolvedPreviewTransitionInput::HeterogeneousSolidColor { layer, prepared_route },
+            right: ResolvedPreviewTransitionInput::Transparent,
             progress: 0.5,
         };
         let prepared = prepare_gpu_composite_layers_with_heterogeneous_effects(
@@ -1950,7 +1949,7 @@ mod heterogeneous_tests {
     fn cross_dissolve_zero_weight_endpoint_creates_no_cpu_prefix_item() {
         let graph = tracer_graph();
         let transition = ResolvedPreviewElement::CrossDissolve {
-            left: Box::new(match media(Arc::clone(&graph), 11) {
+            left: match media(Arc::clone(&graph), 11) {
                 ResolvedPreviewElement::Media {
                     frame,
                     opacity,
@@ -1960,7 +1959,7 @@ mod heterogeneous_tests {
                     prepared_effect_route,
                     frame_seed,
                 } => ResolvedPreviewTransitionInput::Media {
-                    frame,
+                    frame: Box::new(frame),
                     opacity,
                     blend_mode,
                     transform,
@@ -1969,8 +1968,8 @@ mod heterogeneous_tests {
                     frame_seed,
                 },
                 _ => unreachable!("media helper"),
-            }),
-            right: Box::new(match media(graph, 12) {
+            },
+            right: match media(graph, 12) {
                 ResolvedPreviewElement::Media {
                     frame,
                     opacity,
@@ -1980,7 +1979,7 @@ mod heterogeneous_tests {
                     prepared_effect_route,
                     frame_seed,
                 } => ResolvedPreviewTransitionInput::Media {
-                    frame,
+                    frame: Box::new(frame),
                     opacity,
                     blend_mode,
                     transform,
@@ -1989,7 +1988,7 @@ mod heterogeneous_tests {
                     frame_seed,
                 },
                 _ => unreachable!("media helper"),
-            }),
+            },
             progress: 0.0,
         };
         let prepared = prepare_gpu_composite_layers_with_heterogeneous_effects(

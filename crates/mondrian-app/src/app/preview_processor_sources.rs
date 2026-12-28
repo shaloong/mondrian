@@ -1143,14 +1143,19 @@ impl Drop for SourceWaitOwner {
     }
 }
 
+/// The bounded channel returns this same allocation on backpressure. The
+/// producer keeps its deadline, cancellation owner, reply port and frame
+/// leases intact for the next attempt.
+pub(crate) type PreviewSourcePublisher<'a> = dyn FnMut(
+        Box<PreviewProcessorSourceRequest>,
+    ) -> Result<(), mpsc::TrySendError<Box<PreviewProcessorSourceRequest>>>
+    + 'a;
+
 pub(crate) struct PreviewProcessorSourceClient<'a> {
     scope: PreviewProcessorFeedbackScope,
     work: &'a PreviewProcessorSourceWork,
     resolved: &'a [super::preview_viewer_plan::ResolvedPreviewElement],
-    publish: &'a mut dyn FnMut(
-        PreviewProcessorSourceRequest,
-    )
-        -> Result<(), mpsc::TrySendError<PreviewProcessorSourceRequest>>,
+    publish: &'a mut PreviewSourcePublisher<'a>,
 }
 
 impl<'a> PreviewProcessorSourceClient<'a> {
@@ -1176,10 +1181,7 @@ impl<'a> PreviewProcessorSourceClient<'a> {
     pub(crate) fn new(
         scope: PreviewProcessorFeedbackScope,
         work: &'a PreviewProcessorSourceWork,
-        publish: &'a mut dyn FnMut(
-            PreviewProcessorSourceRequest,
-        )
-            -> Result<(), mpsc::TrySendError<PreviewProcessorSourceRequest>>,
+        publish: &'a mut PreviewSourcePublisher<'a>,
     ) -> Self {
         Self { scope, work, publish, resolved: &[] }
     }
@@ -1560,24 +1562,32 @@ impl PreviewProcessorSourceClient<'_> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let active = Arc::new(AtomicBool::new(true));
         let _owner = SourceWaitOwner(active.clone());
-        let mut request = PreviewProcessorSourceRequest {
+        let request = PreviewProcessorSourceRequest {
             scope: self.scope,
             policy,
             demand: demand(reply),
             active,
             retry_admission: false,
         };
-        loop {
-            check()?;
-            match (self.publish)(request) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(back)) => {
-                    request = back;
-                    std::thread::park_timeout(poll_wait());
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    check()?;
-                    return Err(unavailable("source request transport disconnected".into()));
+        check()?;
+        if self.resolved.is_empty()
+            || !request.try_reply_from_resolved(
+                super::preview_viewer_plan::resolved_preview_media_frames(self.resolved),
+            )
+        {
+            let mut request = Box::new(request);
+            loop {
+                match (self.publish)(request) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(back)) => {
+                        request = back;
+                        std::thread::park_timeout(poll_wait());
+                        check()?;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        check()?;
+                        return Err(unavailable("source request transport disconnected".into()));
+                    }
                 }
             }
         }

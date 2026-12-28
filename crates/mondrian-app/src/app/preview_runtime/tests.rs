@@ -5238,27 +5238,25 @@ fn gpu_composite_layers_lower_cross_dissolve_as_typed_two_input_node() {
     )
     .expect("compile identity graph");
     let elements = vec![ResolvedPreviewElement::CrossDissolve {
-        left: Box::new(ResolvedPreviewTransitionInput::Media {
-            frame: test_media_frame_with_size(180, 320, 180, 42),
+        left: ResolvedPreviewTransitionInput::Media {
+            frame: Box::new(test_media_frame_with_size(180, 320, 180, 42)),
             opacity: 0.8,
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_graph: Arc::clone(&effect_graph),
             prepared_effect_route: None,
             frame_seed: 7,
-        }),
-        right: Box::new(ResolvedPreviewTransitionInput::SolidColor(
-            TimelineSolidColorLayer {
-                color: Color { r: 0.1, g: 0.2, b: 0.3, a: 0.6 },
-                opacity: 0.75,
-                blend_mode: BlendMode::Normal,
-                transform: [0.75, 0.0, 0.125, 0.0, 0.75, 0.125],
-                effect_graph,
-                frame_seed: 8,
+        },
+        right: ResolvedPreviewTransitionInput::SolidColor(TimelineSolidColorLayer {
+            color: Color { r: 0.1, g: 0.2, b: 0.3, a: 0.6 },
+            opacity: 0.75,
+            blend_mode: BlendMode::Normal,
+            transform: [0.75, 0.0, 0.125, 0.0, 0.75, 0.125],
+            effect_graph,
+            frame_seed: 8,
 
-                processor_input_plan: None,
-            },
-        )),
+            processor_input_plan: None,
+        }),
         progress: 0.25,
     }];
 
@@ -22617,11 +22615,7 @@ fn cpu_temporal_reuse_shares_working_pixels_under_one_residency_charge() {
             generation: 1,
             epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
         };
-        #[expect(
-            clippy::result_large_err,
-            reason = "Return the original request on a miss"
-        )]
-        let mut publish = |request: PreviewProcessorSourceRequest| {
+        let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
             if request.try_reply_from_resolved(std::iter::once(input)) {
                 Ok(())
             } else {

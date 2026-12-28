@@ -175,7 +175,7 @@ fn ordered_fixture_at(
             generation: 42,
             epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
         };
-        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
             assert!(request.poll_with_store(
                 &store,
                 |key, _| {

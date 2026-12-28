@@ -491,10 +491,10 @@ pub(crate) fn resolve_preview_picture_media_demands(
                 resolver(&request)?.media_request
             }
         };
-        if let Some(request) = request {
-            if seen_media.insert(request.clone()) {
-                media.push(request);
-            }
+        if let Some(request) = request
+            && seen_media.insert(request.clone())
+        {
+            media.push(request);
         }
     }
     Ok(media)
@@ -559,7 +559,7 @@ fn prepare_preview_timeline_sources(
         unavailable_auxiliary: Vec::new(),
         projection_context: None,
         demands,
-        state: PreviewPreparationState::Sources(PreviewSourcePreparation::default()),
+        state: PreviewPreparationState::Sources(Box::default()),
         author_snapshot: graph.author_snapshot,
         graph_budget: graph.heterogeneous_graph_budget,
         runtime_scale: request.runtime_scale,
@@ -886,7 +886,7 @@ where
                 unavailable_auxiliary: Vec::new(),
                 projection_context: None,
                 demands,
-                state: PreviewPreparationState::Sources(PreviewSourcePreparation::default()),
+                state: PreviewPreparationState::Sources(Box::default()),
                 author_snapshot: graph.author_snapshot,
                 graph_budget: graph.heterogeneous_graph_budget,
                 runtime_scale,
@@ -1093,7 +1093,7 @@ where
         }
     };
     let sources = match &mut preparation.state {
-        PreviewPreparationState::Sources(sources) => std::mem::take(sources),
+        PreviewPreparationState::Sources(sources) => std::mem::take(sources.as_mut()),
         PreviewPreparationState::Executing(_) => unreachable!("handled dispatched work"),
     };
     let auxiliary_estimate = match auxiliary_budget::estimate_prepared_auxiliary_working_set(
@@ -3654,7 +3654,9 @@ struct PreviewTimelineWorkOwner {
 }
 
 enum PreviewPreparationState {
-    Sources(PreviewSourcePreparation),
+    // Pending retries own the five source indexes. Once dispatched only
+    // the work owner and its cancellation interest travel with the request.
+    Sources(Box<PreviewSourcePreparation>),
     Executing(PreviewTimelineWorkOwner),
 }
 
@@ -4195,10 +4197,10 @@ fn collect_prepared_auxiliary_source_demands(
                         role: PreviewMediaSourceRole::Auxiliary,
                         root_composite_input: false,
                     });
-                } else if let Some(request) = temporal_preview_asset_request(node, key)? {
-                    if seen.insert(request.clone()) {
-                        demands.push(PreparedPreviewSourceDemand::Auxiliary(request));
-                    }
+                } else if let Some(request) = temporal_preview_asset_request(node, key)?
+                    && seen.insert(request.clone())
+                {
+                    demands.push(PreparedPreviewSourceDemand::Auxiliary(request));
                 }
                 Ok(())
             },
@@ -4682,8 +4684,8 @@ where
                     &temporal_layers,
                 )?;
                 resolved.push(ResolvedPreviewElement::CrossDissolve {
-                    left: Box::new(left),
-                    right: Box::new(right),
+                    left,
+                    right,
                     progress: transition.progress as f32,
                 });
             }
@@ -4745,7 +4747,7 @@ fn bind_resolved_preview_auxiliary(
         }
         ResolvedPreviewElement::CrossDissolve { left, right, .. } => {
             for (side, input) in [(TransitionLeft, left), (TransitionRight, right)] {
-                match input.as_ref() {
+                match input {
                     ResolvedPreviewTransitionInput::Transparent => {}
                     ResolvedPreviewTransitionInput::SolidColor(layer)
                     | ResolvedPreviewTransitionInput::HeterogeneousSolidColor { layer, .. } => {
@@ -4787,20 +4789,22 @@ fn bind_resolved_preview_auxiliary(
                     .ok_or_else(|| refused("Clean Plate lost its actual image grid"))?;
                 bound.push(ResolvedPreviewAuxiliarySource {
                     slot: spec.slot(),
-                    evidence: PreviewAuxiliaryEvidence::Visual(ResolvedAuxiliaryVisualEvidence {
-                        address: key.address,
-                        sequence_id: node.sequence_id(),
-                        revision: node.sequence_revision(),
-                        time: mondrian_core::VisualSourceTimeSample {
-                            requested_time: node.time(),
-                            source_sample: Some(mondrian_core::SourceSampleTarget::covering(
-                                node.time(),
-                            )),
-                            out_of_range: false,
+                    evidence: PreviewAuxiliaryEvidence::Visual(Box::new(
+                        ResolvedAuxiliaryVisualEvidence {
+                            address: key.address,
+                            sequence_id: node.sequence_id(),
+                            revision: node.sequence_revision(),
+                            time: mondrian_core::VisualSourceTimeSample {
+                                requested_time: node.time(),
+                                source_sample: Some(mondrian_core::SourceSampleTarget::covering(
+                                    node.time(),
+                                )),
+                                out_of_range: false,
+                            },
+                            domain,
+                            working_color_space: node.color_context().working_color_space(),
                         },
-                        domain,
-                        working_color_space: node.color_context().working_color_space(),
-                    }),
+                    )),
                     frame: Some(frame.clone()),
                 });
                 continue;
@@ -4828,7 +4832,7 @@ fn bind_resolved_preview_auxiliary(
                 }
                 bound.push(ResolvedPreviewAuxiliarySource {
                     slot: spec.slot(),
-                    evidence: PreviewAuxiliaryEvidence::Visual(evidence),
+                    evidence: PreviewAuxiliaryEvidence::Visual(Box::new(evidence)),
                     frame,
                 });
                 continue;
@@ -5114,7 +5118,7 @@ where
             ))
         })?;
         return Ok(ResolvedPreviewTransitionInput::Media {
-            frame: temporal.frame.clone(),
+            frame: Box::new(temporal.frame.clone()),
             opacity,
             blend_mode,
             transform,
@@ -5191,7 +5195,7 @@ where
                 ))
             })?;
             ResolvedPreviewTransitionInput::Media {
-                frame,
+                frame: Box::new(frame),
                 opacity: media.opacity,
                 blend_mode: media.blend_mode,
                 transform,
@@ -5216,7 +5220,7 @@ where
                 &mut prepared_effect_route,
             )?;
             ResolvedPreviewTransitionInput::Media {
-                frame,
+                frame: Box::new(frame),
                 opacity: title.opacity,
                 blend_mode: title.blend_mode,
                 transform,
@@ -5248,7 +5252,7 @@ where
                 ))
             })?;
             ResolvedPreviewTransitionInput::Media {
-                frame,
+                frame: Box::new(frame),
                 opacity: nested.opacity,
                 blend_mode: nested.blend_mode,
                 transform,

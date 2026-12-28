@@ -1281,25 +1281,25 @@ fn visual_execution_worker(
             catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 execution.payload.apply_test_control();
-                #[expect(clippy::result_large_err, reason = "Backpressure returns the same source request and leases without allocating a new refusal carrier")]
                 let mut publish_source = |request| match results
-                        .try_send(VisualExecutionTaskResult::SourceRequest(Box::new(request)))
-                    {
-                        Ok(()) => {
-                            work_notifier.result_became_pollable();
-                            Ok(())
-                        }
-                        Err(mpsc::TrySendError::Full(
-                            VisualExecutionTaskResult::SourceRequest(request),
-                        )) => Err(mpsc::TrySendError::Full(*request)),
-                        Err(mpsc::TrySendError::Disconnected(
-                            VisualExecutionTaskResult::SourceRequest(request),
-                        )) => Err(mpsc::TrySendError::Disconnected(*request)),
-                        _ => unreachable!("source publication returns its original payload"),
-                    };
-                let confirmation = execution.payload.viewer_edit_confirmation.filter(|confirmation| {
-                    executor.with_composite_scratch(|scratch| confirmation.arm(scratch))
-                });
+                    .try_send(VisualExecutionTaskResult::SourceRequest(request))
+                {
+                    Ok(()) => {
+                        work_notifier.result_became_pollable();
+                        Ok(())
+                    }
+                    Err(mpsc::TrySendError::Full(VisualExecutionTaskResult::SourceRequest(
+                        request,
+                    ))) => Err(mpsc::TrySendError::Full(request)),
+                    Err(mpsc::TrySendError::Disconnected(
+                        VisualExecutionTaskResult::SourceRequest(request),
+                    )) => Err(mpsc::TrySendError::Disconnected(request)),
+                    _ => unreachable!("source publication returns its original payload"),
+                };
+                let confirmation =
+                    execution.payload.viewer_edit_confirmation.filter(|confirmation| {
+                        executor.with_composite_scratch(|scratch| confirmation.arm(scratch))
+                    });
                 let result = execute_visual_payload(
                     execution.payload,
                     identity,
@@ -1364,12 +1364,7 @@ fn execute_visual_payload(
     broker: &VisualExecutionBroker,
     executor: &mut HeterogeneousCpuPrefixBatchExecutor,
     ordered_playback: &mut Option<OrderedPlayback>,
-    publish_source: &mut dyn FnMut(
-        super::preview_processor_sources::PreviewProcessorSourceRequest,
-    ) -> Result<
-        (),
-        mpsc::TrySendError<super::preview_processor_sources::PreviewProcessorSourceRequest>,
-    >,
+    publish_source: &mut super::preview_processor_sources::PreviewSourcePublisher<'_>,
 ) -> Result<VisualExecutionTaskOutput, VisualExecutionTaskFailure> {
     match payload.work {
         VisualExecutionWork::PreparedTimeline { work, effect_session, cpu_grant, ordered } => {

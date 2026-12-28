@@ -747,7 +747,7 @@ fn element_retains_media_residency(element: &ResolvedPreviewElement) -> bool {
         ResolvedPreviewElement::Media { frame, .. } => frame.retains_media_residency(),
         ResolvedPreviewElement::CrossDissolve { left, right, .. } => [left, right]
             .into_iter()
-            .any(|input| matches!(input.as_ref(), ResolvedPreviewTransitionInput::Media { frame, .. } if frame.retains_media_residency())),
+            .any(|input| matches!(input, ResolvedPreviewTransitionInput::Media { frame, .. } if frame.retains_media_residency())),
         ResolvedPreviewElement::SolidColor(_)
         | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
         | ResolvedPreviewElement::RegisteredTransition { .. }

@@ -193,7 +193,11 @@ where
         let PreviewPreparationState::Sources(sources) = prepared.state else {
             unreachable!("references are prepared before dispatch")
         };
-        Ok(ReferenceSources { closure: prepared.closure, sources, demands })
+        Ok(ReferenceSources {
+            closure: prepared.closure,
+            sources: *sources,
+            demands,
+        })
     })
 }
 

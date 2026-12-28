@@ -486,44 +486,72 @@ fn cpu_fallback_worker(
             let action_notifier = work_notifier.clone();
             let question_results = results.clone();
             let question_notifier = work_notifier.clone();
-            let question_service = request.native_gui_work.take().and_then(|work|
-                work.service(RESULT_CAPACITY, move |presentation| {
-                    if presentation.scope() != scope { presentation.dismiss(); return false; }
-                    if question_results.try_send(PreviewCpuFallbackResult::NativeQuestion(presentation)).is_ok() {
-                        question_notifier.result_became_pollable(); true
-                    } else { false }
-                } , move |action| {
-                    if action_results.try_send(PreviewCpuFallbackResult::NativeGuiAction(Box::new(action))).is_ok() {
-                        action_notifier.result_became_pollable(); true
-                    } else { false }
-                }));
+            let question_service = request.native_gui_work.take().and_then(|work| {
+                work.service(
+                    RESULT_CAPACITY,
+                    move |presentation| {
+                        if presentation.scope() != scope {
+                            presentation.dismiss();
+                            return false;
+                        }
+                        if question_results
+                            .try_send(PreviewCpuFallbackResult::NativeQuestion(presentation))
+                            .is_ok()
+                        {
+                            question_notifier.result_became_pollable();
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    move |action| {
+                        if action_results
+                            .try_send(PreviewCpuFallbackResult::NativeGuiAction(Box::new(action)))
+                            .is_ok()
+                        {
+                            action_notifier.result_became_pollable();
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+            });
             let progress = Arc::clone(&progress);
             let progress_notifier = work_notifier.clone();
-            let progress_publication = move |receipt: &mondrian_effects::EffectProcessorProgressReceipt| {
-                progress.publish(scope, receipt, &progress_notifier);
-            };
+            let progress_publication =
+                move |receipt: &mondrian_effects::EffectProcessorProgressReceipt| {
+                    progress.publish(scope, receipt, &progress_notifier);
+                };
             let sink = PreviewProcessorProgressPublisher::new_observer(
                 question_service,
                 progress_publication,
             );
-            #[expect(clippy::result_large_err, reason = "Backpressure returns the original source request and ownership without a new rejection allocation")]
-            let mut publish_source = |source: super::preview_processor_sources::PreviewProcessorSourceRequest| {
-                if source.try_reply_from_resolved(
-                    super::preview_viewer_plan::resolved_preview_media_frames(&request.elements),
-                ) {
-                    return Ok(());
-                }
-                match results.try_send(PreviewCpuFallbackResult::SourceRequest(Box::new(source))) {
-                    Ok(()) => { work_notifier.result_became_pollable(); Ok(()) }
-                    Err(mpsc::TrySendError::Full(PreviewCpuFallbackResult::SourceRequest(request))) => Err(mpsc::TrySendError::Full(*request)),
-                    Err(mpsc::TrySendError::Disconnected(PreviewCpuFallbackResult::SourceRequest(request))) => Err(mpsc::TrySendError::Disconnected(*request)),
+            let mut publish_source =
+                |source| match results.try_send(PreviewCpuFallbackResult::SourceRequest(source)) {
+                    Ok(()) => {
+                        work_notifier.result_became_pollable();
+                        Ok(())
+                    }
+                    Err(mpsc::TrySendError::Full(PreviewCpuFallbackResult::SourceRequest(
+                        request,
+                    ))) => Err(mpsc::TrySendError::Full(request)),
+                    Err(mpsc::TrySendError::Disconnected(
+                        PreviewCpuFallbackResult::SourceRequest(request),
+                    )) => Err(mpsc::TrySendError::Disconnected(request)),
                     _ => unreachable!("source publication returns its original payload"),
-                }
-            };
-            let mut source_client = request.source_work.as_ref().map(|work|
-                super::preview_processor_sources::PreviewProcessorSourceClient::new(scope, work, &mut publish_source)
-                    .with_resolved_inputs(&request.elements));
-            let confirmation = request.viewer_edit_confirmation.filter(|confirmation| confirmation.arm(&mut scratch));
+                };
+            let mut source_client = request.source_work.as_ref().map(|work| {
+                super::preview_processor_sources::PreviewProcessorSourceClient::new(
+                    scope,
+                    work,
+                    &mut publish_source,
+                )
+                .with_resolved_inputs(&request.elements)
+            });
+            let confirmation = request
+                .viewer_edit_confirmation
+                .filter(|confirmation| confirmation.arm(&mut scratch));
             let result = execute_cpu_fallback_observed(
                 &request,
                 &mut scratch,
