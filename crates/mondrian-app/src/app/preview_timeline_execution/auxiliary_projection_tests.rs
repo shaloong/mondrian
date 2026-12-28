@@ -323,7 +323,7 @@ fn echo_preview_uses_each_temporal_auxiliary_context_after_seeking() {
     let programs = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
     let scratch = RefCell::new(TimelineCompositeScratch::default());
     let cancellation = ExecutionCancellationToken::new();
-    let render = |frame, children: &[Sequence]| {
+    let render = |frame, children: &[Sequence], ordered: bool| {
         let color = sequence.settings.root_program_color_context(&Default::default()).unwrap();
         output(resolve_preview_timeline_with_graph(
             PreviewTimelineFrameRequest::new(
@@ -333,7 +333,8 @@ fn echo_preview_uses_each_temporal_auxiliary_context_after_seeking() {
                 sequence.settings.resolution,
                 PreviewResolutionScale::Full,
                 color,
-            ),
+            )
+            .with_ordered(ordered),
             PreviewTimelineSourceAdapters::new(&mut |_| panic!("no media"), &mut |_| {
                 panic!("no title")
             }),
@@ -350,24 +351,29 @@ fn echo_preview_uses_each_temporal_auxiliary_context_after_seeking() {
         ))
     };
     let children = std::slice::from_ref(&child);
-    let mixed = pixels(&render(4, children));
+    let mixed = pixels(&render(4, children, false));
     assert!(
         mixed.iter().all(|pixel| (pixel[3] - 0.5).abs() < 1e-6),
         "{mixed:?}"
     );
-    let earlier = pixels(&render(2, children));
+    let earlier = pixels(&render(2, children, false));
     assert!(
         earlier.iter().all(|pixel| (pixel[3] - 1.0).abs() < 1e-6),
         "{earlier:?}"
     );
-    assert_eq!(pixels(&render(4, children)), mixed);
-    let missing = render(4, &[]);
+    assert_eq!(pixels(&render(4, children, false)), mixed);
+    let missing = render(4, &[], false);
     assert!(pixels(&missing).iter().all(|pixel| (pixel[3] - 1.0).abs() < 1e-6));
     assert!(contexts(&missing)
         .iter()
         .flat_map(|context| context.notices.iter())
         .any(|notice| notice.fallback.effect_id() == matte_id));
-    assert_eq!(pixels(&render(4, children)), mixed);
+    assert_eq!(pixels(&render(4, children, false)), mixed);
+    // Playback requests ordered continuity, but this graph also depends on an
+    // auxiliary Sequence. It must stay on the source-complete path rather
+    // than reaching OrderedPreview's media/title-only range worker.
+    assert_eq!(pixels(&render(4, children, true)), mixed);
+    assert_eq!(pixels(&render(2, children, true)), earlier);
 }
 
 #[test]

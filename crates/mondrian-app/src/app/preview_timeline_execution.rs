@@ -3665,10 +3665,18 @@ fn prepare_preview_frame_closure_with_admission(
         ))
     })?;
     reject_auxiliary_visual_cycles(&closure)?;
-    let needs_ordered = allow_ordered
-        && closure.nodes().iter().filter(|node| node.is_current_sample()).any(|node| {
+    let requires_continuity =
+        closure.nodes().iter().filter(|node| node.is_current_sample()).any(|node| {
             mondrian_renderer::timeline_plan_requires_continuity(node.evaluation().plan())
         });
+    // The ordered range worker currently owns only pixel and title demand
+    // resolution. Auxiliary Sequence/Clean Plate/Input History/asset sources
+    // are prepared by the ordinary closure path, which also executes
+    // continuity graphs through their frozen temporal batches. Keep those
+    // graphs on the capability-complete path instead of admitting a range
+    // preflight that cannot supply their inputs.
+    let needs_ordered =
+        allow_ordered && requires_continuity && !preview_closure_requires_auxiliary_path(&closure);
     let mut scratch = graph.scratch.borrow_mut();
     let closure = closure
         .try_map_payload(|node, closure| {
@@ -3772,6 +3780,37 @@ fn reject_auxiliary_visual_cycles<T>(
         }
     }
     Ok(())
+}
+
+/// Whether a prepared closure owns any auxiliary source that must be resolved
+/// by the ordinary Preview source pipeline. Grain sample slots are excluded:
+/// they are bound directly by the media grain calibration path and are already
+/// supported by ordered continuity execution.
+fn preview_closure_requires_auxiliary_path<T>(closure: &PreparedVisualFrameClosure<T>) -> bool {
+    closure.nodes().iter().any(|node| {
+        if !node.auxiliary_visual_sources().is_empty() {
+            return true;
+        }
+        node.evaluation().plan().elements.iter().any(|element| {
+            let mut required = false;
+            let _ = element.visit_effect_graphs(|placement, graph| {
+                required |= graph.auxiliary_inputs().iter().any(|spec| {
+                    PreparedVisualAuxiliaryKey::for_slot(graph, placement, spec.slot()).is_some_and(
+                        |key| {
+                            matches!(
+                                key.address,
+                                PreparedVisualAuxiliaryAddress::Authored(_)
+                                    | PreparedVisualAuxiliaryAddress::CleanPlate
+                                    | PreparedVisualAuxiliaryAddress::InputHistory(_)
+                            )
+                        },
+                    )
+                });
+                Ok::<(), std::convert::Infallible>(())
+            });
+            required
+        })
+    })
 }
 
 #[derive(Clone)]
