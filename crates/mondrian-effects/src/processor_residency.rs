@@ -1005,6 +1005,35 @@ impl EffectProcessorResources<'_> {
         held_bytes: usize,
         control: &mut EffectProcessorControl<'_>,
     ) -> std::result::Result<crate::EffectFloatImageLayout, crate::EffectFloatExecutionError> {
+        self.query_compiled_input_image_layout_f32_with_auxiliary(
+            input,
+            extent,
+            format,
+            sampling,
+            compiled,
+            frame_seed,
+            held_bytes,
+            &[],
+            control,
+        )
+    }
+
+    /// Query this borrowed prefix with the actual host layout for each external slot.
+    /// Admission validates declared formats and grids without reading samples,
+    /// computing pixel fingerprints or provisioning a second processor bank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_compiled_input_image_layout_f32_with_auxiliary(
+        &mut self,
+        input: Option<crate::EffectFloatImageLayout>,
+        extent: crate::EffectFrameExtent,
+        format: crate::EffectValueFormat,
+        sampling: mondrian_core::ImageSampling,
+        compiled: &crate::CompiledEffectGraph,
+        frame_seed: i64,
+        held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatLayout],
+        control: &mut EffectProcessorControl<'_>,
+    ) -> std::result::Result<crate::EffectFloatImageLayout, crate::EffectFloatExecutionError> {
         control.check().map_err(|_| crate::EffectFloatExecutionError::Stopped {
             reason: control.stop_reason().unwrap_or(EffectProcessorStopReason::Canceled),
         })?;
@@ -1036,6 +1065,7 @@ impl EffectProcessorResources<'_> {
             sampling,
             compiled,
             frame_seed,
+            auxiliary,
             &mut peak,
             control,
         );

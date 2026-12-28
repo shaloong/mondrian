@@ -1758,25 +1758,6 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
-impl EffectRenderOp {
-    /// Scalar Float32 operations that own the complete raster layout and may
-    /// change extent/origin. This is the single capability predicate for that
-    /// path; the scalar executor dispatches only operations admitted here.
-    pub(crate) fn is_scalar_f32_spatial(&self) -> bool {
-        matches!(
-            self,
-            EffectRenderOp::GrowBounds { .. }
-                | EffectRenderOp::DetailPreservingUpscale { .. }
-                | EffectRenderOp::Liquify { .. }
-                | EffectRenderOp::DeadPixelFixer { .. }
-                | EffectRenderOp::Paint { .. }
-                | EffectRenderOp::FilmDamage { .. }
-                | EffectRenderOp::AdvancedLightning { .. }
-                | EffectRenderOp::Glass { .. }
-        )
-    }
-}
-
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::Qualifier { qualifier } = op {
         return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);
@@ -2166,6 +2147,12 @@ impl EffectRasterRegion {
         }
     }
 
+    /// A complete allocation can be larger than the authoring grid or have a
+    /// signed origin. A tile only qualifies when it covers the whole grid.
+    const fn is_complete_image(self) -> bool {
+        self.complete_image || self.is_full_frame()
+    }
+
     pub(crate) const fn is_full_frame(self) -> bool {
         self.x == 0
             && self.y == 0
@@ -2391,11 +2378,11 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::LightRays { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let view = crate::EffectFloatFrameView::new(
-                extent,
+                crate::EffectFrameExtent::new(region.width, region.height),
                 crate::EffectValueFormat::new(
                     crate::EffectWorkingPrecision::Float32,
                     crate::EffectColorDomain::SceneLinearRgb,
@@ -2410,7 +2397,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::AutoCorrect { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::auto_correct::apply_auto_correct_f32_controlled(
@@ -2442,7 +2429,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             ))
         }
         EffectRenderOp::PaintBucket { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let changed = crate::paint_bucket::apply_paint_bucket_f32_controlled(
@@ -2467,7 +2454,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::PixelPolly { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let changed = crate::pixel_polly::apply_pixel_polly_f32_controlled(
@@ -2489,7 +2476,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::BallAction { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let changed = crate::ball_action::apply_ball_action_f32_controlled(
@@ -2511,7 +2498,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::Plasma { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let changed = crate::plasma::apply_plasma_f32_controlled(
@@ -2533,7 +2520,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::Vegas { grade, masks } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let changed = crate::vegas::execute_vegas_f32_controlled(
@@ -2557,13 +2544,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::LumaKeyMatte { prepared } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::apply_luma_key_matte_rgba_f32_controlled(
                 working.as_mut_slice(),
-                region.frame_width as usize,
-                region.frame_height as usize,
+                region.width as usize,
+                region.height as usize,
                 prepared,
                 checkpoint,
             )
@@ -2591,13 +2578,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::QualifierKeyer { keyer } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::apply_qualifier_keyer_rgba_f32_controlled(
                 working.as_mut_slice(),
-                region.frame_width as usize,
-                region.frame_height as usize,
+                region.width as usize,
+                region.height as usize,
                 keyer,
                 checkpoint,
             )
@@ -2622,13 +2609,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::ThreeWayColor { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::apply_three_way_color_rgba_f32_controlled(
                 working.as_mut_slice(),
-                region.frame_width as usize,
-                region.frame_height as usize,
+                region.width as usize,
+                region.height as usize,
                 grade,
                 checkpoint,
             )
@@ -2650,13 +2637,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
         EffectRenderOp::LumetriColor { grade } => {
             // COL-01 Stage A+B+C is FullFrame: a partial region is unreachable
             // in a planned graph and fails closed without touching the buffer.
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::apply_lumetri_color_rgba_f32_controlled(
                 working.as_mut_slice(),
-                region.frame_width as usize,
-                region.frame_height as usize,
+                region.width as usize,
+                region.height as usize,
                 grade,
                 checkpoint,
             )
@@ -3041,7 +3028,7 @@ fn apply_render_op_f32_region_impl<E>(
         // Equalize histograms the entire raster, so a partial region must not be
         // lowered through the unary region path.
         EffectRenderOp::Equalize { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::equalize::apply_equalize_f32_controlled(
@@ -3185,7 +3172,7 @@ fn apply_render_op_f32_region_impl<E>(
         // Picture in picture resamples the complete source raster, so the
         // unary region dispatch cannot lower a partial region.
         EffectRenderOp::PictureInPicture { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::picture_in_picture::apply_picture_in_picture_controlled(
@@ -3200,7 +3187,7 @@ fn apply_render_op_f32_region_impl<E>(
         // separable stages read beyond a partial region, so the unary region
         // dispatch only lowers the full frame.
         EffectRenderOp::InnerOuterKey { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::key_inner_outer::apply_inner_outer_key_f32_controlled(
@@ -3220,7 +3207,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::VideoCollage { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             grade.apply_unity_controlled(
@@ -3230,7 +3217,7 @@ fn apply_render_op_f32_region_impl<E>(
             )
         }
         EffectRenderOp::Smear { grade } | EffectRenderOp::Reshape { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             grade.apply_controlled(
@@ -3344,7 +3331,7 @@ fn apply_render_op_f32_region_impl<E>(
             )
         }
         EffectRenderOp::BilateralBlur { grade } => {
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::bilateral_blur::apply_bilateral_blur_controlled(
@@ -3642,7 +3629,7 @@ fn apply_render_op_f32_region_impl<E>(
             // executor may supply the target-frame sample. A partial region is
             // likewise refused because band geometry is in full-frame pixel
             // coordinates.
-            if frame_shift.is_some() || !region.is_full_frame() {
+            if frame_shift.is_some() || !region.is_complete_image() {
                 return Ok(false);
             }
             match crate::simple_wire_removal::apply_simple_wire_removal_f32_controlled(
@@ -3906,7 +3893,7 @@ fn apply_render_op_f32_region_impl<E>(
             Ok(true)
         }
         EffectRenderOp::ChromaticAberration { amount } => {
-            if !region.complete_image && !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let amount = amount.clamp(0.0, 1.0);
@@ -3919,7 +3906,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::PrismBlur { grade } => {
             // The design's FullFrame requirement makes non-full calls
             // unreachable in a planned graph; fail closed like the legacy op.
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::prism_blur::apply_prism_blur_f32_controlled(
@@ -3934,7 +3921,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::ShadowHighlight { grade } => {
             // FullFrame requirement: a non-full region is unreachable in a
             // planned graph; fail closed like the legacy op.
-            if !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             crate::shadow_highlight::apply_shadow_highlight_f32_controlled(

@@ -52,6 +52,14 @@ enum order and external alias stable independently of that table. Registration
 iterates `EffectType::BUILTINS`. Only the execution registry may override the
 fallback label or attach a parameter schema and implementation.
 
+In `mondrian-effects`, `effect/authoring.rs` matches every built-in type to a
+declaration in the corresponding effect family. Keep its property definitions
+and graph factory together. Use a frame factory for evaluated controls and a
+prepared factory for resource binding or a frozen evaluator. Reading defaults
+alone never constructs an evaluator. The definition installs the authored
+execution contract last, so its topology survives factory installation.
+Extensions continue to use the external registry.
+
 Render operations have separate identities. A graph can use internal operations
 with no authoring type, and one authoring type may lower to several operations.
 Allocate both explicit columns in `mondrian-effects/src/effect/identity.rs`.
@@ -204,7 +212,7 @@ topology-impacting parameter forces those capabilities to be resolved again.
 
 `EffectRenderGraph` supports:
 
-- `Source`
+- `Source` and `CustomSource`
 - `UnaryEffect`
 - `DomainEffect`
 - `Blend`
@@ -212,7 +220,24 @@ topology-impacting parameter forces those capabilities to be resolved again.
 - `MaskSource`
 - `MaskCombine`
 - `MatteMix`
+- `PreviewWindow` and `GrainSampleBoxes`
 - ordered `MultiInput`
+- `ExternalInput`, `AuxiliaryEffect` and `VideoCollage`
+
+Scalar spatial dispatch in `execution_spatial.rs` distinguishes the original
+layer extent from the current raster's extent, signed origin and sampling.
+Keep positions anchored to the original grid and allocate for the current
+raster. The layout query and pixel execution apply the same checked
+`EffectGraphNode::raster_change` to the producer's actual allocation.
+A complete image can extend beyond the layer. A partial tile cannot supply a
+kernel that needs the complete image.
+
+Vector Blur, Camera Lens Blur, Lighting Effects and Glass each select one
+map kernel. A unary node uses the primary image as the local source. An
+auxiliary node passes the independently resolved frame and its sampling
+policy. An identity grade can retain the incoming association. The layout
+query must predict the format produced by the chosen path, including
+straight coverage for an active map operation.
 
 `Mask` remains the generic picture-alpha primitive. Product Power Windows use a
 different, explicit grade-matte topology: each `MaskSource` produces an

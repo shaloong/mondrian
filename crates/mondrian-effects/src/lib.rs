@@ -606,8 +606,8 @@ pub use vignette::{VignetteError, VignetteGrade, VignettePrepared};
 
 pub use auxiliary::{
     render_op_auxiliary_scratch_frames, sample_auxiliary, sample_auxiliary_f32,
-    AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryFrame, AuxiliaryPolicy, AuxiliaryResolution,
-    BILINEAR_TAPS, IDENTITY_AFFINE, PIXEL_CENTRE,
+    AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryFloatLayout, AuxiliaryFrame,
+    AuxiliaryPolicy, AuxiliaryResolution, BILINEAR_TAPS, IDENTITY_AFFINE, PIXEL_CENTRE,
 };
 pub use beam::{
     apply_beam_f32, apply_beam_f32_controlled, BeamError, BeamGpuControls, BeamGrade,

@@ -411,10 +411,14 @@ impl From<crate::dead_pixel_fixer::DeadPixelFixerError> for EffectFloatExecution
     }
 }
 
+#[path = "execution_auxiliary.rs"]
+mod auxiliary_admission;
 #[path = "execution_layout.rs"]
 mod image_layout;
 #[path = "execution_image.rs"]
 mod image_values;
+#[path = "execution_spatial.rs"]
+mod spatial;
 use crate::processor_residency::FloatProcessorImageResult;
 use image_values::{ScalarImageBuffers, ScalarImageInput, ScalarImageMode, ScalarImageValue};
 
@@ -1491,97 +1495,6 @@ fn scalar_feedback_route_bytes(
         .saturating_sub(scope.feedback_base_bytes))
 }
 
-fn validate_float_auxiliary_inputs(
-    compiled: &CompiledEffectGraph,
-    inputs: &[crate::AuxiliaryFloatInput<'_>],
-    primary_extent: crate::EffectFrameExtent,
-    control: &mut crate::EffectProcessorControl<'_>,
-) -> Result<Option<EffectInputContentFingerprint>, EffectFloatExecutionError> {
-    let invalid = |slot, reason| {
-        EffectFloatExecutionError::AuxiliaryInput(EffectExecutionError::InvalidAuxiliaryFrame {
-            slot,
-            reason,
-        })
-    };
-    for binding in inputs {
-        if !compiled.auxiliary_inputs().iter().any(|spec| spec.slot() == binding.slot) {
-            return Err(invalid(binding.slot, "undeclared_slot"));
-        }
-    }
-    if compiled.auxiliary_inputs().is_empty() {
-        return Ok(None);
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(b"mondrian.effect-auxiliary.f32.v2");
-    let mut planes = HashMap::new();
-    for spec in compiled.auxiliary_inputs() {
-        let mut matches = inputs.iter().filter(|binding| binding.slot == spec.slot());
-        let binding = matches.next().ok_or_else(|| {
-            EffectFloatExecutionError::AuxiliaryInput(EffectExecutionError::AuxiliaryFrameMissing {
-                slot: spec.slot(),
-            })
-        })?;
-        if matches.next().is_some() {
-            return Err(invalid(spec.slot(), "duplicate_slot"));
-        }
-        let raster = binding.raster;
-        if raster.frame.format() != spec.format() {
-            return Err(invalid(spec.slot(), "format_mismatch"));
-        }
-        if raster.frame.extent().is_empty() {
-            return Err(invalid(spec.slot(), "empty_extent"));
-        }
-        if raster.policy.resolution() == crate::AuxiliaryResolution::MatchPrimary
-            && raster.frame.extent() != primary_extent
-        {
-            return Err(invalid(spec.slot(), "resolution_mismatch"));
-        }
-        if raster.transform.iter().any(|value| !value.is_finite()) {
-            return Err(invalid(spec.slot(), "nonfinite_transform"));
-        }
-        hasher.update(spec.slot().to_le_bytes());
-        hasher.update(raster.frame.extent().width().to_le_bytes());
-        hasher.update(raster.frame.extent().height().to_le_bytes());
-        hasher.update([raster.policy.resolution().identity_code()]);
-        for value in raster.transform {
-            hasher.update(value.to_bits().to_le_bytes());
-        }
-        let sampling = raster.frame.sampling();
-        let aspect = sampling.sample_aspect_ratio();
-        hasher.update(aspect.numerator().to_le_bytes());
-        hasher.update(aspect.denominator().to_le_bytes());
-        for scale in sampling.render_scale() {
-            hasher.update(scale.num.to_le_bytes());
-            hasher.update(scale.den.to_le_bytes());
-        }
-        let pixels = raster.frame.pixels();
-        let key = (
-            pixels.as_ptr(),
-            pixels.len(),
-            raster.frame.extent(),
-            raster.frame.format(),
-        );
-        let digest = match planes.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                raster.frame.validate_controlled(&mut || scalar_checkpoint(control))?;
-                let mut plane = Sha256::new();
-                for chunk in pixels.chunks(4096) {
-                    scalar_checkpoint(control)?;
-                    for pixel in chunk {
-                        for value in pixel {
-                            plane.update(value.to_bits().to_le_bytes());
-                        }
-                    }
-                }
-                *entry.insert(EffectInputContentFingerprint::from(plane.finalize()))
-            }
-        };
-        hasher.update(digest);
-    }
-    Ok(Some(hasher.finalize().into()))
-}
-
 fn scalar_checkpoint(
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<(), EffectFloatExecutionError> {
@@ -1702,7 +1615,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
         });
     }
     let auxiliary_fingerprint =
-        validate_float_auxiliary_inputs(compiled, auxiliary, extent, control)?;
+        auxiliary_admission::fingerprint(compiled, auxiliary, extent, control)?;
     let reservations = match prepare_scalar_float_input(
         &mut session.processor_execution(),
         input,
@@ -1746,9 +1659,8 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
         compiled,
         frame_seed,
         reservations.as_deref(),
-        ScalarImageMode::Viewport,
+        ScalarImageMode::Viewport(auxiliary),
         crate::EffectProcessorInputRegion::FullFrame,
-        auxiliary,
         &mut 0,
         control,
     )?
@@ -1920,6 +1832,8 @@ pub(crate) fn execute_borrowed_scalar_input_on_bank(
     peak_working_bytes: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<crate::EffectFloatFrame, EffectFloatExecutionError> {
+    scalar_checkpoint(control)?;
+    auxiliary_admission::validate_pixels(compiled, auxiliary, extent, control)?;
     let reservations = match prepare_scalar_float_input(
         scope,
         input,
@@ -1947,9 +1861,8 @@ pub(crate) fn execute_borrowed_scalar_input_on_bank(
         compiled,
         frame_seed,
         reservations.as_deref(),
-        ScalarImageMode::Viewport,
+        ScalarImageMode::Viewport(auxiliary),
         crate::EffectProcessorInputRegion::FullFrame,
-        auxiliary,
         peak_working_bytes,
         control,
     )
@@ -2052,6 +1965,7 @@ fn execute_borrowed_scalar_image_input_on_bank(
 ) -> Result<crate::EffectFloatImageOutput, EffectFloatExecutionError> {
     let layout = input.map(ScalarImageInput::layout).transpose()?;
     validate_scalar_image_input(layout, extent, format, sampling, control)?;
+    auxiliary_admission::validate_pixels(compiled, auxiliary, extent, control)?;
     if let Some(frame) = input.and_then(ScalarImageInput::frame) {
         frame.validate_controlled(&mut || scalar_checkpoint(control))?;
     }
@@ -2061,7 +1975,7 @@ fn execute_borrowed_scalar_image_input_on_bank(
         format,
         sampling,
         compiled,
-        ScalarImageMode::Complete,
+        ScalarImageMode::Complete(auxiliary),
         control,
     )?;
     // Dynamic allocation cannot be guessed from the nominal viewport. Structure
@@ -2076,9 +1990,8 @@ fn execute_borrowed_scalar_image_input_on_bank(
         compiled,
         frame_seed,
         None,
-        ScalarImageMode::Complete,
+        ScalarImageMode::Complete(auxiliary),
         coverage,
-        auxiliary,
         peak,
         control,
     )
@@ -2126,7 +2039,7 @@ fn prepare_scalar_image_graph(
     format: crate::EffectValueFormat,
     sampling: mondrian_core::ImageSampling,
     compiled: &CompiledEffectGraph,
-    mode: ScalarImageMode,
+    mode: ScalarImageMode<'_>,
     control: &crate::EffectProcessorControl<'_>,
 ) -> Result<(), EffectFloatExecutionError> {
     for id in &compiled.schedule().ordered_nodes {
@@ -2153,7 +2066,7 @@ fn prepare_scalar_image_graph(
             _ => {}
         }
     }
-    if mode != ScalarImageMode::Viewport
+    if !matches!(mode, ScalarImageMode::Viewport(_))
         && control.is_processor_input_call()
         && compiled.execution_envelope().requires_continuity_session()
     {
@@ -2163,10 +2076,10 @@ fn prepare_scalar_image_graph(
             .map_err(EffectFloatExecutionError::ExecutionContract)?;
         validate_float_effect_domain(
             compiled,
-            mode == ScalarImageMode::Layout || control.resolves_domain_processor(),
+            matches!(mode, ScalarImageMode::Layout(_)) || control.resolves_domain_processor(),
         )?;
         validate_float_effect_graph_shape(compiled)?;
-    } else if mode == ScalarImageMode::Complete && !control.is_processor_input_call() {
+    } else if matches!(mode, ScalarImageMode::Complete(_)) && !control.is_processor_input_call() {
         if control.allows_interactive_preview() {
             scope.bank.admit_interactive_preview_image_graph(compiled)
         } else {
@@ -2178,7 +2091,7 @@ fn prepare_scalar_image_graph(
     } else {
         validate_float_effect_graph(
             compiled,
-            mode == ScalarImageMode::Layout || control.resolves_domain_processor(),
+            matches!(mode, ScalarImageMode::Layout(_)) || control.resolves_domain_processor(),
         )?;
     }
     admit_image_scale(compiled.image_scale_requirement(), sampling)
@@ -2202,17 +2115,19 @@ pub(crate) fn query_borrowed_scalar_image_layout_on_bank(
     sampling: mondrian_core::ImageSampling,
     compiled: &CompiledEffectGraph,
     frame_seed: i64,
+    auxiliary: &[crate::AuxiliaryFloatLayout],
     peak: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<crate::EffectFloatImageLayout, EffectFloatExecutionError> {
     validate_scalar_image_input(input, extent, format, sampling, control)?;
+    auxiliary_admission::validate_layouts(compiled, auxiliary, extent)?;
     prepare_scalar_image_graph(
         scope,
         input,
         format,
         sampling,
         compiled,
-        ScalarImageMode::Layout,
+        ScalarImageMode::Layout(auxiliary),
         control,
     )?;
     image_layout::validate_queries(compiled)?;
@@ -2225,9 +2140,8 @@ pub(crate) fn query_borrowed_scalar_image_layout_on_bank(
         compiled,
         frame_seed,
         None,
-        ScalarImageMode::Layout,
+        ScalarImageMode::Layout(auxiliary),
         crate::EffectProcessorInputRegion::FullFrame,
-        &[],
         peak,
         control,
     )
@@ -2244,14 +2158,17 @@ fn execute_scalar_float_graph_on_bank<'a>(
     compiled: &CompiledEffectGraph,
     frame_seed: i64,
     reservations: Option<&[usize]>,
-    mode: ScalarImageMode,
+    mode: ScalarImageMode<'a>,
     coverage: crate::EffectProcessorInputRegion,
-    auxiliary: &'a [crate::AuxiliaryFloatInput<'a>],
     peak_working_bytes: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<FloatProcessorImageResult, EffectFloatExecutionError> {
     use image_values::{map_frame, ScalarImageJoin};
-    let metadata_bytes = if mode == ScalarImageMode::Layout {
+    let auxiliary = match mode {
+        ScalarImageMode::Viewport(inputs) | ScalarImageMode::Complete(inputs) => inputs,
+        ScalarImageMode::Layout(_) => &[][..],
+    };
+    let metadata_bytes = if matches!(mode, ScalarImageMode::Layout(_)) {
         ScalarImageBuffers::layout_working_bytes(
             compiled.graph().nodes.len(),
             compiled.node_use_counts().len(),
@@ -2259,7 +2176,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
     } else {
         0
     };
-    if mode == ScalarImageMode::Layout {
+    if matches!(mode, ScalarImageMode::Layout(_)) {
         let required =
             metadata_bytes.saturating_add(scalar_feedback_route_bytes(compiled, scope, control)?);
         if required > scope.working_bytes {
@@ -2272,7 +2189,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
     }
     let mut buffers = ScalarImageBuffers::new(
         compiled.graph().nodes.len(),
-        mode != ScalarImageMode::Viewport || reservations.is_some(),
+        !matches!(mode, ScalarImageMode::Viewport(_)) || reservations.is_some(),
         metadata_bytes,
     )?;
     let mut remaining_uses = HashMap::new();
@@ -2285,7 +2202,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
         }
     })?;
     remaining_uses.extend(compiled.node_use_counts().iter().map(|(id, uses)| (*id, *uses)));
-    if mode == ScalarImageMode::Layout {
+    if matches!(mode, ScalarImageMode::Layout(_)) {
         buffers.admit(0, scope, peak_working_bytes, control)?;
     }
     for (step, node_id) in compiled.schedule().ordered_nodes.iter().enumerate() {
@@ -2310,7 +2227,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
         } else {
             crate::EffectProcessorInputRegion::FullFrame
         };
-        let output = if mode == ScalarImageMode::Layout {
+        let output = if let ScalarImageMode::Layout(auxiliary) = mode {
             ScalarImageValue::Layout(image_layout::node_layout(
                 node,
                 input,
@@ -2326,7 +2243,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                 auxiliary,
                 control,
             )?)
-        } else if mode == ScalarImageMode::Complete
+        } else if matches!(mode, ScalarImageMode::Complete(_))
             && matches!(node.kind, EffectGraphNodeKind::Source)
         {
             let input = input.ok_or_else(|| {
@@ -2373,7 +2290,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     let requested =
                         source_staging_format(compiled, node.id, format, input.is_some())?
                             .with_domain(domain_contract.output);
-                    if mode == ScalarImageMode::Complete && custom_image_output(op) {
+                    if matches!(mode, ScalarImageMode::Complete(_)) && custom_image_output(op) {
                         buffers.admit(0, scope, peak_working_bytes, control)?;
                         let held = buffers.bytes();
                         let (value, processor_bytes) = scope
@@ -2472,7 +2389,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 .saturating_add(processor_bytes),
                         );
                         let image = crate::EffectFloatImage::from_frame(frame, [0, 0])?;
-                        if mode == ScalarImageMode::Complete {
+                        if matches!(mode, ScalarImageMode::Complete(_)) {
                             image.with_support(image_values::rectangular_support(
                                 extent,
                                 [0, 0],
@@ -2486,7 +2403,8 @@ fn execute_scalar_float_graph_on_bank<'a>(
                 }
                 EffectGraphNodeKind::UnaryEffect { input: input_id, op }
                 | EffectGraphNodeKind::DomainEffect { input: input_id, op, .. } => {
-                    let complete = mode == ScalarImageMode::Complete && custom_image_output(op);
+                    let complete =
+                        matches!(mode, ScalarImageMode::Complete(_)) && custom_image_output(op);
                     let domain_transition =
                         image_domain_transition_reads_pixels(compiled, Some(node.id), *input_id);
                     let value = buffers.take_value(
@@ -2624,134 +2542,34 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 peak_working_bytes,
                                 control,
                             )?;
-                            if op.is_scalar_f32_spatial() {
+                            if let Some(kernel) = op.scalar_f32_spatial() {
+                                let format = layout
+                                    .format()
+                                    .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
+                                let source = set_image_format(source, format)?;
+                                let output_layout =
+                                    spatial::output_layout(node, source.layout(), extent)?;
                                 let old_bytes = source.retained_bytes();
-                                let source_sampling = layout.sampling();
-                                let source_format = layout.format();
-                                let support = layout.support();
-                                if let Some((frame, mut origin)) = source.into_image() {
-                                    let source_extent = frame.extent();
-                                    let (output, shift) = match op {
-                                        EffectRenderOp::GrowBounds { grade } => {
-                                            let outset = grade.output_outset();
-                                            let output = crate::apply_grow_bounds_controlled(
-                                                &frame, *grade, control,
-                                            )?;
-                                            (
-                                                output,
-                                                [
-                                                    -(outset[0] as i32),
-                                                    -(outset[1] as i32),
-                                                ],
-                                            )
-                                        }
-                                        EffectRenderOp::DetailPreservingUpscale { grade } => {
-                                            let output =
-                                                crate::apply_detail_preserving_upscale_controlled(
-                                                    frame, *grade, control,
-                                                )?;
-                                            let shift = crate::EffectRasterBounds::centered_on(
-                                                source_extent,
-                                                output.extent(),
-                                            )
-                                            .map_or([0, 0], |bounds| bounds.origin());
-                                            (output, shift)
-                                        }
-                                        EffectRenderOp::Liquify { grade } => (
-                                            crate::liquify::execute_liquify_node(
-                                                frame,
-                                                source_extent,
-                                                grade,
-                                                control,
-                                            )?,
-                                            [0, 0],
-                                        ),
-                                        EffectRenderOp::DeadPixelFixer { grade } => (
-                                            crate::dead_pixel_fixer::execute_dead_pixel_node(
-                                                frame,
-                                                source_extent,
-                                                grade,
-                                                control,
-                                            )?,
-                                            [0, 0],
-                                        ),
-                                        EffectRenderOp::Paint { grade } => (
-                                            crate::paint::execute_paint_node(
-                                                frame,
-                                                source_extent,
-                                                grade,
-                                                control,
-                                            )?,
-                                            [0, 0],
-                                        ),
-                                        EffectRenderOp::FilmDamage { grade } => (
-                                            crate::film_damage::apply_film_damage_controlled(
-                                                frame,
-                                                source_extent,
-                                                **grade,
-                                                control,
-                                            )?,
-                                            [0, 0],
-                                        ),
-                                        EffectRenderOp::AdvancedLightning { grade } => (
-                                            crate::advanced_lightning::apply_advanced_lightning_controlled(
-                                                frame,
-                                                source_extent,
-                                                **grade,
-                                                control,
-                                            )?,
-                                            [0, 0],
-                                        ),
-                                        EffectRenderOp::Glass {
-                                            grade,
-                                            lighting,
-                                            projection,
-                                        } => (
-                                            crate::glass::execute_glass_node(
-                                                frame,
-                                                *grade,
-                                                lighting.as_deref(),
-                                                *projection,
-                                                source_extent,
-                                                None,
-                                                node.id,
-                                                control,
-                                            )?,
-                                            [0, 0],
-                                        ),
-                                        _ => unreachable!("checked scalar spatial operation"),
-                                    };
-                                    origin[0] = origin[0].saturating_add(shift[0]);
-                                    origin[1] = origin[1].saturating_add(shift[1]);
-                                    buffers.admit(
-                                        old_bytes.saturating_add(output.retained_bytes()),
-                                        scope,
-                                        peak_working_bytes,
-                                        control,
-                                    )?;
-                                    let mut image =
-                                        crate::EffectFloatImage::from_frame(output, origin)?;
-                                    if let Some(support) = support {
-                                        image = image.with_support(support)?;
-                                    }
-                                    source = image;
-                                } else {
-                                    let mut image = crate::EffectFloatImage::empty(
-                                        source_format,
-                                        source_sampling,
-                                    )?;
-                                    if let Some(support) = support {
-                                        image = image.with_support(support)?;
-                                    }
-                                    source = image;
-                                }
                                 buffers.admit(
-                                    source.retained_bytes(),
+                                    old_bytes.saturating_add(output_layout.pixel_bytes()),
                                     scope,
                                     peak_working_bytes,
                                     control,
                                 )?;
-                                source
+                                let output = source
+                                    .into_image()
+                                    .map(|(frame, _)| {
+                                        kernel.execute(frame, extent, node.id, control)
+                                    })
+                                    .transpose()?;
+                                let output = image_values::with_frame(output_layout, output)?;
+                                buffers.admit(
+                                    old_bytes.saturating_add(output.retained_bytes()),
+                                    scope,
+                                    peak_working_bytes,
+                                    control,
+                                )?;
+                                output
                             } else {
                                 let requested = layout
                                     .format()
@@ -2771,7 +2589,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                     if !crate::adjustment::apply_render_op_f32_region_controlled(
                                         frame.allocation_mut(),
                                         region,
-                                        sampling,
+                                        layout.sampling(),
                                         op,
                                         frame_seed,
                                         &mut || scalar_checkpoint(control),
@@ -2865,7 +2683,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         crate::EffectFloatFrame::from_pixels(extent, mask_format, sampling, rgba)?,
                         [0, 0],
                     )?;
-                    if mode == ScalarImageMode::Complete {
+                    if matches!(mode, ScalarImageMode::Complete(_)) {
                         image.with_support(image_values::rectangular_support(
                             extent,
                             [0, 0],
@@ -3282,16 +3100,15 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     }
                     let primary =
                         buffers.tighten(primary, 0, scope, peak_working_bytes, control)?;
-                    let primary_layout = primary.layout();
-                    let special = matches!(
+                    let output_layout = spatial::auxiliary_layout(
+                        node,
+                        primary.layout(),
+                        extent,
                         op,
-                        EffectRenderOp::Glass { .. }
-                            | EffectRenderOp::VectorBlur { .. }
-                            | EffectRenderOp::CameraLensBlur { .. }
-                            | EffectRenderOp::LightingEffects { .. }
-                            | EffectRenderOp::Vegas { .. }
-                    );
-                    let primary = if special {
+                        *output_matte,
+                    )?;
+                    let map_kernel = op.map_kernel();
+                    let primary = if map_kernel.is_some() {
                         primary
                     } else {
                         let converted = image_values::straight_coverage(
@@ -3304,22 +3121,8 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                         set_image_format(converted, format)?
                     };
-                    let Some((mut frame, origin)) = primary.into_image() else {
-                        // An empty primary has no pixels to edit; keep its actual
-                        // representation instead of inventing an allocation.
-                        let format =
-                            if *output_matte && matches!(op, EffectRenderOp::SetMatte { .. }) {
-                                primary_layout
-                                    .format()
-                                    .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage)
-                                    .with_domain(crate::EffectColorDomain::AlphaMask)
-                            } else {
-                                primary_layout.format()
-                            };
-                        break 'auxiliary_effect crate::EffectFloatImage::empty(
-                            format,
-                            primary_layout.sampling(),
-                        )?;
+                    let Some((mut frame, _)) = primary.into_image() else {
+                        break 'auxiliary_effect image_values::with_frame(output_layout, None)?;
                     };
                     let external = match compiled.graph().node(*auxiliary_id).map(|node| &node.kind)
                     {
@@ -3402,7 +3205,6 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         ),
                     };
                     let source_extent = frame.extent();
-                    let mut output_origin = origin;
                     let output = if *output_matte && let EffectRenderOp::SetMatte { grade } = op {
                         let width = source_extent.width();
                         let height = source_extent.height();
@@ -3425,36 +3227,9 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             frame.format().with_domain(crate::EffectColorDomain::AlphaMask),
                         );
                         frame
-                    } else if let EffectRenderOp::VectorBlur { grade } = op {
-                        crate::vector_blur::execute_vector_blur_node(
+                    } else if let Some(kernel) = map_kernel {
+                        kernel.execute(
                             frame,
-                            extent,
-                            Some((raster, *op_sampling)),
-                            *grade,
-                            control,
-                        )?
-                    } else if let EffectRenderOp::LightingEffects { grade } = op {
-                        crate::lighting_effects::apply_lighting_effects_controlled(
-                            frame,
-                            extent,
-                            Some((raster, *op_sampling)),
-                            **grade,
-                            control,
-                        )?
-                    } else if let EffectRenderOp::CameraLensBlur { grade } = op {
-                        crate::camera_lens_blur::execute_lens_blur_node(
-                            frame,
-                            extent,
-                            Some((raster, *op_sampling)),
-                            **grade,
-                            control,
-                        )?
-                    } else if let EffectRenderOp::Glass { grade, lighting, projection } = op {
-                        crate::glass::execute_glass_node(
-                            frame,
-                            *grade,
-                            lighting.as_deref(),
-                            *projection,
                             extent,
                             Some((raster, *op_sampling)),
                             node.id,
@@ -3499,14 +3274,6 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             *grade,
                             &mut || scalar_checkpoint(control),
                         )?;
-                        output_origin = [
-                            origin[0]
-                                .checked_add(bounds.origin()[0])
-                                .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?,
-                            origin[1]
-                                .checked_add(bounds.origin()[1])
-                                .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?,
-                        ];
                         crate::EffectFloatFrame::from_validated_parts(
                             out_extent,
                             frame.format(),
@@ -3552,7 +3319,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     if let Some(image) = owned_auxiliary {
                         buffers.release(image);
                     }
-                    crate::EffectFloatImage::from_frame(output, output_origin)?
+                    image_values::with_frame(output_layout, Some(output))?
                 }
                 EffectGraphNodeKind::ExternalInput { .. } => {
                     unreachable!("external input is materialized before the node match")
@@ -3565,7 +3332,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
     let Some(output_id) = compiled.graph().output else {
         let input = input
             .ok_or_else(|| unsupported_float_graph_node(EffectGraphNodeId(0), "missing_output"))?;
-        return if mode == ScalarImageMode::Layout {
+        return if matches!(mode, ScalarImageMode::Layout(_)) {
             scalar_checkpoint(control)?;
             Ok(FloatProcessorImageResult::Layout(input.layout()?))
         } else {
@@ -3578,7 +3345,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
         .outputs
         .remove(&output_id)
         .ok_or(EffectFloatExecutionError::MissingOutput { node_id: output_id })?;
-    if mode == ScalarImageMode::Layout {
+    if matches!(mode, ScalarImageMode::Layout(_)) {
         let layout = image_layout::transition(compiled, None, output_id, output.layout())?;
         scalar_checkpoint(control)?;
         return Ok(FloatProcessorImageResult::Layout(layout));
@@ -3780,6 +3547,33 @@ impl EffectExecutionSession {
         frame_seed: i64,
         control: &mut crate::EffectProcessorControl<'_>,
     ) -> Result<crate::EffectFloatImageLayout, EffectFloatExecutionError> {
+        self.query_compiled_image_layout_f32_with_auxiliary(
+            input,
+            extent,
+            format,
+            sampling,
+            compiled,
+            frame_seed,
+            &[],
+            control,
+        )
+    }
+
+    /// Query this graph with the actual host layout for each external slot.
+    /// Admission validates declared formats and grids without reading samples,
+    /// computing pixel fingerprints or provisioning a second processor bank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_compiled_image_layout_f32_with_auxiliary(
+        &mut self,
+        input: Option<crate::EffectFloatImageLayout>,
+        extent: crate::EffectFrameExtent,
+        format: crate::EffectValueFormat,
+        sampling: mondrian_core::ImageSampling,
+        compiled: &CompiledEffectGraph,
+        frame_seed: i64,
+        auxiliary: &[crate::AuxiliaryFloatLayout],
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<crate::EffectFloatImageLayout, EffectFloatExecutionError> {
         let result = query_borrowed_scalar_image_layout_on_bank(
             &mut self.processor_execution(),
             input,
@@ -3788,6 +3582,7 @@ impl EffectExecutionSession {
             sampling,
             compiled,
             frame_seed,
+            auxiliary,
             &mut 0,
             control,
         );

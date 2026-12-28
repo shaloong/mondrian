@@ -181,7 +181,7 @@ pub(super) fn node_layout(
     uses: &mut HashMap<EffectGraphNodeId, usize>,
     scope: &mut FloatProcessorExecution<'_>,
     peak: &mut usize,
-    auxiliary: &[crate::AuxiliaryFloatInput<'_>],
+    auxiliary: &[crate::AuxiliaryFloatLayout],
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<Layout, EffectFloatExecutionError> {
     match &node.kind {
@@ -220,10 +220,11 @@ pub(super) fn node_layout(
                 )
             } else {
                 let source = image_values::tightened_layout(source)?;
-                image_values::with_format(
+                let layout = image_values::with_format(
                     source,
                     source.format().with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage),
-                )
+                )?;
+                super::spatial::output_layout(node, layout, extent)
             }
         }
         EffectGraphNodeKind::MaskSource { .. } => {
@@ -303,11 +304,10 @@ pub(super) fn node_layout(
                     crate::EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
                 ),
             )?;
-            let frame = binding.raster.frame;
             Ok(Layout::new(
-                Some((frame.extent(), [0, 0])),
-                frame.format(),
-                frame.sampling(),
+                Some((binding.extent, [0, 0])),
+                binding.format,
+                binding.sampling,
             )?)
         }
         EffectGraphNodeKind::PreviewWindow { original, processed, .. } => {
@@ -336,24 +336,7 @@ pub(super) fn node_layout(
                 image = transition(compiled, Some(node.id), *input, image)?;
             }
             let image = image_values::tightened_layout(image)?;
-            if *output_matte && matches!(op, EffectRenderOp::SetMatte { .. }) {
-                let coverage = image_values::coverage_layout(image)?;
-                image_values::with_format(
-                    coverage,
-                    coverage.format().with_domain(crate::EffectColorDomain::AlphaMask),
-                )
-            } else if !matches!(
-                op,
-                EffectRenderOp::Glass { .. }
-                    | EffectRenderOp::VectorBlur { .. }
-                    | EffectRenderOp::CameraLensBlur { .. }
-                    | EffectRenderOp::LightingEffects { .. }
-                    | EffectRenderOp::Vegas { .. }
-            ) {
-                image_values::coverage_layout(image)
-            } else {
-                Ok(image)
-            }
+            super::spatial::auxiliary_layout(node, image, extent, op, *output_matte)
         }
         EffectGraphNodeKind::VideoCollage { input, .. } => {
             let mut image = buffers.take_layout(uses, *input, scope, peak, control)?;

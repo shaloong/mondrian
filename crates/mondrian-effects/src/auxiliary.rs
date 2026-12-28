@@ -123,6 +123,38 @@ pub struct AuxiliaryFloatInput<'a> {
     pub raster: AuxiliaryFloatFrame<'a>,
 }
 
+/// Host-resolved metadata for an external Float32 slot. A layout query does
+/// not require pixel storage or a content fingerprint.
+#[derive(Debug, Clone, Copy)]
+pub struct AuxiliaryFloatLayout {
+    /// External slot declared by the compiled graph.
+    pub slot: u32,
+    /// Actual delivered grid, before mapping into the consumer.
+    pub extent: crate::EffectFrameExtent,
+    /// Precision, color domain and alpha association of the delivered frame.
+    pub format: crate::EffectValueFormat,
+    /// Pixel aspect and render scale of the delivered grid.
+    pub sampling: mondrian_core::ImageSampling,
+    /// Normalized affine mapping in `[a, b, tx, c, d, ty]` order.
+    pub transform: [f32; 6],
+    /// Expected relationship between the two grids.
+    pub policy: AuxiliaryPolicy,
+}
+
+impl From<AuxiliaryFloatInput<'_>> for AuxiliaryFloatLayout {
+    fn from(input: AuxiliaryFloatInput<'_>) -> Self {
+        let raster = input.raster;
+        Self {
+            slot: input.slot,
+            extent: raster.frame.extent(),
+            format: raster.frame.format(),
+            sampling: raster.frame.sampling(),
+            transform: raster.transform,
+            policy: raster.policy,
+        }
+    }
+}
+
 /// Sample Float32 data without clamping HDR color or rounding through RGBA8.
 pub fn sample_auxiliary_f32(
     frame: AuxiliaryFloatFrame<'_>,

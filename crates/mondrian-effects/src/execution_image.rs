@@ -199,11 +199,11 @@ pub(super) fn join(
 }
 
 /// The node schedule and input-use counts are shared by all three actions.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScalarImageMode {
-    Viewport,
-    Complete,
-    Layout,
+#[derive(Clone, Copy)]
+pub(super) enum ScalarImageMode<'a> {
+    Viewport(&'a [crate::AuxiliaryFloatInput<'a>]),
+    Complete(&'a [crate::AuxiliaryFloatInput<'a>]),
+    Layout(&'a [crate::AuxiliaryFloatLayout]),
 }
 
 /// Borrowed source pixels stay charged to their caller. Owned images enter
