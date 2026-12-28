@@ -809,6 +809,32 @@ resource import.
 
 ## Effect Integration
 
+The compositor chooses a plain or fused program from the actual operation
+slice at draw time. They share the same binding layout, source projection,
+mask logic, blend arithmetic and fragment entry points. The plain variant
+uses an identity function in place of the point interpreter. Each program
+compiles only the blend targets the device uses. Exact adjustment Mix remains
+an independent pass.
+
+The fused compositor classifies every point operation in
+`gpu_compositor/point_coverage.rs`. A stage that reads uncovered RGB or writes
+coverage must run on transparent input. A separate proof determines whether a
+fully opaque input remains opaque. The host packs one visit bit per operation
+in the point pass control word. The shader tests the **current** alpha before
+each step because an earlier operation can remove or restore coverage.
+Procedural solids use the same test during culling. Only samples inside the
+transformed source enter its graph. A generator cannot paint the unused corners
+of a projected bounding rectangle.
+
+The spatial driver owns a bounded pipeline table per device instance.
+`spatial_pass_gpu/pipelines.rs` binds a typed kernel to its shader module,
+binding layout and fragment entry. The first draw initializes each dependency
+once, and later draws can share it without a string lookup. Point-only frames
+allocate no spatial shader modules or render pipelines. These slots are local
+implementation details. Graph identity, pass order, scratch grants and frame
+lifetimes stay with their existing owners. Validate new recipes through shader
+assembly, device pipeline creation and a pixel comparison with the scalar path.
+
 `mondrian-effects` lowers supported compiled graphs to `CompiledEffectGpuPlan`,
 a graphics-API-neutral contract. The preview scheduler carries that plan and
 the timeline frame seed across the app/window boundary; it does not interpret
