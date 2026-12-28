@@ -530,8 +530,6 @@ fn prepare_preview_timeline_sources(
     clip_input: Option<&PreparedClipEffectInputSample>,
     grain_binding: &mut Option<&mut PreviewGrainGraphBinder<'_>>,
 ) -> Result<PreviewTimelinePreparation, PreviewTimelineAbort> {
-    // The develop source-admission path owns grain/projection binding internally.
-    let _ = (clip_input, grain_binding);
     let (closure, _ordered) = prepare_preview_frame_closure_with_admission(
         graph,
         request.root_sequence,
@@ -543,8 +541,9 @@ fn prepare_preview_timeline_sources(
         request.raster_requirement,
         false,
         false,
-    )
-    .map_err(PreviewTimelineAbort::Unavailable)?;
+        clip_input,
+        grain_binding,
+    )?;
     let demands = collect_prepared_visual_source_demands(&closure)
         .map_err(PreviewTimelineAbort::Unavailable)?;
     let frozen_programs = closure
@@ -815,6 +814,8 @@ where
                 raster_requirement,
                 allow_interactive_approximation,
                 allow_ordered,
+                None,
+                &mut grain_binding,
             ) {
                 Ok((closure, needs_ordered)) => {
                     if needs_ordered {
@@ -844,7 +845,12 @@ where
                     }
                     closure
                 }
-                Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
+                Err(PreviewTimelineAbort::Pending { dependency }) => {
+                    return PreviewTimelineResolution::Pending { dependency, preparation: None }
+                }
+                Err(PreviewTimelineAbort::Unavailable(reason)) => {
+                    return PreviewTimelineResolution::Unavailable { reason }
+                }
             };
             let demands = if ordered.is_some() {
                 Vec::new()
@@ -3619,32 +3625,50 @@ fn prepare_preview_frame_closure_with_admission(
     raster_requirement: PreviewRasterRequirement,
     allow_interactive_approximation: bool,
     allow_ordered: bool,
+    clip_input: Option<&PreparedClipEffectInputSample>,
+    grain_binding: &mut Option<&mut PreviewGrainGraphBinder<'_>>,
 ) -> Result<
     (
         PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>,
         bool,
     ),
-    PreviewUnavailability,
+    PreviewTimelineAbort,
 > {
-    let child_canvas_policy = preview_child_canvas_policy(runtime_scale, raster_requirement)?;
-    let closure = prepare_bound_visual_frame_closure_for_targets(
-        PreparedVisualFrameClosureRequest {
-            root_sequence,
-            sequences,
-            root_position: FramePosition::new(frame, root_sequence.time_base()),
-            root_resolution,
-            root_color_context,
-            child_canvas_policy,
-        },
-        |sequence| graph.resolve_program(sequence).map_err(|error| error.to_string()),
-        |program, invocation| {
-            graph
-                .evaluate(program, invocation, None, &mut None, &mut None)
-                .map_err(|error| error.to_string())
-        },
-    )
-    .map_err(|error| {
-        PreviewUnavailability::blocked(PreviewOutputStage::TimelineEvaluation, error.to_string())
+    let child_canvas_policy = preview_child_canvas_policy(runtime_scale, raster_requirement)
+        .map_err(PreviewTimelineAbort::Unavailable)?;
+    let mut grain_abort = None;
+    let closure_request = PreparedVisualFrameClosureRequest {
+        root_sequence,
+        sequences,
+        root_position: FramePosition::new(frame, root_sequence.time_base()),
+        root_resolution,
+        root_color_context,
+        child_canvas_policy,
+    };
+    let bind_program =
+        |sequence: &Sequence| graph.resolve_program(sequence).map_err(|error| error.to_string());
+    let evaluate = |program: &Arc<mondrian_renderer::PreparedVisualProgram>,
+                    invocation: PreparedVisualFrameInvocation<'_>| {
+        graph
+            .evaluate(program, invocation, None, grain_binding, &mut grain_abort)
+            .map_err(|error| error.to_string())
+    };
+    let closure = match clip_input {
+        Some(input) => {
+            prepare_bound_clip_effect_input_closure(closure_request, input, bind_program, evaluate)
+        }
+        None => {
+            prepare_bound_visual_frame_closure_for_targets(closure_request, bind_program, evaluate)
+        }
+    };
+    if let Some(abort) = grain_abort {
+        return Err(abort);
+    }
+    let closure = closure.map_err(|error| {
+        PreviewTimelineAbort::Unavailable(PreviewUnavailability::blocked(
+            PreviewOutputStage::TimelineEvaluation,
+            error.to_string(),
+        ))
     })?;
     let needs_ordered = allow_ordered
         && closure.nodes().iter().filter(|node| node.is_current_sample()).any(|node| {
@@ -3698,10 +3722,10 @@ fn prepare_preview_frame_closure_with_admission(
             })
         })
         .map_err(|error| {
-            PreviewUnavailability::blocked(
+            PreviewTimelineAbort::Unavailable(PreviewUnavailability::blocked(
                 PreviewOutputStage::TimelineEvaluation,
                 error.to_string(),
-            )
+            ))
         })?;
     drop(scratch);
     let root = closure.root();
@@ -3717,14 +3741,14 @@ fn prepare_preview_frame_closure_with_admission(
             node.evaluation().payload().admit_nested_materialization()
         };
         admission.map_err(|error| {
-            PreviewUnavailability::blocked(
+            PreviewTimelineAbort::Unavailable(PreviewUnavailability::blocked(
                 PreviewOutputStage::TimelineEvaluation,
                 format!(
                     "Sequence {} frame {} Effect route admission failed: {error}",
                     node.sequence_id(),
                     node.frame()
                 ),
-            )
+            ))
         })?;
     }
     Ok((closure, false))
