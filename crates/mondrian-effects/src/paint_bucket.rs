@@ -3946,8 +3946,7 @@ mod tests {
                     if reason.contains(needle)
                         && (reason.contains("outside")
                             || reason.contains("unknown option code")
-                            || reason.contains("unknown enum key")
-                            || reason.contains("invalid enum key"))
+                            || reason.contains("unknown enum key"))
             );
             assert!(
                 matched,

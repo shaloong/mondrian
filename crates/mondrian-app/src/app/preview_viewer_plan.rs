@@ -673,7 +673,7 @@ pub(crate) fn prepare_gpu_composite_layers_with_heterogeneous_effects(
     let mut layers = Vec::with_capacity(resolved.len());
     let mut has_composited_layer = false;
     for element in resolved {
-        match element {
+        match element.without_auxiliary_metadata() {
             ResolvedPreviewElement::WithAuxiliary { .. } => {
                 return Err(PreviewViewerGpuLayerPreparationError::Compositing {
                     reason: GpuCompositingBlockerReason::EffectRequiresCpu,

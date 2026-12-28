@@ -14,7 +14,7 @@ use mondrian_core::timeline_data::{
 use mondrian_core::{
     AssetId, AuthoringList, ClipId, ColorEngine, FramePosition, FrameRounding, GradeDefinitionId,
     GradeGraphNodeId, MondrianError, Rational, Resolution, Result, SequenceId, SequenceRevision,
-    TimelineTime, TimelineTimeRange, VideoTransitionId, VisualSourceRetime,
+    TimelineTime, VideoTransitionId, VisualSourceRetime,
 };
 use mondrian_effects::stabilization::StabilizationRecord;
 use mondrian_effects::{
@@ -29,9 +29,7 @@ use mondrian_effects::{
 };
 use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
 use mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample;
-use mondrian_timeline::{
-    Clip, EffectImageInputSource, PreparedVisualSchedule, Sequence, VideoTransitionType,
-};
+use mondrian_timeline::{Clip, EffectImageInputSource, PreparedVisualSchedule, Sequence};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

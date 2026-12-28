@@ -1607,7 +1607,7 @@ fn a07_working_set_budget_is_exact_and_refuses_one_byte_short_before_pixel_work(
     // (2F+16 for run_temporal's direct full-frame route before the executor
     // tiles). A provider retaining the current frame adds F. Supplying the
     // legacy larger budget exercises the adaptive tiled route; one byte less
-    // cannot hold the resident output and fails closed before pixel work.
+    // cannot admit a complete temporal tile and fails closed before pixel work.
     let one_duration = tt(1, 25);
     let one_effect = temporal_effect(0.5, &[("trim_black", float(0.2))]);
     let one_program = prepare_program(

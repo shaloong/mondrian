@@ -661,6 +661,21 @@ fn sample_layer(src_center: vec2<f32>) -> vec4<f32> {
         let tr = textureLoad(layer_tex, vec2<i32>(p1.x, p0.y), 0);
         let bl = textureLoad(layer_tex, vec2<i32>(p0.x, p1.y), 0);
         let br = textureLoad(layer_tex, p1, 0);
+        if (uniforms.inv_transform1.w != 0.0) {
+            // CPU placement filters associated coverage before returning the
+            // straight sample. Filtering straight RGB directly would bend
+            // antialiased glyph and matte colours differently at the edges.
+            let a_top = tl.a + (tr.a - tl.a) * fraction.x;
+            let a_bottom = bl.a + (br.a - bl.a) * fraction.x;
+            let a = a_top + (a_bottom - a_top) * fraction.y;
+            if (a <= 0.0) {
+                return vec4<f32>(0.0);
+            }
+            let rgb_top = tl.rgb * tl.a + (tr.rgb * tr.a - tl.rgb * tl.a) * fraction.x;
+            let rgb_bottom = bl.rgb * bl.a + (br.rgb * br.a - bl.rgb * bl.a) * fraction.x;
+            let rgb = rgb_top + (rgb_bottom - rgb_top) * fraction.y;
+            return vec4<f32>(rgb / a, a);
+        }
         let top = tl + (tr - tl) * fraction.x;
         let bottom = bl + (br - bl) * fraction.x;
         return top + (bottom - top) * fraction.y;
@@ -6170,7 +6185,8 @@ struct GpuCompositeUniforms {
     mask_controls: [u32; 2],
     solid_color: [f32; 4],
     inv_transform0: [f32; 4],
-    // Inverse affine tail, then the bilinear source projection flag and padding.
+    // Inverse affine tail: [d, ty, bilinear projection, straight-coverage
+    // association filter].
     inv_transform1: [f32; 4],
     geometry: [f32; 4],
     effects: [GpuEffectUniform; MAX_FUSED_GPU_EFFECT_OPS],
@@ -6705,8 +6721,11 @@ impl GpuFrameCompositor {
             (0..request.layers.len()).any(|index| spatial_chain_at(index).is_some());
         // A spatial chain changes coverage in ways the passthrough fast path
         // cannot prove, so it must never fire while a chain is attached.
-        let passthrough =
-            if has_spatial_plan { None } else { single_layer_gpu_passthrough(request) };
+        let passthrough = if has_spatial_plan {
+            None
+        } else {
+            single_layer_gpu_passthrough(request)
+        };
         validate_request_with_passthrough(request, passthrough)?;
         if let Some(output) = passthrough {
             table.get(output).map_err(GpuCompositeError::ResourceTable)?;
@@ -6919,6 +6938,23 @@ impl GpuFrameCompositor {
                 | GpuCompositeLayerSource::SolidColor(_)
                 | GpuCompositeLayerSource::Adjustment => false,
             };
+            // Straight normalized sources need the CPU's associated coverage
+            // filter when bilinear placement is in use.
+            let filter_straight_alpha = match layer.source {
+                GpuCompositeLayerSource::CpuFrame(frame) => matches!(
+                    frame.rgba_f32().alpha,
+                    crate::ColorFrameAlpha::StraightCoverage
+                        | crate::ColorFrameAlpha::StraightFloat
+                ),
+                GpuCompositeLayerSource::GpuFrame(frame) => matches!(
+                    frame.descriptor().alpha,
+                    crate::ColorFrameAlpha::StraightCoverage
+                        | crate::ColorFrameAlpha::StraightFloat
+                ),
+                GpuCompositeLayerSource::CpuDataTexture(_)
+                | GpuCompositeLayerSource::SolidColor(_)
+                | GpuCompositeLayerSource::Adjustment => false,
+            };
             let layer_binding = if let Some(chain) = spatial_chain_at(index) {
                 let source_descriptor = layer_source_descriptor(layer.source).ok_or(
                     GpuCompositeError::SpatialPlanOnUnsupportedSource {
@@ -7105,7 +7141,15 @@ impl GpuFrameCompositor {
                         inv_transform[4],
                         inv_transform[5],
                         f32::from(sample_bilinear),
-                        0.0,
+                        f32::from(
+                            filter_straight_alpha
+                                && sample_bilinear
+                                && layer.blend_policy
+                                    == mondrian_effects::EffectPassBlendPolicy::Blend(
+                                        BlendMode::Normal,
+                                    )
+                                && !is_integral_inverse_affine(inv_transform),
+                        ),
                     ],
                     geometry: [width as f32, height as f32, source_size[0], source_size[1]],
                     effects: [GpuEffectUniform::zeroed(); MAX_FUSED_GPU_EFFECT_OPS],
@@ -11382,6 +11426,18 @@ fn is_identity_transform(transform: [f32; 6]) -> bool {
         && transform[3].abs() <= EPSILON
         && (transform[4] - 1.0).abs() <= EPSILON
         && transform[5].abs() <= EPSILON
+}
+
+/// Mirror the CPU normal-layer placement test: only non-integral transforms
+/// filter associated coverage before blending. Integer translations and
+/// identity-scale placement read source texels directly.
+fn is_integral_inverse_affine(inverse: [f32; 6]) -> bool {
+    inverse[0] == 1.0
+        && inverse[1] == 0.0
+        && inverse[3] == 0.0
+        && inverse[4] == 1.0
+        && inverse[2].fract() == 0.0
+        && inverse[5].fract() == 0.0
 }
 
 fn invert_affine(transform: [f32; 6]) -> Option<[f32; 6]> {

@@ -4100,7 +4100,7 @@ impl AnimatedProperty {
             } else {
                 Err(parameter_value_error(
                     &self.descriptor.path,
-                    &format!("invalid enum key `{key}`"),
+                    &format!("unknown enum key `{key}`"),
                 ))
             };
         }

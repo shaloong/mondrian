@@ -1310,7 +1310,6 @@ fn ready_preview_media_key(
     }
 }
 
-
 impl PreparedPreviewTimelineWork {
     pub(crate) fn clean_plate_evidence(&self) -> Option<&Arc<CleanPlateSourceEvidence>> {
         self.clean_plate_evidence.as_ref()
@@ -1911,8 +1910,9 @@ fn execute_preview_closure(
     PreviewUnavailability,
 > {
     let sources = &work.sources;
-    let reference_titles =
-        RefCell::new(mondrian_renderer::BasicTitleRasterizer::with_cache_budget(1, 0));
+    let reference_titles = RefCell::new(
+        mondrian_renderer::BasicTitleRasterizer::with_cache_budget(1, 0),
+    );
     let mut admitted_media = |demand: PreviewTimelineMediaRequest| match sources.media.get(&demand)
     {
         Some(PreviewTimelineMediaFrame::Ready(frame)) => {
@@ -2145,8 +2145,7 @@ struct PreviewTimelineExecutionAdapter<'a, 'control, 'client, 'input, MediaFrame
     control: &'a mut mondrian_effects::EffectProcessorControl<'control>,
     processor_client:
         Option<&'a mut super::preview_processor_sources::PreviewProcessorSourceClient<'client>>,
-    processor_inputs:
-        Option<&'a mut mondrian_renderer::TimelineProcessorInputExecution<'input>>,
+    processor_inputs: Option<&'a mut mondrian_renderer::TimelineProcessorInputExecution<'input>>,
     blocked: &'a mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
     temporal_gpu_input_lease: Option<&'a Arc<mondrian_playback::ViewerFrameWorkLease>>,
     plates: Option<&'a clean_plate::Plan>,
@@ -3608,7 +3607,6 @@ fn prepare_preview_frame_closure_with_projection(
     Ok(closure)
 }
 
-
 #[allow(clippy::type_complexity)]
 fn prepare_preview_frame_closure_with_admission(
     graph: PreviewTimelineGraph<'_>,
@@ -3971,7 +3969,6 @@ fn refresh_prepared_auxiliary_sources(
     Ok(())
 }
 
-
 #[cfg(test)]
 fn admit_prepared_preview_sources(
     sources: &mut PreviewSourcePreparation,
@@ -3980,6 +3977,14 @@ fn admit_prepared_preview_sources(
     title_frame: &mut impl FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
     mut auxiliary_asset: Option<&mut PreviewAuxiliaryAssetResolver<'_>>,
 ) -> Result<(), PreviewTimelineAbort> {
+    let mut queried_auxiliary = HashSet::new();
+    refresh_prepared_auxiliary_sources(
+        sources,
+        demands,
+        &mut auxiliary_asset,
+        false,
+        &mut queried_auxiliary,
+    )?;
     admit_prepared_preview_source_pixels(sources, demands, media_frame, title_frame)?;
     if sources.rebind_mixed_root_media(demands) {
         admit_prepared_preview_source_pixels(sources, demands, media_frame, title_frame)?;
@@ -3991,6 +3996,7 @@ impl PreviewSourcePreparation {
     /// A root stack with finite extended alpha and another GPU-only image
     /// requires CPU composition. Choose CPU-addressable producers for those
     /// dependency slots before dispatching any Timeline processing.
+    #[cfg(test)]
     fn rebind_mixed_root_media(&mut self, demands: &[PreparedPreviewSourceDemand]) -> bool {
         let root_media = demands.iter().filter_map(|demand| match demand {
             PreparedPreviewSourceDemand::Media { request, root_composite_input: true, .. } => {
@@ -5667,11 +5673,7 @@ fn preview_node_media_request(
     node: &PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
     media: &TimelineMediaPlan,
 ) -> Result<PreviewTimelineMediaRequest, TimelinePreviewEffectRouteError> {
-    let mut request = preview_timeline_media_request(
-        media,
-        node,
-        node.id(),
-    )?;
+    let mut request = preview_timeline_media_request(media, node, node.id())?;
     request.cpu_working_required |= node.clip_effect_input().is_some();
     Ok(request)
 }

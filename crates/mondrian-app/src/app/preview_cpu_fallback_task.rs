@@ -800,17 +800,25 @@ fn execute_cpu_fallback_observed(
                 input_color_stage_diagnostics: RenderColorStageDiagnostics::default(),
                 execution_durations: PreviewCpuExecutionDurations::default(),
             },
-            None => super::preview_cpu_execution::composite_resolved_preview_working_with_inputs(
-                request.width,
-                request.height,
-                &request.elements,
-                &request.color_context,
-                request.sampling,
-                scratch,
-                &mut control,
-                Some(&mut inputs),
-                observes_placed_frames.then_some(&mut observe),
-            )?,
+            None => {
+                let required =
+                    super::preview_auxiliary::resolved_auxiliary_working_bytes(&request.elements)?;
+                super::preview_auxiliary::validate_auxiliary_working_reservation(
+                    required,
+                    request.auxiliary_work_reservation.as_ref(),
+                )?;
+                super::preview_cpu_execution::composite_resolved_preview_working_with_inputs(
+                    request.width,
+                    request.height,
+                    &request.elements,
+                    &request.color_context,
+                    request.sampling,
+                    scratch,
+                    &mut control,
+                    Some(&mut inputs),
+                    observes_placed_frames.then_some(&mut observe),
+                )?
+            }
         };
         control
             .check()

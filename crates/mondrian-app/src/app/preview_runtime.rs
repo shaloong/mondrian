@@ -1907,15 +1907,23 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         }
                         _ => None,
                     };
-                    let requires_cpu = Some(GpuCompositingBlockerReason::EffectRequiresCpu);
-                    let required = super::preview_auxiliary::resolved_auxiliary_working_bytes(&resolved.elements)
-                        .map_err(|error| (requires_cpu, error.to_string()))?;
+                    let requires_cpu =
+                        blocker.or(Some(GpuCompositingBlockerReason::EffectRequiresCpu));
+                    let required = super::preview_auxiliary::resolved_auxiliary_working_bytes(
+                        &resolved.elements,
+                    )
+                    .map_err(|error| (requires_cpu, error.to_string()))?;
                     auxiliary_work_reservation =
-                        super::preview_auxiliary::reserve_auxiliary_working_set(&mut self.frame_store.borrow_mut(), required)
-                            .map_err(|reason| (requires_cpu, reason.detail().to_owned()))?;
-                    let registered =
-                        super::preview_auxiliary::prepare_viewer_auxiliary_rasters(&resolved.elements, &mut scratch)
-                            .map_err(|error| (requires_cpu, error.to_string()))?;
+                        super::preview_auxiliary::reserve_auxiliary_working_set(
+                            &mut self.frame_store.borrow_mut(),
+                            required,
+                        )
+                        .map_err(|reason| (requires_cpu, reason.detail().to_owned()))?;
+                    let registered = super::preview_auxiliary::prepare_viewer_auxiliary_rasters(
+                        &resolved.elements,
+                        &mut scratch,
+                    )
+                    .map_err(|error| (requires_cpu, error.to_string()))?;
                     prepare_gpu_composite_layers_with_heterogeneous_effects(
                         &resolved.elements,
                         resolved.color_context.working_color_space(),
@@ -2432,7 +2440,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 media_residency_guards,
             )
             .with_native_frame_origins(native_frame_origins)
-            .retain_working_resource(owned_working.as_ref().map(|owned| owned.resource().clone())),
+            .retain_working_resource(owned_working.as_ref().map(|owned| owned.resource().clone()))
+            .retain_auxiliary_work_reservation(auxiliary_work_reservation),
         ))
     }
 
@@ -3806,8 +3815,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             || failed.failure().unavailability().is_some_and(|reason| {
                 reason.disposition()
                     == super::preview_unavailability::PreviewUnavailabilityDisposition::Blocked
-            })
-        {
+            }) {
             Some(mondrian_playback::FrameDeliveryKind::Blocked)
         } else {
             match failed.failure() {

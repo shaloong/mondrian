@@ -4130,22 +4130,6 @@ fn admit_composite_element_effect_graphs(
     blocker.map_or(Ok(()), Err)
 }
 
-fn admit_cpu_graph_with_auxiliary(
-    graph: &CompiledEffectGraph,
-    precision: EffectWorkingPrecision,
-) -> Result<(), EffectExecutionAdmissionError> {
-    if precision == EffectWorkingPrecision::Float32 {
-        graph.admit_single_frame_backend_with_resolved_auxiliary(
-            EffectProcessingBackend::Cpu,
-            precision,
-        )
-    } else {
-        graph
-            .execution_envelope()
-            .admit_single_frame_backend(EffectProcessingBackend::Cpu, precision)
-    }
-}
-
 fn effect_domain_is_blocked_for_precision(
     graph: &CompiledEffectGraph,
     precision: TimelineCpuCompositePrecision,

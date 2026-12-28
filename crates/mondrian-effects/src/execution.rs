@@ -1648,6 +1648,8 @@ pub(crate) fn source_staging_format(
             _ => None,
         })
         .or_else(|| compiled.node_alpha_contract(node_id));
+    // A named-image provider's contract can also describe its incoming slots;
+    // this staging decision concerns only the declared zero-input outputs.
     let requested = if allow_alpha_adaptation {
         [
             ColorFrameAlpha::StraightFloat,
@@ -1668,7 +1670,6 @@ pub(crate) fn source_staging_format(
         .ok_or_else(|| unsupported_float_graph_node(node_id, "source_output_format_not_admitted"))
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn apply_compiled_effect_graph_rgba_f32_inner(
     session: &mut EffectExecutionSession,
@@ -4524,6 +4525,7 @@ fn effect_output_cache_key(
     })
 }
 
+#[cfg(test)]
 fn get_cached_effect_output_f32(
     session: &mut EffectExecutionSession,
     input: crate::EffectFloatFrameView<'_>,
@@ -4580,6 +4582,7 @@ fn put_cached_effect_output_f32(
     session.put_float_output(key, output.clone());
 }
 
+#[cfg(test)]
 fn effect_output_cache_key_f32(
     input: crate::EffectFloatFrameView<'_>,
     compiled: &CompiledEffectGraph,

@@ -553,7 +553,8 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
                 color_context.engine(),
                 color_context.working_color_space(),
                 sampling,
-            ),
+            )
+            .with_auxiliary_inputs(&auxiliary_sets),
             scratch,
             control,
             inputs,

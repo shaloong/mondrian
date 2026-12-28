@@ -261,6 +261,7 @@ impl Raster {
     /// Only for validated active geometry with nonempty first-pass ink bounds.
     /// Admit signed extents, dimensions and all job allocation sizes first;
     /// reserve everything before accepting any coverage.
+    #[cfg(test)]
     pub(super) fn prepare(ink: Rect, style: Style, uniform_scale: f32) -> Result<Self, Error> {
         Self::prepare_plan(Plan::for_ink(ink, style, uniform_scale)?)
     }

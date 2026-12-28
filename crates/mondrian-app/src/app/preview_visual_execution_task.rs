@@ -1422,6 +1422,14 @@ fn execute_visual_payload(
                     terminal: None,
                 });
             }
+            work.validate_auxiliary_working_set().map_err(|error| {
+                VisualExecutionTaskFailure::PreparedTimeline {
+                    blocked: None,
+                    exclusive_instance_wait: None,
+                    reason: error.to_string(),
+                    terminal: Some(error.unavailability()),
+                }
+            })?;
             let mut blocked = None;
             let output = executor.with_composite_scratch(|scratch| {
                 scratch.reconfigure_effect_execution(effect_session);

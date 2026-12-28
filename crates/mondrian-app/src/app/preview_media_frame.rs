@@ -650,6 +650,7 @@ impl MediaPreviewFrame {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn requires_exact_alpha_composition(&self) -> bool {
         let alpha = match &self.payload {
             MediaPreviewPayload::Working(frame) => frame.descriptor().alpha,
