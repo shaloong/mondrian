@@ -1916,6 +1916,7 @@ pub(crate) fn execute_borrowed_scalar_input_on_bank(
     sampling: mondrian_core::ImageSampling,
     compiled: &CompiledEffectGraph,
     frame_seed: i64,
+    auxiliary: &[crate::AuxiliaryFloatInput<'_>],
     peak_working_bytes: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<crate::EffectFloatFrame, EffectFloatExecutionError> {
@@ -1928,7 +1929,7 @@ pub(crate) fn execute_borrowed_scalar_input_on_bank(
         compiled,
         control.resolves_domain_processor(),
         true,
-        &[],
+        auxiliary,
         control,
     )? {
         ScalarFloatPreparation::Complete(output) => {
@@ -1948,7 +1949,7 @@ pub(crate) fn execute_borrowed_scalar_input_on_bank(
         reservations.as_deref(),
         ScalarImageMode::Viewport,
         crate::EffectProcessorInputRegion::FullFrame,
-        &[],
+        auxiliary,
         peak_working_bytes,
         control,
     )
@@ -1968,6 +1969,7 @@ pub(crate) fn execute_borrowed_scalar_image_on_bank(
     compiled: &CompiledEffectGraph,
     frame_seed: i64,
     coverage: crate::EffectProcessorInputRegion,
+    auxiliary: &[crate::AuxiliaryFloatInput<'_>],
     peak: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<crate::EffectFloatImageOutput, EffectFloatExecutionError> {
@@ -1980,6 +1982,7 @@ pub(crate) fn execute_borrowed_scalar_image_on_bank(
         compiled,
         frame_seed,
         coverage,
+        auxiliary,
         peak,
         control,
     )
@@ -1994,6 +1997,7 @@ pub(crate) fn execute_borrowed_scalar_image_from_frame_on_bank(
     compiled: &CompiledEffectGraph,
     frame_seed: i64,
     coverage: crate::EffectProcessorInputRegion,
+    auxiliary: &[crate::AuxiliaryFloatInput<'_>],
     peak: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<crate::EffectFloatImageOutput, EffectFloatExecutionError> {
@@ -2026,6 +2030,7 @@ pub(crate) fn execute_borrowed_scalar_image_from_frame_on_bank(
         compiled,
         frame_seed,
         coverage,
+        auxiliary,
         peak,
         control,
     )
@@ -2041,6 +2046,7 @@ fn execute_borrowed_scalar_image_input_on_bank(
     compiled: &CompiledEffectGraph,
     frame_seed: i64,
     coverage: crate::EffectProcessorInputRegion,
+    auxiliary: &[crate::AuxiliaryFloatInput<'_>],
     peak: &mut usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<crate::EffectFloatImageOutput, EffectFloatExecutionError> {
@@ -2072,7 +2078,7 @@ fn execute_borrowed_scalar_image_input_on_bank(
         None,
         ScalarImageMode::Complete,
         coverage,
-        &[],
+        auxiliary,
         peak,
         control,
     )
@@ -3739,6 +3745,7 @@ impl EffectExecutionSession {
                 compiled,
                 frame_seed,
                 coverage,
+                &[],
                 &mut 0,
                 control,
             )
@@ -3815,6 +3822,7 @@ impl EffectExecutionSession {
                 compiled,
                 frame_seed,
                 crate::EffectProcessorInputRegion::FullFrame,
+                &[],
                 &mut 0,
                 control,
             )

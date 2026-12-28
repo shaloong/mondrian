@@ -47,7 +47,10 @@ pub use auxiliary::{
     timeline_auxiliary_registration_geometry,
 };
 pub use float_execution::{
-    composite_timeline_input_f32_over_with_resources, composite_timeline_input_f32_with_resources,
+    composite_timeline_input_f32_over_with_resources,
+    composite_timeline_input_f32_over_with_resources_and_auxiliary,
+    composite_timeline_input_f32_with_resources,
+    composite_timeline_input_f32_with_resources_and_auxiliary,
 };
 use float_execution::{
     fill_float_buffer, float_bytes, float_pixel_bytes, reserve_float_buffer, FloatGraphExecution,
@@ -224,23 +227,12 @@ impl<'a> TimelineEffectColorRuntime<'a> {
         graph: &CompiledEffectGraph,
         primary_extent: mondrian_effects::EffectFrameExtent,
     ) -> Result<&'a [mondrian_effects::AuxiliaryFloatInput<'a>], EffectFloatExecutionError> {
-        let mut matching = self.auxiliary_inputs.iter().filter(|set| {
-            std::ptr::eq(set.graph, graph)
-                && set.primary_extent == primary_extent
-                && set.occurrence.is_none_or(|occurrence| self.occurrence == Some(occurrence))
-        });
-        let Some(first) = matching.next() else {
-            return Ok(&[]);
-        };
-        if matching.next().is_some() {
-            return Err(EffectFloatExecutionError::AuxiliaryInput(
-                EffectExecutionError::InvalidAuxiliaryFrame {
-                    slot: graph.auxiliary_inputs().first().map_or(0, |spec| spec.slot()),
-                    reason: "ambiguous_auxiliary_bindings",
-                },
-            ));
-        }
-        Ok(first.rasters)
+        select_timeline_auxiliary_inputs(
+            self.auxiliary_inputs,
+            self.occurrence,
+            graph,
+            primary_extent,
+        )
     }
 
     fn cache_key(self) -> EffectDomainProcessorCacheKey {
@@ -277,6 +269,58 @@ impl<'a> TimelineEffectColorRuntime<'a> {
                 Err(format!("{domain:?} is not a color-managed RGB domain"))
             }
         }
+    }
+}
+
+fn select_timeline_auxiliary_inputs<'a>(
+    inputs: &'a [TimelineAuxiliaryInputs<'a>],
+    occurrence: Option<(usize, TimelineAuxiliarySide)>,
+    graph: &CompiledEffectGraph,
+    primary_extent: mondrian_effects::EffectFrameExtent,
+) -> Result<&'a [mondrian_effects::AuxiliaryFloatInput<'a>], EffectFloatExecutionError> {
+    let mut matching = inputs.iter().filter(|set| {
+        std::ptr::eq(set.graph, graph)
+            && set.primary_extent == primary_extent
+            && set.occurrence.is_none_or(|candidate| occurrence == Some(candidate))
+    });
+    let Some(first) = matching.next() else {
+        return Ok(&[]);
+    };
+    if matching.next().is_some() {
+        return Err(EffectFloatExecutionError::AuxiliaryInput(
+            EffectExecutionError::InvalidAuxiliaryFrame {
+                slot: graph.auxiliary_inputs().first().map_or(0, |spec| spec.slot()),
+                reason: "ambiguous_auxiliary_bindings",
+            },
+        ));
+    }
+    Ok(first.rasters)
+}
+
+/// Borrowed-invocation auxiliary selection. It owns no rasters: the caller's
+/// exact `TimelineAuxiliaryInputs` slice remains the lifetime authority.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TimelineAuxiliaryInvocation<'a> {
+    inputs: &'a [TimelineAuxiliaryInputs<'a>],
+    occurrence: Option<(usize, TimelineAuxiliarySide)>,
+}
+
+impl<'a> TimelineAuxiliaryInvocation<'a> {
+    pub(crate) const fn new(inputs: &'a [TimelineAuxiliaryInputs<'a>]) -> Self {
+        Self { inputs, occurrence: None }
+    }
+
+    pub(crate) fn at_occurrence(mut self, index: usize, side: TimelineAuxiliarySide) -> Self {
+        self.occurrence = Some((index, side));
+        self
+    }
+
+    fn auxiliary_for(
+        self,
+        graph: &CompiledEffectGraph,
+        primary_extent: mondrian_effects::EffectFrameExtent,
+    ) -> Result<&'a [mondrian_effects::AuxiliaryFloatInput<'a>], EffectFloatExecutionError> {
+        select_timeline_auxiliary_inputs(self.inputs, self.occurrence, graph, primary_extent)
     }
 }
 
@@ -2805,7 +2849,7 @@ fn composite_float_elements(
     initial_canvas: Option<mondrian_effects::EffectFloatFrameView<'_>>,
     buffers: &mut FloatCompositeBuffers,
     cpu: &TimelineCpuVisualExecutionLease,
-    graphs: &mut FloatGraphExecution<'_, '_>,
+    graphs: &mut FloatGraphExecution<'_, '_, '_>,
     execution: &mut TimelineCompositeExecutionDiagnostics,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     mut inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
@@ -3391,7 +3435,7 @@ fn alpha_blend_typed_float_frame_layer(
     transform: [f32; 6],
     frame_seed: i64,
     cpu_execution: &TimelineCpuVisualExecutionLease,
-    execution: &mut FloatGraphExecution<'_, '_>,
+    execution: &mut FloatGraphExecution<'_, '_, '_>,
     live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<(mondrian_effects::EffectFloatFrame, CpuVisualKernelEvidence), EffectFloatExecutionError>

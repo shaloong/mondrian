@@ -33,7 +33,7 @@ pub(super) fn composite_transition_input_f32(
     working_color_space: WorkingColorSpace,
     buffers: &mut FloatCompositeBuffers,
     cpu: &TimelineCpuVisualExecutionLease,
-    graphs: &mut FloatGraphExecution<'_, '_>,
+    graphs: &mut FloatGraphExecution<'_, '_, '_>,
     other_live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,

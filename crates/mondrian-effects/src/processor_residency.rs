@@ -1132,6 +1132,7 @@ impl EffectProcessorResources<'_> {
             compiled,
             frame_seed,
             coverage,
+            &[],
             &mut peak,
             control,
         );
@@ -1167,6 +1168,34 @@ impl EffectProcessorResources<'_> {
             frame_seed,
             coverage,
             held_bytes,
+            &[],
+            control,
+        )
+    }
+
+    /// Image-prefix execution with the invocation's already-resolved auxiliary
+    /// rasters. The caller retains raster ownership and occurrence identity;
+    /// this method only forwards the selection to scalar admission/execution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_compiled_input_image_coverage_from_frame_f32_with_auxiliary(
+        &mut self,
+        input: crate::EffectFloatFrameView<'_>,
+        compiled: &crate::CompiledEffectGraph,
+        frame_seed: i64,
+        coverage: crate::EffectProcessorInputRegion,
+        held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<crate::EffectFloatImageOutput, crate::EffectFloatExecutionError> {
+        self.execute_compiled_input_image_from_raster(
+            input,
+            None,
+            input.extent(),
+            compiled,
+            frame_seed,
+            coverage,
+            held_bytes,
+            auxiliary,
             control,
         )
     }
@@ -1194,6 +1223,34 @@ impl EffectProcessorResources<'_> {
             frame_seed,
             coverage,
             held_bytes,
+            &[],
+            control,
+        )
+    }
+
+    /// Raster-layout form of the auxiliary-aware image-prefix entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_compiled_input_image_from_raster_f32_with_auxiliary(
+        &mut self,
+        input: crate::EffectFloatFrameView<'_>,
+        layout: crate::EffectFloatImageLayout,
+        nominal_extent: crate::EffectFrameExtent,
+        compiled: &crate::CompiledEffectGraph,
+        frame_seed: i64,
+        coverage: crate::EffectProcessorInputRegion,
+        held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<crate::EffectFloatImageOutput, crate::EffectFloatExecutionError> {
+        self.execute_compiled_input_image_from_raster(
+            input,
+            Some(layout),
+            nominal_extent,
+            compiled,
+            frame_seed,
+            coverage,
+            held_bytes,
+            auxiliary,
             control,
         )
     }
@@ -1208,6 +1265,7 @@ impl EffectProcessorResources<'_> {
         frame_seed: i64,
         coverage: crate::EffectProcessorInputRegion,
         held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<crate::EffectFloatImageOutput, crate::EffectFloatExecutionError> {
         control.check().map_err(|_| crate::EffectFloatExecutionError::Stopped {
@@ -1234,6 +1292,7 @@ impl EffectProcessorResources<'_> {
             compiled,
             frame_seed,
             coverage,
+            auxiliary,
             &mut peak,
             control,
         );
@@ -1286,6 +1345,44 @@ impl EffectProcessorResources<'_> {
         )
     }
 
+    /// Pass execution that exposes the invocation's already-resolved
+    /// auxiliary rasters to the same borrowed scalar graph kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_compiled_input_pass_f32_owned_with_auxiliary(
+        &mut self,
+        base: crate::EffectFloatFrame,
+        compiled: &crate::CompiledEffectGraph,
+        opacity: f32,
+        blend_policy: crate::EffectPassBlendPolicy,
+        frame_seed: i64,
+        held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
+        control: &mut EffectProcessorControl<'_>,
+    ) -> std::result::Result<crate::EffectFloatFrame, crate::EffectFloatExecutionError> {
+        control.check().map_err(|_| crate::EffectFloatExecutionError::Stopped {
+            reason: control.stop_reason().unwrap_or(EffectProcessorStopReason::Canceled),
+        })?;
+        self.acquire_transient(held_bytes).map_err(|refusal| {
+            crate::EffectFloatExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: refusal.required_bytes,
+                budget_bytes: refusal.available_bytes,
+            }
+        })?;
+        crate::execution::execute_owned_float_pass(
+            base,
+            compiled,
+            opacity,
+            blend_policy,
+            frame_seed,
+            control,
+            |input, control| {
+                self.execute_compiled_input_f32_with_auxiliary(
+                    input, compiled, frame_seed, held_bytes, auxiliary, control,
+                )
+            },
+        )
+    }
+
     /// Execute one admitted current-frame upstream graph through this waiting
     /// invocation's original bank. The graph remains compiler-bound; this does
     /// not turn a complete Timeline input into a Clip graph.
@@ -1310,6 +1407,35 @@ impl EffectProcessorResources<'_> {
             compiled,
             frame_seed,
             held_bytes,
+            &[],
+            None,
+            control,
+        )
+    }
+
+    /// Borrowed-graph execution with the invocation's already-resolved
+    /// auxiliary rasters. Selection, ownership and occurrence matching remain
+    /// with the renderer runtime; this entry only makes them visible to the
+    /// existing scalar kernel without creating a Session or output cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_compiled_input_f32_with_auxiliary(
+        &mut self,
+        input: crate::EffectFloatFrameView<'_>,
+        compiled: &crate::CompiledEffectGraph,
+        frame_seed: i64,
+        held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
+        control: &mut EffectProcessorControl<'_>,
+    ) -> std::result::Result<crate::EffectFloatFrame, crate::EffectFloatExecutionError> {
+        self.execute_compiled_input_inner(
+            Some(input),
+            input.extent(),
+            input.format(),
+            input.sampling(),
+            compiled,
+            frame_seed,
+            held_bytes,
+            auxiliary,
             None,
             control,
         )
@@ -1330,7 +1456,16 @@ impl EffectProcessorResources<'_> {
         control: &mut EffectProcessorControl<'_>,
     ) -> std::result::Result<crate::EffectFloatFrame, crate::EffectFloatExecutionError> {
         self.execute_compiled_input_inner(
-            None, extent, format, sampling, compiled, frame_seed, held_bytes, None, control,
+            None,
+            extent,
+            format,
+            sampling,
+            compiled,
+            frame_seed,
+            held_bytes,
+            &[],
+            None,
+            control,
         )
     }
 
@@ -1357,6 +1492,7 @@ impl EffectProcessorResources<'_> {
             compiled,
             frame_seed,
             held_bytes,
+            &[],
             Some(&mut processor),
             control,
         )
@@ -1372,14 +1508,15 @@ impl EffectProcessorResources<'_> {
         compiled: &crate::CompiledEffectGraph,
         frame_seed: i64,
         held_bytes: usize,
+        auxiliary: &[crate::AuxiliaryFloatInput<'_>],
         processor: Option<&mut crate::execution::EffectDomainProcessor<'_>>,
         control: &mut EffectProcessorControl<'_>,
     ) -> std::result::Result<crate::EffectFloatFrame, crate::EffectFloatExecutionError> {
         if let Some(processor) = processor {
             return control.with_borrowed_domain_processor(processor, |control| {
                 self.execute_compiled_input_inner(
-                    input, extent, format, sampling, compiled, frame_seed, held_bytes, None,
-                    control,
+                    input, extent, format, sampling, compiled, frame_seed, held_bytes, auxiliary,
+                    None, control,
                 )
             });
         }
@@ -1407,6 +1544,7 @@ impl EffectProcessorResources<'_> {
             sampling,
             compiled,
             frame_seed,
+            auxiliary,
             &mut peak,
             control,
         );

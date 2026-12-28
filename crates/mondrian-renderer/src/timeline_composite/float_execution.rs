@@ -6,7 +6,7 @@ use mondrian_effects::{
     EffectProcessorResources,
 };
 
-pub(super) enum FloatGraphExecution<'a, 'bank> {
+pub(super) enum FloatGraphExecution<'a, 'bank, 'aux> {
     Resident {
         effects: &'a mut EffectExecutionSession,
         color: &'a mut crate::RenderCpuColorExecutionSession,
@@ -16,6 +16,7 @@ pub(super) enum FloatGraphExecution<'a, 'bank> {
     Borrowed {
         resources: &'a mut EffectProcessorResources<'bank>,
         held_bytes: usize,
+        auxiliary: TimelineAuxiliaryInvocation<'aux>,
     },
 }
 
@@ -71,13 +72,14 @@ impl FloatCompositeBuffers {
     }
 }
 
-impl FloatGraphExecution<'_, '_> {
+impl FloatGraphExecution<'_, '_, '_> {
     /// Select the auxiliary-input occurrence for the next graph invocation.
     /// Resident execution carries the author-visible runtime; a borrowed
     /// execution admits host rasters through its explicit owner instead.
     pub(super) fn at_occurrence(&mut self, index: usize, side: TimelineAuxiliarySide) {
-        if let Self::Resident { runtime, .. } = self {
-            *runtime = runtime.at_occurrence(index, side);
+        match self {
+            Self::Resident { runtime, .. } => *runtime = runtime.at_occurrence(index, side),
+            Self::Borrowed { auxiliary, .. } => *auxiliary = auxiliary.at_occurrence(index, side),
         }
     }
 
@@ -99,7 +101,7 @@ impl FloatGraphExecution<'_, '_> {
                 other_live_bytes,
                 control,
             ),
-            Self::Borrowed { resources, held_bytes } => {
+            Self::Borrowed { resources, held_bytes, .. } => {
                 let live = float_bytes([*held_bytes, other_live_bytes, output.retained_bytes()])?;
                 resources.execute_named_processor_f32_owned(
                     output,
@@ -116,7 +118,7 @@ impl FloatGraphExecution<'_, '_> {
     /// `live_bytes` is the complete additional backing, not an increment.
     /// Source/work backing already admitted by the parent belongs to held_bytes.
     pub(super) fn admit(&mut self, live_bytes: usize) -> Result<(), EffectFloatExecutionError> {
-        if let Self::Borrowed { resources, held_bytes } = self {
+        if let Self::Borrowed { resources, held_bytes, .. } = self {
             let required = float_bytes([*held_bytes, live_bytes])?;
             resources.acquire_transient(required).map_err(|error| {
                 EffectFloatExecutionError::WorkingSetBudgetExceeded {
@@ -141,13 +143,17 @@ impl FloatGraphExecution<'_, '_> {
             Self::Resident { effects, color, runtime, .. } => apply_effect_graph_f32(
                 effects, color, input, graph, frame_seed, transform, *runtime, control,
             ),
-            Self::Borrowed { resources, held_bytes } => resources.execute_compiled_input_f32(
-                input,
-                graph,
-                frame_seed,
-                float_bytes([*held_bytes, live_bytes])?,
-                control,
-            ),
+            Self::Borrowed { resources, held_bytes, auxiliary } => {
+                let auxiliary = auxiliary.auxiliary_for(graph, input.extent())?;
+                resources.execute_compiled_input_f32_with_auxiliary(
+                    input,
+                    graph,
+                    frame_seed,
+                    float_bytes([*held_bytes, live_bytes])?,
+                    auxiliary,
+                    control,
+                )
+            }
         }
     }
 
@@ -181,15 +187,18 @@ impl FloatGraphExecution<'_, '_> {
                         )
                     })?
                 }
-                Self::Borrowed { resources, held_bytes } => resources
-                    .execute_compiled_input_image_coverage_from_frame_f32(
+                Self::Borrowed { resources, held_bytes, auxiliary } => {
+                    let auxiliary = auxiliary.auxiliary_for(graph, input.extent())?;
+                    resources.execute_compiled_input_image_coverage_from_frame_f32_with_auxiliary(
                         input,
                         graph,
                         frame_seed,
                         coverage,
                         float_bytes([*held_bytes, live_bytes])?,
+                        auxiliary,
                         control,
-                    )?,
+                    )?
+                }
             };
             FloatLayerInput::Image(image)
         };
@@ -228,16 +237,19 @@ impl FloatGraphExecution<'_, '_> {
             Self::Resident { effects, color, runtime, .. } => apply_effect_graph_pass_f32(
                 effects, color, base, graph, opacity, policy, frame_seed, *runtime, control,
             ),
-            Self::Borrowed { resources, held_bytes } => resources
-                .execute_compiled_input_pass_f32_owned(
+            Self::Borrowed { resources, held_bytes, auxiliary } => {
+                let auxiliary = auxiliary.auxiliary_for(graph, base.extent())?;
+                resources.execute_compiled_input_pass_f32_owned_with_auxiliary(
                     base,
                     graph,
                     opacity,
                     policy,
                     frame_seed,
                     float_bytes([*held_bytes, live_bytes])?,
+                    auxiliary,
                     control,
-                ),
+                )
+            }
         }
     }
 }
@@ -249,7 +261,7 @@ pub(super) fn fill_float_buffer(
     pixels: usize,
     value: [f32; 4],
     other_live_bytes: usize,
-    execution: &mut FloatGraphExecution<'_, '_>,
+    execution: &mut FloatGraphExecution<'_, '_, '_>,
 ) -> Result<(), EffectFloatExecutionError> {
     reserve_float_buffer(buffer, pixels, other_live_bytes, execution)?;
     buffer.resize(pixels, value);
@@ -261,7 +273,7 @@ pub(super) fn reserve_float_buffer(
     buffer: &mut Vec<[f32; 4]>,
     pixels: usize,
     other_live_bytes: usize,
-    execution: &mut FloatGraphExecution<'_, '_>,
+    execution: &mut FloatGraphExecution<'_, '_, '_>,
 ) -> Result<(), EffectFloatExecutionError> {
     let old = float_pixel_bytes(buffer.capacity())?;
     if buffer.capacity() < pixels {
@@ -306,6 +318,41 @@ pub fn composite_timeline_input_f32_with_resources(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
+    composite_timeline_input_f32_with_resources_and_auxiliary(
+        width,
+        height,
+        elements,
+        options,
+        sampling,
+        working_color_space,
+        cpu,
+        resources,
+        held_bytes,
+        &[],
+        control,
+        inputs,
+    )
+}
+
+/// Borrowed compositor entry for a graph that reads invocation-owned auxiliary
+/// rasters. `auxiliary` uses the same graph/primary-extent/occurrence matching
+/// contract as the Resident runtime, and remains owned by the caller for the
+/// complete invocation. No auxiliary cache or identity is created here.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_timeline_input_f32_with_resources_and_auxiliary<'aux>(
+    width: u32,
+    height: u32,
+    elements: &[TimelineCompositeElement<'_>],
+    options: TimelineCompositeOptions,
+    sampling: mondrian_core::ImageSampling,
+    working_color_space: WorkingColorSpace,
+    cpu: &TimelineCpuVisualExecutionLease,
+    resources: &mut EffectProcessorResources<'_>,
+    held_bytes: usize,
+    auxiliary: &'aux [TimelineAuxiliaryInputs<'aux>],
+    control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
+) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
     timeline_processor_checkpoint(control)?;
     validate_timeline_media_frame_contracts(elements, working_color_space, control)?;
     admit_composite_feedback(elements, control)?;
@@ -319,7 +366,11 @@ pub fn composite_timeline_input_f32_with_resources(
         None,
         &mut FloatCompositeBuffers::default(),
         &cpu.inline_input_work(),
-        &mut FloatGraphExecution::Borrowed { resources, held_bytes },
+        &mut FloatGraphExecution::Borrowed {
+            resources,
+            held_bytes,
+            auxiliary: TimelineAuxiliaryInvocation::new(auxiliary),
+        },
         &mut TimelineCompositeExecutionDiagnostics::default(),
         control,
         inputs,
@@ -343,6 +394,33 @@ pub fn composite_timeline_input_f32_over_with_resources(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
+    composite_timeline_input_f32_over_with_resources_and_auxiliary(
+        backdrop,
+        elements,
+        working_color_space,
+        cpu,
+        resources,
+        held_bytes,
+        &[],
+        control,
+        inputs,
+    )
+}
+
+/// Over-composite entry for a graph that reads invocation-owned auxiliary
+/// rasters. See [`composite_timeline_input_f32_with_resources_and_auxiliary`].
+#[allow(clippy::too_many_arguments)]
+pub fn composite_timeline_input_f32_over_with_resources_and_auxiliary<'aux>(
+    backdrop: EffectFloatFrameView<'_>,
+    elements: &[TimelineCompositeElement<'_>],
+    working_color_space: WorkingColorSpace,
+    cpu: &TimelineCpuVisualExecutionLease,
+    resources: &mut EffectProcessorResources<'_>,
+    held_bytes: usize,
+    auxiliary: &'aux [TimelineAuxiliaryInputs<'aux>],
+    control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
+) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
     timeline_processor_checkpoint(control)?;
     validate_timeline_media_frame_contracts(elements, working_color_space, control)?;
     admit_composite_feedback(elements, control)?;
@@ -356,7 +434,11 @@ pub fn composite_timeline_input_f32_over_with_resources(
         Some(backdrop),
         &mut FloatCompositeBuffers::default(),
         &cpu.inline_input_work(),
-        &mut FloatGraphExecution::Borrowed { resources, held_bytes },
+        &mut FloatGraphExecution::Borrowed {
+            resources,
+            held_bytes,
+            auxiliary: TimelineAuxiliaryInvocation::new(auxiliary),
+        },
         &mut TimelineCompositeExecutionDiagnostics::default(),
         control,
         inputs,

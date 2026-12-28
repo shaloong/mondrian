@@ -4,12 +4,16 @@ use mondrian_core::{
     PropertyValue, TimelineTime, VisualSourceReference, VisualSourceRetime,
 };
 use mondrian_effects::{
-    AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryPolicy, AuxiliaryRole,
-    EffectColorDomainContract, EffectDefinition, EffectExecutionContract, EffectExecutionModes,
-    EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeKind,
-    EffectRenderOp, EffectRoiPropagation, EffectValueFormat, EffectWorkingPrecision, FillGrade,
-    PreparedEffectProgram,
+    AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryPolicy, AuxiliaryRole, EffectAlphaContract,
+    EffectCachePolicy, EffectColorDomainContract, EffectDefinition, EffectDeterminism,
+    EffectExecutionContract, EffectExecutionModes, EffectFloatFrameView,
+    EffectFloatProcessorFactory, EffectFloatProcessorInstance, EffectFloatProcessorPreparation,
+    EffectFloatProcessorSizing, EffectFloatProcessorStorage, EffectFrameExtent,
+    EffectGraphBuildError, EffectGraphNodeKind, EffectProcessorControl, EffectProcessorFeedback,
+    EffectProcessorInvocationError, EffectProcessorResources, EffectRenderOp, EffectRoiPropagation,
+    EffectValueFormat, EffectWorkingPrecision, FillGrade, PreparedEffectProgram,
 };
+use std::sync::atomic::AtomicUsize;
 
 static ENGINE: ColorEngine = ColorEngine::mondrian_standard();
 
@@ -659,4 +663,174 @@ fn cpu_auxiliary_prepared_timeline_does_not_expand_the_primary_media_history() {
         media.effect_graph.auxiliary_source_binding(0).unwrap().reference(),
         VisualSourceReference::Asset { asset_id: actual, .. } if actual == asset_id
     ));
+}
+
+/// The borrowed compositor receives auxiliary rasters through an explicit,
+/// caller-owned selection slice, just as the Resident runtime receives them
+/// through `TimelineEffectColorRuntime`. This processor runs inside the real
+/// borrowed resource bank and checks that the selected raster reaches the
+/// scalar graph kernel without creating a Session or output cache.
+#[derive(Clone, Debug)]
+struct BorrowedAuxiliaryProcessor {
+    graph: Arc<CompiledEffectGraph>,
+    pixels: Arc<[[f32; 4]; 1]>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl EffectFloatProcessorFactory for BorrowedAuxiliaryProcessor {
+    fn alpha_contract(&self) -> EffectAlphaContract {
+        EffectAlphaContract::COVERAGE_OPERATION
+    }
+
+    fn feedback_budget_bytes(&self) -> usize {
+        0
+    }
+
+    fn storage(
+        &self,
+        _: EffectFloatProcessorSizing,
+    ) -> mondrian_core::Result<EffectFloatProcessorStorage> {
+        EffectFloatProcessorStorage::new(128, 128)
+    }
+
+    fn prepare(
+        &self,
+        _: EffectFloatProcessorPreparation,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> mondrian_core::Result<Box<dyn EffectFloatProcessorInstance>> {
+        control.check()?;
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl EffectFloatProcessorInstance for BorrowedAuxiliaryProcessor {
+    fn process(
+        &mut self,
+        frame: &mut mondrian_effects::EffectFloatFrame,
+        _: &serde_json::Value,
+        _: i64,
+        control: &mut EffectProcessorControl<'_>,
+        resources: &mut EffectProcessorResources<'_>,
+    ) -> Result<Option<EffectProcessorFeedback>, EffectProcessorInvocationError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let elements = [TimelineCompositeElement::SolidColor(solid(
+            self.graph.clone(),
+        ))];
+        let rasters = [binding(self.pixels.as_ref())];
+        let inputs = [TimelineAuxiliaryInputs::new(
+            &self.graph,
+            EffectFrameExtent::new(1, 1),
+            &rasters,
+        )];
+        let scratch = TimelineCompositeScratch::default();
+        let output = composite_timeline_input_f32_with_resources_and_auxiliary(
+            1,
+            1,
+            &elements,
+            TimelineCompositeOptions::default(),
+            ImageSampling::UNIT_SQUARE,
+            WorkingColorSpace::LinearRec709,
+            &scratch.cpu_visual_execution_lease(),
+            resources,
+            0,
+            &inputs,
+            control,
+            None,
+        )
+        .map_err(|error| {
+            EffectProcessorInvocationError::InputFailed(Box::new(
+                mondrian_effects::EffectExecutionError::InputUnavailable {
+                    reason: error.to_string(),
+                },
+            ))
+        })?;
+        let pixel = output.data[0];
+        for (lane, expected) in pixel.iter().zip([0.25, 0.0, 1.5, 1.0]) {
+            assert!((lane - expected).abs() < 1e-4, "{pixel:?}");
+        }
+        let alpha = output.alpha;
+        let sampling = output.sampling;
+        *frame = mondrian_effects::EffectFloatFrame::from_pixels(
+            EffectFrameExtent::new(1, 1),
+            scene_linear_float_format(alpha),
+            sampling,
+            output.data,
+        )
+        .unwrap();
+        Ok(None)
+    }
+}
+
+#[test]
+fn borrowed_compositor_admits_explicit_auxiliary_rasters_through_the_original_bank() {
+    let graph = graph(AssetId::new(), false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let processor = BorrowedAuxiliaryProcessor {
+        graph: graph.clone(),
+        pixels: Arc::new([[0.0, 0.0, 0.0, 0.25]]),
+        calls: Arc::clone(&calls),
+    };
+    let key = format!(
+        "test.renderer.borrowed-auxiliary.{}",
+        mondrian_core::EffectId::new()
+    );
+    mondrian_effects::register_effect_definition(
+        EffectDefinition::new(
+            &key,
+            "Borrowed auxiliary compositor",
+            Default::default(),
+            EffectColorDomainContract::SCENE_LINEAR,
+        )
+        .with_execution_contract(EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            determinism: EffectDeterminism::Nondeterministic,
+            roi_propagation: EffectRoiPropagation::UnknownRequiresFullFrame,
+            ..EffectExecutionContract::IDENTITY
+        })
+        .with_custom_float_processor_factory(
+            Arc::new(|_, _| Ok(Some(serde_json::json!({})))),
+            None,
+            EffectCachePolicy::Uncacheable,
+            Arc::new(processor),
+        ),
+    )
+    .unwrap();
+    let outer = PreparedEffectProgram::prepare(
+        &[mondrian_effects::instantiate_effect_node(EffectType::External(key)).unwrap()],
+        &[],
+        WorkingColorSpace::LinearRec709,
+    )
+    .unwrap()
+    .evaluate(TimelineTime::ZERO)
+    .unwrap();
+    let source = CpuColorFrame::working(WorkingRgbaF32Frame {
+        width: 1,
+        height: 1,
+        sampling: ImageSampling::UNIT_SQUARE,
+        alpha: ColorFrameAlpha::StraightCoverage,
+        color_space: WorkingColorSpace::LinearRec709,
+        data: vec![[0.0, 0.0, 2.0, 1.0]],
+    });
+    let mut scratch = TimelineCompositeScratch::default();
+    let mut session = EffectExecutionSession::default();
+    let output = apply_effect_graph_f32(
+        &mut session,
+        &mut scratch.color_execution,
+        working_float_view(source.rgba_f32()),
+        &outer,
+        0,
+        mondrian_effects::IDENTITY_AFFINE,
+        TimelineEffectColorRuntime::new(
+            &ENGINE,
+            WorkingColorSpace::LinearRec709,
+            ImageSampling::UNIT_SQUARE,
+        ),
+        &mut EffectProcessorControl::uncancelled(),
+    )
+    .unwrap();
+    let pixel = output.pixels()[0];
+    for (lane, expected) in pixel.iter().zip([0.25, 0.0, 1.5, 1.0]) {
+        assert!((lane - expected).abs() < 1e-4, "{pixel:?}");
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
