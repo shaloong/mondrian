@@ -2217,15 +2217,25 @@ where
                 resolved_visual_identity,
             });
         }
-        let inbound = inputs.inbound_binding().ok_or_else(|| {
-            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-                PreviewOutputStage::TimelineEvaluation,
-                format!(
-                    "prepared nested visual node {} has no inbound binding",
-                    node.id().index()
-                ),
-            ))
-        })?;
+        let parent_working_color_space = inputs
+            .inbound_binding()
+            .map(|binding| binding.parent_working_color_space())
+            .or_else(|| {
+                let (parent, _) = inputs.inbound_auxiliary()?;
+                inputs
+                    .closure()
+                    .node(parent)
+                    .map(|node| node.color_context().working_color_space())
+            })
+            .ok_or_else(|| {
+                PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                    PreviewOutputStage::TimelineEvaluation,
+                    format!(
+                        "prepared nested visual node {} has no inbound binding",
+                        node.id().index()
+                    ),
+                ))
+            })?;
         let owner = node.evaluation().execution_request();
         let authority = mondrian_renderer::TimelineFrameExecutionAuthority::new(
             owner.generation(),
@@ -2253,7 +2263,7 @@ where
                 node.frame(),
                 node.execution_resolution(),
                 node.materialization_contract(),
-                inbound.parent_working_color_space(),
+                parent_working_color_space,
                 node.color_context().clone(),
                 resolved.unwrap_or_default(),
                 resolved_visual_identity,
@@ -3529,23 +3539,7 @@ fn prepare_preview_frame_closure_with_projection(
     let closure = closure.map_err(|error| {
         PreviewUnavailability::blocked(PreviewOutputStage::TimelineEvaluation, error.to_string())
     })?;
-    for node in closure.nodes() {
-        for (_, source) in node.auxiliary_visual_sources() {
-            if let PreparedAuxiliaryVisualSource::Unavailable(
-                mondrian_renderer::PreparedAuxiliaryVisualUnavailable::Cycle(path),
-            ) = source
-            {
-                return Err(PreviewUnavailability::blocked(
-                    PreviewOutputStage::TimelineEvaluation,
-                    mondrian_renderer::PreparedVisualFrameClosureError::Cycle {
-                        path: path.clone(),
-                    }
-                    .to_string(),
-                )
-                .into());
-            }
-        }
-    }
+    reject_auxiliary_visual_cycles(&closure)?;
     let mut scratch = graph.scratch.borrow_mut();
     let closure = closure
         .try_map_payload(|node, closure| {
@@ -3670,6 +3664,7 @@ fn prepare_preview_frame_closure_with_admission(
             error.to_string(),
         ))
     })?;
+    reject_auxiliary_visual_cycles(&closure)?;
     let needs_ordered = allow_ordered
         && closure.nodes().iter().filter(|node| node.is_current_sample()).any(|node| {
             mondrian_renderer::timeline_plan_requires_continuity(node.evaluation().plan())
@@ -3752,6 +3747,31 @@ fn prepare_preview_frame_closure_with_admission(
         })?;
     }
     Ok((closure, false))
+}
+
+/// Translate any recorder-proven auxiliary Sequence cycle into the stable
+/// preview error contract shared by projection and admission closure views.
+fn reject_auxiliary_visual_cycles<T>(
+    closure: &PreparedVisualFrameClosure<T>,
+) -> Result<(), PreviewTimelineAbort> {
+    for node in closure.nodes() {
+        for (_, source) in node.auxiliary_visual_sources() {
+            if let PreparedAuxiliaryVisualSource::Unavailable(
+                mondrian_renderer::PreparedAuxiliaryVisualUnavailable::Cycle(path),
+            ) = source
+            {
+                return Err(PreviewUnavailability::blocked(
+                    PreviewOutputStage::TimelineEvaluation,
+                    mondrian_renderer::PreparedVisualFrameClosureError::Cycle {
+                        path: path.clone(),
+                    }
+                    .to_string(),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

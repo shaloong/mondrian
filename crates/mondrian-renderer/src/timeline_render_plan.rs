@@ -1718,9 +1718,15 @@ fn lower_flat_clip(
     // Reuse the existing canvas staging path only when no reachable value can
     // observe it. Temporal source waves keep their producer-specific image
     // binding: current Source reachability is not proof about sampled times.
+    // Source-grid observations have the same ownership rule: grain sample
+    // boxes and preview windows consume a fixed/clip-grid media source even
+    // when their graph no longer reaches the ordinary Source edge. Projecting
+    // such a Clip to transparent SolidColor would erase the only media
+    // placement able to supply that source.
     // Adjustment keeps its distinct lower-stack blend semantics.
     if !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
         && !effects.requires_source_image(placement, &effect_graph)?
+        && !effect_graph.uses_source_grid_observation()
         && effect_graph.execution_envelope().aggregate().temporal_input
             == mondrian_effects::EffectTemporalInputExtent::CURRENT_FRAME
     {
