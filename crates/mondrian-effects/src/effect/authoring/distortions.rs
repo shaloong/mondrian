@@ -1394,18 +1394,18 @@ pub(super) static TURBULENT_DISPLACE: Builtin = Builtin {
         let antialias_id = builtin_parameter_id(effect_type, "antialias");
         Arc::new(move |effect, context, graph| {
             let displacement = match effect.evaluate_parameter(&displacement_id, context.time) {
-                Some(PropertyValue::Enum(key)) => {
-                    match crate::DisplacementType::from_key(&key) {
-                        Some(displacement) => displacement,
-                        None => return Err(EffectGraphBuildError::InvalidAuthorState {
+                Some(PropertyValue::Enum(key)) => match crate::DisplacementType::from_key(&key) {
+                    Some(displacement) => displacement,
+                    None => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
                             effect_key: effect.effect_type.key(),
                             effect_id: effect.id,
                             reason: format!(
                                 "turbulent displace displacement {key} is not a declared option"
                             ),
-                        }),
+                        })
                     }
-                }
+                },
                 None => crate::DisplacementType::Turbulent,
                 Some(_) => {
                     return Err(EffectGraphBuildError::InvalidAuthorState {
