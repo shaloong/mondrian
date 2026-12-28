@@ -1,0 +1,1916 @@
+//! Property schemas and graph factories for grading.
+
+use super::*;
+
+pub(super) static BASIC_CORRECTION: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_property(
+            properties,
+            effect_type,
+            "exposure",
+            "基础校正",
+            "曝光",
+            PropertyValue::Float(0.0),
+            Some(-4.0),
+            Some(4.0),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "contrast",
+            "基础校正",
+            "对比度",
+            PropertyValue::Float(1.0),
+            Some(0.0),
+            Some(3.0),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "saturation",
+            "基础校正",
+            "饱和度",
+            PropertyValue::Float(1.0),
+            Some(0.0),
+            Some(3.0),
+            Some(0.01),
+        );
+        // Additive Basic Correction v2 dialect. The old three properties
+        // stay first and unchanged; the sentinel is present only on fresh
+        // nodes (or nodes explicitly upgraded by the user).
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "exposure_channels",
+            "Exposure",
+            "通道",
+            "master",
+            vec![
+                ParameterEnumOption::new(
+                    "master",
+                    "主音轨",
+                    "builtin.basic_correction.exposure_channels.master",
+                ),
+                ParameterEnumOption::new(
+                    "individual_channels",
+                    "单个通道",
+                    "builtin.basic_correction.exposure_channels.individual_channels",
+                ),
+            ],
+        );
+        for (group, prefix) in [
+            ("Master", "master"),
+            ("Red", "red"),
+            ("Green", "green"),
+            ("Blue", "blue"),
+        ] {
+            let (exposure_name, offset_name, gamma_name) = match prefix {
+                "Master" | "master" => ("曝光度", "偏移", "灰度系数校正"),
+                "Red" | "red" => ("红色曝光度", "红色偏移", "红色灰度系数校正"),
+                "Green" | "green" => ("绿色曝光度", "绿色偏移", "绿色灰度系数校正"),
+                "Blue" | "blue" => ("蓝色曝光度", "蓝色偏移", "蓝色灰度系数校正"),
+                _ => unreachable!(),
+            };
+            define_builtin_property(
+                properties,
+                effect_type,
+                &format!("{prefix}_exposure"),
+                group,
+                exposure_name,
+                PropertyValue::Float(0.0),
+                Some(-100.0),
+                Some(100.0),
+                Some(0.01),
+            );
+            define_builtin_property(
+                properties,
+                effect_type,
+                &format!("{prefix}_offset"),
+                group,
+                offset_name,
+                PropertyValue::Float(0.0),
+                Some(-2.0),
+                Some(2.0),
+                Some(0.01),
+            );
+            define_builtin_property(
+                properties,
+                effect_type,
+                &format!("{prefix}_gamma"),
+                group,
+                gamma_name,
+                PropertyValue::Float(1.0),
+                Some(0.1),
+                Some(10.0),
+                Some(0.01),
+            );
+        }
+        let bypass_path = effect_type.property_path("bypass_linear_light");
+        let mut bypass =
+            PropertyDescriptor::new(bypass_path, "不使用线性光转换", PropertyValue::Bool(false))
+                .with_parameter_id(builtin_parameter_id(effect_type, "bypass_linear_light"))
+                .with_animatable(false);
+        bypass.ui_metadata = AnimatablePropertyUiMetadata {
+            group_name: Some("Exposure".to_owned()),
+            supports_spatial: false,
+            initially_disabled: false,
+            hidden_in_inspector: false,
+            display_order: Some(properties.iter().count() as u32),
+            parametric_channel_labels: None,
+            parametric_background: None,
+        };
+        properties.define(bypass);
+    },
+    factory: Factory::Frame(|effect_type| {
+        let exposure_id = builtin_parameter_id(effect_type, "exposure");
+        let contrast_id = builtin_parameter_id(effect_type, "contrast");
+        let saturation_id = builtin_parameter_id(effect_type, "saturation");
+        Arc::new(move |effect, context, graph| {
+            let grade = crate::exposure_grade_from_node(effect, context.time).map_err(|error| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: error.to_string(),
+                }
+            })?;
+            if let Some(grade) = grade {
+                if !grade.is_identity() {
+                    graph.append_unary(EffectRenderOp::ExposureGrade { grade });
+                }
+                return Ok(());
+            }
+            let exposure = effect.evaluate_f32_parameter(&exposure_id, context.time, 0.0);
+            let contrast = effect.evaluate_f32_parameter(&contrast_id, context.time, 1.0);
+            let saturation = effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0);
+            if exposure.abs() > 1.0e-4
+                || (contrast - 1.0).abs() > 1.0e-4
+                || (saturation - 1.0).abs() > 1.0e-4
+            {
+                graph.append_unary(EffectRenderOp::ColorAdjust {
+                    exposure,
+                    contrast,
+                    saturation,
+                    working_color_space: context.working_color_space,
+                });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static WHITE_BALANCE: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_property(
+            properties,
+            effect_type,
+            "temperature",
+            "白平衡",
+            "色温",
+            PropertyValue::Float(6500.0),
+            Some(1000.0),
+            Some(20_000.0),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "tint",
+            "白平衡",
+            "色调",
+            PropertyValue::Float(0.0),
+            Some(-150.0),
+            Some(150.0),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "strength",
+            "白平衡",
+            "强度",
+            PropertyValue::Float(100.0),
+            Some(0.0),
+            Some(100.0),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "sample_color",
+            "白平衡",
+            "吸管取样",
+            PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+            None,
+            None,
+            None,
+        );
+    },
+    factory: Factory::Frame(|effect_type| {
+        let temperature_id = builtin_parameter_id(effect_type, "temperature");
+        let tint_id = builtin_parameter_id(effect_type, "tint");
+        Arc::new(move |effect, context, graph| {
+            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            };
+            if white_balance_dialect(effect).map_err(&invalid)? == WhiteBalanceDialect::Workbook {
+                let grade =
+                    white_balance_workbook_parameters(effect, &context).map_err(&invalid)?;
+                if !grade.is_identity() {
+                    graph.append_unary(EffectRenderOp::WhiteBalanceWorkbook { grade });
+                }
+                return Ok(());
+            }
+            let temperature = effect.evaluate_f32_parameter(&temperature_id, context.time, 0.0);
+            let tint = effect.evaluate_f32_parameter(&tint_id, context.time, 0.0);
+            let grade =
+                crate::WhiteBalanceGrade::new(temperature, tint, context.working_color_space)
+                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    })?;
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::WhiteBalance { grade });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static LUT_3D: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "processing_space",
+            "LUT",
+            "处理色彩空间",
+            "unassigned",
+            lut_processing_space_options(),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "path",
+            "LUT",
+            "LUT 文件",
+            PropertyValue::Resource(ParameterResourceReference::Unbound),
+            None,
+            None,
+            None,
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "intensity",
+            "LUT",
+            "LUT 强度",
+            PropertyValue::Float(1.0),
+            Some(0.0),
+            Some(1.0),
+            Some(0.01),
+        );
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "interpolation",
+            "LUT",
+            "插值方式",
+            "tetrahedral",
+            vec![
+                ParameterEnumOption::new(
+                    "trilinear",
+                    "三线性",
+                    "builtin.lut_3d.interpolation.trilinear",
+                ),
+                ParameterEnumOption::new(
+                    "tetrahedral",
+                    "四面体",
+                    "builtin.lut_3d.interpolation.tetrahedral",
+                ),
+            ],
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "invert",
+            "LUT",
+            "反转",
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "input_range",
+            "LUT",
+            "输入范围",
+            "auto",
+            vec![
+                ParameterEnumOption::new("auto", "自动", "builtin.lut_3d.input_range.auto"),
+                ParameterEnumOption::new("full", "全范围", "builtin.lut_3d.input_range.full"),
+                ParameterEnumOption::new("video", "视频范围", "builtin.lut_3d.input_range.video"),
+            ],
+        );
+    },
+    factory: Factory::Prepared(|effect_type| {
+        let processing_space_id = builtin_parameter_id(effect_type, "processing_space");
+        let path_id = builtin_parameter_id(effect_type, "path");
+        let intensity_id = builtin_parameter_id(effect_type, "intensity");
+        let interpolation_id = builtin_parameter_id(effect_type, "interpolation");
+        let invert_id = builtin_parameter_id(effect_type, "invert");
+        let input_range_id = builtin_parameter_id(effect_type, "input_range");
+        Arc::new(move |effect, _working_color_space, resources| {
+            let processing_key = effect
+                .evaluate_enum_parameter(&processing_space_id, TimelineTime::ZERO)
+                .unwrap_or_else(|| "unassigned".to_owned());
+            let Some(processing_domain) = lut_processing_domain(&processing_key) else {
+                return Err(EffectGraphBuildError::ResourceUnavailable {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    parameter_id: processing_space_id.clone(),
+                    recovery: EffectResourceRecovery::AuthorEdit,
+                    reason: "LUT processing color space is unassigned".to_owned(),
+                });
+            };
+            let Some(ParameterResourceReference::ExternalFile { path }) =
+                effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO)
+            else {
+                return Err(EffectGraphBuildError::ResourceUnavailable {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    parameter_id: path_id.clone(),
+                    recovery: EffectResourceRecovery::AuthorEdit,
+                    reason: "resource is not bound to an external LUT file".to_string(),
+                });
+            };
+            let path = path.into_native_path().map_err(|error| {
+                EffectGraphBuildError::ResourceUnavailable {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    parameter_id: path_id.clone(),
+                    recovery: EffectResourceRecovery::AuthorEdit,
+                    reason: error.to_string(),
+                }
+            })?;
+            if !path.is_absolute() {
+                return Err(EffectGraphBuildError::ResourceUnavailable {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    parameter_id: path_id.clone(),
+                    recovery: EffectResourceRecovery::AuthorEdit,
+                    reason: "LUT resource has no absolute Project directory owner".into(),
+                });
+            }
+            let prepared_lut = resources.prepare_cube_lut(&path).map_err(|error| {
+                EffectGraphBuildError::ResourceUnavailable {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    parameter_id: path_id.clone(),
+                    recovery: EffectResourceRecovery::ExternalChange,
+                    reason: format!("{}: {error}", path.display()),
+                }
+            })?;
+            let fingerprint = *prepared_lut.semantic_fingerprint();
+            let evaluator_lut = Arc::clone(&prepared_lut);
+            let evaluator_intensity_id = intensity_id.clone();
+            let evaluator_interpolation_id = interpolation_id.clone();
+            let evaluator_invert_id = invert_id.clone();
+            let evaluator_input_range_id = input_range_id.clone();
+            let evaluator: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let interpolation =
+                    match effect.evaluate_parameter(&evaluator_interpolation_id, context.time) {
+                        None => crate::LutInterpolation::Tetrahedral,
+                        Some(PropertyValue::Enum(key)) => crate::LutInterpolation::from_key(&key)
+                            .ok_or_else(|| {
+                            invalid(format!("LUT interpolation {key} is not a declared option"))
+                        })?,
+                        Some(_) => {
+                            return Err(invalid(
+                                "LUT interpolation must be an enumeration".to_owned(),
+                            ));
+                        }
+                    };
+                let invert = match effect.evaluate_parameter(&evaluator_invert_id, context.time) {
+                    None => false,
+                    Some(PropertyValue::Bool(value)) => value,
+                    Some(_) => return Err(invalid("LUT invert must be a boolean".to_owned())),
+                };
+                let input_range = match effect
+                    .evaluate_parameter(&evaluator_input_range_id, context.time)
+                {
+                    None => crate::LutInputRange::Auto,
+                    Some(PropertyValue::Enum(key)) => crate::LutInputRange::from_key(&key)
+                        .ok_or_else(|| {
+                            invalid(format!("LUT input range {key} is not a declared option"))
+                        })?,
+                    Some(_) => {
+                        return Err(invalid("LUT input range must be an enumeration".to_owned()));
+                    }
+                };
+                let intensity =
+                    effect.evaluate_f32_parameter(&evaluator_intensity_id, context.time, 1.0);
+                if intensity > 1.0e-4 {
+                    graph.append_unary_in_domain(
+                        EffectRenderOp::Lut3D {
+                            lut: Arc::clone(&evaluator_lut),
+                            intensity,
+                            options: crate::Lut3DOptions { interpolation, invert, input_range },
+                        },
+                        EffectColorDomainContract::preserving(processing_domain),
+                    );
+                }
+                Ok(())
+            });
+            Ok(PreparedEffectEvaluator::new(evaluator)
+                .with_retained_resource_bytes(prepared_lut.retained_bytes_estimate())
+                .with_dependency(EffectResourceDependency::CubeLut {
+                    path,
+                    semantic_fingerprint: fingerprint,
+                }))
+        })
+    }),
+};
+
+pub(super) static COLOR_WHEEL: Builtin = Builtin {
+    define: |properties, effect_type| {
+        // COL-09 Stage B: fresh nodes are the 50-key additive v2 three-way
+        // bag (workbook rows 4–53). The frozen legacy Primaries descriptors
+        // live only in `legacy_color_wheel_properties`; no legacy key is
+        // retained in this fresh schema. Saved 35-key Stage A bags remain
+        // valid with the 15 secondary rows at their neutral defaults.
+        use crate::three_way_color::{
+            THREE_WAY_COLOR_GROUP_BALANCE as BALANCE,
+            THREE_WAY_COLOR_GROUP_HIGHLIGHTS as HIGHLIGHTS, THREE_WAY_COLOR_GROUP_LEVELS as LEVELS,
+            THREE_WAY_COLOR_GROUP_MASTER as MASTER, THREE_WAY_COLOR_GROUP_MIDTONES as MIDTONES,
+            THREE_WAY_COLOR_GROUP_SECONDARY as SECONDARY, THREE_WAY_COLOR_GROUP_SHADOWS as SHADOWS,
+            THREE_WAY_COLOR_GROUP_TONE_RANGE as TONE_RANGE, THREE_WAY_COLOR_REFERENCE_GRAY as GRAY,
+        };
+        for (parameter, label, color) in [
+            (
+                "black_balance",
+                "黑平衡",
+                Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            ),
+            (
+                "gray_balance",
+                "灰平衡",
+                Color { r: GRAY, g: GRAY, b: GRAY, a: 1.0 },
+            ),
+            (
+                "white_balance",
+                "白平衡",
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                BALANCE,
+                label,
+                PropertyValue::Color(color),
+                None,
+                None,
+                None,
+            );
+        }
+        for (parameter, label, default, minimum, maximum, step) in [
+            ("shadow_threshold", "阴影阈值", 64.0, 0.0, 255.0, 1.0),
+            ("shadow_softness", "阴影柔和度", 10.0, 0.0, 255.0, 1.0),
+            ("highlight_threshold", "高光阈值", 192.0, 0.0, 253.0, 1.0),
+            ("highlight_softness", "高光柔和度", 10.0, 0.0, 255.0, 1.0),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                TONE_RANGE,
+                label,
+                PropertyValue::Float(default),
+                Some(minimum),
+                Some(maximum),
+                Some(step),
+            );
+        }
+        // The master wheel precedes the input/output levels in workbook
+        // order; the three tonal wheel blocks follow them.
+        for (parameter, label, default, minimum, maximum, step) in [
+            ("master_hue_angle", "色相角度", 0.0, -180.0, 180.0, 0.1),
+            (
+                "master_balance_magnitude",
+                "平衡数量级",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            ("master_balance_gain", "平衡增益", 50.0, 1.0, 100.0, 0.1),
+            ("master_balance_angle", "平衡角度", 0.0, 0.0, 360.0, 0.1),
+            ("master_saturation", "饱和度", 100.0, 0.0, 200.0, 0.1),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                MASTER,
+                label,
+                PropertyValue::Float(default),
+                Some(minimum),
+                Some(maximum),
+                Some(step),
+            );
+        }
+        // Input/output levels and their three picker rows interleave in
+        // workbook order; the colors are independent Color properties.
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_black_level",
+            LEVELS,
+            "输入黑色阶",
+            PropertyValue::Float(0.0),
+            Some(0.0),
+            Some(253.0),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_black_picker",
+            LEVELS,
+            "输入黑色拾色器",
+            PropertyValue::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+            None,
+            None,
+            None,
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_gray_level",
+            LEVELS,
+            "输入灰色阶",
+            PropertyValue::Float(1.0),
+            Some(0.1),
+            Some(9.97),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_gray_picker",
+            LEVELS,
+            "输入灰色拾色器",
+            PropertyValue::Color(Color { r: GRAY, g: GRAY, b: GRAY, a: 1.0 }),
+            None,
+            None,
+            None,
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_white_level",
+            LEVELS,
+            "输入白色阶",
+            PropertyValue::Float(255.0),
+            Some(2.0),
+            Some(255.0),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_white_picker",
+            LEVELS,
+            "输入白色拾色器",
+            PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+            None,
+            None,
+            None,
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "output_black_level",
+            LEVELS,
+            "输出黑色阶",
+            PropertyValue::Float(0.0),
+            Some(0.0),
+            Some(253.0),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "output_white_level",
+            LEVELS,
+            "输出白色阶",
+            PropertyValue::Float(255.0),
+            Some(2.0),
+            Some(255.0),
+            Some(1.0),
+        );
+        for (prefix, group) in [
+            ("shadow", SHADOWS),
+            ("midtone", MIDTONES),
+            ("highlight", HIGHLIGHTS),
+        ] {
+            for (suffix, label, default, minimum, maximum, step) in [
+                ("hue_angle", "色相角度", 0.0, -180.0, 180.0, 0.1),
+                ("balance_magnitude", "平衡数量级", 0.0, 0.0, 100.0, 0.1),
+                ("balance_gain", "平衡增益", 50.0, 1.0, 100.0, 0.1),
+                ("balance_angle", "平衡角度", 0.0, 0.0, 360.0, 0.1),
+                ("saturation", "饱和度", 100.0, 0.0, 200.0, 0.1),
+            ] {
+                define_builtin_property(
+                    properties,
+                    effect_type,
+                    &format!("{prefix}_{suffix}"),
+                    group,
+                    label,
+                    PropertyValue::Float(default),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
+        }
+        // Stage B secondary colour correction: twelve hue/saturation/
+        // luminance range rows (all 0..100, step 0.1, unitless percentages
+        // of a turn / of the normalized feature), then soften, edge
+        // thinning and the three-option invert menu.
+        for (parameter, label, default, minimum, maximum, step) in [
+            ("hue_start_threshold", "色相·起始阈值", 0.0, 0.0, 100.0, 0.1),
+            (
+                "hue_start_softness",
+                "色相·起始柔和度",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            ("hue_end_threshold", "色相·结尾阈值", 100.0, 0.0, 100.0, 0.1),
+            ("hue_end_softness", "色相·结尾柔和度", 0.0, 0.0, 100.0, 0.1),
+            (
+                "saturation_start_threshold",
+                "饱和度·起始阈值",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "saturation_start_softness",
+                "饱和度·起始柔和度",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "saturation_end_threshold",
+                "饱和度·结尾阈值",
+                100.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "saturation_end_softness",
+                "饱和度·结尾柔和度",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "luminance_start_threshold",
+                "亮度·起始阈值",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "luminance_start_softness",
+                "亮度·起始柔和度",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "luminance_end_threshold",
+                "亮度·结尾阈值",
+                100.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            (
+                "luminance_end_softness",
+                "亮度·结尾柔和度",
+                0.0,
+                0.0,
+                100.0,
+                0.1,
+            ),
+            ("soften", "柔化", 0.0, 0.0, 50.0, 1.0),
+            ("edge_thinning", "薄化边缘", 0.0, -100.0, 100.0, 1.0),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                SECONDARY,
+                label,
+                PropertyValue::Float(default),
+                Some(minimum),
+                Some(maximum),
+                Some(step),
+            );
+        }
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "invert",
+            SECONDARY,
+            "反转",
+            "none",
+            vec![
+                ParameterEnumOption::new("none", "无", "builtin.color_wheel.invert.none"),
+                ParameterEnumOption::new(
+                    "invert_limit_color",
+                    "反转限制颜色",
+                    "builtin.color_wheel.invert.invert_limit_color",
+                ),
+                ParameterEnumOption::new(
+                    "invert_mask",
+                    "反转蒙版",
+                    "builtin.color_wheel.invert.invert_mask",
+                ),
+            ],
+        );
+    },
+    factory: Factory::Frame(|_| {
+        Arc::new(move |effect, context, graph| {
+            let dialect =
+                crate::three_way_color::color_wheel_dialect(effect).map_err(|reason| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason,
+                    }
+                })?;
+            match dialect {
+                crate::three_way_color::ColorWheelDialect::Legacy => {
+                    // Frozen old Primaries path: absent legacy keys keep
+                    // their original defaults; every present value must be
+                    // the old Vec3 type. Nothing is migrated to v2.
+                    let mut values = [
+                        glam::Vec3::ZERO,
+                        glam::Vec3::ONE,
+                        glam::Vec3::ONE,
+                        glam::Vec3::ONE,
+                    ];
+                    for (index, (parameter, default)) in [
+                        ("offset", glam::Vec3::ZERO),
+                        ("lift", glam::Vec3::ONE),
+                        ("gamma", glam::Vec3::ONE),
+                        ("gain", glam::Vec3::ONE),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let parameter_id = builtin_parameter_id(&effect.effect_type, parameter);
+                        match effect.evaluate_parameter(&parameter_id, context.time) {
+                            Some(PropertyValue::Vec3(value)) => values[index] = value,
+                            Some(_) => {
+                                return Err(EffectGraphBuildError::InvalidAuthorState {
+                                        effect_key: effect.effect_type.key(),
+                                        effect_id: effect.id,
+                                        reason: format!(
+                                            "legacy Primaries color wheel parameter `{parameter}` must remain Vec3"
+                                        ),
+                                    });
+                            }
+                            None => values[index] = default,
+                        }
+                    }
+                    let [offset, lift, gamma, gain] = values;
+                    let grade = crate::PrimariesGrade::new(
+                        offset.to_array(),
+                        lift.to_array(),
+                        gamma.to_array(),
+                        gain.to_array(),
+                    )
+                    .map_err(|error| {
+                        EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: error.to_string(),
+                        }
+                    })?;
+                    if !grade.is_identity() {
+                        graph.append_unary(EffectRenderOp::Primaries { grade });
+                    }
+                    Ok(())
+                }
+                crate::three_way_color::ColorWheelDialect::ThreeWay
+                | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
+                    let grade = crate::three_way_color::three_way_color_parameters(
+                        effect,
+                        context.time,
+                        context.working_color_space,
+                    )
+                    .map_err(|error| {
+                        EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: error.to_string(),
+                        }
+                    })?;
+                    if !grade.is_identity() {
+                        graph.append_unary(EffectRenderOp::ThreeWayColor { grade });
+                    }
+                    Ok(())
+                }
+            }
+        })
+    }),
+};
+
+pub(super) static HDR_GRADING: Builtin = Builtin {
+    define: |properties, effect_type| {
+        for (parameter, label, value, minimum, maximum, step) in [
+            ("global_exposure", "曝光", 0.0, -8.0, 8.0, 0.01),
+            ("global_saturation", "饱和度", 1.0, 0.0, 4.0, 0.01),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                "HDR · Global",
+                label,
+                PropertyValue::Float(value),
+                Some(minimum),
+                Some(maximum),
+                Some(step),
+            );
+        }
+        define_builtin_property(
+            properties,
+            effect_type,
+            "global_balance",
+            "HDR · Global",
+            "色彩平衡",
+            PropertyValue::Vec3(glam::Vec3::ZERO),
+            Some(-1.0),
+            Some(1.0),
+            Some(0.001),
+        );
+        for zone in crate::HdrGradingZone::ALL {
+            let prefix = zone.parameter_prefix();
+            let group = format!("HDR · {}", hdr_zone_display_name(zone));
+            for (suffix, label, value, minimum, maximum, step) in [
+                (
+                    "center",
+                    "中心",
+                    zone.default_center_stops(),
+                    -16.0,
+                    16.0,
+                    0.1,
+                ),
+                ("width", "范围", zone.default_width_stops(), 0.25, 12.0, 0.1),
+                ("exposure", "曝光", 0.0, -8.0, 8.0, 0.01),
+                ("saturation", "饱和度", 1.0, 0.0, 4.0, 0.01),
+            ] {
+                define_builtin_property(
+                    properties,
+                    effect_type,
+                    &format!("{prefix}_{suffix}"),
+                    &group,
+                    label,
+                    PropertyValue::Float(value),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(step),
+                );
+            }
+            define_builtin_property(
+                properties,
+                effect_type,
+                &format!("{prefix}_balance"),
+                &group,
+                "色彩平衡",
+                PropertyValue::Vec3(glam::Vec3::ZERO),
+                Some(-1.0),
+                Some(1.0),
+                Some(0.001),
+            );
+        }
+    },
+    factory: Factory::Frame(|effect_type| {
+        let global_exposure_id = builtin_parameter_id(effect_type, "global_exposure");
+        let global_saturation_id = builtin_parameter_id(effect_type, "global_saturation");
+        let global_balance_id = builtin_parameter_id(effect_type, "global_balance");
+        let zone_ids = crate::HdrGradingZone::ALL.map(|zone| {
+            let prefix = zone.parameter_prefix();
+            [
+                builtin_parameter_id(effect_type, &format!("{prefix}_center")),
+                builtin_parameter_id(effect_type, &format!("{prefix}_width")),
+                builtin_parameter_id(effect_type, &format!("{prefix}_exposure")),
+                builtin_parameter_id(effect_type, &format!("{prefix}_saturation")),
+                builtin_parameter_id(effect_type, &format!("{prefix}_balance")),
+            ]
+        });
+        Arc::new(move |effect, context, graph| {
+            let zones = std::array::from_fn(|index| {
+                let zone = crate::HdrGradingZone::ALL[index];
+                let ids = &zone_ids[index];
+                crate::HdrZoneControl {
+                    center_stops: effect.evaluate_f32_parameter(
+                        &ids[0],
+                        context.time,
+                        zone.default_center_stops(),
+                    ),
+                    width_stops: effect.evaluate_f32_parameter(
+                        &ids[1],
+                        context.time,
+                        zone.default_width_stops(),
+                    ),
+                    exposure_stops: effect.evaluate_f32_parameter(&ids[2], context.time, 0.0),
+                    saturation: effect.evaluate_f32_parameter(&ids[3], context.time, 1.0),
+                    balance: effect
+                        .evaluate_vec3_parameter(&ids[4], context.time, glam::Vec3::ZERO)
+                        .to_array(),
+                }
+            });
+            let authoring = crate::HdrGradingAuthoring {
+                global_exposure_stops: effect.evaluate_f32_parameter(
+                    &global_exposure_id,
+                    context.time,
+                    0.0,
+                ),
+                global_saturation: effect.evaluate_f32_parameter(
+                    &global_saturation_id,
+                    context.time,
+                    1.0,
+                ),
+                global_balance: effect
+                    .evaluate_vec3_parameter(&global_balance_id, context.time, glam::Vec3::ZERO)
+                    .to_array(),
+                zones,
+            };
+            let grade = Arc::new(
+                crate::PreparedHdrGrading::new(authoring, context.working_color_space).map_err(
+                    |error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    },
+                )?,
+            );
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::HdrGrading { grade });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static ASC_CDL: Builtin = Builtin {
+    define: |properties, effect_type| {
+        for (parameter, label, default, min, max) in [
+            ("slope", "Slope", glam::Vec3::ONE, 0.0, 4.0),
+            ("offset", "Offset", glam::Vec3::ZERO, -2.0, 2.0),
+            ("power", "Power", glam::Vec3::ONE, 0.01, 4.0),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                "ASC CDL",
+                label,
+                PropertyValue::Vec3(default),
+                Some(min),
+                Some(max),
+                Some(0.001),
+            );
+        }
+        define_builtin_property(
+            properties,
+            effect_type,
+            "saturation",
+            "ASC CDL",
+            "Saturation",
+            PropertyValue::Float(1.0),
+            Some(0.0),
+            Some(4.0),
+            Some(0.01),
+        );
+    },
+    factory: Factory::Frame(|effect_type| {
+        let slope_id = builtin_parameter_id(effect_type, "slope");
+        let offset_id = builtin_parameter_id(effect_type, "offset");
+        let power_id = builtin_parameter_id(effect_type, "power");
+        let saturation_id = builtin_parameter_id(effect_type, "saturation");
+        Arc::new(move |effect, context, graph| {
+            let slope = effect
+                .evaluate_vec3_parameter(&slope_id, context.time, glam::Vec3::ONE)
+                .to_array();
+            let offset = effect
+                .evaluate_vec3_parameter(&offset_id, context.time, glam::Vec3::ZERO)
+                .to_array();
+            let power = effect
+                .evaluate_vec3_parameter(&power_id, context.time, glam::Vec3::ONE)
+                .to_array();
+            let saturation = effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0);
+            let grade =
+                crate::AscCdlGrade::new(slope, offset, power, saturation).map_err(|error| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    }
+                })?;
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::AscCdl { grade });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static CURVES: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "mode",
+            "曲线",
+            "Master 模式",
+            "rgb",
+            vec![
+                ParameterEnumOption::new("rgb", "RGB", "mondrian.effect.curves.mode.rgb"),
+                ParameterEnumOption::new("yrgb", "YRGB", "mondrian.effect.curves.mode.yrgb"),
+            ],
+        );
+        for (parameter, label, neutral_delta) in [
+            ("master", "Master", false),
+            ("red", "Red", false),
+            ("green", "Green", false),
+            ("blue", "Blue", false),
+            ("hue_vs_hue", "Hue vs Hue", true),
+            ("hue_vs_saturation", "Hue vs Saturation", true),
+            ("hue_vs_luma", "Hue vs Luma", true),
+            ("luma_vs_saturation", "Luma vs Saturation", true),
+            ("saturation_vs_saturation", "Saturation vs Saturation", true),
+            ("saturation_vs_luma", "Saturation vs Luma", true),
+        ] {
+            define_builtin_curve_property(
+                properties,
+                effect_type,
+                parameter,
+                "曲线",
+                label,
+                if neutral_delta {
+                    NormalizedCurve::flat(0.5).expect("valid neutral curve")
+                } else {
+                    NormalizedCurve::identity()
+                },
+            );
+        }
+    },
+    factory: Factory::Frame(|effect_type| {
+        let mode_id = builtin_parameter_id(effect_type, "mode");
+        let ids = [
+            "master",
+            "red",
+            "green",
+            "blue",
+            "hue_vs_hue",
+            "hue_vs_saturation",
+            "hue_vs_luma",
+            "luma_vs_saturation",
+            "saturation_vs_saturation",
+            "saturation_vs_luma",
+        ]
+        .map(|parameter| builtin_parameter_id(effect_type, parameter));
+        Arc::new(move |effect, context, graph| {
+            let identity = NormalizedCurve::identity();
+            let neutral = NormalizedCurve::flat(0.5).map_err(|error| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: error.to_string(),
+                }
+            })?;
+            let values = std::array::from_fn::<_, 10, _>(|index| {
+                effect.evaluate_curve_parameter(&ids[index], context.time).unwrap_or_else(|| {
+                    if index < 4 {
+                        identity.clone()
+                    } else {
+                        neutral.clone()
+                    }
+                })
+            });
+            let mode = match effect.evaluate_enum_parameter(&mode_id, context.time).as_deref() {
+                Some("yrgb") => crate::ColorCurvesMode::YRgb,
+                _ => crate::ColorCurvesMode::Rgb,
+            };
+            let curves = Arc::new(crate::PreparedColorCurves::new(
+                crate::ColorCurvesAuthoring {
+                    mode,
+                    master: &values[0],
+                    red: &values[1],
+                    green: &values[2],
+                    blue: &values[3],
+                    hue_vs_hue: &values[4],
+                    hue_vs_saturation: &values[5],
+                    hue_vs_luma: &values[6],
+                    luma_vs_saturation: &values[7],
+                    saturation_vs_saturation: &values[8],
+                    saturation_vs_luma: &values[9],
+                },
+                context.working_color_space,
+            ));
+            if !curves.is_identity() {
+                graph.append_unary(EffectRenderOp::ColorCurves { curves });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static LEVELS: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "channel",
+            "色阶",
+            "通道",
+            "rgb",
+            vec![
+                ParameterEnumOption::new("rgb", "RGB", "mondrian.effect.levels.channel.rgb"),
+                ParameterEnumOption::new("red", "红色", "mondrian.effect.levels.channel.red"),
+                ParameterEnumOption::new("green", "绿色", "mondrian.effect.levels.channel.green"),
+                ParameterEnumOption::new("blue", "蓝色", "mondrian.effect.levels.channel.blue"),
+                ParameterEnumOption::new("alpha", "Alpha", "mondrian.effect.levels.channel.alpha"),
+            ],
+        );
+        for (parameter, name, value) in [
+            ("input_black", "输入黑色", 0.0),
+            ("input_white", "输入白色", 1.0),
+            ("output_black", "输出黑色", 0.0),
+            ("output_white", "输出白色", 1.0),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                "色阶",
+                name,
+                PropertyValue::Float(value),
+                Some(crate::LEVELS_MIN_LEVEL as f64),
+                Some(crate::LEVELS_MAX_LEVEL as f64),
+                Some(0.01),
+            );
+        }
+        define_builtin_property(
+            properties,
+            effect_type,
+            "gamma",
+            "色阶",
+            "灰度系数",
+            PropertyValue::Float(1.0),
+            Some(crate::LEVELS_MIN_GAMMA as f64),
+            Some(crate::LEVELS_MAX_GAMMA as f64),
+            Some(0.01),
+        );
+        for (parameter, name) in [
+            ("clip_output_black", "剪切以输出黑色"),
+            ("clip_output_white", "剪切以输出白色"),
+        ] {
+            define_builtin_enum_property(
+                properties,
+                effect_type,
+                parameter,
+                "色阶",
+                name,
+                "off",
+                vec![
+                    ParameterEnumOption::new(
+                        "off",
+                        "关闭",
+                        format!("mondrian.effect.levels.{parameter}.off"),
+                    ),
+                    ParameterEnumOption::new(
+                        "clamp_output",
+                        "限制到输出范围",
+                        format!("mondrian.effect.levels.{parameter}.clamp_output"),
+                    ),
+                    ParameterEnumOption::new(
+                        "clamp_display",
+                        "限制到显示范围",
+                        format!("mondrian.effect.levels.{parameter}.clamp_display"),
+                    ),
+                ],
+            );
+        }
+    },
+    factory: Factory::Frame(|effect_type| {
+        let channel_id = builtin_parameter_id(effect_type, "channel");
+        let input_black_id = builtin_parameter_id(effect_type, "input_black");
+        let input_white_id = builtin_parameter_id(effect_type, "input_white");
+        let gamma_id = builtin_parameter_id(effect_type, "gamma");
+        let output_black_id = builtin_parameter_id(effect_type, "output_black");
+        let output_white_id = builtin_parameter_id(effect_type, "output_white");
+        let clip_output_black_id = builtin_parameter_id(effect_type, "clip_output_black");
+        let clip_output_white_id = builtin_parameter_id(effect_type, "clip_output_white");
+        Arc::new(move |effect, context, graph| {
+            let channel =
+                match effect.evaluate_parameter(&channel_id, context.time) {
+                    Some(PropertyValue::Enum(key)) => crate::LevelsChannel::from_key(&key)
+                        .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!("levels channel {key} is not a declared option"),
+                        })?,
+                    Some(_) => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "levels channel must be an option".to_string(),
+                        })
+                    }
+                    None => crate::LevelsChannel::Rgb,
+                };
+            let clip_output_black =
+                match effect.evaluate_parameter(&clip_output_black_id, context.time) {
+                    Some(PropertyValue::Enum(key)) => crate::LevelsClip::from_key(&key)
+                        .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "levels clip output black {key} is not a declared option"
+                            ),
+                        })?,
+                    Some(_) => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "levels clip output black must be an option".to_string(),
+                        })
+                    }
+                    None => crate::LevelsClip::Off,
+                };
+            let clip_output_white =
+                match effect.evaluate_parameter(&clip_output_white_id, context.time) {
+                    Some(PropertyValue::Enum(key)) => crate::LevelsClip::from_key(&key)
+                        .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: format!(
+                                "levels clip output white {key} is not a declared option"
+                            ),
+                        })?,
+                    Some(_) => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "levels clip output white must be an option".to_string(),
+                        })
+                    }
+                    None => crate::LevelsClip::Off,
+                };
+            let grade = crate::LevelsGrade::new(
+                effect.evaluate_f32_parameter(&input_black_id, context.time, 0.0),
+                effect.evaluate_f32_parameter(&input_white_id, context.time, 1.0),
+                effect.evaluate_f32_parameter(&gamma_id, context.time, 1.0),
+                effect.evaluate_f32_parameter(&output_black_id, context.time, 0.0),
+                effect.evaluate_f32_parameter(&output_white_id, context.time, 1.0),
+                channel,
+                clip_output_black,
+                clip_output_white,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::Levels { grade });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static AUTO_CORRECT: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_property(
+            properties,
+            effect_type,
+            "temporal_smoothing",
+            "自动校正",
+            "瞬时平滑（秒）",
+            PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING),
+            Some(crate::AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING as f64),
+            Some(crate::AUTO_CORRECT_MAX_TEMPORAL_SMOOTHING as f64),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "scene_detection",
+            "自动校正",
+            "场景检测",
+            PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_SCENE_DETECTION),
+            Some(crate::AUTO_CORRECT_MIN_SCENE_DETECTION as f64),
+            Some(crate::AUTO_CORRECT_MAX_SCENE_DETECTION as f64),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "trim_black",
+            "自动校正",
+            "修剪黑色",
+            PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_TRIM_BLACK),
+            Some(crate::AUTO_CORRECT_MIN_TRIM_BLACK as f64),
+            Some(crate::AUTO_CORRECT_MAX_TRIM_BLACK as f64),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "trim_white",
+            "自动校正",
+            "修剪白色",
+            PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_TRIM_WHITE),
+            Some(crate::AUTO_CORRECT_MIN_TRIM_WHITE as f64),
+            Some(crate::AUTO_CORRECT_MAX_TRIM_WHITE as f64),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "neutral_midtones",
+            "自动校正",
+            "对齐中性中间调",
+            PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_NEUTRAL_MIDTONES),
+            Some(crate::AUTO_CORRECT_MIN_NEUTRAL_MIDTONES as f64),
+            Some(crate::AUTO_CORRECT_MAX_NEUTRAL_MIDTONES as f64),
+            Some(0.01),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "blend_with_original",
+            "自动校正",
+            "与原始图像混合",
+            PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL),
+            Some(crate::AUTO_CORRECT_MIN_BLEND_WITH_ORIGINAL as f64),
+            Some(crate::AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL as f64),
+            Some(0.1),
+        );
+    },
+    factory: Factory::Frame(|effect_type| {
+        let temporal_smoothing_id = builtin_parameter_id(effect_type, "temporal_smoothing");
+        let scene_detection_id = builtin_parameter_id(effect_type, "scene_detection");
+        let trim_black_id = builtin_parameter_id(effect_type, "trim_black");
+        let trim_white_id = builtin_parameter_id(effect_type, "trim_white");
+        let neutral_midtones_id = builtin_parameter_id(effect_type, "neutral_midtones");
+        let blend_with_original_id = builtin_parameter_id(effect_type, "blend_with_original");
+        Arc::new(move |effect, context, graph| {
+            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            };
+            let number = |id: &ParameterId,
+                          name: &str,
+                          fallback: f32|
+             -> Result<f32, EffectGraphBuildError> {
+                match effect.evaluate_parameter(id, context.time) {
+                    Some(PropertyValue::Float(value)) => Ok(value),
+                    Some(_) => Err(invalid(format!("auto correct {name} must be a number"))),
+                    None => Ok(fallback),
+                }
+            };
+            let grade = crate::AutoCorrectGrade::new(
+                number(
+                    &temporal_smoothing_id,
+                    "temporal_smoothing",
+                    crate::AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING,
+                )?,
+                number(
+                    &scene_detection_id,
+                    "scene_detection",
+                    crate::AUTO_CORRECT_DEFAULT_SCENE_DETECTION,
+                )?,
+                number(
+                    &trim_black_id,
+                    "trim_black",
+                    crate::AUTO_CORRECT_DEFAULT_TRIM_BLACK,
+                )?,
+                number(
+                    &trim_white_id,
+                    "trim_white",
+                    crate::AUTO_CORRECT_DEFAULT_TRIM_WHITE,
+                )?,
+                number(
+                    &neutral_midtones_id,
+                    "neutral_midtones",
+                    crate::AUTO_CORRECT_DEFAULT_NEUTRAL_MIDTONES,
+                )?,
+                number(
+                    &blend_with_original_id,
+                    "blend_with_original",
+                    crate::AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL,
+                )?,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+            let smoothing_animated =
+                crate::auto_correct::parameter_is_animated(effect, &temporal_smoothing_id);
+            let blend_animated =
+                crate::auto_correct::parameter_is_animated(effect, &blend_with_original_id);
+            let identity_forever = !blend_animated
+                && grade.blend_with_original() == crate::AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL;
+            let temporal_capable = !identity_forever
+                && (smoothing_animated || grade.temporal_smoothing_seconds() > 0.0);
+            if temporal_capable {
+                // The declared temporal contract always owns a node, even
+                // at an instant where smoothing resolves to zero, the
+                // window collapses to the current frame, or an animated
+                // blend currently happens to be 100.
+                let frame = context.frame_context.ok_or_else(|| {
+                    invalid(
+                        "auto correct temporal smoothing requires the sequence frame grid"
+                            .to_owned(),
+                    )
+                })?;
+                let plan = crate::plan_auto_correct_temporal(
+                    frame,
+                    context.time,
+                    grade.temporal_smoothing_seconds(),
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+                graph.append_unary(EffectRenderOp::AutoCorrectTemporal { grade, plan });
+            } else if !grade.is_identity() {
+                // Zero-smoothing static grades, including scene-only state
+                // (inert without a history), stay on the existing op.
+                graph.append_unary(EffectRenderOp::AutoCorrect { grade });
+            }
+            Ok(())
+        })
+    }),
+};
+
+pub(super) static LUMETRI_COLOR: Builtin = Builtin {
+    define: |properties, effect_type| {
+        // COL-01 Stage A+B+C: a new effect with one current schema and no
+        // legacy, inert or placeholder rows. Thirty-six workbook controls in
+        // workbook order: thirteen Stage A Basic Correction/HDR rows under
+        // 基本校正, seven Stage B Creative rows under 创意 (one non-animatable
+        // Look Enum and six animatable Floats), twelve Stage C HSL Secondary
+        // rows under HSL 辅助 (three Color anchors, two non-animatable Bools
+        // and seven Floats) and four Vignette Floats under 晕影. The fourteen
+        // excluded workbook rows never enter this schema.
+        const GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_BASIC;
+        let defaults = crate::LumetriColorParameters::documented_defaults();
+        define_builtin_property(
+            properties,
+            effect_type,
+            "high_dynamic_range",
+            GROUP,
+            "高动态范围",
+            PropertyValue::Bool(defaults.high_dynamic_range),
+            None,
+            None,
+            None,
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "basic_hdr_white",
+            GROUP,
+            "基本校正·HDR 白色",
+            PropertyValue::Float(defaults.basic_hdr_white),
+            Some(f64::from(crate::lumetri_color::LUMETRI_COLOR_MIN_HDR_WHITE)),
+            Some(f64::from(crate::lumetri_color::LUMETRI_COLOR_MAX_HDR_WHITE)),
+            Some(1.0),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "white_balance",
+            GROUP,
+            "白平衡",
+            PropertyValue::Color(Color {
+                r: defaults.white_balance[0],
+                g: defaults.white_balance[1],
+                b: defaults.white_balance[2],
+                a: defaults.white_balance[3],
+            }),
+            None,
+            None,
+            None,
+        );
+        for (parameter, label, default, minimum, maximum, step) in [
+            (
+                "temperature",
+                "颜色·色温",
+                defaults.temperature,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                0.1,
+            ),
+            (
+                "tint",
+                "颜色·色调",
+                defaults.tint,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                0.1,
+            ),
+            (
+                "basic_saturation",
+                "颜色·饱和度",
+                defaults.basic_saturation,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_SATURATION,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_SATURATION,
+                0.1,
+            ),
+            (
+                "exposure",
+                "曝光度",
+                defaults.exposure,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_EXPOSURE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_EXPOSURE,
+                0.01,
+            ),
+            (
+                "contrast",
+                "亮度·对比度",
+                defaults.contrast,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+            (
+                "highlights",
+                "高光",
+                defaults.highlights,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+            (
+                "shadows",
+                "阴影",
+                defaults.shadows,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+            (
+                "whites",
+                "白色",
+                defaults.whites,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+            (
+                "blacks",
+                "黑色",
+                defaults.blacks,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+            (
+                "hdr_specular",
+                "HDR 高光",
+                defaults.hdr_specular,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                GROUP,
+                label,
+                PropertyValue::Float(default),
+                Some(f64::from(minimum)),
+                Some(f64::from(maximum)),
+                Some(step),
+            );
+        }
+        const CREATIVE_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_CREATIVE;
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "look",
+            CREATIVE_GROUP,
+            "Look",
+            "none",
+            vec![
+                ParameterEnumOption::new("none", "无", "builtin.lumetri_color.look.none"),
+                ParameterEnumOption::new(
+                    "warm_film",
+                    "暖调胶片",
+                    "builtin.lumetri_color.look.warm_film",
+                ),
+                ParameterEnumOption::new(
+                    "cool_film",
+                    "冷调胶片",
+                    "builtin.lumetri_color.look.cool_film",
+                ),
+                ParameterEnumOption::new(
+                    "faded_matte",
+                    "褪色哑光",
+                    "builtin.lumetri_color.look.faded_matte",
+                ),
+                ParameterEnumOption::new(
+                    "high_contrast",
+                    "高对比",
+                    "builtin.lumetri_color.look.high_contrast",
+                ),
+                ParameterEnumOption::new(
+                    "bleach_bypass",
+                    "漂白旁路",
+                    "builtin.lumetri_color.look.bleach_bypass",
+                ),
+                ParameterEnumOption::new(
+                    "monochrome",
+                    "单色",
+                    "builtin.lumetri_color.look.monochrome",
+                ),
+                ParameterEnumOption::new(
+                    "teal_orange",
+                    "青橙",
+                    "builtin.lumetri_color.look.teal_orange",
+                ),
+            ],
+        );
+        for (parameter, label, default, minimum, maximum, step) in [
+            (
+                "look_intensity",
+                "创意·强度",
+                defaults.look_intensity,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_LOOK_INTENSITY,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_LOOK_INTENSITY,
+                0.1,
+            ),
+            (
+                "faded_film",
+                "淡化胶片",
+                defaults.faded_film,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_FADED_FILM,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_FADED_FILM,
+                0.1,
+            ),
+            (
+                "creative_sharpen",
+                "调整·锐化",
+                defaults.creative_sharpen,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+                0.1,
+            ),
+            (
+                "vibrance",
+                "自然饱和度",
+                defaults.vibrance,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_VIBRANCE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_VIBRANCE,
+                0.1,
+            ),
+            (
+                "creative_saturation",
+                "调整·饱和度",
+                defaults.creative_saturation,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SATURATION,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SATURATION,
+                0.1,
+            ),
+            (
+                "tint_balance",
+                "色调平衡",
+                defaults.tint_balance,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TINT_BALANCE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TINT_BALANCE,
+                0.1,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                CREATIVE_GROUP,
+                label,
+                PropertyValue::Float(default),
+                Some(f64::from(minimum)),
+                Some(f64::from(maximum)),
+                Some(step),
+            );
+        }
+        const HSL_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_HSL;
+        for (parameter, label, default) in [
+            ("hsl_set_color", "设置颜色", defaults.hsl_set_color),
+            ("hsl_add_color", "添加颜色", defaults.hsl_add_color),
+            ("hsl_remove_color", "移除颜色", defaults.hsl_remove_color),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                HSL_GROUP,
+                label,
+                PropertyValue::Color(Color {
+                    r: default[0],
+                    g: default[1],
+                    b: default[2],
+                    a: default[3],
+                }),
+                None,
+                None,
+                None,
+            );
+        }
+        for (parameter, label, default) in [
+            ("hsl_show_mask", "显示蒙版", defaults.hsl_show_mask),
+            ("hsl_invert_mask", "反转蒙版", defaults.hsl_invert_mask),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                HSL_GROUP,
+                label,
+                PropertyValue::Bool(default),
+                None,
+                None,
+                None,
+            );
+        }
+        for (parameter, label, default, minimum, maximum, step) in [
+            (
+                "hsl_denoise",
+                "降噪",
+                defaults.hsl_denoise,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_HSL_DENOISE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_HSL_DENOISE,
+                0.1,
+            ),
+            (
+                "hsl_blur",
+                "模糊",
+                defaults.hsl_blur,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_HSL_BLUR,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_HSL_BLUR,
+                0.1,
+            ),
+            (
+                "hsl_correction_temperature",
+                "更正·色温",
+                defaults.hsl_correction_temperature,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                0.1,
+            ),
+            (
+                "hsl_correction_tint",
+                "更正·色调",
+                defaults.hsl_correction_tint,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                0.1,
+            ),
+            (
+                "hsl_correction_contrast",
+                "更正·对比度",
+                defaults.hsl_correction_contrast,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                0.1,
+            ),
+            (
+                "hsl_correction_sharpen",
+                "更正·锐化",
+                defaults.hsl_correction_sharpen,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+                0.1,
+            ),
+            (
+                "hsl_correction_saturation",
+                "更正·饱和度",
+                defaults.hsl_correction_saturation,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_SATURATION,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_SATURATION,
+                0.1,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                HSL_GROUP,
+                label,
+                PropertyValue::Float(default),
+                Some(f64::from(minimum)),
+                Some(f64::from(maximum)),
+                Some(step),
+            );
+        }
+        const VIGNETTE_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_VIGNETTE;
+        for (parameter, label, default, minimum, maximum, step) in [
+            (
+                "vignette_amount",
+                "数量",
+                defaults.vignette_amount,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT,
+                0.01,
+            ),
+            (
+                "vignette_midpoint",
+                "中点",
+                defaults.vignette_midpoint,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT,
+                0.1,
+            ),
+            (
+                "vignette_roundness",
+                "圆度",
+                defaults.vignette_roundness,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS,
+                0.1,
+            ),
+            (
+                "vignette_feather",
+                "羽化",
+                defaults.vignette_feather,
+                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_FEATHER,
+                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_FEATHER,
+                0.1,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                VIGNETTE_GROUP,
+                label,
+                PropertyValue::Float(default),
+                Some(f64::from(minimum)),
+                Some(f64::from(maximum)),
+                Some(step),
+            );
+        }
+    },
+    factory: Factory::Frame(|_| {
+        Arc::new(move |effect, context, graph| {
+            let grade = crate::lumetri_color::lumetri_color_grade_from_node(
+                effect,
+                context.time,
+                context.working_color_space,
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            // COL-01 Stage A+B+C: the exact identity emits no op. Every active
+            // grade is one CPU Float32 FullFrame op (creative sharpen, HSL mask
+            // refine, local sharpening and vignette all run inside that op);
+            // there is no legacy dialect, fallback or GPU lowering.
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::LumetriColor { grade });
+            }
+            Ok(())
+        })
+    }),
+};
