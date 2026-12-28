@@ -1784,6 +1784,97 @@ fn inspector_title_font_catalog_preserves_unavailable_names_and_routes_exact_fam
 }
 
 #[test]
+fn inspector_title_sections_group_visible_native_fields_and_keep_compact_typography() {
+    use mondrian_core::{TitleTimecode, TITLE_METADATA_LINE_PATHS};
+    let start = TimelineTime::ZERO;
+    let end = TimelineTime::ONE;
+    let font = mondrian_core::default_basic_title_font_family();
+    for (clip, group) in [
+        (Clip::new_basic_title("Text", font, start, end), None),
+        (
+            Clip::new_timecode_title(TitleTimecode::default(), font, start, end),
+            Some("inspector-title-timecode"),
+        ),
+        (
+            Clip::new_numbers_title(font, start, end),
+            Some("inspector-title-numbers"),
+        ),
+        (
+            Clip::new_clip_info_title(font, start, end),
+            Some("inspector-title-clip-info"),
+        ),
+        (
+            Clip::new_metadata_burn_in_title(font, start, end),
+            Some("metadata"),
+        ),
+    ] {
+        let clip = clip.unwrap();
+        let mut sequence = Sequence::new("Inspector titles");
+        let track_id = sequence.video_tracks[0].id;
+        let clip_id = clip.id;
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, clip_id, is_video_track: true }];
+        for localizer in [
+            chinese_localizer(),
+            Localizer::new(AppUiLocale::EnUs).unwrap(),
+        ] {
+            let model = InspectorPanelModel::from_app_state(&state, &localizer);
+            let mut panel = inspector_panel(&model, &localizer);
+            let mut actual = Vec::new();
+            while let Some(section) = panel.pop_section() {
+                actual.push((section.title().to_owned(), section.row_count()));
+            }
+            actual.reverse();
+            let mut expected = Vec::new();
+            match group {
+                Some("metadata") => {
+                    for (index, line) in TITLE_METADATA_LINE_PATHS.into_iter().enumerate() {
+                        let count =
+                            model.clip_properties.iter().filter(|p| line.contains(&p.path)).count();
+                        assert!(count >= 1);
+                        expected.push((
+                            localizer.text(&format!("inspector-title-metadata-line-{}", index + 1)),
+                            count,
+                        ));
+                    }
+                }
+                Some(heading) => {
+                    let count = model
+                        .clip_properties
+                        .iter()
+                        .filter(|p| {
+                            !mondrian_core::BasicTitle::PROPERTY_PATHS.contains(&p.path.as_str())
+                        })
+                        .count();
+                    assert!(count > 0);
+                    expected.push((localizer.text(heading), count));
+                }
+                None => {}
+            }
+            let typography_rows = match group {
+                None => 7,
+                Some("inspector-title-timecode") => 5,
+                _ => 6,
+            };
+            expected.extend([
+                (localizer.text("inspector-basic-title"), typography_rows),
+                (localizer.text("inspector-title-outline"), 2),
+                (localizer.text("inspector-title-shadow"), 3),
+                (localizer.text("inspector-title-background"), 2),
+                (localizer.text("inspector-title-compositing"), 1),
+            ]);
+            assert!(
+                actual.windows(expected.len()).any(|slice| slice == expected),
+                "expected {expected:?} in {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn inspector_model_exposes_basic_title_properties_in_canonical_order() {
     let mut sequence = Sequence::new("Inspector Basic Title");
     let track_id = sequence.video_tracks[0].id;
@@ -18363,11 +18454,7 @@ mod channel_matrix_editor_tests {
         ))
     }
 
-    fn effect_mut<'a>(
-        state: &'a mut AppState,
-        clip_id: ClipId,
-        effect_id: EffectId,
-    ) -> &'a mut EffectNode {
+    fn effect_mut(state: &mut AppState, clip_id: ClipId, effect_id: EffectId) -> &mut EffectNode {
         state
             .active_sequence_mut_uncommitted()
             .expect("sequence")
@@ -18970,7 +19057,8 @@ mod channel_matrix_editor_tests {
         let mut router = EventRouter::new(panel.id());
         router.focus_manager_mut().set_focused_widget(Some(previous_focus), None);
         let mut tree = WidgetTreeView::new(&mut panel);
-        for index in 0..12 {
+        assert_eq!(cell_ids.len(), 12);
+        for (index, &cell_id) in cell_ids.iter().enumerate() {
             router.route(
                 UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
                 &mut tree,
@@ -18978,7 +19066,7 @@ mod channel_matrix_editor_tests {
             );
             assert_eq!(
                 router.focused(),
-                Some(cell_ids[index]),
+                Some(cell_id),
                 "Tab traverses matrix cell {index} in row-major order"
             );
         }

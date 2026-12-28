@@ -855,9 +855,10 @@ impl ResourceDialog {
     ) -> mondrian_core::Result<()> {
         let generation = state.project_author_generation();
         if self.draft.is_visual_source() && self.visual_author_generation != Some(generation) {
-            let clip_id = self.draft.target.clip_id().unwrap_or_else(ClipId::new);
-            self.visual_layers = match state.active_sequence() {
-                Some(sequence) if self.draft.is_timecode_media_clip() => {
+            // Transition properties have no consuming clip. Only a real
+            // placement can be admitted by the sequence's visual schedule.
+            self.visual_layers = match (state.active_sequence(), self.draft.target.clip_id()) {
+                (Some(sequence), Some(clip_id)) if self.draft.is_timecode_media_clip() => {
                     let clock = sequence
                         .find_clip(clip_id)
                         .and_then(|clip| clip.content.basic_title())
@@ -872,10 +873,10 @@ impl ResourceDialog {
                     });
                     visual_layers::timecode_media_clip_choices(sequence, clip_id, needs_timecode)
                 }
-                Some(sequence) => {
+                (Some(sequence), Some(clip_id)) => {
                     visual_layers::visual_layer_choices(sequence, state.sequences(), clip_id)?
                 }
-                None => Vec::new(),
+                (None, _) | (_, None) => Vec::new(),
             };
             self.visual_author_generation = Some(generation);
             self.rebuild_choices();

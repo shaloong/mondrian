@@ -518,6 +518,12 @@ fn mask_correspondence_editor(
     use mondrian_core::{MaskCorrespondenceInterpolation, MaskCorrespondencePoint};
 
     let action = |points| mask_correspondence_action(target.clone(), points);
+    let add = points.with_inserted_midpoint().and_then(|updated| {
+        inspector_property_action(
+            target.clone(),
+            PropertyValue::MaskCorrespondencePoints(updated),
+        )
+    });
     let points = points.points();
     let mut rows = Vec::with_capacity(3 * points.len() + 1);
     let mut order = (0..points.len()).collect::<Vec<_>>();
@@ -618,38 +624,6 @@ fn mask_correspondence_editor(
         )));
     }
 
-    let add = (points.len() < mondrian_core::MAX_MASK_CORRESPONDENCE_POINTS)
-        .then(|| {
-            let mut changed = points.to_vec();
-            let id = (1..).find(|id| points.iter().all(|point| point.id != *id)).unwrap();
-            let gap = order
-                .iter()
-                .zip(order.iter().cycle().skip(1))
-                .map(|(&left, &right)| {
-                    let left = points[left];
-                    let right = points[right];
-                    let arc = |a: f32, b: f32| if b > a { b - a } else { 1.0 - a + b };
-                    (
-                        arc(left.source, right.source),
-                        left,
-                        arc(left.destination, right.destination),
-                    )
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            let (source, destination, interpolation) = gap.map_or(
-                (0.0, 0.0, MaskCorrespondenceInterpolation::Linear),
-                |(source_gap, left, destination_gap)| {
-                    (
-                        (left.source + source_gap * 0.5).rem_euclid(1.0),
-                        (left.destination + destination_gap * 0.5).rem_euclid(1.0),
-                        left.interpolation,
-                    )
-                },
-            );
-            changed.push(MaskCorrespondencePoint { id, source, destination, interpolation });
-            action(changed)
-        })
-        .flatten();
     rows.push(FlexChild::fixed(Box::new(
         Button::new(localizer.text("inspector-reshape-add-pair"))
             .enabled(can_edit && add.is_some())

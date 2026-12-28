@@ -9,12 +9,74 @@ use mondrian_ui_widgets::{
     ColorPickerTrigger, IconButton, SegmentedButtonGroup, SegmentedButtonItem,
 };
 
-pub(super) fn title_section(
+const TYPOGRAPHY: &str = "inspector-basic-title";
+
+fn section_heading(path: &str) -> &'static str {
+    use mondrian_core::TITLE_METADATA_LINE_PATHS;
+    const METADATA_HEADINGS: [&str; TITLE_METADATA_LINE_PATHS.len()] = [
+        "inspector-title-metadata-line-1",
+        "inspector-title-metadata-line-2",
+        "inspector-title-metadata-line-3",
+        "inspector-title-metadata-line-4",
+        "inspector-title-metadata-line-5",
+    ];
+    match path {
+        BasicTitle::STROKE_WIDTH_PATH | BasicTitle::STROKE_COLOR_PATH => "inspector-title-outline",
+        BasicTitle::SHADOW_DISTANCE_PATH
+        | BasicTitle::SHADOW_SOFTNESS_PATH
+        | BasicTitle::SHADOW_COLOR_PATH => "inspector-title-shadow",
+        BasicTitle::BACKGROUND_COLOR_PATH | BasicTitle::BACKGROUND_OPACITY_PATH => {
+            "inspector-title-background"
+        }
+        BasicTitle::OPACITY_PATH => "inspector-title-compositing",
+        path if BasicTitle::TIMECODE_PROPERTY_PATHS.contains(&path) => "inspector-title-timecode",
+        path if BasicTitle::NUMBERS_PROPERTY_PATHS.contains(&path) => "inspector-title-numbers",
+        path if BasicTitle::CLIP_INFO_PROPERTY_PATHS.contains(&path) => "inspector-title-clip-info",
+        _ => TITLE_METADATA_LINE_PATHS
+            .into_iter()
+            .zip(METADATA_HEADINGS)
+            .find_map(|(line, heading)| line.contains(path).then_some(heading))
+            .unwrap_or(TYPOGRAPHY),
+    }
+}
+
+/// Keep the model's visibility and definition order. Paired typography rows
+/// stay compact while repeated line controls get distinct localized headings.
+pub(super) fn push_title_sections(
+    panel: &mut PropertyPanel,
     model: &InspectorPanelModel,
     localizer: &Localizer,
     can_edit: bool,
-) -> PropertySection {
-    let mut section = PropertySection::new(localizer.text("inspector-basic-title"));
+) {
+    for properties in model
+        .clip_properties
+        .chunk_by(|a, b| section_heading(&a.path) == section_heading(&b.path))
+    {
+        let heading = section_heading(&properties[0].path);
+        let mut section = PropertySection::new(localizer.text(heading));
+        if heading == TYPOGRAPHY {
+            push_typography_rows(&mut section, properties, model, localizer, can_edit);
+        } else {
+            for property in properties {
+                section.push_row(clip_property_row(
+                    localizer,
+                    property,
+                    can_edit,
+                    model.selected_clip,
+                ));
+            }
+        }
+        panel.push_section(section);
+    }
+}
+
+fn push_typography_rows(
+    section: &mut PropertySection,
+    properties: &[InspectorEffectPropertyModel],
+    model: &InspectorPanelModel,
+    localizer: &Localizer,
+    can_edit: bool,
+) {
     let fields = [
         (BasicTitle::TEXT_PATH, None),
         (BasicTitle::FONT_FAMILY_PATH, None),
@@ -36,7 +98,7 @@ pub(super) fn title_section(
     for (first, second) in fields {
         let children = std::iter::once(first)
             .chain(second)
-            .filter_map(|path| model.clip_properties.iter().find(|property| property.path == path))
+            .filter_map(|path| properties.iter().find(|property| property.path == path))
             .map(|property| {
                 FlexChild::flex(
                     compact_field(
@@ -68,7 +130,7 @@ pub(super) fn title_section(
     }
     // A future definition may add other properties; they retain the generic
     // authoring path until the design gives them a dedicated placement.
-    for property in &model.clip_properties {
+    for property in properties {
         if !fields.iter().any(|(first, second)| {
             property.path == *first || second.is_some_and(|second| property.path == second)
         }) {
@@ -80,7 +142,6 @@ pub(super) fn title_section(
             ));
         }
     }
-    section
 }
 
 fn compact_field(

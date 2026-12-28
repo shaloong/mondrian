@@ -222,7 +222,7 @@ pub(in crate::app_ui) fn inspector_panel(
     }
 
     if !model.clip_properties.is_empty() {
-        panel = panel.with_section(title::title_section(model, localizer, can_edit));
+        title::push_title_sections(&mut panel, model, localizer, can_edit);
     }
 
     if !model.audio_components.is_empty() {

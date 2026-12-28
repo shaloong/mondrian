@@ -3164,9 +3164,8 @@ mod tests {
                     line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
                 })
                 .collect::<BTreeSet<_>>();
-            assert_eq!(
+            assert!(
                 zh_keys.is_empty() || zh_keys == keys,
-                true,
                 "{locale} catalog key sets diverged"
             );
             if locale == "zh-CN" {
@@ -3395,9 +3394,8 @@ mod tests {
                     line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
                 })
                 .collect::<BTreeSet<_>>();
-            assert_eq!(
+            assert!(
                 zh_keys.is_empty() || zh_keys == keys,
-                true,
                 "{locale} catalog key sets diverged"
             );
             if locale == "zh-CN" {
@@ -3598,9 +3596,8 @@ mod tests {
                 trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
                 "{locale} Auto Correct block must stay last"
             );
-            assert_eq!(
+            assert!(
                 zh_keys.is_empty() || zh_keys == keys,
-                true,
                 "{locale} catalog key sets diverged"
             );
             if locale == "zh-CN" {
@@ -4479,64 +4476,54 @@ mod tests {
         let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
         let effect = mondrian_effects::instantiate_effect_node(mondrian_effects::EffectType::Grain)
             .expect("Grain definition");
-        let cases: [(&str, &str, &[&str], &[&str], &[&str]); 4] = [
-            (
-                "matte_combination",
-                "multiply",
-                &["multiply", "screen"],
-                &["正片叠底", "滤色"],
-                &["Multiply", "Screen"],
-            ),
-            (
-                "match_mode",
-                "rgb",
-                &[
-                    "off",
-                    "rgb",
-                    "hue",
-                    "chroma",
-                    "luminance",
-                    "red",
-                    "green",
-                    "blue",
+        struct Menu {
+            parameter: &'static str,
+            default_key: &'static str,
+            options: &'static [(&'static str, &'static str, &'static str)],
+        }
+        let cases = [
+            Menu {
+                parameter: "matte_combination",
+                default_key: "multiply",
+                options: &[
+                    ("multiply", "正片叠底", "Multiply"),
+                    ("screen", "滤色", "Screen"),
                 ],
-                &[
-                    "关闭",
-                    "RGB",
-                    "色相",
-                    "色度",
-                    "亮度",
-                    "红色通道",
-                    "绿色通道",
-                    "蓝色通道",
+            },
+            Menu {
+                parameter: "match_mode",
+                default_key: "rgb",
+                options: &[
+                    ("off", "关闭", "Off"),
+                    ("rgb", "RGB", "RGB"),
+                    ("hue", "色相", "Hue"),
+                    ("chroma", "色度", "Chroma"),
+                    ("luminance", "亮度", "Luminance"),
+                    ("red", "红色通道", "Red Channel"),
+                    ("green", "绿色通道", "Green Channel"),
+                    ("blue", "蓝色通道", "Blue Channel"),
                 ],
-                &[
-                    "Off",
-                    "RGB",
-                    "Hue",
-                    "Chroma",
-                    "Luminance",
-                    "Red Channel",
-                    "Green Channel",
-                    "Blue Channel",
+            },
+            Menu {
+                parameter: "matte_channel",
+                default_key: "intensity",
+                options: &[
+                    ("intensity", "强度", "Intensity"),
+                    ("alpha", "Alpha", "Alpha"),
+                    ("inverted_intensity", "反转强度", "Inverted Intensity"),
+                    ("inverted_alpha", "反转 Alpha", "Inverted Alpha"),
                 ],
-            ),
-            (
-                "matte_channel",
-                "intensity",
-                &["intensity", "alpha", "inverted_intensity", "inverted_alpha"],
-                &["强度", "Alpha", "反转强度", "反转 Alpha"],
-                &["Intensity", "Alpha", "Inverted Intensity", "Inverted Alpha"],
-            ),
-            (
-                "matte_size",
-                "center",
-                &["center", "stretch"],
-                &["居中", "拉伸以适合"],
-                &["Center", "Stretch to Fit"],
-            ),
+            },
+            Menu {
+                parameter: "matte_size",
+                default_key: "center",
+                options: &[
+                    ("center", "居中", "Center"),
+                    ("stretch", "拉伸以适合", "Stretch to Fit"),
+                ],
+            },
         ];
-        for (parameter, default_key, expected_keys, zh_labels, en_labels) in cases {
+        for Menu { parameter, default_key, options } in cases {
             let row = effect
                 .properties
                 .property(&mondrian_effects::EffectType::Grain.property_path(parameter))
@@ -4553,16 +4540,13 @@ mod tests {
                 "{parameter} default"
             );
             assert!(!schema.is_animatable, "{parameter} is a static menu");
-            let keys =
-                schema.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>();
             assert_eq!(
-                keys.as_slice(),
-                expected_keys,
-                "{parameter} stable key order"
+                schema.enum_options.len(),
+                options.len(),
+                "{parameter} menu length"
             );
-            for ((option, zh_label), en_label) in
-                schema.enum_options.iter().zip(zh_labels).zip(en_labels)
-            {
+            for (option, (key, zh_label, en_label)) in schema.enum_options.iter().zip(options) {
+                assert_eq!(option.key, *key, "{parameter} stable key order");
                 let address = format!("builtin.grain.{parameter}.{}", option.key);
                 assert_eq!(option.message_id, address, "{parameter} option message id");
                 assert_eq!(
