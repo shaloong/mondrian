@@ -20555,7 +20555,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
         {
             let g0 = 192.0 / 255.0;
             let anchor = |r: f32, g: f32, b: f32| PropertyValue::Color(Color { r, g, b, a: 1.0 });
-            let mut values = vec![
+            let values = vec![
                 PropertyValue::Bool(false),
                 PropertyValue::Float(100.0),
                 PropertyValue::Color(Color { r: g0, g: g0, b: g0, a: 1.0 }),

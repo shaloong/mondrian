@@ -2281,6 +2281,17 @@ impl AppUiHost {
                 action => action,
             };
 
+            // Resolve the gesture against the current selection before testing
+            // authoring permissions. Local overlay changes only need layout.
+            let action =
+                match self.root.try_handle_mask_editor_action(&action, &self.app_state.borrow()) {
+                    None => action,
+                    Some(Some(author_action)) => author_action,
+                    Some(None) => {
+                        needs_layout = true;
+                        continue;
+                    }
+                };
             let action = match self.root.try_handle_resource_action(
                 &action,
                 &self.app_state.borrow(),

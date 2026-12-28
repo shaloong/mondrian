@@ -4953,7 +4953,9 @@ mod tests {
     };
     use crate::app::CrashRecoveryCandidate;
     use crate::app_ui::panels::ViewerPreviewState;
-    use crate::app_ui::test_utils::{event_ctx, DummyFocus, DummyShortcut, DummyTooltip};
+    use crate::app_ui::test_utils::{
+        event_ctx, mask_editor_test_state, DummyFocus, DummyShortcut, DummyTooltip,
+    };
     use crate::app_ui::window_controls::WindowControl;
     use glam::Vec2;
     use mondrian_core::timeline_data::{AssetMediaInterpretation, MediaColorInterpretation};
@@ -6637,31 +6639,6 @@ mod tests {
         );
         assert_eq!(payload.settings.preview.resolution_scale, 0.25);
         assert!(!payload.settings.preview.cache_enabled);
-    }
-
-    fn mask_editor_test_state() -> (AppState, MaskEditorTarget) {
-        use crate::app::ui_actions::{visual_mask_add_to_clip_action, VisualMaskAddToClipPayload};
-        use mondrian_core::{mask_data::MaskShape, TimelineTime};
-        use mondrian_timeline::clip::Clip;
-
-        let mut sequence = Sequence::new("Viewer mask editing");
-        sequence.settings.frame_rate = Rational::new(25, 1);
-        sequence.add_video_track();
-        let tt = |frame| TimelineTime::new(frame, 25).unwrap();
-        let clip = Clip::new(AssetId::new(), tt(10), tt(20)).unwrap();
-        let clip_id = clip.id;
-        sequence.video_tracks[0].add_clip(clip).unwrap();
-        let mut state = AppState::new();
-        state.test_set_sequence(Some(sequence));
-        state.seek(15).unwrap();
-        state
-            .dispatch_action(visual_mask_add_to_clip_action(VisualMaskAddToClipPayload {
-                clip_id,
-                shape: MaskShape::default(),
-            }))
-            .unwrap();
-        let target = MaskEditorTarget::selected(&state).expect("newly added mask selected");
-        (state, target)
     }
 
     #[test]

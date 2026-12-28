@@ -667,6 +667,57 @@ fn host_without_preview_workers(state: AppState, preferences_path: PathBuf) -> A
     host
 }
 
+#[test]
+fn mask_editor_queue_commits_only_the_live_shape_once() {
+    use crate::app_ui::mask_editor::{MaskEditorAction, MaskEditorEdit, MaskEditorSetting};
+    use crate::app_ui::panels::{mask_shape_from_viewer, viewer_power_window_model};
+    use glam::Vec2;
+    use mondrian_core::mask_data::MaskShape;
+
+    let (state, target) = crate::app_ui::test_utils::mask_editor_test_state();
+    let generation = state.project_author_generation();
+    let current = |state: &AppState| {
+        viewer_power_window_model(state, state.active_sequence().unwrap()).unwrap()
+    };
+    let window = current(&state);
+    let original = mask_shape_from_viewer(window.overlay.shape);
+    let shape = MaskShape::Ellipse { center: Vec2::splat(0.5), radii: Vec2::splat(0.3) };
+    let write = |author_time| {
+        MaskEditorAction::action(
+            target,
+            MaskEditorEdit::WriteShape {
+                author_time,
+                original: original.clone(),
+                shape: shape.clone(),
+            },
+        )
+    };
+    let mut host = host_without_preview_workers(state, temp_preferences_path("mask-editor-queue"));
+    let bounds = Rect::new(0.0, 0.0, 1400.0, 900.0);
+    let pending = PendingUiActions::default();
+    pending.push(MaskEditorAction::action(
+        target,
+        MaskEditorEdit::Presentation(MaskEditorSetting::FillOpacity(40)),
+    ));
+    pending.push(write(TimelineTime::new(1, 25).unwrap()));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(
+        host.app_state.borrow().project_author_generation(),
+        generation
+    );
+    assert_eq!(
+        mask_shape_from_viewer(current(&host.app_state.borrow()).overlay.shape),
+        original
+    );
+
+    pending.push(write(window.author_time));
+    pending.push(write(window.author_time));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let state = host.app_state.borrow();
+    assert_eq!(state.project_author_generation(), generation + 1);
+    assert_eq!(mask_shape_from_viewer(current(&state).overlay.shape), shape);
+}
+
 fn test_window_raster(key: &str) -> ViewerPreviewState {
     ViewerPreviewState::Ready(ViewerFrameContent::Raster(
         ViewerFrameImage::new(key, 1, 1, RasterImageColorSpace::Srgb, vec![0, 0, 0, 255])

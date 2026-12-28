@@ -14,6 +14,33 @@ use std::sync::{Mutex, MutexGuard};
 
 static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+pub(super) fn mask_editor_test_state(
+) -> (crate::app::AppState, super::mask_editor::MaskEditorTarget) {
+    use crate::app::ui_actions::{visual_mask_add_to_clip_action, VisualMaskAddToClipPayload};
+    use mondrian_core::{mask_data::MaskShape, AssetId, Rational, TimelineTime};
+    use mondrian_timeline::{Clip, Sequence};
+
+    let mut sequence = Sequence::new("Viewer mask editing");
+    sequence.settings.frame_rate = Rational::new(25, 1);
+    sequence.add_video_track();
+    let tt = |frame| TimelineTime::new(frame, 25).unwrap();
+    let clip = Clip::new(AssetId::new(), tt(10), tt(20)).unwrap();
+    let clip_id = clip.id;
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = crate::app::AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.seek(15).unwrap();
+    state
+        .dispatch_action(visual_mask_add_to_clip_action(VisualMaskAddToClipPayload {
+            clip_id,
+            shape: MaskShape::default(),
+        }))
+        .unwrap();
+    let target =
+        super::mask_editor::MaskEditorTarget::selected(&state).expect("newly added mask selected");
+    (state, target)
+}
+
 pub(crate) struct ThemeTestGuard {
     _lock: MutexGuard<'static, ()>,
 }
