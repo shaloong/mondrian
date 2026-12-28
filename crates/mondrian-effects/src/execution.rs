@@ -3162,7 +3162,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         image.layout().raster().map(|(_, origin)| origin).ok_or_else(|| {
                             unsupported_float_graph_node(node.id, "grain sample display is empty")
                         })?;
-                    let image = map_frame(image, format, |mut frame| {
+                    map_frame(image, format, |mut frame| {
                         let width = frame.width() as usize;
                         boxes.apply_region(
                             frame.allocation_mut(),
@@ -3172,8 +3172,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         )?;
                         frame.view().validate_controlled(&mut || scalar_checkpoint(control))?;
                         Ok(frame)
-                    })?;
-                    image
+                    })?
                 }
                 EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
                     let mut primary = buffers.take(

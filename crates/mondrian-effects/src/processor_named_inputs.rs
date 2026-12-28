@@ -226,7 +226,7 @@ impl EffectProcessorResources<'_> {
 
 #[derive(Clone)]
 pub(super) enum ProcessorInputBinding {
-    Definition(crate::CompiledEffectStageBinding),
+    Definition(crate::graph::ProcessorInputStage),
     Named(EffectProcessorNamedInputBinding),
 }
 

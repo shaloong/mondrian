@@ -928,6 +928,22 @@ impl EffectInputHistoryBinding {
     }
 }
 
+/// A short-lived invocation may outlive its borrow of the graph (for example
+/// when temporal evaluation resumes). Pin the existing table, not a copy of
+/// the stage's contracts, proofs and auxiliary metadata. Only the compiled
+/// graph can pair an index with the table in which it was validated.
+#[derive(Clone)]
+pub(crate) struct ProcessorInputStage {
+    stages: Arc<[CompiledEffectStageBinding]>,
+    index: usize,
+}
+
+impl ProcessorInputStage {
+    pub(crate) fn binding(&self) -> &CompiledEffectStageBinding {
+        &self.stages[self.index]
+    }
+}
+
 /// Frozen Definition ownership and host-reference evidence for one graph stage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompiledEffectStageBinding {
@@ -1498,6 +1514,18 @@ impl CompiledEffectGraph {
         &self,
         node: EffectGraphNodeId,
     ) -> Option<&CompiledEffectStageBinding> {
+        self.processor_input_index(node).map(|index| &self.stage_bindings[index])
+    }
+
+    pub(crate) fn pin_processor_input_stage(
+        &self,
+        node: EffectGraphNodeId,
+    ) -> Option<ProcessorInputStage> {
+        let index = self.processor_input_index(node)?;
+        Some(ProcessorInputStage { stages: Arc::clone(&self.stage_bindings), index })
+    }
+
+    fn processor_input_index(&self, node: EffectGraphNodeId) -> Option<usize> {
         let input = match &self.graph.node(node)?.kind {
             EffectGraphNodeKind::UnaryEffect { input, op: EffectRenderOp::Custom { .. } }
             | EffectGraphNodeKind::DomainEffect {
@@ -1507,7 +1535,7 @@ impl CompiledEffectGraph {
         };
         self.stage_bindings
             .iter()
-            .find(|stage| stage.emitted_nodes().contains(&node) && stage.input_value() == input)
+            .position(|stage| stage.emitted_nodes().contains(&node) && stage.input_value() == input)
     }
 
     pub(crate) const fn identity(&self) -> &EffectGraphIdentity {

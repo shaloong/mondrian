@@ -425,8 +425,8 @@ pub fn calculations_frame_f32(
     if width.checked_mul(height) != Some(pixels.len()) {
         return false;
     }
-    apply_calculations_controlled(pixels, grade, &mut || Ok::<_, std::convert::Infallible>(()))
-        .unwrap();
+    let Ok(()) =
+        apply_calculations_controlled(pixels, grade, &mut || Ok::<_, std::convert::Infallible>(()));
     true
 }
 

@@ -23,19 +23,37 @@ const LIGHT_GROUPS: [&str; 5] = ["光照 1", "光照 2", "光照 3", "光照 4",
 const SURFACE: &str = "光照环境";
 const MAP: &str = "光照凹凸图";
 
-type Menu<T> = &'static [(&'static str, &'static str, T)];
-const LIGHT_TYPES: Menu<LightType> = &[
-    ("none", "无", LightType::None),
-    ("directional", "平行光", LightType::Directional),
-    ("omni", "全向光", LightType::Omni),
-    ("spotlight", "聚光灯", LightType::Spotlight),
-];
-const BUMP_CHANNELS: Menu<BumpChannel> = &[
-    ("red", "红色", BumpChannel::Red),
-    ("green", "绿色", BumpChannel::Green),
-    ("blue", "蓝色", BumpChannel::Blue),
-    ("alpha", "Alpha", BumpChannel::Alpha),
-];
+// Persist stable string keys independent of the shader's numeric light codes.
+trait LightingChoice: Copy + 'static {
+    const OPTIONS: &'static [Self];
+    fn descriptor(self) -> (&'static str, &'static str);
+}
+
+impl LightingChoice for LightType {
+    const OPTIONS: &'static [Self] = &[Self::None, Self::Directional, Self::Omni, Self::Spotlight];
+
+    fn descriptor(self) -> (&'static str, &'static str) {
+        match self {
+            Self::None => ("none", "无"),
+            Self::Directional => ("directional", "平行光"),
+            Self::Omni => ("omni", "全向光"),
+            Self::Spotlight => ("spotlight", "聚光灯"),
+        }
+    }
+}
+
+impl LightingChoice for BumpChannel {
+    const OPTIONS: &'static [Self] = &[Self::Red, Self::Green, Self::Blue, Self::Alpha];
+
+    fn descriptor(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Red => ("red", "红色"),
+            Self::Green => ("green", "绿色"),
+            Self::Blue => ("blue", "蓝色"),
+            Self::Alpha => ("alpha", "Alpha"),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Number<T> {
@@ -108,21 +126,13 @@ fn light_key(index: usize, field: &str) -> String {
     format!("light_{}_{field}", index + 1)
 }
 
-fn light_default<T>(items: Menu<T>, choice: T) -> &'static str
-where
-    T: PartialEq,
-{
-    items.iter().find(|(_, _, value)| *value == choice).unwrap().0
-}
-
-fn define_menu<T>(
+fn define_menu<T: LightingChoice>(
     bag: &mut PropertyBag,
     kind: &EffectType,
     key: &str,
     group: &str,
     label: &str,
-    default: &str,
-    choices: Menu<T>,
+    default: T,
 ) {
     define_builtin_enum_property(
         bag,
@@ -130,13 +140,14 @@ fn define_menu<T>(
         key,
         group,
         label,
-        default,
-        choices
+        default.descriptor().0,
+        T::OPTIONS
             .iter()
-            .map(|(val, label, _)| {
+            .map(|choice| {
+                let (val, label) = choice.descriptor();
                 ParameterEnumOption::new(
-                    *val,
-                    *label,
+                    val,
+                    label,
                     format!("mondrian.effect.lighting_effects.{key}.{val}"),
                 )
             })
@@ -201,8 +212,7 @@ pub(super) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
             &light_key(index, "type"),
             group,
             "光照类型",
-            light_default(LIGHT_TYPES, light.kind),
-            LIGHT_TYPES,
+            light.kind,
         );
         for control in LIGHT_NUMBERS {
             define_number(
@@ -246,8 +256,7 @@ pub(super) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
         "bump_channel",
         MAP,
         "凹凸通道",
-        light_default(BUMP_CHANNELS, defaults.bump_channel),
-        BUMP_CHANNELS,
+        defaults.bump_channel,
     );
     define_builtin_property(
         bag,
@@ -290,16 +299,16 @@ fn invalid(effect: &EffectNode, reason: impl Into<String>) -> EffectGraphBuildEr
     }
 }
 
-fn read_menu<T: Copy>(
+fn read_menu<T: LightingChoice>(
     effect: &EffectNode,
     time: TimelineTime,
     id: &ParameterId,
-    choices: Menu<T>,
 ) -> Result<T, EffectGraphBuildError> {
     let chosen = effect.evaluate_enum_parameter(id, time);
-    choices
+    T::OPTIONS
         .iter()
-        .find_map(|&(key, _, value)| (Some(key) == chosen.as_deref()).then_some(value))
+        .copied()
+        .find(|choice| Some(choice.descriptor().0) == chosen.as_deref())
         .ok_or_else(|| invalid(effect, format!("invalid Lighting Effects menu {id}")))
 }
 
@@ -357,7 +366,7 @@ impl LightBindings {
         Ok(LightParameters {
             enabled: effect.evaluate_parameter(&self.enabled, time)
                 == Some(PropertyValue::Bool(true)),
-            kind: read_menu(effect, time, &self.kind, LIGHT_TYPES)?,
+            kind: read_menu(effect, time, &self.kind)?,
             color: read_color(effect, time, &self.color)?,
             center: center.to_array(),
             major_radius,
@@ -406,7 +415,7 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
                     defaults.surface.bump_height,
                 ),
             },
-            bump_channel: read_menu(effect, time, &bump_channel, BUMP_CHANNELS)?,
+            bump_channel: read_menu(effect, time, &bump_channel)?,
             luminance: context.working_color_space.luminance_coefficients(),
         })
         .map_err(|error| {

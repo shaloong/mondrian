@@ -175,11 +175,16 @@ pub fn solve(
     selected
 }
 
+/// Mean vertex spacing, bounded below by one physical grid step. Empty
+/// and singleton chains have no segment from which to estimate a distance.
 pub fn obstacle_spacing(grid: ObstacleGrid, vertices: &[Vertex]) -> f32 {
-    let first = vertices[0].distance;
-    let last = vertices.last().unwrap().distance;
-    ((last - first) / (vertices.len() - 1) as f32)
-        .max(grid.physical_step[0].max(grid.physical_step[1]))
+    let minimum = grid.physical_step[0].max(grid.physical_step[1]);
+    match vertices {
+        [first, .., last] => {
+            ((last.distance - first.distance) / (vertices.len() - 1) as f32).max(minimum)
+        }
+        [] | [_] => minimum,
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +197,23 @@ mod tests {
         physical_step: [1.0, 1.0],
         stage_origin: [0.0; 2],
     };
+
+    #[test]
+    fn obstacle_spacing_has_a_physical_floor_for_degenerate_chains() {
+        let grid = ObstacleGrid { physical_step: [0.5, 2.0], ..GRID };
+        let vertex = Vertex {
+            point: [0.0; 2],
+            tangent: [1.0, 0.0],
+            distance: 3.0,
+            anchored: true,
+        };
+        assert_eq!(obstacle_spacing(grid, &[]), 2.0);
+        assert_eq!(obstacle_spacing(grid, &[vertex]), 2.0);
+        assert_eq!(
+            obstacle_spacing(grid, &[vertex, Vertex { distance: 9.0, ..vertex }]),
+            6.0
+        );
+    }
 
     #[test]
     fn obstacle_polarity_selects_the_expected_side_of_an_alpha_boundary() {

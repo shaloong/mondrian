@@ -345,12 +345,10 @@ fn texel(
     let Some((x, y)) = texel_position(frame.extent, x, y, out_of_bounds) else {
         return [0.0; 4];
     };
-    let offset = (y as usize * frame.extent.width() as usize + x as usize) * 4;
-    let pixel = &frame.pixels[offset..offset + 4];
-    pixel
-        .try_into()
-        .map(|pixel: [u8; 4]| pixel.map(|value| value as f32 / 255.0))
-        .unwrap()
+    // sample_auxiliary has already validated the exact packed RGBA extent.
+    let (pixels, _) = frame.pixels.as_chunks::<4>();
+    pixels[y as usize * frame.extent.width() as usize + x as usize]
+        .map(|value| f32::from(value) / 255.0)
 }
 
 fn texel_position(

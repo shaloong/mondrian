@@ -174,8 +174,8 @@ pub fn set_channels_frame_f32(
     if width.checked_mul(height) != Some(pixels.len()) {
         return false;
     }
-    apply_set_channels_controlled(pixels, grade, &mut || Ok::<_, std::convert::Infallible>(()))
-        .unwrap();
+    let Ok(()) =
+        apply_set_channels_controlled(pixels, grade, &mut || Ok::<_, std::convert::Infallible>(()));
     true
 }
 

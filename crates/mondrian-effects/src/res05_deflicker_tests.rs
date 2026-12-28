@@ -1159,15 +1159,13 @@ fn deflicker_random_access_and_discontinuity_repeat_bit_identically() {
     let first = tt(1, 25);
     let later = tt(3, 25);
 
-    let run = |time: TimelineTime,
-               continuity: EffectExecutionContinuity,
-               generation: u64|
-     -> (
-        Vec<[f32; 4]>,
-        Option<[u8; 32]>,
-        Vec<TimelineTime>,
-        DeflickerGrade,
-    ) {
+    struct Sample {
+        pixels: Vec<[f32; 4]>,
+        identity: Option<[u8; 32]>,
+        times: Vec<TimelineTime>,
+        grade: DeflickerGrade,
+    }
+    let run = |time: TimelineTime, continuity: EffectExecutionContinuity, generation: u64| {
         let request = EffectTemporalExecutionRequest::new(
             generation,
             continuity,
@@ -1192,33 +1190,33 @@ fn deflicker_random_access_and_discontinuity_repeat_bit_identically() {
             64 * 1024,
         )
         .expect("random access run");
-        (
-            output.tile().pixels().to_vec(),
-            output.cache_identity(),
-            sorted_request_times(&requests),
+        Sample {
+            pixels: output.tile().pixels().to_vec(),
+            identity: output.cache_identity(),
+            times: sorted_request_times(&requests),
             grade,
-        )
+        }
     };
     let later_a = run(later, EffectExecutionContinuity::Discontinuous, 11);
     let first_b = run(first, EffectExecutionContinuity::Discontinuous, 11);
     let later_c = run(later, EffectExecutionContinuity::Discontinuous, 11);
     assert_eq!(
-        later_a.0, later_c.0,
+        later_a.pixels, later_c.pixels,
         "out-of-order repeats are bit-identical"
     );
     assert_eq!(
-        later_a.1, later_c.1,
+        later_a.identity, later_c.identity,
         "the same exact request has the same cache identity"
     );
-    assert_eq!(later_a.2, [TimelineTime::ZERO, later]);
-    assert_eq!(first_b.2, [TimelineTime::ZERO, first]);
-    let later_expected = direct_deflicker(&current, Some(&reference), &later_a.3);
-    assert_eq!(later_a.0, later_expected);
-    let first_expected = direct_deflicker(&current_frame(), Some(&reference), &first_b.3);
-    assert_eq!(first_b.0, first_expected);
+    assert_eq!(later_a.times, [TimelineTime::ZERO, later]);
+    assert_eq!(first_b.times, [TimelineTime::ZERO, first]);
+    let later_expected = direct_deflicker(&current, Some(&reference), &later_a.grade);
+    assert_eq!(later_a.pixels, later_expected);
+    let first_expected = direct_deflicker(&current_frame(), Some(&reference), &first_b.grade);
+    assert_eq!(first_b.pixels, first_expected);
     let continuous = run(later, EffectExecutionContinuity::Continuous, 12);
     assert_eq!(
-        continuous.0, later_a.0,
+        continuous.pixels, later_a.pixels,
         "continuity does not change the stateless pixels"
     );
 }

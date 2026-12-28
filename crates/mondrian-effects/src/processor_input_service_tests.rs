@@ -1212,12 +1212,13 @@ fn scoped_input_loan_uses_one_bank_and_restores_outer_source_and_facts() {
         let value = session.apply_compiled_rgba_f32(input.view(), &graph, 0, borrowed).unwrap();
         // Context changes inside the lexical loan cannot replace its caller.
         borrowed.bind_observation(EffectProcessorObservation { sink: None, deadline: None });
-        borrowed.input_binding = Some(ProcessorInputBinding::Definition(
-            graph
-                .processor_input_stage(graph.stage_bindings()[0].emitted_nodes()[0])
-                .unwrap()
-                .clone(),
+        let node = graph.stage_bindings()[0].emitted_nodes()[0];
+        let pinned = borrowed.input_stage_for(&graph, node).unwrap();
+        assert!(std::ptr::eq(
+            pinned.clone().binding(),
+            graph.processor_input_stage(node).unwrap()
         ));
+        borrowed.input_binding = Some(ProcessorInputBinding::Definition(pinned));
         borrowed.current_occurrence = Some((prior.preparation, prior.provider_revision));
         value
     });
@@ -1386,7 +1387,9 @@ fn domain_loan_restores_context_feedback_and_converter_on_error_unwind_and_stop(
                     borrowed.current_occurrence =
                         Some((prior.preparation, prior.provider_revision));
                     borrowed.input_binding = Some(ProcessorInputBinding::Definition(
-                        graph.stage_bindings()[0].clone(),
+                        graph
+                            .pin_processor_input_stage(graph.stage_bindings()[0].emitted_nodes()[0])
+                            .unwrap(),
                     ));
                     borrowed.planned_feedback_bytes += 17;
                     assert_eq!(
