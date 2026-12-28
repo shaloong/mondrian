@@ -1947,6 +1947,10 @@ fn estimate_timeline_cpu_working_set_inner<E: From<TimelineCpuWorkingSetError>>(
                                 .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)?,
                         );
                         if !layer.effect_graph.graph().is_identity() {
+                            // The generated fill source and the Effect result
+                            // are retained for reuse by the enclosing frame.
+                            retained.media_effect =
+                                retained.media_effect.max(output_float_bytes);
                             let effect_bytes = element_peak(&layer.effect_graph, output_extent)?;
                             peak = peak.max(
                                 output_float_bytes
@@ -3621,6 +3625,21 @@ fn apply_effect_graph_f32(
     } else {
         graph.as_ref()
     };
+    let may_inherit_nested_conversion = graph.graph().nodes.iter().any(|node| {
+        matches!(
+            &node.kind,
+            mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                op: mondrian_effects::EffectRenderOp::Custom { .. },
+                ..
+            } | mondrian_effects::EffectGraphNodeKind::DomainEffect {
+                op: mondrian_effects::EffectRenderOp::Custom { .. },
+                ..
+            } | mondrian_effects::EffectGraphNodeKind::CustomSource {
+                op: mondrian_effects::EffectRenderOp::Custom { .. },
+                ..
+            }
+        )
+    });
     if !auxiliary.is_empty() || !graph.auxiliary_inputs().is_empty() {
         return session.apply_compiled_rgba_f32_with_auxiliary_and_domain_processor(
             input,
@@ -3635,7 +3654,7 @@ fn apply_effect_graph_f32(
     // The current graph may stay scene-linear while a processor's requested
     // upstream graph crosses RGB domains. Loan this same owner's converter
     // for every invocation; OCIO work still occurs only on actual transitions.
-    if graph.domain_plan().requires_conversion() {
+    if graph.domain_plan().requires_conversion() || may_inherit_nested_conversion {
         session.apply_compiled_rgba_f32_with_domain_processor(
             input,
             graph,

@@ -483,13 +483,14 @@ fn cpu_auxiliary_working_set_excludes_the_borrowed_authored_plane() {
         runtime,
     )
     .unwrap();
-    // The generated source/result (32 B) use retained scratch, and the
-    // authored plane stays with its caller. The canvas requires 16 active bytes.
-    assert_eq!(estimate.active_bytes, 16);
+    // The canvas and generated fill source (32 B) are active during the
+    // invocation; the authored plane stays with its caller. The generated
+    // source/result are also retained for reuse by the enclosing frame.
+    assert_eq!(estimate.active_bytes, 32);
     assert_eq!(estimate.retained_scratch_bytes, 32);
     let mut scratch = TimelineCompositeScratch::default();
     scratch.reconfigure_cpu_working_set(TimelineCpuWorkingSetGrant {
-        max_active_bytes: 15,
+        max_active_bytes: 31,
         max_retained_scratch_bytes: 32,
     });
     assert!(matches!(
@@ -504,8 +505,8 @@ fn cpu_auxiliary_working_set_excludes_the_borrowed_authored_plane() {
         ),
         Err(TimelineCompositeError::CpuWorkingSet(
             TimelineCpuWorkingSetError::ActiveGrantExceeded {
-                required_bytes: 16,
-                granted_bytes: 15,
+                required_bytes: 32,
+                granted_bytes: 31,
                 ..
             }
         ))
@@ -515,7 +516,7 @@ fn cpu_auxiliary_working_set_excludes_the_borrowed_authored_plane() {
         0
     );
     scratch.reconfigure_cpu_working_set(TimelineCpuWorkingSetGrant {
-        max_active_bytes: 16,
+        max_active_bytes: 32,
         max_retained_scratch_bytes: 32,
     });
     assert_pixel(
