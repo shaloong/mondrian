@@ -46,6 +46,21 @@ not share `EffectNode`, RGBA capabilities, JSON parameters, or runtime graphs.
 - `mondrian-effects` owns definitions, defaults, graph compilation, execution, caching, and external effect contracts.
 - `mondrian-timeline::Clip` stores effect instances and namespaces their properties by `EffectId`.
 
+Core's `effect_data/catalog.rs` defines built-in keys, namespaces, category
+paths, fallback labels and registration order in one table. Keep the serialized
+enum order and external alias stable independently of that table. Registration
+iterates `EffectType::BUILTINS`. Only the execution registry may override the
+fallback label or attach a parameter schema and implementation.
+
+Render operations have separate identities. A graph can use internal operations
+with no authoring type, and one authoring type may lower to several operations.
+Allocate both explicit columns in `mondrian-effects/src/effect/identity.rs`.
+The signature includes control values and resource identities. The shape selects
+reusable execution structure across changes in those values. Each column has
+its own uniqueness check at compile time. Preserve retired slots and versioned
+prefixes such as LUT v2. An incompatible payload needs a fresh signature even
+when its shape stays the same. Never derive a tag from registration order.
+
 Adding an executable effect is a definition-bound authoring operation. Product
 commands construct the complete instance through
 the fallible `instantiate_effect_node()` boundary and only then pass it to

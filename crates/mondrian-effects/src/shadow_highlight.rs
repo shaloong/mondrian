@@ -580,7 +580,11 @@ impl ShadowHighlightGrade {
     /// (temporal controls at 0/0) produce the exact same Stage-A hash bytes.
     /// The three inert legacy rows are also absent.
     pub fn hash_state(&self, state: &mut impl Hasher) {
-        198u8.hash(state);
+        crate::effect::identity::SignatureTag::ShadowHighlight.write(state);
+        self.hash_static_controls(state);
+    }
+
+    pub(crate) fn hash_static_controls(&self, state: &mut impl Hasher) {
         self.hash_effective_controls(state, false);
     }
 
