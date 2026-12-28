@@ -387,6 +387,7 @@ pub struct PreviewProductionRuntime<O: Clone> {
         RefCell<Option<Arc<super::preview_native_gui::PreviewNativeGuiRegistry>>>,
     native_visual_gui_revision: Cell<Option<u64>>,
     pending_native_visual_gui_refresh: Cell<Option<u64>>,
+    editor_refresh_scale: Cell<Option<EditorRefreshScale>>,
     pending_native_visual_question:
         RefCell<Option<super::preview_native_gui::NativeVisualQuestionPresentation>>,
     pending_native_visual_actions: RefCell<super::preview_native_gui::NativeVisualGuiActionBatch>,
@@ -410,6 +411,7 @@ pub struct PreviewProductionRuntime<O: Clone> {
     last_gpu_loading_reason: Cell<Option<&'static str>>,
     visual_terminal_candidates: RefCell<Vec<mondrian_playback::FrameDeliveryCandidate>>,
     visual_program_authoring_session: Cell<Option<AuthoringSessionId>>,
+    last_committed_relink: Cell<Option<u64>>,
     visual_programs: RefCell<mondrian_renderer::PreparedVisualProgramCache>,
     future_media_window: RefCell<request_scheduler::FutureMediaWindowCache>,
     still_affinity: RefCell<request_scheduler::StillDemandAffinity>,
@@ -442,6 +444,13 @@ impl PreviewWorkerIsolation {
     const fn requires_packaged_worker(self) -> bool {
         matches!(self, Self::RequiredPackaged)
     }
+}
+
+#[derive(Clone, Copy)]
+struct EditorRefreshScale {
+    scope: super::preview_processor_feedback::PreviewProcessorFeedbackScope,
+    scale: mondrian_playback::PreviewResolutionScale,
+    question_observed: bool,
 }
 
 /// Physical carrier whose production Adapter owns this presentation attempt.
@@ -500,12 +509,14 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         if transport.is_speculative_preparation() {
             return None;
         }
-        let purpose = if !transport.is_playing()
-            && self.pending_native_visual_gui_refresh.get() == Some(registry.revision())
+        let purpose = if transport.is_playing()
+            || transport.seek_source() != super::ui_actions::TimelineSeekSource::Settled
         {
+            NativeVisualGuiWorkPurpose::Observe
+        } else if self.pending_native_visual_gui_refresh.get() == Some(registry.revision()) {
             NativeVisualGuiWorkPurpose::EditorRefresh
         } else {
-            NativeVisualGuiWorkPurpose::Observe
+            NativeVisualGuiWorkPurpose::StillPoll
         };
         registry.bind_work(
             NativeVisualGuiPlanningIdentity {
@@ -537,6 +548,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         if pending.as_ref().is_some_and(|current| current.is_current()) {
             presentation.dismiss();
         } else {
+            if let Some(mut refresh) = self.editor_refresh_scale.get()
+                && refresh.scope == scope
+            {
+                refresh.question_observed = true;
+                self.editor_refresh_scale.set(Some(refresh));
+            }
             *pending = Some(presentation);
         }
     }
@@ -641,13 +658,85 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         true
     }
 
+    // A still admitted for a native Inspector refresh can be waiting for a
+    // human. Pressure must not replace the invocation or displace its reply
+    // before the main thread can consume it. Only the raster scale is held.
+    // Cache trims, execution grants and cancellation remain live.
     fn execution_scale(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
     ) -> mondrian_playback::PreviewResolutionScale {
-        self.raster_requirement
-            .get()
-            .execution_scale(snapshot.transport().runtime_scale())
+        let transport = snapshot.transport();
+        let requirement = self.raster_requirement.get();
+        if let Some(refresh) = self.editor_refresh_scale.get()
+            && !transport.is_playing()
+            && !transport.is_speculative_preparation()
+            && transport.seek_source() == super::ui_actions::TimelineSeekSource::Settled
+            && transport.epoch() == refresh.scope.epoch
+            && self.current_processor_feedback_scope.get() == Some(refresh.scope)
+            && let Some(author) = snapshot.authoring()
+            && let Some(sequence) = author.active_sequence()
+            && self.execution.borrow().current_generation_key().is_some_and(|current| {
+                current.still_frame == Some(transport.current_frame().max(0))
+                    && current.sequence_id == sequence.id
+                    && current.sequence_revision == sequence.revision
+                    && current.project_author_generation == author.author_generation()
+                    && current.raster_requirement == requirement
+            })
+        {
+            return refresh.scale;
+        }
+        requirement.execution_scale(transport.runtime_scale())
+    }
+
+    fn execution_dimensions(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        sequence: &Sequence,
+    ) -> (u32, u32) {
+        let resolution = self.raster_requirement.get().execution_resolution(
+            sequence.settings.resolution,
+            sequence.settings.preview.resolution_scale,
+            self.execution_scale(snapshot),
+        );
+        (resolution.width, resolution.height)
+    }
+
+    fn admit_editor_refresh(
+        &self,
+        scope: super::preview_processor_feedback::PreviewProcessorFeedbackScope,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) {
+        if self.editor_refresh_scale.get().is_some_and(|entry| entry.scope == scope) {
+            return;
+        }
+        self.editor_refresh_scale.set(Some(EditorRefreshScale {
+            scope,
+            scale: self.execution_scale(snapshot),
+            question_observed: false,
+        }));
+    }
+
+    // A successful question belongs to this exact paused view. Re-rendering
+    // the same picture at another scale would open a new invocation without
+    // the original service. A different view, work key or transport retires
+    // the binding through the normal feedback lifecycle.
+    fn complete_editor_refresh(
+        &self,
+        scope: super::preview_processor_feedback::PreviewProcessorFeedbackScope,
+    ) {
+        if !self.editor_refresh_scale.get().is_some_and(|entry| entry.question_observed) {
+            self.finish_editor_refresh(scope);
+        }
+    }
+
+    fn finish_editor_refresh(
+        &self,
+        scope: super::preview_processor_feedback::PreviewProcessorFeedbackScope,
+    ) {
+        if self.editor_refresh_scale.get().is_some_and(|entry| entry.scope == scope) {
+            self.editor_refresh_scale.set(None);
+        }
     }
 
     fn viewer_cpu_fallback_display_unavailability(
@@ -931,10 +1020,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             monitoring_tap: self.viewer_signal_monitoring.get().0,
             monitoring_settings: self.viewer_signal_monitoring.get().1,
         };
+        let refresh = request
+            .native_gui_work
+            .as_ref()
+            .is_some_and(|work| work.carries_editor_refresh());
         match task.submit(request) {
             PreviewCpuFallbackSubmission::Scheduled => {
                 if !snapshot.transport().is_speculative_preparation() {
                     self.bind_current_processor_feedback_scope(scope);
+                    if refresh {
+                        self.admit_editor_refresh(scope, snapshot);
+                    }
                 }
                 if !resolved.approximation.is_interactive() {
                     self.pending_native_visual_gui_refresh.set(None);
@@ -2098,6 +2194,10 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     let deadline = demand
                         .and_then(|demand| demand.adapter_deadline())
                         .map(|deadline| task.project_adapter_deadline(deadline, sampled_at));
+                    let gui_work =
+                        self.native_visual_gui_work(snapshot, sequence.id, processor_scope);
+                    let refresh =
+                        gui_work.as_ref().is_some_and(|work| work.carries_editor_refresh());
                     let admission = VisualExecutionAdmission::new(
                         visual_key,
                         generation,
@@ -2125,11 +2225,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                             snapshot,
                             super::preview_viewer_overlay::ViewerOverlayWorker::VisualExecution,
                         ))
-                        .with_native_gui_work(self.native_visual_gui_work(
-                            snapshot,
-                            sequence.id,
-                            processor_scope,
-                        )),
+                        .with_native_gui_work(gui_work),
                     );
                     let submission = task.submit(admission);
                     if matches!(
@@ -2138,6 +2234,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                             | mondrian_playback::FrameWorkSubmission::UpdatedQueued { .. }
                     ) {
                         self.pending_native_visual_gui_refresh.set(None);
+                        if refresh {
+                            self.admit_editor_refresh(processor_scope, snapshot);
+                        }
                     }
                     self.execution.borrow_mut().set_pending(true);
                     self.schedule_media_prefetches(
@@ -2192,6 +2291,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     };
                 };
 
+                self.complete_editor_refresh(processor_scope);
                 let observe_feedback = !transport.is_speculative_preparation()
                     && ready.feedback_observation_is_active();
                 let (output, lease) = ready.into_parts();
@@ -2400,7 +2500,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         mut frame: Box<PreviewGpuFrame>,
         snapshot: &PreviewExecutionSnapshot<'_>,
     ) -> Option<Box<PreviewGpuFrame>> {
-        if self.visual_program_authoring_session.get() != snapshot.authoring_session_id() {
+        if self.visual_program_authoring_session.get() != snapshot.authoring_session_id()
+            || self.last_committed_relink.get() != snapshot.last_committed_relink()
+        {
             return None;
         }
         let authoring = snapshot.authoring()?;
@@ -2476,8 +2578,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         PreviewGpuOutputBlocker,
     > {
         let frame = snapshot.transport().current_frame().max(0);
-        let (width, height) =
-            preview_dimensions_for_snapshot(snapshot, sequence, self.raster_requirement.get());
+        let (width, height) = self.execution_dimensions(snapshot, sequence);
         let display_snapshot = self.display_snapshot.borrow();
         let display_color_space = preview_display_color_space(
             sequence,
@@ -3032,6 +3133,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
 
     fn retire_processor_feedback_view(&self) {
         self.pending_visual_progress_end.set(None);
+        self.editor_refresh_scale.set(None);
         if let Some(presentation) = self.pending_native_visual_question.borrow_mut().take() {
             presentation.dismiss();
         }
@@ -3065,6 +3167,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     ) {
         if self.current_processor_feedback_scope.get() != Some(scope) {
             self.pending_visual_progress_end.set(None);
+            self.editor_refresh_scale.set(None);
             self.current_processor_feedback_scope.set(Some(scope));
             *self.pending_processor_feedback.borrow_mut() = Some(
                 super::preview_processor_feedback::PreviewProcessorFeedbackUpdate {
@@ -3162,6 +3265,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         epoch: failed.epoch(),
                     };
                     self.record_visual_progress_end(scope);
+                    self.finish_editor_refresh(scope);
                     self.observe_visual_execution_failure(&failed, active_generation, active_epoch);
                     outcome.visible_change |= failed.generation() == active_generation
                         && active_epoch == Some(failed.epoch());
@@ -3338,6 +3442,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             stopped.epoch,
         );
         if self.current_processor_feedback_scope.get() == Some(scope) {
+            self.finish_editor_refresh(scope);
             outcome.processor_progress = Some(
                 super::preview_processor_feedback::PreviewProcessorProgressUpdate {
                     scope,
@@ -3428,6 +3533,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                                 && pending.attempt.output_key == ready.output_key
                         });
                     if is_current && self.current_processor_feedback_scope.get() == Some(scope) {
+                        self.complete_editor_refresh(scope);
                         outcome.processor_progress = Some(
                             super::preview_processor_feedback::PreviewProcessorProgressUpdate {
                                 scope,
@@ -3588,6 +3694,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                                 && pending.attempt.output_key == failed.output_key
                         });
                     if is_current && self.current_processor_feedback_scope.get() == Some(scope) {
+                        self.finish_editor_refresh(scope);
                         outcome.processor_progress = Some(
                             super::preview_processor_feedback::PreviewProcessorProgressUpdate {
                                 scope,
@@ -3921,6 +4028,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         // exact seeks.
         let will_rotate = !self.execution.borrow().is_current_generation_key(&key);
         if will_rotate {
+            tracing::trace!(
+                previous = ?self.execution.borrow().current_generation_key(),
+                next = ?key,
+                "Preview generation contract changed"
+            );
             self.try_release_settled_transport_media_residency();
         }
         let generation_transition = self
@@ -3974,7 +4086,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         binding
     }
 
+    #[track_caller]
     fn invalidate_preview_generation(&self) {
+        tracing::trace!(caller = %std::panic::Location::caller(), "Preview generation invalidated");
         self.retire_cpu_fallback_pending();
         self.cpu_fallback_failure.borrow_mut().take();
         self.evaluation_working_set.borrow_mut().retire_generation_work();
@@ -4366,6 +4480,19 @@ impl<O: Clone> Drop for PreviewProductionRuntime<O> {
 }
 
 impl<O: Clone> PreviewProductionRuntime<O> {
+    /// Whether a new resource policy changes the raster of a settled Viewer.
+    /// A canonical signal monitor and an admitted Inspector reply keep their scale.
+    pub(crate) fn resource_change_resizes_still(
+        &self,
+        decision: &crate::app::execution_resource_coordination::PreviewExecutionDecision,
+    ) -> bool {
+        self.raster_requirement.get() == PreviewRasterRequirement::Viewer
+            && self.editor_refresh_scale.get().is_none()
+            && self.applied_resource_decision.get().is_some_and(|previous| {
+                previous.minimum_runtime_scale != decision.minimum_runtime_scale
+            })
+    }
+
     /// Apply one immutable product resource decision.
     ///
     /// Preview remains admitted and realtime. Resource policy may release
@@ -4455,6 +4582,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         reason: PreviewUnavailability,
         preserve_current_output: bool,
     ) -> PreviewGpuFrameState {
+        tracing::trace!(?reason, "Viewer output unavailable");
         if !preserve_current_output {
             self.clear_terminal_viewer_state();
         }

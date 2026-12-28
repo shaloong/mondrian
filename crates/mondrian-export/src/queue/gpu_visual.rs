@@ -531,6 +531,7 @@ fn finish_export_gpu_visual_output(
             &boundary,
             context.delivery_pixels,
             context.cancellation,
+            canvas,
         )
         .map_err(|error| match error {
             ExportGpuOutputExecutionError::Canceled => {

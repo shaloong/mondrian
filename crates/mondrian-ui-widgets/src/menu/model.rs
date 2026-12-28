@@ -36,7 +36,7 @@ impl MenuMetrics {
     pub fn from_theme(theme: &Theme) -> Self {
         let spacing = &theme.spacing;
         Self {
-            measure_font_size: theme.typography.body.font_size,
+            measure_font_size: theme.typography.button.font_size,
             min_width: spacing.menu_min_width,
             item_height: spacing.menu_item_height,
             trigger_height: spacing.menu_trigger_height,
@@ -132,7 +132,7 @@ impl MenuVisualTokens {
             popup_radius: spacing.radius_lg.min(spacing.radius_md),
             popup_border_inset: spacing.border_standard,
             row_radius: spacing.radius_sm,
-            row_font_size: theme.typography.body.font_size,
+            row_font_size: theme.typography.button.font_size,
             row_hover_alpha: 0.72,
             row_padding_x: spacing.menu_row_padding_x,
             row_icon_size: spacing.menu_row_icon_size,

@@ -14,7 +14,19 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     ) {
         let current = snapshot.authoring_session_id();
         let previous = self.visual_program_authoring_session.get();
+        let relink = snapshot.last_committed_relink();
+        let replacement_changed = self.last_committed_relink.replace(relink) != relink;
         if previous == current {
+            if replacement_changed {
+                // Relink commits in the asset library. The playhead, sequence and
+                // author generation may all be unchanged, even for a nested clip.
+                // Retire resolved pictures before the exact-current fast path.
+                // Decoded sources remain keyed by their own physical fingerprint.
+                self.future_media_window.borrow_mut().clear();
+                self.evaluation_working_set.borrow_mut().clear();
+                self.last_gallery_capture.borrow_mut().take();
+                self.invalidate_viewer_frames();
+            }
             return;
         }
 
@@ -156,6 +168,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     /// media.
     pub(crate) fn cancel_all_work_for_lifecycle(&self) {
         self.visual_program_authoring_session.set(None);
+        self.last_committed_relink.set(None);
         self.visual_programs.borrow_mut().rotate_scope();
         self.future_media_window.borrow_mut().clear();
         self.transport_epoch.set(None);

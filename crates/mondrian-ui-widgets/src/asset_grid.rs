@@ -70,7 +70,7 @@ impl AssetGridVisualTokens {
             badge_height: (spacing.interact_height - spacing.md).max(1.0),
             badge_radius: spacing.radius_sm,
             preview_background: colors.viewer_stage,
-            neutral_badge_fill: color_with_alpha(colors.popover, 0.78),
+            neutral_badge_fill: color_with_alpha(colors.popover, 0.96),
             neutral_badge_text: colors.popover_foreground,
             failed_thumbnail_mark: color_with_alpha(colors.background, 0.78),
         }
@@ -471,8 +471,17 @@ impl AssetGrid {
     }
 
     /// Add a real filter input above the card grid.
-    pub fn with_filter(mut self, placeholder: impl Into<String>) -> Self {
-        let mut input = TextInput::new(placeholder);
+    pub fn with_filter(self, placeholder: impl Into<String>) -> Self {
+        self.with_filter_icon(placeholder, None)
+    }
+
+    /// Create the filter field with an optional decorative search icon.
+    pub fn with_filter_icon(
+        mut self,
+        placeholder: impl Into<String>,
+        icon: Option<VectorIcon>,
+    ) -> Self {
+        let mut input = TextInput::new(placeholder).with_search_icon(icon);
         if !self.filter_query.is_empty() {
             input.set_text(self.filter_query.clone());
         }
@@ -1339,8 +1348,13 @@ impl AssetGrid {
                 badge_width,
                 visual.badge_height,
             );
-            let (fill, text) = badge_colors(ctx, badge);
-            ctx.encoder.draw_rect(badge_rect, fill, visual.badge_radius);
+            // Thumbnail luminance is arbitrary. Tint a stable surface and keep the
+            // label on its paired foreground in both themes.
+            ctx.encoder
+                .draw_rect(badge_rect, visual.neutral_badge_fill, visual.badge_radius);
+            if let Some(tint) = badge_tint(ctx, badge) {
+                ctx.encoder.draw_rect(badge_rect, tint, visual.badge_radius);
+            }
             ctx.push_clip(badge_rect.inset(visual.badge_padding_x - 1.0, 1.0));
             ctx.encoder.draw_text(
                 &badge.label,
@@ -1349,7 +1363,7 @@ impl AssetGrid {
                     badge_rect.x + visual.badge_padding_x,
                     centered_text_origin_y(badge_rect, ctx.theme.typography.metadata.line_height),
                 )),
-                text,
+                visual.neutral_badge_text,
             );
             ctx.pop_clip();
             x = badge_rect.x - visual.badge_gap;
@@ -1367,7 +1381,7 @@ impl AssetGrid {
         let title_size = ctx.theme.typography.body.font_size;
         let body_size = ctx.theme.typography.small.font_size;
         let visible = self.viewport.intersection(&ctx.clip_rect);
-        let max_width = (visible.width - spacing.lg * 2.0).max(0.0);
+        let max_width = (visible.width - spacing.inspector_content_margin * 2.0).max(0.0);
         if max_width <= 0.0 {
             return;
         }
@@ -1378,17 +1392,22 @@ impl AssetGrid {
         } else {
             None
         };
-        let icon_size = if icon.is_some() {
-            (spacing.icon_size * 2.5).min(max_width)
-        } else {
-            0.0
-        };
+        let show_body =
+            !description.is_empty() && title_height + spacing.xs + body_height <= visible.height;
+        let text_height = title_height
+            + if show_body {
+                spacing.xs + body_height
+            } else {
+                0.0
+            };
+        let icon_size = (spacing.icon_size * 1.75).min(max_width);
+        let icon = icon.filter(|_| icon_size + spacing.md + text_height <= visible.height);
         let icon_space = if icon.is_some() {
             icon_size + spacing.md
         } else {
             0.0
         };
-        let total_height = icon_space + title_height + spacing.xs + body_height;
+        let total_height = icon_space + text_height;
         let center_x = visible.x + visible.width * 0.5;
         let mut top = visible.y + (visible.height - total_height).max(0.0) * 0.5;
         if let Some(icon) = icon {
@@ -1404,8 +1423,11 @@ impl AssetGrid {
             title_size,
             snap_point(Point::new(center_x - title_width.min(max_width) * 0.5, top)),
             title_width.min(max_width).max(1.0),
-            colors.text_secondary,
+            colors.foreground,
         );
+        if !show_body {
+            return;
+        }
         ctx.encoder.draw_text_box(
             description,
             body_size,
@@ -1414,7 +1436,7 @@ impl AssetGrid {
                 top + title_height + spacing.xs,
             )),
             body_width.min(max_width).max(1.0),
-            colors.text_tertiary,
+            colors.text_secondary,
         );
     }
 
@@ -1428,9 +1450,9 @@ impl AssetGrid {
         let selected = self.selected_indices.contains(&index);
         let hovered = self.hovered == Some(index) && !item.disabled;
         let base_fill = if selected {
-            colors.surface
+            colors.surface_2
         } else if hovered {
-            color_with_alpha(colors.foreground, 0.04)
+            colors.surface
         } else {
             Color::TRANSPARENT
         };
@@ -1438,18 +1460,12 @@ impl AssetGrid {
             paint_focus_ring(ctx, rect, metrics.card_radius);
         }
         let card_border = if selected {
-            colors.ring
-        } else if hovered {
-            color_with_alpha(colors.foreground, 0.10)
+            colors.border_strong
         } else {
             Color::TRANSPARENT
         };
         ctx.encoder.draw_rect(rect, card_border, metrics.card_radius);
-        let stroke = if selected {
-            spacing.border_emphasis
-        } else {
-            spacing.border_standard
-        };
+        let stroke = spacing.border_standard;
         ctx.encoder.draw_rect(
             rect.inset(stroke, stroke),
             base_fill,
@@ -1989,6 +2005,10 @@ impl Widget for AssetGrid {
         self.context_menu.as_ref().is_some_and(|menu| menu.overlay_hit_test(point))
     }
 
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::DragSource
+    }
+
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
     }
@@ -2130,16 +2150,16 @@ fn paint_thumbnail_failed(
     paint::paint_thumbnail_failed(ctx, preview, color, &visual);
 }
 
-fn badge_colors(ctx: &PaintContext, badge: &AssetGridBadge) -> (Color, Color) {
+fn badge_tint(ctx: &PaintContext, badge: &AssetGridBadge) -> Option<Color> {
     let colors = &ctx.theme.colors;
-    let visual = AssetGridVisualTokens::from_theme(ctx.theme);
-    match badge.tone {
-        AssetGridBadgeTone::Neutral => (visual.neutral_badge_fill, visual.neutral_badge_text),
-        AssetGridBadgeTone::Accent => (color_with_alpha(colors.primary, 0.22), colors.primary),
-        AssetGridBadgeTone::Success => (color_with_alpha(colors.success, 0.22), colors.success),
-        AssetGridBadgeTone::Warning => (color_with_alpha(colors.warning, 0.22), colors.warning),
-        AssetGridBadgeTone::Error => (color_with_alpha(colors.error, 0.22), colors.error),
-    }
+    let tint = match badge.tone {
+        AssetGridBadgeTone::Neutral => return None,
+        AssetGridBadgeTone::Accent => colors.primary,
+        AssetGridBadgeTone::Success => colors.success,
+        AssetGridBadgeTone::Warning => colors.warning,
+        AssetGridBadgeTone::Error => colors.error,
+    };
+    Some(color_with_alpha(tint, 0.22))
 }
 
 #[cfg(test)]
@@ -2889,9 +2909,14 @@ mod tests {
             "warning badges should use the theme warning token"
         );
         let visual = AssetGridVisualTokens::from_theme(&theme);
-        assert!(
-            encoder.rect_colors.contains(&visual.neutral_badge_fill),
-            "neutral badges should use derived theme tokens instead of fixed colors"
+        assert_eq!(
+            encoder
+                .rect_colors
+                .iter()
+                .filter(|color| **color == visual.neutral_badge_fill)
+                .count(),
+            2,
+            "both labels need a contrasting surface over the thumbnail"
         );
         let badge_clips: Vec<Rect> = encoder
             .clips

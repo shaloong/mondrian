@@ -64,6 +64,8 @@ pub struct TimelineExportDraft {
     pub output_path: String,
     /// One-shot authority bound to the requesting Project session and destination.
     replacement_authorization: Option<ExportReplacementAuthorization>,
+    // Actual admission conflict, never permission to replace a file.
+    existing_output_session: Option<AuthoringSessionId>,
     /// Validated immutable ANC selected explicitly for this export draft.
     pub ancillary: Option<ImportedAncillaryProgram>,
     /// Explicit external PSE installation and matching regulatory QC profile.
@@ -86,6 +88,7 @@ impl Default for TimelineExportDraft {
             range: TimelineExportRange::SequenceInOut,
             output_path: String::new(),
             replacement_authorization: None,
+            existing_output_session: None,
             ancillary: None,
             regulatory_pse: None,
         }
@@ -99,12 +102,11 @@ impl TimelineExportDraft {
     }
 }
 
-/// One named export preset shown by UI frontends.
+/// One built-in delivery configuration. Labels belong to each frontend.
 #[derive(Debug, Clone)]
 pub struct ExportPresetOption {
     /// Stable product identity; UI order is presentation only.
     pub id: BuiltinExportPreset,
-    pub label: String,
     pub preset: ExportPreset,
 }
 
@@ -112,11 +114,7 @@ pub struct ExportPresetOption {
 pub fn builtin_export_presets() -> Vec<ExportPresetOption> {
     BuiltinExportPreset::ALL
         .into_iter()
-        .map(|builtin| ExportPresetOption {
-            id: builtin,
-            label: builtin.label().to_owned(),
-            preset: builtin.preset(),
-        })
+        .map(|builtin| ExportPresetOption { id: builtin, preset: builtin.preset() })
         .collect()
 }
 
@@ -164,6 +162,7 @@ impl AppState {
         self.export_draft.selected_builtin_preset = preset;
         self.export_draft.preset = next;
         if extension_changed || !self.export_draft.can_replace_output() {
+            self.export_draft.existing_output_session = None;
             self.export_draft.replacement_authorization = None;
         }
         changed || extension_changed
@@ -181,6 +180,7 @@ impl AppState {
         let extension_changed = self.rewrite_export_draft_extension_for(&preset);
         self.export_draft.preset = preset;
         if extension_changed || !self.export_draft.can_replace_output() {
+            self.export_draft.existing_output_session = None;
             self.export_draft.replacement_authorization = None;
         }
         changed || extension_changed
@@ -232,12 +232,26 @@ impl AppState {
         }
         self.export_draft.output_path = output_path;
         self.export_draft.replacement_authorization = None;
+        self.export_draft.existing_output_session = None;
+        if self
+            .status_hint()
+            .is_some_and(|(message, error)| *error && message.id == "status-export-blocked")
+        {
+            self.clear_status_hint();
+        }
         true
     }
 
     /// Whether the current author session and output draft admit replacement.
     pub fn can_replace_export_output(&self) -> bool {
         self.authoring_session_id().is_some() && self.export_draft.can_replace_output()
+    }
+
+    // Only reveal replacement after the queue rejects this exact draft. Never
+    // stat a possibly remote destination while projecting UI or playing back.
+    pub(crate) fn export_draft_hit_existing_output(&self) -> bool {
+        self.can_replace_export_output()
+            && self.export_draft.existing_output_session == self.authoring_session_id()
     }
 
     /// An old project/session or destination cannot authorize a new submission.
@@ -278,11 +292,21 @@ impl AppState {
 
     /// Build and enqueue a render job from a timeline export request.
     pub fn enqueue_timeline_export(&mut self, request: TimelineExportRequest) -> Result<JobId> {
+        let draft_destination =
+            request.output_path == std::path::Path::new(self.export_draft.output_path.trim());
+        let failure = if draft_destination {
+            "status-export-blocked"
+        } else {
+            "status-export-failed"
+        };
+        if draft_destination {
+            self.export_draft.existing_output_session = None;
+        }
         let config = match self.build_timeline_export_config(request) {
             Ok(config) => config,
             Err(reason) => {
                 self.set_status_hint(
-                    AppMessage::new("status-export-failed").with_text("reason", reason.clone()),
+                    AppMessage::new(failure).with_text("reason", reason.clone()),
                     true,
                 );
                 return Err(export_error("enqueue_timeline_export", reason));
@@ -294,8 +318,16 @@ impl AppState {
         // new queued demand after enqueue.
         let _ = self.refresh_internal_execution_resource_decision();
         let job_id = self.render_queue.enqueue(RenderJob::new(config)).map_err(|error| {
+            if draft_destination
+                && matches!(error, ExportAdmissionError::OutputAlreadyExists { .. })
+            {
+                self.export_draft.existing_output_session = self.authoring_session_id();
+            }
             let reason = error.to_string();
-            self.set_status_hint(export_admission_status(&error), true);
+            self.set_status_hint(
+                AppMessage::new(failure).with_message("reason", export_admission_reason(&error)),
+                true,
+            );
             export_error("enqueue_timeline_export", reason)
         })?;
         let _ = self.refresh_internal_execution_resource_decision();
@@ -374,7 +406,11 @@ impl AppState {
         let _ = self.refresh_internal_execution_resource_decision();
         let result = self.render_queue.retry(job_id, output_path).map_err(|error| {
             let reason = error.to_string();
-            self.set_status_hint(export_admission_status(&error), true);
+            self.set_status_hint(
+                AppMessage::new("status-export-failed")
+                    .with_message("reason", export_admission_reason(&error)),
+                true,
+            );
             export_error("retry_export_job", reason)
         });
         let _ = self.refresh_internal_execution_resource_decision();
@@ -452,10 +488,14 @@ impl AppState {
             let key = format!("export:{}:{}", job.id, job.generation);
             match &job.status {
                 JobStatus::Completed => {
-                    let path = job.output_path.display().to_string();
+                    let path = job
+                        .output_path
+                        .file_name()
+                        .unwrap_or(job.output_path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
                     self.set_status_hint(
-                        AppMessage::new("status-export-complete")
-                            .with_text("path", path.to_string()),
+                        AppMessage::new("status-export-complete").with_text("path", path.clone()),
                         false,
                     );
                     self.notifications.publish(
@@ -655,8 +695,8 @@ fn export_picture_source_extent(
     Some(mondrian_timeline::PictureSourceExtent::TimelineRange(range))
 }
 
-fn export_admission_status(error: &ExportAdmissionError) -> AppMessage {
-    let reason = match error {
+fn export_admission_reason(error: &ExportAdmissionError) -> AppMessage {
+    match error {
         ExportAdmissionError::OutputAlreadyExists { path } => {
             AppMessage::new("export-admission-output-exists")
                 .with_text("path", path.display().to_string())
@@ -691,8 +731,7 @@ fn export_admission_status(error: &ExportAdmissionError) -> AppMessage {
             AppMessage::new("export-admission-pse-not-run")
                 .with_text("detail", format!("{reason:?}"))
         }
-    };
-    AppMessage::new("status-export-failed").with_message("reason", reason)
+    }
 }
 
 fn export_error(step_id: &'static str, reason: String) -> MondrianError {
@@ -1575,7 +1614,13 @@ mod tests {
         state.set_export_draft_preset(preset);
         state.set_export_draft_range(TimelineExportRange::EntireSequence);
         state.set_export_draft_output_path(output.to_string_lossy());
+        assert!(!state.export_draft_hit_existing_output());
         assert!(state.enqueue_current_export_draft().is_err());
+        assert!(state.export_draft_hit_existing_output());
+        assert_eq!(
+            state.export_draft_output_policy(),
+            ExportOutputPolicy::CreateNew
+        );
         assert_eq!(std::fs::read(&output).unwrap(), b"preexisting output");
         let (message, is_error) = state.status_hint().expect("destination rejection");
         assert!(*is_error);
@@ -1591,6 +1636,7 @@ mod tests {
             ))
             .unwrap();
         let job = state.enqueue_current_export_draft().unwrap();
+        assert!(!state.export_draft_hit_existing_output());
         assert_eq!(
             state.export_draft_output_policy(),
             ExportOutputPolicy::CreateNew

@@ -276,7 +276,7 @@ impl ViewerFrameContent {
     }
 }
 
-/// Semantic tone for the viewer status badge.
+/// Semantic tone for the viewer transport status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerStatusTone {
     /// Neutral idle/ready state.
@@ -351,6 +351,11 @@ enum ViewerDropdown {
     PreviewQuality,
 }
 
+struct PreviewQualityReduction {
+    requested: String,
+    selected_row: String,
+}
+
 /// Preview viewer surface.
 pub struct ViewerSurface {
     id: WidgetId,
@@ -365,6 +370,7 @@ pub struct ViewerSurface {
     fit_label: String,
     zoom_scale: Option<f32>,
     preview_quality_label: String,
+    preview_reduction: Option<PreviewQualityReduction>,
     source_width: u32,
     source_height: u32,
     sample_aspect_ratio: f32,
@@ -421,6 +427,7 @@ impl ViewerSurface {
             fit_label: "适合".into(),
             zoom_scale: None,
             preview_quality_label: "1/1".into(),
+            preview_reduction: None,
             source_width: source_width.max(1),
             source_height: source_height.max(1),
             sample_aspect_ratio: 1.0,
@@ -463,7 +470,7 @@ impl ViewerSurface {
         self
     }
 
-    /// Set the semantic tone used for the viewer status badge.
+    /// Set the semantic tone used for the viewer transport status.
     pub fn with_status_tone(mut self, tone: ViewerStatusTone) -> Self {
         self.status_tone = tone;
         self
@@ -514,8 +521,27 @@ impl ViewerSurface {
     }
 
     /// Set the displayed preview quality / resolution mode label.
-    pub fn with_preview_quality_label(mut self, label: impl Into<String>) -> Self {
-        self.preview_quality_label = label.into();
+    pub fn with_preview_quality_label(self, label: impl Into<String>) -> Self {
+        self.with_preview_quality(label, None)
+    }
+
+    /// Show the effective playback quality while keeping the user's selection checked.
+    pub fn with_preview_quality(
+        mut self,
+        requested: impl Into<String>,
+        reduced: Option<&str>,
+    ) -> Self {
+        let requested = requested.into();
+        if let Some(effective) = reduced.filter(|value| *value != requested) {
+            self.preview_quality_label = format!("↓{effective}");
+            self.preview_reduction = Some(PreviewQualityReduction {
+                selected_row: format!("{requested} → {effective}"),
+                requested,
+            });
+        } else {
+            self.preview_quality_label = requested;
+            self.preview_reduction = None;
+        }
         self
     }
 
@@ -747,11 +773,24 @@ impl ViewerSurface {
         self.position_label.clone()
     }
 
-    fn should_paint_status_badge(&self) -> bool {
-        matches!(
-            self.status_tone,
-            ViewerStatusTone::Progress | ViewerStatusTone::Warning | ViewerStatusTone::Error
-        ) && !self.status.is_empty()
+    fn transport_readout(&self, width: f32, font: f32) -> String {
+        if self.status.is_empty()
+            || !matches!(
+                self.status_tone,
+                ViewerStatusTone::Progress | ViewerStatusTone::Warning | ViewerStatusTone::Error
+            )
+        {
+            return self.metadata_text();
+        }
+        // Keep the percentage readable even when the processor label doesn't fit.
+        if self.status_tone == ViewerStatusTone::Progress
+            && measure_single_line(&self.status, font).0 > width
+            && let Some((_, percent)) = self.status.rsplit_once(" · ")
+            && percent.ends_with('%')
+        {
+            return percent.to_owned();
+        }
+        crate::elide_text_to_width(&self.status, font, width)
     }
 
     fn control_strip_rect(&self) -> Rect {
@@ -787,6 +826,21 @@ impl ViewerSurface {
 
     fn zoom_rect(&self) -> Rect {
         viewer_model::zoom_rect(self.bounds, &self.zoom_label, &self.preview_quality_label)
+    }
+
+    fn preview_quality_row(&self, option: ViewerPreviewQualityOption) -> (&str, bool) {
+        let requested = self
+            .preview_reduction
+            .as_ref()
+            .map_or(self.preview_quality_label.as_str(), |value| {
+                value.requested.as_str()
+            });
+        let selected =
+            option.label == requested || preview_quality_label_for_scale(option.scale) == requested;
+        if selected && let Some(reduction) = &self.preview_reduction {
+            return (&reduction.selected_row, true);
+        }
+        (option.label, selected)
     }
 
     fn preview_quality_at(&self, point: Point) -> bool {
@@ -931,7 +985,49 @@ impl Widget for ViewerSurface {
             return EventResult::Ignored;
         }
 
+        if self.open_dropdown.is_some() {
+            match event {
+                UiEvent::MouseDown { button: MouseButton::Left, position, .. }
+                    if self.dropdown_item_at(*position).is_some()
+                        || self.zoom_at(*position)
+                        || self.preview_quality_at(*position) => {}
+                UiEvent::MouseDown { button: MouseButton::Left, .. }
+                | UiEvent::KeyDown { key: KeyCode::Escape, .. } => {
+                    self.open_dropdown = None;
+                    self.hovered_dropdown_index = None;
+                    self.pressed_dropdown_index = None;
+                    ctx.release_pointer_capture(self.id);
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                UiEvent::MouseUp { button: MouseButton::Left, .. } => {}
+                UiEvent::MouseDown { .. }
+                | UiEvent::MouseUp { .. }
+                | UiEvent::MouseWheel { .. } => return EventResult::Handled,
+                _ => {}
+            }
+        }
+
         match event {
+            UiEvent::MouseWheel { position, delta, modifiers }
+                if self.enabled
+                    && self.on_zoom.is_some()
+                    && self.canvas_viewport_rect().contains(*position)
+                    && (modifiers.ctrl ^ modifiers.meta)
+                    && !modifiers.alt
+                    && delta.is_finite() =>
+            {
+                if !self.has_active_pointer_interaction() && *delta != 0.0 {
+                    let fit = self.canvas_rect().height / (self.source_height.max(1) as f32);
+                    let scale = self.zoom_scale.unwrap_or(fit);
+                    let next = (scale * (-*delta / 100.0).clamp(-1.0, 1.0).exp()).clamp(0.1, 4.0);
+                    if (scale - next).abs() > f32::EPSILON {
+                        self.dispatch_zoom(Some(next), ctx);
+                        ctx.request_repaint();
+                    }
+                }
+                EventResult::Handled
+            }
             UiEvent::MouseMove { position, .. } => {
                 let canvas = self.canvas_rect();
                 if let Some(editor) = self.power_window_editor.as_mut()
@@ -1355,44 +1451,26 @@ impl Widget for ViewerSurface {
         ctx.pop_clip();
         ctx.pop_clip();
 
-        // Status is Viewer chrome. The overlapping viewport must be painted first.
-        if self.should_paint_status_badge() {
-            let status_width = (measure_single_line(&self.status, typography.small.font_size).0
-                + 24.0)
-                .clamp(64.0, (self.bounds.width - 32.0).max(64.0));
-            let badge = Rect::new(
-                self.bounds.x + self.bounds.width - status_width - 16.0,
-                self.bounds.y + 9.0,
-                status_width,
-                24.0,
-            );
-            let (badge_fill, badge_text) = status_badge_colors(self, ctx);
-            ctx.encoder.draw_rect(badge, soft_border(colors.border), spacing.radius_sm);
-            ctx.encoder
-                .draw_rect(badge.inset(1.0, 1.0), badge_fill, spacing.radius_sm - 1.0);
-            ctx.push_clip(badge.inset(4.0, 0.0));
-            ctx.encoder.draw_text(
-                &self.status,
-                typography.small.font_size,
-                Point::new(badge.x + 8.0, badge.y + 5.0),
-                badge_text,
-            );
-            ctx.pop_clip();
-        }
-
         self.paint_transport_controls(ctx);
 
-        let metadata = self.metadata_text();
         let control_strip = self.control_strip_rect();
+        let width = (control_strip.x - self.bounds.x - 22.0).max(1.0);
+        let readout = self.transport_readout(width, typography.small.font_size);
+        let tone = match self.status_tone {
+            ViewerStatusTone::Warning => colors.warning,
+            ViewerStatusTone::Error => colors.error,
+            ViewerStatusTone::Progress => colors.foreground,
+            _ => colors.muted_foreground,
+        };
         ctx.encoder.draw_text_box(
-            &metadata,
+            &readout,
             typography.small.font_size,
             Point::new(
                 self.bounds.x + 14.0,
                 self.bounds.y + self.bounds.height - 24.0,
             ),
-            (control_strip.x - self.bounds.x - 28.0).max(1.0),
-            colors.muted_foreground,
+            width,
+            tone,
         );
 
         self.paint_chrome_chip(
@@ -1424,6 +1502,10 @@ impl Widget for ViewerSurface {
 
     fn overlay_hit_test(&self, _point: Point) -> bool {
         self.enabled && self.open_dropdown.is_some()
+    }
+
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::Canvas
     }
 
     fn hit_test(&self, point: Point) -> bool {
@@ -1486,23 +1568,8 @@ impl ViewerSurface {
         let rect = self.control_rect(control);
         let hovered = self.hovered_control == Some(control);
         let active = control == ViewerControl::PlayPause && self.playing;
-        // Match timeline tool button style
-        let bg = if !self.control_available(control) {
-            Color::TRANSPARENT
-        } else if active {
-            color_with_alpha(colors.foreground, 0.085)
-        } else if hovered {
-            colors.surface_2
-        } else {
-            Color::TRANSPARENT
-        };
-        let icon = if !self.control_available(control) {
-            color_with_alpha(colors.muted_foreground, 0.44)
-        } else if active || hovered {
-            colors.foreground
-        } else {
-            colors.muted_foreground
-        };
+        let (bg, icon) =
+            crate::paint::tool_colors(colors, self.control_available(control), hovered, active);
 
         ctx.encoder.draw_rect(rect, bg, radius);
         let vector_icon = if control == ViewerControl::PlayPause && self.playing {
@@ -1587,7 +1654,7 @@ impl ViewerSurface {
         let fill = if pressed || open {
             colors.surface_2
         } else if hovered {
-            color_with_alpha(colors.foreground, 0.06)
+            colors.accent
         } else {
             Color::TRANSPARENT
         };
@@ -1646,11 +1713,7 @@ impl ViewerSurface {
             let row = self.dropdown_row_rect(dropdown, index);
             let hovered = self.hovered_dropdown_index == Some(index);
             if hovered {
-                ctx.encoder.draw_rect(
-                    row,
-                    color_with_alpha(colors.foreground, 0.07),
-                    ctx.theme.spacing.radius_sm,
-                );
+                ctx.encoder.draw_rect(row, colors.accent, ctx.theme.spacing.radius_sm);
             }
             let (label, selected) = match dropdown {
                 ViewerDropdown::Zoom => {
@@ -1665,13 +1728,7 @@ impl ViewerSurface {
                     )
                 }
                 ViewerDropdown::PreviewQuality => {
-                    let option = VIEWER_PREVIEW_QUALITY_OPTIONS[index];
-                    (
-                        option.label,
-                        (option.label == self.preview_quality_label)
-                            || (preview_quality_label_for_scale(option.scale)
-                                == self.preview_quality_label),
-                    )
+                    self.preview_quality_row(VIEWER_PREVIEW_QUALITY_OPTIONS[index])
                 }
             };
             let style = &ctx.theme.typography.small;
@@ -1771,10 +1828,6 @@ fn default_viewer_control_action(control: ViewerControl) -> Action {
         ViewerControl::StepForward => Action::StepForward,
         ViewerControl::JumpEnd => Action::GoToEnd,
     }
-}
-
-fn status_badge_colors(surface: &ViewerSurface, ctx: &PaintContext) -> (Color, Color) {
-    paint::status_badge_colors(surface.enabled, surface.status_tone, ctx)
 }
 
 #[cfg(test)]
@@ -2091,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn warning_status_badge_can_surface_preview_problems() {
+    fn warning_in_transport_can_surface_preview_problems() {
         let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
             .with_status("Offline")
             .with_status_tone(ViewerStatusTone::Warning);
@@ -2111,9 +2164,9 @@ mod tests {
     }
 
     #[test]
-    fn active_progress_paints_in_the_viewer_until_its_status_is_replaced() {
+    fn active_progress_stays_below_picture_and_collapses_to_percent() {
         let progress = "Processing effect · 38%";
-        let bounds = Rect::new(0.0, 0.0, 500.0, 320.0);
+        let bounds = Rect::new(0.0, 0.0, 900.0, 320.0);
         let theme = ThemePreset::Dark.build();
         let mut viewer = ViewerSurface::new("Viewer", 16, 9)
             .with_status(progress)
@@ -2138,6 +2191,12 @@ mod tests {
             .position(|rect| *rect == viewer.canvas_viewport_rect())
             .unwrap();
         assert!(stage < painted.rect_counts_at_text[progress_text]);
+        let viewport = viewer.canvas_viewport_rect();
+        assert!(painted.text_positions[progress_text].y >= viewport.y + viewport.height);
+        assert_eq!(
+            viewer.transport_readout(48.0, theme.typography.small.font_size),
+            "38%"
+        );
 
         viewer.set_playback_frame_state(
             "Ready",
@@ -2590,6 +2649,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_quality_reduction_keeps_the_requested_menu_item_checked() {
+        let mut viewer =
+            ViewerSurface::new("Scene", 3840, 2160).with_preview_quality("1/1", Some("1/2"));
+        viewer.layout(Rect::new(0.0, 0.0, 500.0, 320.0));
+        assert_eq!(viewer.preview_quality_label, "↓1/2");
+        assert_eq!(
+            viewer.preview_quality_row(VIEWER_PREVIEW_QUALITY_OPTIONS[0]),
+            ("1/1 → 1/2", true)
+        );
+        assert_eq!(
+            viewer.preview_quality_row(VIEWER_PREVIEW_QUALITY_OPTIONS[1]),
+            ("1/2", false)
+        );
+        let restored = viewer.with_preview_quality_label("1/1");
+        assert_eq!(restored.preview_quality_label, "1/1");
+        assert_eq!(
+            restored.preview_quality_row(VIEWER_PREVIEW_QUALITY_OPTIONS[0]),
+            ("1/1", true)
+        );
+    }
+
+    #[test]
     fn preview_quality_chip_opens_dropdown_and_option_dispatches_custom_action() {
         let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
             .with_preview_quality_label("1/2")
@@ -2658,6 +2739,41 @@ mod tests {
             EventResult::Handled
         );
 
+        assert_eq!(actions.borrow().as_slice(), &[Action::SaveProject]);
+    }
+
+    #[test]
+    fn pinch_on_canvas_scales_proportionally_but_transport_wheel_never_zooms() {
+        let mut viewer =
+            ViewerSurface::new("Test", 1920, 1080)
+                .with_zoom_scale(Some(0.5))
+                .on_zoom(|scale| {
+                    assert!((scale.expect("explicit scale") - 0.625).abs() < 0.0001);
+                    Action::SaveProject
+                });
+        viewer.layout(Rect::new(0.0, 0.0, 500.0, 320.0));
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let wheel = |position, modifiers| UiEvent::MouseWheel {
+            position,
+            delta: -100.0 * 1.25_f32.ln(),
+            modifiers,
+        };
+        let center = viewer.canvas_viewport_rect().center();
+        viewer.event(
+            &wheel(viewer.zoom_rect().center(), Modifiers::ctrl()),
+            &mut ctx,
+        );
+        viewer.event(&wheel(center, Modifiers::none()), &mut ctx);
+        assert!(actions.borrow().is_empty());
+        assert_eq!(
+            viewer.event(&wheel(center, Modifiers::ctrl()), &mut ctx),
+            EventResult::Handled
+        );
         assert_eq!(actions.borrow().as_slice(), &[Action::SaveProject]);
     }
 

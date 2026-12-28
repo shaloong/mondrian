@@ -18,7 +18,7 @@ use mondrian_ui_theme::ThemePreset;
 use mondrian_ui_widgets::dock_panel::DockPanel;
 use mondrian_ui_widgets::dock_splitter::DockSplitter;
 use mondrian_ui_widgets::{
-    elide_text_to_width, AssetGrid, AssetGridState, PanelList, PanelListState, ScrollView,
+    elide_text_to_width, AssetGrid, AssetGridState, Button, PanelList, PanelListState, ScrollView,
     ScrollViewState, TimelineView, TimelineViewState, VideoScopesSurface,
     ViewerPresentationGeometry, ViewerSurface, WaveformDisplay,
 };
@@ -205,6 +205,63 @@ impl Default for StatusBarModel {
 
 const STATUS_HISTORY_PAGE_SIZE: usize = 8;
 
+struct SaveNotice {
+    issue: crate::app::SaveRecovery,
+    locale: super::localization::AppUiLocale,
+    summary: String,
+    actions: Vec<Button>,
+}
+
+impl SaveNotice {
+    fn new(issue: crate::app::SaveRecovery, localizer: &Localizer) -> Self {
+        use crate::app::ui_actions::{
+            app_shell_save_project_as_dialog_action, project_retry_autosave_action,
+        };
+        use crate::app::ProjectPersistenceFailureCategory as Failure;
+        let mut summary = localizer.text(if issue.autosave {
+            "save-recovery-auto"
+        } else {
+            "save-recovery-manual"
+        });
+        let reason = match issue.category {
+            Failure::StorageExhausted => Some("save-recovery-space"),
+            Failure::PermissionDenied => Some("save-recovery-denied"),
+            Failure::TargetConflict => Some("save-recovery-conflict"),
+            Failure::TargetUnavailable => Some("save-recovery-path"),
+            _ => None,
+        };
+        if let Some(id) = reason {
+            summary.push_str(" · ");
+            summary.push_str(&localizer.text(id));
+        }
+        let mut actions = Vec::with_capacity(2);
+        if !issue.choose_path {
+            let retry = if issue.autosave {
+                project_retry_autosave_action()
+            } else {
+                Action::SaveProject
+            };
+            actions
+                .push(Button::new(localizer.text("save-recovery-retry")).minimal().on_click(retry));
+        }
+        actions.push(
+            Button::new(localizer.text("save-recovery-other"))
+                .secondary()
+                .on_click(app_shell_save_project_as_dialog_action()),
+        );
+        Self {
+            issue,
+            locale: localizer.locale(),
+            summary,
+            actions,
+        }
+    }
+
+    fn action_width(&self, width: f32) -> f32 {
+        ((width - 16.0).max(0.0) * 0.55 / self.actions.len() as f32).min(100.0)
+    }
+}
+
 struct StatusBar {
     id: WidgetId,
     bounds: Rect,
@@ -214,9 +271,41 @@ struct StatusBar {
     history_open: bool,
     history_offset: usize,
     notifications: NotificationOverlay,
+    save_notice: Option<SaveNotice>,
 }
 
 impl StatusBar {
+    fn sync_save_notice(&mut self, state: &AppState) {
+        let Some(issue) = state.save_recovery() else {
+            self.save_notice = None;
+            return;
+        };
+        if self
+            .save_notice
+            .as_ref()
+            .is_none_or(|notice| notice.issue != issue || notice.locale != self.localizer.locale())
+        {
+            self.save_notice = Some(SaveNotice::new(issue, &self.localizer));
+        }
+        if let Some(notice) = &mut self.save_notice {
+            for (index, button) in notice.actions.iter_mut().enumerate() {
+                button.set_enabled(if index == 0 && !issue.choose_path {
+                    state.save_retry_available()
+                } else {
+                    !state.project_lifecycle_blocks_actions()
+                });
+            }
+        }
+    }
+
+    fn height(&self) -> f32 {
+        if self.save_notice.is_some() {
+            40.0
+        } else {
+            STATUS_BAR_HEIGHT
+        }
+    }
+
     fn set_model(&mut self, model: StatusBarModel) {
         self.model = model;
     }
@@ -239,6 +328,7 @@ impl StatusBar {
             || self.model.message.clone(),
             |notice| format!("{} · {}", self.model.message, self.localizer.text(notice)),
         );
+        let status = self.save_notice.as_ref().map_or(status, |notice| notice.summary.clone());
         if !self.history_open {
             return self.localizer.format_text("status-history-accessibility", "status", &status);
         }
@@ -304,11 +394,24 @@ impl Widget for StatusBar {
     }
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
-        constraint.constrain(Size::new(240.0, STATUS_BAR_HEIGHT))
+        constraint.constrain(Size::new(240.0, self.height()))
     }
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
+        if let Some(notice) = &mut self.save_notice {
+            let width = notice.action_width(bounds.width);
+            let mut x = bounds.x + bounds.width - 8.0 - width * notice.actions.len() as f32;
+            for button in &mut notice.actions {
+                button.layout(Rect::new(
+                    x,
+                    bounds.y + 4.0,
+                    (width - 4.0).max(0.0),
+                    (bounds.height - 8.0).max(0.0),
+                ));
+                x += width;
+            }
+        }
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -316,6 +419,18 @@ impl Widget for StatusBar {
             && self.notifications.event(event, self.bounds) == EventResult::Handled
         {
             return EventResult::Handled;
+        }
+        if let Some(notice) = &mut self.save_notice
+            && matches!(
+                event,
+                UiEvent::MouseDown { .. } | UiEvent::MouseUp { .. } | UiEvent::MouseMove { .. }
+            )
+        {
+            for button in &mut notice.actions {
+                if button.event(event, ctx) == EventResult::Handled {
+                    return EventResult::Handled;
+                }
+            }
         }
         match event {
             UiEvent::MouseDown { position, button: MouseButton::Left, .. }
@@ -411,7 +526,11 @@ impl Widget for StatusBar {
 
     fn paint(&self, ctx: &mut PaintContext) {
         let colors = &ctx.theme.colors;
-        let font_size = ctx.theme.typography.metadata.font_size;
+        let font_size = if self.save_notice.is_some() {
+            ctx.theme.typography.body.font_size
+        } else {
+            ctx.theme.typography.metadata.font_size
+        };
         let padding = 10.0;
         let text_gap = 16.0;
         ctx.push_clip(self.bounds);
@@ -427,7 +546,7 @@ impl Widget for StatusBar {
             },
         );
 
-        let message_color = if self.model.is_error {
+        let message_color = if self.save_notice.is_some() || self.model.is_error {
             colors.destructive_foreground
         } else if self.model.is_busy {
             colors.primary
@@ -436,7 +555,10 @@ impl Widget for StatusBar {
         };
         let text_y = self.bounds.y + ((self.bounds.height - font_size) * 0.5).max(0.0);
 
-        let content_width = (self.bounds.width - padding * 2.0).max(0.0);
+        let reserved = self.save_notice.as_ref().map_or(0.0, |notice| {
+            notice.action_width(self.bounds.width) * notice.actions.len() as f32
+        });
+        let content_width = (self.bounds.width - padding * 2.0 - reserved).max(0.0);
         let audio_notice = self.model.audio_notice.map(|id| self.localizer.text(id));
         let context_text = audio_notice
             .map(|notice| elide_text_to_width(&notice, font_size, content_width * 0.55))
@@ -447,7 +569,10 @@ impl Widget for StatusBar {
         } else {
             (content_width - context_width - text_gap).max(0.0)
         };
-        let message_text = elide_text_to_width(&self.model.message, font_size, message_max_width);
+        let summary = self.save_notice.as_ref().map_or(self.model.message.as_str(), |notice| {
+            notice.summary.as_str()
+        });
+        let message_text = elide_text_to_width(summary, font_size, message_max_width);
         if !message_text.is_empty() {
             ctx.encoder.draw_text(
                 &message_text,
@@ -459,13 +584,19 @@ impl Widget for StatusBar {
 
         if !context_text.is_empty() {
             let context_x =
-                (self.bounds.x + self.bounds.width - context_width - padding).max(self.bounds.x);
+                (self.bounds.x + self.bounds.width - reserved - context_width - padding)
+                    .max(self.bounds.x);
             ctx.encoder.draw_text(
                 &context_text,
                 font_size,
                 Point::new(context_x, text_y),
                 colors.warning,
             );
+        }
+        if let Some(notice) = &self.save_notice {
+            for button in &notice.actions {
+                button.paint(ctx);
+            }
         }
         ctx.pop_clip();
         if self.history_open {
@@ -535,6 +666,18 @@ impl Widget for StatusBar {
         self.bounds.contains(point)
             || self.history_open && self.history_rect().contains(point)
             || !self.history_open && self.notifications.hit_test(point, self.bounds)
+    }
+
+    fn child_count(&self) -> usize {
+        self.save_notice.as_ref().map_or(0, |notice| notice.actions.len())
+    }
+
+    fn child(&self, index: usize) -> Option<&dyn Widget> {
+        self.save_notice.as_ref()?.actions.get(index).map(|v| v as &dyn Widget)
+    }
+
+    fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
+        self.save_notice.as_mut()?.actions.get_mut(index).map(|v| v as &mut dyn Widget)
     }
 
     fn can_focus(&self) -> bool {
@@ -1145,6 +1288,7 @@ pub struct AppUiAppRoot {
     viewer_zoom_mode: ViewerZoomMode,
     active_sequence: Option<Sequence>,
     project_color_environment: mondrian_core::ProjectColorEnvironment,
+    project_proxy_enabled: bool,
     new_sequence_defaults: mondrian_timeline::SequenceSettings,
     project_sequence_color_contracts: Vec<(WorkingColorSpace, ColorSpace)>,
     modal: Option<ShellModal>,
@@ -1538,6 +1682,7 @@ impl AppUiAppRoot {
                 LayerCurveChannel::default(),
             );
         models.timeline.waveform_display = preferences.waveform_display;
+        models.timeline.shortcut_overrides.clone_from(&preferences.shortcut_overrides);
         models.inspector.scale_linked = preferences.inspector_scale_linked;
         models.timeline.waveform_source = waveform_source;
         apply_video_scopes_preferences(&mut models, state, preferences);
@@ -1578,11 +1723,13 @@ impl AppUiAppRoot {
         );
         root.set_floating(preferences.floating_tools.clone());
         root.status_bar.sync_history(state.status_log());
+        root.status_bar.sync_save_notice(state);
         root.status_bar.notifications =
             NotificationOverlay::from_existing(&state.notifications, root.preferences_model.locale);
         root.notification_session_id = state.authoring_session_id();
         root.active_sequence = state.active_sequence().cloned();
         root.project_color_environment = state.project_color_environment().clone();
+        root.project_proxy_enabled = state.project_settings().proxy_enabled;
         root.new_sequence_defaults = state.new_sequence_defaults().clone();
         root.project_sequence_color_contracts = project_sequence_color_contracts(state);
         root
@@ -1672,6 +1819,7 @@ impl AppUiAppRoot {
                     .expect("bundled UI catalogs must be valid"),
                 history_open: false,
                 history_offset: 0,
+                save_notice: None,
                 notifications: NotificationOverlay::from_existing(
                     &Default::default(),
                     preferences_model.locale,
@@ -1690,6 +1838,7 @@ impl AppUiAppRoot {
             viewer_zoom_mode,
             active_sequence: None,
             project_color_environment: mondrian_core::ProjectColorEnvironment::default(),
+            project_proxy_enabled: false,
             new_sequence_defaults: mondrian_timeline::SequenceSettings::default(),
             project_sequence_color_contracts: vec![(
                 WorkingColorSpace::LinearRec2020,
@@ -1909,8 +2058,23 @@ impl AppUiAppRoot {
         Some(result)
     }
 
+    fn extension_manager_mut(&mut self) -> Option<&mut super::extensions::Manager> {
+        self.modal.as_mut()?.as_preferences_mut()?.extensions.as_deref_mut()
+    }
+
+    fn show_extension_preferences(&mut self, manager: Box<super::extensions::Manager>) {
+        if let Some(dialog) = self.modal.as_mut().and_then(ShellModal::as_preferences_mut) {
+            dialog.show_extensions(manager);
+        } else {
+            let mut dialog =
+                super::preferences_dialog::PreferencesDialog::with_model(self.preferences_model());
+            dialog.show_extensions(manager);
+            self.show_modal(ShellModal::Preferences(Box::new(dialog)));
+        }
+    }
+
     fn extension_publication_finished(&mut self) {
-        if let Some(ShellModal::ExtensionManager(manager)) = &mut self.modal {
+        if let Some(manager) = self.extension_manager_mut() {
             manager.publication_finished();
         }
     }
@@ -1919,7 +2083,12 @@ impl AppUiAppRoot {
         self.has_extension_save()
             || self.has_extension_copy()
             || self.extension_job.is_some()
-            || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
+            || self
+                .modal
+                .as_ref()
+                .and_then(ShellModal::as_preferences)
+                .and_then(|dialog| dialog.extensions.as_ref())
+                .is_some_and(|m| m.busy())
             || matches!(&self.modal, Some(ShellModal::ExtensionScript(editor)) if editor.busy())
     }
 
@@ -1930,15 +2099,16 @@ impl AppUiAppRoot {
         }
         // Keep an already dispatched external publication and unrelated
         // host dialogs. Every extension review belongs to the old snapshot.
-        if matches!(
-            self.modal.as_ref(),
-            Some(
-                ShellModal::ExtensionManager(_)
-                    | ShellModal::ExtensionTool(_)
-                    | ShellModal::ExtensionPreview(_)
-                    | ShellModal::ExtensionComputing(_)
+        if self.extension_manager_mut().is_some()
+            || matches!(
+                self.modal.as_ref(),
+                Some(
+                    ShellModal::ExtensionTool(_)
+                        | ShellModal::ExtensionPreview(_)
+                        | ShellModal::ExtensionComputing(_)
+                )
             )
-        ) {
+        {
             self.modal = None;
         }
     }
@@ -1950,7 +2120,7 @@ impl AppUiAppRoot {
     }
 
     pub(super) fn poll_extension_job(&mut self, state: &AppState) -> anyhow::Result<bool> {
-        if let Some(ShellModal::ExtensionManager(manager)) = &mut self.modal
+        if let Some(manager) = self.extension_manager_mut()
             && manager.poll()
         {
             return Ok(true);
@@ -2084,20 +2254,33 @@ impl AppUiAppRoot {
             self.modal = None;
             return Ok(self.macro_action(steps, recorded));
         }
-        if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
+        if extensions::Manager::is_open_request(action)
+            && matches!(self.modal, None | Some(ShellModal::Preferences(_)))
+        {
+            if self.extension_manager_mut().is_none() {
+                let manager = extensions::Manager::open(self.preferences_model.locale, state)?;
+                self.show_extension_preferences(Box::new(manager));
+                return Ok(ExtensionDispatch::Refresh(Vec::new()));
+            }
+            return Ok(ExtensionDispatch::Local);
+        }
+        if let Some(manager) = self.extension_manager_mut() {
             if !manager.applies_to(state) {
                 self.modal = None;
                 anyhow::bail!("project changed during extension review");
             }
-            manager.handle(action, platform)?;
-            return Ok(ExtensionDispatch::Refresh(Vec::new()));
+            return if manager.handle(action, platform)? {
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
+            } else {
+                Ok(ExtensionDispatch::Local)
+            };
         }
         if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
             match editor.handle(action, state, platform)? {
                 ScriptEditorOutcome::None => {}
                 ScriptEditorOutcome::Apply(steps) => return Ok(self.macro_action(steps, None)),
                 ScriptEditorOutcome::Install(manager) => {
-                    self.show_modal(ShellModal::ExtensionManager(manager));
+                    self.show_extension_preferences(manager);
                     return Ok(ExtensionDispatch::Refresh(Vec::new()));
                 }
                 ScriptEditorOutcome::Task(task) => {
@@ -2140,11 +2323,6 @@ impl AppUiAppRoot {
             let editor = extensions::ScriptEditor::open(self.preferences_model.locale)?;
             self.show_modal(ShellModal::ExtensionScript(Box::new(editor)));
             return Ok(ExtensionDispatch::Local);
-        }
-        if self.modal.is_none() && extensions::Manager::is_open_request(action) {
-            let manager = extensions::Manager::open(self.preferences_model.locale, state)?;
-            self.show_modal(ShellModal::ExtensionManager(Box::new(manager)));
-            return Ok(ExtensionDispatch::Refresh(Vec::new()));
         }
         let ticket = match self.modal.as_ref() {
             Some(ShellModal::ExtensionTool(tool)) => Some(tool.ticket),
@@ -2222,8 +2400,13 @@ impl AppUiAppRoot {
         }
     }
 
-    fn show_modal(&mut self, modal: ShellModal) {
+    fn show_modal(&mut self, mut modal: ShellModal) {
         cancel_keyboard_activations(self);
+        // A worker can present a dialog between layout passes. Its first
+        // repaint and hit test must use the existing viewport immediately.
+        if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
+            modal.layout(self.bounds);
+        }
         self.modal = Some(modal);
     }
 
@@ -2361,6 +2544,19 @@ impl AppUiAppRoot {
             dialog.replace_asset_catalog(revision, resource_asset_choices(state)?);
         }
         Ok(())
+    }
+    pub(super) fn refresh_export_queue(&mut self, state: &AppState) {
+        self.status_bar.set_model(status_bar_model(state, &self.localizer));
+        self.status_bar.sync_history(state.status_log());
+        self.sync_current_notifications(state);
+        let previous = self.models.export.refresh_jobs(state, &self.localizer);
+        if let Some(ShellModal::PanelDetails(dialog)) = &mut self.modal {
+            if dialog.refresh_queue(&previous, &self.models.export, &self.localizer) {
+                dialog.layout(self.bounds);
+            } else {
+                self.modal = None;
+            }
+        }
     }
 
     /// Replace panel contents from a fresh model snapshot while preserving the
@@ -2735,6 +2931,7 @@ impl AppUiAppRoot {
         }
 
         self.project_color_environment = state.project_color_environment().clone();
+        self.project_proxy_enabled = state.project_settings().proxy_enabled;
         self.new_sequence_defaults = state.new_sequence_defaults().clone();
         self.project_sequence_color_contracts = project_sequence_color_contracts(state);
         let locale = if preferences.locale_preference == self.preferences_model.locale_preference {
@@ -2758,6 +2955,7 @@ impl AppUiAppRoot {
                 self.layer_curve_channel,
             );
         models.timeline.waveform_display = preferences.waveform_display;
+        models.timeline.shortcut_overrides.clone_from(&preferences.shortcut_overrides);
         models.inspector.scale_linked = preferences.inspector_scale_linked;
         models.timeline.waveform_source = waveform_source;
         apply_video_scopes_preferences(&mut models, state, preferences);
@@ -2824,6 +3022,12 @@ impl AppUiAppRoot {
         }
         with_timeline_view_mut(&mut self.dock, &mut |timeline| {
             let mut extra = Vec::new();
+            if state.can_precompose_selection("Nest") {
+                extra.push(mondrian_ui_widgets::menu::MenuItem::new(
+                    self.localizer.text("sequence-nest-menu"),
+                    super::project_prompt::action(super::project_prompt::NEST),
+                ));
+            }
             super::extensions::append(
                 &mut extra,
                 super::extensions::Slot::TimelineClip,
@@ -2848,6 +3052,7 @@ impl AppUiAppRoot {
         state: &AppState,
         locale: crate::app_ui::localization::AppUiLocale,
     ) {
+        self.status_bar.sync_save_notice(state);
         if self.notification_session_id != state.authoring_session_id() {
             if self.modal.as_ref().and_then(ShellModal::as_resource).is_some() {
                 self.modal = None;
@@ -3017,7 +3222,7 @@ impl AppUiAppRoot {
             self.bounds.x,
             self.bounds.y + TITLE_BAR_HEIGHT,
             self.bounds.width.max(0.),
-            (self.bounds.height - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.),
+            (self.bounds.height - TITLE_BAR_HEIGHT - self.status_bar.height()).max(0.),
         )
     }
 
@@ -3291,6 +3496,51 @@ impl AppUiAppRoot {
         self.named_workspaces.remove(id);
         self.workspace_preset = WorkspacePreset::Custom;
         self.refresh_shell_menu_checked_state();
+    }
+
+    pub(super) fn sync_relink_review(&mut self, state: &AppState) -> bool {
+        if let Some(ShellModal::ProjectPrompt(dialog)) = &self.modal
+            && let Some(decision) = dialog.relink_decision()
+            && state.pending_relink_decision() != Some(decision)
+        {
+            self.modal = None;
+            return true;
+        }
+        if self.modal.is_none()
+            && !state.project_lifecycle_blocks_actions()
+            && let Some(review) = state.pending_relink_review()
+            && let Some(dialog) =
+                super::project_prompt::ProjectPrompt::relink(state, review, &self.localizer)
+        {
+            self.show_modal(ShellModal::ProjectPrompt(Box::new(dialog)));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn project_prompt_action(&mut self, name: &str, state: &AppState) -> Option<Action> {
+        use super::project_prompt::{self as prompt, ProjectPrompt};
+        if name == prompt::CONFIRM {
+            let Some(ShellModal::ProjectPrompt(dialog)) = self.modal.as_mut() else {
+                return None;
+            };
+            if !dialog.valid_name() {
+                return None;
+            }
+            let result = dialog.resolve(state);
+            self.modal = None;
+            return result;
+        }
+        if self.modal.is_some() || !prompt::enabled(name, state) {
+            return None;
+        }
+        if name == prompt::DUPLICATE {
+            return prompt::duplicate(state, &self.localizer);
+        }
+        if let Some(dialog) = ProjectPrompt::sequence(name, state, &self.localizer) {
+            self.show_modal(ShellModal::ProjectPrompt(Box::new(dialog)));
+        }
+        None
     }
 
     fn handle_workspace_command(&mut self, name: &str) {
@@ -3604,7 +3854,8 @@ impl AppUiAppRoot {
                     AppUiProjectSettingsDraft::new(
                         self.project_color_environment.engine().clone(),
                         self.project_sequence_color_contracts.clone(),
-                    ),
+                    )
+                    .with_proxy_enabled(self.project_proxy_enabled),
                     self.preferences_model.locale,
                 ));
                 if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
@@ -3629,15 +3880,26 @@ impl AppUiAppRoot {
                 if namespace == APP_SHELL_NAMESPACE
                     && name == APP_SHELL_CONFIRM_PROJECT_SETTINGS =>
             {
-                let Some(engine) = self
-                    .modal
-                    .as_ref()
-                    .and_then(ShellModal::as_project_settings)
-                    .map(|dialog| dialog.draft().engine.clone())
+                let Some((engine, proxy_enabled)) =
+                    self.modal.as_ref().and_then(ShellModal::as_project_settings).map(|dialog| {
+                        (dialog.draft().engine.clone(), dialog.draft().proxy_enabled)
+                    })
                 else {
                     return Ok(None);
                 };
                 self.modal = None;
+                if proxy_enabled != self.project_proxy_enabled {
+                    use crate::app::ui_actions::{
+                        project_update_settings_action, ProjectUpdateSettingsPayload,
+                    };
+                    return Ok(Some(project_update_settings_action(
+                        ProjectUpdateSettingsPayload {
+                            proxy_enabled,
+                            color_environment: (self.project_color_environment.engine() != &engine)
+                                .then(|| mondrian_core::ProjectColorEnvironment::new(engine)),
+                        },
+                    )));
+                }
                 Ok(Some(project_update_color_environment_action(
                     ProjectUpdateColorEnvironmentPayload {
                         color_environment: mondrian_core::ProjectColorEnvironment::new(engine),
@@ -3928,6 +4190,14 @@ impl AppUiAppRoot {
             Action::Custom { namespace, name, .. }
                 if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_CLOSE_MODAL =>
             {
+                if let Some(ShellModal::ProjectPrompt(dialog)) = &self.modal
+                    && let Some(decision) = dialog.relink_decision()
+                {
+                    self.modal = None;
+                    return Ok(Some(crate::app::ui_actions::asset_decide_relink_action(
+                        decision,
+                    )));
+                }
                 if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal
                     && editor.cancel_phase()
                 {
@@ -4626,9 +4896,9 @@ impl Widget for AppUiAppRoot {
         }
         self.status_bar.layout(Rect::new(
             bounds.x,
-            (bounds.y + bounds.height - STATUS_BAR_HEIGHT).max(bounds.y + TITLE_BAR_HEIGHT),
+            (bounds.y + bounds.height - self.status_bar.height()).max(bounds.y + TITLE_BAR_HEIGHT),
             bounds.width,
-            STATUS_BAR_HEIGHT.min((bounds.height - TITLE_BAR_HEIGHT).max(0.0)),
+            self.status_bar.height().min((bounds.height - TITLE_BAR_HEIGHT).max(0.0)),
         ));
         if let Some(modal) = &mut self.modal {
             modal.layout(bounds);
@@ -4638,6 +4908,7 @@ impl Widget for AppUiAppRoot {
     fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
         if self.modal.is_none()
             && let UiEvent::MouseDown { position, button: MouseButton::Left, .. } = event
+            && !self.title_bar.overlay_hit_test(*position)
             && let Some(index) = self.floating.iter().rposition(|group| group.hit_test(*position))
             && self.raise_floating(index)
         {
@@ -5944,6 +6215,44 @@ mod tests {
             &mondrian_core::ColorEngine::mondrian_standard()
         );
         assert!(!dialog.error_text().is_empty());
+    }
+
+    #[test]
+    fn app_root_project_proxy_and_engine_apply_in_one_reversible_edit() {
+        let platform = FakePlatform::default();
+        let mut state = AppState::new();
+        let sequence = Sequence::new("Program");
+        state.test_set_active_sequence(sequence.id);
+        state.test_set_sequence(Some(sequence.clone()));
+        state.test_add_sequence(sequence);
+        state.test_project_settings_mut().proxy_enabled = false;
+        let previous = state.project_color_environment().clone();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        let engine = mondrian_core::ColorEngine::Aces {
+            preset: mondrian_core::AcesConfigPreset::StudioV4Aces2Ocio25,
+        };
+        root.handle_shell_action(app_shell_project_settings_action(), &platform, None);
+        for update in [
+            ProjectSettingsDraftUpdatePayload::ProxyEnabled(true),
+            ProjectSettingsDraftUpdatePayload::ColorEngine(engine.clone()),
+        ] {
+            root.handle_shell_action(
+                app_shell_project_settings_draft_changed_action(update),
+                &platform,
+                None,
+            );
+        }
+        let action = root
+            .handle_shell_action(app_shell_confirm_project_settings_action(), &platform, None)
+            .expect("project edit");
+        state.dispatch_action(action).expect("apply");
+        assert!(state.should_auto_generate_proxy_for_import());
+        assert_eq!(state.project_color_environment().engine(), &engine);
+        state.dispatch_action(Action::Undo).expect("one undo");
+        assert!(!state.should_auto_generate_proxy_for_import());
+        assert_eq!(state.project_color_environment(), &previous);
+        state.dispatch_action(Action::Redo).expect("redo");
+        assert!(state.should_auto_generate_proxy_for_import());
     }
 
     #[test]

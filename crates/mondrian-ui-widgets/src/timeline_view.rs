@@ -31,7 +31,7 @@ use crate::paint::{centered_text_origin_y, color_with_alpha};
 use crate::text_metrics::measure_single_line;
 use crate::{ContextMenu, MenuItem, VectorIcon};
 
-use self::model as timeline_model;
+use self::model::{self as timeline_model, TimelineAssetDropTarget};
 use self::precision::PrecisionDrag;
 pub use self::precision::TimelinePrecisionEdit;
 
@@ -871,7 +871,7 @@ pub struct TimelineView {
     /// always dispatches the exact final position as `Settled`.
     pending_drag_seek_frame: Option<i64>,
     in_out_drag: Option<TimelineInOutDrag>,
-    asset_drop_hover: Option<TimelineAssetDropHover>,
+    media_drag: Option<TimelineMediaDrag>,
     track_drag: Option<TimelineTrackDrag>,
     clip_drag: Option<TimelineClipDrag>,
     trim_drag: Option<TimelineTrimDrag>,
@@ -891,6 +891,7 @@ pub struct TimelineView {
     on_track_move: Option<Box<TimelineTrackMoveAction>>,
     on_track_control: Option<Box<TimelineTrackControlAction>>,
     on_track_add: Option<Box<TimelineTrackAddAction>>,
+    create_title: Option<MenuItem>,
     on_edit_command: Option<Box<TimelineEditCommandAction>>,
     on_edit_command_available: Option<Box<TimelineEditCommandAvailability>>,
     on_edit_command_shortcut: Option<Box<TimelineEditCommandShortcut>>,
@@ -914,11 +915,11 @@ pub struct TimelineView {
     waveform_display: WaveformDisplay,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TimelineAssetDropHover {
-    asset_id: Option<AssetId>,
-    track_index: usize,
-    frame: i64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimelineMediaDrag {
+    // A supported drag can enter via the ruler or cross a track header.
+    // Keep tracking it until Drop or DragLeave, even without a valid target.
+    target: Option<TimelineAssetDropTarget>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1045,7 +1046,7 @@ impl TimelineView {
             last_drag_seek_frame: None,
             pending_drag_seek_frame: None,
             in_out_drag: None,
-            asset_drop_hover: None,
+            media_drag: None,
             track_drag: None,
             clip_drag: None,
             trim_drag: None,
@@ -1065,6 +1066,7 @@ impl TimelineView {
             on_track_move: None,
             on_track_control: None,
             on_track_add: None,
+            create_title: None,
             on_edit_command: None,
             on_edit_command_available: None,
             on_edit_command_shortcut: None,
@@ -1179,7 +1181,7 @@ impl TimelineView {
             self.last_drag_seek_frame = None;
             self.pending_drag_seek_frame = None;
             self.in_out_drag = None;
-            self.asset_drop_hover = None;
+            self.media_drag = None;
             self.track_drag = None;
             self.clip_drag = None;
             self.trim_drag = None;
@@ -1296,6 +1298,17 @@ impl TimelineView {
         self.on_track_control = Some(Box::new(move |control, track_ref, track| {
             action(control, track_ref, track).into()
         }));
+        self
+    }
+
+    /// Offer title creation at the playhead from the timeline background menu.
+    pub fn with_title_creation(self, label: impl Into<String>, action: Action) -> Self {
+        self.with_title_creation_item(MenuItem::new(label, action))
+    }
+
+    /// Set the localized title menu item, including the user's current shortcut hint.
+    pub fn with_title_creation_item(mut self, item: MenuItem) -> Self {
+        self.create_title = Some(item);
         self
     }
 
@@ -1912,7 +1925,8 @@ impl TimelineView {
     }
 
     fn snap_threshold_frames(&self) -> i64 {
-        (TIMELINE_SNAP_THRESHOLD_PX / self.pixels_per_frame).ceil().max(1.0) as i64
+        // At high zoom even the adjacent frame can fall outside the magnet.
+        (TIMELINE_SNAP_THRESHOLD_PX / self.pixels_per_frame).floor() as i64
     }
 
     fn snap_targets(
@@ -3003,8 +3017,8 @@ impl TimelineView {
         ctx.request_repaint();
     }
 
-    fn asset_drop_target_at(&self, position: Point) -> Option<(usize, i64)> {
-        let target = timeline_model::asset_drop_target_at(
+    fn asset_drop_target_at(&self, position: Point) -> Option<TimelineAssetDropTarget> {
+        let mut target = timeline_model::asset_drop_target_at(
             self.body_rect,
             self.track_height,
             self.scroll_y,
@@ -3013,26 +3027,22 @@ impl TimelineView {
             self.scroll_x,
             position,
         )?;
-        Some((target.track_index, target.frame))
+        if let Some(snap) = self.snap_frame(target.frame, None, true) {
+            target.frame = snap.frame;
+        }
+        Some(target)
     }
 
-    fn hover_asset_drop(
-        &mut self,
-        asset_id: Option<AssetId>,
-        position: Point,
-        ctx: &mut EventContext,
-    ) {
-        let next = self
-            .asset_drop_target_at(position)
-            .map(|(track_index, frame)| TimelineAssetDropHover { asset_id, track_index, frame });
-        if self
-            .asset_drop_hover
-            .map(|hover| (hover.asset_id, hover.track_index, hover.frame))
-            != next.map(|hover| (hover.asset_id, hover.track_index, hover.frame))
-        {
-            self.asset_drop_hover = next;
+    fn hovered_drop_target(&self) -> Option<TimelineAssetDropTarget> {
+        self.media_drag.and_then(|drag| drag.target)
+    }
+
+    fn hover_asset_drop(&mut self, position: Point, ctx: &mut EventContext) {
+        let target = self.asset_drop_target_at(position);
+        if self.hovered_drop_target() != target {
             ctx.request_repaint();
         }
+        self.media_drag = Some(TimelineMediaDrag { target });
     }
 
     fn finish_file_drop(
@@ -3041,8 +3051,9 @@ impl TimelineView {
         position: Point,
         ctx: &mut EventContext,
     ) -> EventResult {
-        self.asset_drop_hover = None;
-        if let Some((track_index, frame)) = self.asset_drop_target_at(position)
+        self.media_drag = None;
+        if let Some(TimelineAssetDropTarget { track_index, frame }) =
+            self.asset_drop_target_at(position)
             && let Some(track) = self.tracks.get(track_index)
             && let Some(factory) = &self.on_file_drop
             && let Some(action) = factory(
@@ -3066,8 +3077,10 @@ impl TimelineView {
         position: Point,
         ctx: &mut EventContext,
     ) -> EventResult {
-        self.asset_drop_hover = None;
-        let Some((track_index, frame)) = self.asset_drop_target_at(position) else {
+        self.media_drag = None;
+        let Some(TimelineAssetDropTarget { track_index, frame }) =
+            self.asset_drop_target_at(position)
+        else {
             ctx.request_repaint();
             return EventResult::Handled;
         };
@@ -3351,6 +3364,9 @@ impl TimelineView {
 
     fn timeline_context_menu_items(&self) -> Vec<MenuItem> {
         let mut items = Vec::new();
+        if let Some(title) = &self.create_title {
+            items.push(title.clone());
+        }
 
         // Only include "新建" submenu when track-add callback is registered.
         if self.on_track_add.is_some() {
@@ -3552,7 +3568,8 @@ impl TimelineView {
     }
 
     fn zoom_at(&mut self, anchor_x: f32, factor: f32) -> bool {
-        let frame_at_anchor = self.x_to_frame(anchor_x) as f32;
+        // Preserve the fractional frame under the fingers across many small pinch steps.
+        let frame_at_anchor = (anchor_x - self.body_rect.x + self.scroll_x) / self.pixels_per_frame;
         let old = self.pixels_per_frame;
         self.pixels_per_frame = (self.pixels_per_frame * factor)
             .clamp(TIMELINE_MIN_PIXELS_PER_FRAME, TIMELINE_MAX_PIXELS_PER_FRAME);
@@ -3692,26 +3709,8 @@ impl TimelineView {
                 let colors = &ctx.theme.colors;
                 let enabled = self.toolbar_button_enabled(button);
                 let hovered = self.hovered_toolbar_button == Some(button);
-                let mut bg = if hovered && enabled {
-                    colors.surface_2
-                } else {
-                    Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
-                };
-                bg.a = if enabled {
-                    if hovered {
-                        0.72
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
+                let (bg, icon) = crate::paint::tool_colors(colors, enabled, hovered, false);
                 ctx.encoder.draw_rect(rect, bg, ctx.theme.spacing.radius_sm);
-
-                let mut icon = colors.muted_foreground;
-                if !enabled {
-                    icon = color_with_alpha(icon, 0.44);
-                }
                 if let Some(slot) = Self::toolbar_icon_slot(button)
                     && let Some(vector_icon) = self.toolbar_icon(slot)
                 {
@@ -3790,33 +3789,8 @@ impl TimelineView {
         let active = enabled && self.snapping_enabled;
         let hovered =
             enabled && self.hovered_toolbar_button == Some(TimelineToolbarButton::Snapping);
-        let mut bg = if active {
-            color_with_alpha(colors.foreground, 0.085)
-        } else if hovered {
-            colors.surface_2
-        } else {
-            Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
-        };
-        bg.a = if enabled {
-            if active {
-                0.18
-            } else if hovered {
-                0.72
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
+        let (bg, icon) = crate::paint::tool_colors(colors, enabled, hovered, active);
         ctx.encoder.draw_rect(rect, bg, ctx.theme.spacing.radius_sm);
-
-        let icon = if !enabled {
-            color_with_alpha(colors.muted_foreground, 0.44)
-        } else if active {
-            colors.foreground
-        } else {
-            colors.muted_foreground
-        };
         if let Some(vector_icon) = self.toolbar_icon(TimelineToolbarIconSlot::Snapping) {
             self.paint_toolbar_vector_icon(ctx, rect, vector_icon, icon);
         } else {
@@ -3895,33 +3869,8 @@ impl TimelineView {
         let active = enabled && self.active_tool == tool;
         let hovered =
             enabled && self.hovered_toolbar_button == Some(TimelineToolbarButton::Tool(tool));
-        let mut bg = if active {
-            color_with_alpha(colors.foreground, 0.085)
-        } else if hovered {
-            colors.surface_2
-        } else {
-            Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
-        };
-        bg.a = if enabled {
-            if active {
-                0.18
-            } else if hovered {
-                0.72
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
+        let (bg, icon) = crate::paint::tool_colors(colors, enabled, hovered, active);
         ctx.encoder.draw_rect(rect, bg, ctx.theme.spacing.radius_sm);
-
-        let icon = if !enabled {
-            color_with_alpha(colors.muted_foreground, 0.44)
-        } else if active {
-            colors.foreground
-        } else {
-            colors.muted_foreground
-        };
         if let Some(slot) = Self::toolbar_icon_slot(TimelineToolbarButton::Tool(tool))
             && let Some(vector_icon) = self.toolbar_icon(slot)
         {
@@ -3980,7 +3929,7 @@ impl TimelineView {
             let track_ref = TimelineTrackRef { track_index };
             let track_selected = track.selected || self.selected_track == Some(track_ref);
             let drop_target =
-                self.asset_drop_hover.is_some_and(|hover| hover.track_index == track_index);
+                self.hovered_drop_target().is_some_and(|hover| hover.track_index == track_index);
             ctx.encoder.draw_rect(
                 header,
                 if track_selected {
@@ -4206,7 +4155,7 @@ impl TimelineView {
     }
 
     fn paint_asset_drop_indicator(&self, ctx: &mut PaintContext) {
-        let Some(hover) = self.asset_drop_hover else {
+        let Some(hover) = self.hovered_drop_target() else {
             return;
         };
         if self.tracks.get(hover.track_index).is_none() {
@@ -4456,22 +4405,10 @@ impl TimelineView {
             TimelineTrackKind::Video => colors.media_video,
             TimelineTrackKind::Audio => colors.media_audio,
         };
-        let mut fill = base;
-        fill.a = match track.kind {
-            TimelineTrackKind::Video => {
-                if selected {
-                    0.36
-                } else {
-                    0.25
-                }
-            }
-            TimelineTrackKind::Audio => {
-                if selected {
-                    0.32
-                } else {
-                    0.22
-                }
-            }
+        let fill = if selected {
+            colors.card.lerp(base, 0.32)
+        } else {
+            colors.card.lerp(base, 0.12)
         };
         ctx.encoder.draw_rect(rect, fill, ctx.theme.spacing.radius_sm);
         let text_y = centered_text_origin_y(rect, ctx.theme.typography.metadata.line_height);
@@ -5044,21 +4981,31 @@ impl TimelineView {
             self.scrollbar_drag.is_some_and(|drag| drag.axis == axis && drag.kind == kind);
         let center = rect.center();
         let metrics = TimelineMetrics::from_theme(ctx.theme);
-        let visual = Rect::new(
-            center.x - metrics.scrollbar_handle_visual_size * 0.5,
-            center.y - metrics.scrollbar_handle_visual_size * 0.5,
-            metrics.scrollbar_handle_visual_size,
-            metrics.scrollbar_handle_visual_size,
-        );
-        ctx.encoder.draw_rect(
-            visual.inset(-1.0, -1.0),
-            ctx.theme.colors.timeline_navigator_handle_border,
-            (metrics.scrollbar_handle_visual_size + 2.0) * 0.5,
-        );
+        // The hit zone stays full size. Reveal the larger grips on intent.
+        let size = metrics.scrollbar_handle_visual_size;
+        let thickness = if hovered || dragging {
+            size
+        } else {
+            metrics.scrollbar_body_visual_thickness
+        };
+        let (w, h) = match axis {
+            TimelineScrollbarAxis::Horizontal => (thickness, size),
+            TimelineScrollbarAxis::Vertical => (size, thickness),
+        };
+        let visual = Rect::new(center.x - w * 0.5, center.y - h * 0.5, w, h);
+        let radius = thickness * 0.5;
+        if hovered || dragging {
+            let edge = ctx.theme.spacing.border_standard;
+            ctx.encoder.draw_rect(
+                visual.inset(-edge, -edge),
+                ctx.theme.colors.timeline_navigator_handle_border,
+                radius + edge,
+            );
+        }
         ctx.encoder.draw_rect(
             visual,
             navigator_handle_color(&ctx.theme.colors, hovered, dragging),
-            metrics.scrollbar_handle_visual_size * 0.5,
+            radius,
         );
     }
 }
@@ -5109,7 +5056,7 @@ impl Widget for TimelineView {
             self.last_drag_seek_frame = None;
             self.pending_drag_seek_frame = None;
             self.in_out_drag = None;
-            self.asset_drop_hover = None;
+            self.media_drag = None;
             self.track_drag = None;
             self.clip_drag = None;
             self.trim_drag = None;
@@ -5132,24 +5079,22 @@ impl Widget for TimelineView {
         }
 
         match event {
-            UiEvent::DragEnter { payload: DragPayload::Asset(asset_id), position } => {
-                self.hover_asset_drop(Some(*asset_id), *position, ctx);
+            UiEvent::DragEnter { payload: DragPayload::Asset(_), position } => {
+                self.hover_asset_drop(*position, ctx);
                 return EventResult::Handled;
             }
             UiEvent::DragEnter { payload: DragPayload::File(paths), position }
                 if paths.len() == 1 =>
             {
-                self.hover_asset_drop(None, *position, ctx);
+                self.hover_asset_drop(*position, ctx);
                 return EventResult::Handled;
             }
-            UiEvent::DragOver { position } if self.asset_drop_hover.is_some() => {
-                if let Some(hover) = self.asset_drop_hover {
-                    self.hover_asset_drop(hover.asset_id, *position, ctx);
-                }
+            UiEvent::DragOver { position } if self.media_drag.is_some() => {
+                self.hover_asset_drop(*position, ctx);
                 return EventResult::Handled;
             }
-            UiEvent::DragLeave if self.asset_drop_hover.is_some() => {
-                self.asset_drop_hover = None;
+            UiEvent::DragLeave if self.media_drag.is_some() => {
+                self.media_drag = None;
                 ctx.request_repaint();
                 return EventResult::Handled;
             }
@@ -5610,7 +5555,7 @@ impl Widget for TimelineView {
                 self.last_drag_seek_frame = None;
                 self.pending_drag_seek_frame = None;
                 self.in_out_drag = None;
-                self.asset_drop_hover = None;
+                self.media_drag = None;
                 self.track_drag = None;
                 self.clip_drag = None;
                 self.trim_drag = None;
@@ -5656,7 +5601,7 @@ impl Widget for TimelineView {
                     return EventResult::Ignored;
                 }
                 let changed = if modifiers.ctrl || modifiers.meta {
-                    let factor = if *delta < 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    let factor = (-*delta / 100.0).clamp(-1.0, 1.0).exp();
                     self.zoom_at(position.x, factor)
                 } else if modifiers.shift {
                     self.set_scroll_x(self.scroll_x + *delta)
@@ -5727,6 +5672,10 @@ impl Widget for TimelineView {
 
     fn overlay_hit_test(&self, point: Point) -> bool {
         self.context_menu.as_ref().is_some_and(|menu| menu.overlay_hit_test(point))
+    }
+
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::Canvas
     }
 
     fn hit_test(&self, point: Point) -> bool {
@@ -6259,6 +6208,103 @@ mod tests {
     }
 
     #[test]
+    fn media_drop_keeps_frame_precision_when_zoomed_in() {
+        let mut view = timeline().with_pixels_per_frame(20.0);
+        view.layout(Rect::new(0.0, 0.0, 620.0, 180.0));
+        let position = Point::new(view.frame_to_x(1), view.body_rect.y + 10.0);
+        assert_eq!(
+            view.asset_drop_target_at(position),
+            Some(TimelineAssetDropTarget { track_index: 0, frame: 1 })
+        );
+        assert!(view.snap_frame(1, None, true).is_none());
+    }
+
+    #[test]
+    fn media_drop_preview_and_commit_snap_at_the_first_frame_and_edits() {
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let assets = Rc::clone(&drops);
+        let files = Rc::clone(&drops);
+        let mut view = timeline()
+            .with_pixels_per_frame(4.0)
+            .on_asset_drop(move |drop, _| {
+                assets.borrow_mut().push(drop.frame);
+                Action::Paste
+            })
+            .on_file_drop(move |drop, _| {
+                files.borrow_mut().push(drop.frame);
+                Action::Paste
+            });
+        view.layout(Rect::new(0.0, 0.0, 620.0, 180.0));
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let mut ctx = dispatching_ctx(
+            &mut focus,
+            &mut shortcut,
+            &mut tooltip,
+            &mut requests,
+            &|_| {},
+        );
+        let asset = DragPayload::Asset(AssetId::new());
+        let file = DragPayload::File(vec![PathBuf::from("clip.mov")]);
+        for (payload, frame, snapping, expected) in [
+            (asset.clone(), 1, true, 0),
+            (file.clone(), 25, true, 24),
+            (asset.clone(), 11, true, 12),
+            (file, 1, false, 1),
+            (asset, 4, true, 4),
+        ] {
+            view.snapping_enabled = snapping;
+            let position = Point::new(view.frame_to_x(frame), view.body_rect.y + 10.0);
+            view.event(
+                &UiEvent::DragEnter { payload: payload.clone(), position },
+                &mut ctx,
+            );
+            assert_eq!(
+                view.hovered_drop_target().map(|hover| hover.frame),
+                Some(expected)
+            );
+            view.event(&UiEvent::Drop { payload, position }, &mut ctx);
+            assert_eq!(drops.borrow_mut().pop(), Some(expected));
+            assert!(view.media_drag.is_none());
+        }
+    }
+
+    #[test]
+    fn media_drop_reaches_track_after_entering_over_the_ruler() {
+        let mut view = timeline().with_pixels_per_frame(4.0);
+        view.layout(Rect::new(0.0, 0.0, 620.0, 180.0));
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let mut ctx = dispatching_ctx(
+            &mut focus,
+            &mut shortcut,
+            &mut tooltip,
+            &mut requests,
+            &|_| {},
+        );
+        let x = view.frame_to_x(5);
+        let ruler = Point::new(x, view.body_rect.y - 5.0);
+        let body = Point::new(x, view.body_rect.y + 10.0);
+        let payload = DragPayload::Asset(AssetId::new());
+        view.event(&UiEvent::DragEnter { payload, position: ruler }, &mut ctx);
+        assert_eq!(
+            view.event(&UiEvent::DragOver { position: body }, &mut ctx),
+            EventResult::Handled
+        );
+        assert_eq!(view.hovered_drop_target().map(|hover| hover.frame), Some(5));
+        view.event(&UiEvent::DragOver { position: ruler }, &mut ctx);
+        assert!(view.hovered_drop_target().is_none());
+        view.event(&UiEvent::DragOver { position: body }, &mut ctx);
+        assert_eq!(view.hovered_drop_target().map(|hover| hover.frame), Some(5));
+        view.event(&UiEvent::DragLeave, &mut ctx);
+        assert!(view.media_drag.is_none());
+    }
+
+    #[test]
     fn dropping_asset_on_track_dispatches_drop_proposal() {
         let actions = RefCell::new(Vec::new());
         let drops = Rc::new(RefCell::new(Vec::new()));
@@ -6302,7 +6348,7 @@ mod tests {
             ),
             EventResult::Handled
         );
-        assert!(view.asset_drop_hover.is_some());
+        assert!(view.hovered_drop_target().is_some());
         assert_eq!(
             view.event(
                 &UiEvent::Drop {
@@ -6323,7 +6369,7 @@ mod tests {
                 frame: 10,
             }]
         );
-        assert!(view.asset_drop_hover.is_none());
+        assert!(view.media_drag.is_none());
     }
 
     #[test]
@@ -6399,12 +6445,12 @@ mod tests {
             ),
             EventResult::Handled
         );
-        assert!(view.asset_drop_hover.is_some());
+        assert!(view.hovered_drop_target().is_some());
         assert_eq!(
             view.event(&UiEvent::DragLeave, &mut ctx),
             EventResult::Handled
         );
-        assert!(view.asset_drop_hover.is_none());
+        assert!(view.media_drag.is_none());
         assert!(actions.borrow().is_empty());
 
         assert_eq!(
@@ -7989,6 +8035,22 @@ mod tests {
     }
 
     #[test]
+    fn fractional_pinch_keeps_the_same_frame_under_the_pointer() {
+        let mut view = TimelineView::new(vec![TimelineTrack::video(
+            "V1",
+            vec![TimelineClip::new("Clip", 0, 1800)],
+        )]);
+        view.layout(Rect::new(0.0, 0.0, 640.0, 240.0));
+        let anchor = view.body_rect.x + 112.75;
+        let frame = (anchor - view.body_rect.x) / view.pixels_per_frame;
+        for _ in 0..60 {
+            assert!(view.zoom_at(anchor, 1.006));
+        }
+        let after = (anchor - view.body_rect.x + view.scroll_x()) / view.pixels_per_frame;
+        assert!((after - frame).abs() < 0.001);
+    }
+
+    #[test]
     fn ctrl_wheel_at_zoom_limit_is_ignored_for_parent_bubbling() {
         let mut view = TimelineView::new(vec![TimelineTrack::video(
             "V1",
@@ -8608,6 +8670,15 @@ mod tests {
                 TimelineToolbarButton::Edit(TimelineEditCommand::Redo),
             ]
         );
+        let with_title = timeline().with_title_creation("Insert Title", Action::Copy);
+        assert_eq!(
+            with_title.timeline_context_menu_items()[0].action(),
+            Some(&Action::Copy)
+        );
+        assert!(!with_title
+            .clip_context_menu_items()
+            .iter()
+            .any(|item| item.label == "Insert Title"));
         let timeline_menu_items = view.timeline_context_menu_items();
         let submenu_labels: Vec<&str> = timeline_menu_items
             .iter()

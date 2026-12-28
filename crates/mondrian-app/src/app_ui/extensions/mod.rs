@@ -429,31 +429,12 @@ pub(super) fn macro_recording_item() -> MenuItem {
         .with_message_id("extension-macro-record")
 }
 
-pub(super) fn manager_item() -> MenuItem {
-    MenuItem::new(
-        "Manage Extensions",
-        Action::Custom {
-            namespace: NAMESPACE.into(),
-            name: "manager".into(),
-            payload: serde_json::Value::Null,
-        },
-    )
-    .with_message_id("extension-manager")
-}
-
-pub(super) fn reload_item() -> Option<MenuItem> {
-    current()?;
-    Some(
-        MenuItem::new(
-            "Reload Extensions",
-            Action::Custom {
-                namespace: NAMESPACE.into(),
-                name: "reload".into(),
-                payload: serde_json::Value::Null,
-            },
-        )
-        .with_message_id("menu-reload-extensions"),
-    )
+pub(super) fn manager_action() -> Action {
+    Action::Custom {
+        namespace: NAMESPACE.into(),
+        name: "manager".into(),
+        payload: serde_json::Value::Null,
+    }
 }
 
 pub(super) enum Request {

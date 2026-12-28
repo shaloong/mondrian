@@ -22,6 +22,7 @@ pub struct Checkbox {
     id: WidgetId,
     inspection_identity: crate::control_inspection::ControlInspectionIdentity,
     label: String,
+    label_visible: bool,
     checked: bool,
     bounds: Rect,
     enabled: bool,
@@ -81,6 +82,7 @@ impl Checkbox {
             id: WidgetId::new(),
             inspection_identity: crate::control_inspection::ControlInspectionIdentity::default(),
             label: label.into(),
+            label_visible: true,
             checked,
             bounds: Rect::ZERO,
             enabled: true,
@@ -125,6 +127,12 @@ impl Checkbox {
             self.hovered = false;
             self.pressed = false;
         }
+    }
+
+    /// Keep the label for accessibility when the row already shows its name.
+    pub fn without_visible_label(mut self) -> Self {
+        self.label_visible = false;
+        self
     }
 
     pub fn set_label(&mut self, label: impl Into<String>) {
@@ -180,8 +188,12 @@ impl Widget for Checkbox {
 
     fn measure(&self, constraint: LayoutConstraint) -> Size {
         let visual = self.visual.get();
-        let (label_width, _) = measure_single_line(&self.label, visual.label_font_size);
-        let preferred = Size::new(visual.label_x() + label_width, visual.control_height);
+        let width = if self.label_visible {
+            visual.label_x() + measure_single_line(&self.label, visual.label_font_size).0
+        } else {
+            visual.box_size + 2.0 * visual.box_left_inset
+        };
+        let preferred = Size::new(width, visual.control_height);
         constraint.constrain(preferred)
     }
 
@@ -302,7 +314,7 @@ impl Widget for Checkbox {
         }
 
         // Label text
-        if !self.label.is_empty() {
+        if self.label_visible && !self.label.is_empty() {
             let text_clip = Rect::new(
                 self.bounds.x + visual.label_x(),
                 self.bounds.y,

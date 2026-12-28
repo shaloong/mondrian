@@ -598,6 +598,37 @@ fn role_change_relayouts_same_sized_surface_with_distinct_diagnostics() {
 }
 
 #[test]
+fn initial_window_bounds_fit_small_scaled_displays_and_preserve_user_size() {
+    let screen = winit::dpi::PhysicalSize::new(1920_u32, 1200_u32);
+    let available = screen.to_logical(1.5);
+    let mut placement = WorkspaceWindowPlacement::default();
+    let fit = |role, last, area| fitted_window_attributes(role, last, Some(area));
+    let workspace = fit(AppUiWindowRole::Workspace, placement, available);
+    assert!(workspace.maximized);
+    assert_eq!(
+        workspace.inner_size,
+        Some(logical_size(1152.0, 720.0).into())
+    );
+
+    let resized = logical_size(1080.0, 620.0);
+    placement.record(resized, false, false);
+    let reopened = fit(AppUiWindowRole::Workspace, placement, available);
+    assert!(!reopened.maximized);
+    assert_eq!(reopened.inner_size, Some(resized.into()));
+
+    let small = logical_size(960.0, 540.0);
+    let compact = fit(AppUiWindowRole::Workspace, placement, small);
+    assert_eq!(compact.min_inner_size, Some(small.into()));
+    assert_eq!(compact.inner_size, Some(small.into()));
+    let tiny = logical_size(700.0, 412.0);
+    let startup = fit(AppUiWindowRole::Startup, placement, tiny);
+    assert_eq!(startup.min_inner_size, Some(tiny.into()));
+    assert_eq!(startup.inner_size, startup.min_inner_size);
+    assert_eq!(startup.max_inner_size, startup.min_inner_size);
+    assert!(!startup.maximized);
+}
+
+#[test]
 fn workspace_placement_respects_scaled_work_area_and_restore_size() {
     let placement = WorkspaceWindowPlacement::default();
     for (width, height) in [(1366.0, 728.0), (1280.0, 680.0), (960.0, 500.0)] {

@@ -54,6 +54,15 @@ enum PersistenceCompletionDisposition {
     IgnoredStaleSession,
 }
 
+/// Latest actionable failure, kept apart from transient status hints and toasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SaveRecovery {
+    session: AuthoringSessionId,
+    pub(crate) autosave: bool,
+    pub(crate) category: ProjectPersistenceFailureCategory,
+    pub(crate) choose_path: bool,
+}
+
 /// Unforgeable receipt for one exact machine-plan Project installation.
 ///
 /// Downstream endurance fixture admission must revalidate this receipt against
@@ -1130,6 +1139,11 @@ impl AppState {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_fail_next_save(&mut self, kind: std::io::ErrorKind) {
+        self.project_persistence.fail_next_worker_io_for_test(kind);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_poison_project_persistence_admission(&mut self) {
         let session_id = self
             .authoring
@@ -1494,6 +1508,47 @@ impl AppState {
         }
     }
 
+    pub(crate) fn save_recovery(&self) -> Option<SaveRecovery> {
+        self.save_recovery
+            .filter(|issue| self.authoring_session_id() == Some(issue.session))
+    }
+
+    pub(crate) fn save_retry_available(&self) -> bool {
+        self.save_recovery().is_some_and(|issue| !issue.choose_path)
+            && !self.project_lifecycle_blocks_actions()
+            && self.project_persistence.pending_requests() == 0
+            && self.autosave_in_flight_request.is_none()
+    }
+
+    pub(super) fn note_save_failure(
+        &mut self,
+        autosave: bool,
+        choose_path: bool,
+        category: ProjectPersistenceFailureCategory,
+    ) {
+        if autosave && self.save_recovery().is_some_and(|issue| !issue.autosave) {
+            return;
+        }
+        self.save_recovery = self.authoring_session_id().map(|session| SaveRecovery {
+            session,
+            autosave,
+            category,
+            choose_path,
+        });
+    }
+
+    pub(super) fn retry_autosave(&mut self) -> mondrian_core::Result<()> {
+        if !self.save_retry_available() || !self.save_recovery().is_some_and(|issue| issue.autosave)
+        {
+            return Err(mondrian_core::MondrianError::ActionNotExecuted {
+                action: "retry_autosave".to_owned(),
+                reason: "没有需要重试的自动保存".to_owned(),
+            });
+        }
+        self.submit_autosave(10, 7).map_err(mondrian_core::MondrianError::Other)?;
+        Ok(())
+    }
+
     /// Enqueue a manual save and return without waiting for filesystem I/O.
     pub fn request_project_save(&mut self) -> anyhow::Result<ProjectPersistenceRequestId> {
         self.submit_project_save(None)
@@ -1733,6 +1788,47 @@ impl AppState {
         &mut self,
         completion: ProjectPersistenceCompletion,
     ) -> Result<PersistenceCompletionDisposition, String> {
+        let autosave = matches!(
+            &completion.purpose,
+            ProjectPersistencePurpose::Autosave { .. }
+        );
+        let category = completion
+            .failure
+            .as_ref()
+            .map(|failure| failure.category)
+            .unwrap_or(ProjectPersistenceFailureCategory::Internal);
+        let result = self.apply_persistence_result(completion);
+        match &result {
+            Err(_) => self.note_save_failure(
+                autosave,
+                !autosave && category == ProjectPersistenceFailureCategory::TargetConflict,
+                category,
+            ),
+            Ok(
+                PersistenceCompletionDisposition::Applied
+                | PersistenceCompletionDisposition::AppliedWithRecoveryWarning { .. }
+                | PersistenceCompletionDisposition::SatisfiedByNewerPublication,
+            ) if !autosave || self.save_recovery().is_some_and(|issue| issue.autosave) => {
+                if autosave
+                    && self.save_recovery().is_some()
+                    && self.status_hint().is_some_and(|(message, _)| {
+                        message.id == "status-autosave-failed"
+                            || message.id == "status-autosave-start-failed"
+                    })
+                {
+                    self.set_status_hint(AppMessage::new("save-recovery-restored"), false);
+                }
+                self.save_recovery = None;
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn apply_persistence_result(
+        &mut self,
+        completion: ProjectPersistenceCompletion,
+    ) -> Result<PersistenceCompletionDisposition, String> {
         if self.autosave_in_flight_request == Some(completion.request_id) {
             self.autosave_in_flight_request = None;
         }
@@ -1911,6 +2007,13 @@ impl AppState {
         match self.submit_autosave(10, 7) {
             Ok(_) => true,
             Err(error) => {
+                // An admission failure must not retry on every event-loop tick.
+                self.autosave_last_requested_at = Instant::now();
+                self.note_save_failure(
+                    true,
+                    false,
+                    ProjectPersistenceFailureCategory::RequestRejected,
+                );
                 self.set_status_hint(
                     AppMessage::new("status-autosave-start-failed")
                         .with_text("error", error.to_string()),
@@ -2295,34 +2398,48 @@ impl AppState {
         &mut self,
         color_environment: mondrian_core::ProjectColorEnvironment,
     ) -> mondrian_core::Result<()> {
-        color_environment.engine().ensure_loaded().map_err(|reason| {
-            mondrian_core::MondrianError::WorkflowStepFailed {
-                step_id: "update_project_color_environment".to_owned(),
-                reason,
-            }
-        })?;
+        self.update_project_settings(
+            Some(color_environment),
+            self.project_settings().proxy_enabled,
+        )
+    }
+
+    pub(super) fn update_project_settings(
+        &mut self,
+        color_environment: Option<mondrian_core::ProjectColorEnvironment>,
+        proxy_enabled: bool,
+    ) -> mondrian_core::Result<()> {
         let Some(session) = self.authoring.as_mut() else {
             return Err(mondrian_core::MondrianError::WorkflowStepFailed {
                 step_id: "update_project_color_environment".to_owned(),
                 reason: "当前没有打开的项目".to_owned(),
             });
         };
-        if session.document().color_environment == color_environment {
+        let document = session.document();
+        let color_change = color_environment.filter(|next| *next != document.color_environment);
+        if color_change.is_none() && document.settings.proxy_enabled == proxy_enabled {
             return Ok(());
         }
-        session
-            .document()
-            .new_sequence_defaults
-            .validate_with_color_environment(&color_environment)?;
-        for sequence in &session.document().sequences.sequences {
-            sequence.settings.validate_with_color_environment(&color_environment)?;
+        if let Some(environment) = &color_change {
+            environment.engine().ensure_loaded().map_err(|reason| {
+                mondrian_core::MondrianError::WorkflowStepFailed {
+                    step_id: "update_project_color_environment".to_owned(),
+                    reason,
+                }
+            })?;
+            document.new_sequence_defaults.validate_with_color_environment(environment)?;
+            for sequence in &document.sequences.sequences {
+                sequence.settings.validate_with_color_environment(environment)?;
+            }
         }
-
-        let before = session.document().clone();
+        let before = document.clone();
         let mut after = before.clone();
-        after.color_environment = color_environment;
+        if let Some(environment) = color_change {
+            after.color_environment = environment;
+        }
+        after.settings.proxy_enabled = proxy_enabled;
         self.stop()?;
-        self.commit_project_snapshot_command("修改项目色彩引擎", before, after)?;
+        self.commit_project_snapshot_command("修改项目设置", before, after)?;
         self.settle_preview_access_source();
         Ok(())
     }
@@ -3901,7 +4018,10 @@ mod persistence_lifecycle_tests {
         }));
 
         fs::remove_file(runtime_root.join("autosave")).expect("remove blocker");
-        state.submit_autosave(2, 7).expect("retry autosave");
+        assert!(state.save_recovery().is_some_and(|issue| issue.autosave));
+        state
+            .dispatch_action(crate::app::ui_actions::project_retry_autosave_action())
+            .expect("retry autosave");
         let deadline = Instant::now() + Duration::from_secs(10);
         while state.autosave_in_flight_request.is_some() {
             state.poll_project_persistence();
@@ -3909,6 +4029,11 @@ mod persistence_lifecycle_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(state.authoring.as_ref().expect("session").is_current_autosaved());
+        assert!(state.save_recovery().is_none());
+        assert!(
+            state.has_unsaved_project_changes(),
+            "retrying autosave must leave manual edits dirty"
+        );
         state.close_project().expect("close project");
         let _ = fs::remove_dir_all(root);
     }
@@ -4004,6 +4129,15 @@ mod persistence_lifecycle_tests {
             manifest_before,
             "failed manual save must not rewrite or retire Recovery Authority"
         );
+        assert_eq!(
+            state.save_recovery().unwrap().category,
+            ProjectPersistenceFailureCategory::StorageExhausted
+        );
+        assert!(state.save_retry_available());
+        let request = state.request_project_save().expect("retry on same target");
+        state.wait_for_persistence_request(request).expect("retry");
+        assert!(state.save_recovery().is_none());
+        assert!(!state.has_unsaved_project_changes());
         state.close_project().expect("close project");
         let _ = fs::remove_dir_all(root);
     }

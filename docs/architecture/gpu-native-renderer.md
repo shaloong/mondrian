@@ -271,6 +271,16 @@ fails before allocating that node. Export freezes the grant per attempt and
 reports its active high-water bytes/textures; it may not reduce precision or
 fall back after GPU execution has begun.
 
+At the start of each Export device generation, the adapter captures the
+renderer's device-local capacity when available. Before requesting native
+decode, it budgets two working textures each for source and canvas against
+one eighth of that capacity. Larger requests with a supported compact YUV
+representation use the original planes from software decode. This leaves
+room for decoder reference surfaces retained across cuts, color processing
+and readback. Unknown capacity keeps normal route selection. This preference
+changes neither the frozen texture grants nor frame size, bit depth or color.
+The job records actual compact and native source counts independently.
+
 Native decoded Export sources use `NativeVideoImportRuntime`, the same concrete
 platform importer used by Viewer. The frozen source contract selects the GPU
 input intent through `SourceColorModule`; `GpuColorExecutionSession` adopts its
@@ -548,6 +558,14 @@ handle alone can never imply zero-copy. D3D11VA remains a media
 hardware-decode CPU-transfer
 fallback; the renderer does not advertise the rejected D3D11-to-D3D12
 cross-API sharing experiment.
+
+For D3D12VA HEVC, each interactive or exact-seek codec decodes with one
+FFmpeg thread. Superseding a seek while demux was active reproducibly
+removed the renderer device on an RTX 3050 Laptop during Main10 recovery.
+The worker pool, hardware surface import and continuous playback pipeline
+keep their normal concurrency. Verify both cancellation recovery and
+continuous playback with the original Main10 gates.
+
 A renderer-qualified Windows device root retains the physical DXGI vendor and
 device identity. A narrowly qualified driver/stream incompatibility may require
 a software codec open to read SPS-derived coded geometry before attaching a

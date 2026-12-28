@@ -303,6 +303,13 @@ impl AppState {
         Ok(duplicated_id)
     }
 
+    /// A Project needs one Sequence and all nested references must stay resolvable.
+    pub fn can_delete_sequence(&self, sequence_id: SequenceId) -> bool {
+        self.sequences().len() > 1
+            && self.sequence_by_id(sequence_id).is_some()
+            && !sequence_is_nested_reference(self.sequences(), sequence_id)
+    }
+
     pub fn delete_sequence(&mut self, sequence_id: SequenceId) -> mondrian_core::Result<()> {
         let before = self
             .authoring
@@ -396,6 +403,18 @@ impl AppState {
             return Err(mondrian_core::MondrianError::WorkflowStepFailed {
                 step_id: "update_sequence_identity_and_settings".to_string(),
                 reason: "序列名称不能为空".to_string(),
+            });
+        }
+        if let Some(current) = self.sequence_by_id(sequence_id)
+            && current.settings == settings
+        {
+            if current.name == name {
+                return Ok(());
+            }
+            let name = name.to_owned();
+            return self.commit_sequence_edit(sequence_id, "重命名序列", move |sequence| {
+                sequence.name = name;
+                Ok(())
             });
         }
         settings.validate_with_color_environment(self.project_color_environment())?;

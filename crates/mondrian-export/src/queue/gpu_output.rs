@@ -126,6 +126,7 @@ impl ExportGpuExecutionRuntime {
     pub(super) fn native_import_support(
         &mut self,
         decode_context: &mut PreviewDecodeSessionContext,
+        request: &ExportVideoLayerDecodeRequest<'_>,
     ) -> Result<Option<mondrian_renderer::GpuNativeDecodedFrameImportSupport>, String> {
         #[cfg(test)]
         if !ENABLE_GPU_VISUAL_EXECUTION.with(|cell| cell.get()) {
@@ -137,6 +138,14 @@ impl ExportGpuExecutionRuntime {
         let ExportGpuExecutionRuntimeState::Ready { backend, .. } = &mut self.state else {
             return Ok(None);
         };
+        if !export_native_decode_fits(
+            backend.device_local_bytes,
+            request.source_resolution,
+            request.decode_resolution,
+        ) && request.supports_compact_yuv()
+        {
+            return Ok(None);
+        }
         let native = backend.native_import.get_or_insert_with(|| {
             mondrian_renderer::NativeVideoImportRuntime::new_with_resource_pool(
                 &backend.context.adapter,
@@ -298,6 +307,7 @@ impl ExportGpuExecutionRuntime {
         boundary: &ProgramOutputBoundary,
         delivery_pixels: ExportDeliveryPixelContract,
         cancellation: &ExecutionCancellationToken,
+        canvas: &mut Vec<u8>,
     ) -> Result<ExportGpuOutputAttemptOutcome, ExportGpuOutputExecutionError> {
         #[cfg(test)]
         if FORCE_GPU_BOUNDARY_FAILURE.with(|cell| cell.get()) {
@@ -314,6 +324,7 @@ impl ExportGpuExecutionRuntime {
                     delivery_pixels,
                     self.active_output_grant,
                     cancellation,
+                    canvas,
                 );
                 if result.is_err() {
                     // Output-boundary recording owns a distinct frame table but
@@ -344,6 +355,7 @@ impl ExportGpuExecutionRuntime {
         boundary: &ProgramOutputBoundary,
         delivery_pixels: ExportDeliveryPixelContract,
         cancellation: &ExecutionCancellationToken,
+        canvas: &mut Vec<u8>,
     ) -> Result<ExportGpuOutputAttemptOutcome, ExportGpuOutputExecutionError> {
         self.ensure_ready().map_err(ExportGpuOutputExecutionError::from)?;
         let result = match &mut self.state {
@@ -355,6 +367,7 @@ impl ExportGpuExecutionRuntime {
                     delivery_pixels,
                     self.active_output_grant,
                     cancellation,
+                    canvas,
                 )
             }
             ExportGpuExecutionRuntimeState::Cold
@@ -519,6 +532,24 @@ pub(super) const fn export_gpu_error_requires_backend_backoff(
     matches!(error, ExportGpuOutputExecutionError::DeviceTimedOut)
 }
 
+// Native decoders retain reference surfaces between cuts, outside the
+// renderer's active texture grant. Reserve room for those pools and the
+// output/readback boundary by limiting two source and two composite working
+// textures to one eighth of local memory before requesting native import.
+// This is a route preference, never a change to delivery precision or size.
+pub(super) fn export_native_decode_fits(
+    device_local_bytes: Option<u64>,
+    source: Resolution,
+    canvas: Resolution,
+) -> bool {
+    let Some(capacity) = device_local_bytes else {
+        return true;
+    };
+    let pixels = |r: Resolution| u64::from(r.width) * u64::from(r.height);
+    let pair_bytes = 2 * u64::from(mondrian_renderer::product_gpu_working_bytes_per_pixel());
+    pixels(source).saturating_add(pixels(canvas)) <= capacity / 8 / pair_bytes
+}
+
 pub(super) fn build_export_gpu_output_runtime(
     resource_pool_options: GpuColorFrameWgpuResourcePoolOptions,
 ) -> Result<Box<ExportGpuOutputBackend>, String> {
@@ -536,6 +567,8 @@ pub(super) fn build_export_gpu_output_runtime(
     )
     .map_err(|err| format!("create heterogeneous GPU continuation runtime failed: {err}"))?;
     Ok(Box::new(ExportGpuOutputBackend {
+        device_local_bytes: mondrian_renderer::query_gpu_device_memory_capacity(&context.device)
+            .map(|capacity| capacity.device_local_bytes()),
         visual: None,
         native_import: None,
         context,
@@ -670,6 +703,7 @@ fn execute_export_gpu_output_boundary_with_backend(
     delivery_pixels: ExportDeliveryPixelContract,
     active_grant: RenderGpuOutputExecutionResourceGrant,
     cancellation: &ExecutionCancellationToken,
+    canvas: &mut Vec<u8>,
 ) -> Result<ExportGpuOutputAttemptOutcome, ExportGpuOutputExecutionError> {
     if cancellation.is_canceled() {
         return Err(ExportGpuOutputExecutionError::Canceled);
@@ -769,11 +803,12 @@ fn execute_export_gpu_output_boundary_with_backend(
                     if matches!(frame_contract, ExportFrameContract::EncodedRgba16Unorm)
                         && !legalizer.is_active() =>
                 {
-                    frame_contract.pack_rgba32float_readback(
+                    frame_contract.pack_rgba32float_readback_into(
                         mapped,
                         readback_plan.extent.width,
                         readback_plan.extent.height,
                         readback_plan.padded_bytes_per_row,
+                        std::mem::take(canvas),
                     )?
                 }
                 GpuColorFrameTextureFormat::Rgba16Float
@@ -796,7 +831,11 @@ fn execute_export_gpu_output_boundary_with_backend(
                         )
                         .map_err(|_| ExportGpuOutputFallbackReason::ReadbackUnpackFailed)?;
                     }
-                    delivery_pixels.pack_float(&f32_data, record.output().descriptor().alpha)?
+                    delivery_pixels.pack_float(
+                        &f32_data,
+                        record.output().descriptor().alpha,
+                        canvas,
+                    )?
                 }
             })
         },

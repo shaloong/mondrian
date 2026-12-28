@@ -101,7 +101,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     .unwrap_or_default(),
                 frame,
                 Resolution { width, height },
-                snapshot.transport().runtime_scale(),
+                self.execution_scale(snapshot),
                 color_context,
             )
             .with_raster_requirement(self.raster_requirement.get())
@@ -247,7 +247,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     .unwrap_or_default(),
                 frame,
                 Resolution { width, height },
-                snapshot.transport().runtime_scale(),
+                self.execution_scale(snapshot),
                 color_context,
             )
             .with_raster_requirement(self.raster_requirement.get()),
@@ -477,6 +477,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let ready = self.visual_ready.borrow_mut().remove(&key);
         if let Some(ready) = ready {
+            self.complete_editor_refresh(scope);
             if ready.generation() != generation
                 || ready.epoch() != epoch
                 || !ready.feedback_observation_is_active()
@@ -594,6 +595,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             } else {
                 self.native_visual_gui_work(snapshot, sequence_id, scope)
             };
+        let refresh = native_gui.as_ref().is_some_and(|work| work.carries_editor_refresh());
         let payload = VisualExecutionTaskPayload::prepared_timeline(
             epoch,
             work,
@@ -620,6 +622,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             deadline,
             payload,
         ));
+        if refresh
+            && matches!(
+                submission,
+                mondrian_playback::FrameWorkSubmission::Queued { .. }
+                    | mondrian_playback::FrameWorkSubmission::UpdatedQueued { .. }
+            )
+        {
+            self.pending_native_visual_gui_refresh.set(None);
+            self.admit_editor_refresh(scope, snapshot);
+        }
         match submission {
             mondrian_playback::FrameWorkSubmission::Queued { .. }
             | mondrian_playback::FrameWorkSubmission::UpdatedQueued { .. }

@@ -31,7 +31,7 @@ pub use super::exporting::TimelineExportRequest;
 pub use super::product_action::{
     AssetAudioComponentRebindPayload, AssetCreateFolderPayload, AssetCreateGeneratedPayload,
     AssetImportFilesPayload, AssetLibraryMovePayload, AssetLibrarySelectionPayload,
-    AssetRelinkPayload, AssetRenameFolderPayload, AssetRenamePayload,
+    AssetRelinkDecision, AssetRelinkPayload, AssetRenameFolderPayload, AssetRenamePayload,
     AssetSetInterpretationPayload, AssetSetProxyModePayload, AssetTargetPayload,
     ClipCurveAuthorPoint, ClipCurveEditPayload, ClipEditNumericCurvePayload, ClipHoldFramePayload,
     ClipSetBlendModePayload, ClipSetEnabledPayload, ClipSetRatePayload, ClipSetSolidColorPayload,
@@ -39,11 +39,12 @@ pub use super::product_action::{
     GalleryCaptureStillPayload, GalleryRenameStillPayload, GallerySetComparisonPayload,
     GalleryStillTargetPayload, ParameterValueWrite, ProjectCreateWithSettingsPayload,
     ProjectRecoverFromAutosavePayload, ProjectUpdateColorEnvironmentPayload,
-    ProjectUpdateNewSequenceDefaultsPayload, SequenceSetMusicalTimeReferencePayload,
-    SequenceTargetPayload, SequenceUpdateSettingsPayload, TimelineClipSelectionModePayload,
-    TimelineDropAssetPayload, TimelineDropFilePayload, TimelineInOutPointKind,
-    TimelineInsertAssetPayload, TimelineMoveClipPayload, TimelinePrecomposeSelectionPayload,
-    TimelineSeekPayload, TimelineSeekSource, TimelineSelectClipPayload, TimelineSelectionEdit,
+    ProjectUpdateNewSequenceDefaultsPayload, ProjectUpdateSettingsPayload,
+    SequenceCreateNamedPayload, SequenceSetMusicalTimeReferencePayload, SequenceTargetPayload,
+    SequenceUpdateSettingsPayload, TimelineClipSelectionModePayload, TimelineDropAssetPayload,
+    TimelineDropFilePayload, TimelineInOutPointKind, TimelineInsertAssetPayload,
+    TimelineMoveClipPayload, TimelinePrecomposeSelectionPayload, TimelineSeekPayload,
+    TimelineSeekSource, TimelineSelectClipPayload, TimelineSelectionEdit,
     TimelineSetInOutPointPayload, TimelineTrimClipsPayload, TimelineTrimPayloadEdge, TrackAddKind,
     TrackAddPayload, TrackAuthorControl, TrackEditPolicyControl, TrackMovePayload,
     TrackSetAuthorControlPayload, TrackSetEditPolicyPayload,
@@ -66,16 +67,17 @@ pub use super::product_action::{
     EXPORT_CANCEL, EXPORT_CLEAR_TERMINAL_HISTORY, EXPORT_EDIT_DRAFT, EXPORT_ENQUEUE,
     EXPORT_NAMESPACE, EXPORT_RETRY, PROJECT_CREATE_WITH_SETTINGS, PROJECT_NAMESPACE,
     PROJECT_RECOVER_FROM_AUTOSAVE, PROJECT_UPDATE_COLOR_ENVIRONMENT,
-    PROJECT_UPDATE_NEW_SEQUENCE_DEFAULTS, SEQUENCE_DELETE, SEQUENCE_DUPLICATE, SEQUENCE_NAMESPACE,
-    SEQUENCE_NEW, SEQUENCE_OPEN_NESTED, SEQUENCE_RETURN_TO_PARENT, SEQUENCE_SET_ACTIVE_DEFAULT,
-    SEQUENCE_SWITCH_ACTIVE, SEQUENCE_UPDATE_SETTINGS, TIMELINE_APPLY_RANGE_EDIT,
-    TIMELINE_CLEAR_IN_OUT_POINTS, TIMELINE_CREATE_BASIC_TITLE, TIMELINE_EDIT_SELECTION,
-    TIMELINE_INSERT_ASSET, TIMELINE_MOVE_CLIP, TIMELINE_NAMESPACE, TIMELINE_PLACE_ASSET,
-    TIMELINE_PRECOMPOSE_SELECTION, TIMELINE_SEEK, TIMELINE_SELECT_CLIP, TIMELINE_SET_IN_OUT_POINT,
-    TIMELINE_TRIM_CLIPS, TRACK_ADD, TRACK_MOVE, TRACK_NAMESPACE, TRACK_SET_AUTHOR_CONTROL,
-    TRACK_SET_EDIT_POLICY, VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE,
-    VIDEO_TRANSITION_CREATE_REGISTERED, VIDEO_TRANSITION_NAMESPACE, VIDEO_TRANSITION_REMOVE,
-    VIDEO_TRANSITION_SELECT, VIDEO_TRANSITION_SET_PARAMETER_VALUE, VIDEO_TRANSITION_SET_RANGE,
+    PROJECT_UPDATE_NEW_SEQUENCE_DEFAULTS, PROJECT_UPDATE_SETTINGS, SEQUENCE_DELETE,
+    SEQUENCE_DUPLICATE, SEQUENCE_NAMESPACE, SEQUENCE_NEW, SEQUENCE_OPEN_NESTED,
+    SEQUENCE_RETURN_TO_PARENT, SEQUENCE_SET_ACTIVE_DEFAULT, SEQUENCE_SWITCH_ACTIVE,
+    SEQUENCE_UPDATE_SETTINGS, TIMELINE_APPLY_RANGE_EDIT, TIMELINE_CLEAR_IN_OUT_POINTS,
+    TIMELINE_CREATE_BASIC_TITLE, TIMELINE_EDIT_SELECTION, TIMELINE_INSERT_ASSET,
+    TIMELINE_MOVE_CLIP, TIMELINE_NAMESPACE, TIMELINE_PLACE_ASSET, TIMELINE_PRECOMPOSE_SELECTION,
+    TIMELINE_SEEK, TIMELINE_SELECT_CLIP, TIMELINE_SET_IN_OUT_POINT, TIMELINE_TRIM_CLIPS, TRACK_ADD,
+    TRACK_MOVE, TRACK_NAMESPACE, TRACK_SET_AUTHOR_CONTROL, TRACK_SET_EDIT_POLICY,
+    VIDEO_TRANSITION_CREATE_CROSS_DISSOLVE, VIDEO_TRANSITION_CREATE_REGISTERED,
+    VIDEO_TRANSITION_NAMESPACE, VIDEO_TRANSITION_REMOVE, VIDEO_TRANSITION_SELECT,
+    VIDEO_TRANSITION_SET_PARAMETER_VALUE, VIDEO_TRANSITION_SET_RANGE,
     VIDEO_TRANSITION_TOGGLE_CURRENT_KEY, VIEWER_NAMESPACE, VISUAL_EFFECT_ADD_TO_CLIP,
     VISUAL_EFFECT_EDIT_NUMERIC_CURVE, VISUAL_EFFECT_NAMESPACE, VISUAL_EFFECT_REMOVE,
     VISUAL_EFFECT_REORDER, VISUAL_EFFECT_SELECT, VISUAL_EFFECT_SET_ENABLED,
@@ -557,11 +559,13 @@ pub enum NewProjectDraftUpdatePayload {
     PreviewCacheEnabled(bool),
 }
 
-/// One mutation to the shell-local project color-settings draft.
+/// One change to the shell-local project settings draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectSettingsDraftUpdatePayload {
     /// Complete project color engine; Custom OCIO values are already pinned.
     ColorEngine(ColorEngine),
+    /// Allow proxy media for this project.
+    ProxyEnabled(bool),
 }
 
 /// One mutation to the shell-local sequence-settings draft.
@@ -1236,6 +1240,11 @@ pub fn assets_relink_asset_action(payload: AssetsRelinkAssetPayload) -> Action {
     asset_relink_action(payload)
 }
 
+/// Answer a pending relink without picking or probing the file again.
+pub fn asset_decide_relink_action(payload: AssetRelinkDecision) -> Action {
+    ProductAction::Asset(AssetProductAction::DecideRelink(payload)).into_external_action()
+}
+
 /// Build the Interpret Footage Adapter action.
 pub fn assets_set_interpretation_action(payload: AssetsSetInterpretationPayload) -> Action {
     asset_set_interpretation_action(payload)
@@ -1360,6 +1369,16 @@ pub fn project_update_color_environment_action(
         .into_external_action()
 }
 
+/// Build a single undoable project-level settings change.
+pub fn project_update_settings_action(payload: ProjectUpdateSettingsPayload) -> Action {
+    ProductAction::Project(ProjectProductAction::UpdateSettings(payload)).into_external_action()
+}
+
+/// Retry recovery-point persistence without replacing the project file.
+pub fn project_retry_autosave_action() -> Action {
+    ProductAction::Project(ProjectProductAction::RetryAutosave).into_external_action()
+}
+
 /// Build an action that recovers a project from an autosave snapshot.
 pub fn project_recover_from_autosave_action(payload: ProjectRecoverFromAutosavePayload) -> Action {
     ProductAction::Project(ProjectProductAction::RecoverFromAutosave(payload))
@@ -1379,6 +1398,11 @@ pub fn sequence_set_active_default_action() -> Action {
 /// Build an action that creates a new sequence with product defaults.
 pub fn sequence_new_action() -> Action {
     ProductAction::Sequence(SequenceProductAction::New).into_external_action()
+}
+
+/// Create or fork a sequence with its final name in one undo step.
+pub fn sequence_create_named_action(payload: SequenceCreateNamedPayload) -> Action {
+    ProductAction::Sequence(SequenceProductAction::CreateNamed(payload)).into_external_action()
 }
 
 /// Build an action that switches the active sequence.

@@ -273,11 +273,13 @@ mod project_open;
 mod project_packaging;
 #[cfg(any(test, feature = "validation"))]
 pub use project_lifecycle::PreparedEnduranceProjectFixture;
+pub(crate) use project_lifecycle::SaveRecovery;
 pub(crate) use project_lifecycle::{ConfirmedProjectSaveAs, ProjectClosePoll};
 pub use project_packaging::{
     verify_portable_project_package, PortableDependencyFile, PortableDependencyInventory,
     PortableDependencyIssue, PortablePackageFile, PortablePackageManifest,
 };
+pub(crate) use project_persistence::ProjectPersistenceFailureCategory;
 pub(crate) mod parameter_gesture;
 mod project_persistence;
 mod project_recovery;
@@ -557,6 +559,8 @@ pub struct AppState {
     autosave_last_requested_at: Instant,
     /// Snapshot identity currently being written as a recovery point.
     autosave_in_flight_request: Option<project_persistence::ProjectPersistenceRequestId>,
+    /// A failed publication stays actionable only within its owning Session.
+    save_recovery: Option<SaveRecovery>,
     /// Machine-local Viewer policy. It is runtime state, never Project or
     /// Sequence author data.
     viewer_display_management: DisplayManagementPolicy,
@@ -815,6 +819,7 @@ impl AppState {
             manual_project_file_applied_request: None,
             autosave_last_requested_at: Instant::now(),
             autosave_in_flight_request: None,
+            save_recovery: None,
             viewer_display_management: DisplayManagementPolicy::default(),
             gallery_comparison: None,
             reference_output: reference_output::AppReferenceOutputService::default(),

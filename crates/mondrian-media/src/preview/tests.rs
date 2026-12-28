@@ -1214,6 +1214,39 @@ fn exr_decode_policy_disables_frame_thread_shutdown_deadlock() {
 }
 
 #[test]
+fn d3d12_hevc_seek_has_no_frame_pipeline_across_supersession() {
+    use super::{
+        preview_decode_threading_config, preview_decode_threading_config_for_codec, HwAccelBackend,
+    };
+    use ffmpeg::codec::Id;
+    use PreviewDecodeAccessMode::{PlaybackCursor, RandomAccessStillFrame, ScrubCursor};
+
+    for mode in [ScrubCursor, RandomAccessStillFrame] {
+        assert_eq!(
+            preview_decode_threading_config_for_codec(
+                Id::HEVC,
+                HwAccelBackend::D3D12VA,
+                mode,
+                Some(8)
+            ),
+            PreviewDecodeThreadingConfig { kind: PreviewDecodeThreadingKind::None, count: 1 },
+        );
+    }
+    for (codec, backend, mode) in [
+        (Id::HEVC, HwAccelBackend::D3D12VA, PlaybackCursor),
+        (Id::H264, HwAccelBackend::D3D12VA, RandomAccessStillFrame),
+        (Id::HEVC, HwAccelBackend::None, RandomAccessStillFrame),
+        (Id::HEVC, HwAccelBackend::Cuda, ScrubCursor),
+        (Id::HEVC, HwAccelBackend::VideoToolbox, ScrubCursor),
+    ] {
+        assert_eq!(
+            preview_decode_threading_config_for_codec(codec, backend, mode, None),
+            preview_decode_threading_config(codec, backend, mode),
+        );
+    }
+}
+
+#[test]
 fn decoder_threading_policy_preserves_software_fallback_and_other_backends() {
     use super::{default_decoder_threading_kind, HwAccelBackend, PreviewDecodeThreadingKind};
     for codec in [ffmpeg::codec::Id::H264, ffmpeg::codec::Id::HEVC] {

@@ -323,6 +323,7 @@ impl Drop for GpuVisualExecutionGuard {
 
 struct ExportGpuOutputBackend {
     context: Arc<GpuContext>,
+    device_local_bytes: Option<u64>,
     runtime: GpuColorExecutionSession,
     visual: Option<GpuVisualFrameExecutor>,
     heterogeneous_runtime: HeterogeneousGpuContinuationRuntime,
@@ -2269,6 +2270,10 @@ fn execute_resident_video_export(
         // FFmpeg scopes options to the next input/output file. Finish both
         // input groups before adding output mapping or the copy encoder.
         command.arg("-map").arg("0:v:0").arg("-c:v").arg("copy");
+        // One or two MPEG-TS pictures without codec timing are too few for
+        // demuxers to infer cadence. Supply the encoder's exact output rate
+        // for the final sample duration. Keep the input packet timestamps.
+        command.arg("-r:v").arg(format!("{frame_rate_num}/{frame_rate_den}"));
         // Resident admission requires progressive pictures. Preserve that
         // contract in the container even when HEVC omits picture-timing SEI.
         command.arg("-field_order").arg("progressive");
@@ -3669,11 +3674,12 @@ impl ExportDeliveryPixelContract {
         self,
         rgba: &[f32],
         alpha: ColorFrameAlpha,
+        canvas: &mut Vec<u8>,
     ) -> Result<Vec<u8>, crate::frame_contract::ExportFramePackingError> {
         if self.associated_alpha {
             ExportFrameContract::pack_associated_gbra_f32(rgba, alpha)
         } else {
-            self.frame.pack_rgba_f32(rgba)
+            self.frame.pack_rgba_f32_into(rgba, std::mem::take(canvas))
         }
     }
 }
@@ -3705,7 +3711,10 @@ fn render_timeline_frames_with_sink(
         Err(error) => return JobExecutionResult::Failed(error),
     };
     let total = range.total_frames.max(1);
-    let mut canvas = vec![0u8; frame_contract.canvas_len(width, height)];
+    let mut canvas = Vec::new();
+    if let Err(error) = frame_contract.prepare_canvas(&mut canvas, width, height) {
+        return JobExecutionResult::Failed(error.to_string());
+    }
     let mut first_field_canvas = Vec::new();
     let mut second_field_canvas = Vec::new();
     let picture_sampling = mondrian_renderer::picture_sampling::ProgramPictureSampling::new(
@@ -4187,10 +4196,10 @@ fn render_timeline_sample_into_with_session_cancellable(
     visual_session: &mut ExportVisualRenderSession,
     cancellation: &ExecutionCancellationToken,
 ) -> Result<(), String> {
-    let required_len = delivery_pixels.frame.canvas_len(width, height);
-    if canvas.len() != required_len {
-        canvas.resize(required_len, 0);
-    }
+    delivery_pixels
+        .frame
+        .prepare_canvas(canvas, width, height)
+        .map_err(|error| error.to_string())?;
 
     let mut render_context = ExportFrameRenderContext {
         media: &timeline.media,
@@ -5719,6 +5728,22 @@ struct ExportVideoLayerDecodeRequest<'a> {
     preparation_intent: SourceFramePreparationIntent,
 }
 
+impl ExportVideoLayerDecodeRequest<'_> {
+    fn supports_compact_yuv(&self) -> bool {
+        !self.alpha_interpretation.requires_alpha_override()
+            && !self.source_color.is_scene_linear()
+            && !self.source_color.is_data_texture()
+            && self.picture_geometry.scan() == mondrian_core::PictureScan::Progressive
+            && self.dependency.source_video_stream.as_ref().is_some_and(|stream| {
+                stream.camera_raw.is_none()
+                    && mondrian_media::PreviewCompactCpuYuvHint::from_pixel_format(
+                        stream.pixel_format,
+                    )
+                    .is_some()
+            })
+    }
+}
+
 /// Job-owned mutable execution services for one export source-frame decode.
 ///
 /// Keeping these borrows outside `ExportVideoLayerDecodeRequest` makes the
@@ -5801,6 +5826,8 @@ fn decode_video_layer_scaled(
     request: ExportVideoLayerDecodeRequest<'_>,
     execution: ExportVideoLayerDecodeExecutionContext<'_>,
 ) -> Result<Arc<DecodedVideoLayer>, String> {
+    let supports_compact_yuv =
+        execution.route == ExportDecodedSourceRoute::GpuInput && request.supports_compact_yuv();
     let ExportVideoLayerDecodeRequest {
         asset_id,
         dependency,
@@ -5870,17 +5897,7 @@ fn decode_video_layer_scaled(
         })?;
         media_request = media_request.with_camera_raw(intent);
     }
-    if route == ExportDecodedSourceRoute::GpuInput
-        && !alpha_interpretation.requires_alpha_override()
-        && !source_color.is_scene_linear()
-        && !source_color.is_data_texture()
-        && picture_geometry.scan() == mondrian_core::PictureScan::Progressive
-        && dependency.source_video_stream.as_ref().is_some_and(|stream| {
-            stream.camera_raw.is_none()
-                && mondrian_media::PreviewCompactCpuYuvHint::from_pixel_format(stream.pixel_format)
-                    .is_some()
-        })
-    {
+    if supports_compact_yuv {
         media_request.representation = mondrian_media::PreviewDecodeRepresentation::CompactCpuYuv;
     }
     if route == ExportDecodedSourceRoute::GpuInput

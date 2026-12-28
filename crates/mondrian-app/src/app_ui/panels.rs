@@ -51,9 +51,7 @@ use mondrian_export::queue::{
 };
 use mondrian_export::{VideoCodingStructure, VideoSceneCutPolicy};
 use mondrian_media::info::ChannelLayout;
-use mondrian_media::{
-    AudioStreamInfo, VideoColorDiagnosticIssueAggregate, VideoColorDiagnosticIssueSummary,
-};
+use mondrian_media::{AudioStreamInfo, VideoColorDiagnosticIssueSummary};
 use mondrian_timeline::audio::{
     AudioComponentEdit, AudioComponentSource, AudioFade, AudioFadeCurve, AUDIO_GAIN_DB_MAX,
     AUDIO_GAIN_DB_MIN,
@@ -226,7 +224,7 @@ use crate::app_ui::localization::{
 };
 use crate::app_ui::preview_scale::normalize_preview_resolution_scale;
 use crate::app_ui::resource_dialog::InspectorPropertyTarget;
-use crate::app_ui::shortcuts::shortcut_label_for_action;
+use crate::app_ui::shortcuts::{self, AppUiShortcutOverride};
 use crate::app_ui::workspace_layout::{
     visible_tabs_for_panel as visible_tabs_for_slot, AppUiWorkspaceLayout,
 };
@@ -757,7 +755,7 @@ impl AssetGridModel {
         let selection_delete_label =
             asset_text(localizer, "asset-delete-selected", "Delete selected");
         let empty_state_copy = [
-            asset_text(localizer, "asset-empty-title", "双击面板导入素材"),
+            asset_text(localizer, "asset-empty-title", "双击导入素材"),
             asset_text(localizer, "asset-empty-description", "或将文件拖到这里"),
             asset_text(localizer, "asset-no-results-title", "没有匹配的素材"),
             asset_text(
@@ -1087,6 +1085,8 @@ pub struct ViewerPanelModel {
     pub fit_label: String,
     pub zoom_scale: Option<f32>,
     pub preview_quality_label: String,
+    /// Effective playback ratio when the runtime temporarily reduces Program quality.
+    pub reduced_preview_quality_label: Option<String>,
     pub preview_resolution_scale: f32,
     pub width: u32,
     pub height: u32,
@@ -1401,6 +1401,9 @@ impl ViewerPanelModel {
         let preview_resolution_scale =
             normalize_preview_resolution_scale(sequence.settings.preview.resolution_scale);
         let preview_quality_label = viewer_preview_quality_label(preview_resolution_scale);
+        let divisor = state.playback_preview_resolution_scale().dimension_divisor();
+        let reduced_preview_quality_label = (source.is_none() && divisor > 1)
+            .then(|| viewer_preview_quality_label(preview_resolution_scale / divisor as f32));
         let preview_waiting = matches!(
             preview_state.as_ref(),
             Some(
@@ -1453,6 +1456,7 @@ impl ViewerPanelModel {
             fit_label: viewer_text(localizer, "viewer-fit", "适合"),
             zoom_scale: None,
             preview_quality_label,
+            reduced_preview_quality_label,
             preview_resolution_scale,
             width: resolution.width,
             height: resolution.height,
@@ -1515,6 +1519,7 @@ impl ViewerPanelModel {
             fit_label: viewer_text(localizer, "viewer-fit", "适合"),
             zoom_scale: None,
             preview_quality_label: "1/1".into(),
+            reduced_preview_quality_label: None,
             preview_resolution_scale: 1.0,
             width: 16,
             height: 9,
@@ -1806,16 +1811,12 @@ fn viewer_color_rejection_empty_message(
 }
 
 fn viewer_preview_quality_label(scale: f32) -> String {
-    let scale = normalize_preview_resolution_scale(scale);
-    if (scale - 1.0).abs() <= f32::EPSILON {
-        "1/1".into()
-    } else if (scale - 0.5).abs() <= f32::EPSILON {
-        "1/2".into()
-    } else if (scale - 0.25).abs() <= f32::EPSILON {
-        "1/4".into()
-    } else {
-        "1/8".into()
+    for divisor in [1, 2, 4, 8, 16, 32] {
+        if (scale - 1.0 / divisor as f32).abs() <= f32::EPSILON {
+            return format!("1/{divisor}");
+        }
     }
+    format!("{:.1}%", scale * 100.0)
 }
 
 /// Timeline panel data in frame space.
@@ -1837,6 +1838,7 @@ pub struct TimelinePanelModel {
     transition_refs: Vec<Vec<VideoTransitionId>>,
     nested_sequence_refs: Vec<Vec<Option<SequenceId>>>,
     pub waveform_display: WaveformDisplay,
+    pub(super) shortcut_overrides: Vec<AppUiShortcutOverride>,
     pub(crate) waveform_source: Option<AudioWaveformSource>,
 }
 
@@ -1858,6 +1860,7 @@ impl Default for TimelinePanelModel {
             transition_refs: Vec::new(),
             nested_sequence_refs: Vec::new(),
             waveform_display: WaveformDisplay::BottomAligned,
+            shortcut_overrides: Vec::new(),
             waveform_source: None,
         }
     }
@@ -2169,6 +2172,7 @@ impl TimelinePanelModel {
             transition_refs,
             nested_sequence_refs,
             waveform_display: WaveformDisplay::BottomAligned,
+            shortcut_overrides: Vec::new(),
             waveform_source: None,
         }
     }
@@ -2191,6 +2195,7 @@ impl TimelinePanelModel {
             transition_refs: Vec::new(),
             nested_sequence_refs: Vec::new(),
             waveform_display: WaveformDisplay::BottomAligned,
+            shortcut_overrides: Vec::new(),
             waveform_source: None,
         }
     }
@@ -4029,7 +4034,8 @@ pub struct ExportJobModel {
     pub progress_percent: u8,
     pub can_cancel: bool,
     pub can_retry: bool,
-    pub is_completed: bool,
+    /// Lifecycle used for ordering, action availability and compact queue labels.
+    pub state: JobStatus,
 }
 
 /// Node graph panel data independent from a concrete widget tree.
@@ -4130,15 +4136,19 @@ impl NodeGraphPanelModel {
 
         Self {
             title: localizer.text("node-graph-title"),
-            subtitle: localizer.format(
-                "node-graph-clip-effects",
-                Some(&{
-                    let mut args = fluent_bundle::FluentArgs::new();
-                    args.set("clip", clip_label.as_str());
-                    args.set("count", clip.effects.len() as i64);
-                    args
-                }),
-            ),
+            subtitle: if clip.effects.is_empty() {
+                clip_label.to_string()
+            } else {
+                localizer.format(
+                    "node-graph-clip-effects",
+                    Some(&{
+                        let mut args = fluent_bundle::FluentArgs::new();
+                        args.set("clip", clip_label.as_str());
+                        args.set("count", clip.effects.len() as i64);
+                        args
+                    }),
+                )
+            },
             selected_clip: Some(selected_clip),
             nodes,
             edges,
@@ -4180,7 +4190,7 @@ impl ExportPanelModel {
             .into_iter()
             .map(|option| ExportPresetOptionModel {
                 id: option.id,
-                label: option.label,
+                label: export_preset_label(option.id, localizer),
                 preset: option.preset,
             })
             .collect::<Vec<_>>();
@@ -4254,12 +4264,36 @@ impl ExportPanelModel {
             )
         });
 
-        let jobs = state.export_jobs_snapshot();
-        let queue_count = jobs.len();
-        let can_clear_terminal_history = jobs.iter().any(|job| job.status.is_terminal());
-        let jobs = jobs
+        let jobs = Self::project_jobs(state, localizer);
+
+        Self {
+            locale: localizer.locale(),
+            queue_count: jobs.len(),
+            presets,
+            selected_preset_idx,
+            preset,
+            preset_customized,
+            sequences,
+            selected_sequence_id,
+            dynamic_hdr,
+            range: state.export_draft.range,
+            output_path: state.export_draft.output_path.clone(),
+            output_policy: state.export_draft_output_policy(),
+            can_replace_output: state.export_draft_hit_existing_output(),
+            ancillary,
+            ancillary_error,
+            regulatory_pse: state.export_draft.regulatory_pse.clone(),
+            delivery_error,
+            status: state.status_hint().cloned(),
+            can_clear_terminal_history: jobs.iter().any(|job| job.state.is_terminal()),
+            jobs,
+        }
+    }
+
+    fn project_jobs(state: &AppState, localizer: &Localizer) -> Vec<ExportJobModel> {
+        let mut jobs: Vec<_> = state
+            .export_jobs_snapshot()
             .into_iter()
-            .rev()
             .map(|job| ExportJobModel {
                 id: job.id,
                 title: export_job_title(job.output_path.as_path()),
@@ -4278,32 +4312,38 @@ impl ExportPanelModel {
                     && job.publication
                         != mondrian_export::queue::ExportPublicationState::Committing,
                 can_retry: job.can_retry,
-                is_completed: matches!(job.status, JobStatus::Completed),
+                state: job.status,
             })
             .collect();
+        // Queue order for work still to do, newest first only for history.
+        jobs.sort_by_key(|job| match job.state {
+            JobStatus::Running { .. } | JobStatus::Cancelling { .. } => 0,
+            JobStatus::Pending => 1,
+            _ => 2,
+        });
+        let finished = jobs.partition_point(|job| !job.state.is_terminal());
+        jobs[finished..].reverse();
+        jobs
+    }
 
-        Self {
-            locale: localizer.locale(),
-            queue_count,
-            presets,
-            selected_preset_idx,
-            preset,
-            preset_customized,
-            sequences,
-            selected_sequence_id,
-            dynamic_hdr,
-            range: state.export_draft.range,
-            output_path: state.export_draft.output_path.clone(),
-            output_policy: state.export_draft_output_policy(),
-            can_replace_output: state.can_replace_export_output(),
-            ancillary,
-            ancillary_error,
-            regulatory_pse: state.export_draft.regulatory_pse.clone(),
-            delivery_error,
-            status: state.status_hint().cloned(),
-            jobs,
-            can_clear_terminal_history,
-        }
+    pub(super) fn refresh_jobs(
+        &mut self,
+        state: &AppState,
+        localizer: &Localizer,
+    ) -> Vec<ExportJobModel> {
+        let jobs = Self::project_jobs(state, localizer);
+        self.queue_count = jobs.len();
+        self.can_clear_terminal_history = jobs.iter().any(|job| job.state.is_terminal());
+        std::mem::replace(&mut self.jobs, jobs)
+    }
+
+    fn form_error(&self) -> bool {
+        self.delivery_error.is_some()
+            || self.ancillary_error.is_some()
+            || (!self.can_replace_output
+                && self.status.as_ref().is_some_and(|(message, error)| {
+                    *error && message.id == "status-export-blocked"
+                }))
     }
 
     fn selected_preset(&self) -> Option<&ExportPreset> {
@@ -4311,11 +4351,11 @@ impl ExportPanelModel {
     }
 
     fn can_enqueue(&self) -> bool {
-        self.selected_preset().is_some()
-            && self.selected_sequence_id.is_some()
-            && !self.output_path.trim().is_empty()
-            && self.delivery_error.is_none()
-            && self.ancillary_error.is_none()
+        self.ready_for_output() && !self.output_path.trim().is_empty()
+    }
+
+    fn ready_for_output(&self) -> bool {
+        self.can_choose_output() && self.delivery_error.is_none() && self.ancillary_error.is_none()
     }
 
     fn can_choose_output(&self) -> bool {
@@ -4337,7 +4377,7 @@ impl ExportPanelModel {
         } else if let Some(error) = &self.ancillary_error {
             localizer.format_text("export-status-anc-failed", "error", error)
         } else if let Some((message, true)) = &self.status {
-            localizer.format_text("export-status-error", "error", &localizer.message(message))
+            localizer.message(message)
         } else if self.output_path.trim().is_empty() {
             localizer.text("export-status-select-output")
         } else if let Some((message, false)) = &self.status {
@@ -4537,13 +4577,24 @@ fn dock_widget_from_layout(
     }
 }
 
+// Keep the ruler and the first three video lanes accessible on laptop displays.
+fn preferred_timeline_height() -> f32 {
+    let spacing = &current_theme().spacing;
+    spacing.dock_header_compact_height
+        + spacing.timeline_toolbar_height
+        + spacing.timeline_ruler_height
+        + spacing.timeline_track_height * 3.0
+        + spacing.timeline_scrollbar_size
+}
+
 fn editing_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
     let viewer_and_inspector = DockSplitter::new(
         SplitDirection::Horizontal,
         0.70,
         slot(PanelKind::Viewer, models.clone()),
         slot(PanelKind::Inspector, models.clone()),
-    );
+    )
+    .with_preferred_second_extent(current_theme().spacing.inspector_field_height * 8.0);
     let upper = DockSplitter::new(
         SplitDirection::Horizontal,
         0.22,
@@ -4556,6 +4607,7 @@ fn editing_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
         Box::new(upper),
         slot(PanelKind::Timeline, models),
     )
+    .with_preferred_second_extent(preferred_timeline_height())
 }
 
 fn color_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
@@ -4570,7 +4622,8 @@ fn color_workspace(models: Rc<AppUiPanelModels>) -> DockSplitter {
         0.66,
         slot(PanelKind::Viewer, models.clone()),
         slot(PanelKind::Timeline, models.clone()),
-    );
+    )
+    .with_preferred_second_extent(preferred_timeline_height());
     DockSplitter::new(
         SplitDirection::Horizontal,
         0.72,
@@ -4719,6 +4772,7 @@ fn scopes_panel(model: &ScopesPanelModel, locale: AppUiLocale) -> VideoScopesSur
     let localizer = Localizer::new(locale).expect("bundled UI catalogs must be valid");
     let surface = VideoScopesSurface::new()
         .with_waiting_label(localizer.text("scopes-waiting"))
+        .with_tool_labels(|id| localizer.text(id))
         .with_settings(model.settings, model.signal_color_space)
         .on_settings_changed(app_shell_scopes_settings_changed_action);
     match model.textures.clone() {
@@ -4918,7 +4972,10 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
         .with_fit_label(model.fit_label.clone())
         .with_zoom_scale(model.zoom_scale)
         .with_sample_aspect_ratio(model.sample_aspect_ratio)
-        .with_preview_quality_label(model.preview_quality_label.clone())
+        .with_preview_quality(
+            model.preview_quality_label.clone(),
+            model.reduced_preview_quality_label.as_deref(),
+        )
         .with_canvas_background(model.canvas_background)
         .playing(model.playing)
         .enabled(model.enabled && model.source.as_ref().is_none_or(|source| source.available))
@@ -5112,20 +5169,35 @@ fn asset_grid_item_from_asset(
     let thumbnail_state = thumbnails.map(|source| source.thumbnail_for_asset(&asset));
     let proxy_requested = proxy_mode && matches!(asset.kind, AssetKind::Video);
     let proxy_status = thumbnails.map(|source| source.proxy_status(&asset)).unwrap_or_default();
-    let retry = proxy_requested
+    let proxy_action = if proxy_requested
         && proxy_project_enabled
         && matches!(&source_status, AssetFileStatus::Present(fingerprint) if fingerprint.authorizes_reuse())
-        && !generation.is_active()
         && proxy_status != AssetProxyStatus::Ready
-        && (matches!(
-            proxy_status,
-            AssetProxyStatus::Missing | AssetProxyStatus::Stale | AssetProxyStatus::Unavailable(_)
-        ) || matches!(generation, ProxyGenerationPresentation::Failed(_)));
+    {
+        match generation {
+            ProxyGenerationPresentation::WaitingForResources { can_prioritize: true } => Some(
+                asset_text(localizer, "asset-prioritize-proxy", "优先生成代理"),
+            ),
+            _ if !generation.is_active()
+                && (matches!(
+                    proxy_status,
+                    AssetProxyStatus::Missing
+                        | AssetProxyStatus::Stale
+                        | AssetProxyStatus::Unavailable(_)
+                ) || matches!(generation, ProxyGenerationPresentation::Failed(_))) =>
+            {
+                Some(asset_text(localizer, "asset-retry-proxy", "重新生成代理"))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let context_menu_items = asset_grid_asset_context_menu_items(
         &asset,
         proxy_mode,
         proxy_project_enabled,
-        retry,
+        proxy_action,
         input_pipeline,
         localizer,
     );
@@ -5174,16 +5246,22 @@ fn asset_grid_item_from_asset(
         AssetFileStatus::Present(_) | AssetFileStatus::Unobserved
             if proxy_requested && !proxy_project_enabled =>
         {
-            item = item.with_badge_tone(
-                asset_text(localizer, "asset-proxy-project-disabled", "项目已关闭代理"),
-                AssetGridBadgeTone::Warning,
-            );
+            item = item.with_detail(asset_text(
+                localizer,
+                "asset-proxy-project-disabled",
+                "项目已关闭代理",
+            ));
         }
         AssetFileStatus::Present(_) | AssetFileStatus::Unobserved if proxy_requested => {
             let (id, fallback, tone) = match (proxy_status, generation) {
                 (AssetProxyStatus::Ready, _) => {
                     ("asset-proxy-ready", "代理就绪", AssetGridBadgeTone::Success)
                 }
+                (_, ProxyGenerationPresentation::WaitingForResources { .. }) => (
+                    "asset-proxy-waiting",
+                    "代理等待资源",
+                    AssetGridBadgeTone::Accent,
+                ),
                 (_, ProxyGenerationPresentation::Queued) => (
                     "asset-proxy-queued",
                     "代理排队中",
@@ -5261,7 +5339,7 @@ fn asset_grid_asset_context_menu_items(
     asset: &AssetRecord,
     proxy_mode: bool,
     proxy_project_enabled: bool,
-    retry_proxy: bool,
+    proxy_action: Option<String>,
     input_pipeline: Option<&AppShellInputColorPipelineDiagnostics>,
     localizer: Option<&Localizer>,
 ) -> Vec<MenuItem> {
@@ -5331,17 +5409,23 @@ fn asset_grid_asset_context_menu_items(
                     enabled,
                 }),
             );
-            let item = if enabled && !proxy_project_enabled {
-                item.disabled()
-            } else {
-                item
-            };
-            items.push(asset_menu_item(item, AppIcon::Film));
+            if proxy_mode || proxy_project_enabled {
+                items.push(asset_menu_item(item, AppIcon::Film));
+            }
+            if !proxy_project_enabled {
+                items.push(asset_menu_item(
+                    MenuItem::new(
+                        asset_text(localizer, "asset-project-proxy-settings", "项目代理设置…"),
+                        crate::app::ui_actions::app_shell_project_settings_action(),
+                    ),
+                    AppIcon::Film,
+                ));
+            }
         }
-        if retry_proxy {
+        if let Some(label) = proxy_action {
             items.push(asset_menu_item(
                 MenuItem::new(
-                    asset_text(localizer, "asset-retry-proxy", "重新生成代理"),
+                    label,
                     ProductAction::Asset(
                         crate::app::product_action::AssetProductAction::RetryProxy(
                             AssetTargetPayload { asset_id: asset.id },
@@ -6051,7 +6135,7 @@ fn audio_stream_label(stream: &AudioStreamInfo, localizer: &Localizer) -> String
     details.join(" · ")
 }
 
-fn native_audio_layout_label(layout: &ChannelLayout, localizer: &Localizer) -> String {
+pub(super) fn native_audio_layout_label(layout: &ChannelLayout, localizer: &Localizer) -> String {
     match layout {
         ChannelLayout::Exact(AudioChannelLayout::Mono) => localizer.text("sequence-audio-mono"),
         ChannelLayout::Exact(AudioChannelLayout::Stereo) => localizer.text("sequence-audio-stereo"),
@@ -6123,7 +6207,7 @@ fn effect_panel_list(model: &PanelListModel) -> PanelList {
         .with_empty_state_copy(&model.empty_state_copy[0], &model.empty_state_copy[1])
         .with_row_height(current_theme().spacing.inspector_transform_row_height);
     if let Some(placeholder) = &model.filter_placeholder {
-        list = list.with_filter(placeholder.clone());
+        list = list.with_filter_icon(placeholder.clone(), AppIcon::Search.vector_icon().ok());
     }
     if let (Ok(collapsed), Ok(expanded)) = (
         AppIcon::CaretRight.vector_icon(),
@@ -6146,11 +6230,13 @@ fn asset_grid(model: &AssetGridModel) -> AssetGrid {
         )
         .with_rename_label(&model.rename_label)
         .on_rename(asset_grid_rename_action);
-    if let Some(placeholder) = &model.filter_placeholder {
-        grid = grid.with_filter(placeholder.clone());
+    if !model.items.is_empty()
+        && let Some(placeholder) = &model.filter_placeholder
+    {
+        grid = grid.with_filter_icon(placeholder.clone(), AppIcon::Search.vector_icon().ok());
     }
     if model.accepts_file_drop {
-        if let Ok(icon) = AppIcon::Film.vector_icon() {
+        if let Ok(icon) = AppIcon::Import.vector_icon() {
             grid = grid.with_empty_state_icon(icon);
         }
         grid = grid.on_empty_activate(app_shell_import_media_dialog_action_with_target(
@@ -6348,6 +6434,13 @@ fn asset_grid_context_menu_items(
                         ),
                         AppIcon::Folder,
                     ),
+                    asset_menu_item(
+                        MenuItem::new(
+                            asset_text(localizer, "sequence-new-menu", "新建序列…"),
+                            super::project_prompt::action(super::project_prompt::NEW),
+                        ),
+                        AppIcon::Film,
+                    ),
                 ],
             ),
             AppIcon::Grid,
@@ -6532,11 +6625,12 @@ fn node_graph_panel(model: &NodeGraphPanelModel) -> NodeGraphView {
     let selected_clip = model.selected_clip;
     let node_targets = model.node_targets.clone();
     let mut graph = NodeGraphView::new(model.nodes.clone(), model.edges.clone())
-        .with_title(model.title.clone())
-        .with_subtitle(model.subtitle.clone())
+        .with_title("")
         .on_select(move |node_id| node_graph_node_action(selected_clip, &node_targets, node_id));
     if model.nodes.is_empty() {
         graph = graph.with_empty_message(model.subtitle.clone()).disabled();
+    } else {
+        graph = graph.with_subtitle(model.subtitle.clone());
     }
     if let Some(selected_node_id) = &model.selected_node_id {
         graph = graph.with_selected_node(selected_node_id.clone());

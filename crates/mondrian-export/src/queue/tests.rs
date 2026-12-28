@@ -468,6 +468,26 @@ fn mapped_readback_releases_view_and_mapping_after_rejection_and_cancellation() 
 }
 
 #[test]
+fn export_native_decode_reserves_device_memory_for_large_sources_and_canvases() {
+    use super::gpu_output::export_native_decode_fits;
+    let hd = Resolution { width: 1920, height: 1080 };
+    let uhd = Resolution { width: 3840, height: 2160 };
+    let oversized = Resolution { width: u32::MAX, height: u32::MAX };
+    let small = Some(2_u64 << 30);
+    assert!(export_native_decode_fits(small, hd, hd));
+    assert!(!export_native_decode_fits(small, hd, uhd));
+    assert!(!export_native_decode_fits(small, uhd, hd));
+    assert!(!export_native_decode_fits(small, uhd, uhd));
+    assert!(export_native_decode_fits(Some(4_u64 << 30), uhd, uhd));
+    assert!(export_native_decode_fits(None, uhd, uhd));
+    assert!(!export_native_decode_fits(
+        Some(u64::MAX),
+        oversized,
+        oversized
+    ));
+}
+
+#[test]
 fn export_gpu_active_grant_reconfigures_without_reclassifying_backend_state() {
     let visual_active_grant = ExportExecutionResourcePolicy::default().gpu_visual_active;
     let mut runtime = ExportGpuExecutionRuntime {
@@ -1562,6 +1582,7 @@ fn associated_hdr_float_delivery_preserves_the_gpu_output_contract() {
         .pack_float(
             bytemuck::cast_slice(&expected.frame.rgba_f32().data),
             expected.frame.descriptor().alpha,
+            &mut Vec::new(),
         )
         .unwrap();
     let actual = ExportGpuExecutionRuntime::default()
@@ -1570,6 +1591,7 @@ fn associated_hdr_float_delivery_preserves_the_gpu_output_contract() {
             &boundary,
             delivery,
             &ExecutionCancellationToken::new(),
+            &mut Vec::new(),
         )
         .unwrap();
     assert_eq!(actual.stage_diagnostics.gpu_color_stages, 1);
@@ -2716,12 +2738,34 @@ fn run_production_export_queue_resident_video_qualification(
     codec: ResidentEncodeCodec,
     mode: ResidentExportQualification,
 ) {
-    let _gpu_visual = GpuVisualExecutionGuard::activate();
     let frame_count = std::env::var("MONDRIAN_RESIDENT_ENCODE_TEST_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| (1..=600).contains(value))
         .unwrap_or(3);
+    qualify_resident_video_frames(codec, mode, frame_count);
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires a physical GPU with same-device HEVC export"]
+fn resident_hevc_keeps_one_and_two_frame_work_area_durations() {
+    for frames in [1, 2] {
+        qualify_resident_video_frames(
+            ResidentEncodeCodec::Hevc,
+            ResidentExportQualification::CompletePcmAudio,
+            frames,
+        );
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn qualify_resident_video_frames(
+    codec: ResidentEncodeCodec,
+    mode: ResidentExportQualification,
+    frame_count: u64,
+) {
+    let _gpu_visual = GpuVisualExecutionGuard::activate();
     let (bit_depth, signal) = match std::env::var("MONDRIAN_RESIDENT_ENCODE_TEST_SIGNAL").as_deref()
     {
         Ok("rec709-ten") => (DeliveryBitDepth::Ten, ColorSpace::Rec709),
@@ -3156,7 +3200,7 @@ fn run_production_export_queue_resident_video_qualification(
             "v:0",
             "-count_frames",
             "-show_entries",
-            "stream=chroma_location,nb_read_frames:frame=key_frame,pict_type,interlaced_frame",
+            "stream=avg_frame_rate,chroma_location,nb_read_frames:frame=key_frame,pict_type,interlaced_frame",
             "-of",
             "json",
         ])
@@ -3168,6 +3212,7 @@ fn run_production_export_queue_resident_video_qualification(
         serde_json::from_slice(&independent_probe.stdout).expect("structured output inventory");
     let streams = inventory["streams"].as_array().expect("coded streams");
     assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0]["avg_frame_rate"], "30000/1001");
     assert_eq!(streams[0]["chroma_location"], "left");
     assert_eq!(streams[0]["nb_read_frames"], frame_count.to_string());
     let frames = inventory["frames"].as_array().expect("independently decoded frames");

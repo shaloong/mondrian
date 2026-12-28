@@ -349,7 +349,7 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             "基础标题",
             "基础标题",
             AppUiCommandCategory::Timeline,
-            None,
+            Some(ShortcutBinding::ctrl(KeyCode::T)),
             action_create_basic_title,
         ),
         command(
@@ -373,7 +373,7 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             "链接片段",
             "链接片段",
             AppUiCommandCategory::Timeline,
-            None,
+            Some(ShortcutBinding::ctrl(KeyCode::L)),
             timeline_link_selected_clips_action,
         ),
         command(
@@ -381,7 +381,7 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             "取消链接片段",
             "取消链接片段",
             AppUiCommandCategory::Timeline,
-            None,
+            Some(ShortcutBinding::ctrl_shift(KeyCode::L)),
             timeline_unlink_selected_clips_action,
         ),
         command(
@@ -467,7 +467,7 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             "清除入点和出点",
             "清除入点和出点",
             AppUiCommandCategory::Timeline,
-            None,
+            Some(ShortcutBinding::ctrl_shift(KeyCode::X)),
             timeline_clear_in_out_points_action,
         ),
         command(

@@ -57,8 +57,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             return self.observe_preview_state(PreviewPresentationState::Unavailable(reason));
         }
         let frame = transport.current_frame().max(0);
-        let (width, height) =
-            preview_dimensions_for_snapshot(snapshot, sequence, self.raster_requirement.get());
+        let (width, height) = self.execution_dimensions(snapshot, sequence);
         let display_snapshot = self.display_snapshot.borrow();
         let display_color_space = match preview_display_color_space(
             sequence,

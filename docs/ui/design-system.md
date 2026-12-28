@@ -54,6 +54,12 @@ using the same width and gaps as the painted controls. Timing, grading,
 audio routing and fades expand on request. Show existing automation when
 selecting a clip that already uses it.
 
+Short fields can set `Widget::max_layout_width`. Flex rows redistribute
+surplus space to controls that can use it, such as names or paths. The
+default numeric limit is five Inspector field heights. Keep related axes,
+units and link buttons together with `FlexContainer::with_max_width`.
+Use the same constrained bounds for painting, pointer hits and accessibility.
+
 The Penpot components establish presentation and minimum interactive states.
 Actual responsive layout follows the runtime viewport, content measurements
 and accessibility scale.
@@ -101,13 +107,33 @@ The status bar reserves its trailing space for active audio warnings.
 
 ## Progressive disclosure
 
-Export (Ctrl+Alt+X) opens over the current layout. Keep the sequence,
-format, range, preset and destination in the overview. Show validation and
-replacement prompts when relevant, and the queue when it has jobs. Open
-settings and job diagnostics on detail pages. Done and Escape return to the
-overview. Queue updates and closing the dialog preserve the draft.
+Create titles from the timeline background menu at the playhead. Keep extension
+management in Edit → Preferences → Extensions. Offer the first installation
+directly. Once packages exist, show search and filtering, and move installation
+into More alongside refresh, OpenFX and Web runtime options. Keep checkboxes
+next to names. Expand one row for version, source and actions. Keep reviews
+inside Preferences and discard pending reviews when leaving the tab.
 
-The mixer scrolls track, bus and output strips horizontally. Align each
+Preferences apply immediately. Place Close beside the page title. Keep monitor
+controls and any blocking condition on Display. Use the scrollable Developer
+page for device diagnostics. About shows the version and can copy the full
+system report. Omit the recent projects section until there are entries.
+
+Keep the scopes waveform, scale and layout visible. Put the monitor tap,
+guides and signal overlays in More. A missing signal has one waiting state
+across the analysis area.
+
+File → Export (Ctrl+Alt+X) opens over the current layout. Keep the sequence,
+range, preset and destination in the overview. Disclose modified settings
+and compatibility issues there. Offer one-time replacement only after a
+destination conflict. An accepted export opens the queue. Show active work
+first, pending jobs in submission order and history newest first. Reserve
+percentages for running jobs. Keep retry and file location beside the job.
+Add another returns to the draft with a link to the live queue. Job details
+show the full destination, errors and any requested QC. Technical diagnostics
+open one level deeper. Escape returns one level or closes a top-level page.
+
+Keep the main output pinned on the right while the other mixer strips scroll horizontally. Align each
 fader with its scale. Keep meters, numeric gain, mute and solo visible.
 Expand one strip at a time for trim, automation and routing. Expose the
 expanded state to assistive technology.
@@ -117,6 +143,14 @@ the trailing edge. Only the active tab participates in keyboard navigation.
 Measure workspace names with the trigger font after reserving space for
 menus and window controls. Open submenus toward the side with more room
 and use the same placement for painting and hit testing.
+Open menus own all pointer buttons and wheel input. A covered panel cannot
+open a context menu or move to the front through a popup. Use the button
+type size for menu rows and the metadata size for shortcut hints. Separators
+occupy the medium spacing token. Use the same row spans for painting,
+hit testing, assistive technology and scrolling.
+
+Keep processing progress and preview warnings in the transport readout
+below the picture. Use the percentage alone when a processor name cannot fit.
 
 ## Icons
 

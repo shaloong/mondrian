@@ -8,11 +8,12 @@ use mondrian_ui_core::{EventResult, Widget};
 use mondrian_ui_widgets::{Button, DialogSurface, Label};
 
 use crate::app::ui_actions::{app_shell_close_modal_action, app_shell_copy_system_info_action};
+use crate::app_ui::icons::AppIcon;
 use crate::app_ui::localization::{AppUiLocale, Localizer};
 
 const CARD_WIDTH: f32 = 380.0;
-const CARD_MIN_HEIGHT: f32 = 200.0;
-const CARD_HEIGHT: f32 = 280.0;
+const CARD_MIN_HEIGHT: f32 = 156.0;
+const CARD_HEIGHT: f32 = 164.0;
 const CONTENT_PADDING: f32 = 22.0;
 const TITLE_FONT_SIZE: f32 = 18.0;
 const LABEL_FONT_SIZE: f32 = 12.0;
@@ -113,13 +114,16 @@ impl AboutDialog {
     pub fn new(locale: AppUiLocale) -> Self {
         let localizer = Localizer::new(locale).expect("bundled UI catalogs must be valid");
         let info = SYSTEM_INFO.get().cloned().unwrap_or_default();
-        let info_rows: Vec<Label> = info
-            .rows(&localizer)
-            .into_iter()
-            .map(|text| {
-                Label::new(text).muted().with_font_size(LABEL_FONT_SIZE).with_padding(0.0, 0.0)
-            })
-            .collect();
+        let info_rows: Vec<Label> =
+            [localizer.format_text("about-version", "version", &info.pkg_version)]
+                .into_iter()
+                .map(|text| {
+                    Label::new(text)
+                        .secondary()
+                        .with_font_size(LABEL_FONT_SIZE)
+                        .with_padding(0.0, 0.0)
+                })
+                .collect();
 
         Self {
             id: WidgetId::new(),
@@ -135,7 +139,8 @@ impl AboutDialog {
                 .with_font_size(TITLE_FONT_SIZE)
                 .with_padding(0.0, 0.0),
             info_rows,
-            copy_button: Button::new(localizer.text("about-copy"))
+            copy_button: AppIcon::Copy
+                .text_button_or_label(localizer.text("about-copy"))
                 .minimal()
                 .on_click(app_shell_copy_system_info_action(info.format(&localizer))),
             close_button: Button::new(localizer.text("about-close"))
@@ -174,16 +179,23 @@ impl Widget for AboutDialog {
             ));
             y += ROW_GAP;
         }
-        let close_x = self.card.x + self.card.width - CONTENT_PADDING - BUTTON_WIDTH;
+        let button_width = BUTTON_WIDTH.min(((content.width - BUTTON_GAP) * 0.5).max(0.0));
+        let close_x = content.x + content.width - button_width;
         let button_y = self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT;
+        let copy_width = self
+            .copy_button
+            .measure(LayoutConstraint::LOOSE)
+            .width
+            .max(button_width)
+            .min((close_x - content.x - BUTTON_GAP).max(0.0));
         self.copy_button.layout(Rect::new(
-            close_x - BUTTON_WIDTH - BUTTON_GAP,
+            close_x - copy_width - BUTTON_GAP,
             button_y,
-            BUTTON_WIDTH,
+            copy_width,
             BUTTON_HEIGHT,
         ));
         self.close_button
-            .layout(Rect::new(close_x, button_y, BUTTON_WIDTH, BUTTON_HEIGHT));
+            .layout(Rect::new(close_x, button_y, button_width, BUTTON_HEIGHT));
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {

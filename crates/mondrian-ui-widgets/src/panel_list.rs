@@ -397,8 +397,17 @@ impl PanelList {
     }
 
     /// Add a searchable filter field above the list rows.
-    pub fn with_filter(mut self, placeholder: impl Into<String>) -> Self {
-        let mut input = TextInput::new(placeholder);
+    pub fn with_filter(self, placeholder: impl Into<String>) -> Self {
+        self.with_filter_icon(placeholder, None)
+    }
+
+    /// Create the filter field with an optional decorative search icon.
+    pub fn with_filter_icon(
+        mut self,
+        placeholder: impl Into<String>,
+        icon: Option<VectorIcon>,
+    ) -> Self {
+        let mut input = TextInput::new(placeholder).with_search_icon(icon);
         if !self.filter_query.is_empty() {
             input.set_text(self.filter_query.clone());
         }
@@ -1316,6 +1325,10 @@ impl Widget for PanelList {
                 visual.focus_radius,
             );
         }
+    }
+
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::DragSource
     }
 
     fn hit_test(&self, point: Point) -> bool {

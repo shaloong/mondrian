@@ -181,6 +181,7 @@ pub(super) fn layer_section(
                 FlexChild::flex(Box::new(blend_column), 2.0),
             ])
             .stack_below(current_theme().spacing.inspector_field_height * 7.0)
+            .with_max_width(current_theme().spacing.inspector_field_height * 13.0)
             .with_gap(current_theme().spacing.sm)
             .with_align_items(AlignItems::Stretch);
             section.push_row(
@@ -218,6 +219,7 @@ fn property_label(text: &str) -> Label {
 
 fn control_row(children: Vec<FlexChild>) -> FlexContainer {
     FlexContainer::row(children)
+        .with_max_width(current_theme().spacing.inspector_field_height * 11.0)
         .with_gap(current_theme().spacing.sm)
         .with_align_items(AlignItems::Center)
 }

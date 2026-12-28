@@ -1,5 +1,6 @@
 """Regression checks for scripts/cargo_test.py. Run with python scripts/test_scratch.py."""
 
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +12,34 @@ from cargo_test import main, run_tests
 
 
 class ScratchTests(unittest.TestCase):
+    def test_graphics_loader_policy_is_local_to_linux_test_children(self):
+        key = "VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING"
+        for platform, initial, expected in (
+            ("linux", None, "1"),
+            ("linux", "1", "1"),
+            ("darwin", None, None),
+            ("win32", "0", "0"),
+        ):
+            with self.subTest(platform=platform, initial=initial), patch.dict(os.environ):
+                if initial is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = initial
+                with patch("cargo_test.sys.platform", platform), patch("cargo_test.subprocess.run") as run:
+                    run.return_value.returncode = 0
+                    self.assertEqual(main(["--workspace"]), 0)
+                    self.assertEqual(run.call_args.kwargs["env"].get(key), expected)
+                self.assertEqual(os.environ.get(key), initial)
+
+    def test_conflicting_linux_loader_policy_stops_before_running_tests(self):
+        key = "VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING"
+        with patch.dict(os.environ, {key: "0"}), patch("cargo_test.sys.platform", "linux"):
+            with patch("cargo_test.subprocess.run") as run, patch("cargo_test.sys.stderr") as error:
+                self.assertEqual(main([]), 2)
+                run.assert_not_called()
+                self.assertIn(key, str(error.write.call_args_list))
+                self.assertEqual(os.environ[key], "0")
+
     def test_cargo_receives_the_complete_invocation(self):
         args = ["-p", "mondrian-app", "--all-targets", "-j1", "--", "--test-threads=1"]
         with patch("cargo_test.subprocess.run") as run:

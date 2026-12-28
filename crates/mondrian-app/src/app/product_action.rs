@@ -147,6 +147,10 @@ pub const PROJECT_CREATE_WITH_SETTINGS: &str = "create_with_settings";
 pub const PROJECT_UPDATE_NEW_SEQUENCE_DEFAULTS: &str = "update_new_sequence_defaults";
 /// External action name for atomically replacing the Project-wide color engine.
 pub const PROJECT_UPDATE_COLOR_ENVIRONMENT: &str = "update_color_environment";
+/// External action name for one atomic edit of project preferences.
+pub const PROJECT_UPDATE_SETTINGS: &str = "update_settings";
+/// Retry a failed recovery-point write without manually saving the project.
+pub const PROJECT_RETRY_AUTOSAVE: &str = "retry_autosave";
 /// External action name for recovering a Project from an autosave snapshot.
 pub const PROJECT_RECOVER_FROM_AUTOSAVE: &str = "recover_from_autosave";
 
@@ -159,6 +163,8 @@ pub const SEQUENCE_RETURN_TO_PARENT: &str = "return_to_parent";
 pub const SEQUENCE_SET_ACTIVE_DEFAULT: &str = "set_active_default";
 /// External action name for creating a new Sequence from Project defaults.
 pub const SEQUENCE_NEW: &str = "new";
+/// External action for creating a named Sequence, optionally from an existing one.
+pub const SEQUENCE_CREATE_NAMED: &str = "create_named";
 /// External action name for switching the active Sequence.
 pub const SEQUENCE_SWITCH_ACTIVE: &str = "switch_active";
 /// External action name for entering a nested Sequence from the active parent.
@@ -295,6 +301,8 @@ pub const ASSET_CREATE_FOLDER: &str = "create_folder";
 pub const ASSET_IMPORT_FILES: &str = "import_files";
 /// External action name for relinking one Asset to a replacement file.
 pub const ASSET_RELINK: &str = "relink";
+/// External action for deciding a pending relink against a specific candidate.
+pub const ASSET_DECIDE_RELINK: &str = "decide_relink";
 /// External action name for changing persistent media interpretation.
 pub const ASSET_SET_INTERPRETATION: &str = "set_interpretation";
 /// External action name for renaming one Asset.
@@ -364,6 +372,8 @@ pub enum AssetProductAction {
     ImportFiles(Box<AssetImportFilesPayload>),
     /// Relink one stable Asset identity to a replacement file.
     Relink(AssetRelinkPayload),
+    /// Accept or decline one prepared replacement with conflicting probe facts.
+    DecideRelink(AssetRelinkDecision),
     /// Replace one Asset's persistent media interpretation.
     SetInterpretation(AssetSetInterpretationPayload),
     /// Rename one Asset.
@@ -389,6 +399,10 @@ pub enum ProjectProductAction {
     UpdateNewSequenceDefaults(ProjectUpdateNewSequenceDefaultsPayload),
     /// Atomically replace the Project-wide color engine.
     UpdateColorEnvironment(ProjectUpdateColorEnvironmentPayload),
+    /// Update proxy policy and color engine in a single undo step.
+    UpdateSettings(ProjectUpdateSettingsPayload),
+    /// Retry the current Session's failed autosave using a fresh snapshot.
+    RetryAutosave,
     /// Recover one exact durable autosave candidate.
     RecoverFromAutosave(ProjectRecoverFromAutosavePayload),
 }
@@ -402,6 +416,8 @@ pub enum SequenceProductAction {
     SetActiveDefault,
     /// Create a new Sequence from Project defaults.
     New,
+    /// Create or fork a Sequence and assign the chosen name in one edit.
+    CreateNamed(SequenceCreateNamedPayload),
     /// Switch the active Sequence.
     SwitchActive(SequenceTargetPayload),
     /// Enter one child Sequence referenced by the active parent Timeline.
@@ -1006,6 +1022,9 @@ impl ProductAction {
                 ASSET_IMPORT_FILES => Ok(Some(Self::Asset(AssetProductAction::ImportFiles(
                     Box::new(decode_payload(namespace, name, payload)?),
                 )))),
+                ASSET_DECIDE_RELINK => Ok(Some(Self::Asset(AssetProductAction::DecideRelink(
+                    decode_payload(namespace, name, payload)?,
+                )))),
                 ASSET_RELINK => Ok(Some(Self::Asset(AssetProductAction::Relink(
                     decode_payload(namespace, name, payload)?,
                 )))),
@@ -1103,6 +1122,13 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
+                PROJECT_RETRY_AUTOSAVE => {
+                    decode_payload::<()>(namespace, name, payload)?;
+                    Ok(Some(Self::Project(ProjectProductAction::RetryAutosave)))
+                }
+                PROJECT_UPDATE_SETTINGS => Ok(Some(Self::Project(
+                    ProjectProductAction::UpdateSettings(decode_payload(namespace, name, payload)?),
+                ))),
                 PROJECT_RECOVER_FROM_AUTOSAVE => Ok(Some(Self::Project(
                     ProjectProductAction::RecoverFromAutosave(decode_payload(
                         namespace, name, payload,
@@ -1125,6 +1151,9 @@ impl ProductAction {
                     decode_payload::<()>(namespace, name, payload)?;
                     Ok(Some(Self::Sequence(SequenceProductAction::New)))
                 }
+                SEQUENCE_CREATE_NAMED => Ok(Some(Self::Sequence(
+                    SequenceProductAction::CreateNamed(decode_payload(namespace, name, payload)?),
+                ))),
                 SEQUENCE_SWITCH_ACTIVE => Ok(Some(Self::Sequence(
                     SequenceProductAction::SwitchActive(decode_payload(namespace, name, payload)?),
                 ))),
@@ -1419,6 +1448,11 @@ impl ProductAction {
             Self::Asset(AssetProductAction::ImportFiles(payload)) => (
                 ASSET_NAMESPACE,
                 ASSET_IMPORT_FILES,
+                serde_json::json!(payload),
+            ),
+            Self::Asset(AssetProductAction::DecideRelink(payload)) => (
+                ASSET_NAMESPACE,
+                ASSET_DECIDE_RELINK,
                 serde_json::json!(payload),
             ),
             Self::Asset(AssetProductAction::Relink(payload)) => {
@@ -1720,6 +1754,16 @@ impl ProductAction {
                 PROJECT_UPDATE_COLOR_ENVIRONMENT,
                 serde_json::json!(payload),
             ),
+            Self::Project(ProjectProductAction::RetryAutosave) => (
+                PROJECT_NAMESPACE,
+                PROJECT_RETRY_AUTOSAVE,
+                serde_json::Value::Null,
+            ),
+            Self::Project(ProjectProductAction::UpdateSettings(payload)) => (
+                PROJECT_NAMESPACE,
+                PROJECT_UPDATE_SETTINGS,
+                serde_json::json!(payload),
+            ),
             Self::Project(ProjectProductAction::RecoverFromAutosave(payload)) => (
                 PROJECT_NAMESPACE,
                 PROJECT_RECOVER_FROM_AUTOSAVE,
@@ -1738,6 +1782,11 @@ impl ProductAction {
             Self::Sequence(SequenceProductAction::New) => {
                 (SEQUENCE_NAMESPACE, SEQUENCE_NEW, serde_json::Value::Null)
             }
+            Self::Sequence(SequenceProductAction::CreateNamed(payload)) => (
+                SEQUENCE_NAMESPACE,
+                SEQUENCE_CREATE_NAMED,
+                serde_json::json!(payload),
+            ),
             Self::Sequence(SequenceProductAction::SwitchActive(payload)) => (
                 SEQUENCE_NAMESPACE,
                 SEQUENCE_SWITCH_ACTIVE,
@@ -2035,6 +2084,20 @@ pub struct AssetRelinkPayload {
     pub asset_id: AssetId,
     /// Replacement media path.
     pub path: PathBuf,
+}
+
+/// Decision bound to a single probed candidate within the active library binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetRelinkDecision {
+    /// Asset whose source was reviewed.
+    pub asset_id: AssetId,
+    /// Current library generation.
+    pub generation: u64,
+    /// Specific probe attempt whose facts were shown.
+    pub operation_id: u64,
+    /// Commit this exact candidate, or discard it without publishing a change.
+    pub accept: bool,
 }
 
 /// Replace one Asset's persistent media interpretation intent.
@@ -2673,12 +2736,32 @@ pub struct ProjectUpdateColorEnvironmentPayload {
     pub color_environment: ProjectColorEnvironment,
 }
 
+/// Project fields edited together in the Project Settings form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectUpdateSettingsPayload {
+    /// Whether preview and automatic generation may use project proxies.
+    pub proxy_enabled: bool,
+    /// Only supplied when the user also changed the color engine.
+    pub color_environment: Option<ProjectColorEnvironment>,
+}
+
 /// Recover a Project from one exact durable autosave candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectRecoverFromAutosavePayload {
     /// Exact discovery evidence selected by the user.
     pub candidate: CrashRecoveryCandidate,
+}
+
+/// Create from project defaults or duplicate an existing Sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceCreateNamedPayload {
+    /// Display name chosen by the author.
+    pub name: String,
+    /// Fork the referenced Sequence when present.
+    pub duplicate_of: Option<SequenceId>,
 }
 
 /// Target one Project Sequence from a product operation.
@@ -3448,6 +3531,10 @@ impl<'a> ProductActionAvailability<'a> {
             AssetProductAction::Relink(payload) => {
                 asset_exists(payload.asset_id) && !payload.path.as_os_str().is_empty()
             }
+            AssetProductAction::DecideRelink(decision) => {
+                self.state.pending_relink_decision()
+                    == Some(AssetRelinkDecision { accept: false, ..*decision })
+            }
             AssetProductAction::SetInterpretation(payload) => asset_record(payload.asset_id)
                 .is_some_and(|asset| asset.interpretation != payload.interpretation),
             AssetProductAction::Rename(payload) => {
@@ -3753,6 +3840,20 @@ impl<'a> ProductActionAvailability<'a> {
                     session.document().color_environment != payload.color_environment
                 })
             }
+            ProjectProductAction::RetryAutosave => {
+                self.state.save_retry_available()
+                    && self.state.save_recovery().is_some_and(|issue| issue.autosave)
+            }
+            ProjectProductAction::UpdateSettings(payload) => {
+                self.state.authoring.as_ref().is_some_and(|session| {
+                    let document = session.document();
+                    document.settings.proxy_enabled != payload.proxy_enabled
+                        || payload
+                            .color_environment
+                            .as_ref()
+                            .is_some_and(|color| *color != document.color_environment)
+                })
+            }
         }
     }
 
@@ -3768,6 +3869,12 @@ impl<'a> ProductActionAvailability<'a> {
                 document.sequences.default_sequence_id != active
             }
             SequenceProductAction::New => true,
+            SequenceProductAction::CreateNamed(payload) => {
+                !payload.name.trim().is_empty()
+                    && payload
+                        .duplicate_of
+                        .is_none_or(|id| document.sequences.sequence(id).is_some())
+            }
             SequenceProductAction::SwitchActive(payload) => {
                 active != payload.sequence_id
                     && document.sequences.sequence(payload.sequence_id).is_some()
@@ -3779,8 +3886,7 @@ impl<'a> ProductActionAvailability<'a> {
                 document.sequences.sequence(payload.sequence_id).is_some()
             }
             SequenceProductAction::Delete(payload) => {
-                document.sequences.sequences.len() > 1
-                    && document.sequences.sequence(payload.sequence_id).is_some()
+                self.state.can_delete_sequence(payload.sequence_id)
             }
             SequenceProductAction::UpdateSettings(payload) => {
                 document.sequences.sequence(payload.sequence_id).is_some_and(|sequence| {
@@ -4539,6 +4645,12 @@ mod tests {
                 asset_id,
                 path: PathBuf::from("replacement.mov"),
             })),
+            ProductAction::Asset(AssetProductAction::DecideRelink(AssetRelinkDecision {
+                asset_id,
+                generation: 2,
+                operation_id: 8,
+                accept: true,
+            })),
             ProductAction::Asset(AssetProductAction::SetInterpretation(
                 AssetSetInterpretationPayload {
                     asset_id,
@@ -4826,6 +4938,10 @@ mod tests {
                     color_environment: ProjectColorEnvironment::default(),
                 },
             )),
+            ProductAction::Project(ProjectProductAction::RetryAutosave),
+            ProductAction::Project(ProjectProductAction::UpdateSettings(
+                ProjectUpdateSettingsPayload { proxy_enabled: true, color_environment: None },
+            )),
             ProductAction::Project(ProjectProductAction::RecoverFromAutosave(
                 ProjectRecoverFromAutosavePayload {
                     candidate: CrashRecoveryCandidate {
@@ -4860,6 +4976,9 @@ mod tests {
             ProductAction::Sequence(SequenceProductAction::ReturnToParent),
             ProductAction::Sequence(SequenceProductAction::SetActiveDefault),
             ProductAction::Sequence(SequenceProductAction::New),
+            ProductAction::Sequence(SequenceProductAction::CreateNamed(
+                SequenceCreateNamedPayload { name: "Rough cut".into(), duplicate_of: None },
+            )),
             ProductAction::Sequence(SequenceProductAction::SwitchActive(SequenceTargetPayload {
                 sequence_id,
             })),
