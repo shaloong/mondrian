@@ -3426,6 +3426,28 @@ impl CpuColorFrame {
         Self::working_with_composite_projection(frame, false)
     }
 
+    /// Convert a complete temporal result into a projected timeline picture.
+    /// Preview and Export must use the same taps when a later GPU composite
+    /// transforms this raster. Keep the allocation when no cache shares it.
+    pub fn from_temporal_tile(
+        tile: mondrian_effects::EffectFrameTileF32,
+        color_space: WorkingColorSpace,
+    ) -> Result<Self, &'static str> {
+        if tile.roi() != tile.frame_extent().full_frame_roi() {
+            return Err("temporal execution did not produce a full-frame result");
+        }
+        Ok(Self::working_with_bilinear_projection(
+            WorkingRgbaF32Frame {
+                alpha: ColorFrameAlpha::StraightCoverage,
+                sampling: tile.sampling(),
+                width: tile.frame_extent().width(),
+                height: tile.frame_extent().height(),
+                data: tile.try_into_pixels().unwrap_or_else(|shared| shared.pixels().to_vec()),
+                color_space,
+            },
+        ))
+    }
+
     /// Wrap a working frame whose canvas projection uses bilinear sampling.
     pub fn working_with_bilinear_projection(frame: WorkingRgbaF32Frame) -> Self {
         Self::working_with_composite_projection(frame, true)
@@ -4220,6 +4242,34 @@ fn create_color_frame_view_and_sampler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporal_picture_preserves_projection_and_rejects_partial_tiles() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{EffectFrameExtent, EffectFrameTileF32, EffectPixelRoi};
+        let extent = EffectFrameExtent::new(2, 1);
+        let tile = |width| {
+            EffectFrameTileF32::new(
+                TimelineTime::ZERO,
+                extent,
+                ImageSampling::UNIT_SQUARE,
+                EffectPixelRoi::new(0, 0, width, 1),
+                0,
+                vec![[1.5, 0.0, -0.25, 0.5]; width as usize],
+            )
+            .unwrap()
+        };
+        let full = tile(2);
+        let pixels = full.pixels().as_ptr();
+        let frame =
+            CpuColorFrame::from_temporal_tile(full, WorkingColorSpace::LinearRec2020).unwrap();
+        assert!(frame.uses_bilinear_composite_projection());
+        assert_eq!(frame.rgba_f32().data.as_ptr(), pixels);
+        assert_eq!(frame.rgba_f32().data, [[1.5, 0.0, -0.25, 0.5]; 2]);
+        assert!(
+            CpuColorFrame::from_temporal_tile(tile(1), WorkingColorSpace::LinearRec2020).is_err()
+        );
+    }
 
     #[test]
     fn source_alpha_normalization_unassociates_encoded_premultiplied_rgb() {

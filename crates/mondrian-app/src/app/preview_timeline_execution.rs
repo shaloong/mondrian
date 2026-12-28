@@ -2875,15 +2875,6 @@ where
                 .with_exclusive_instance_wait(exclusive_instance_wait),
             )
         })?;
-        let tile = output.tile();
-        if tile.roi() != tile.frame_extent().full_frame_roi() {
-            return Err(PreviewTimelineAbort::Unavailable(
-                PreviewUnavailability::failed(
-                    PreviewOutputStage::TimelineComposite,
-                    "Preview temporal execution did not produce a full-frame result",
-                ),
-            ));
-        }
         let identity = output.cache_identity().ok_or_else(|| {
             PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
                 PreviewOutputStage::TimelineComposite,
@@ -2907,14 +2898,14 @@ where
                 })
             });
         let frame = MediaPreviewFrame::from_working(
-            CpuColorFrame::working_with_bilinear_projection(WorkingRgbaF32Frame {
-                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                sampling: tile.sampling(),
-                width: tile.frame_extent().width(),
-                height: tile.frame_extent().height(),
-                data: tile.try_into_pixels().unwrap_or_else(|shared| shared.pixels().to_vec()),
-                color_space: color_context.working_color_space(),
-            }),
+            CpuColorFrame::from_temporal_tile(tile, color_context.working_color_space()).map_err(
+                |reason| {
+                    PreviewUnavailability::failed(
+                        PreviewOutputStage::TimelineComposite,
+                        format!("Preview {reason}"),
+                    )
+                },
+            )?,
             ready.logical_resolution,
             PreviewSemanticIdentity::from_complete_fingerprint(identity),
             ready.presentation_quality,

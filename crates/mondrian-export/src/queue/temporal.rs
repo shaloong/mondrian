@@ -142,21 +142,8 @@ pub(super) fn resolve_export_temporal_batches(
             }
             .map_err(|error| format!("export temporal Effect execution failed: {error}"))?
         };
-        let tile = output.tile();
-        if tile.roi() != tile.frame_extent().full_frame_roi() {
-            return Err(
-                "export temporal execution did not produce the required full-frame result"
-                    .to_owned(),
-            );
-        }
-        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-            sampling: tile.sampling(),
-            width: tile.frame_extent().width(),
-            height: tile.frame_extent().height(),
-            data: tile.pixels().to_vec(),
-            color_space: color_context.working_color_space(),
-        });
+        let frame = CpuColorFrame::from_temporal_tile(output.into_tile(), working_color_space)
+            .map_err(|reason| format!("export {reason}"))?;
         let layer = PreparedExportTemporalLayer {
             frame,
             source_resolution: source_resolution.unwrap_or(resolution),
