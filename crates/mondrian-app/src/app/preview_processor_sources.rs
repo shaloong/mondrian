@@ -1350,85 +1350,34 @@ impl PreviewTimelineProcessorSources<'_, '_> {
 }
 
 impl PreviewProcessorSourceClient<'_> {
-    /// Ask Runtime for one already-bound source wave within the original job.
-    /// The returned frames own their leases until the caller releases the wave.
-    /// Reference roots may release current attribution between calls.
-    #[cfg(test)]
-    pub(crate) fn request_frozen_frames(
+    /// Reference roots release current attribution as soon as each wave is
+    /// consumed. Use the same bounded, deadline-aware transport as live inputs.
+    pub(super) fn fetch_reference_frames(
         &mut self,
         keys: &[MediaPreviewKey],
         deadline: Option<Instant>,
-        release_current_after_use: bool,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
-        let unavailable = |reason: String| -> EffectTemporalExecutionError {
-            mondrian_effects::EffectExecutionError::InputUnavailable { reason }.into()
-        };
-        control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        if keys.len() > MAX_SOURCE_REQUEST_FRAMES {
-            return Err(unavailable(
-                "source dependency batch exceeds the host frame limit".into(),
-            ));
-        }
-        let (reply, receiver) = mpsc::sync_channel(1);
-        let active = Arc::new(AtomicBool::new(true));
-        let _owner = SourceWaitOwner(active.clone());
         let mut policy = self.work.policy;
-        if release_current_after_use
-            && let MediaPreviewRequestIntent::Current(demand) = policy.intent
-        {
+        if let MediaPreviewRequestIntent::Current(demand) = policy.intent {
             policy.intent = MediaPreviewRequestIntent::CurrentReference(demand);
         }
-        if let Some(deadline) = deadline {
-            policy.deadline = Some(policy.deadline.map_or(deadline, |own| own.min(deadline)));
-        }
-        let mut request = PreviewProcessorSourceRequest {
-            scope: self.scope,
-            policy,
-            demand: PreviewProcessorSourceDemand::Media {
-                keys: keys.to_vec(),
-                ready: vec![None; keys.len()],
-                reply,
-            },
-            active,
-            retry_admission: false,
-        };
-        loop {
-            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-            match (self.publish)(request) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(back)) => {
-                    request = back;
-                    std::thread::park_timeout(SOURCE_WAIT_POLL);
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-                    return Err(unavailable("source request transport disconnected".into()));
-                }
-            }
-        }
-        loop {
-            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-            match receiver.recv_timeout(SOURCE_WAIT_POLL) {
-                Ok(Ok(frames)) => return Ok(frames),
-                Ok(Err(reason)) => return Err(unavailable(reason.detail().to_owned())),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-                    return Err(unavailable("source request owner retired".into()));
-                }
-            }
-        }
+        self.fetch_media(keys.to_vec(), policy, deadline, control)
     }
-}
 
-impl PreviewProcessorSourceClient<'_> {
     pub(super) fn fetch(
         &mut self,
         keys: Vec<MediaPreviewKey>,
+        deadline: Option<Instant>,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
+        self.fetch_media(keys, self.work.policy, deadline, control)
+    }
+
+    fn fetch_media(
+        &mut self,
+        keys: Vec<MediaPreviewKey>,
+        policy: PreviewMediaWorkPolicy,
         deadline: Option<Instant>,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
@@ -1438,7 +1387,7 @@ impl PreviewProcessorSourceClient<'_> {
         if keys.is_empty() || keys.len() > MAX_SOURCE_REQUEST_FRAMES {
             return Err(unavailable("invalid source dependency batch size".into()));
         }
-        self.fetch_source(deadline, control, |reply| {
+        self.fetch_source(policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::Media { ready: vec![None; keys.len()], keys, reply }
         })
     }
@@ -1449,7 +1398,7 @@ impl PreviewProcessorSourceClient<'_> {
         deadline: Option<Instant>,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<BasicTitleRasterFrame, EffectTemporalExecutionError> {
-        self.fetch_source(deadline, control, |reply| {
+        self.fetch_source(self.work.policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::Title { request, reply }
         })
     }
@@ -1461,7 +1410,7 @@ impl PreviewProcessorSourceClient<'_> {
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<mondrian_renderer::BasicTitleRasterMetadata, EffectTemporalExecutionError> {
         let identity = request.identity();
-        let metadata = self.fetch_source(deadline, control, |reply| {
+        let metadata = self.fetch_source(self.work.policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::TitleMetadata { request, reply }
         })?;
         if !metadata.matches_request(identity) {
@@ -1524,6 +1473,7 @@ impl PreviewProcessorSourceClient<'_> {
     /// backpressure and shortened deadline; replies keep their physical types.
     fn fetch_source<T>(
         &mut self,
+        mut policy: PreviewMediaWorkPolicy,
         deadline: Option<Instant>,
         control: &mut EffectProcessorControl<'_>,
         demand: impl FnOnce(mpsc::SyncSender<SourceReply<T>>) -> PreviewProcessorSourceDemand,
@@ -1531,7 +1481,6 @@ impl PreviewProcessorSourceClient<'_> {
         let unavailable = |reason: String| -> EffectTemporalExecutionError {
             mondrian_effects::EffectExecutionError::InputUnavailable { reason }.into()
         };
-        let mut policy = self.work.policy;
         policy.deadline =
             [policy.deadline, deadline, control.deadline()].into_iter().flatten().min();
         let poll_wait = || {

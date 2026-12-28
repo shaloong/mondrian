@@ -739,27 +739,31 @@ fn original_preview_node_prepares_historical_named_pixels_on_the_existing_transp
             assert_eq!(requested_keys.len(), 1);
             assert_eq!(requested_keys[0].source_sample().time(), time);
             let resolution = node.execution_resolution();
+            let frozen_key = requested_keys[0].clone();
             assert!(request.poll(
-                |_, _| PreviewTimelineMediaFrame::Ready(MediaPreviewFrame::from_working(
-                    CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
-                        width: resolution.width,
-                        height: resolution.height,
-                        sampling: ImageSampling::UNIT_SQUARE,
-                        data: vec![
-                            [4., 2., -1., 1.];
-                            (resolution.width * resolution.height) as usize
-                        ],
-                        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                        color_space: color.working_color_space()
-                    }),
-                    resolution,
-                    crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
-                        b"named-source-node-control"
+                |_, _| PreviewTimelineMediaFrame::Ready(
+                    MediaPreviewFrame::from_working(
+                        CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                            width: resolution.width,
+                            height: resolution.height,
+                            sampling: ImageSampling::UNIT_SQUARE,
+                            data: vec![
+                                [4., 2., -1., 1.];
+                                (resolution.width * resolution.height) as usize
+                            ],
+                            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            color_space: color.working_color_space()
+                        }),
+                        resolution,
+                        crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                            b"named-source-node-control"
+                        )
+                        .finish_identity(),
+                        mondrian_playback::FramePresentationQuality::Ready,
+                        crate::app::preview_execution::PreviewDecodeExecutionSummary::default(),
                     )
-                    .finish_identity(),
-                    mondrian_playback::FramePresentationQuality::Ready,
-                    crate::app::preview_execution::PreviewDecodeExecutionSummary::default(),
-                )),
+                    .with_source_key(frozen_key.clone())
+                ),
                 |_| panic!("media control must not dispatch a title"),
                 |_| panic!("pixel fixture must not request title geometry"),
             ));

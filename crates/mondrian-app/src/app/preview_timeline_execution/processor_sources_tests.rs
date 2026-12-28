@@ -271,7 +271,7 @@ fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
                 assert_eq!(picture.video_stream_index, 7);
                 assert_eq!(picture.extent, original_extent);
                 keys.push(key.clone());
-                PreviewTimelineMediaFrame::Ready(frame(key.clone()))
+                PreviewTimelineMediaFrame::Ready(frame(key.clone()).with_source_key(key.clone()))
             },
             |_| panic!("media control must not dispatch a title"),
             |_| panic!("pixel fixture must not request title geometry"),

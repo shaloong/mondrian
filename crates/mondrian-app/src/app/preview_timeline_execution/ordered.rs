@@ -477,16 +477,8 @@ impl OrderedPreview {
         // Only the requested frame contributes retained diagnostics and
         // feedback. All frames still validate their native results.
         let feedback_start = control.feedback_count();
-        let (root_output, nested_facts) = execute_preview_closure(
-            &closure,
-            work,
-            scratch,
-            control,
-            Some(&mut client),
-            None,
-            blocked,
-            None,
-        )?;
+        let (root_output, nested_facts) =
+            execute_preview_closure(&closure, work, scratch, control, Some(&mut client), blocked)?;
         let PreparedPreviewVisualOutput::Root { elements, .. } = root_output else {
             return Err(unavailable("ordered Preview expected a root composite"));
         };

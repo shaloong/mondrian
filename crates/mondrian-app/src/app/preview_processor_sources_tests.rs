@@ -564,23 +564,26 @@ fn node_scoped_source_consumer_keeps_duplicate_instances_and_refuses_foreign_nod
         };
         let resolution = node.execution_resolution();
         assert!(request.poll(
-            |_, _| PreviewTimelineMediaFrame::Ready(MediaPreviewFrame::from_working(
-                CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
-                    width: resolution.width,
-                    height: resolution.height,
-                    sampling: ImageSampling::UNIT_SQUARE,
-                    data: vec![pixel; (resolution.width * resolution.height) as usize],
-                    alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                    color_space: node.color_context().working_color_space()
-                }),
-                resolution,
-                crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
-                    b"node-source-control"
+            |_, _| PreviewTimelineMediaFrame::Ready(
+                MediaPreviewFrame::from_working(
+                    CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                        width: resolution.width,
+                        height: resolution.height,
+                        sampling: ImageSampling::UNIT_SQUARE,
+                        data: vec![pixel; (resolution.width * resolution.height) as usize],
+                        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                        color_space: node.color_context().working_color_space()
+                    }),
+                    resolution,
+                    crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                        b"node-source-control"
+                    )
+                    .finish_identity(),
+                    mondrian_playback::FramePresentationQuality::Ready,
+                    crate::app::preview_execution::PreviewDecodeExecutionSummary::default()
                 )
-                .finish_identity(),
-                mondrian_playback::FramePresentationQuality::Ready,
-                crate::app::preview_execution::PreviewDecodeExecutionSummary::default()
-            )),
+                .with_source_key(keys[index].clone())
+            ),
             |_| panic!("media control must not dispatch a title"),
             |_| panic!("pixel fixture must not request title geometry"),
         ));
@@ -1010,25 +1013,28 @@ fn processor_source_reuses_frozen_decode_origin_for_exact_historical_clip_scope(
             );
             published.push(requested_keys[0].clone());
             assert!(request.poll(
-                |_, _| PreviewTimelineMediaFrame::Ready(MediaPreviewFrame::from_working(
-                    CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
-                        width: resolution.width,
-                        height: resolution.height,
-                        sampling: ImageSampling::UNIT_SQUARE,
-                        data: vec![pixel],
-                        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                        color_space: WorkingColorSpace::LinearRec709,
-                    }),
-                    resolution,
-                    crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
-                        b"exact-source-origin"
+                |_, _| PreviewTimelineMediaFrame::Ready(
+                    MediaPreviewFrame::from_working(
+                        CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                            width: resolution.width,
+                            height: resolution.height,
+                            sampling: ImageSampling::UNIT_SQUARE,
+                            data: vec![pixel],
+                            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            color_space: WorkingColorSpace::LinearRec709,
+                        }),
+                        resolution,
+                        crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                            b"exact-source-origin"
+                        )
+                        .finish_identity(),
+                        mondrian_playback::FramePresentationQuality::Ready,
+                        crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
+                            mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu
+                        ),
                     )
-                    .finish_identity(),
-                    mondrian_playback::FramePresentationQuality::Ready,
-                    crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
-                        mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu
-                    ),
-                )),
+                    .with_source_key(expected_key.clone())
+                ),
                 |_| panic!("media control must not dispatch a title"),
                 |_| panic!("pixel fixture must not request title geometry"),
             ));
@@ -1483,7 +1489,7 @@ fn processor_source_frozen_waves_retire_before_the_next_reference() {
     let mut control = EffectProcessorControl::uncancelled();
     for key in &keys {
         let frames = client
-            .request_frozen_frames(std::slice::from_ref(key), None, true, &mut control)
+            .fetch_reference_frames(std::slice::from_ref(key), None, &mut control)
             .unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].source_key(), Some(key));
@@ -1509,7 +1515,7 @@ fn processor_source_frozen_waves_retire_before_the_next_reference() {
         Ok(())
     };
     let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish_wrong_sample);
-    let rejected = client.request_frozen_frames(&keys[1..], None, true, &mut control);
+    let rejected = client.fetch_reference_frames(&keys[1..], None, &mut control);
     assert!(
         rejected.is_err(),
         "another sample must not enter the reference wave"

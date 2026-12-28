@@ -1,7 +1,7 @@
 //! Prepare frozen reference addresses and resolve one reference root at a time.
 
 use mondrian_core::TimelineTime;
-use mondrian_effects::{EffectProcessorControl, EffectTemporalExecutionError};
+use mondrian_effects::EffectProcessorControl;
 use mondrian_renderer::clean_plate::{
     CleanPlateCaptureGrant, CleanPlateGrid, CleanPlateReductionBackend, CleanPlateReductionRequest,
     PreparedCleanPlateDemand,
@@ -24,30 +24,6 @@ pub(crate) type FreezeMedia<'a> = dyn FnMut(
     ) -> Result<MediaPreviewKey, PreviewUnavailability>
     + 'a;
 pub(super) type ResolvedPlates = HashMap<PreparedVisualAuxiliaryKey, MediaPreviewFrame>;
-
-pub(crate) trait ReferenceMedia {
-    fn fetch(
-        &self,
-        keys: &[MediaPreviewKey],
-        control: &mut EffectProcessorControl<'_>,
-    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError>;
-}
-
-impl<F> ReferenceMedia for RefCell<F>
-where
-    F: FnMut(
-        &[MediaPreviewKey],
-        &mut EffectProcessorControl<'_>,
-    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError>,
-{
-    fn fetch(
-        &self,
-        keys: &[MediaPreviewKey],
-        control: &mut EffectProcessorControl<'_>,
-    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
-        (self.borrow_mut())(keys, control)
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Plan {
@@ -420,7 +396,7 @@ where
 }
 
 pub(super) fn reduce_node<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
 ) -> Result<ResolvedPlates, PreviewTimelineAbort> {
     let mut resolved = HashMap::new();
@@ -458,9 +434,8 @@ pub(super) fn reduce_node<MediaFrame, TitleFrame>(
         let mut render = |reference: &Reference, control: &mut EffectProcessorControl<'_>| {
             reference.render(
                 scratch,
-                execution.fetch_references,
+                execution.processor_client.as_deref_mut(),
                 execution.reference_titles,
-                execution.processor_inputs.as_deref_mut(),
                 execution.blocked,
                 control,
             )
@@ -480,7 +455,7 @@ pub(super) fn reduce_node<MediaFrame, TitleFrame>(
             fingerprint
                 .unwrap_or_else(|| frame.identity().semantic_fingerprint())
                 .hash(&mut identity);
-            let mut prepared = frame
+            let prepared = frame
                 .working_frame_with_session(scratch.borrow_mut().color_execution_mut())
                 .map_err(error)?;
             Ok::<_, PreviewTimelineAbort>(prepared.frame)
@@ -582,20 +557,24 @@ impl Reference {
     fn render(
         &self,
         scratch: &RefCell<TimelineCompositeScratch>,
-        fetch: Option<&dyn ReferenceMedia>,
+        mut client: Option<
+            &mut crate::app::preview_processor_sources::PreviewProcessorSourceClient<'_>,
+        >,
         title_rasterizer: &RefCell<mondrian_renderer::BasicTitleRasterizer>,
-        processor_inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
         blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<MediaPreviewFrame, PreviewTimelineAbort> {
         let mut sources = self.sources.clone();
         if !self.media.is_empty() {
             let keys = self.media.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>();
-            let frames = fetch
+            let owner = self.closure.node(self.closure.root()).expect("prepared reference root");
+            let deadline = owner.evaluation().execution_request().cancellation().deadline();
+            let frames = client
+                .as_deref_mut()
                 .ok_or_else(|| {
                     history_error("Clean Plate reference media dispatcher is unavailable")
                 })?
-                .fetch(&keys, control)
+                .fetch_reference_frames(&keys, deadline, control)
                 .map_err(error)?;
             if frames.len() != keys.len() {
                 return Err(history_error("Clean Plate reference reply was incomplete"));
@@ -678,12 +657,10 @@ impl Reference {
             scratch,
             facts: Vec::new(),
             control,
-            processor_client: None,
-            processor_inputs,
+            processor_client: client,
             blocked,
             temporal_gpu_input_lease: None,
             plates: Some(&self.plates),
-            fetch_references: fetch,
             reference_titles: title_rasterizer,
         };
         let mut execute = || {

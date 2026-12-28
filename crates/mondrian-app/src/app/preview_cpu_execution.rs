@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use mondrian_core::types::{BlendMode, ColorSpace};
 use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError};
 use mondrian_effects::{
-    mask_path_stroke::MaskPathStrokeError, AutoCorrectError, BallActionError, CompiledEffectGraph,
+    mask_path_stroke::MaskPathStrokeError, AutoCorrectError, CompiledEffectGraph,
     EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
-    PaintBucketError, PixelPollyError, ShadowHighlightError, VegasError,
+    ShadowHighlightError,
 };
 use mondrian_renderer::{
     color::{
@@ -811,6 +811,7 @@ fn duration_us(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use crate::app::preview_unavailability::PreviewUnavailabilityDisposition;
+    use mondrian_effects::{BallActionError, PaintBucketError, PixelPollyError, VegasError};
 
     #[test]
     fn auxiliary_input_refusals_are_blocked_without_processor_feedback() {

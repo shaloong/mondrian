@@ -1626,31 +1626,6 @@ impl PreparedPreviewTimelineWork {
         client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
         blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
     ) -> PreviewTimelineResolution {
-        self.execute_prepared(scratch, control, client, None, blocked, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn execute_with_references(
-        &self,
-        scratch: &RefCell<TimelineCompositeScratch>,
-        control: &mut mondrian_effects::EffectProcessorControl<'_>,
-        inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
-        blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
-        fetch_references: Option<&dyn clean_plate::ReferenceMedia>,
-    ) -> PreviewTimelineResolution {
-        self.execute_prepared(scratch, control, None, inputs, blocked, fetch_references)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn execute_prepared(
-        &self,
-        scratch: &RefCell<TimelineCompositeScratch>,
-        control: &mut mondrian_effects::EffectProcessorControl<'_>,
-        client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
-        inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
-        blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
-        fetch_references: Option<&dyn clean_plate::ReferenceMedia>,
-    ) -> PreviewTimelineResolution {
         let work = self;
         let closure = &self.closure;
         let root_node = closure.node(closure.root()).expect("prepared closure root");
@@ -1669,19 +1644,11 @@ impl PreparedPreviewTimelineWork {
         let target_resolution = root_node.execution_resolution();
         let color_context = root_node.color_context().clone();
         let sampling = self.sampling;
-        let (root, facts) = match execute_preview_closure(
-            closure,
-            work,
-            scratch,
-            control,
-            client,
-            inputs,
-            blocked,
-            fetch_references,
-        ) {
-            Ok(output) => output,
-            Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
-        };
+        let (root, facts) =
+            match execute_preview_closure(closure, work, scratch, control, client, blocked) {
+                Ok(output) => output,
+                Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
+            };
         let PreparedPreviewVisualOutput::Root { elements, resolved_visual_identity } = root else {
             return PreviewTimelineResolution::Unavailable {
                 reason: PreviewUnavailability::failed(
@@ -1789,9 +1756,7 @@ fn execute_preview_closure(
     scratch: &RefCell<TimelineCompositeScratch>,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
-    inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
     blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
-    fetch_references: Option<&dyn clean_plate::ReferenceMedia>,
 ) -> Result<
     (
         PreparedPreviewVisualOutput,
@@ -1835,11 +1800,9 @@ fn execute_preview_closure(
         scratch,
         control,
         processor_client: client,
-        processor_inputs: inputs,
         blocked,
         temporal_gpu_input_lease: work.temporal_gpu_input_lease.get(),
         plates: Some(&work.plates),
-        fetch_references,
         reference_titles: &reference_titles,
         facts: Vec::new(),
     };
@@ -2025,7 +1988,7 @@ enum PreparedPreviewVisualOutput {
     Nested(MediaPreviewFrame),
 }
 
-struct PreviewTimelineExecutionAdapter<'a, 'control, 'client, 'input, MediaFrame, TitleFrame> {
+struct PreviewTimelineExecutionAdapter<'a, 'control, 'client, MediaFrame, TitleFrame> {
     closure: &'a PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>,
     sources: &'a PreviewSourcePreparation,
     media_frame: &'a mut MediaFrame,
@@ -2035,11 +1998,9 @@ struct PreviewTimelineExecutionAdapter<'a, 'control, 'client, 'input, MediaFrame
     control: &'a mut mondrian_effects::EffectProcessorControl<'control>,
     processor_client:
         Option<&'a mut super::preview_processor_sources::PreviewProcessorSourceClient<'client>>,
-    processor_inputs: Option<&'a mut mondrian_renderer::TimelineProcessorInputExecution<'input>>,
     blocked: &'a mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
     temporal_gpu_input_lease: Option<&'a Arc<mondrian_playback::ViewerFrameWorkLease>>,
     plates: Option<&'a clean_plate::Plan>,
-    fetch_references: Option<&'a dyn clean_plate::ReferenceMedia>,
     reference_titles: &'a RefCell<mondrian_renderer::BasicTitleRasterizer>,
 }
 
@@ -2050,7 +2011,7 @@ type PreviewNodeInputs<'a> = PreparedVisualExecutionNodeInputs<
 >;
 
 impl<MediaFrame, TitleFrame> PreparedVisualExecutionAdapter<PreparedTimelinePreviewEffectRoutes>
-    for PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>
+    for PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>
 where
     MediaFrame: FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
     TitleFrame: FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
@@ -2495,7 +2456,7 @@ fn preview_temporal_media_image_domain(
 }
 
 fn prepare_preview_temporal_auxiliary<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     batch: &TimelineTemporalDemandBatch,
     plates: &clean_plate::ResolvedPlates,
@@ -2663,7 +2624,7 @@ fn prepare_preview_temporal_auxiliary<MediaFrame, TitleFrame>(
 }
 
 fn resolve_preview_temporal_batches<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     batches: &[TimelineTemporalDemandBatch],
     plates: &clean_plate::ResolvedPlates,
@@ -2981,7 +2942,7 @@ where
 }
 
 fn resolve_preview_temporal_source<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     materialization: PreparedVisualMaterializationContract,
     target_resolution: Resolution,
@@ -3241,7 +3202,7 @@ where
 }
 
 fn preview_temporal_source_from_media_frame<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     demand: &TimelineTemporalSourceDemand,
     frame: MediaPreviewFrame,
     working_color_space: mondrian_core::WorkingColorSpace,
@@ -4503,7 +4464,7 @@ fn project_preview_solid_transform(
 }
 
 fn resolve_prepared_visual_node<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     plates: &clean_plate::ResolvedPlates,
 ) -> Result<Option<Vec<ResolvedPreviewElement>>, PreviewTimelineAbort>
@@ -5162,7 +5123,7 @@ fn transition_input_placement(
 }
 
 fn resolve_transition_input<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     parent_materialization: PreparedVisualMaterializationContract,
     input: TimelineTransitionInputPlan,
@@ -5403,7 +5364,7 @@ fn preview_timeline_title_request(
 }
 
 fn resolve_basic_title_frame<MediaFrame, TitleFrame>(
-    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, '_, MediaFrame, TitleFrame>,
+    execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     materialization: PreparedVisualMaterializationContract,
     title: &TimelineBasicTitlePlan,
     target_resolution: Resolution,

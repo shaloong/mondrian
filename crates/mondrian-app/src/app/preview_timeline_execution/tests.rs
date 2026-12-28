@@ -232,11 +232,9 @@ fn preview_clean_plate_materializes_each_reference_as_a_source_local_root() {
                     facts: Vec::new(),
                     control,
                     processor_client: None,
-                    processor_inputs: None,
                     blocked: &mut None,
                     temporal_gpu_input_lease: None,
                     plates: None,
-                    fetch_references: None,
                     reference_titles: &RefCell::new(
                         mondrian_renderer::BasicTitleRasterizer::with_cache_budget(1, 0),
                     ),
@@ -414,21 +412,48 @@ fn preview_clean_plate_dispatches_frozen_media_one_reference_at_a_time() {
         assert!(request.cpu_working_required);
         Ok(make_key(request))
     };
+    use crate::app::preview_access_mode::{MediaPreviewRequestIntent, PreviewMediaWorkPolicy};
+    use crate::app::preview_processor_feedback::PreviewProcessorFeedbackScope;
+    use crate::app::preview_processor_sources::{
+        PreviewProcessorSourceClient, PreviewProcessorSourceRequest,
+    };
+    let epoch = mondrian_playback::PlaybackEngine::default().snapshot().epoch;
+    let demand = mondrian_playback::MediaWorkDemandId::for_preview_generation(epoch, 0, 0);
+    let policy = PreviewMediaWorkPolicy {
+        intent: MediaPreviewRequestIntent::Current(demand),
+        access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+        deadline: None,
+        demand_identity: None,
+        direction: mondrian_media::PreviewPlaybackDirection::Forward,
+    };
     let waves = RefCell::new(Vec::new());
-    let fetch = RefCell::new(
-        |keys: &[MediaPreviewKey], _: &mut EffectProcessorControl<'_>| {
-            assert_eq!(keys.len(), 1, "detached roots request a single source wave");
-            waves.borrow_mut().push(keys[0].source_sample().time());
-            Ok(vec![frame_for(&keys[0])])
-        },
-    );
     let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
-        PreviewTimelineWorkPoll::Finished(work.execute_with_references(
+        let sources = work.processor_sources(policy, |request| Ok(make_key(&request))).unwrap();
+        let scope = PreviewProcessorFeedbackScope { key: None, generation: 0, epoch };
+        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+            let mut count = 0;
+            assert!(request.poll(
+                |key, policy| {
+                    assert_eq!(
+                        policy.intent,
+                        MediaPreviewRequestIntent::CurrentReference(demand)
+                    );
+                    count += 1;
+                    waves.borrow_mut().push(key.source_sample().time());
+                    PreviewTimelineMediaFrame::Ready(frame_for(key))
+                },
+                |_| panic!("no title"),
+                |_| panic!("no title metadata"),
+            ));
+            assert_eq!(count, 1, "detached roots request a single source wave");
+            Ok(())
+        };
+        let mut client = PreviewProcessorSourceClient::new(scope, &sources, &mut publish);
+        PreviewTimelineWorkPoll::Finished(work.execute(
             &RefCell::new(TimelineCompositeScratch::default()),
             &mut EffectProcessorControl::uncancelled(),
-            None,
+            Some(&mut client),
             &mut None,
-            Some(&fetch),
         ))
     };
     let result = resolve_preview_timeline_with_graph(
