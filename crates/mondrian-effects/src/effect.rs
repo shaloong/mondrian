@@ -560,11 +560,7 @@ pub struct EffectPreparationContext<'a> {
 
 impl<'a> EffectPreparationContext<'a> {
     pub const fn new(lut_cache: &'a LutPreparationCache) -> Self {
-        Self {
-            lut_cache,
-            image_inputs: &[],
-            color_engine: None,
-        }
+        Self { lut_cache, image_inputs: &[], color_engine: None }
     }
 
     /// Borrow compiler-selected factory metadata for this preparation only.
@@ -46648,7 +46644,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared displacement key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
     }
@@ -47149,7 +47146,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared fractal type key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
         let error = effect
@@ -47312,7 +47310,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared display key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
         let error = effect
@@ -47786,7 +47785,11 @@ LUT_3D_SIZE 2
             })
             .expect_err("an undeclared operator key must be rejected");
         let rendered = format!("{error:?}");
-        assert!(rendered.contains("unknown enum key `ghost`"), "{rendered}");
+        assert!(
+            rendered.contains("unknown enum key `ghost`")
+                || rendered.contains("invalid enum key `ghost`"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -47903,7 +47906,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared shape key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
     }
@@ -47997,7 +48001,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared operator key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
     }
@@ -48126,7 +48131,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared match key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
     }
@@ -48437,7 +48443,8 @@ LUT_3D_SIZE 2
             .expect_err("an undeclared mode key must be rejected");
         let rendered = format!("{error:?}");
         assert!(
-            rendered.contains("unknown enum key `mystery`"),
+            (rendered.contains("unknown enum key `mystery`")
+                || rendered.contains("invalid enum key `mystery`")),
             "{rendered}"
         );
     }

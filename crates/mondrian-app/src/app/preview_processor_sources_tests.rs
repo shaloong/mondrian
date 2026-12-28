@@ -1378,3 +1378,140 @@ fn processor_source_partial_ready_retains_one_store_lease_and_releases_on_cancel
     assert!(receiver.try_recv().is_err());
     assert_eq!(store.diagnostics().media_aggregate_reserved_bytes, 0);
 }
+
+#[test]
+fn processor_source_frozen_waves_retire_before_the_next_reference() {
+    use crate::app::preview_access_mode::MediaPreviewRequestIntent;
+    use crate::app::preview_frame_store::PreviewFrameStoreAdapterConfig;
+
+    fn test_frame() -> MediaPreviewFrame {
+        MediaPreviewFrame::from_working(
+            CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                width: 1,
+                height: 1,
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                data: vec![[0.25, 0.5, 2.0, 1.0]],
+                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                color_space: mondrian_core::WorkingColorSpace::LinearRec709,
+            }),
+            mondrian_core::Resolution { width: 1, height: 1 },
+            crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                b"source-frozen-waves",
+            )
+            .finish_identity(),
+            mondrian_playback::FramePresentationQuality::Ready,
+            crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
+                mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu,
+            ),
+        )
+    }
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"source identity").unwrap();
+    let path = file.path().canonicalize().unwrap();
+    let key = MediaPreviewKey::test_cpu(
+        path.clone(),
+        mondrian_media::MediaFileFingerprint::capture(&path),
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::Resolution { width: 1, height: 1 },
+        mondrian_media::PreviewSourceColorContract::automatic(
+            mondrian_core::ColorSpace::Rec709,
+            mondrian_media::DecodedVideoRange::Full,
+        ),
+    );
+    let mut next = key.clone();
+    next.decode = key
+        .decode
+        .at_source_sample(mondrian_core::SourceSampleTarget::covering(
+            mondrian_core::TimelineTime::new(1, 1).unwrap(),
+        ))
+        .unwrap();
+    let keys = [key, next];
+    let bytes = test_frame().reserved_cpu_bytes();
+    let store = std::cell::RefCell::new(PreviewFrameStoreAdapter::new(
+        PreviewFrameStoreAdapterConfig {
+            current_media_working_set_entry_limit: 1,
+            ..Default::default()
+        },
+    ));
+    let epoch = mondrian_playback::PlaybackEngine::default().snapshot().epoch;
+    let demand = mondrian_playback::MediaWorkDemandId::for_preview_generation(epoch, 1, 0);
+    let policy = PreviewMediaWorkPolicy {
+        intent: MediaPreviewRequestIntent::Current(demand),
+        access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+        deadline: None,
+        demand_identity: None,
+        direction: mondrian_media::PreviewPlaybackDirection::Forward,
+    };
+    let work = PreviewProcessorSourceWork::from_bindings(
+        policy,
+        [] as [(Arc<PreparedTimelineClipInputPlan>, MediaPreviewKey); 0],
+    );
+    let mut publish = |mut request: PreviewProcessorSourceRequest| {
+        let mut store = store.borrow_mut();
+        let key = {
+            let PreviewProcessorSourceDemand::Media { keys, .. } = &request.demand else {
+                panic!("frozen wave must publish a media demand");
+            };
+            assert_eq!(keys.len(), 1);
+            keys[0].clone()
+        };
+        assert_eq!(
+            request.policy.intent,
+            MediaPreviewRequestIntent::CurrentReference(demand)
+        );
+        let MediaWorkReservationAdmission::Reserved(lease) = store
+            .reserve_media_work(&key, request.policy.intent.media_work_intent(), bytes, 0)
+            .unwrap()
+        else {
+            panic!("reference reserves one exact frame")
+        };
+        assert!(store.insert_media_frame(key.clone(), test_frame(), lease).is_admitted());
+        assert!(request.poll(
+            |requested, _| {
+                PreviewTimelineMediaFrame::Ready(
+                    store.protected_media_frame(requested, demand).unwrap().unwrap(),
+                )
+            },
+            |_| panic!("frozen reference must not request a title"),
+            |_| panic!("frozen reference must not request title geometry"),
+        ));
+        Ok(())
+    };
+    let scope = PreviewProcessorFeedbackScope { key: None, generation: 1, epoch };
+    let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish);
+    let mut control = EffectProcessorControl::uncancelled();
+    for key in &keys {
+        let frames = client
+            .request_frozen_frames(std::slice::from_ref(key), None, true, &mut control)
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].source_key(), Some(key));
+        drop(frames);
+    }
+    assert_eq!(
+        store.borrow().diagnostics().media_aggregate_reserved_bytes,
+        2 * bytes
+    );
+    assert_eq!(
+        store.borrow().diagnostics().media_current_working_set_entry_high_water,
+        1
+    );
+    assert!(store.borrow_mut().media_frame(&keys[0]).is_some());
+    let mut publish_wrong_sample = |mut request: PreviewProcessorSourceRequest| {
+        assert!(request.poll(
+            |_, _| {
+                PreviewTimelineMediaFrame::Ready(test_frame().with_source_key(keys[0].clone()))
+            },
+            |_| panic!("frozen reference must not request a title"),
+            |_| panic!("frozen reference must not request title geometry"),
+        ));
+        Ok(())
+    };
+    let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish_wrong_sample);
+    let rejected = client.request_frozen_frames(&keys[1..], None, true, &mut control);
+    assert!(
+        rejected.is_err(),
+        "another sample must not enter the reference wave"
+    );
+}

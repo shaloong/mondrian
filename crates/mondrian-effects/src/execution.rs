@@ -1306,11 +1306,7 @@ fn scalar_processor_reservations(
             control,
         )?)
     };
-    if !has_factory
-        && resident_instances == 0
-        && !enforce_budget
-        && raster_reservations.is_none()
-    {
+    if !has_factory && resident_instances == 0 && !enforce_budget && raster_reservations.is_none() {
         // A completed or evicted processor can leave a bank-wide allocation
         // without an instance. Only bypass admission once the bank is empty.
         if resident_bytes == 0 || scope.bank.release_shared_backing() {
@@ -1641,13 +1637,17 @@ pub(crate) fn source_staging_format(
     allow_alpha_adaptation: bool,
 ) -> Result<crate::EffectValueFormat, EffectFloatExecutionError> {
     use mondrian_core::ColorFrameAlpha;
-    let contract = compiled.graph().node(node_id).and_then(|node| match &node.kind {
-        EffectGraphNodeKind::CustomSource {
-            op: EffectRenderOp::Custom { processor: Some(binding), .. },
-            ..
-        } => binding.image_source_contract(),
-        _ => None,
-    });
+    let contract = compiled
+        .graph()
+        .node(node_id)
+        .and_then(|node| match &node.kind {
+            EffectGraphNodeKind::CustomSource {
+                op: EffectRenderOp::Custom { processor: Some(binding), .. },
+                ..
+            } => binding.image_source_contract(),
+            _ => None,
+        })
+        .or_else(|| compiled.node_alpha_contract(node_id));
     let requested = if allow_alpha_adaptation {
         [
             ColorFrameAlpha::StraightFloat,
@@ -1719,19 +1719,16 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
     };
     // An inherited converter has no scalar cache identity of its own. Only an
     // explicit complete key can authorize caching a graph that converts RGB.
-    if let Some(cached) = input
-        .filter(|_| !control.uses_input_service())
-        .and_then(|input| {
-            get_cached_effect_output_f32_with_auxiliary(
-                session,
-                input,
-                compiled,
-                frame_seed,
-                domain_cache_key,
-                auxiliary_fingerprint,
-            )
-        })
-    {
+    if let Some(cached) = input.filter(|_| !control.uses_input_service()).and_then(|input| {
+        get_cached_effect_output_f32_with_auxiliary(
+            session,
+            input,
+            compiled,
+            frame_seed,
+            domain_cache_key,
+            auxiliary_fingerprint,
+        )
+    }) {
         scalar_checkpoint(control)?;
         return Ok(cached);
     }
@@ -2345,22 +2342,18 @@ fn execute_scalar_float_graph_on_bank<'a>(
             };
             ScalarImageValue::Borrowed(source)
         } else if let EffectGraphNodeKind::ExternalInput { slot, .. } = &node.kind {
-            let binding = auxiliary
-                .iter()
-                .find(|binding| binding.slot == *slot)
-                .ok_or(EffectFloatExecutionError::AuxiliaryInput(
+            let binding = auxiliary.iter().find(|binding| binding.slot == *slot).ok_or(
+                EffectFloatExecutionError::AuxiliaryInput(
                     EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
-                ))?;
+                ),
+            )?;
             let frame = binding.raster.frame;
             let layout = crate::EffectFloatImageLayout::new(
                 Some((frame.extent(), [0, 0])),
                 frame.format(),
                 frame.sampling(),
             )?;
-            ScalarImageValue::Borrowed(crate::EffectFloatImageView::borrowed(
-                layout,
-                Some(frame),
-            )?)
+            ScalarImageValue::Borrowed(crate::EffectFloatImageView::borrowed(layout, Some(frame))?)
         } else {
             ScalarImageValue::Image(match &node.kind {
                 EffectGraphNodeKind::Source => {
@@ -2408,19 +2401,65 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         let len = (extent.width() as usize)
                             .checked_mul(extent.height() as usize)
                             .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
-                        let pixels =
+                        let mut pixels =
                             buffers.allocate(len, 0, scope, peak_working_bytes, control)?;
+                        let builtin_noise = matches!(op, EffectRenderOp::FractalNoise { .. });
+                        if builtin_noise {
+                            for chunk in pixels.chunks_mut(4096) {
+                                scalar_checkpoint(control)?;
+                                chunk.fill([0.0, 0.0, 0.0, 1.0]);
+                            }
+                        }
                         let mut frame = crate::EffectFloatFrame::from_validated_parts(
                             extent, requested, sampling, pixels,
                         );
                         let held = buffers.bytes().saturating_add(frame.retained_bytes());
-                        let processor_bytes = control
-                            .with_input_stage(None, |control| {
-                                crate::adjustment::apply_custom_source_op_f32_on_bank(
-                                    &mut frame, op, frame_seed, scope, held, control,
+                        let processor_bytes = if builtin_noise {
+                            let region = crate::adjustment::EffectRasterRegion::complete_image(
+                                extent.width(),
+                                extent.height(),
+                                [0, 0],
+                                frame.width(),
+                                frame.height(),
+                            );
+                            if !crate::adjustment::apply_render_op_f32_region_controlled(
+                                frame.allocation_mut(),
+                                region,
+                                sampling,
+                                op,
+                                frame_seed,
+                                &mut || scalar_checkpoint(control),
+                            )
+                            .map_err(|error| {
+                                error.into_execution_error(
+                                    EffectFloatExecutionError::MaskPathStroke,
+                                    EffectFloatExecutionError::ParticleSystem,
+                                    EffectFloatExecutionError::OcioColorSpaceTransform,
+                                    EffectFloatExecutionError::AutoCorrect,
+                                    EffectFloatExecutionError::ShadowHighlight,
+                                    EffectFloatExecutionError::PaintBucket,
+                                    EffectFloatExecutionError::PixelPolly,
+                                    EffectFloatExecutionError::BallAction,
+                                    EffectFloatExecutionError::Plasma,
+                                    EffectFloatExecutionError::Vegas,
                                 )
-                            })
-                            .map_err(EffectFloatExecutionError::CustomProcessor)?;
+                            })? {
+                                return Err(unsupported_float_graph_node(
+                                    node.id,
+                                    "builtin_source_kernel_unavailable",
+                                ));
+                            }
+                            frame.view().validate_controlled(&mut || scalar_checkpoint(control))?;
+                            0
+                        } else {
+                            control
+                                .with_input_stage(None, |control| {
+                                    crate::adjustment::apply_custom_source_op_f32_on_bank(
+                                        &mut frame, op, frame_seed, scope, held, control,
+                                    )
+                                })
+                                .map_err(EffectFloatExecutionError::CustomProcessor)?
+                        };
                         *peak_working_bytes = (*peak_working_bytes).max(
                             held.saturating_add(scope.feedback_bytes(control))
                                 .saturating_add(processor_bytes),
@@ -2569,9 +2608,6 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 crate::EffectAlphaConsumer::StraightCoverageOperation,
                             )?;
                             let layout = source.layout();
-                            let requested = layout
-                                .format()
-                                .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                             let scratch = layout.pixel_bytes().saturating_mul(
                                 crate::adjustment::render_op_f32_scratch_frames(op),
                             );
@@ -2581,58 +2617,204 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 peak_working_bytes,
                                 control,
                             )?;
-                            let source = map_frame(source, requested, |mut frame| {
-                                frame.set_format_after_write(requested);
-                                let (_, origin) = layout.raster().expect("nonempty local input");
-                                let region = crate::adjustment::EffectRasterRegion::complete_image(
-                                    extent.width(),
-                                    extent.height(),
-                                    origin,
-                                    frame.width(),
-                                    frame.height(),
-                                );
-                                if !crate::adjustment::apply_render_op_f32_region_controlled(
-                                    frame.allocation_mut(),
-                                    region,
-                                    sampling,
-                                    op,
-                                    frame_seed,
-                                    &mut || scalar_checkpoint(control),
-                                )
-                                .map_err(|error| {
-                                    error.into_execution_error(
-                                        EffectFloatExecutionError::MaskPathStroke,
-                                        EffectFloatExecutionError::ParticleSystem,
-                                        EffectFloatExecutionError::OcioColorSpaceTransform,
-                                        EffectFloatExecutionError::AutoCorrect,
-                                        EffectFloatExecutionError::ShadowHighlight,
-                                        EffectFloatExecutionError::PaintBucket,
-                                        EffectFloatExecutionError::PixelPolly,
-                                        EffectFloatExecutionError::BallAction,
-                                        EffectFloatExecutionError::Plasma,
-                                        EffectFloatExecutionError::Vegas,
-                                    )
-                                })?
-                                {
-                                    return Err(EffectFloatExecutionError::UnsupportedNode {
-                                        node_id: node.id,
-                                        reason: EffectFloatUnsupportedReason::UnsupportedRenderOp {
-                                            op: effect_render_op_name(op),
-                                        },
-                                    });
+                            let scalar_spatial = matches!(
+                                op,
+                                EffectRenderOp::GrowBounds { .. }
+                                    | EffectRenderOp::DetailPreservingUpscale { .. }
+                                    | EffectRenderOp::Liquify { .. }
+                                    | EffectRenderOp::DeadPixelFixer { .. }
+                                    | EffectRenderOp::Paint { .. }
+                                    | EffectRenderOp::FilmDamage { .. }
+                                    | EffectRenderOp::AdvancedLightning { .. }
+                                    | EffectRenderOp::Glass { .. }
+                            );
+                            if scalar_spatial {
+                                let old_bytes = source.retained_bytes();
+                                let source_sampling = layout.sampling();
+                                let source_format = layout.format();
+                                let support = layout.support();
+                                if let Some((frame, mut origin)) = source.into_image() {
+                                    let source_extent = frame.extent();
+                                    let (output, shift) = match op {
+                                        EffectRenderOp::GrowBounds { grade } => {
+                                            let outset = grade.output_outset();
+                                            let output = crate::apply_grow_bounds_controlled(
+                                                &frame, *grade, control,
+                                            )?;
+                                            (
+                                                output,
+                                                [
+                                                    -(outset[0] as i32),
+                                                    -(outset[1] as i32),
+                                                ],
+                                            )
+                                        }
+                                        EffectRenderOp::DetailPreservingUpscale { grade } => {
+                                            let output =
+                                                crate::apply_detail_preserving_upscale_controlled(
+                                                    frame, *grade, control,
+                                                )?;
+                                            let shift = crate::EffectRasterBounds::centered_on(
+                                                source_extent,
+                                                output.extent(),
+                                            )
+                                            .map_or([0, 0], |bounds| bounds.origin());
+                                            (output, shift)
+                                        }
+                                        EffectRenderOp::Liquify { grade } => (
+                                            crate::liquify::execute_liquify_node(
+                                                frame,
+                                                source_extent,
+                                                grade,
+                                                control,
+                                            )?,
+                                            [0, 0],
+                                        ),
+                                        EffectRenderOp::DeadPixelFixer { grade } => (
+                                            crate::dead_pixel_fixer::execute_dead_pixel_node(
+                                                frame,
+                                                source_extent,
+                                                grade,
+                                                control,
+                                            )?,
+                                            [0, 0],
+                                        ),
+                                        EffectRenderOp::Paint { grade } => (
+                                            crate::paint::execute_paint_node(
+                                                frame,
+                                                source_extent,
+                                                grade,
+                                                control,
+                                            )?,
+                                            [0, 0],
+                                        ),
+                                        EffectRenderOp::FilmDamage { grade } => (
+                                            crate::film_damage::apply_film_damage_controlled(
+                                                frame,
+                                                source_extent,
+                                                **grade,
+                                                control,
+                                            )?,
+                                            [0, 0],
+                                        ),
+                                        EffectRenderOp::AdvancedLightning { grade } => (
+                                            crate::advanced_lightning::apply_advanced_lightning_controlled(
+                                                frame,
+                                                source_extent,
+                                                **grade,
+                                                control,
+                                            )?,
+                                            [0, 0],
+                                        ),
+                                        EffectRenderOp::Glass {
+                                            grade,
+                                            lighting,
+                                            projection,
+                                        } => (
+                                            crate::glass::execute_glass_node(
+                                                frame,
+                                                *grade,
+                                                lighting.as_deref(),
+                                                *projection,
+                                                source_extent,
+                                                None,
+                                                node.id,
+                                                control,
+                                            )?,
+                                            [0, 0],
+                                        ),
+                                        _ => unreachable!("checked scalar spatial operation"),
+                                    };
+                                    origin[0] = origin[0].saturating_add(shift[0]);
+                                    origin[1] = origin[1].saturating_add(shift[1]);
+                                    buffers.admit(
+                                        old_bytes.saturating_add(output.retained_bytes()),
+                                        scope,
+                                        peak_working_bytes,
+                                        control,
+                                    )?;
+                                    let mut image =
+                                        crate::EffectFloatImage::from_frame(output, origin)?;
+                                    if let Some(support) = support {
+                                        image = image.with_support(support)?;
+                                    }
+                                    source = image;
+                                } else {
+                                    let mut image = crate::EffectFloatImage::empty(
+                                        source_format,
+                                        source_sampling,
+                                    )?;
+                                    if let Some(support) = support {
+                                        image = image.with_support(support)?;
+                                    }
+                                    source = image;
                                 }
-                                frame
-                                    .view()
-                                    .validate_controlled(&mut || scalar_checkpoint(control))?;
-                                Ok(frame)
-                            })?;
-                            buffers.admit(
-                                source.retained_bytes(),
-                                scope,
-                                peak_working_bytes,
-                                control,
-                            )?;
-                            source
+                                buffers.admit(
+                                    source.retained_bytes(),
+                                    scope,
+                                    peak_working_bytes,
+                                    control,
+                                )?;
+                                source
+                            } else {
+                                let requested = layout
+                                    .format()
+                                    .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
+                                let source = map_frame(source, requested, |mut frame| {
+                                    frame.set_format_after_write(requested);
+                                    let (_, origin) =
+                                        layout.raster().expect("nonempty local input");
+                                    let region =
+                                        crate::adjustment::EffectRasterRegion::complete_image(
+                                            extent.width(),
+                                            extent.height(),
+                                            origin,
+                                            frame.width(),
+                                            frame.height(),
+                                        );
+                                    if !crate::adjustment::apply_render_op_f32_region_controlled(
+                                        frame.allocation_mut(),
+                                        region,
+                                        sampling,
+                                        op,
+                                        frame_seed,
+                                        &mut || scalar_checkpoint(control),
+                                    )
+                                    .map_err(|error| {
+                                        error.into_execution_error(
+                                            EffectFloatExecutionError::MaskPathStroke,
+                                            EffectFloatExecutionError::ParticleSystem,
+                                            EffectFloatExecutionError::OcioColorSpaceTransform,
+                                            EffectFloatExecutionError::AutoCorrect,
+                                            EffectFloatExecutionError::ShadowHighlight,
+                                            EffectFloatExecutionError::PaintBucket,
+                                            EffectFloatExecutionError::PixelPolly,
+                                            EffectFloatExecutionError::BallAction,
+                                            EffectFloatExecutionError::Plasma,
+                                            EffectFloatExecutionError::Vegas,
+                                        )
+                                    })? {
+                                        return Err(EffectFloatExecutionError::UnsupportedNode {
+                                            node_id: node.id,
+                                            reason:
+                                                EffectFloatUnsupportedReason::UnsupportedRenderOp {
+                                                    op: effect_render_op_name(op),
+                                                },
+                                        });
+                                    }
+                                    frame
+                                        .view()
+                                        .validate_controlled(&mut || scalar_checkpoint(control))?;
+                                    Ok(frame)
+                                })?;
+                                buffers.admit(
+                                    source.retained_bytes(),
+                                    scope,
+                                    peak_working_bytes,
+                                    control,
+                                )?;
+                                source
+                            }
                         }
                     }
                 }
@@ -2872,20 +3054,10 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             control,
                         )?;
                     }
-                    let original_image = buffers.tighten(
-                        original_image,
-                        0,
-                        scope,
-                        peak_working_bytes,
-                        control,
-                    )?;
-                    let processed_image = buffers.tighten(
-                        processed_image,
-                        0,
-                        scope,
-                        peak_working_bytes,
-                        control,
-                    )?;
+                    let original_image =
+                        buffers.tighten(original_image, 0, scope, peak_working_bytes, control)?;
+                    let processed_image =
+                        buffers.tighten(processed_image, 0, scope, peak_working_bytes, control)?;
                     let original_layout = original_image.layout();
                     let processed_layout = processed_image.layout();
                     let original_extent = original_layout
@@ -2940,19 +3112,13 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     let image = map_frame(original_image, format, |mut frame| {
                         window.apply_region(
                             frame.allocation_mut(),
-                            processed_image
-                                .image()
-                                .expect("checked preview raster")
-                                .0
-                                .pixels(),
+                            processed_image.image().expect("checked preview raster").0.pixels(),
                             [i64::from(origin[0]), i64::from(origin[1])],
                             width,
                             sampling,
                             &mut || scalar_checkpoint(control),
                         )?;
-                        frame
-                            .view()
-                            .validate_controlled(&mut || scalar_checkpoint(control))?;
+                        frame.view().validate_controlled(&mut || scalar_checkpoint(control))?;
                         Ok(frame)
                     })?;
                     buffers.release(processed_image);
@@ -2996,11 +3162,8 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         .format()
                         .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                     let image = set_image_format(image, format)?;
-                    let origin = image
-                        .layout()
-                        .raster()
-                        .map(|(_, origin)| origin)
-                        .ok_or_else(|| {
+                    let origin =
+                        image.layout().raster().map(|(_, origin)| origin).ok_or_else(|| {
                             unsupported_float_graph_node(node.id, "grain sample display is empty")
                         })?;
                     let image = map_frame(image, format, |mut frame| {
@@ -3011,9 +3174,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             width,
                             &mut || scalar_checkpoint(control),
                         )?;
-                        frame
-                            .view()
-                            .validate_controlled(&mut || scalar_checkpoint(control))?;
+                        frame.view().validate_controlled(&mut || scalar_checkpoint(control))?;
                         Ok(frame)
                     })?;
                     image
@@ -3062,9 +3223,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                     .iter()
                                     .find(|binding| binding.slot == *slot)
                                     .ok_or(EffectFloatExecutionError::AuxiliaryInput(
-                                        EffectExecutionError::AuxiliaryFrameMissing {
-                                            slot: *slot,
-                                        },
+                                        EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
                                     ))?
                                     .raster;
                                 let uses = remaining_uses.get_mut(id).ok_or(
@@ -3088,18 +3247,15 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         *grade,
                         &mut || scalar_checkpoint(control),
                     )?;
-                    let format = frame
-                        .format()
-                        .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
+                    let format =
+                        frame.format().with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                     let output = crate::EffectFloatFrame::from_validated_parts(
                         frame.extent(),
                         format,
                         frame.sampling(),
                         pixels,
                     );
-                    output
-                        .view()
-                        .validate_controlled(&mut || scalar_checkpoint(control))?;
+                    output.view().validate_controlled(&mut || scalar_checkpoint(control))?;
                     crate::EffectFloatImage::from_frame(output, origin)?
                 }
                 EffectGraphNodeKind::AuxiliaryEffect {
@@ -3156,16 +3312,15 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     let Some((mut frame, origin)) = primary.into_image() else {
                         // An empty primary has no pixels to edit; keep its actual
                         // representation instead of inventing an allocation.
-                        let format = if *output_matte
-                            && matches!(op, EffectRenderOp::SetMatte { .. })
-                        {
-                            primary_layout
-                                .format()
-                                .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage)
-                                .with_domain(crate::EffectColorDomain::AlphaMask)
-                        } else {
-                            primary_layout.format()
-                        };
+                        let format =
+                            if *output_matte && matches!(op, EffectRenderOp::SetMatte { .. }) {
+                                primary_layout
+                                    .format()
+                                    .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage)
+                                    .with_domain(crate::EffectColorDomain::AlphaMask)
+                            } else {
+                                primary_layout.format()
+                            };
                         break 'auxiliary_effect crate::EffectFloatImage::empty(
                             format,
                             primary_layout.sampling(),
@@ -3177,23 +3332,20 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         _ => None,
                     };
                     let binding = match external {
-                        Some(slot) => Some(
-                            auxiliary
-                                .iter()
-                                .find(|binding| binding.slot == slot)
-                                .ok_or(EffectFloatExecutionError::AuxiliaryInput(
+                        Some(slot) => {
+                            Some(auxiliary.iter().find(|binding| binding.slot == slot).ok_or(
+                                EffectFloatExecutionError::AuxiliaryInput(
                                     EffectExecutionError::AuxiliaryFrameMissing { slot },
-                                ))?,
-                        ),
+                                ),
+                            )?)
+                        }
                         None => None,
                     };
                     let mut owned_auxiliary: Option<crate::EffectFloatImage> = None;
                     let mut borrowed_auxiliary: Option<crate::EffectFloatFrameView<'_>> = None;
-                    if external.is_some()
-                        && compiled.external_auxiliary_is_read_only(*auxiliary_id)
+                    if external.is_some() && compiled.external_auxiliary_is_read_only(*auxiliary_id)
                     {
-                        borrowed_auxiliary =
-                            Some(binding.expect("external binding").raster.frame);
+                        borrowed_auxiliary = Some(binding.expect("external binding").raster.frame);
                         let uses = remaining_uses.get_mut(auxiliary_id).ok_or(
                             EffectFloatExecutionError::MissingOutput { node_id: *auxiliary_id },
                         )?;
@@ -3222,13 +3374,8 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             Some(node.id),
                             *auxiliary_id,
                         ) {
-                            image = buffers.tighten(
-                                image,
-                                0,
-                                scope,
-                                peak_working_bytes,
-                                control,
-                            )?;
+                            image =
+                                buffers.tighten(image, 0, scope, peak_working_bytes, control)?;
                             image = apply_image_domain_transition(
                                 compiled,
                                 Some(node.id),
@@ -3251,10 +3398,9 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         ));
                     };
                     let raster = match binding {
-                        Some(binding) => crate::AuxiliaryFloatFrame {
-                            frame: auxiliary_view,
-                            ..binding.raster
-                        },
+                        Some(binding) => {
+                            crate::AuxiliaryFloatFrame { frame: auxiliary_view, ..binding.raster }
+                        }
                         None => crate::AuxiliaryFloatFrame::new(
                             auxiliary_view,
                             crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
@@ -3262,9 +3408,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     };
                     let source_extent = frame.extent();
                     let mut output_origin = origin;
-                    let output = if *output_matte
-                        && let EffectRenderOp::SetMatte { grade } = op
-                    {
+                    let output = if *output_matte && let EffectRenderOp::SetMatte { grade } = op {
                         let width = source_extent.width();
                         let height = source_extent.height();
                         let produced =
@@ -3343,10 +3487,8 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         })?;
                         while displaced.len() < len {
                             scalar_checkpoint(control)?;
-                            displaced.resize(
-                                len.min(displaced.len().saturating_add(4096)),
-                                [0.0; 4],
-                            );
+                            displaced
+                                .resize(len.min(displaced.len().saturating_add(4096)), [0.0; 4]);
                         }
                         crate::straight_alpha::premultiply_rgba_controlled(
                             frame.pixels_mut(),
@@ -3411,9 +3553,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         }
                         frame
                     };
-                    output
-                        .view()
-                        .validate_controlled(&mut || scalar_checkpoint(control))?;
+                    output.view().validate_controlled(&mut || scalar_checkpoint(control))?;
                     if let Some(image) = owned_auxiliary {
                         buffers.release(image);
                     }
@@ -4434,8 +4574,7 @@ fn put_cached_effect_output_f32(
         frame_seed,
         domain_cache_key,
         auxiliary_fingerprint,
-    )
-    else {
+    ) else {
         return;
     };
     session.put_float_output(key, output.clone());

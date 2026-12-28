@@ -80,9 +80,8 @@ use crate::app_ui::new_project_dialog::{default_project_file_name, AppUiNewProje
 use crate::app_ui::notifications::NotificationOverlay;
 use crate::app_ui::panels::{
     build_dock_tree_for_preset, build_dock_tree_from_layout, configure_viewer_paint,
-    configure_viewer_power_window, AppUiPanelModels,
-    AssetThumbnailSource, LayerCurveChannel, ScopesPanelModel, ViewerPanelModel,
-    ViewerPreviewSource,
+    configure_viewer_power_window, AppUiPanelModels, AssetThumbnailSource, LayerCurveChannel,
+    ScopesPanelModel, ViewerPanelModel, ViewerPreviewSource,
 };
 use crate::app_ui::pending_close_dialog::PendingCloseDialogAction;
 use crate::app_ui::preferences_dialog::{AppUiPreferencesModel, PreferencesDialogTab};
@@ -2467,17 +2466,13 @@ impl AppUiAppRoot {
     /// Replace panel contents from a fresh model snapshot while preserving the
     /// root widget id and menu state.
     pub fn set_models(&mut self, mut models: AppUiPanelModels) {
-        self.mask_editor
-            .sync(models.author_control_scope.map(|scope| scope.0));
+        self.mask_editor.sync(models.author_control_scope.map(|scope| scope.0));
         if let Some((target, settings)) = &mut models.inspector.mask_editor {
-            *settings = self
-                .mask_editor
-                .settings(target.clip_id, target.mask_id);
+            *settings = self.mask_editor.settings(target.clip_id, target.mask_id);
         }
         if let Some(window) = &mut models.viewer.power_window {
             window.presentation =
-                self.mask_editor
-                    .settings(window.target.clip_id, window.target.mask_id);
+                self.mask_editor.settings(window.target.clip_id, window.target.mask_id);
         }
         if let Some(ShellModal::PanelDetails(dialog)) = &mut self.modal
             && !dialog.refresh(&self.models.export, &models.export, &self.localizer)
@@ -5631,6 +5626,85 @@ mod tests {
 
         root.handle_shell_action(Action::TogglePanel(PanelKind::Scopes), &platform, None);
         assert!(!root.is_panel_active(PanelKind::Scopes));
+    }
+
+    #[test]
+    fn app_root_focus_panel_switches_to_workspace_when_panel_is_absent() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+
+        let action =
+            root.handle_shell_action(Action::FocusPanel(PanelKind::Scopes), &platform, None);
+
+        assert_eq!(action, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Color);
+        assert_eq!(
+            active_index_for_dock_panel(&root, PanelKind::Scopes),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn app_root_focus_panel_returns_to_editing_for_timeline_when_absent() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        root.handle_shell_action(
+            Action::SwitchWorkspace(WorkspacePreset::Compositing),
+            &platform,
+            None,
+        );
+
+        let action =
+            root.handle_shell_action(Action::FocusPanel(PanelKind::Timeline), &platform, None);
+
+        assert_eq!(action, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Editing);
+        assert_eq!(
+            active_index_for_dock_panel(&root, PanelKind::Timeline),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn app_root_switch_workspace_rebuilds_dock_without_editor_action() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+
+        let action = root.handle_shell_action(
+            Action::SwitchWorkspace(WorkspacePreset::Compositing),
+            &platform,
+            None,
+        );
+
+        assert_eq!(action, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Compositing);
+        assert_eq!(
+            menu_checked_for_action(
+                &root,
+                &Action::SwitchWorkspace(WorkspacePreset::Compositing)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            menu_checked_for_action(&root, &Action::SwitchWorkspace(WorkspacePreset::Editing)),
+            Some(false)
+        );
+        assert_eq!(
+            menu_checked_for_action(&root, &Action::TogglePanel(PanelKind::NodeGraph)),
+            Some(true)
+        );
+        assert_eq!(
+            menu_checked_for_action(&root, &Action::TogglePanel(PanelKind::Timeline)),
+            Some(false)
+        );
+        assert!((root.dock().ratio() - 0.42).abs() < f32::EPSILON);
+        assert_eq!(
+            active_index_for_dock_panel(&root, PanelKind::NodeGraph),
+            Some(0)
+        );
     }
 
     #[test]

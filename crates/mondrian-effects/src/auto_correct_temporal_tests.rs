@@ -1602,8 +1602,12 @@ fn a07_working_set_budget_is_exact_and_refuses_one_byte_short_before_pixel_work(
         assert!(short.requests.is_empty());
     }
 
-    // N == 1: the always-charged output/assembly transient is max(N, 2) = 2F,
-    // so scalar-only requires 2F and a provider retaining the current frame 3F.
+    // N == 1: the scalar executor transfers the uniquely owned terminal graph
+    // allocation into the published tile, so the scalar working peak is F
+    // (2F+16 for run_temporal's direct full-frame route before the executor
+    // tiles). A provider retaining the current frame adds F. Supplying the
+    // legacy larger budget exercises the adaptive tiled route; one byte less
+    // cannot hold the resident output and fails closed before pixel work.
     let one_duration = tt(1, 25);
     let one_effect = temporal_effect(0.5, &[("trim_black", float(0.2))]);
     let one_program = prepare_program(
@@ -1621,17 +1625,19 @@ fn a07_working_set_budget_is_exact_and_refuses_one_byte_short_before_pixel_work(
     let one_nodes = temporal_nodes(one_execution.graph());
     assert_eq!(one_nodes[0].2.len(), 1);
     let frozen = labelled_frame(3);
-    for (retained, expected_peak) in [(0_usize, 2 * FRAME_BYTES), (FRAME_BYTES, 3 * FRAME_BYTES)] {
+    for (retained, budget, expected_peak) in [
+        (0_usize, 2 * FRAME_BYTES, FRAME_BYTES),
+        (FRAME_BYTES, 3 * FRAME_BYTES, 2 * FRAME_BYTES),
+    ] {
         let mut provider = AutoCorrectProvider::new([(TimelineTime::ZERO, frozen.clone())])
             .with_retained(retained);
-        let output =
-            run_temporal(&one_execution, &mut provider, expected_peak).expect("exact N=1 budget");
+        let output = run_temporal(&one_execution, &mut provider, budget).expect("exact N=1 budget");
         assert_eq!(output.peak_working_bytes(), expected_peak);
         assert_eq!(output.provider_requests(), 1);
         let mut short = AutoCorrectProvider::new([(TimelineTime::ZERO, frozen.clone())])
             .with_retained(retained);
         assert!(matches!(
-            run_temporal(&one_execution, &mut short, expected_peak - 1),
+            run_temporal(&one_execution, &mut short, budget - 1),
             Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded { .. })
         ));
         assert!(short.requests.is_empty());

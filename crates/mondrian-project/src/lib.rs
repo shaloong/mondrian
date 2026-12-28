@@ -4821,6 +4821,69 @@ mod tests {
     }
 
     #[test]
+    fn musical_time_reference_current_archive_roundtrip_preserves_meter_some_and_none() {
+        let reference = mondrian_core::MusicalTimeReference::new(
+            mondrian_core::TimelineTime::new(-1001, 30000).unwrap(),
+            mondrian_core::TimelineTime::new(1001, 2000).unwrap(),
+        )
+        .unwrap();
+        let root = unique_temp_dir("musical-reference-schema34");
+        let database = root.join("index.db");
+        fs::write(&database, b"sqlite fixture").unwrap();
+        for (name, reference) in [
+            ("none", None),
+            ("some", Some(reference)),
+            (
+                "meter",
+                Some(reference.with_time_signature(Some(
+                    mondrian_core::MusicalTimeSignature::new(7, 8).unwrap(),
+                ))),
+            ),
+        ] {
+            let mut document = test_document();
+            insert_note_archive_fixture(&mut document);
+            document
+                .sequences
+                .active_mut()
+                .unwrap()
+                .audio_program
+                .set_constant_musical_time_reference(reference);
+            let archive = root.join(format!("{name}.mdp"));
+            save_project_archive(&document, &database, &archive).unwrap();
+            let reopened = read_project_document_from_archive(&archive).unwrap();
+            assert_eq!(reopened.schema_version, PROJECT_DOCUMENT_SCHEMA_VERSION);
+            assert_eq!(
+                reopened.sequences.active().unwrap().audio_program.musical_time_reference(),
+                reference
+            );
+            assert_eq!(
+                serde_json::to_value(&reopened).unwrap(),
+                serde_json::to_value(&document).unwrap()
+            );
+            assert_eq!(
+                project_document_fingerprint(reopened).unwrap(),
+                project_document_fingerprint(document).unwrap()
+            );
+            let file = fs::File::open(&archive).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let old33 = JsonMigrationRegistry::new("project document", "schema_version", 33, &[]);
+            let error = read_versioned_json_entry::<_, ProjectDocument>(
+                &mut zip,
+                PROJECT_ENTRY,
+                33,
+                |document| document.schema_version,
+                &old33,
+                ProjectArchiveReadBudget::default(),
+            )
+            .expect_err("old reader must refuse the new authored value schema");
+            assert!(error.to_string().contains(&format!(
+                "unsupported project document version: {PROJECT_DOCUMENT_SCHEMA_VERSION}"
+            )));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn constant_meter_schema34_migration_preserves_unknown_and_rejects_mislabeled_meter() {
         let reference = mondrian_core::MusicalTimeReference::new(
             mondrian_core::TimelineTime::new(-19, 7).unwrap(),

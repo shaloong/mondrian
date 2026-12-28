@@ -375,7 +375,8 @@ fn fixture(
     }
     (
         dir,
-        TimelineExportSnapshot { sound_timecodes: Default::default(),
+        TimelineExportSnapshot {
+            sound_timecodes: Default::default(),
             sequence,
             sequences: Vec::new(),
             media: HashMap::from([(asset, dependency)]),

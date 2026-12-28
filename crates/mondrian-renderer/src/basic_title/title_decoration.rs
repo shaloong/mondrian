@@ -125,11 +125,32 @@ pub(super) struct Raster {
     pixels: Vec<Pixel>,
 }
 
-impl Raster {
-    /// Only for validated active geometry with nonempty first-pass ink bounds.
-    /// Admit signed extents, dimensions and all job allocation sizes first;
-    /// reserve everything before accepting any coverage.
-    pub(super) fn prepare(ink: Rect, style: Style, uniform_scale: f32) -> Result<Self, Error> {
+/// Validated decoration geometry and allocation sizes, computed without
+/// allocating or accepting any glyph coverage. Metadata production stops here
+/// so its crop can be compared with pixel production before pixels exist.
+#[derive(Debug)]
+pub(super) struct Plan {
+    ink: Rect,
+    crop: Rect,
+    background: Option<Rect>,
+    dimensions: (u32, u32),
+    width: usize,
+    height: usize,
+    style: Style,
+    stroke_radius: usize,
+    shadow_shift: usize,
+    shadow_radius: usize,
+    shadow_divisor: f64,
+    queue_len: usize,
+    pixel_len: usize,
+    stroke_len: usize,
+    ink_len: usize,
+}
+
+impl Plan {
+    /// Admit signed extents, dimensions and all job sizes before any coverage
+    /// can be accepted. This is the allocation-free half of `Raster::prepare`.
+    pub(super) fn for_ink(ink: Rect, style: Style, uniform_scale: f32) -> Result<Self, Error> {
         ink.dimensions()?;
         if !uniform_scale.is_finite() || uniform_scale <= 0.0 {
             return Err(Error::Overflow);
@@ -207,6 +228,63 @@ impl Raster {
             return Err(Error::Bytes { required, limit: MAX_JOB_BYTES });
         }
 
+        Ok(Self {
+            ink,
+            crop,
+            background,
+            dimensions,
+            width,
+            height,
+            style,
+            stroke_radius,
+            shadow_shift,
+            shadow_radius,
+            shadow_divisor,
+            queue_len,
+            pixel_len: len,
+            stroke_len,
+            ink_len,
+        })
+    }
+
+    /// Half-open sampled-pixel bounds of the completed decoration raster.
+    pub(super) fn crop(&self) -> Rect {
+        self.crop
+    }
+
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        self.dimensions
+    }
+}
+
+impl Raster {
+    /// Only for validated active geometry with nonempty first-pass ink bounds.
+    /// Admit signed extents, dimensions and all job allocation sizes first;
+    /// reserve everything before accepting any coverage.
+    pub(super) fn prepare(ink: Rect, style: Style, uniform_scale: f32) -> Result<Self, Error> {
+        Self::prepare_plan(Plan::for_ink(ink, style, uniform_scale)?)
+    }
+
+    /// Allocate an already-admitted plan. No geometry can change after the
+    /// allocation-free crop and budget checks.
+    pub(super) fn prepare_plan(plan: Plan) -> Result<Self, Error> {
+        let Plan {
+            ink,
+            crop,
+            background,
+            dimensions,
+            width,
+            height,
+            style,
+            stroke_radius,
+            shadow_shift,
+            shadow_radius,
+            shadow_divisor,
+            queue_len,
+            pixel_len,
+            stroke_len,
+            ink_len,
+        } = plan;
         let mut queue = VecDeque::new();
         queue.try_reserve_exact(queue_len).map_err(|_| Error::Allocation)?;
         Ok(Self {
@@ -225,7 +303,7 @@ impl Raster {
             stroke: zeroed(stroke_len, 0)?,
             scratch: zeroed(stroke_len, 0)?,
             queue,
-            pixels: zeroed(len, [0.0; 4])?,
+            pixels: zeroed(pixel_len, [0.0; 4])?,
         })
     }
 

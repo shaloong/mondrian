@@ -285,8 +285,28 @@ fn should_copy_runtime_file(
 #[cfg(target_os = "windows")]
 fn embed_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
     let mut res = winres::WindowsResource::new();
+    // Windows AppContainer APIs reject processes that carry no executable
+    // manifest. Embed the ordinary asInvoker manifest for the editor, its
+    // package workers, and package test binaries.
+    res.set_manifest(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="Mondrian" type="win32"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>"#,
+    );
     res.set_icon("assets/favicon.ico");
     res.compile()?;
+    // Keep the linker from adding a second default manifest with a different
+    // assembly identity; Windows ignores or rejects conflicting manifests.
+    println!("cargo:rustc-link-arg=/MANIFEST:NO");
+    println!("cargo:rustc-link-arg-tests=/MANIFEST:NO");
 
     Ok(())
 }

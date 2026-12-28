@@ -72,6 +72,15 @@ impl FloatCompositeBuffers {
 }
 
 impl FloatGraphExecution<'_, '_> {
+    /// Select the auxiliary-input occurrence for the next graph invocation.
+    /// Resident execution carries the author-visible runtime; a borrowed
+    /// execution admits host rasters through its explicit owner instead.
+    pub(super) fn at_occurrence(&mut self, index: usize, side: TimelineAuxiliarySide) {
+        if let Self::Resident { runtime, .. } = self {
+            *runtime = runtime.at_occurrence(index, side);
+        }
+    }
+
     pub(super) fn named(
         &mut self,
         output: EffectFloatFrame,
@@ -129,11 +138,9 @@ impl FloatGraphExecution<'_, '_> {
         control: &mut mondrian_effects::EffectProcessorControl<'_>,
     ) -> Result<EffectFloatFrame, EffectFloatExecutionError> {
         match self {
-            Self::Resident { effects, color, runtime, .. } => {
-                apply_effect_graph_f32(
-                    effects, color, input, graph, frame_seed, transform, *runtime, control,
-                )
-            }
+            Self::Resident { effects, color, runtime, .. } => apply_effect_graph_f32(
+                effects, color, input, graph, frame_seed, transform, *runtime, control,
+            ),
             Self::Borrowed { resources, held_bytes } => resources.execute_compiled_input_f32(
                 input,
                 graph,
@@ -159,9 +166,9 @@ impl FloatGraphExecution<'_, '_> {
     ) -> Result<FloatLayerInput<'static>, EffectFloatExecutionError> {
         let live_bytes = float_bytes([active_bytes, scratch_bytes])?;
         let output = if !graph.has_image_output_processors() {
-            FloatLayerInput::Frame(self.graph(
-                input, graph, frame_seed, transform, live_bytes, control,
-            )?)
+            FloatLayerInput::Frame(
+                self.graph(input, graph, frame_seed, transform, live_bytes, control)?,
+            )
         } else {
             let image = match self {
                 Self::Resident { effects, color, runtime, .. } => {

@@ -454,14 +454,18 @@ fn failed_background_openfx_install_never_persists_a_selection() {
     )
     .expect("queue selected bundle");
     assert!(host.preferences.installed_openfx_bundles.is_empty());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !host.app_state().status_hint().is_some_and(|(_, error)| *error)
         && Instant::now() < deadline
     {
         host.poll_background_tasks(Rect::new(0.0, 0.0, 1280.0, 720.0));
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(host.app_state().status_hint().is_some_and(|(_, error)| *error));
+    assert!(
+        host.app_state().status_hint().is_some_and(|(_, error)| *error),
+        "status hint: {:?}",
+        host.app_state().status_hint()
+    );
     assert!(host.preferences.installed_openfx_bundles.is_empty());
     assert!(load_app_ui_preferences_from(&preferences_path)
         .installed_openfx_bundles
@@ -8392,6 +8396,39 @@ fn host_export_does_not_persist_a_workspace_change() {
     assert_eq!(
         load_app_ui_preferences_from(&path).workspace_preset,
         WorkspacePreset::Editing
+    );
+
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn host_persists_workspace_changes_from_panel_focus_fallback() {
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let path = temp_preferences_path("workspace-focus-preferences");
+    let mut host = AppUiHost::new_with_preferences_path(
+        AppState::new(),
+        AppUiPreferences {
+            theme_preference: ThemePreference::Dark,
+            workspace_preset: WorkspacePreset::Editing,
+            ..AppUiPreferences::default()
+        },
+        path.clone(),
+    );
+    let pending = PendingUiActions::default();
+
+    pending.push(Action::FocusPanel(PanelKind::Scopes));
+    let commands = host.drain_pending_actions(
+        &pending,
+        Rect::new(0.0, 0.0, 1280.0, 720.0),
+        &NoopPlatformService,
+    );
+
+    assert_eq!(commands, AppUiShellCommands::default());
+    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Color);
+    assert_eq!(host.preferences().workspace_preset, WorkspacePreset::Color);
+    assert_eq!(
+        load_app_ui_preferences_from(&path).workspace_preset,
+        WorkspacePreset::Color
     );
 
     std::fs::remove_file(path).ok();

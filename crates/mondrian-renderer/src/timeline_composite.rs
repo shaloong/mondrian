@@ -42,12 +42,12 @@ mod input_work;
 mod registered_transition;
 mod transition;
 mod transition_sources;
-pub use float_execution::{
-    composite_timeline_input_f32_over_with_resources, composite_timeline_input_f32_with_resources,
-};
 pub use auxiliary::{
     register_timeline_auxiliary_raster, timeline_auxiliary_frame_view,
     timeline_auxiliary_registration_geometry,
+};
+pub use float_execution::{
+    composite_timeline_input_f32_over_with_resources, composite_timeline_input_f32_with_resources,
 };
 use float_execution::{
     fill_float_buffer, float_bytes, float_pixel_bytes, reserve_float_buffer, FloatGraphExecution,
@@ -1659,7 +1659,8 @@ fn observe_float_input_working_set<E: From<TimelineCpuWorkingSetError>>(
             // even when its Effect graph is identity. Effect results are owned
             // transient frames, never another retained scratch slot.
             retained.solid_fill_f32 = retained.solid_fill_f32.max(output_float_bytes);
-            let transient = float_solid_transient_bytes(layer, output_float_bytes).map_err(E::from)?;
+            let transient =
+                float_solid_transient_bytes(layer, output_float_bytes).map_err(E::from)?;
             if layer.effect_graph.graph().is_identity() {
                 return Ok(transient);
             }
@@ -1835,10 +1836,10 @@ fn estimate_timeline_cpu_working_set_inner<E: From<TimelineCpuWorkingSetError>>(
             // successful spatial coverage materialization re-establishes it.
             let mut normalized_straight_canvas = true;
             for (index, element) in elements.iter().enumerate() {
-                let mut element_peak = |graph: &CompiledEffectGraph,
-                                        extent: mondrian_effects::EffectFrameExtent| {
-                    raster_peak(index, TimelineAuxiliarySide::Element, graph, extent)
-                };
+                let mut element_peak =
+                    |graph: &CompiledEffectGraph, extent: mondrian_effects::EffectFrameExtent| {
+                        raster_peak(index, TimelineAuxiliarySide::Element, graph, extent)
+                    };
                 match element {
                     TimelineCompositeElement::Media(layer) => {
                         peak = peak.max(
@@ -2901,6 +2902,7 @@ fn composite_float_elements(
     }) {
         // Evaluate exactly once and reuse the completed graph allocation when
         // available. The first layer never allocates/fills an extra zero canvas.
+        graphs.at_occurrence(0, TimelineAuxiliarySide::Element);
         let feedback_start = control.feedback_count();
         let input = working_float_view(layer.frame.rgba_f32());
         let transform = layer
@@ -3002,8 +3004,9 @@ fn composite_float_elements(
         buffers.retained_bytes()?,
         canvas.retained_bytes(),
     ])?)?;
-    for element in &elements[consumed_elements..] {
+    for (index, element) in elements.iter().enumerate().skip(consumed_elements) {
         timeline_processor_checkpoint(control)?;
+        graphs.at_occurrence(index, TimelineAuxiliarySide::Element);
         let feedback_start = control.feedback_count();
         match element {
             TimelineCompositeElement::Media(layer) => {
@@ -3283,6 +3286,8 @@ fn composite_float_elements(
                 left = composite_transition_input_f32(
                     left,
                     &transition.left,
+                    index,
+                    TimelineAuxiliarySide::TransitionLeft,
                     sampling,
                     working_color_space,
                     buffers,
@@ -3295,6 +3300,8 @@ fn composite_float_elements(
                 right = composite_transition_input_f32(
                     right,
                     &transition.right,
+                    index,
+                    TimelineAuxiliarySide::TransitionRight,
                     sampling,
                     working_color_space,
                     buffers,
@@ -3770,10 +3777,21 @@ impl TimelineEffectGraphRef<'_> {
                 return session.admit_complete_image_graph(self.graph, scope);
             }
         }
-        self.graph.execution_envelope().admit_single_frame_backend(
-            EffectProcessingBackend::Cpu,
-            effect_working_precision(precision),
-        )
+        let working_precision = effect_working_precision(precision);
+        if precision == TimelineCpuCompositePrecision::Float32 {
+            // A resolved auxiliary snapshot (for example, a frozen Clean Plate
+            // input) discharges its declared temporal demand without a primary
+            // continuity session. The envelope-only check cannot see that
+            // evidence and would reject a valid single-frame CPU composite.
+            self.graph.admit_single_frame_backend_with_resolved_auxiliary(
+                EffectProcessingBackend::Cpu,
+                working_precision,
+            )
+        } else {
+            self.graph
+                .execution_envelope()
+                .admit_single_frame_backend(EffectProcessingBackend::Cpu, working_precision)
+        }
     }
 }
 

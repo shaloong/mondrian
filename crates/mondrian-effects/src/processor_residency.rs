@@ -2713,7 +2713,10 @@ impl FloatProcessorResidency {
         {
             return plan.admit_graph(graph, scope);
         }
-        envelope.admit_single_frame_backend(
+        // A resolved auxiliary snapshot (such as a frozen Clean Plate) may
+        // discharge its temporal demand without a continuity session; primary
+        // temporal kernels still require their ordered schedule.
+        graph.admit_single_frame_backend_with_resolved_auxiliary(
             crate::EffectProcessingBackend::Cpu,
             crate::EffectWorkingPrecision::Float32,
         )

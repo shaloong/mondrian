@@ -22,9 +22,10 @@ use mondrian_effects::{
     CompiledEffectGraph, EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext,
     EffectGraphBuildError, EffectImageInputNominalRange, EffectPreparationContext,
     EffectProcessorInputClock, EffectProcessorSharedInput, EffectProjectGeometry,
-    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan, LutPreparationCache,
-    EffectVisualSourceWindow, LutPreparationCacheConfig, PreparedEffectImageInputs,
-    PreparedEffectProgram, PreparedEffectTemporalExecution, PreparedGradeGraph,
+    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan,
+    EffectVisualSourceWindow, LutPreparationCache, LutPreparationCacheConfig,
+    PreparedEffectImageInputs, PreparedEffectProgram, PreparedEffectTemporalExecution,
+    PreparedGradeGraph,
 };
 use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
 use mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample;
@@ -5209,5 +5210,63 @@ pub(crate) mod tests {
         let diagnostics = cache.diagnostics();
         assert_eq!(diagnostics.entries, 0);
         assert_eq!(diagnostics.evictions, 1);
+    }
+
+    #[test]
+    fn project_color_engine_rebind_prepares_resources_and_retires_cached_snapshot() {
+        let effect_type = EffectType::External("test.visual.project-color-engine".to_owned());
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_by_preparer = Arc::clone(&observed);
+        register_effect_definition(
+            EffectDefinition::new(
+                effect_type.key(),
+                "Project color fixture",
+                Default::default(),
+                EffectColorDomainContract::SCENE_LINEAR,
+            )
+            .with_execution_contract(cpu_float_contract())
+            .with_prepared_graph_builder(Arc::new(
+                move |_, working_space, resources| {
+                    let engine =
+                        resources.color_engine().expect("project engine for effect preparation");
+                    let space = mondrian_core::ocio_color_space_identity_name(working_space.into());
+                    let processor =
+                        mondrian_core::OcioNamedColorSpaceTransform::prepare(engine, space, space)
+                            .expect("resolve the named processor in the bound project config");
+                    observed_by_preparer.lock().unwrap().push(processor.identity().0.clone());
+                    Ok(mondrian_effects::PreparedEffectEvaluator::new(Arc::new(
+                        |_, _, _| Ok(()),
+                    )))
+                },
+            )),
+        )
+        .expect("register project color fixture");
+        let sequence = single_solid_sequence(Some(EffectNode::new(effect_type)));
+        let default_engine = ColorEngine::mondrian_standard();
+        let legacy_engine = ColorEngine::MondrianStandard {
+            package: mondrian_core::MondrianStandardPackageIdentity::V2,
+        };
+        let (first, second) = with_stable_effect_registry(|| {
+            let mut cache = PreparedVisualProgramCache::new(4);
+            let snapshot = PreparedVisualAuthorSnapshotIdentity::new(11);
+            let first = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
+            cache.bind_project_color_engine(&default_engine);
+            let reused = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
+            assert!(Arc::ptr_eq(first.program(), reused.program()));
+            cache.bind_project_color_engine(&legacy_engine);
+            let second = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
+            let raw = cache.prepare(&sequence).ok()?;
+            assert!(Arc::ptr_eq(second.program(), &raw));
+            Some((first, second))
+        });
+        assert_eq!(first.program().color_engine(), &default_engine);
+        assert_eq!(second.program().color_engine(), &legacy_engine);
+        assert_ne!(
+            first.program().key().color_engine_identity,
+            second.program().key().color_engine_identity
+        );
+        let observed = observed.lock().unwrap();
+        assert!(observed.contains(&default_engine));
+        assert!(observed.contains(&legacy_engine));
     }
 }

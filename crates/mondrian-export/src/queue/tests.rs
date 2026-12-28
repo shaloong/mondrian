@@ -12,8 +12,13 @@ mod published_clap_reprepare;
 mod published_vst3_static;
 mod transition_sources;
 
+mod clean_plate_export;
+mod clip_mask_export;
 mod encoding;
+mod fixed_media_calibration;
 mod output_pixels;
+mod spatial_effect_export;
+mod title_export;
 
 #[test]
 fn smart_render_unclosed_probe_cannot_request_pixel_fallback() {
@@ -2252,7 +2257,8 @@ fn ffmpeg_executor_smart_renders_full_identity_video_with_packet_proof() {
         .expect("add identity source Clip");
     let fingerprint = MediaFileFingerprint::capture(&source);
     assert!(fingerprint.authorizes_reuse());
-    let dependency = crate::preset::ExportMediaDependency { source_asset_name: None,
+    let dependency = crate::preset::ExportMediaDependency {
+        source_asset_name: None,
         path: source.clone(),
         source_fingerprint: fingerprint,
         source_container: probe.container.clone(),
@@ -2267,7 +2273,8 @@ fn ffmpeg_executor_smart_renders_full_identity_video_with_packet_proof() {
         interpretation: AssetMediaInterpretation::default(),
         color_diagnostic: Some(mondrian_media::VideoColorDiagnostic::from_stream(&stream)),
     };
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::from([(asset_id, dependency)]),
@@ -2502,7 +2509,8 @@ fn resident_visual_preflight_requires_gpu_admission_for_the_entire_selected_rang
         }
         sequence.video_tracks[0].add_clip(clip).unwrap();
     }
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -2776,7 +2784,8 @@ fn run_production_export_queue_resident_video_qualification(
         let asset_id = AssetId::new();
         media.insert(
             asset_id,
-            crate::preset::ExportMediaDependency { source_asset_name: None,
+            crate::preset::ExportMediaDependency {
+                source_asset_name: None,
                 source_fingerprint: MediaFileFingerprint::capture(&path),
                 path,
                 source_container: probe.container,
@@ -2804,7 +2813,8 @@ fn run_production_export_queue_resident_video_qualification(
         .expect("bounded solid clip")
     };
     sequence.video_tracks[0].add_clip(clip).expect("selected source placement");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media,
@@ -3324,7 +3334,8 @@ fn timeline_input_with_output_color(output_color_space: ColorSpace) -> TimelineE
         .visual_mut()
         .install_title_fonts(mondrian_renderer::PreparedBasicTitleFontSet::default())
         .expect("seal empty test title-font closure");
-    TimelineExportSnapshot { sound_timecodes: Default::default(),
+    TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -3463,7 +3474,8 @@ pub(super) fn test_media_dependency(
             }
         })
     });
-    crate::preset::ExportMediaDependency { source_asset_name: None,
+    crate::preset::ExportMediaDependency {
+        source_asset_name: None,
         source_fingerprint: MediaFileFingerprint::capture(path.as_path()),
         path,
         source_container: String::new(),
@@ -5465,7 +5477,8 @@ fn high_bit_export_fails_closed_when_float_helper_is_unavailable() {
             .expect("valid clip"),
         )
         .expect("add solid clip");
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5649,7 +5662,8 @@ fn export_real_render_with_engine_output_intent_records_no_transform_issue() {
             .expect("valid clip"),
         )
         .expect("add solid clip");
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5737,7 +5751,8 @@ fn export_executes_cross_dissolve_through_shared_working_compositor() {
         .settings
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5809,7 +5824,8 @@ fn export_executes_basic_title_through_shared_working_compositor() {
         .settings
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5894,7 +5910,8 @@ fn nested_basic_title_preserves_child_canvas_and_shared_visual_session() {
         .settings
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![child],
         media: HashMap::new(),
@@ -5968,7 +5985,8 @@ fn export_gpu_visual_path_keeps_nested_output_resident_until_final_readback() {
         .settings
         .root_program_color_context(&color_environment)
         .expect("GPU nested color context");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![child],
         media: HashMap::new(),
@@ -6065,7 +6083,8 @@ fn export_rejects_missing_basic_title_font_instead_of_substituting() {
         .settings
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6287,7 +6306,8 @@ fn export_media_diagnostic_set_scopes_to_referenced_assets_only() {
             )
         })
         .collect();
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: vec![nested],
         media,
@@ -6395,7 +6415,8 @@ fn export_media_diagnostics_exclude_hidden_muted_and_out_of_range_dependencies()
         )
         .expect("add nested outside Clip");
 
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: vec![nested],
         media: HashMap::new(),
@@ -6794,7 +6815,8 @@ fn timeline_render_range_respects_marked_in_out() {
     seq.in_point = Some(tt(40, tb));
     seq.out_point = Some(tt(99, tb));
 
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6817,7 +6839,8 @@ fn timeline_render_range_can_export_entire_sequence() {
     seq.in_point = Some(tt(40, tb));
     seq.out_point = Some(tt(99, tb));
 
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6838,7 +6861,8 @@ fn timeline_render_range_converts_cadence_without_duration_drift() {
     let tb = seq.time_base();
     let clip = Clip::new(AssetId::new(), tt(0, tb), tt(24, tb)).expect("one second clip");
     seq.video_tracks[0].add_clip(clip).expect("add clip");
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6877,7 +6901,8 @@ fn timeline_render_range_preserves_marked_source_offset_across_cadences() {
     seq.video_tracks[0].add_clip(clip).expect("add clip");
     seq.in_point = Some(tt(40, tb));
     seq.out_point = Some(tt(99, tb));
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6943,7 +6968,8 @@ fn export_visual_preflight_follows_only_selected_nested_frame_closure() {
             .expect("nested Clip"),
         )
         .expect("add nested Clip");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![child],
         media: HashMap::new(),
@@ -7026,7 +7052,8 @@ fn export_visual_preflight_ignores_unavailable_transition_outside_range() {
     let transition_id = transition.id;
     sequence.video_transitions.push(transition);
 
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7129,7 +7156,8 @@ fn export_visual_preflight_does_not_prepare_unrelated_sequence() {
     unrelated_clip.add_effect_node(EffectNode::new(effect_type));
     unrelated.video_tracks[0].add_clip(unrelated_clip).expect("add unrelated solid");
 
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![unrelated],
         media: HashMap::new(),
@@ -7289,7 +7317,8 @@ fn admitted_visual_snapshot_survives_live_definition_replacement() {
         .visual_mut()
         .install_title_fonts(mondrian_renderer::PreparedBasicTitleFontSet::default())
         .expect("seal empty title-font closure");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: vec![child],
         media: HashMap::new(),
@@ -7374,7 +7403,8 @@ fn export_visual_preflight_rejects_dynamic_identity_execution_before_rendering()
     .expect("blocked Clip");
     blocked.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(blocked).expect("add blocked Clip");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7460,7 +7490,8 @@ fn ten_bit_export_preflight_rejects_u8_only_working_composite() {
     .expect("solid Clip");
     clip.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(clip).expect("add solid Clip");
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7535,7 +7566,8 @@ fn export_visual_preflight_evaluates_animated_builders_before_audio_or_encoder_w
     .expect("dynamic Clip");
     clip.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(clip).expect("add dynamic Clip");
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7638,7 +7670,8 @@ fn export_render_readmits_dynamic_plan_before_media_resolution() {
     let mut clip = Clip::new(asset_id, tt(0, time_base), tt(10, time_base)).expect("media Clip");
     clip.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(clip).expect("add media Clip");
-    let timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         // Deliberately absent: reaching media resolution would fail with a
@@ -7728,7 +7761,8 @@ fn export_input_color_resolution_counts_for_frame_tracks_media_sources() {
         seq.video_tracks.push(track);
     }
 
-    let mut timeline = TimelineExportSnapshot { sound_timecodes: Default::default(),
+    let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),

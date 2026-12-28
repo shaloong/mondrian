@@ -27,6 +27,8 @@ pub struct TimelineCrossDissolveLayer<'a> {
 pub(super) fn composite_transition_input_f32(
     mut canvas: mondrian_effects::EffectFloatFrame,
     input: &TimelineTransitionInput<'_>,
+    element_index: usize,
+    side: TimelineAuxiliarySide,
     sampling: mondrian_core::ImageSampling,
     working_color_space: WorkingColorSpace,
     buffers: &mut FloatCompositeBuffers,
@@ -36,6 +38,7 @@ pub(super) fn composite_transition_input_f32(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
+    graphs.at_occurrence(element_index, side);
     match input {
         TimelineTransitionInput::Transparent => {}
         TimelineTransitionInput::Media(layer) => {

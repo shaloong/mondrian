@@ -1007,6 +1007,27 @@ mod tests {
     }
 
     #[test]
+    fn preparation_normalizes_alpha_before_any_color_execution() {
+        let prepared = prepare_decoded_cpu_source_frame(
+            decoded_float(
+                ColorSpace::LinearRec2020,
+                DecodedRgbaEncoding::SourceLinearRgb,
+                vec![0.125, 0.25, 0.5, 0.5],
+            ),
+            AlphaInterpretation::Premultiplied,
+            input_transform(),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+        )
+        .expect("premultiplied source normalization");
+        let CpuSourceColorFrame::LinearFloat(linear) =
+            prepared.color_managed_source().expect("color-managed source")
+        else {
+            panic!("linear source");
+        };
+        assert_eq!(linear.data(), &[0.25, 0.5, 1.0, 0.5]);
+    }
+
+    #[test]
     fn prepared_encoded_source_executes_the_bound_input_transform() {
         let prepared = prepare_decoded_cpu_source_frame(
             decoded_float(

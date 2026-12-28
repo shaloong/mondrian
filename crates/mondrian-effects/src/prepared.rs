@@ -12,10 +12,9 @@ use crate::{
         EffectGraphNodeKind, EffectRenderGraph, EffectStageOrigin, PreparedEffectGraphTopology,
     },
     mask::MaskComponent,
-    EffectDeterminism, EffectExecutionContract,
-    EffectExecutionEnvelope, EffectExecutionModes, EffectExecutionSession, EffectGraphTopology,
-    EffectResourceLifetime, EffectRoiPropagation, EffectStateModel, EffectTemporalInputExtent,
-    LutPreparationCache,
+    EffectDeterminism, EffectExecutionContract, EffectExecutionEnvelope, EffectExecutionModes,
+    EffectExecutionSession, EffectGraphTopology, EffectResourceLifetime, EffectRoiPropagation,
+    EffectStateModel, EffectTemporalInputExtent, LutPreparationCache,
 };
 use mondrian_core::{
     automation::PropertyValue, effect_data::EffectNode, EffectId, GradeGraph, GradeGraphNodeId,
@@ -641,14 +640,13 @@ pub(crate) fn validate_effect_schema_in_project(
         }
     })?;
 
-    let geometry =
-        definition
-            .project_geometry_for_instance(&effect.params, project_geometry)
-            .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            })?;
+    let geometry = definition
+        .project_geometry_for_instance(&effect.params, project_geometry)
+        .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
+        })?;
     let resolved = definition.resolved_properties(geometry).map_err(|error| {
         EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -3135,9 +3133,9 @@ impl PreparedEffectProgram {
                 let local = stage.input_history().iter().fold(
                     EffectTemporalInputExtent::CURRENT_FRAME,
                     |extent, sample| {
-                        extent.merge(
-                            crate::graph::temporal_input_extent_for_sample_offset(sample.offset()),
-                        )
+                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                            sample.offset(),
+                        ))
                     },
                 );
                 total.accumulate(local)
@@ -4333,6 +4331,37 @@ fn append_evaluated_graph(
                 .map(|id| remap_graph_id(*id, &ids))
                 .collect::<Result<Vec<_>, _>>()?,
         )
+        .with_auxiliary_sources(
+            binding
+                .auxiliary_sources()
+                .iter()
+                .map(|source| {
+                    let slot = slots
+                        .get(&source.slot())
+                        .copied()
+                        .ok_or(EffectGraphBuildError::InvalidGraph)?;
+                    Ok(source.remapped(remap_graph_id(source.producer(), &ids)?, slot))
+                })
+                .collect::<Result<Vec<_>, EffectGraphBuildError>>()?
+                .into(),
+        )
+        .with_input_history(
+            binding
+                .input_history()
+                .iter()
+                .map(|source| {
+                    let slot = slots
+                        .get(&source.slot())
+                        .copied()
+                        .ok_or(EffectGraphBuildError::InvalidGraph)?;
+                    Ok(source.remapped(remap_graph_id(source.producer(), &ids)?, slot))
+                })
+                .collect::<Result<Vec<_>, EffectGraphBuildError>>()?
+                .into(),
+        )
+        .with_auxiliary_preview_fallback(binding.auxiliary_preview_fallback().cloned())
+        .with_native_fill_matte(binding.native_fill_matte())
+        .with_explicit_primary_history(binding.primary_history_is_explicit())
         .with_origin(match (grade, binding.origin()) {
             (
                 Some(ProgramGradePlacement::Before(assignment)),
