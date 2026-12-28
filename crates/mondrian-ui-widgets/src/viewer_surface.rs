@@ -761,6 +761,7 @@ impl ViewerSurface {
         }
     }
 
+    /// Replace repair overlays for the active brush input, if the viewer has one.
     pub fn set_repair_guides(&mut self, guides: Vec<ViewerRepairGuide>) {
         if let Some(input) = &mut self.brush_input {
             input.set_guides(guides);

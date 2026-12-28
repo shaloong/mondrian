@@ -25,6 +25,7 @@ pub struct TitleMetadataLinePaths {
 }
 
 impl TitleMetadataLinePaths {
+    /// Whether a property path belongs to this metadata line.
     pub fn contains(self, path: &str) -> bool {
         [
             self.enabled,
@@ -81,6 +82,7 @@ pub struct TitleSoundTimecodeSample {
 }
 
 impl TitleMetadataField {
+    /// Whether this field uses the timecode formatting controls.
     pub const fn is_timecode(self) -> bool {
         matches!(
             self,
@@ -88,6 +90,7 @@ impl TitleMetadataField {
         )
     }
 
+    /// Whether evaluation needs metadata from the underlying picture or sound asset.
     pub const fn uses_asset_metadata(self) -> bool {
         matches!(self, Self::Clip(field) if field.uses_asset_metadata())
             || matches!(self, Self::SoundTimecode)
@@ -154,6 +157,7 @@ impl TitleMetadataLine {
         })
     }
 
+    /// Format a resolved clock using this line's origin, offset and display settings.
     pub fn format_timecode(
         self,
         rate: Rational,

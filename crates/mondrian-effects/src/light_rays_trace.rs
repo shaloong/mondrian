@@ -189,6 +189,7 @@ impl LightRaysTrace {
 }
 
 impl PreparedLightRaysTrace {
+    /// Physical spacing of adjacent ray-trace samples along the two raster axes.
     pub const fn physical_step(&self) -> [f32; 2] {
         self.step
     }

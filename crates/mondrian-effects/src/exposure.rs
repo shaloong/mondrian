@@ -132,6 +132,7 @@ impl ExposureStageNumber {
         builtin_parameter_id(self.parameter_name())
     }
 
+    /// Default value that leaves this exposure control neutral.
     pub const fn neutral(self) -> f32 {
         match self {
             Self::MasterExposure
@@ -146,6 +147,7 @@ impl ExposureStageNumber {
         }
     }
 
+    /// Inclusive lower bound for the selected stage control.
     pub const fn min(self) -> f32 {
         match self {
             Self::MasterExposure | Self::RedExposure | Self::GreenExposure | Self::BlueExposure => {
@@ -160,6 +162,7 @@ impl ExposureStageNumber {
         }
     }
 
+    /// Inclusive upper bound for the selected stage control.
     pub const fn max(self) -> f32 {
         match self {
             Self::MasterExposure | Self::RedExposure | Self::GreenExposure | Self::BlueExposure => {
@@ -301,6 +304,7 @@ impl ExposureStage {
         Ok(Self { exposure_stops, offset, gamma })
     }
 
+    /// Validate the stop, offset and gamma triple against its stage-specific descriptors.
     pub fn from_numbers(
         exposure_stops: f32,
         offset: f32,
@@ -312,14 +316,17 @@ impl ExposureStage {
         Ok(Self { exposure_stops, offset, gamma })
     }
 
+    /// Exposure adjustment measured in stops.
     pub const fn exposure_stops(self) -> f32 {
         self.exposure_stops
     }
 
+    /// Additive offset for this stage.
     pub const fn offset(self) -> f32 {
         self.offset
     }
 
+    /// Positive gamma control applied by this stage.
     pub const fn gamma(self) -> f32 {
         self.gamma
     }
@@ -469,26 +476,32 @@ impl ExposureGrade {
         })
     }
 
+    /// Select the master or individual RGB controls for evaluation.
     pub const fn channels(self) -> ExposureChannels {
         self.channels
     }
 
+    /// Common exposure stage for all three channels.
     pub const fn master(self) -> ExposureStage {
         self.master
     }
 
+    /// Independent stage for the red component.
     pub const fn red(self) -> ExposureStage {
         self.red
     }
 
+    /// Independent stage for the green component.
     pub const fn green(self) -> ExposureStage {
         self.green
     }
 
+    /// Independent stage for the blue component.
     pub const fn blue(self) -> ExposureStage {
         self.blue
     }
 
+    /// Whether to bypass the linear-light processing route.
     pub const fn bypass_linear_light(self) -> bool {
         self.bypass_linear_light
     }

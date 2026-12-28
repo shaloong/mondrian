@@ -40,6 +40,7 @@ pub struct CleanPlateGrade {
 }
 
 impl CleanPlateGrade {
+    /// Validate reference count, sampling, registration and edge extension.
     pub fn new(
         count: usize,
         sampling: CleanPlateSampling,
@@ -58,18 +59,22 @@ impl CleanPlateGrade {
         })
     }
 
+    /// Number of reference frames used to construct the plate.
     pub const fn count(self) -> usize {
         self.count as usize
     }
 
+    /// Temporal selection policy for the reference frames.
     pub const fn sampling(self) -> CleanPlateSampling {
         self.sampling
     }
 
+    /// Registration method applied to the selected references.
     pub const fn alignment(self) -> CleanPlateAlignmentMode {
         self.alignment
     }
 
+    /// Amount of edge extension in percent.
     pub const fn edge_extension(self) -> f32 {
         f32::from_bits(self.edge_extension_bits)
     }
@@ -227,6 +232,7 @@ pub struct CleanPlateTrack {
 }
 
 impl CleanPlateTrack {
+    /// Prepare a motion-locked reference track from the completed stabilization analysis.
     pub fn new(
         analysis: &StabilizationAnalysis,
         canceled: impl FnMut() -> bool,

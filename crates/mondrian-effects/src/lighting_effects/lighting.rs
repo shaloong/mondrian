@@ -136,10 +136,12 @@ impl Lighting {
         }
     }
 
+    /// Whether the evaluated lighting model needs height differences.
     pub fn requires_bump(&self) -> bool {
         self.height_scale != 0.0 && !self.lights.is_empty()
     }
 
+    /// Pack physical lighting data and the bump sampling parameters for the shader.
     pub fn gpu_controls(
         &self,
         step: Point,
@@ -190,6 +192,7 @@ impl Lighting {
         cells
     }
 
+    /// Estimate the surface normal from horizontal and vertical height neighbors.
     pub fn normal(&self, left_right: Point, upper_lower: Point, physical_step: Point) -> Vec3 {
         let scale = -0.5 * self.height_scale;
         let dx = scale * (left_right[1] - left_right[0]) / physical_step[0];
@@ -197,6 +200,7 @@ impl Lighting {
         normalized([dx, dy, 1.0])
     }
 
+    /// Evaluate direct and material lighting at a surface point with the given normal.
     pub fn shade(&self, source: Color, point: Point, normal: Vec3) -> Color {
         let [r, g, b, alpha] = source;
         if alpha <= 0.0 {

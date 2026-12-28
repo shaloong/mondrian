@@ -37,6 +37,7 @@ impl GlassChannel {
         ("lightness", "明度", Self::Lightness),
     ];
 
+    /// Resolve the persisted channel used to derive the glass height field.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::OPTIONS
             .into_iter()
@@ -97,6 +98,7 @@ pub struct GlassGrade {
 }
 
 impl GlassGrade {
+    /// Validate the surface, lighting and material controls for glass refraction.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         channel: GlassChannel,
@@ -152,6 +154,7 @@ impl GlassGrade {
         })
     }
 
+    /// Whether evaluation must resolve lights from the owning sequence.
     pub const fn uses_composition_lights(self) -> bool {
         self.use_composition_lights
     }
@@ -233,6 +236,7 @@ pub enum GlassError {
 pub struct GlassProjection([f32; 6]);
 
 impl GlassProjection {
+    /// Bind the layer transform and physical output sampling to the glass projection.
     pub fn new(transform: [f32; 6], output_sampling: ImageSampling) -> Result<Self, GlassError> {
         let [sx, sy] = output_sampling.render_scale();
         let factors = [
@@ -279,6 +283,7 @@ pub struct GlassSceneLighting {
 }
 
 impl GlassSceneLighting {
+    /// Prepare scene lighting from samples evaluated at the same sequence time.
     pub fn from_samples(samples: &[SceneLightSample]) -> Result<Self, GlassError> {
         let mut lights = Vec::new();
         let mut ambient = [0.0; 3];
@@ -324,6 +329,7 @@ impl GlassSceneLighting {
         Ok(Self { lights: lights.into(), ambient })
     }
 
+    /// Whether the scene contributes any prepared lights.
     pub fn is_empty(&self) -> bool {
         self.lights.is_empty() && self.ambient == [0.0; 3]
     }
@@ -426,6 +432,7 @@ impl GlassHeightPlan {
     /// Maximum number of scalar GPU planes, including the two blur outputs.
     pub const MAX_PLANES: u32 = 3 + MAX_HEIGHT_REDUCTION.ilog2();
 
+    /// Choose the height-field smoothing plan for this raster and sampling.
     pub fn new(grade: GlassGrade, extent: EffectFrameExtent, sampling: ImageSampling) -> Self {
         Self::from_softness(grade.softness, extent, sampling)
     }
@@ -455,6 +462,7 @@ impl GlassHeightPlan {
         Self { factor, extent, radius }
     }
 
+    /// Estimate temporary height-field storage for a given raster.
     pub fn scratch_bytes(extent: EffectFrameExtent) -> usize {
         // Full height plus two scalar planes covers all pyramid and blur peaks.
         (extent.width() as usize)
@@ -473,20 +481,24 @@ pub struct GlassGpuControls {
 }
 
 impl GlassGpuControls {
+    /// Height prepass selected when packing the glass controls.
     pub fn height_plan(&self) -> GlassHeightPlan {
         self.height
     }
 
+    /// Eight four-component shader cells in binding order.
     pub fn uniform_words(&self) -> &[[f32; 4]; 8] {
         &self.words
     }
 
+    /// Per-light records for the scene lighting storage buffer.
     pub fn packed_lights(&self) -> &[[f32; 16]] {
         &self.lights
     }
 }
 
 impl GlassGrade {
+    /// Resolve the surface uniforms and light data for the original and current grids.
     pub fn gpu_controls(
         self,
         sampling: ImageSampling,

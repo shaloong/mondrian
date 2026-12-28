@@ -30,6 +30,7 @@ impl VideoCollagePlayback {
         ("random", "随机", Self::Random),
     ];
 
+    /// Decode a persisted per-tile playback mode.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::OPTIONS.into_iter().find_map(|(id, _, mode)| (id == key).then_some(mode))
     }
@@ -60,6 +61,7 @@ pub enum VideoCollageError {
 }
 
 impl VideoCollageGrade {
+    /// Validate the tile grid, spacing, corner rounding and border controls.
     pub fn new(
         columns: u32,
         rows: u32,
@@ -88,6 +90,7 @@ impl VideoCollageGrade {
         })
     }
 
+    /// Number of cells in the validated rows-by-columns grid.
     pub const fn tile_count(self) -> usize {
         (self.columns * self.rows) as usize
     }

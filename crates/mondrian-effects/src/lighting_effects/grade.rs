@@ -41,6 +41,7 @@ pub enum LightingError {
 pub struct LightingGrade(LightingParameters);
 
 impl LightingGrade {
+    /// Validate light sources, material response and bump controls.
     pub fn new(parameters: LightingParameters) -> Result<Self, LightingError> {
         for (slot, light) in parameters.lights.iter().enumerate() {
             if !valid_color(light.color)
@@ -72,6 +73,7 @@ impl LightingGrade {
         Ok(Self(parameters))
     }
 
+    /// Whether any direct light contributes to the material.
     pub fn has_direct_light(self) -> bool {
         self.0.surface.ambient_intensity > -100.0
             && self.0.lights.into_iter().any(|light| {
@@ -87,10 +89,12 @@ impl LightingGrade {
             })
     }
 
+    /// Whether the surface normal depends on a bump sample.
     pub fn uses_bump(self) -> bool {
         self.0.surface.bump_height != 0.0 && self.has_direct_light()
     }
 
+    /// Whether shading preserves the original RGB values.
     pub fn is_identity(self) -> bool {
         let surface = self.0.surface;
         !self.has_direct_light()
@@ -99,10 +103,12 @@ impl LightingGrade {
             && surface.ambient_color == [1.0; 4]
     }
 
+    /// Channel index used to read surface height.
     pub fn bump_channel(self) -> usize {
         self.0.bump_channel as usize
     }
 
+    /// Resolve the light positions and surface response for the physical extent.
     pub fn evaluate(self, physical_extent: [f32; 2]) -> Lighting {
         Lighting::new(
             self.0.lights,
@@ -112,6 +118,7 @@ impl LightingGrade {
         )
     }
 
+    /// Hash the validated lighting controls for effect identity.
     pub fn hash_state(self, state: &mut impl Hasher) {
         let p = self.0;
         p.bump_channel.hash(state);

@@ -234,6 +234,7 @@ impl PreparedVisualRangeClosure {
         &self.media_asset_ids
     }
 
+    /// Asset and audio component pairs required to resolve sound timecode in this range.
     pub fn sound_timecode_components(&self) -> &BTreeSet<(AssetId, AudioSourceComponentId)> {
         &self.sound_timecode_components
     }

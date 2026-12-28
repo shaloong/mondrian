@@ -29,6 +29,7 @@ pub struct LightRaysSourceControls {
 }
 
 impl LightRaysSourceControls {
+    /// Pack source extraction controls into the two shader cells.
     pub fn cells(self) -> [[f32; 4]; 2] {
         [
             [
@@ -113,6 +114,7 @@ fn above_threshold(input: f32, threshold: f32) -> f32 {
 pub struct LightRaysSourcePyramid(RgbaMipPyramid);
 
 impl LightRaysSourcePyramid {
+    /// Extract emitter samples and prepare the requested pyramid with cancellation checks.
     pub fn prepare<E: From<EffectFloatFrameError>>(
         input: EffectFloatFrameView<'_>,
         controls: LightRaysSourceControls,
@@ -129,10 +131,12 @@ impl LightRaysSourcePyramid {
         .map(Self)
     }
 
+    /// Borrow the full-resolution emission level.
     pub fn emission(&self) -> &[[f32; 4]] {
         self.0.base()
     }
 
+    /// Sample the emission pyramid at normalized coordinates and an explicit level of detail.
     pub fn sample(&self, uv: [f32; 2], lod: f32) -> [f32; 4] {
         self.0.sample(uv, lod, MipEdge::TransparentOutside)
     }

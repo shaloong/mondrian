@@ -120,6 +120,7 @@ pub struct FilmDamage {
 }
 
 impl FilmDamage {
+    /// Freeze film controls, elapsed time, dirt cadence and luminance coefficients for one frame.
     pub fn new(
         parameters: Parameters,
         seconds: f64,
@@ -224,6 +225,7 @@ impl FilmDamage {
         Ok(Self { parameters, basis, scratches: frozen, dirt_seed })
     }
 
+    /// Whether all optical and defect contributions leave the image unchanged.
     pub fn is_identity(self) -> bool {
         let p = self.parameters;
         p.blur == 0.0
@@ -410,6 +412,7 @@ impl FilmDamage {
         Ok(rgba)
     }
 
+    /// Whether the optical stage requires a separate blur pass.
     pub fn has_blur(self) -> bool {
         self.parameters.blur > 0.0
     }

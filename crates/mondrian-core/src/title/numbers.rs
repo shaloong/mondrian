@@ -46,6 +46,7 @@ pub enum TitleNumbersFormat {
 }
 
 impl TitleNumbersFormat {
+    /// Whether decimal places, digit grouping and padding apply to this format.
     pub const fn uses_decimal_controls(self) -> bool {
         matches!(self, Self::Number | Self::Currency | Self::Percent)
     }

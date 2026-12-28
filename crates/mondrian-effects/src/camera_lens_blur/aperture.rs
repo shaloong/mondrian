@@ -23,6 +23,7 @@ pub enum ApertureError {
 }
 
 impl Aperture {
+    /// Prepare blade geometry, roundness, aspect, rotation and fringe for aperture sampling.
     pub fn new(
         blades: u8,
         roundness: f32,
@@ -54,6 +55,7 @@ impl Aperture {
         })
     }
 
+    /// Generate aperture taps at the selected integration quality.
     pub fn sample(self, quality: ApertureQuality) -> Vec<ApertureTap> {
         let half_sector = PI / f32::from(self.blades);
         let cdf = SectorCdf::new(half_sector, self.roundness);

@@ -33,6 +33,7 @@ pub struct ScatterGrade {
 }
 
 impl ScatterGrade {
+    /// Validate the scattering distance, sample count and random variation.
     pub fn new(amount_pixels: f32, copies: u32, randomness: f32) -> Result<Self, ScatterError> {
         if !amount_pixels.is_finite() || !(0.0..=SCATTER_MAX_AMOUNT_PIXELS).contains(&amount_pixels)
         {
@@ -47,14 +48,17 @@ impl ScatterGrade {
         Ok(Self { amount_pixels, copies, randomness })
     }
 
+    /// Authored scattering distance in pixels.
     pub fn amount_pixels(&self) -> f32 {
         self.amount_pixels
     }
 
+    /// Number of sample copies combined per output pixel.
     pub fn copies(&self) -> u32 {
         self.copies
     }
 
+    /// Variation applied to the scatter pattern.
     pub fn randomness(&self) -> f32 {
         self.randomness
     }

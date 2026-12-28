@@ -52,6 +52,7 @@ pub enum LightRaysError {
 }
 
 impl LightRaysGrade {
+    /// Validate the emission, ray tracing and output controls.
     pub fn new(parameters: LightRaysParameters) -> Result<Self, LightRaysError> {
         let LightRaysParameters { source, trace, appearance, .. } = parameters;
         if !trace.angle_degrees.is_finite()
@@ -89,6 +90,7 @@ impl LightRaysGrade {
         Ok(Self(parameters))
     }
 
+    /// Return the validated emission, tracing and output controls.
     pub const fn parameters(self) -> LightRaysParameters {
         self.0
     }
@@ -99,14 +101,17 @@ impl LightRaysGrade {
             && self.0.trace.channel_length.into_iter().any(|v| v > 0.0)
     }
 
+    /// Whether the final-image mode has no ray contribution.
     pub fn is_identity(self) -> bool {
         self.0.output == LightRaysOutput::FinalImage && !self.rays_enabled()
     }
 
+    /// Whether tracing requires a multiresolution emission field.
     pub fn needs_mips(self) -> bool {
         self.0.output != LightRaysOutput::Sources && self.rays_enabled()
     }
 
+    /// Number of emission levels selected for the actual extent.
     pub fn mip_levels(self, extent: EffectFrameExtent) -> u32 {
         if self.needs_mips() {
             extent.width().max(extent.height()).max(1).ilog2() + 1
@@ -115,6 +120,7 @@ impl LightRaysGrade {
         }
     }
 
+    /// Total texels required for the selected emission levels.
     pub fn emission_pixels(self, extent: EffectFrameExtent) -> u64 {
         emission_pixels(extent, self.mip_levels(extent))
     }
@@ -182,6 +188,7 @@ impl LightRaysGrade {
         .for_each(|word| word.to_bits().hash(state));
     }
 
+    /// Resolve source extraction and ray geometry against the physical sampling grid.
     pub fn prepare(self, size: [u32; 2], sampling: ImageSampling) -> PreparedLightRaysTrace {
         let [sx, sy] = sampling.render_scale().map(|value| value.to_f64() as f32);
         let par = sampling.sample_aspect_ratio().to_f64() as f32;

@@ -44,6 +44,7 @@ pub struct DeadPixelGrade {
 }
 
 impl DeadPixelGrade {
+    /// Validate automatic detection, masked repair and the authored patch collection.
     pub fn new(
         automatic: bool,
         tolerance: f32,
@@ -61,14 +62,17 @@ impl DeadPixelGrade {
         })
     }
 
+    /// Whether the current patch set leaves the source unchanged.
     pub fn is_identity(&self) -> bool {
         !self.automatic && self.patches.is_empty() && !self.repair_mask
     }
 
+    /// Whether automatic detection requires one sample per source pixel.
     pub const fn requires_unit_sampling(&self) -> bool {
         self.automatic
     }
 
+    /// Estimate relative processing cost for the active repair regions.
     pub fn estimated_cost(&self) -> u32 {
         2 + 20 * u32::from(self.automatic) + self.patches.len() as u32
     }
@@ -81,6 +85,7 @@ impl DeadPixelGrade {
         }
     }
 
+    /// Prepare grid-specific repair data for GPU upload.
     pub fn gpu_packet(
         &self,
         source: EffectFrameExtent,
@@ -115,6 +120,7 @@ impl DeadPixelGrade {
         })
     }
 
+    /// Apply the repair regions to a Float32 image with caller-owned checkpoints.
     pub fn render_cpu<E: From<DeadPixelFixerError>>(
         &self,
         input: &[Pixel],
@@ -258,6 +264,7 @@ pub struct DeadPixelGpuPacket {
 impl DeadPixelGpuPacket {
     pub const TILE_EDGE: u32 = ORDERED_TILE_EDGE;
 
+    /// Byte counts for the three GPU storage bindings in binding order.
     pub fn storage_bytes(&self) -> [u64; 3] {
         [
             self.patches.len() as u64 * 48,

@@ -45,6 +45,7 @@ pub struct BevelGrade {
 }
 
 impl BevelGrade {
+    /// Validate edge thickness, light direction, color and strength together.
     pub fn new(
         thickness: f32,
         angle_degrees: f32,
@@ -66,18 +67,22 @@ impl BevelGrade {
         Ok(Self { thickness, angle_degrees, light_color, intensity })
     }
 
+    /// Width of the bevel along the coverage boundary.
     pub fn thickness(&self) -> f32 {
         self.thickness
     }
 
+    /// Direction of the bevel light in degrees.
     pub fn angle_degrees(&self) -> f32 {
         self.angle_degrees
     }
 
+    /// RGB color used to illuminate the bevel.
     pub fn light_color(&self) -> [f32; 3] {
         self.light_color
     }
 
+    /// Strength of the bevel illumination.
     pub fn intensity(&self) -> f32 {
         self.intensity
     }

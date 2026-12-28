@@ -69,14 +69,17 @@ pub struct PaintGpuPacket {
 }
 
 impl PaintGpuPacket {
+    /// Whether the raster has no indexed stamps to draw.
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
 
+    /// Whether a stroke requires access to previous paint samples for smudging.
     pub fn needs_smudge(&self) -> bool {
         self.strokes.iter().any(|stroke| stroke[2][0] == 3 && stroke[2][3] > 0)
     }
 
+    /// Storage sizes in bytes for the five paint bindings.
     pub fn storage_sizes(&self) -> [u64; 5] {
         [
             self.strokes.len() as u64 * 64,
@@ -91,6 +94,7 @@ impl PaintGpuPacket {
         ]
     }
 
+    /// Total transfer size of the packed stroke and tile records.
     pub fn upload_bytes(&self) -> u64 {
         self.storage_sizes().into_iter().sum::<u64>() + 32
     }
@@ -158,6 +162,7 @@ fn prepare(grid: PaintGrid, strokes: &[Stroke<'_>]) -> Result<PreparedPaint, Pai
     Ok(PreparedPaint { dabs, strokes: ranges, tiles })
 }
 
+/// Pack the prepared stamps and spatial index into the GPU paint bindings.
 pub fn pack_gpu(
     grid: PaintGrid,
     strokes: &[Stroke<'_>],

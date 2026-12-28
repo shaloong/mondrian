@@ -51,6 +51,7 @@ impl GpuKernel {
 }
 
 impl CleanPlateGpu {
+    /// Create a plate processor scoped to the supplied GPU context.
     pub fn new(context: Arc<GpuContext>) -> Self {
         let median = GpuKernel::new(
             &context.device,

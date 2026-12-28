@@ -4,10 +4,12 @@ const OFFSETS: [i32; 7] = [0, -1, 1, -2, 2, -4, 4];
 const NO_PARENT: usize = usize::MAX;
 const OBSTACLE_SUBDIVISION: f32 = 16.0;
 
+/// Quantize the signed obstacle influence for CPU and shader candidate scoring.
 pub fn obstacle_weight(amount: f32) -> i32 {
     (amount * OBSTACLE_SUBDIVISION).round() as i32
 }
 
+/// Quantize the stopping threshold in the same units as the obstacle score.
 pub fn obstacle_threshold(stop_percent: f32) -> u32 {
     (stop_percent * 255.0 * OBSTACLE_SUBDIVISION + 0.5) as u32
 }
@@ -20,6 +22,7 @@ pub struct ObstacleGrid {
 }
 
 impl ObstacleGrid {
+    /// Map a texel into the physical plane of the obstacle grid.
     pub fn physical_position(self, texel: [u32; 2]) -> [f32; 2] {
         std::array::from_fn(|axis| {
             (texel[axis] as f32 + 0.5 + self.stage_origin[axis]) * self.physical_step[axis]
@@ -41,6 +44,7 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Encode one path candidate as eight shader storage words.
     pub fn storage_words(self) -> [u32; 8] {
         let [x, y] = self.point.map(f32::to_bits);
         let [[x0, y0], [x1, y1], [x2, y2]] =
@@ -85,6 +89,7 @@ fn quantized_resistance(alpha: f32, weight: i32) -> u32 {
     }
 }
 
+/// Choose an obstacle-aware vertex from the seven candidates, respecting anchored points.
 pub fn select_candidate(
     candidates: [Candidate; 7],
     anchored: bool,

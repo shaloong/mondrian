@@ -296,6 +296,7 @@ impl BasicTitle {
         Ok(title)
     }
 
+    /// Identify the source of the title text independently of its typography.
     pub const fn content_kind(&self) -> BasicTitleContentKind {
         self.content_kind
     }
@@ -311,6 +312,7 @@ impl BasicTitle {
         Ok(title)
     }
 
+    /// Read the field and track for a clip-info title. Other kinds return `None`.
     pub fn clip_info(&self) -> Result<Option<TitleClipInfo>> {
         matches!(self.content_kind, BasicTitleContentKind::ClipInfo)
             .then(|| TitleClipInfo::read_from(&self.properties))
@@ -424,6 +426,7 @@ impl BasicTitle {
         Ok(evaluated)
     }
 
+    /// Read the active number formatter, rejecting invalid persisted menu keys.
     pub fn numbers_format(&self) -> Result<Option<TitleNumbersFormat>> {
         matches!(self.content_kind, BasicTitleContentKind::Numbers)
             .then(|| TitleNumbersFormat::read_from(&self.properties))

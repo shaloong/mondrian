@@ -75,6 +75,7 @@ pub enum AdvancedLightningError {
 pub struct AdvancedLightningGrade(AdvancedLightningParameters);
 
 impl AdvancedLightningGrade {
+    /// Validate the optical, branching and obstacle controls before freezing a grade.
     pub fn new(p: AdvancedLightningParameters) -> Result<Self, AdvancedLightningError> {
         if p.conductivity_state > 32767
             || !scalars_in_range([
@@ -114,19 +115,23 @@ impl AdvancedLightningGrade {
         Ok(Self(p))
     }
 
+    /// Whether any component of the bolt can emit light.
     pub fn has_emission(self) -> bool {
         let p = self.0;
         p.core_opacity * p.core_color[3] > 0.0 || p.glow_opacity * p.glow_color[3] > 0.0
     }
 
+    /// Whether the source is preserved without any emitted contribution.
     pub fn is_identity(self) -> bool {
         self.0.composite_on_original && !self.has_emission()
     }
 
+    /// Whether the GPU needs the alpha-guided candidate selection pass.
     pub fn requires_gpu_obstacles(self) -> bool {
         self.has_emission() && self.obstacle_settings().weight != 0
     }
 
+    /// Estimate relative processing cost from the active lightning stages.
     pub fn estimated_cost(self) -> u32 {
         if self.has_emission() {
             32 + self.0.complexity * 8
@@ -135,6 +140,7 @@ impl AdvancedLightningGrade {
         }
     }
 
+    /// Hash the validated controls used to generate the bolt and its emission.
     pub fn hash_state(self, state: &mut impl Hasher) {
         let p = self.0;
         (
@@ -170,6 +176,7 @@ impl AdvancedLightningGrade {
             .for_each(|value| value.to_bits().hash(state));
     }
 
+    /// Build the candidate path in physical coordinates relative to the original source.
     pub fn path(self, grid: ObstacleGrid, source_extent: [u32; 2]) -> Path {
         let p = self.0;
         let extent: [f32; 2] =
@@ -188,6 +195,7 @@ impl AdvancedLightningGrade {
         })
     }
 
+    /// Resolve the core and glow response used for field sampling.
     pub fn light_profile(self) -> LightProfile {
         let p = self.0;
         LightProfile {
@@ -201,6 +209,7 @@ impl AdvancedLightningGrade {
         }
     }
 
+    /// Resolve the path against the source alpha field before indexing its segments.
     pub fn field(
         self,
         grid: ObstacleGrid,

@@ -54,6 +54,7 @@ fn lighting_grid(
     }
 }
 
+/// Resolve lighting and material uniforms for the actual layer geometry.
 pub fn lighting_effects_gpu_controls(
     grade: LightingGrade,
     source: EffectFrameExtent,
@@ -79,6 +80,7 @@ fn straight_format() -> EffectValueFormat {
     )
 }
 
+/// Shade a Float32 image with an optional independent bump map.
 pub fn lighting_effects_frame_f32(
     input: EffectFloatFrameView<'_>,
     bump: Option<AuxiliaryFloatFrame<'_>>,

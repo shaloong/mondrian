@@ -38,12 +38,15 @@ impl DisplacementMapChannel {
         Self::Half,
         Self::Off,
     ];
+    /// Numeric channel selection for menu and GPU packing.
     pub const fn as_menu(self) -> u32 {
         self as u32
     }
+    /// Decode a channel menu value, returning `None` for unknown entries.
     pub fn from_menu(value: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_menu() == value)
     }
+    /// Stable property key for this map channel.
     pub const fn as_key(self) -> &'static str {
         match self {
             Self::Red => "red",
@@ -59,9 +62,11 @@ impl DisplacementMapChannel {
             Self::Off => "off",
         }
     }
+    /// Resolve a persisted channel key without falling back to a default.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_key() == key)
     }
+    /// Whether the channel has no spatial variation in the map.
     pub const fn is_constant(self) -> bool {
         matches!(self, Self::Full | Self::Half | Self::Off)
     }
@@ -103,12 +108,15 @@ pub enum DisplacementMapBehavior {
 
 impl DisplacementMapBehavior {
     pub const ALL: [Self; 3] = [Self::Center, Self::Stretch, Self::Tile];
+    /// Numeric selection for fitting the map to the source.
     pub const fn as_menu(self) -> u32 {
         self as u32
     }
+    /// Decode the map fitting menu, rejecting unknown entries.
     pub fn from_menu(value: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_menu() == value)
     }
+    /// Stable key used to persist this fitting behavior.
     pub const fn as_key(self) -> &'static str {
         match self {
             Self::Center => "center",
@@ -116,6 +124,7 @@ impl DisplacementMapBehavior {
             Self::Tile => "tile",
         }
     }
+    /// Resolve a persisted map fitting key.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_key() == key)
     }
@@ -141,6 +150,7 @@ pub struct DisplacementMapGrade {
 }
 
 impl DisplacementMapGrade {
+    /// Validate the two displacement axes, edge addressing and optional bounds expansion.
     pub fn new(
         amounts: [f32; 2],
         channels: [DisplacementMapChannel; 2],
@@ -156,15 +166,19 @@ impl DisplacementMapGrade {
         }
         Ok(Self { amounts, channels, behavior, wrap, expand_output })
     }
+    /// Horizontal and vertical displacement amounts in source pixels.
     pub const fn amounts(self) -> [f32; 2] {
         self.amounts
     }
+    /// Map channel selected for each output axis, in X and Y order.
     pub const fn channels(self) -> [DisplacementMapChannel; 2] {
         self.channels
     }
+    /// How the map is fitted to the source raster.
     pub const fn behavior(self) -> DisplacementMapBehavior {
         self.behavior
     }
+    /// Whether displaced source samples wrap across opposite edges.
     pub const fn wrap(self) -> bool {
         self.wrap
     }
@@ -176,10 +190,12 @@ impl DisplacementMapGrade {
         self.amounts.map(|amount| amount.abs().ceil() as u32)
     }
 
+    /// Whether the frozen channel and amount controls eliminate displacement.
     pub fn is_identity(self) -> bool {
         self.amounts.iter().all(|v| v.abs() <= 1e-6)
             || self.channels.iter().all(|v| v.is_constant())
     }
+    /// Pack both axes and the map addressing policy into two GPU cells.
     pub fn gpu_controls(self) -> ([f32; 4], [f32; 4]) {
         (
             [

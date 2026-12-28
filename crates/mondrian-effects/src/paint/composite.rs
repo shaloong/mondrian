@@ -18,6 +18,7 @@ pub fn associate([r, g, b, alpha]: [f32; 4]) -> [f32; 4] {
     [r * alpha, g * alpha, b * alpha, alpha]
 }
 
+/// Convert an associated paint sample to straight RGB at its coverage.
 pub fn straighten([r, g, b, alpha]: [f32; 4]) -> [f32; 4] {
     if alpha == 0.0 {
         return [0.0; 4];
@@ -34,6 +35,7 @@ pub fn erase(pixel: [f32; 4], coverage: f32) -> [f32; 4] {
     }
 }
 
+/// Combine a stroke and base sample under the selected paint mode and coverage.
 pub fn apply_stroke(base: [f32; 4], ink: [f32; 4], coverage: f32, mode: PaintBlend) -> [f32; 4] {
     let ab = base[3];
     let alpha = ink[3] * coverage;

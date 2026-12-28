@@ -40,9 +40,11 @@ pub struct LiquifyPacket {
     columns: usize,
 }
 impl LiquifyPacket {
+    /// Borrow the packed displacement data in GPU upload order.
     pub fn words(&self) -> &[u32] {
         &self.data
     }
+    /// Bytes transferred when the complete deformation packet is uploaded.
     pub fn upload_bytes(&self) -> u64 {
         self.data.len() as u64 * 4
     }
@@ -106,6 +108,8 @@ impl Hash for LiquifyFrame {
 }
 
 impl LiquifyFrame {
+    /// Bind the authored strokes and optional mask with a validated displacement offset and
+    /// strength.
     pub fn new(
         strokes: LiquifyStrokes,
         mask: Option<MaskEvaluation>,
@@ -123,6 +127,7 @@ impl LiquifyFrame {
             cached: Mutex::default(),
         })
     }
+    /// Whether this frame leaves all source coordinates unchanged.
     pub fn is_identity(&self) -> bool {
         self.amount == 0.
             || self.strokes.as_slice().iter().all(|s| match s.brush.tool {
@@ -133,6 +138,7 @@ impl LiquifyFrame {
                 _ => false,
             })
     }
+    /// Estimate warp work from the frozen stroke field.
     pub fn estimated_cost(&self) -> u32 {
         15 + self.strokes.as_slice().len() as u32 * 2
     }
@@ -221,6 +227,7 @@ impl LiquifyFrame {
         Ok(lines)
     }
 
+    /// Build the GPU deformation packet at the requested grid and sampling.
     pub fn gpu_packet(
         &self,
         source: EffectFrameExtent,

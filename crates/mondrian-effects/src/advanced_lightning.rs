@@ -28,6 +28,7 @@ fn physical_step(sampling: ImageSampling) -> [f32; 2] {
     [ratio / scale[0], scale[1].recip()]
 }
 
+/// Prepare the GPU lightning inputs for the current raster and physical sampling.
 pub fn lightning_gpu_controls(
     grade: AdvancedLightningGrade,
     source: EffectFrameExtent,
@@ -74,6 +75,7 @@ pub(crate) fn apply_advanced_lightning_controlled(
     Ok(frame)
 }
 
+/// Render one Float32 lightning frame against the source alpha obstacle field.
 pub fn advanced_lightning_frame_f32(
     primary: EffectFloatFrameView<'_>,
     grade: AdvancedLightningGrade,

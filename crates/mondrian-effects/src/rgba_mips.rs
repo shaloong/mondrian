@@ -24,6 +24,7 @@ pub struct RgbaMipPyramid {
     levels: Vec<Level>,
 }
 
+/// Count the mip levels from the base extent through the coarsest level.
 pub fn level_count(extent: EffectFrameExtent) -> u32 {
     if extent.is_empty() {
         1
@@ -32,6 +33,7 @@ pub fn level_count(extent: EffectFrameExtent) -> u32 {
     }
 }
 
+/// Count texels across the requested levels of the RGBA pyramid.
 pub fn pixel_count(extent: EffectFrameExtent, levels: u32) -> u64 {
     if extent.is_empty() {
         return 0;
@@ -43,6 +45,7 @@ pub fn pixel_count(extent: EffectFrameExtent, levels: u32) -> u64 {
     })
 }
 
+/// Estimate peak resident bytes of the selected Float32 RGBA levels.
 pub fn peak_bytes(extent: EffectFrameExtent, levels: u32) -> usize {
     let levels = levels.clamp(1, level_count(extent));
     usize::try_from(pixel_count(extent, levels).saturating_mul(16))
@@ -51,6 +54,7 @@ pub fn peak_bytes(extent: EffectFrameExtent, levels: u32) -> usize {
 }
 
 impl RgbaMipPyramid {
+    /// Build the requested levels, propagating allocation and checkpoint failures.
     pub fn prepare<E: From<EffectFloatFrameError>>(
         extent: EffectFrameExtent,
         level_limit: u32,
@@ -88,10 +92,12 @@ impl RgbaMipPyramid {
         Ok(Self { levels })
     }
 
+    /// Borrow the full-resolution texels before downsampling.
     pub fn base(&self) -> &[[f32; 4]] {
         &self.levels[0].pixels
     }
 
+    /// Sample normalized coordinates at a chosen level of detail using the requested edge policy.
     pub fn sample(&self, uv: [f32; 2], lod: f32, edge: MipEdge) -> [f32; 4] {
         if !uv.into_iter().all(f32::is_finite)
             || (matches!(edge, MipEdge::TransparentOutside)

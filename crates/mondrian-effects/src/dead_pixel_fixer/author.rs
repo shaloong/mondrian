@@ -76,6 +76,7 @@ impl TryFrom<Vec<RepairPatch>> for RepairPatches {
 }
 
 impl RepairPatches {
+    /// Decode the authored repair patches from the effect parameter object.
     pub fn from_params(params: &Value) -> Result<Self, serde_json::Error> {
         params
             .get(STATE_KEY)
@@ -85,6 +86,7 @@ impl RepairPatches {
             .map(Option::unwrap_or_default)
     }
 
+    /// Write the repair patches while retaining unrelated effect parameters.
     pub fn store_in_params(&self, params: &mut Value) -> Result<(), serde_json::Error> {
         let state = serde_json::to_value(self)?;
         if let Some(object) = params.as_object_mut() {
@@ -95,10 +97,12 @@ impl RepairPatches {
         Ok(())
     }
 
+    /// Borrow patches in authoring order.
     pub fn as_slice(&self) -> &[RepairPatch] {
         &self.0
     }
 
+    /// Allocate the next patch identifier, reporting exhausted identifier space.
     pub fn next_identity(&self) -> Result<u32, DeadPixelFixerError> {
         self.0
             .iter()

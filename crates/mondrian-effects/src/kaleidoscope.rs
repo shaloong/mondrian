@@ -47,6 +47,7 @@ pub struct KaleidoscopeGrade {
 }
 
 impl KaleidoscopeGrade {
+    /// Validate the center, tile size, symmetry, rotation and center behavior.
     pub fn new(
         center: [f32; 2],
         size_percent: f32,
@@ -83,18 +84,22 @@ impl KaleidoscopeGrade {
         self.center
     }
 
+    /// Authored tile size as a percentage.
     pub fn size_percent(&self) -> f32 {
         self.size_percent
     }
 
+    /// Index of the selected reflection pattern.
     pub fn mirroring(&self) -> u32 {
         self.mirroring
     }
 
+    /// Rotation of the pattern in degrees.
     pub fn rotation_degrees(&self) -> f32 {
         self.rotation_degrees
     }
 
+    /// Whether the pattern uses a floating center.
     pub fn floating_center(&self) -> bool {
         self.floating_center
     }

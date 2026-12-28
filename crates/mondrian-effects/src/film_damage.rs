@@ -27,6 +27,7 @@ fn raster(source: EffectFrameExtent, stage: EffectRasterBounds, sampling: ImageS
     }
 }
 
+/// Prepare the film defect and optical blur uniforms for the current grid.
 pub fn film_damage_gpu_controls(
     grade: FilmDamage,
     source: EffectFrameExtent,
@@ -36,6 +37,7 @@ pub fn film_damage_gpu_controls(
     grade.gpu_controls(raster(source, stage, sampling))
 }
 
+/// Render the frozen film damage grade on one Float32 image.
 pub fn film_damage_frame_f32(
     input: EffectFloatFrameView<'_>,
     grade: FilmDamage,

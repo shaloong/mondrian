@@ -22,6 +22,7 @@ pub(super) struct MaskEditorTarget {
 }
 
 impl MaskEditorTarget {
+    /// Resolve the selected mask and its owning clip in the current authoring session.
     pub fn selected(state: &AppState) -> Option<Self> {
         let (mask_id, clip_id, _) = state.primary_selected_mask()?;
         let clip = state.primary_selected_clip()?;
@@ -44,6 +45,7 @@ pub(super) enum AnchorSelection {
 impl AnchorSelection {
     pub const ALL: [Self; 2] = [Self::Rectangle, Self::Lasso];
 
+    /// Localization key for this anchor selection mode.
     pub const fn message_id(self) -> &'static str {
         match self {
             Self::Rectangle => "mask-editor-selection-rectangle",
@@ -51,6 +53,7 @@ impl AnchorSelection {
         }
     }
 
+    /// Translate the editor selection into the viewer's picking mode.
     pub const fn viewer_mode(self) -> ViewerMaskSelectionMode {
         match self {
             Self::Rectangle => ViewerMaskSelectionMode::Rectangle,
@@ -111,6 +114,7 @@ impl OverlayColor {
         (id, Some(rgb))
     }
 
+    /// Localization key for the overlay color in the inspector.
     pub fn message_id(self) -> &'static str {
         self.metadata().0
     }
@@ -140,6 +144,7 @@ impl Default for MaskEditorSettings {
 }
 
 impl MaskEditorSettings {
+    /// Project editor settings into the viewer's drawing contract.
     pub fn viewer_style(self) -> ViewerMaskOverlayStyle {
         ViewerMaskOverlayStyle {
             color: self.color.color(),
@@ -189,6 +194,7 @@ pub(super) struct MaskEditorAction {
 }
 
 impl MaskEditorAction {
+    /// Encode an edit with the target identities captured when it was authored.
     pub fn action(target: MaskEditorTarget, edit: MaskEditorEdit) -> Action {
         Action::Custom {
             namespace: NAMESPACE.into(),
@@ -215,6 +221,7 @@ pub(super) struct MaskEditorSession {
 }
 
 impl MaskEditorSession {
+    /// Discard session-local settings when the authoring session changes.
     pub fn sync(&mut self, session: Option<AuthoringSessionId>) {
         if self.session != session {
             self.session = session;
@@ -222,10 +229,12 @@ impl MaskEditorSession {
         }
     }
 
+    /// Read this clip's mask preferences, using defaults for an unseen mask.
     pub fn settings(&self, clip_id: ClipId, mask_id: MaskId) -> MaskEditorSettings {
         self.settings.get(&(clip_id, mask_id)).copied().unwrap_or_default()
     }
 
+    /// Apply a tool preference to the specified mask in the active session.
     pub fn update(&mut self, target: MaskEditorTarget, setting: MaskEditorSetting) -> bool {
         self.sync(Some(target.session));
         let key = (target.clip_id, target.mask_id);

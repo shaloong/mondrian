@@ -22,6 +22,7 @@ pub struct HighlightControls {
 }
 
 impl HighlightControls {
+    /// Prepare an RGBA sample for highlight-aware aperture integration.
     pub fn prepare(self, [r, g, b, alpha]: [f32; 4]) -> [f32; 4] {
         if alpha <= 0.0 {
             return [0.0; 4];
@@ -59,6 +60,7 @@ impl HighlightControls {
         ]
     }
 
+    /// Return the integrated highlight response to the output representation.
     pub fn finish(self, [r, g, b, alpha]: [f32; 4]) -> [f32; 4] {
         if alpha <= 0.0 {
             return [0.0; 4];
@@ -133,6 +135,7 @@ impl ApertureSampling {
         }
     }
 
+    /// Choose the aperture tap budget for the effective blur radius.
     pub fn quality(self, radius: f32) -> ApertureQuality {
         if radius * self.major_length <= 8.0 {
             ApertureQuality::Small

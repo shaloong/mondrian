@@ -19,6 +19,7 @@ pub struct CleanPlateReprojection {
 }
 
 impl CleanPlateReprojection {
+    /// Resolve the normalized reference offset and edge extension on the sampled raster.
     pub fn new(
         extent: EffectFrameExtent,
         sampling: ImageSampling,

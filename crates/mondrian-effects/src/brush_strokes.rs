@@ -47,6 +47,7 @@ pub struct BrushStrokesGrade {
 }
 
 impl BrushStrokesGrade {
+    /// Validate the stroke geometry, distribution and source mix before rendering.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         angle_degrees: f32,
@@ -89,30 +90,37 @@ impl BrushStrokesGrade {
         })
     }
 
+    /// Stroke orientation in degrees.
     pub fn angle_degrees(&self) -> f32 {
         self.angle_degrees
     }
 
+    /// Authored brush footprint size.
     pub fn size(&self) -> f32 {
         self.size
     }
 
+    /// Authored distance along the stroke direction.
     pub fn length(&self) -> f32 {
         self.length
     }
 
+    /// Density of strokes in the sampling field.
     pub fn density(&self) -> f32 {
         self.density
     }
 
+    /// Amount of variation in the generated stroke field.
     pub fn randomness(&self) -> f32 {
         self.randomness
     }
 
+    /// Surface mode index shared by the scalar and GPU implementations.
     pub fn surface(&self) -> u32 {
         self.surface
     }
 
+    /// Amount of the original image retained in the result.
     pub fn blend_with_original(&self) -> f32 {
         self.blend_with_original
     }

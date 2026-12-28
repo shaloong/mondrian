@@ -172,6 +172,7 @@ pub struct SceneLight {
 }
 
 impl SceneLight {
+    /// Assign a fresh scene light identity and initialize its editable values from the sample.
     pub fn new(name: impl Into<String>, values: SceneLightSample) -> Self {
         Self {
             id: SceneLightId::new(),

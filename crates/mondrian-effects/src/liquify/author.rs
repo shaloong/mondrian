@@ -97,6 +97,7 @@ impl TryFrom<Vec<LiquifyStroke>> for LiquifyStrokes {
 }
 
 impl LiquifyStrokes {
+    /// Decode the ordered liquify strokes from the effect parameter object.
     pub fn from_params(params: &Value) -> Result<Self, serde_json::Error> {
         params
             .get(KEY)
@@ -106,6 +107,7 @@ impl LiquifyStrokes {
             .map(Option::unwrap_or_default)
     }
 
+    /// Store the deformation strokes while retaining unrelated parameters.
     pub fn store_in_params(&self, params: &mut Value) -> Result<(), serde_json::Error> {
         let state = serde_json::to_value(self)?;
         if params.is_null() {
@@ -118,6 +120,7 @@ impl LiquifyStrokes {
         Ok(())
     }
 
+    /// Validate and append a gesture to the deformation history.
     pub fn append(&mut self, stroke: LiquifyStroke) -> Result<(), LiquifyError> {
         let path = &stroke.normalized_path;
         if self.0.len() >= MAX_STROKES
@@ -143,6 +146,7 @@ impl LiquifyStrokes {
         Ok(())
     }
 
+    /// Borrow the deformation strokes in application order.
     pub fn as_slice(&self) -> &[LiquifyStroke] {
         &self.0
     }

@@ -153,6 +153,7 @@ pub struct WhiteBalanceWorkbookGrade {
 }
 
 impl WhiteBalanceWorkbookGrade {
+    /// Prepare the white-balance matrix from the eyedropper sample and working primaries.
     pub fn new(
         temperature: f32,
         tint: f32,
@@ -249,6 +250,7 @@ impl WhiteBalanceWorkbookGrade {
         Ok(WhiteBalanceWorkbookGrade { matrix, ..normalized })
     }
 
+    /// Construct a grade whose correction matrix is the identity.
     pub const fn identity() -> Self {
         Self {
             matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -259,31 +261,39 @@ impl WhiteBalanceWorkbookGrade {
         }
     }
 
+    /// Linear RGB correction matrix in working-space coordinates.
     pub const fn matrix(self) -> [[f32; 3]; 3] {
         self.matrix
     }
 
+    /// Transform one working-space RGB sample without applying a display curve.
     pub fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
         mul3_vec_f32(self.matrix, rgb)
     }
 
+    /// Whether the prepared correction can be bypassed.
     pub fn is_identity(self) -> bool {
         matrix_near(self.matrix, Self::identity().matrix, IDENTITY_EPSILON)
     }
 
+    /// Authored temperature adjustment used to prepare the matrix.
     pub const fn temperature(self) -> f32 {
         self.temperature
     }
+    /// Authored tint adjustment used to prepare the matrix.
     pub const fn tint(self) -> f32 {
         self.tint
     }
+    /// Amount of white-balance correction applied to the sample.
     pub const fn strength(self) -> f32 {
         self.strength
     }
+    /// RGB reference chosen for the white-balance calculation.
     pub const fn sample(self) -> [f32; 3] {
         self.sample
     }
 
+    /// Fingerprint the effective correction for grade reuse.
     pub fn semantic_fingerprint(self) -> u64 {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
         const PRIME: u64 = 0x0000_0100_0000_01b3;

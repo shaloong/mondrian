@@ -103,6 +103,7 @@ pub enum CameraLensBlurError {
 }
 
 impl CameraLensBlurGrade {
+    /// Validate lens, aperture and depth controls as a single renderable grade.
     pub fn new(parameters: CameraLensBlurParameters) -> Result<Self, CameraLensBlurError> {
         let p = parameters;
         if !(0.0..=500.0).contains(&p.radius)
@@ -118,6 +119,7 @@ impl CameraLensBlurGrade {
         Ok(Self { parameters, aperture })
     }
 
+    /// Whether the lens operation can leave every source sample unchanged.
     pub fn is_identity(self) -> bool {
         self.parameters.radius == 0.0
     }
@@ -149,19 +151,23 @@ impl CameraLensBlurGrade {
         .for_each(|value| value.to_bits().hash(state));
     }
 
+    /// Estimate peak scratch bytes for the mip pyramid and aperture tap storage.
     pub fn scratch_bytes(self, extent: EffectFrameExtent) -> usize {
         peak_bytes(extent, level_count(extent))
             .saturating_add(120 * std::mem::size_of::<ApertureTap>())
     }
 
+    /// Number of resolution levels used for lens sampling.
     pub fn mip_levels(self, extent: EffectFrameExtent) -> u32 {
         level_count(extent)
     }
 
+    /// Number of RGBA texels across all sampled pyramid levels.
     pub fn pyramid_pixel_count(self, extent: EffectFrameExtent) -> u64 {
         crate::rgba_mips::pixel_count(extent, self.mip_levels(extent))
     }
 
+    /// Pack lens and depth sampling controls for the actual raster.
     pub fn gpu_controls(
         self,
         source: EffectFrameExtent,
@@ -221,6 +227,7 @@ impl CameraLensBlurGrade {
         CameraLensBlurGpuControls { cells, taps }
     }
 
+    /// Sampling policy for an independently supplied depth map.
     pub fn auxiliary_sampling(self) -> AuxiliarySampling {
         let boundary = match self.parameters.map_placement {
             LensMapPlacement::CenterMap => AuxiliaryOutOfBounds::Transparent,

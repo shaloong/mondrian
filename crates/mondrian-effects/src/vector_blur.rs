@@ -155,6 +155,7 @@ impl VectorBlurGrade {
         })
     }
 
+    /// Whether the vector displacement has zero magnitude.
     pub const fn is_identity(self) -> bool {
         self.amount == 0.0
     }
@@ -168,6 +169,7 @@ impl VectorBlurGrade {
         self.coefficients.map(f32::to_bits).hash(state);
     }
 
+    /// Resolve vector sampling distances and direction controls for the current raster.
     pub fn gpu_controls(
         self,
         sampling: ImageSampling,

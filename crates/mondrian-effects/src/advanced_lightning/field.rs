@@ -34,6 +34,7 @@ pub struct GeometryStyle {
 }
 
 impl GeometryStyle {
+    /// Derive segment geometry from the resolved path and branch strength.
     pub fn new(path: &Path, strength: Strength) -> Self {
         let mut vertices = vec![[0, NO_INDEX, NO_INDEX, 0]; path.vertices.len()];
         let mut chains = Vec::with_capacity(path.chains.len());
@@ -71,6 +72,7 @@ impl GeometryStyle {
         Self { vertices, chains, segment_count }
     }
 
+    /// Count the leaf blocks needed to index the packed segment list.
     pub fn leaf_count(segment_count: u32) -> u32 {
         segment_count.div_ceil(LEAF_SIZE as u32).next_power_of_two()
     }
@@ -120,6 +122,7 @@ impl LightningField {
         Self::from_segments(Vec::new())
     }
 
+    /// Index the obstacle-resolved path for bounded-distance emission queries.
     pub fn new(path: &Path, resolved: &[SelectedVertex], strength: Strength) -> Self {
         assert_eq!(path.vertices.len(), resolved.len());
         let plan = GeometryStyle::new(path, strength);
@@ -168,10 +171,12 @@ impl LightningField {
         Self { segments, bounds, first_leaf }
     }
 
+    /// Number of drawable segments after obstacle selection.
     pub fn segment_count(&self) -> u32 {
         self.segments.len() as u32
     }
 
+    /// Iterate the GPU segment records in field order.
     pub fn packed_segments(&self) -> impl ExactSizeIterator<Item = [u32; 8]> + '_ {
         self.segments.iter().map(|segment| {
             [
@@ -187,12 +192,14 @@ impl LightningField {
         })
     }
 
+    /// Iterate the GPU bounds records for the segment hierarchy.
     pub fn packed_bounds(&self) -> impl ExactSizeIterator<Item = [u32; 4]> + '_ {
         self.bounds
             .iter()
             .map(|node| [node.min[0], node.min[1], node.max[0], node.max[1]].map(f32::to_bits))
     }
 
+    /// Evaluate the indexed lightning field at a physical sample position.
     pub fn sample(
         &self,
         point: Point,

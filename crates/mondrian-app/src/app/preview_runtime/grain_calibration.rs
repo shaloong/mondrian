@@ -119,6 +119,7 @@ pub(in crate::app) struct PreviewGrainSource<'a> {
 }
 
 impl PreviewGrainSource<'_> {
+    /// Bind grain calibration against the frozen source, propagating pending media to the caller.
     pub fn bind(
         &self,
         binding: PreviewGrainGraphBinding<'_>,

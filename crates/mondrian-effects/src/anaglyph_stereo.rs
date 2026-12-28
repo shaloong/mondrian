@@ -144,6 +144,7 @@ impl AnaglyphStereoUnits {
         }
     }
 
+    /// Chinese display label for this alignment unit.
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::Pixels => "像素",
@@ -151,6 +152,7 @@ impl AnaglyphStereoUnits {
         }
     }
 
+    /// English display label for this alignment unit.
     pub const fn label_en(self) -> &'static str {
         match self {
             Self::Pixels => "Pixels",
@@ -237,26 +239,32 @@ impl AnaglyphStereoGrade {
         }
     }
 
+    /// Select the eye composition applied to the stereo pair.
     pub const fn view_mode(self) -> AnaglyphStereoViewMode {
         self.view_mode
     }
 
+    /// Units used for convergence and vertical alignment.
     pub const fn units(self) -> AnaglyphStereoUnits {
         self.units
     }
 
+    /// Whether the input eyes exchange roles before composition.
     pub const fn swap_left_right(self) -> bool {
         self.swap_left_right
     }
 
+    /// Horizontal convergence in the selected units.
     pub const fn scene_convergence(self) -> f32 {
         self.scene_convergence
     }
 
+    /// Vertical correction in the selected units.
     pub const fn vertical_alignment(self) -> f32 {
         self.vertical_alignment
     }
 
+    /// Authored balance between the two views.
     pub const fn balance(self) -> f32 {
         self.balance
     }

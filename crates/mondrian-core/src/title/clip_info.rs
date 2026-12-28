@@ -32,6 +32,7 @@ pub enum TitleClipInfoField {
 }
 
 impl TitleClipInfoField {
+    /// Whether the field requires source asset metadata at evaluation time.
     pub const fn uses_asset_metadata(self) -> bool {
         matches!(
             self,
@@ -50,6 +51,7 @@ pub struct TitleAssetNames {
 }
 
 impl TitleAssetNames {
+    /// Resolve the asset and file display names from the source description.
     pub fn from_source(asset_name: Option<&str>, path: &Path) -> Self {
         Self {
             asset_name: asset_name.map(str::to_owned),
@@ -59,6 +61,7 @@ impl TitleAssetNames {
         }
     }
 
+    /// Use a reduced, proven positive video rate. Clear the field if the rate is unknown.
     pub fn set_media_frame_rate(&mut self, video: &crate::VideoStreamInfo) {
         let rate = video.frame_rate;
         self.media_frame_rate = (video.frame_rate_proven && rate.num > 0 && rate.den > 0)

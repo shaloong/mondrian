@@ -777,18 +777,22 @@ pub fn timeline_create_basic_title_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateBasicTitle).into_external_action()
 }
 
+/// Request a clock-driven title at the timeline insertion point.
 pub fn timeline_create_timecode_title_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateTimecodeTitle).into_external_action()
 }
 
+/// Request a formatted numeric title at the timeline insertion point.
 pub fn timeline_create_numbers_title_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateNumbersTitle).into_external_action()
 }
 
+/// Request a title driven by the selected clip metadata field.
 pub fn timeline_create_clip_info_title_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateClipInfoTitle).into_external_action()
 }
 
+/// Request a multi-line metadata burn-in at the timeline insertion point.
 pub fn timeline_create_metadata_burn_in_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateMetadataBurnIn).into_external_action()
 }

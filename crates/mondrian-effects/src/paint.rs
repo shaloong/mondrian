@@ -31,6 +31,7 @@ pub struct PaintFrame {
 }
 
 impl PaintFrame {
+    /// Freeze the visible strokes at an exact authoring time.
     pub fn at(strokes: &PaintStrokes, time: TimelineTime) -> Self {
         let strokes = strokes
             .visible_at(time)
@@ -40,10 +41,12 @@ impl PaintFrame {
         Self { strokes }
     }
 
+    /// Whether the frozen stroke set leaves the image unchanged.
     pub fn is_identity(&self) -> bool {
         self.strokes.is_empty()
     }
 
+    /// Estimate raster work from the currently visible strokes.
     pub fn estimated_cost(&self) -> u32 {
         20 + self.strokes.len() as u32 * 4
     }
@@ -56,6 +59,7 @@ impl PaintFrame {
         }
     }
 
+    /// Prepare the stroke and tile data for the actual GPU raster.
     pub fn gpu_packet(
         &self,
         source: EffectFrameExtent,

@@ -36,6 +36,7 @@ pub enum StrokeDuration {
 }
 
 impl StrokeDuration {
+    /// Resolve a single-frame duration against the supplied time base.
     pub fn single_frame(
         begin: TimelineTime,
         frame_duration: TimelineTime,
@@ -131,6 +132,7 @@ impl PaintStroke {
         Ok(())
     }
 
+    /// Whether this stroke contributes at the exact authoring time.
     pub fn visible_at(&self, time: TimelineTime) -> bool {
         self.begin <= time && self.duration.end().is_none_or(|end| time < end)
     }
@@ -164,6 +166,7 @@ impl TryFrom<Vec<PaintStroke>> for PaintStrokes {
 }
 
 impl PaintStrokes {
+    /// Read persisted paint strokes in their original stacking order.
     pub fn from_params(params: &Value) -> Result<Self, serde_json::Error> {
         params
             .get(STATE_KEY)
@@ -173,6 +176,7 @@ impl PaintStrokes {
             .map(Option::unwrap_or_default)
     }
 
+    /// Update the paint stroke payload while preserving unrelated parameters.
     pub fn store_in_params(&self, params: &mut Value) -> Result<(), serde_json::Error> {
         let state = serde_json::to_value(self)?;
         if let Some(object) = params.as_object_mut() {
@@ -183,6 +187,7 @@ impl PaintStrokes {
         Ok(())
     }
 
+    /// Validate and append a stroke to the ordered paint layer.
     pub fn append(&mut self, stroke: PaintStroke) -> Result<(), PaintAuthoringError> {
         if self.0.len() >= MAX_STROKES
             || self.0.iter().map(|item| item.normalized_path.len()).sum::<usize>()
@@ -199,6 +204,7 @@ impl PaintStrokes {
         Ok(())
     }
 
+    /// Return the next stroke identifier or report exhaustion.
     pub fn next_identity(&self) -> Result<u32, PaintAuthoringError> {
         self.0
             .iter()
@@ -209,6 +215,7 @@ impl PaintStrokes {
             .ok_or(PaintAuthoringError::InvalidIdentity)
     }
 
+    /// Iterate only visible strokes while preserving their stacking order.
     pub fn visible_at(&self, time: TimelineTime) -> impl Iterator<Item = &PaintStroke> {
         self.0.iter().filter(move |stroke| stroke.visible_at(time))
     }

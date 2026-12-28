@@ -39,6 +39,7 @@ pub struct PaintTiles {
 }
 
 impl PaintTiles {
+    /// Index the stamp bounds by the tiles they overlap on the raster grid.
     pub fn for_grid(grid: PaintGrid, stamps: &[StampBounds]) -> Result<Self, TileError> {
         Self::bounded(grid, stamps, MAX_REFERENCES)
     }
@@ -110,6 +111,7 @@ impl PaintTiles {
         Ok(Self { tile_extent, ranges, stamp_indices })
     }
 
+    /// Borrow the ordered stamp indices for the tile containing this pixel.
     pub fn for_pixel(&self, [x, y]: [u32; 2]) -> &[u32] {
         let [column, row] = [x / TILE_EDGE, y / TILE_EDGE];
         if column >= self.tile_extent[0] || row >= self.tile_extent[1] {

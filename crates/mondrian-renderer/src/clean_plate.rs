@@ -109,10 +109,12 @@ impl PreparedCleanPlateDemand {
         self.owner_range
     }
 
+    /// Timeline occurrence whose input samples supply the plate.
     pub const fn placement(&self) -> TimelineClipExecutionRef {
         self.placement
     }
 
+    /// Frozen sampling, alignment and edge controls for this plate request.
     pub const fn grade(&self) -> CleanPlateGrade {
         self.grade
     }
@@ -170,6 +172,7 @@ impl PreparedCleanPlateDemand {
         )
     }
 
+    /// Analyze reference motion through the prepared program and caller-owned sample resolver.
     pub fn analyze_track(
         &self,
         program: &PreparedVisualProgram,
