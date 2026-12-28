@@ -1954,7 +1954,8 @@ fn estimate_timeline_cpu_working_set_inner<E: From<TimelineCpuWorkingSetError>>(
                             if !layer.effect_graph.auxiliary_inputs().is_empty()
                                 || layer.effect_graph.has_auxiliary_effects()
                             {
-                                retained.media_effect = retained.media_effect.max(output_float_bytes);
+                                retained.media_effect =
+                                    retained.media_effect.max(output_float_bytes);
                             }
                             let effect_bytes = element_peak(&layer.effect_graph, output_extent)?;
                             peak = peak.max(
@@ -3612,21 +3613,22 @@ fn is_exact_full_frame_identity_normal_media(
 /// RGB domain. Both a layer and an adjustment must lend the same owner
 /// session and include its color identity when nested work may use it.
 fn needs_effect_domain_processor(graph: &CompiledEffectGraph) -> bool {
-    graph.domain_plan().requires_conversion() || graph.graph().nodes.iter().any(|node| {
-        matches!(
-            &node.kind,
-            mondrian_effects::EffectGraphNodeKind::UnaryEffect {
-                op: mondrian_effects::EffectRenderOp::Custom { .. },
-                ..
-            } | mondrian_effects::EffectGraphNodeKind::DomainEffect {
-                op: mondrian_effects::EffectRenderOp::Custom { .. },
-                ..
-            } | mondrian_effects::EffectGraphNodeKind::CustomSource {
-                op: mondrian_effects::EffectRenderOp::Custom { .. },
-                ..
-            }
-        )
-    })
+    graph.domain_plan().requires_conversion()
+        || graph.graph().nodes.iter().any(|node| {
+            matches!(
+                &node.kind,
+                mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                    op: mondrian_effects::EffectRenderOp::Custom { .. },
+                    ..
+                } | mondrian_effects::EffectGraphNodeKind::DomainEffect {
+                    op: mondrian_effects::EffectRenderOp::Custom { .. },
+                    ..
+                } | mondrian_effects::EffectGraphNodeKind::CustomSource {
+                    op: mondrian_effects::EffectRenderOp::Custom { .. },
+                    ..
+                }
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -809,7 +809,6 @@ impl PreparedVisualSchedule {
         Ok(PreparedAuxiliaryClipSample { placement, time, source: Some(source) })
     }
 
-
     /// Borrow image connection intent from the same frozen author snapshot as
     /// source-time mapping. Slot order still belongs to the compiled Definition.
     pub fn clip_effect_image_inputs(
@@ -1462,11 +1461,12 @@ impl RenderPlanSource for PreparedVisualSchedule {
         let location = self.clip_locations.get(&clip_id).ok_or_else(|| {
             crate::clip::title_media_source_error(clip_id, "Clip is not in this Sequence")
         })?;
-        self.tracks[location.track_index].track.clips[location.clip_index].sample_title_media_timecode(
-            sequence_time,
-            Rational::new(self.time_base.den, self.time_base.num),
-            retime,
-        )
+        self.tracks[location.track_index].track.clips[location.clip_index]
+            .sample_title_media_timecode(
+                sequence_time,
+                Rational::new(self.time_base.den, self.time_base.num),
+                retime,
+            )
     }
 
     fn flat_visual_items_at(&self, time: TimelineTime) -> Result<Vec<FlatVisualItem>> {

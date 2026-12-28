@@ -2580,13 +2580,7 @@ pub(crate) fn execute_prepared_input_on_bank_with_auxiliary<'source, 'aux>(
         return Ok(output);
     }
     execute_prepared_scalar_on_bank(
-        scope,
-        control,
-        compiled,
-        &request,
-        sources,
-        auxiliary,
-        prepared,
+        scope, control, compiled, &request, sources, auxiliary, prepared,
     )
 }
 
@@ -3674,17 +3668,17 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                         )
                                         .map_err(|error| {
                                             error.into_execution_error(
-                                                EffectTemporalExecutionError::MaskPathStroke,
-                                                EffectTemporalExecutionError::ParticleSystem,
-                                                EffectTemporalExecutionError::OcioColorSpaceTransform,
-                                                EffectTemporalExecutionError::AutoCorrect,
-                                                EffectTemporalExecutionError::ShadowHighlight,
-                                                EffectTemporalExecutionError::PaintBucket,
-                                                EffectTemporalExecutionError::PixelPolly,
-                                                EffectTemporalExecutionError::BallAction,
-                                                EffectTemporalExecutionError::Plasma,
-                                                EffectTemporalExecutionError::Vegas,
-                                            )
+                                            EffectTemporalExecutionError::MaskPathStroke,
+                                            EffectTemporalExecutionError::ParticleSystem,
+                                            EffectTemporalExecutionError::OcioColorSpaceTransform,
+                                            EffectTemporalExecutionError::AutoCorrect,
+                                            EffectTemporalExecutionError::ShadowHighlight,
+                                            EffectTemporalExecutionError::PaintBucket,
+                                            EffectTemporalExecutionError::PixelPolly,
+                                            EffectTemporalExecutionError::BallAction,
+                                            EffectTemporalExecutionError::Plasma,
+                                            EffectTemporalExecutionError::Vegas,
+                                        )
                                         })
                                     };
                                 match execution {

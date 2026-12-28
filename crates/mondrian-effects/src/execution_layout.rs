@@ -298,12 +298,11 @@ pub(super) fn node_layout(
             image_values::join_layout(inputs[0], inputs[1..].iter().copied(), &kind, control)
         }
         EffectGraphNodeKind::ExternalInput { slot, .. } => {
-            let binding = auxiliary
-                .iter()
-                .find(|binding| binding.slot == *slot)
-                .ok_or(EffectFloatExecutionError::AuxiliaryInput(
+            let binding = auxiliary.iter().find(|binding| binding.slot == *slot).ok_or(
+                EffectFloatExecutionError::AuxiliaryInput(
                     crate::EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
-                ))?;
+                ),
+            )?;
             let frame = binding.raster.frame;
             Ok(Layout::new(
                 Some((frame.extent(), [0, 0])),

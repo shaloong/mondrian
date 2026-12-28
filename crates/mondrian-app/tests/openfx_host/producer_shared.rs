@@ -324,10 +324,10 @@ fn prepare_consumer(author: &EffectNode, source: EffectFrameContext) -> Prepared
         &[],
         &[],
         WorkingColorSpace::LinearRec709,
-    Some(source),
-    EffectPreparationContext::new(&LutPreparationCache::uncached())
-    .with_image_inputs(&[layout]),
-    false,
+        Some(source),
+        EffectPreparationContext::new(&LutPreparationCache::uncached())
+            .with_image_inputs(&[layout]),
+        false,
     )
     .unwrap()
 }

@@ -7,14 +7,7 @@ pub(in crate::app_ui::panels) fn inspector_property_row(
     target: Option<InspectorPropertyTarget>,
     current_key: Option<bool>,
 ) -> PropertyRow {
-    inspector_property_row_with_masks(
-        localizer,
-        property,
-        can_edit,
-        target,
-        current_key,
-        &[],
-    )
+    inspector_property_row_with_masks(localizer, property, can_edit, target, current_key, &[])
 }
 
 pub(in crate::app_ui::panels) fn inspector_property_row_with_masks(
@@ -25,8 +18,13 @@ pub(in crate::app_ui::panels) fn inspector_property_row_with_masks(
     current_key: Option<bool>,
     masks: &[InspectorMaskModel],
 ) -> PropertyRow {
-    let value =
-        inspector_property_value_widget_with_masks(localizer, property, can_edit, target.clone(), masks);
+    let value = inspector_property_value_widget_with_masks(
+        localizer,
+        property,
+        can_edit,
+        target.clone(),
+        masks,
+    );
     let value: Box<dyn Widget> = if let Some((current, toggle)) =
         current_key.zip(target.as_ref().and_then(inspector_toggle_key_action))
     {
@@ -481,7 +479,8 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget_with_masks(
                 *occurrences.entry(mask.mask_id).or_insert(0) += 1;
             }
             let unbound = localizer.text("mask-reference-unbound");
-            let action = |id| inspector_property_action(target.clone(), PropertyValue::MaskReference(id));
+            let action =
+                |id| inspector_property_action(target.clone(), PropertyValue::MaskReference(id));
             let mut items =
                 vec![MenuItem::new(unbound.clone(), action(None)).checked(reference.is_none())];
             let mut selected_label = None;

@@ -1391,13 +1391,7 @@ fn evaluate_timeline_render_plan_with_effects(
         active_visual_items: active.len(),
         ..Default::default()
     };
-    let mut elements = compile_visual_items(
-        active,
-        source,
-        frame,
-        &mut diagnostics,
-        effects,
-    )?;
+    let mut elements = compile_visual_items(active, source, frame, &mut diagnostics, effects)?;
 
     apply_timecode_original_compositing(&mut elements);
 
@@ -1567,11 +1561,7 @@ fn compile_transition(
         }
         FlatVideoTransitionDefinition::External { .. } => {
             Ok(TimelineRenderPlanElement::RegisteredTransition(Box::new(
-                effects.registered_transition(
-                    transition.transition_id,
-                    frame.time,
-                    frame.seed,
-                )?,
+                effects.registered_transition(transition.transition_id, frame.time, frame.seed)?,
             )))
         }
     }
@@ -1679,7 +1669,11 @@ pub(crate) fn evaluate_clip_image(
         clip,
         placement.endpoint,
         schedule,
-        VisualEvaluationFrame { time: sequence_time, seed: frame_seed, title_assets: None },
+        VisualEvaluationFrame {
+            time: sequence_time,
+            seed: frame_seed,
+            title_assets: None,
+        },
         1.0,
         &mut TimelineEvaluationDiagnostics::default(),
         &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },

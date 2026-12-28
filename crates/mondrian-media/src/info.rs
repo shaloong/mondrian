@@ -26,10 +26,9 @@ pub use mondrian_core::{
 #[cfg(test)]
 use mondrian_core::{AudioChannelLayout, AudioChannelPosition};
 use mondrian_core::{
-    SmpteCountingMode, SmpteTimecodeReference,
-    VideoContentLightMetadata, VideoHdrChromaticity, VideoHdrMetadataPayload, VideoHdrRational,
-    VideoIccProfileMetadata, VideoMasteringDisplayLuminance, VideoMasteringDisplayMetadata,
-    VideoMasteringDisplayPrimaries,
+    SmpteCountingMode, SmpteTimecodeReference, VideoContentLightMetadata, VideoHdrChromaticity,
+    VideoHdrMetadataPayload, VideoHdrRational, VideoIccProfileMetadata,
+    VideoMasteringDisplayLuminance, VideoMasteringDisplayMetadata, VideoMasteringDisplayPrimaries,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;

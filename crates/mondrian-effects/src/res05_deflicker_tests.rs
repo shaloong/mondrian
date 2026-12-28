@@ -1162,7 +1162,12 @@ fn deflicker_random_access_and_discontinuity_repeat_bit_identically() {
     let run = |time: TimelineTime,
                continuity: EffectExecutionContinuity,
                generation: u64|
-     -> (Vec<[f32; 4]>, Option<[u8; 32]>, Vec<TimelineTime>, DeflickerGrade) {
+     -> (
+        Vec<[f32; 4]>,
+        Option<[u8; 32]>,
+        Vec<TimelineTime>,
+        DeflickerGrade,
+    ) {
         let request = EffectTemporalExecutionRequest::new(
             generation,
             continuity,

@@ -42,13 +42,13 @@ pub mod spatial_driver;
 mod spatial_pass_gpu;
 pub mod stabilization;
 mod video_collage_gpu;
+pub use display_matte::GpuDisplayCalibrationBackdrop;
 pub use spatial_driver::{
     choose_spatial_chain, choose_spatial_chain_for_plan, gpu_spatial_chain_plan,
     GpuSpatialChainBlocker, GpuSpatialChainPlan, GpuSpatialScratchPool,
     GpuSpatialScratchPoolDiagnostics, GpuSpatialStagePlan, SpatialChainChoice,
     SpatialChainChoiceDiagnostics, SpatialChainChoiceReason, SpatialChainPreference,
 };
-pub use display_matte::GpuDisplayCalibrationBackdrop;
 #[cfg(target_os = "windows")]
 pub mod dx12_shared_frame;
 #[cfg(target_os = "windows")]
@@ -363,13 +363,13 @@ pub use prepared_visual_execution::{
 pub use prepared_visual_frame_closure::{
     prepare_bound_clip_effect_input_closure, prepare_bound_visual_frame_closure,
     prepare_bound_visual_frame_closure_for_targets, prepare_nested_visual_frame_closure,
-    prepare_visual_frame_closure, PreparedAuxiliaryVisualSource, PreparedAuxiliaryVisualUnavailable,
-    PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey, PreparedVisualChildCanvasPolicy,
-    PreparedVisualFrameClosure, PreparedVisualFrameClosureError, PreparedVisualFrameClosureRequest,
-    PreparedVisualFrameEvaluation, PreparedVisualFrameInvocation, PreparedVisualFrameNode,
-    PreparedVisualFrameNodeId, PreparedVisualFrameSourceContext, PreparedVisualFrameTarget,
-    PreparedVisualInstanceStep, PreparedVisualNestedBinding, PreparedVisualNestedInstanceStep,
-    PreparedVisualNestedSample,
+    prepare_visual_frame_closure, PreparedAuxiliaryVisualSource,
+    PreparedAuxiliaryVisualUnavailable, PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey,
+    PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure, PreparedVisualFrameClosureError,
+    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation,
+    PreparedVisualFrameInvocation, PreparedVisualFrameNode, PreparedVisualFrameNodeId,
+    PreparedVisualFrameSourceContext, PreparedVisualFrameTarget, PreparedVisualInstanceStep,
+    PreparedVisualNestedBinding, PreparedVisualNestedInstanceStep, PreparedVisualNestedSample,
 };
 pub use prepared_visual_program::{
     prepared_visual_author_fingerprint, PreparedAuxiliaryConsumerLocation,
@@ -435,14 +435,14 @@ pub use timeline_composite::{
     composite_timeline_input_f32_over_with_resources,
     composite_timeline_input_f32_over_with_resources_and_auxiliary,
     composite_timeline_input_f32_with_resources,
-    composite_timeline_input_f32_with_resources_and_auxiliary,
-    estimate_timeline_cpu_working_set, estimate_timeline_cpu_working_set_with_auxiliary,
-    is_identity_transform, preflight_timeline_cpu_sequential_render, quantize_transform_signature,
+    composite_timeline_input_f32_with_resources_and_auxiliary, estimate_timeline_cpu_working_set,
+    estimate_timeline_cpu_working_set_with_auxiliary, is_identity_transform,
+    preflight_timeline_cpu_sequential_render, quantize_transform_signature,
     register_timeline_auxiliary_raster, timeline_auxiliary_frame_view,
-    timeline_auxiliary_registration_geometry,
-    timeline_plan_requires_continuity, PreparedTimelineCompositeInput, TimelineAdjustmentLayer,
-    TimelineAuxiliaryInputs, TimelineAuxiliarySide, TimelineCompositeBackground,
-    TimelineCompositeColorPath, TimelineCompositeColorPathSummary, TimelineCompositeDiagnostics,
+    timeline_auxiliary_registration_geometry, timeline_plan_requires_continuity, GpuRoute,
+    PreparedTimelineCompositeInput, TimelineAdjustmentLayer, TimelineAuxiliaryInputs,
+    TimelineAuxiliarySide, TimelineCompositeBackground, TimelineCompositeColorPath,
+    TimelineCompositeColorPathSummary, TimelineCompositeDiagnostics,
     TimelineCompositeDomainBlockerBreakdown, TimelineCompositeElement, TimelineCompositeError,
     TimelineCompositeExecutionDiagnostics, TimelineCompositeFrame, TimelineCompositeInputSource,
     TimelineCompositeLegacyBreakdown, TimelineCompositeOptions, TimelineCompositeScratch,
@@ -450,7 +450,7 @@ pub use timeline_composite::{
     TimelineCpuWorkingSetDiagnostics, TimelineCpuWorkingSetError, TimelineCpuWorkingSetEstimate,
     TimelineCpuWorkingSetGrant, TimelineCrossDissolveLayer, TimelineEffectColorRuntime,
     TimelineMediaLayer, TimelineRegisteredTransitionLayer, TimelineSolidColorLayer,
-    TimelineTransitionInput, TimelineTransitionInputScope, GpuRoute,
+    TimelineTransitionInput, TimelineTransitionInputScope,
 };
 pub use timeline_effect_routes::{
     PreparedTimelinePreviewEffectRoute, PreparedTimelinePreviewEffectRoutes,
@@ -463,8 +463,8 @@ pub use timeline_render_plan::{
     evaluate_prepared_transition_input_elements_uncached, evaluate_prepared_visual_program,
     evaluate_prepared_visual_program_for_auxiliary_preview,
     evaluate_prepared_visual_program_with_session, mat3_to_affine, prepare_auxiliary_clip_source,
-    project_affine_to_sampled_extents, TimelineAdjustmentPlan, TimelineBasicTitlePlan,
-    PreparedAuxiliaryClipSource, PreparedAuxiliaryClipSourceError,
+    project_affine_to_sampled_extents, PreparedAuxiliaryClipSource,
+    PreparedAuxiliaryClipSourceError, TimelineAdjustmentPlan, TimelineBasicTitlePlan,
     TimelineColorDiagnostic, TimelineCrossDissolvePlan, TimelineEvaluationDiagnostics,
     TimelineEvaluationRequest, TimelineGradePlan, TimelineMediaPlan, TimelineNestedSequencePlan,
     TimelineRenderColorTarget, TimelineRenderIntent, TimelineRenderPlan, TimelineRenderPlanElement,

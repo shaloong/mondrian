@@ -746,8 +746,7 @@ impl PreparedVisualFrameSourceContext {
                 PreparedVisualInstanceStep::Nested(step)
                     if step.sample == PreparedVisualNestedSample::ProcessorInput
             )
-        })
-        {
+        }) {
             return Err("child source has no original runtime-input edge".into());
         }
         let mut program = Arc::clone(&self.program);
@@ -1350,8 +1349,12 @@ pub fn prepare_nested_visual_frame_closure<T>(
             reason: "runtime child placement differs from its original parent Program".into(),
         });
     }
-    let mut ancestors: Vec<_> =
-        parent.instance_path().iter().filter_map(|step| step.placement()).map(|p| p.sequence_id).collect();
+    let mut ancestors: Vec<_> = parent
+        .instance_path()
+        .iter()
+        .filter_map(|step| step.placement())
+        .map(|p| p.sequence_id)
+        .collect();
     ancestors.push(parent_id);
     if let Some(start) = ancestors.iter().position(|id| *id == sequence_id) {
         let mut path = ancestors[start..].to_vec();
@@ -1405,25 +1408,24 @@ pub fn prepare_nested_visual_frame_closure<T>(
             reason: error.to_string(),
         })?;
     let mut path = parent.instance_path().to_vec();
-    path.push(PreparedVisualInstanceStep::Nested(PreparedVisualNestedInstanceStep {
-        placement,
-        sample,
-    }));
+    path.push(PreparedVisualInstanceStep::Nested(
+        PreparedVisualNestedInstanceStep { placement, sample },
+    ));
     let mut frozen_resolver = |id| {
         resolve_program(id).map_err(
             |reason| PreparedVisualFrameClosureError::ProgramResolution { sequence_id: id, reason },
         )
     };
-    let mut invocation_evaluate = |program: &Arc<PreparedVisualProgram>,
-                                   invocation: PreparedVisualFrameInvocation<'_>| {
-        evaluate(
-            program,
-            invocation.position,
-            invocation.resolution,
-            invocation.color_context,
-            invocation.preview_resolution_scale,
-        )
-    };
+    let mut invocation_evaluate =
+        |program: &Arc<PreparedVisualProgram>, invocation: PreparedVisualFrameInvocation<'_>| {
+            evaluate(
+                program,
+                invocation.position,
+                invocation.resolution,
+                invocation.color_context,
+                invocation.preview_resolution_scale,
+            )
+        };
     let mut builder = PreparedVisualFrameClosureBuilder {
         child_canvas_policy,
         resolve_program: &mut frozen_resolver,
@@ -1633,13 +1635,13 @@ where
                     let sample_time = program
                         .schedule()
                         .clip_to_sequence_time(consumer, consumer.clip_time)
-                        .map_err(|error| {
-                            PreparedVisualFrameClosureError::FrameTimeProjection {
+                        .map_err(
+                            |error| PreparedVisualFrameClosureError::FrameTimeProjection {
                                 sequence_id,
                                 frame: position.frame,
                                 reason: error.to_string(),
-                            }
-                        })?;
+                            },
+                        )?;
                     if !matches!(
                         key.address,
                         PreparedVisualAuxiliaryAddress::Authored(
@@ -2162,8 +2164,7 @@ fn exact_nested_visual_position_for_rate(
     target: SourceSampleTarget,
     frame_rate: Rational,
 ) -> Result<FramePosition, String> {
-    let frame_position =
-        target.to_frame_position(frame_rate).map_err(|error| error.to_string())?;
+    let frame_position = target.to_frame_position(frame_rate).map_err(|error| error.to_string())?;
     if target.boundary() == mondrian_core::SourceSamplingBoundary::Covering
         && TimelineTime::from_frame_position(frame_position).map_err(|error| error.to_string())?
             == target.time()
@@ -3190,7 +3191,10 @@ mod tests {
         assert_eq!(late_y.frame(), 12);
         assert_eq!(late_y.time(), selected);
         assert_eq!(time.requested_time, selected);
-        assert_eq!(time.source_sample, Some(SourceSampleTarget::covering(selected)));
+        assert_eq!(
+            time.source_sample,
+            Some(SourceSampleTarget::covering(selected))
+        );
         assert_eq!(late_x.time(), selected);
         assert!(late_x.bindings().is_empty());
         assert_eq!(closure.nodes().len(), 5);

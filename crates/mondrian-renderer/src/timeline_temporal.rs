@@ -22,8 +22,8 @@ use mondrian_effects::{
     identity_compiled_effect_graph, CompiledEffectGraph, EffectExecutionContinuity,
     EffectExecutionSession, EffectFrameExtent, EffectPixelRoi, EffectTemporalExecutionError,
     EffectTemporalExecutionOutput, EffectTemporalExecutionRequest, EffectTemporalFrameDemandBatch,
-    EffectTemporalFrameProviderError, EffectTemporalFrameRequest,
-    PreparedEffectTemporalExecution, PreparedTemporalFrameSet,
+    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, PreparedEffectTemporalExecution,
+    PreparedTemporalFrameSet,
 };
 use std::sync::Arc;
 
@@ -1906,7 +1906,7 @@ pub fn prepare_timeline_frame_execution_uncached(
     prepare_timeline_temporal_execution_inner(program, &plan, request, None, &mut |_, _, graph| {
         Ok(graph)
     })
-        .map_err(crate::TimelineFramePreparationError::Temporal)
+    .map_err(crate::TimelineFramePreparationError::Temporal)
 }
 
 /// Collect finite temporal demands for scalar tests.

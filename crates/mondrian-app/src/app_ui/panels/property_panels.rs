@@ -1203,14 +1203,10 @@ pub(in crate::app_ui) fn inspector_panel(
                         clip_id: selection.clip_id,
                         effect_id,
                     })
-                    .map(
-                        crate::app::ui_actions::visual_effect_reset_channel_mixer_matrix_action,
-                    );
+                    .map(crate::app::ui_actions::visual_effect_reset_channel_mixer_matrix_action);
                 let mut reset =
                     Button::new(localizer.text("inspector-channel-matrix-reset-identity"))
-                        .enabled(
-                            can_edit && matrix.can_reset_identity && reset_action.is_some(),
-                        )
+                        .enabled(can_edit && matrix.can_reset_identity && reset_action.is_some())
                         .on_click(reset_action);
                 reset.set_control_inspection_key(Some(format!(
                     "inspector-channel-matrix:{effect_id}:identity"
@@ -2643,7 +2639,14 @@ pub(crate) fn replace_inspector_effect_parameter_rows(
     find_property_panel(widget, &mut |panel| {
         let key = effect_parameter_row_key(selection.clip_id, effect, property, "value");
         if panel.replace_row_control(&key, || {
-            effect_property_row(localizer, property, can_edit, Some(selection), effect, masks)
+            effect_property_row(
+                localizer,
+                property,
+                can_edit,
+                Some(selection),
+                effect,
+                masks,
+            )
         }) {
             if let Some(curve) =
                 effect_curve_property_row(localizer, property, can_edit, Some(selection), effect)

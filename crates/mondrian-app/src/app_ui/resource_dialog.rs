@@ -378,14 +378,7 @@ impl ResourceDraft {
             | VisualSourceReference::Clip { .. }
             | VisualSourceReference::Sequence { .. } => ParameterResourceReference::Unbound,
         };
-        let mut draft = Self::new(
-            target,
-            address,
-            schema,
-            session,
-            sequence,
-            project_file,
-        );
+        let mut draft = Self::new(target, address, schema, session, sequence, project_file);
         draft.visual_original = Some(original);
         draft.visual_layer = VisualLayerAddress::from_reference(original);
         if draft.visual_layer.is_some() || draft.is_timecode_media_clip() {
@@ -717,10 +710,8 @@ impl ResourceDraft {
             return None;
         }
         Some(
-            self.target.write_action(|parameter| ParameterValueWrite::Value {
-                parameter,
-                value,
-            }),
+            self.target
+                .write_action(|parameter| ParameterValueWrite::Value { parameter, value }),
         )
     }
 }
@@ -879,17 +870,11 @@ impl ResourceDialog {
                             mondrian_core::TitleTimecodeSource::Media { .. }
                         )
                     });
-                    visual_layers::timecode_media_clip_choices(
-                        sequence,
-                        clip_id,
-                        needs_timecode,
-                    )
+                    visual_layers::timecode_media_clip_choices(sequence, clip_id, needs_timecode)
                 }
-                Some(sequence) => visual_layers::visual_layer_choices(
-                    sequence,
-                    state.sequences(),
-                    clip_id,
-                )?,
+                Some(sequence) => {
+                    visual_layers::visual_layer_choices(sequence, state.sequences(), clip_id)?
+                }
                 None => Vec::new(),
             };
             self.visual_author_generation = Some(generation);

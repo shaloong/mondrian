@@ -141,10 +141,10 @@ pub(super) fn prepare(
         &[],
         &[],
         mondrian_core::WorkingColorSpace::LinearRec709,
-    Some(context),
-    EffectPreparationContext::new(&LutPreparationCache::uncached())
-    .with_image_inputs(&[layout]),
-    false,
+        Some(context),
+        EffectPreparationContext::new(&LutPreparationCache::uncached())
+            .with_image_inputs(&[layout]),
+        false,
     )
     .unwrap()
 }

@@ -129,13 +129,7 @@ pub(super) fn resolve_export_temporal_batches(
                     &mut sources,
                 );
                 inputs
-                    .with_clip_inputs(
-                        &plan,
-                        None,
-                        working_color_space,
-                        &mut control,
-                        run,
-                    )
+                    .with_clip_inputs(&plan, None, working_color_space, &mut control, run)
                     .map_err(|error| format!("export temporal input service failed: {error}"))?
             } else {
                 run(&mut control)

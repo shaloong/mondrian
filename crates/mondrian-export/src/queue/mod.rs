@@ -5329,46 +5329,46 @@ fn prepare_export_visual_frame_closure(
         } else {
             prepared_frame
         };
-            let prepared_frame = {
-                let session = &mut **visual_session;
-                let scratch = &session.composite_scratch;
-                let titles = &mut session.title_rasterizer;
-                let mut checkpoint = || {
-                    cancellation
-                        .is_canceled()
-                        .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
-                };
-                let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
-                prepared_frame
-                    .bind_temporal_title_images(_color_context.working_color_space(), |input| {
-                        processor_sources::rasterize_title_wave(
-                            titles,
-                            input,
-                            _color_context.working_color_space(),
-                            &mut |bytes| {
-                                scratch
-                                    .admit_cpu_active_working_set(
-                                        bytes as u64,
-                                        TimelineCpuCompositePrecision::Float32,
-                                    )
-                                    .map_err(|error| {
-                                        mondrian_effects::EffectExecutionError::InputUnavailable {
-                                            reason: error.to_string(),
-                                        }
-                                        .into()
-                                    })
-                            },
-                            &mut control,
-                        )
-                        .map_err(|error| {
-                            mondrian_renderer::TimelineTemporalPreparationError::SourceSampling {
-                                clip_id: input.title().placement.clip_id,
-                                reason: error.to_string(),
-                            }
-                        })
-                    })
-                    .map_err(|error| error.to_string())?
+        let prepared_frame = {
+            let session = &mut **visual_session;
+            let scratch = &session.composite_scratch;
+            let titles = &mut session.title_rasterizer;
+            let mut checkpoint = || {
+                cancellation
+                    .is_canceled()
+                    .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
             };
+            let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+            prepared_frame
+                .bind_temporal_title_images(_color_context.working_color_space(), |input| {
+                    processor_sources::rasterize_title_wave(
+                        titles,
+                        input,
+                        _color_context.working_color_space(),
+                        &mut |bytes| {
+                            scratch
+                                .admit_cpu_active_working_set(
+                                    bytes as u64,
+                                    TimelineCpuCompositePrecision::Float32,
+                                )
+                                .map_err(|error| {
+                                    mondrian_effects::EffectExecutionError::InputUnavailable {
+                                        reason: error.to_string(),
+                                    }
+                                    .into()
+                                })
+                        },
+                        &mut control,
+                    )
+                    .map_err(|error| {
+                        mondrian_renderer::TimelineTemporalPreparationError::SourceSampling {
+                            clip_id: input.title().placement.clip_id,
+                            reason: error.to_string(),
+                        }
+                    })
+                })
+                .map_err(|error| error.to_string())?
+        };
         if prepared_frame.execution_plan().is_empty() {
             return Ok(PreparedVisualFrameEvaluation::new(
                 prepared_frame,

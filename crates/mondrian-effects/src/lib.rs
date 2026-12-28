@@ -283,11 +283,11 @@ pub mod highlight;
 pub mod hsl;
 pub(crate) mod hsl_space;
 pub mod hue_saturation;
+mod image_support;
 pub mod invert;
 pub mod key_cleaner;
 pub mod key_inner_outer;
 pub mod keylight;
-mod image_support;
 pub mod lut;
 pub mod mask;
 pub mod mask_deformation;
@@ -753,21 +753,21 @@ pub use effect::{
     build_effect_render_graph, compile_clip_effect_graph, effect_category_tree, effect_definition,
     effect_definition_by_key, effect_display_name, effect_library_types, effect_registry_revision,
     instantiate_effect_node, instantiate_effect_node_with_project_geometry,
-    instantiate_video_transition_definition, prepare_video_transition_evaluator,
-    legacy_color_wheel_properties, legacy_grain_properties, legacy_highlight_recovery_properties,
-    legacy_qualifier_properties,
-    register_effect_definition, register_effect_definition_if_absent,
-    video_transition_library_definitions, CustomEffectProcessorBinding, EffectCacheKeyBuilder,
-    EffectCachePolicy, EffectCategoryNode, EffectColorDomain, EffectColorDomainContract,
-    EffectDefinition, EffectDefinitionError, EffectEvalContext, EffectFrameContext,
-    EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder, EffectGraphPreparer,
-    EffectImageInputDeclaration, EffectImageInputFactoryPreparer, EffectImageInputNominalRange,
-    EffectImageInputPort, EffectImageInputRenderParamsBuilder, EffectInstantiationError,
-    EffectNode, EffectNodeExt, EffectPreparationContext, EffectProjectGeometry,
-    EffectProjectGeometryError, EffectRenderOp, EffectRenderParamsBuilder, EffectRenderPlan,
-    EffectResourceDependency, EffectResourceRecovery, EffectTransitionEvalContext,
-    EffectTransitionRenderParamsBuilder, EffectType, PreparedEffectEvaluator,
-    PreparedEffectImageInputs, PreparedLut3D, PreparedVideoTransitionEvaluator,
+    instantiate_video_transition_definition, legacy_color_wheel_properties,
+    legacy_grain_properties, legacy_highlight_recovery_properties, legacy_qualifier_properties,
+    prepare_video_transition_evaluator, register_effect_definition,
+    register_effect_definition_if_absent, video_transition_library_definitions,
+    CustomEffectProcessorBinding, EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode,
+    EffectColorDomain, EffectColorDomainContract, EffectDefinition, EffectDefinitionError,
+    EffectEvalContext, EffectFrameContext, EffectFrameContextError, EffectGraphBuildError,
+    EffectGraphBuilder, EffectGraphPreparer, EffectImageInputDeclaration,
+    EffectImageInputFactoryPreparer, EffectImageInputNominalRange, EffectImageInputPort,
+    EffectImageInputRenderParamsBuilder, EffectInstantiationError, EffectNode, EffectNodeExt,
+    EffectPreparationContext, EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp,
+    EffectRenderParamsBuilder, EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery,
+    EffectTransitionEvalContext, EffectTransitionRenderParamsBuilder, EffectType,
+    PreparedEffectEvaluator, PreparedEffectImageInputs, PreparedLut3D,
+    PreparedVideoTransitionEvaluator,
 };
 pub use execution::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_pass,
