@@ -712,9 +712,12 @@ library/index.db
 Archive `format_version`, document `schema_version`, and embedded library
 `PRAGMA user_version` are independent contracts. `manifest.json` records the
 expected library schema version in addition to archive layout. The [Project constants](../../crates/mondrian-project/src/lib.rs)
-define the accepted versions. This revision writes archive 1, document 36
-and library 6. The alpha reader rejects earlier document schemas without
-implicit migration.
+define the accepted versions. This revision writes archive 1, document 43
+and library 6. The reader admits document versions 31 through 43 through
+the [document migration registry](../../crates/mondrian-project/src/document_migration.rs).
+Each older source version has one explicit route. Routes may converge.
+Registration checks contiguous source coverage and forward progress. Execution
+checks the destination version after each step.
 
 Archive and document JSON pass through separate version registries before typed
 deserialization. The ordinary current-schema path streams each JSON ZIP entry
@@ -723,7 +726,7 @@ through a bounded reader directly into its typed Manifest or
 The value-based registry remains the explicit seam for future migrations
 without imposing its peak-memory cost on current Projects.
 
-Document schema v28 is the sole accepted Alpha author schema. It persists the
+The current document persists the
 Project-owned color environment and future-Sequence template, exact rational
 `TimelineTime`, canonical signal layouts and channel mappings, typed Routes and
 processor schemas, canonical proxy membership, closed `ClipContent`,
@@ -732,17 +735,17 @@ with stable shape-key identities and explicit interpolation, complete Basic
 Title properties, a Clip-local visual author origin, closed Sequence `color`
 and `delivery` structures, and one tagged `ClipSourceTimeMap` whose constant
 variant persists exact origin, signed scale, and covering/strict-predecessor
-sampling boundary while deriving its terminal boundary from duration. Schema
-v28 additionally persists explicit Sequence-owned Dynamic HDR state (`Omit`
+sampling boundary while deriving its terminal boundary from duration. The
+document also persists explicit Sequence-owned Dynamic HDR state (`Omit`
 plus an empty Program catalog by default), bounded format-specific analyzed
 Program/Shot payloads, immutable analysis provenance, and strong Remake
-references. Deserialization does not use a hidden serde default. Schema v28 also persists
+references. Deserialization does not use a hidden serde default. The document also persists
 each media Clip's optional bounded editorial-source identity (reel,
 exact SMPTE source reference, and foreign item key) inside
 `MediaInterpretation`; it never promotes those interchange facts into Asset or
-placement identity. Unknown fields and older or future document versions fail
-closed; no alias, fallback,
-default synthesis, or inferred migration is promised during Alpha.
+placement identity. Unknown versions and unsupported schema combinations fail
+closed. See [document version history](../specs/project-file-format.md#document-version-history)
+for the explicit title and named image input migrations.
 
 SQLite schema ownership remains in `mondrian-assets`; the current version is
 v6. Its ordered `PRAGMA user_version` registry applies each step in one

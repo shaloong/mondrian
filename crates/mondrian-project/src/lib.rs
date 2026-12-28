@@ -28,14 +28,19 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod document_migration;
 mod migration;
+
+#[cfg(test)]
+use document_migration::visit_document_titles;
+use document_migration::DOCUMENT_MIGRATIONS;
 
 use migration::{JsonMigrationRegistry, JsonMigrationStep};
 
 /// Current `.mdp` container format version.
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
 /// Current canonical project document schema version.
-pub const PROJECT_DOCUMENT_SCHEMA_VERSION: u32 = 36;
+pub const PROJECT_DOCUMENT_SCHEMA_VERSION: u32 = 43;
 /// Current embedded asset-library SQLite schema version.
 pub const PROJECT_LIBRARY_SCHEMA_VERSION: u32 = 6;
 
@@ -328,215 +333,6 @@ const ARCHIVE_MIGRATIONS: JsonMigrationRegistry = JsonMigrationRegistry::new(
     PROJECT_FORMAT_VERSION,
     &[],
 );
-const DOCUMENT_MIGRATIONS: JsonMigrationRegistry = JsonMigrationRegistry::new(
-    "project document",
-    "schema_version",
-    PROJECT_DOCUMENT_SCHEMA_VERSION,
-    &[
-        JsonMigrationStep {
-            from: 31,
-            to: 32,
-            migrate: migrate_document_v31_to_v32,
-        },
-        JsonMigrationStep {
-            from: 32,
-            to: 33,
-            migrate: migrate_document_v32_to_v33,
-        },
-        JsonMigrationStep {
-            from: 33,
-            to: 34,
-            migrate: migrate_document_v33_to_v34,
-        },
-        JsonMigrationStep {
-            from: 34,
-            to: 35,
-            migrate: migrate_document_v34_to_v35,
-        },
-        JsonMigrationStep {
-            from: 35,
-            to: 36,
-            migrate: migrate_document_v35_to_v36,
-        },
-    ],
-);
-
-// Schema 32 prevents an older archive reader from silently discarding scores.
-// A real v31 document has no authored Notes. Preserve every other JSON value;
-// do not reinterpret a nonempty/new malformed score mislabeled as legacy.
-fn migrate_document_v31_to_v32(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-31 document has no Sequence collection")?;
-    for sequence in sequences {
-        let program = sequence
-            .get("audio_program")
-            .and_then(serde_json::Value::as_object)
-            .context("schema-31 Sequence has no AudioProgram")?;
-        if program
-            .get("note_lanes")
-            .is_some_and(|notes| !notes.as_array().is_some_and(Vec::is_empty))
-        {
-            anyhow::bail!("schema-31 document cannot contain authored audio notes");
-        }
-    }
-    value["schema_version"] = serde_json::json!(32);
-    Ok(value)
-}
-// New endpoints are a closed author-schema extension, not an archive/container change.
-fn migrate_document_v32_to_v33(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-32 document has no Sequence collection")?;
-    for sequence in sequences {
-        let program = sequence
-            .get("audio_program")
-            .and_then(serde_json::Value::as_object)
-            .context("schema-32 Sequence has no AudioProgram")?;
-        for name in ["routes", "sidechain_routes"] {
-            if let Some(routes) = program.get(name) {
-                for route in routes.as_array().context("schema-32 routes must be an array")? {
-                    if route
-                        .get("source")
-                        .and_then(serde_json::Value::as_object)
-                        .is_some_and(|source| source.contains_key("ProcessorOutput"))
-                    {
-                        anyhow::bail!(
-                            "schema-32 document cannot contain processor output endpoints"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    value["schema_version"] = serde_json::json!(33);
-    Ok(value)
-}
-
-// The reference is a new authored value, not an archive or library format.
-// Legacy absence/null means None. Never reinterpret a reference mislabeled v33.
-fn migrate_document_v33_to_v34(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-33 document has no Sequence collection")?;
-    for sequence in sequences {
-        let program = sequence
-            .get("audio_program")
-            .and_then(serde_json::Value::as_object)
-            .context("schema-33 Sequence has no AudioProgram")?;
-        if program
-            .get("musical_time_reference")
-            .is_some_and(|reference| !reference.is_null())
-        {
-            anyhow::bail!("schema-33 document cannot contain an authored musical time reference");
-        }
-    }
-    value["schema_version"] = serde_json::json!(34);
-    Ok(value)
-}
-
-// Old documents have no authored meter. Preserve absence, never infer 4/4,
-// and do not admit a new authored meter mislabeled as schema 34.
-fn migrate_document_v34_to_v35(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-34 document has no Sequence collection")?;
-    for sequence in sequences {
-        if sequence
-            .get("audio_program")
-            .and_then(|program| program.get("musical_time_reference"))
-            .and_then(|reference| reference.get("time_signature"))
-            .is_some_and(|signature| !signature.is_null())
-        {
-            anyhow::bail!("schema-34 document cannot contain an authored time signature");
-        }
-    }
-    value["schema_version"] = serde_json::json!(35);
-    Ok(value)
-}
-
-// Named image topology is author data. A schema-35 reader must reject a new
-// document instead of dropping its edges. Genuine legacy documents have no
-// such field; do not reinterpret even an empty/malformed new field as legacy.
-fn migrate_document_v35_to_v36(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-35 document has no Sequence collection")?;
-    for sequence in sequences {
-        for key in ["video_tracks", "audio_tracks"] {
-            let tracks = sequence
-                .get(key)
-                .and_then(serde_json::Value::as_array)
-                .context("schema-35 Sequence has no Track collection")?;
-            for track in tracks {
-                let clips = track
-                    .get("clips")
-                    .and_then(serde_json::Value::as_array)
-                    .context("schema-35 Track has no Clip collection")?;
-                if clips.iter().any(|clip| clip.get("effect_image_inputs").is_some()) {
-                    anyhow::bail!(
-                        "schema-35 document cannot contain authored image input connections"
-                    );
-                }
-            }
-        }
-    }
-    value["schema_version"] = serde_json::json!(36);
-    Ok(value)
-}
-
-#[cfg(test)]
-fn visit_document_titles(
-    value: &mut serde_json::Value,
-    schema: u32,
-    mut visit: impl FnMut(&mut serde_json::Value) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    use serde_json::Value;
-
-    let sequences = value
-        .get_mut("sequences")
-        .and_then(|collection| collection.get_mut("sequences"))
-        .and_then(Value::as_array_mut)
-        .with_context(|| format!("schema-{schema} document has no Sequence collection"))?;
-    for sequence in sequences {
-        for track_list in ["video_tracks", "audio_tracks"] {
-            let tracks = sequence
-                .get_mut(track_list)
-                .and_then(Value::as_array_mut)
-                .with_context(|| format!("schema-{schema} Sequence has no {track_list} array"))?;
-            for track in tracks {
-                let clips = track
-                    .get_mut("clips")
-                    .and_then(Value::as_array_mut)
-                    .with_context(|| format!("schema-{schema} Track has no Clip array"))?;
-                for clip in clips {
-                    let Some(content) = clip.get_mut("content") else {
-                        continue;
-                    };
-                    if content.get("type").and_then(Value::as_str) != Some("basic_title") {
-                        continue;
-                    }
-                    let title = content.get_mut("title").with_context(|| {
-                        format!("schema-{schema} Basic Title is missing its author state")
-                    })?;
-                    visit(title)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 const REQUIRED_ARCHIVE_ENTRIES: [&str; 3] = [MANIFEST_ENTRY, PROJECT_ENTRY, LIBRARY_ENTRY];
 
 /// Admission limits for opening one untrusted `.mdp` archive.
