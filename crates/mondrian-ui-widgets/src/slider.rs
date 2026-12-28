@@ -236,11 +236,10 @@ impl Slider {
         (1.0 - (position.y - track.y) / track.height.max(1.0)).clamp(0.0, 1.0)
     }
 
-    fn thumb_rect(&self) -> Rect {
+    fn thumb_rect(&self, track: Rect) -> Rect {
         if !self.vertical {
             return self.geometry.get().thumb_rect(self.bounds, self.ratio());
         }
-        let track = self.track_rect();
         let h = self.visual.get().thumb_size;
         let w = (h * 1.6).min(self.bounds.width);
         Rect::new(
@@ -498,12 +497,21 @@ impl Widget for Slider {
         let spacing = &ctx.theme.spacing;
         let visual = self.visual.get();
 
-        let track = self.track_rect();
-        if self.vertical && self.range() > 0.0 {
+        let mut track = self.track_rect();
+        if self.vertical && self.range() > 0.0 && !self.scale_marks.is_empty() {
             let style = &ctx.theme.typography.metadata;
-            // Anchor the ticks to the track, leaving room for negative values
-            // even when a narrow strip only has a few points to spare.
-            let right = track.x - spacing.sm - spacing.border_standard;
+            // The minus sign and digits can be wider in the system fallback
+            // font. Borrow only the space needed from the empty right side.
+            let width =
+                |label: &str| crate::text_metrics::measure_single_line(label, style.font_size).0;
+            let widest =
+                self.scale_marks.iter().map(|&(_, label)| width(label)).fold(0.0, f32::max);
+            let tick_gap = spacing.sm + spacing.border_standard;
+            let needed = self.bounds.x + widest.ceil() + spacing.xs + tick_gap;
+            let room =
+                (self.bounds.width - self.thumb_rect(track).width) * 0.5 - visual.focus_halo_inset;
+            track.x += (needed - track.x).clamp(0.0, room.max(0.0));
+            let right = track.x - tick_gap;
             let mut next_y = self.bounds.y;
             for &(value, label) in self.scale_marks {
                 let ratio = (self.model.max() - value) / self.range();
@@ -511,9 +519,7 @@ impl Widget for Slider {
                     continue;
                 }
                 let y = track.y + track.height * ratio;
-                let x = right
-                    - spacing.xs
-                    - crate::text_metrics::measure_single_line(label, style.font_size).0;
+                let x = right - spacing.xs - width(label);
                 if y >= next_y && x >= self.bounds.x {
                     let unity = value == 0.0 && self.enabled;
                     ctx.encoder.draw_text(
@@ -574,7 +580,7 @@ impl Widget for Slider {
             ctx.encoder.draw_rect(fill, fill_color, spacing.radius_full);
         }
 
-        let thumb_rect = self.thumb_rect();
+        let thumb_rect = self.thumb_rect(track);
         if self.focus_visible {
             let mut ring = tokens.ring;
             ring.a = visual.focus_halo_alpha;
@@ -724,8 +730,19 @@ mod tests {
             theme: &theme,
             clip_rect: bounds,
         });
-        assert_eq!(encoder.texts.len(), 4);
-        assert!(encoder.texts.iter().all(|text| bounds.contains(text.position)));
+        let labels: Vec<_> = encoder.texts.iter().map(|text| text.text.as_str()).collect();
+        assert_eq!(labels, ["0", "−12", "−24", "−48"]);
+        let thumb = encoder.rects.last().expect("fader thumb");
+        assert!(thumb.x + thumb.width <= bounds.x + bounds.width);
+        for text in &encoder.texts {
+            assert!(bounds.contains(text.position));
+            let width = crate::text_metrics::measure_single_line(
+                &text.text,
+                theme.typography.metadata.font_size,
+            )
+            .0;
+            assert!(text.position.x + width <= thumb.x);
+        }
     }
 
     #[test]
@@ -734,7 +751,8 @@ mod tests {
         slider.layout(Rect::new(21.0, 13.0, 48.0, 160.0));
         for value in [0.0, 0.5, 1.0] {
             slider.set_value(value);
-            assert!((slider.pointer_ratio(slider.thumb_rect().center()) - value).abs() < 1e-5);
+            let thumb = slider.thumb_rect(slider.track_rect());
+            assert!((slider.pointer_ratio(thumb.center()) - value).abs() < 1e-5);
         }
         assert_eq!(slider.pointer_ratio(Point::new(25.0, -4.0)), 1.0);
         assert_eq!(slider.pointer_ratio(Point::new(25.0, 200.0)), 0.0);
@@ -1506,7 +1524,7 @@ mod tests {
         let mut s = Slider::new(50.0, 0.0, 100.0);
         s.layout(Rect::new(10.0, 20.0, 160.0, 18.0));
 
-        let thumb = s.thumb_rect();
+        let thumb = s.thumb_rect(s.track_rect());
 
         assert!(thumb.x >= s.bounds.x);
         assert!(thumb.y >= s.bounds.y);
