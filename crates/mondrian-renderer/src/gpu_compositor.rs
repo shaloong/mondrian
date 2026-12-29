@@ -1712,7 +1712,20 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let EffectGpuSpatialPass::Mosaic { grade } = pass {
+                    if let EffectGpuSpatialPass::MotionTile { grade } = pass {
+                        self.spatial
+                            .record_motion_tile(
+                                device,
+                                encoder,
+                                &current_texture,
+                                &output.resource().texture,
+                                *grade,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
+                    } else if let EffectGpuSpatialPass::Mosaic { grade } = pass {
                         self.spatial.mosaic.record(
                             device,
                             encoder,
@@ -5967,6 +5980,7 @@ mod tests {
     mod crop_zoom;
     mod drop_shadow;
     mod mosaic;
+    mod motion_tile;
     mod point_color;
     mod spatial_parity;
     mod surface_map;

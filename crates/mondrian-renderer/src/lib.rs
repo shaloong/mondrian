@@ -34,7 +34,6 @@ mod dual_texture_pass;
 mod film_damage_gpu;
 mod glass_gpu;
 mod light_rays_gpu;
-mod liquify_gpu;
 mod mapped_surface_gpu;
 mod mask_deformation_gpu;
 mod mask_path_stroke_gpu;
@@ -44,6 +43,7 @@ mod particle_system_gpu;
 pub mod spatial_driver;
 mod spatial_pass_gpu;
 pub mod stabilization;
+mod storage_remap;
 mod video_collage_gpu;
 pub use display_matte::GpuDisplayCalibrationBackdrop;
 pub use spatial_driver::{

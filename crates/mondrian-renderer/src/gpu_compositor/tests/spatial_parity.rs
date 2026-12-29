@@ -26,6 +26,9 @@ pub(super) fn compare(
         pixel[3] = (index % 5) as f32 * 0.25;
     }
     pixels[0] = [3., 0., -0.2, 0.];
+    if let Some(hdr) = pixels.get_mut(1) {
+        *hdr = [2.5, -0.125, 1.25, 0.25];
+    }
     let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
         width,
         height,

@@ -1,0 +1,191 @@
+use crate::{gpu_command::GpuCommandEncoder, spatial_pass_gpu::EffectSpatialGpuError};
+use std::sync::OnceLock;
+use wgpu::util::DeviceExt as _;
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+
+/// One unfiltered float input and a read-only buffer of effect-specific words.
+/// Delay pipeline creation until the actual device admits the payload.
+pub(crate) struct StorageRemap {
+    label: &'static str,
+    shader: &'static str,
+    format_error: &'static str,
+    budget_error: &'static str,
+    pipeline: OnceLock<wgpu::RenderPipeline>,
+}
+
+impl StorageRemap {
+    pub(crate) fn liquify() -> Self {
+        Self {
+            label: "mondrian.liquify",
+            shader: include_str!("liquify.wgsl"),
+            format_error: "liquify_texture_format",
+            budget_error: "liquify_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn motion_tile() -> Self {
+        Self {
+            label: "mondrian.motion_tile",
+            shader: include_str!("motion_tile.wgsl"),
+            format_error: "motion_tile_texture_format",
+            budget_error: "motion_tile_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    fn create_pipeline(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(self.label),
+            source: wgpu::ShaderSource::Wgsl(self.shader.into()),
+        });
+        let entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(4),
+                },
+                count: None,
+            },
+        ];
+        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(self.label),
+            entries: &entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(self.label),
+            bind_group_layouts: &[Some(&bindings)],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(self.label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    pub(crate) fn fits(bytes: u64, limits: &wgpu::Limits) -> bool {
+        let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        (4..=max_binding).contains(&bytes) && limits.max_storage_buffers_per_shader_stage >= 1
+    }
+
+    pub(crate) fn record(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn GpuCommandEncoder,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        words: &[u32],
+    ) -> Result<(), EffectSpatialGpuError> {
+        if source.format() != FORMAT
+            || destination.format() != FORMAT
+            || source.size() != destination.size()
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass(self.format_error));
+        }
+        if !Self::fits(std::mem::size_of_val(words) as u64, &device.limits()) {
+            return Err(EffectSpatialGpuError::UnsupportedPass(self.budget_error));
+        }
+        let pipeline = self.pipeline.get_or_init(|| self.create_pipeline(device));
+        let storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(self.label),
+            contents: bytemuck::cast_slice(words),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let source = source.create_view(&Default::default());
+        let destination = destination.create_view(&Default::default());
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&source),
+            },
+            wgpu::BindGroupEntry { binding: 1, resource: storage.as_entire_binding() },
+        ];
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(self.label),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(self.label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+/// One word per column followed by one word per row.
+pub(crate) fn motion_tile_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) + u64::from(height)) * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_tile_checks_both_binding_limits_and_fragment_storage_support() {
+        let size = motion_tile_bytes(4096, 2160);
+        assert_eq!(size, 25_024);
+        let mut limits = wgpu::Limits {
+            max_storage_buffer_binding_size: size,
+            max_buffer_size: size,
+            ..Default::default()
+        };
+        assert!(StorageRemap::fits(size, &limits));
+        limits.max_storage_buffer_binding_size -= 1;
+        assert!(!StorageRemap::fits(size, &limits));
+        limits.max_storage_buffer_binding_size = size;
+        limits.max_buffer_size -= 1;
+        assert!(!StorageRemap::fits(size, &limits));
+        limits.max_buffer_size = size;
+        limits.max_storage_buffers_per_shader_stage = 0;
+        assert!(!StorageRemap::fits(size, &limits));
+    }
+}

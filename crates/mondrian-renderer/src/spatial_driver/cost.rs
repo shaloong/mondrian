@@ -432,6 +432,8 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // which keeps the pass below the two-pass neighbourhood kernels.
         "radial_shadow" => 2.2,
         "mosaic" => 1.0,
+        // Two shared axis indices and one unfiltered source load.
+        "motion_tile" => 1.0,
         // The plan already counts the six axis draws and reduced block grids.
         "drop_shadow" => match pass {
             EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() >= 32.0 => 4.0,
@@ -568,6 +570,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // is soft, plus the straight-alpha composite the kernel writes back.
         "radial_shadow" => 4.0,
         "mosaic" => 3.0,
+        "motion_tile" => 2.0,
         "drop_shadow" => match pass {
             EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() > 0. => 24.0,
             _ => 5.0,

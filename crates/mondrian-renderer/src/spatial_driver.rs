@@ -289,6 +289,22 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 let mut minimum_draw_passes = 1;
                 let mut exact_draw_pixels = None;
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::MotionTile { .. } => {
+                        let bytes = crate::storage_remap::motion_tile_bytes(
+                            output.width(),
+                            output.height(),
+                        );
+                        if !crate::storage_remap::StorageRemap::fits(
+                            bytes,
+                            &wgpu::Limits::default(),
+                        ) {
+                            return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "Motion tile exceeds device storage limits".into(),
+                            });
+                        }
+                        Some(bytes)
+                    }
                     EffectGpuSpatialPass::Mosaic { grade } => {
                         let plan = crate::mosaic_gpu::MosaicPlan::new(*grade, output);
                         minimum_draw_passes = plan.draws();
@@ -506,8 +522,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             pass: pass.name(),
                             detail: error.to_string(),
                         })?;
-                    if !crate::liquify_gpu::LiquifyGpu::packet_fits(
-                        &packet,
+                    if !crate::storage_remap::StorageRemap::fits(
+                        packet.upload_bytes(),
                         &wgpu::Limits::default(),
                     ) {
                         return Err(GpuSpatialChainBlocker::UnsupportedPass {
