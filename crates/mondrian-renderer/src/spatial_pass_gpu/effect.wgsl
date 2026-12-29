@@ -581,6 +581,37 @@ fn sobel_magnitude(pixel: vec2<i32>) -> f32 {
     return sqrt(magnitude);
 }
 
+fn bevel_alpha(p: vec2<i32>) -> f32 {
+    return clamp(load_clamped(p).a, 0., 1.);
+}
+
+@fragment
+fn fs_bevel(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(position.xy);
+    let pixel = textureLoad(src, p, 0);
+    let controls = uniforms.params;
+    if controls.w == 0. { return pixel; }
+    if pixel.a <= 0. { return vec4(0.); }
+
+    let tl = bevel_alpha(p + vec2(-1, -1));
+    let t = bevel_alpha(p + vec2(0, -1));
+    let tr = bevel_alpha(p + vec2(1, -1));
+    let l = bevel_alpha(p + vec2(-1, 0));
+    let r = bevel_alpha(p + vec2(1, 0));
+    let bl = bevel_alpha(p + vec2(-1, 1));
+    let b = bevel_alpha(p + vec2(0, 1));
+    let br = bevel_alpha(p + vec2(1, 1));
+    let gradient = vec2((tr + 2.*r + br) - (tl + 2.*l + bl),
+                        (bl + 2.*b + br) - (tl + 2.*t + tr)) * 0.25;
+    if all(gradient == vec2(0.)) { return pixel; }
+
+    let normal = normalize(vec3(-gradient * controls.x, 1.));
+    let light = vec3(controls.yz, uniforms.extra.w);
+    let diffuse = clamp(dot(normal, light), -1., 1.);
+    let shade = (diffuse - 0.5) * min(length(gradient), 1.) * controls.w;
+    return vec4(pixel.rgb + uniforms.extra.rgb * shade, pixel.a);
+}
+
 @fragment
 fn fs_find_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let dims = frame_dims();

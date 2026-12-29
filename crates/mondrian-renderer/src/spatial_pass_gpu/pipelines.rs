@@ -71,6 +71,7 @@ macro_rules! kernels {
 kernels! {
     BoxBlur => (Spatial, Primary, "box-blur", "fs_box_blur"),
     FindEdges => (Spatial, Primary, "find-edges", "fs_find_edges"),
+    Bevel => (Spatial, Primary, "bevel", "fs_bevel"),
     Emboss => (Spatial, Primary, "emboss", "fs_emboss"),
     ColorEmboss => (Spatial, Primary, "color-emboss", "fs_color_emboss"),
     Convolution => (Spatial, Primary, "convolution", "fs_convolution"),

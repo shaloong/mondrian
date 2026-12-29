@@ -1717,6 +1717,8 @@ impl GpuFrameCompositor {
                         EffectGpuSpatialPass::MotionTile { .. }
                             | EffectGpuSpatialPass::Kaleidoscope { .. }
                             | EffectGpuSpatialPass::Scatter { .. }
+                            | EffectGpuSpatialPass::Bevel { .. }
+                            | EffectGpuSpatialPass::CropZoom { .. }
                     ) {
                         self.spatial
                             .record(
@@ -1742,14 +1744,6 @@ impl GpuFrameCompositor {
                         );
                     } else if let EffectGpuSpatialPass::DropShadow { grade } = pass {
                         self.spatial.drop_shadow.record(
-                            device,
-                            encoder,
-                            *grade,
-                            &current_texture,
-                            &output.resource().texture,
-                        );
-                    } else if let EffectGpuSpatialPass::CropZoom { grade } = pass {
-                        self.spatial.record_crop_zoom(
                             device,
                             encoder,
                             *grade,
@@ -5984,6 +5978,7 @@ fn clear_working_texture(
 
 #[cfg(test)]
 mod tests {
+    mod bevel;
     mod crop_zoom;
     mod drop_shadow;
     mod kaleidoscope;

@@ -2171,7 +2171,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
             EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. }
-            | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Scatter { .. } => Ok(0),
+            | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Bevel { .. } | EffectGpuSpatialPass::Scatter { .. } => Ok(0),
             EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 Err(EffectSpatialGpuError::UnsupportedPass("ocio_color_space_transform_requires_color_runtime"))
             }
@@ -2271,6 +2271,18 @@ impl EffectSpatialGpu {
                     scratch,
                     [*gain, *radius, *threshold],
                 );
+            }
+            EffectGpuSpatialPass::Bevel { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.record_uniform_pass(
+                    device,
+                    encoder,
+                    Kernel::Bevel,
+                    grade.gpu_lighting(),
+                    source,
+                    destination,
+                );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::SpatialGrain { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -2774,7 +2786,14 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::CropZoom { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                self.record_crop_zoom(device, encoder, *grade, source, destination);
+                self.record_uniform_pass(
+                    device,
+                    encoder,
+                    Kernel::CropZoom,
+                    grade.gpu_zoom_controls(source.width(), source.height()),
+                    source,
+                    destination,
+                );
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Mirror { grade } => {
@@ -4268,19 +4287,18 @@ impl EffectSpatialGpu {
         Ok(destination.clone())
     }
 
-    pub(crate) const CROP_ZOOM_CONTROL_BYTES: u64 =
-        std::mem::size_of::<SpatialPassUniform>() as u64;
+    pub(crate) const SPATIAL_UNIFORM_BYTES: u64 = std::mem::size_of::<SpatialPassUniform>() as u64;
 
-    pub(crate) fn record_crop_zoom(
+    fn record_uniform_pass(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        grade: mondrian_effects::CropGrade,
+        kernel: Kernel,
+        [params, extra]: [[f32; 4]; 2],
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
     ) {
         let (width, height) = (source.width(), source.height());
-        let [params, extra] = grade.gpu_zoom_controls(width, height);
         let uniforms = SpatialPassUniform {
             size: [width as f32, height as f32, 0., 0.],
             params,
@@ -4291,7 +4309,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            Kernel::CropZoom,
+            kernel,
             &source.create_view(&Default::default()),
             &destination.create_view(&Default::default()),
             &uniforms,
@@ -6591,6 +6609,60 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     difference <= 1.0e-4,
                     "pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_bevel_preserves_raw_alpha_and_bypasses_hidden_color_at_identity() {
+        let context = block_on(crate::GpuContext::new()).expect("GPU required for bevel");
+        let executor = EffectSpatialGpu::new(&context.device);
+        let pixels = [
+            [4., -1., 0.5, 0.],
+            [1., 2., 3., -0.5],
+            [1., -1., 0.2, 1. / 65535.],
+            [0.2, 1.5, -2., 1.25],
+            [-0.25, 1., 2., 1.],
+            [2., 1., 1., 0.25],
+        ];
+        let source = upload(&context, &pixels, 3, 2);
+        let destination = scratch(&context, 3, 2, 1);
+        for (thickness, intensity) in [(0., 1.), (200., 1.0e-6), (2., 0.4)] {
+            let grade =
+                mondrian_effects::BevelGrade::new(thickness, -60., [1.; 3], intensity).unwrap();
+            let mut expected = pixels;
+            assert!(mondrian_effects::bevel_frame_f32(
+                &mut expected,
+                3,
+                2,
+                &grade
+            ));
+            let mut encoder = context.device.create_command_encoder(&Default::default());
+            let output = executor
+                .record(
+                    &context.device,
+                    &mut encoder,
+                    &EffectGpuSpatialPass::Bevel { grade },
+                    &source,
+                    &destination,
+                    3,
+                    2,
+                )
+                .unwrap();
+            context.queue.submit(Some(encoder.finish()));
+            let actual = readback(&context, &output, 3, 2);
+            assert_eq!(actual.len(), expected.len());
+            if grade.is_identity() {
+                assert_eq!(actual, pixels);
+            }
+            for (pixel, reference) in actual.iter().zip(expected) {
+                assert_eq!(pixel[3], reference[3]);
+                for c in 0..3 {
+                    assert!(
+                        (pixel[c] - reference[c]).abs() <= 1.0e-4,
+                        "{pixel:?} vs {reference:?}"
+                    );
+                }
             }
         }
     }
