@@ -44,6 +44,8 @@ impl NativeLaunch<'_> {
         self.spawn_in(super::WorkerLauncher::default())
     }
 
+    /// Apply the host's launch policy after preparing the private profile.
+    /// Platform confinement remains mandatory with every launcher.
     pub fn spawn_in(
         self,
         launcher: super::WorkerLauncher,

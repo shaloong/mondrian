@@ -53,6 +53,8 @@ pub(super) fn with_pipes<P>(
 /// no host callbacks. The guard is never held during protocol I/O.
 #[derive(Clone, Copy, Default)]
 pub struct WorkerLauncher {
+    /// Use the host's exclusive handle-table guard during process creation.
+    /// Ordinary child launchers must take shared access to the same lock.
     #[cfg(windows)]
     acquire: Option<fn() -> std::sync::RwLockWriteGuard<'static, ()>>,
 }
@@ -172,6 +174,8 @@ impl WebLaunch<'_> {
         self.spawn_in(WorkerLauncher::default(), cancelled)
     }
 
+    /// Start the browser under the host's launch policy, releasing the
+    /// handle guard before reading the readiness greeting.
     pub fn spawn_in(
         self,
         launcher: WorkerLauncher,
