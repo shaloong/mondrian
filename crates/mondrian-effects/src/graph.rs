@@ -4133,6 +4133,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }

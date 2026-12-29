@@ -965,8 +965,8 @@ fn stage_d_schema_is_the_fresh_51_row_contract_in_exact_order() {
             .into_iter()
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .count(),
-        191,
-        "Stage D adds no EffectType; COL-01 later brings the universe to 191"
+        crate::EXPECTED_BUILTIN_COUNT,
+        "check the complete effect catalog"
     );
 }
 
@@ -2634,7 +2634,7 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
         .into_iter()
         .filter(|effect_type| effect_type.key().starts_with("builtin."))
         .collect::<Vec<_>>();
-    assert_eq!(builtins.len(), 191);
+    assert_eq!(builtins.len(), crate::EXPECTED_BUILTIN_COUNT);
     assert_eq!(
         builtins.iter().filter(|kind| *kind == &EffectType::Grain).count(),
         1

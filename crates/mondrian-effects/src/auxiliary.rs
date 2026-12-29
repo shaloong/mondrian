@@ -420,6 +420,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
+            | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
     ) {
         // These kernels own their whole working set and are charged by
@@ -453,6 +454,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
+            | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
             // Vegas has a dedicated CPU Float32 auxiliary sampling stage. Its
             // spatial/double-stroke controls remain CPU-only, so the contract

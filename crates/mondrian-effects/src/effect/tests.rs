@@ -1418,6 +1418,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::LightRays,
         EffectType::CameraLensBlur,
         EffectType::AdvancedLightning,
+        EffectType::SurfaceMap,
         EffectType::LightingEffects,
         EffectType::Paint,
         EffectType::Liquify,

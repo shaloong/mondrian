@@ -234,6 +234,7 @@ operation_tags! {
     QualifierKeyer => (202, 202),
     ThreeWayColor => (203, 203),
     LumetriColor => (204, 204),
+    SurfaceMap => (207, 205),
 }
 
 impl SignatureTag {
@@ -1347,6 +1348,9 @@ impl EffectRenderOp {
                 grade.hash_state(state);
             }
             EffectRenderOp::AdvancedLightning { grade } => {
+                grade.hash_state(state);
+            }
+            EffectRenderOp::SurfaceMap { grade } => {
                 grade.hash_state(state);
             }
             EffectRenderOp::LightingEffects { grade } => {

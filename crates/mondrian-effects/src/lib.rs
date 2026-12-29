@@ -71,6 +71,10 @@ pub mod liquify;
 pub mod lumetri_color;
 pub mod paint;
 mod rgba_mips;
+pub mod surface_map;
+
+#[cfg(test)]
+const EXPECTED_BUILTIN_COUNT: usize = 192;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade, CameraLensBlurParameters,

@@ -644,6 +644,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
@@ -1927,7 +1928,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         EffectRenderOp::LightRays { .. } => 1,
         EffectRenderOp::CameraLensBlur { .. } => 1,
-        EffectRenderOp::LightingEffects { .. } => 1,
+        EffectRenderOp::SurfaceMap { .. } | EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
         EffectRenderOp::Liquify { .. } => 1,
@@ -3203,6 +3204,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),

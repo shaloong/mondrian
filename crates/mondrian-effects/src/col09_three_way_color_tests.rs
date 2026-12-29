@@ -2485,7 +2485,7 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
         .into_iter()
         .filter(|effect_type| effect_type.key().starts_with("builtin."))
         .collect::<Vec<_>>();
-    assert_eq!(builtin_effects.len(), 191);
+    assert_eq!(builtin_effects.len(), crate::EXPECTED_BUILTIN_COUNT);
     assert_eq!(
         builtin_effects.iter().filter(|kind| *kind == &EffectType::ColorWheel).count(),
         1

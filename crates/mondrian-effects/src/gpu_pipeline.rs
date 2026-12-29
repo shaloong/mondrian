@@ -544,6 +544,13 @@ pub enum EffectGpuSpatialPass {
         auxiliary: Option<crate::AuxiliarySampling>,
         external_slot: Option<u32>,
     },
+    /// Project a curved surface with optional reflections.
+    SurfaceMap {
+        grade: Arc<crate::surface_map::SurfaceMapGrade>,
+        sampling: Option<mondrian_core::ImageSampling>,
+        auxiliary: Option<crate::AuxiliarySampling>,
+        external_slot: Option<u32>,
+    },
     /// Relight with five lights and optional height from a second raster.
     LightingEffects {
         grade: Arc<crate::lighting_effects::LightingGrade>,
@@ -618,6 +625,7 @@ impl EffectGpuSpatialPass {
             | Self::Glass { auxiliary: Some(_), external_slot, .. }
             | Self::VectorBlur { auxiliary: Some(_), external_slot, .. }
             | Self::CameraLensBlur { auxiliary: Some(_), external_slot, .. }
+            | Self::SurfaceMap { auxiliary: Some(_), external_slot, .. }
             | Self::LightingEffects { auxiliary: Some(_), external_slot, .. } => {
                 Some(external_slot)
             }
@@ -735,6 +743,7 @@ impl EffectGpuSpatialPass {
             Self::DeadPixelFixer { .. } => "dead_pixel_fixer",
             Self::OcioColorSpaceTransform { .. } => "ocio_color_space_transform",
             Self::FilmDamage { .. } => "film_damage",
+            Self::SurfaceMap { .. } => "surface_map",
             Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
         }
@@ -873,6 +882,7 @@ impl EffectGpuSpatialPass {
             | Self::Liquify { .. }
             | Self::DeadPixelFixer { .. }
             | Self::FilmDamage { .. }
+            | Self::SurfaceMap { .. }
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
@@ -1005,6 +1015,7 @@ impl EffectGpuSpatialPass {
             | Self::Liquify { .. }
             | Self::DeadPixelFixer { .. }
             | Self::FilmDamage { .. }
+            | Self::SurfaceMap { .. }
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
@@ -1118,6 +1129,14 @@ pub(crate) fn lower_auxiliary_spatial_pass(
         }
         (EffectRenderOp::CameraLensBlur { grade }, crate::AuxiliaryRole::Map) => {
             Some(EffectGpuSpatialPass::CameraLensBlur {
+                grade: Arc::clone(grade),
+                sampling: None,
+                auxiliary: Some(sampling),
+                external_slot,
+            })
+        }
+        (EffectRenderOp::SurfaceMap { grade }, crate::AuxiliaryRole::Map) => {
+            Some(EffectGpuSpatialPass::SurfaceMap {
                 grade: Arc::clone(grade),
                 sampling: None,
                 auxiliary: Some(sampling),
@@ -1259,6 +1278,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::Liquify { .. }
                         | EffectGpuSpatialPass::DeadPixelFixer { .. }
                         | EffectGpuSpatialPass::FilmDamage { .. }
+                        | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
@@ -1287,6 +1307,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::Liquify { sampling: value, .. }
                     | EffectGpuSpatialPass::DeadPixelFixer { sampling: value, .. }
                     | EffectGpuSpatialPass::FilmDamage { sampling: value, .. }
+                    | EffectGpuSpatialPass::SurfaceMap { sampling: value, .. }
                     | EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
@@ -1838,6 +1859,12 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::FilmDamage { grade: Arc::clone(grade), sampling: None })
         }
         EffectRenderOp::CameraLensBlur { grade } => Some(EffectGpuSpatialPass::CameraLensBlur {
+            grade: Arc::clone(grade),
+            sampling: None,
+            auxiliary: None,
+            external_slot: None,
+        }),
+        EffectRenderOp::SurfaceMap { grade } => Some(EffectGpuSpatialPass::SurfaceMap {
             grade: Arc::clone(grade),
             sampling: None,
             auxiliary: None,

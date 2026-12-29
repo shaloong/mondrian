@@ -29,6 +29,10 @@ mod time;
 mod transforms;
 
 use super::*;
+static SURFACE_MAP: Builtin = Builtin {
+    define: super::surface_map::define_properties,
+    factory: Factory::Frame(super::surface_map::graph_builder),
+};
 
 struct Builtin {
     define: fn(&mut PropertyBag, &EffectType),
@@ -191,6 +195,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::VrRotateSphere => &remaps::VR_ROTATE_SPHERE,
         EffectType::VrSphereToPlane => &remaps::VR_SPHERE_TO_PLANE,
         EffectType::VrProject2D => &remaps::VR_PROJECT_2D,
+        EffectType::SurfaceMap => &SURFACE_MAP,
         EffectType::DisplacementMap => &remaps::DISPLACEMENT_MAP,
         EffectType::Smear => &remaps::SMEAR,
         EffectType::Reshape => &remaps::RESHAPE,

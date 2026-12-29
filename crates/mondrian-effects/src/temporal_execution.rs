@@ -3372,6 +3372,14 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     control,
                                 )?;
                                 true
+                            } else if let crate::EffectRenderOp::SurfaceMap { grade } = &op {
+                                output = self.surface_map(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
                             } else if let crate::EffectRenderOp::LightingEffects { grade } = &op {
                                 output = self.lighting_effects(
                                     output,
@@ -3524,6 +3532,12 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     self.temporal_program.address_for_input(context, input)?;
                                 let pixels = self.take_value(input)?;
                                 self.camera_lens_blur(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::SurfaceMap { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.surface_map(pixels, None, *grade, control)?
                             }
                             crate::EffectRenderOp::LightingEffects { grade } => {
                                 let input =
@@ -4211,6 +4225,39 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         )
     }
 
+    fn surface_map(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        environment: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::surface_map::SurfaceMapGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "surface_map",
+            });
+        }
+
+        self.working.ensure_transient(self.working.frame_bytes)?;
+        let extent = self.request.frame_extent;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::surface_map::render_surface(
+            view,
+            crate::EffectRasterBounds::from_extent(extent),
+            environment,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
     fn lighting_effects(
         &mut self,
         pixels: Vec<[f32; 4]>,
@@ -5243,6 +5290,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Liquify { .. } => "liquify",
         crate::EffectRenderOp::DeadPixelFixer { .. } => "dead_pixel_fixer",
         crate::EffectRenderOp::FilmDamage { .. } => "film_damage",
+        crate::EffectRenderOp::SurfaceMap { .. } => "surface_map",
         crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",

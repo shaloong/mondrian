@@ -676,7 +676,7 @@ fn registration_counters_tags_cost_scratch_and_requirements_use_the_reserved_fre
         .collect::<BTreeSet<_>>();
     assert_eq!(
         builtins.len(),
-        191,
+        crate::EXPECTED_BUILTIN_COUNT,
         "CMT-07 adds the 190th builtin effect; COL-01 the 191st"
     );
     assert!(builtins.contains("builtin.gamut_mapping"));
@@ -688,8 +688,8 @@ fn registration_counters_tags_cost_scratch_and_requirements_use_the_reserved_fre
             .into_iter()
             .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
             .count(),
-        191,
-        "EffectType universe is 191 builtins"
+        crate::EXPECTED_BUILTIN_COUNT,
+        "check the executable builtin count"
     );
     let colors = crate::effect_category_tree();
     let color = colors.iter().find(|node| node.name == "颜色").expect("颜色 category root");

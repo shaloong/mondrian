@@ -4669,6 +4669,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Liquify { .. } => "liquify",
         EffectRenderOp::DeadPixelFixer { .. } => "dead_pixel_fixer",
         EffectRenderOp::FilmDamage { .. } => "film_damage",
+        EffectRenderOp::SurfaceMap { .. } => "surface_map",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",

@@ -19,6 +19,7 @@ mod radio_waves;
 mod scribble;
 mod set_channels;
 mod stabilizer;
+mod surface_map;
 pub(crate) mod timewarp;
 mod vector_blur;
 mod write_on;
@@ -1821,6 +1822,10 @@ pub enum EffectRenderOp {
     AdvancedLightning {
         grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
     },
+    /// Project a layer onto an analytic surface with optional reflections.
+    SurfaceMap {
+        grade: Arc<crate::surface_map::SurfaceMapGrade>,
+    },
     /// Analytic lights and material response, with optional Map input.
     LightingEffects {
         grade: Arc<crate::lighting_effects::LightingGrade>,
@@ -2520,6 +2525,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::AdvancedLightning { grade } => {
                 formatter.debug_struct("AdvancedLightning").field("grade", grade).finish()
+            }
+            Self::SurfaceMap { grade } => {
+                formatter.debug_struct("SurfaceMap").field("grade", grade).finish()
             }
             Self::LightingEffects { grade } => {
                 formatter.debug_struct("LightingEffects").field("grade", grade).finish()
@@ -3293,6 +3301,7 @@ impl EffectRenderOp {
             EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
             EffectRenderOp::CameraLensBlur { .. } => 192,
             EffectRenderOp::AdvancedLightning { grade } => grade.estimated_cost(),
+            EffectRenderOp::SurfaceMap { .. } => 76,
             EffectRenderOp::LightingEffects { .. } => 35,
             EffectRenderOp::Paint { grade } => grade.estimated_cost(),
             EffectRenderOp::Liquify { grade } => grade.estimated_cost(),
@@ -6415,6 +6424,16 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
+        (EffectType::SurfaceMap, "radius" | "offset") => ParameterUnit::Pixels,
+        (
+            EffectType::SurfaceMap,
+            "rotation_x" | "rotation_y" | "rotation_z" | "light_direction",
+        ) => ParameterUnit::Degrees,
+        (
+            EffectType::SurfaceMap,
+            "light_height" | "light_intensity" | "ambient" | "diffuse" | "specular" | "metal"
+            | "reflective",
+        ) => ParameterUnit::Percent,
         (EffectType::LightingEffects, key) => lighting_effects::parameter_unit(key),
         (EffectType::Paint, key) => paint::parameter_unit(key),
         (EffectType::Liquify, key) => liquify::parameter_unit(key),
@@ -7365,6 +7384,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::DisplacementMap
         | EffectType::VectorBlur
         | EffectType::CameraLensBlur
+        | EffectType::SurfaceMap
         | EffectType::LightingEffects
         | EffectType::Glass
         | EffectType::VideoCollage => EffectExecutionContract {

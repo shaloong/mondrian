@@ -1910,7 +1910,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         builtins.len(),
-        191,
+        crate::EXPECTED_BUILTIN_COUNT,
         "COL-01 adds the 191st builtin effect (previous tree: 190)"
     );
     assert!(builtins.contains("builtin.lumetri_color"));
@@ -1921,8 +1921,8 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             .into_iter()
             .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
             .count(),
-        191,
-        "EffectType universe is 191 builtins"
+        crate::EXPECTED_BUILTIN_COUNT,
+        "check the executable builtin count"
     );
     assert_eq!(
         effect_library_types()

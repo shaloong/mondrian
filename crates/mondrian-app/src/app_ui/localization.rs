@@ -1060,6 +1060,9 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "漩涡条纹" => Some("parameter-group-smear"),
         "改变形状" => Some("parameter-group-reshape"),
         "超分放大" => Some("parameter-group-detail-preserving-upscale"),
+        "曲面几何" => Some("parameter-group-surface-map-geometry"),
+        "曲面光照" => Some("parameter-group-surface-map-light"),
+        "曲面材质" => Some("parameter-group-surface-map-material"),
         "玻璃表面" => Some("parameter-group-glass-surface"),
         "玻璃灯光" => Some("parameter-group-glass-light"),
         "玻璃着色" => Some("parameter-group-glass-shading"),
@@ -1290,6 +1293,29 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 }
 
 #[cfg(test)]
+fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
+    use fluent_syntax::ast::Entry;
+
+    const EXPECTED_MESSAGE_COUNT: usize = 5977;
+    assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+    assert!(
+        !catalog.starts_with('\u{feff}'),
+        "{locale} catalog must not have a BOM"
+    );
+    let resource = fluent_syntax::parser::parse(catalog)
+        .unwrap_or_else(|(_, errors)| panic!("{locale} invalid catalog: {errors:?}"));
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in resource.body {
+        if let Entry::Message(message) = entry {
+            let id = message.id.name;
+            assert!(ids.insert(id), "{locale} duplicate message {id}");
+        }
+    }
+    assert_eq!(ids.len(), EXPECTED_MESSAGE_COUNT, "{locale} message count");
+    ids
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1375,27 +1401,8 @@ mod tests {
 
     #[test]
     fn bundled_catalogs_have_identical_message_ids() {
-        fn ids(catalog: &str) -> std::collections::BTreeSet<&str> {
-            catalog
-                .lines()
-                .filter_map(|line| {
-                    let (key, _) = line.split_once('=')?;
-                    let key = key.trim();
-                    (!key.is_empty()
-                        && key.bytes().all(|byte| {
-                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                        }))
-                    .then_some(key)
-                })
-                .collect()
-        }
-
-        let chinese = ids(ZH_CN_CATALOG);
-        let english = ids(EN_US_CATALOG);
-        assert!(
-            chinese.len() > 400,
-            "product catalog unexpectedly truncated"
-        );
+        let chinese = checked_catalog_ids("zh-CN", ZH_CN_CATALOG);
+        let english = checked_catalog_ids("en-US", EN_US_CATALOG);
         assert_eq!(chinese, english, "a product string lacks one translation");
     }
 
@@ -2430,7 +2437,8 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 191);
+        assert_eq!(universe.len(), 192);
+        assert!(universe.contains("builtin.surface_map"));
         assert!(universe.contains("builtin.lumetri_color"));
         assert!(universe.contains("builtin.color_compressor"));
         assert!(universe.contains("builtin.gamut_mapping"));
@@ -4468,8 +4476,6 @@ mod tests {
 
     #[test]
     fn flm01_film_grain_stage_c_menu_schema_and_catalog_counts_match() {
-        use std::collections::BTreeSet;
-
         use mondrian_core::automation::PropertyValue;
 
         let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -4562,25 +4568,12 @@ mod tests {
             }
         }
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
-            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
-            let keys = catalog
-                .lines()
-                .filter_map(|line| {
-                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
-                })
-                .collect::<BTreeSet<_>>();
-            assert_eq!(
-                keys.len(),
-                5941,
-                "{locale} raw catalog ids after CMT-08 Stage B1"
-            );
+            let _ = checked_catalog_ids(locale, catalog);
         }
     }
 
     #[test]
     fn flm01_film_grain_stage_d_menu_schema_and_catalog_counts_match() {
-        use std::collections::BTreeSet;
-
         use mondrian_core::automation::PropertyValue;
 
         let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -4685,18 +4678,7 @@ mod tests {
 
         let mut catalog_key_sets = Vec::new();
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
-            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
-            let keys = catalog
-                .lines()
-                .filter_map(|line| {
-                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
-                })
-                .collect::<BTreeSet<_>>();
-            assert_eq!(
-                keys.len(),
-                5941,
-                "{locale} raw catalog ids after CMT-08 Stage B1"
-            );
+            let keys = checked_catalog_ids(locale, catalog);
             assert_eq!(
                 keys.iter()
                     .filter(|key| key.starts_with("parameter-builtin-grain-preset-"))
@@ -5729,17 +5711,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
             !catalog.ends_with("\n\n"),
             "{locale} catalog has a blank tail"
         );
-        let keys = catalog
-            .lines()
-            .filter_map(|line| {
-                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            keys.len(),
-            5941,
-            "{locale} raw catalog ids after CMT-08 Stage B1"
-        );
+        let keys = checked_catalog_ids(locale, catalog);
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
         }
@@ -6321,17 +6293,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             catalog.ends_with('\n'),
             "{locale} catalog needs its final LF"
         );
-        let keys = catalog
-            .lines()
-            .filter_map(|line| {
-                line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            keys.len(),
-            5941,
-            "{locale} raw catalog ids after CMT-08 Stage B1"
-        );
+        let keys = checked_catalog_ids(locale, catalog);
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
         }

@@ -366,6 +366,8 @@ pub enum EffectType {
     GamutMapping,
     /// Clean-room Lumetri Color Stage A: Basic Correction + HDR scalar domain.
     LumetriColor,
+    /// Project a texture onto a lit sphere or open cylinder.
+    SurfaceMap,
 }
 
 mod catalog;
