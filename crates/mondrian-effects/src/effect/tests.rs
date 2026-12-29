@@ -4910,6 +4910,37 @@ fn scatter_defaults_compile_to_identity() {
 }
 
 #[test]
+fn scatter_composites_over_hidden_colour_and_lowers_with_the_authored_halo() {
+    let mut node = instantiate_effect_node(EffectType::Scatter).unwrap();
+    node.apply_property_mutation(PropertyMutation::SetStaticValue {
+        path: EffectType::Scatter.property_path("amount"),
+        value: PropertyValue::Float(2.),
+    })
+    .unwrap();
+    let graph = compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+        panic!("expected a single pass")
+    };
+    let crate::EffectGpuSpatialPass::Scatter { grade } = pass else {
+        panic!("expected scatter")
+    };
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (2, 2));
+    let op = EffectRenderOp::Scatter { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    let mut input = [[0., 1., 0., 0.]; 5];
+    input[3] = [2., 0., -0.5, 0.5];
+    let output =
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &graph, 0).unwrap();
+    // The first copy at (4, 0) samples floor(-0.615, 0.788) relative to its origin.
+    assert_eq!(output.pixels()[4], input[3]);
+}
+
+#[test]
 fn scatter_authored_state_reaches_the_operation() {
     let mut effect =
         instantiate_effect_node(EffectType::Scatter).expect("registered scatter definition");

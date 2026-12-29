@@ -1999,7 +1999,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Stroke { .. } => 1,
         EffectRenderOp::Noise { .. } => 0,
         EffectRenderOp::Mosaic { .. } => 0,
-        EffectRenderOp::Scatter { .. } => 0,
+        EffectRenderOp::Scatter { grade } => !grade.is_identity() as usize,
         EffectRenderOp::BrushStrokes { .. } => 0,
         EffectRenderOp::Bevel { .. } => 0,
         EffectRenderOp::Kaleidoscope { grade } => !grade.is_identity() as usize,
@@ -2809,13 +2809,19 @@ fn apply_render_op_f32_region_impl<E>(
             *grade,
             checkpoint,
         ),
-        EffectRenderOp::Scatter { grade } => crate::scatter::apply_scatter_f32_controlled(
-            working,
-            region.width as usize,
-            region.height as usize,
-            grade,
-            checkpoint,
-        ),
+        EffectRenderOp::Scatter { grade } => {
+            // The hash uses absolute raster coordinates.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::scatter::apply_scatter_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
         EffectRenderOp::RadialBlur { grade } => {
             crate::radial_blur::apply_radial_blur_f32_controlled(
                 working,

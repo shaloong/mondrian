@@ -328,6 +328,8 @@ pub enum EffectGpuSpatialPass {
     MotionTile { grade: crate::MotionTileGrade },
     /// Reflect angular sectors around the authored centre.
     Kaleidoscope { grade: crate::KaleidoscopeGrade },
+    /// Deterministic source-over copies with independent per-pixel bearings.
+    Scatter { grade: crate::ScatterGrade },
     /// An offset coverage mask softened by three pairs of box filters.
     DropShadow { grade: crate::DropShadowGrade },
     /// Offset shadow cast from the layer along rays from a light source.
@@ -717,6 +719,7 @@ impl EffectGpuSpatialPass {
             Self::Mosaic { .. } => "mosaic",
             Self::MotionTile { .. } => "motion_tile",
             Self::Kaleidoscope { .. } => "kaleidoscope",
+            Self::Scatter { .. } => "scatter",
             Self::DropShadow { .. } => "drop_shadow",
             Self::RadialShadow { .. } => "radial_shadow",
             Self::FilmLook { .. } => "film_look",
@@ -862,6 +865,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().0,
             // Every block is anchored to the full input's top-left corner.
             Self::Mosaic { .. } | Self::MotionTile { .. } | Self::Kaleidoscope { .. } => u32::MAX,
+            Self::Scatter { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.0),
             Self::DropShadow { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.0),
             // The softness radius is a fraction of the frame, so the ring taps
             // can reach any distance and the plane is never tiled.
@@ -1004,6 +1008,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
             Self::Mosaic { .. } | Self::MotionTile { .. } | Self::Kaleidoscope { .. } => u32::MAX,
+            Self::Scatter { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.1),
             Self::DropShadow { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.1),
             Self::RadialShadow { .. } => u32::MAX,
             Self::FilmLook { .. } => crate::FILM_LOOK_HALO,
@@ -1814,6 +1819,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::FilmLook { grade: *grade })
         }
         EffectRenderOp::Mosaic { grade } => Some(EffectGpuSpatialPass::Mosaic { grade: *grade }),
+        EffectRenderOp::Scatter { grade } => Some(EffectGpuSpatialPass::Scatter { grade: *grade }),
         EffectRenderOp::Kaleidoscope { grade } => {
             Some(EffectGpuSpatialPass::Kaleidoscope { grade: *grade })
         }
