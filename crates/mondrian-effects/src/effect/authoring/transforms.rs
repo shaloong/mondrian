@@ -215,6 +215,34 @@ pub(super) static MIRROR: Builtin = Builtin {
     }),
 };
 
+// This describes the coordinate system of authored values, including future
+// keyframes. Legacy instances have absolute coordinates even at (128, 128).
+const FLIP_GRID: &str = "flip_reference_grid_v1";
+
+pub(super) fn initialize_flip(
+    effect: &mut EffectNode,
+    geometry: EffectProjectGeometry,
+) -> Result<(), EffectDefinitionError> {
+    let grid = [geometry.width(), geometry.height()];
+    let invalid = |reason| EffectDefinitionError::InvalidProjectProperties {
+        effect_key: effect.effect_type.key(),
+        reason,
+    };
+    let midpoint =
+        crate::FlipGrade::reference_centre(grid).map_err(|error| invalid(error.to_string()))?;
+    for (key, centre) in ["centre_x", "centre_y"].into_iter().zip(midpoint) {
+        effect
+            .properties
+            .set_static_value(
+                &effect.effect_type.property_path(key),
+                PropertyValue::Float(centre),
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    effect.params[FLIP_GRID] = serde_json::json!(grid);
+    Ok(())
+}
+
 pub(super) static FLIP: Builtin = Builtin {
     define: |properties, effect_type| {
         define_builtin_enum_property(
@@ -294,7 +322,12 @@ pub(super) static FLIP: Builtin = Builtin {
                     })
                 }
             };
-            let grade = crate::FlipGrade::new(
+            let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            };
+            let mut grade = crate::FlipGrade::new(
                 axis,
                 [
                     effect.evaluate_f32_parameter(&centre_x_id, context.time, 128.0),
@@ -302,11 +335,13 @@ pub(super) static FLIP: Builtin = Builtin {
                 ],
                 effect.evaluate_f32_parameter(&blend_id, context.time, 100.0),
             )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key().to_string(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
+            .map_err(|error| invalid(error.to_string()))?;
+            if let Some(value) = effect.params.get(FLIP_GRID) {
+                let grid = <[u32; 2] as serde::Deserialize>::deserialize(value)
+                    .map_err(|error| invalid(format!("invalid flip reference grid: {error}")))?;
+                grade =
+                    grade.with_reference_grid(grid).map_err(|error| invalid(error.to_string()))?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Flip { grade });
             }

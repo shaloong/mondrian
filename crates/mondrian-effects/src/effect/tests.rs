@@ -7640,6 +7640,77 @@ fn flip_defaults_reach_the_operation() {
 }
 
 #[test]
+fn flip_project_defaults_follow_the_actual_raster_without_reinterpreting_legacy_centres() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::Flip, geometry).unwrap();
+    node.apply_property_mutation(PropertyMutation::SetStaticValue {
+        path: EffectType::Flip.property_path("axis"),
+        value: PropertyValue::Enum("vertical".into()),
+    })
+    .unwrap();
+    let serialized = serde_json::to_string(&node).unwrap();
+    let saved: EffectNode = serde_json::from_str(&serialized).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let graph = compile(saved.clone());
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Flip { grade }, ..
+    }] = pipeline.stages()
+    else {
+        panic!("expected one flip pass");
+    };
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    assert!(grade.is_frame_permutation());
+    let op = EffectRenderOp::Flip { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+    let input = std::array::from_fn::<_, 9, _>(|i| [i as f32, -1., 3., 1.]);
+    let run = |graph: &crate::CompiledEffectGraph| {
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), graph, 0).unwrap()
+    };
+    let output = run(&graph);
+    assert!(output.pixels().iter().eq(input.iter().rev()));
+
+    // Same values on a saved, unbound instance are absolute input pixels.
+    node.params = serde_json::json!({});
+    let legacy = compile(node);
+    assert_ne!(legacy.semantic_fingerprint(), graph.semantic_fingerprint());
+    assert_eq!(run(&legacy).pixels(), &[input[8]; 9]);
+    let mut moved = saved;
+    moved
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: EffectType::Flip.property_path("centre_x"),
+            value: PropertyValue::Float(479.5),
+        })
+        .unwrap();
+    // Quarter-frame at the authoring resolution projects to x=1.75 here.
+    let moved = compile(moved);
+    assert_eq!(run(&moved).pixels()[0][0], 3.5);
+}
+
+#[test]
+fn flip_rejects_a_corrupt_reference_grid_instead_of_switching_coordinate_spaces() {
+    for bad in [
+        serde_json::json!([0, 2]),
+        serde_json::json!([2]),
+        serde_json::json!([1, -1]),
+        serde_json::Value::Null,
+    ] {
+        let mut node = instantiate_effect_node(EffectType::Flip).unwrap();
+        node.params["flip_reference_grid_v1"] = bad;
+        assert!(matches!(
+            build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
+    }
+}
+
+#[test]
 fn flip_authored_state_reaches_the_operation() {
     let mut effect = author_flip("axis", PropertyValue::Enum("both".to_string()));
     effect

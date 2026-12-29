@@ -1922,10 +1922,10 @@ effect-flip = 翻转
 parameter-group-flip = 翻转
 effect-category-transform-and-size = 变换与尺寸
 parameter-mondrian-effect-builtin-flip-axis-label = 轴向
-parameter-mondrian-effect-flip-axis-horizontal = 水平
-parameter-mondrian-effect-flip-axis-vertical = 垂直
-parameter-mondrian-effect-flip-axis-both = 两者
-parameter-mondrian-effect-builtin-flip-blend-with-original-label = 混合
+parameter-mondrian-effect-flip-axis-horizontal = 水平轴（上下翻转）
+parameter-mondrian-effect-flip-axis-vertical = 垂直轴（左右翻转）
+parameter-mondrian-effect-flip-axis-both = 双轴（旋转 180°）
+parameter-mondrian-effect-builtin-flip-blend-with-original-label = 翻转画面占比
 parameter-mondrian-effect-builtin-flip-centre-x-label = 中心 X
 parameter-mondrian-effect-builtin-flip-centre-y-label = 中心 Y
 

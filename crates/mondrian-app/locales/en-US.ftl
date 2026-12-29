@@ -1994,10 +1994,10 @@ effect-flip = Flip
 parameter-group-flip = Flip
 effect-category-transform-and-size = Transform and Size
 parameter-mondrian-effect-builtin-flip-axis-label = Axis
-parameter-mondrian-effect-flip-axis-horizontal = Horizontal
-parameter-mondrian-effect-flip-axis-vertical = Vertical
-parameter-mondrian-effect-flip-axis-both = Both
-parameter-mondrian-effect-builtin-flip-blend-with-original-label = Blend With Original
+parameter-mondrian-effect-flip-axis-horizontal = Horizontal axis (top to bottom)
+parameter-mondrian-effect-flip-axis-vertical = Vertical axis (left to right)
+parameter-mondrian-effect-flip-axis-both = Both axes (180°)
+parameter-mondrian-effect-builtin-flip-blend-with-original-label = Flipped image mix
 parameter-mondrian-effect-builtin-flip-centre-x-label = Center X
 parameter-mondrian-effect-builtin-flip-centre-y-label = Center Y
 

@@ -1,18 +1,8 @@
-//! The flip effect: mirrors the frame about an authored axis.
-//!
-//! The effect list gives the axis menu, a centre point and a blend amount, but
-//! it does not say what the blend measures. This module reads the blend as the
-//! weight of the *flipped* frame, so the listed default of 100 % is a plain
-//! flip and zero is the untouched frame. That reading matches "混合 0–100,
-//! default 100" in the list: the default must be the effect, not its absence.
-//!
-//! The axis names follow the line that is mirrored across, not the direction
-//! content moves: a horizontal axis flips the frame top to bottom, a vertical
-//! axis flips it left to right, and `Both` is the two composed, which is the
-//! same as rotating the frame half a turn about the centre.
+//! Reflection about an authored horizontal line, vertical line or both.
+//! The percentage weights the reflected image, so 100% is a full flip.
+//! Horizontal exchanges rows, vertical exchanges columns.
 
-use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+use crate::coverage::straight_rgba_from_premultiplied;
 
 /// Largest authoring coordinate the centre accepts, in pixels.
 pub const FLIP_MAX_CENTRE_PIXELS: f32 = 1_000_000.0;
@@ -105,6 +95,7 @@ pub struct FlipGrade {
     axis: FlipAxis,
     centre: [f32; 2],
     blend: f32,
+    reference_grid: Option<[u32; 2]>,
 }
 
 impl FlipGrade {
@@ -129,6 +120,7 @@ impl FlipGrade {
             axis,
             centre,
             blend: blend_percent / FLIP_MAX_BLEND_PERCENT,
+            reference_grid: None,
         })
     }
 
@@ -148,11 +140,11 @@ impl FlipGrade {
     }
 
     /// Returns whether the grade leaves the frame untouched.
-    pub fn is_identity(&self) -> bool {
+    pub const fn is_identity(&self) -> bool {
         self.blend <= BLEND_EPSILON
     }
 
-    /// Returns the source position that feeds one destination pixel.
+    /// Source position in authored pixel coordinates, before raster scaling.
     pub fn sample_position(&self, column: f64, row: f64) -> [f64; 2] {
         let centre_x = f64::from(self.centre[0]);
         let centre_y = f64::from(self.centre[1]);
@@ -171,31 +163,72 @@ impl FlipGrade {
     ///
     /// Returns whether any pixel changed.
     pub fn apply(&self, frame: &mut [[f32; 4]], width: usize, height: usize) -> bool {
-        if self.is_identity() {
-            return false;
-        }
-        let source = frame.to_vec();
-        let weight = f64::from(self.blend);
-        for row in 0..height {
-            for column in 0..width {
-                let [sample_x, sample_y] = self.sample_position(column as f64, row as f64);
-                let sample = sample_bilinear_clamped(&source, width, height, sample_x, sample_y);
-                let original = source[row * width + column];
-                let index = row * width + column;
-                for channel in 0..4 {
-                    let mixed = f64::from(original[channel]) * (1.0 - weight)
-                        + f64::from(sample[channel]) * weight;
-                    frame[index][channel] = mixed as f32;
-                }
-            }
-        }
-        true
+        let mut checkpoint = || Ok::<(), std::convert::Infallible>(());
+        apply::<false, _>(frame, width, height, self, &mut checkpoint).unwrap_or(false)
     }
 
-    /// Returns the uniform payload the GPU pass consumes.
-    ///
-    /// The first block carries the centre, the blended weight and the axis
-    /// menu value; the second block is reserved.
+    pub(crate) fn reference_centre(grid: [u32; 2]) -> Result<[f32; 2], FlipError> {
+        if grid.iter().any(|&n| n == 0 || n > 2 * FLIP_MAX_CENTRE_PIXELS as u32 + 1) {
+            return Err(FlipError::Centre);
+        }
+        Ok(grid.map(|n| (n - 1) as f32 * 0.5))
+    }
+
+    /// Bind the pixel coordinates to the grid on which the controls were
+    /// authored. Older instances without a binding use absolute input pixels.
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, FlipError> {
+        Self::reference_centre(grid)?;
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    fn axes(&self, width: usize, height: usize) -> [AxisMap; 2] {
+        [
+            AxisMap::new(
+                self.axis != FlipAxis::Horizontal,
+                self.centre[0],
+                self.reference_grid.map(|g| g[0]),
+                width,
+            ),
+            AxisMap::new(
+                self.axis != FlipAxis::Vertical,
+                self.centre[1],
+                self.reference_grid.map(|g| g[1]),
+                height,
+            ),
+        ]
+    }
+
+    /// Whether reflection is guaranteed to be a permutation on every grid.
+    /// A literal centre can still align at a particular raster size.
+    pub const fn is_frame_permutation(&self) -> bool {
+        if let Some([w, h]) = self.reference_grid {
+            let x =
+                matches!(self.axis, FlipAxis::Horizontal) || 2. * self.centre[0] == (w - 1) as f32;
+            let y =
+                matches!(self.axis, FlipAxis::Vertical) || 2. * self.centre[1] == (h - 1) as f32;
+            return x && y && self.blend == 1.;
+        }
+        false
+    }
+
+    /// Resolve an inverse reflection on the actual input grid. Split twice
+    /// the centre into an integer translation and a shared bilinear phase.
+    pub fn gpu_controls_for_extent(&self, width: u32, height: u32) -> [[f32; 4]; 2] {
+        let [x, y] = self.axes(width as usize, height as usize);
+        [
+            [
+                x.base as f32,
+                y.base as f32,
+                if self.is_identity() { 0. } else { self.blend },
+                self.axis.as_u32() as f32,
+            ],
+            [x.fraction, y.fraction, 0., 0.],
+        ]
+    }
+
+    /// Authored controls for graph identity. The second block records the
+    /// optional reference grid. Use gpu_controls_for_extent when drawing.
     pub fn gpu_controls(&self) -> ([f32; 4], [f32; 4]) {
         (
             [
@@ -204,7 +237,7 @@ impl FlipGrade {
                 self.blend,
                 self.axis.as_u32() as f32,
             ],
-            [0.0; 4],
+            self.reference_grid.map_or([0.; 4], |[w, h]| [w as f32, h as f32, 0., 0.]),
         )
     }
 }
@@ -235,17 +268,193 @@ pub(crate) fn apply_flip_f32_controlled<E>(
     grade: &FlipGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 {
+    apply::<true, _>(pixels, width, height, grade, checkpoint)
+}
+
+// Split 2c once, before subtracting the integer destination coordinate. The
+// same phase applies across the entire grid, even at fractional centres.
+#[derive(Clone, Copy)]
+struct AxisMap {
+    reflected: bool,
+    base: i64,
+    fraction: f32,
+}
+
+impl AxisMap {
+    fn new(reflected: bool, centre: f32, reference: Option<u32>, size: usize) -> Self {
+        let last = size as f64 - 1.;
+        let twice = 2. * f64::from(centre);
+        // Pixel centres have integer indices. Map the edges of the authoring
+        // raster to the edges of the current raster, including proxy previews.
+        let mapped = match reference {
+            Some(extent) => (twice + 1.) * size as f64 / f64::from(extent) - 1.,
+            None => twice,
+        };
+        // Beyond these limits every read clamps to the same edge.
+        let origin = if reflected {
+            mapped.clamp(-1., 2. * last + 1.)
+        } else {
+            0.
+        };
+        Self {
+            reflected,
+            base: origin.floor() as i64,
+            fraction: (origin - origin.floor()) as f32,
+        }
+    }
+
+    fn centred(self, size: usize) -> bool {
+        !self.reflected || (self.base == size as i64 - 1 && self.fraction == 0.)
+    }
+
+    fn indices(self, index: usize, last: usize) -> (usize, usize) {
+        if !self.reflected {
+            return (index, index);
+        }
+        let pos = self.base - index as i64;
+        let edge = |v: i64| v.clamp(0, last as i64) as usize;
+        (edge(pos), edge(pos + 1))
+    }
+}
+
+const CHUNK: usize = 65_536;
+
+fn reverse<E>(
+    pixels: &mut [[f32; 4]],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    if pixels.len() <= CHUNK {
+        pixels.reverse();
+        return checkpoint();
+    }
+    let half = pixels.len() / 2;
+    let (left, rest) = pixels.split_at_mut(half);
+    let (_, right) = rest.split_at_mut(rest.len() - half);
+    for (a, b) in left.chunks_mut(CHUNK).zip(right.rchunks_mut(CHUNK)) {
+        for (p, q) in a.iter_mut().zip(b.iter_mut().rev()) {
+            std::mem::swap(p, q);
+        }
+        checkpoint()?;
+    }
+    Ok(())
+}
+
+// At full weight the centred map is a permutation. Keep all channel bits,
+// including hidden RGB. No allocation or coverage arithmetic is required.
+fn permute<E>(
+    pixels: &mut [[f32; 4]],
+    width: usize,
+    axis: FlipAxis,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    match axis {
+        FlipAxis::Horizontal => {
+            let half = pixels.len() / width / 2 * width;
+            let (top, rest) = pixels.split_at_mut(half);
+            for (a, b) in top.chunks_exact_mut(width).zip(rest.rchunks_exact_mut(width)) {
+                for (p, q) in a.chunks_mut(CHUNK).zip(b.chunks_mut(CHUNK)) {
+                    p.swap_with_slice(q);
+                    checkpoint()?;
+                }
+            }
+        }
+        FlipAxis::Vertical => {
+            for row in pixels.chunks_exact_mut(width) {
+                reverse(row, checkpoint)?;
+            }
+        }
+        FlipAxis::Both => reverse(pixels, checkpoint)?,
+    }
+    Ok(())
+}
+
+fn associate([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    let a = a.clamp(0., 1.);
+    [r * a, g * a, b * a, a]
+}
+
+fn mix(a: [f32; 4], b: [f32; 4], weight: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] * (1. - weight) + b[i] * weight)
+}
+
+fn apply<const STRAIGHT: bool, E>(
+    pixels: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: &FlipGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    if width == 0
+        || height == 0
+        || width.checked_mul(height) != Some(pixels.len())
+        || grade.is_identity()
+    {
         return Ok(false);
     }
     checkpoint()?;
-    if grade.is_identity() {
-        return Ok(false);
+    let [x, y] = grade.axes(width, height);
+    if grade.blend == 1. && x.centred(width) && y.centred(height) {
+        permute(pixels, width, grade.axis, checkpoint)?;
+        return Ok(true);
     }
-    premultiply_rgba_controlled(pixels, checkpoint)?;
-    let changed = grade.apply(pixels, width, height);
-    unpremultiply_rgba_controlled(pixels, checkpoint)?;
-    Ok(changed)
+    let exact = grade.blend == 1. && x.fraction == 0. && y.fraction == 0.;
+    let mut source = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(CHUNK) {
+        if STRAIGHT && !exact {
+            source.extend(chunk.iter().copied().map(associate));
+        } else {
+            source.extend_from_slice(chunk);
+        }
+        checkpoint()?;
+    }
+
+    // Batch parallel work but keep checkpoints on the calling thread, even
+    // for rasters with only a single unusually wide scanline.
+    const BATCH: usize = 1 << 20;
+    let rows = (BATCH / width).max(1);
+    for start in (0..height).step_by(rows) {
+        let end = (start + rows).min(height);
+        for left in (0..width).step_by(BATCH) {
+            let right = (left + BATCH).min(width);
+            crate::parallel::for_each_row_band(pixels, width, start..end, |first, band| {
+                for (i, line) in band.chunks_exact_mut(width).enumerate() {
+                    let row = first + i;
+                    let (y0, y1) = y.indices(row, height - 1);
+                    let top = &source[y0 * width..][..width];
+                    let bottom = &source[y1 * width..][..width];
+                    for (j, pixel) in line[left..right].iter_mut().enumerate() {
+                        let column = left + j;
+                        let (x0, x1) = x.indices(column, width - 1);
+                        if exact {
+                            *pixel = top[x0];
+                            continue;
+                        }
+                        let horizontal = |line: &[[f32; 4]]| {
+                            if x.fraction == 0. {
+                                line[x0]
+                            } else {
+                                mix(line[x0], line[x1], x.fraction)
+                            }
+                        };
+                        let mut value = horizontal(top);
+                        if y.fraction != 0. {
+                            value = mix(value, horizontal(bottom), y.fraction);
+                        }
+                        if grade.blend != 1. {
+                            value = mix(source[row * width + column], value, grade.blend);
+                        }
+                        *pixel = if STRAIGHT {
+                            straight_rgba_from_premultiplied(value)
+                        } else {
+                            value
+                        };
+                    }
+                }
+            });
+            checkpoint()?;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -453,6 +662,79 @@ mod tests {
             [3.0, -4.0],
             "an axis through the origin mirrors the row coordinate"
         );
+    }
+
+    #[test]
+    fn full_weight_permutations_preserve_every_channel_on_even_odd_and_singleton_axes() {
+        for (w, h) in [(4, 3), (7, 4), (1, 17), (18, 1), (131_077, 1)] {
+            let mut original = gradient_frame(w, h);
+            original[0] = [2.5, -1., 1., 0.];
+            original[1] = [0.1, -0.33, 2.4, 1. / 65535.];
+            for axis in FlipAxis::ALL {
+                let mut output = original.clone();
+                let grade = grade(axis, [(w - 1) as f32 * 0.5, (h - 1) as f32 * 0.5], 100.);
+                assert!(flip_frame_f32(&mut output, w, h, &grade));
+                for (index, pixel) in output.iter().enumerate() {
+                    let x = index % w;
+                    let y = index / w;
+                    let row = if axis == FlipAxis::Vertical {
+                        y
+                    } else {
+                        h - 1 - y
+                    };
+                    let col = if axis == FlipAxis::Horizontal {
+                        x
+                    } else {
+                        w - 1 - x
+                    };
+                    assert_eq!(
+                        pixel.map(f32::to_bits),
+                        original[row * w + col].map(f32::to_bits)
+                    );
+                }
+                assert!(flip_frame_f32(&mut output, w, h, &grade));
+                assert_eq!(output, original);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_flip_mixes_once_in_associated_coverage() {
+        let mut input = [
+            [4., -1., 3., 1. / 65535.],
+            [91., 0., 3., 0.],
+            [1., 0., 0., 0.],
+        ];
+        let mut associated = input.map(associate);
+        let grade = grade(FlipAxis::Vertical, [1.125, 0.], 50.);
+        assert!(grade.apply(&mut associated, 3, 1));
+        assert!(flip_frame_f32(&mut input, 3, 1, &grade));
+        assert_eq!(associated.map(straight_rgba_from_premultiplied), input);
+        assert_eq!(input[2], [4., -1., 3., 0.375 / 65535.]);
+        assert_eq!(input[1], [0.; 4]);
+    }
+
+    #[test]
+    fn cancellation_keeps_the_destination_straight_during_copy_and_large_scanlines() {
+        let width = (1 << 20) + 3;
+        let original = [2., -1., 4., 0.25];
+        let mut pixels = vec![original; width];
+        let grade = grade(FlipAxis::Vertical, [100.25, 0.], 100.);
+        for stop in [2, 2 + width.div_ceil(CHUNK)] {
+            let mut calls = 0;
+            let result = apply_flip_f32_controlled(&mut pixels, width, 1, &grade, &mut || {
+                calls += 1;
+                if calls == stop {
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err("stop"));
+            assert!(pixels.iter().all(|p| *p == original));
+        }
+        assert!(!flip_frame_f32(&mut pixels, usize::MAX, 2, &grade));
+        assert!(!grade.apply(&mut pixels, width - 1, 1));
     }
 
     #[test]

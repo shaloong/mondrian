@@ -1815,7 +1815,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::ShadowHighlightTemporal { .. } => 2,
         EffectRenderOp::BoxBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
-        EffectRenderOp::Flip { .. } => 0,
+        EffectRenderOp::Flip { grade } => {
+            (!grade.is_identity() && !grade.is_frame_permutation()) as usize
+        }
         EffectRenderOp::Ripple { .. } => 0,
         EffectRenderOp::WaveWarp { .. } => 0,
         EffectRenderOp::Transform { .. } => 1,
@@ -2885,13 +2887,18 @@ fn apply_render_op_f32_region_impl<E>(
                 checkpoint,
             )
         }
-        EffectRenderOp::Flip { grade } => crate::flip::apply_flip_f32_controlled(
-            working,
-            region.width as usize,
-            region.height as usize,
-            grade,
-            checkpoint,
-        ),
+        EffectRenderOp::Flip { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::flip::apply_flip_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
         EffectRenderOp::Ripple { grade } => crate::ripple::apply_ripple_f32_controlled(
             working,
             region.width as usize,

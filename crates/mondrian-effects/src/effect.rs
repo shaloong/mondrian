@@ -4250,13 +4250,17 @@ fn instantiate_effect_node_in_project(
         return Err(EffectInstantiationError::DefinitionNotAuthorable { effect_key });
     }
     let (properties, params) = definition.instantiate_author_state(project_geometry)?;
-    Ok(EffectNode {
+    let mut node = EffectNode {
         id: EffectId::new(),
         effect_type,
         properties,
         params,
         is_enabled: true,
-    })
+    };
+    if let Some(geometry) = project_geometry {
+        authoring::initialize_instance(&mut node, geometry)?;
+    }
+    Ok(node)
 }
 
 pub fn effect_library_types() -> Vec<EffectType> {
@@ -7754,7 +7758,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::Flip => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },

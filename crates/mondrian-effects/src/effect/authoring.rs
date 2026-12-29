@@ -270,6 +270,18 @@ pub(super) fn properties(kind: &EffectType) -> PropertyBag {
     properties
 }
 
+/// Seed authored values once, without changing literal schemas or rebinding
+/// previously saved coordinates when the sequence settings change.
+pub(super) fn initialize_instance(
+    effect: &mut EffectNode,
+    geometry: EffectProjectGeometry,
+) -> Result<(), EffectDefinitionError> {
+    if effect.effect_type == EffectType::Flip {
+        transforms::initialize_flip(effect, geometry)?;
+    }
+    Ok(())
+}
+
 pub(super) fn definition(kind: EffectType) -> EffectDefinition {
     let category = kind.category_path().into_iter().map(str::to_owned).collect();
     let mut definition = EffectDefinition::new(
