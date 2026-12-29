@@ -168,10 +168,7 @@ impl FlipGrade {
     }
 
     pub(crate) fn reference_centre(grid: [u32; 2]) -> Result<[f32; 2], FlipError> {
-        if grid.iter().any(|&n| n == 0 || n > 2 * FLIP_MAX_CENTRE_PIXELS as u32 + 1) {
-            return Err(FlipError::Centre);
-        }
-        Ok(grid.map(|n| (n - 1) as f32 * 0.5))
+        crate::resample::reference_midpoint(grid, FLIP_MAX_CENTRE_PIXELS).ok_or(FlipError::Centre)
     }
 
     /// Bind the pixel coordinates to the grid on which the controls were

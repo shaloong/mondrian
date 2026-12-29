@@ -365,6 +365,11 @@ pub(super) static LENS_DISTORTION: Builtin = Builtin {
         let best_pixels_id = builtin_parameter_id(effect_type, "best_pixels");
         let resize_id = builtin_parameter_id(effect_type, "resize");
         Arc::new(move |effect, context, graph| {
+            let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key().to_string(),
+                effect_id: effect.id,
+                reason,
+            };
             let toggle = |parameter_id: &ParameterId, name: &str, fallback: bool| {
                 let Some(value) = effect.evaluate_parameter(parameter_id, context.time) else {
                     return Ok(fallback);
@@ -422,7 +427,7 @@ pub(super) static LENS_DISTORTION: Builtin = Builtin {
                     })
                 }
             };
-            let grade = crate::LensDistortionGrade::new(
+            let mut grade = crate::LensDistortionGrade::new(
                 effect.evaluate_f32_parameter(&fov_id, context.time, 0.0),
                 invert,
                 direction,
@@ -433,11 +438,11 @@ pub(super) static LENS_DISTORTION: Builtin = Builtin {
                 best_pixels,
                 resize,
             )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
+            .map_err(|error| invalid(error.to_string()))?;
+            if let Some(grid) = reference_grid(effect, LENS_GRID)? {
+                grade =
+                    grade.with_reference_grid(grid).map_err(|error| invalid(error.to_string()))?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::LensDistortion { grade });
             }

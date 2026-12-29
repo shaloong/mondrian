@@ -579,34 +579,8 @@ struct Image<'a> {
 }
 
 impl Image<'_> {
-    // Positive bilinear weights avoid losing tiny coverage by cancellation
-    // at the right/bottom edge of a transparent texel.
     fn sample(&self, column: usize, row: usize, offset: [i64; 2]) -> [f32; 4] {
-        let coord = |p: usize, d: i64, n: usize| {
-            let j = p as i64 + (d >> 24);
-            if j < 0 {
-                return (0, 0, 0.);
-            }
-            if j as usize >= n - 1 {
-                return (n - 1, n - 1, 0.);
-            }
-            (
-                j as usize,
-                j as usize + 1,
-                (d & 0xffffff) as f32 / 16777216.,
-            )
-        };
-        let (x, x1, fx) = coord(column, offset[0], self.width);
-        let (y, y1, fy) = coord(row, offset[1], self.height);
-        let load = |i| {
-            let [r, g, b, a]: [f32; 4] = self.data[i];
-            let a = a.clamp(0., 1.);
-            [r * a, g * a, b * a, a]
-        };
-        let blend =
-            |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
-        let line = |r: usize| blend(load(r * self.width + x), load(r * self.width + x1), fx);
-        blend(line(y), line(y1), fy)
+        crate::resample::sample_q24::<true>(self.data, self.width, self.height, column, row, offset)
     }
 
     fn render<const N: usize, const STRIDE: usize, E>(

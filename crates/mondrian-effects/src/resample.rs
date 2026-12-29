@@ -7,6 +7,54 @@
 //! fused WGSL passes mirror this arithmetic step by step, which is what makes a
 //! per-pixel parity test against the CPU kernels meaningful.
 
+/// Midpoint on the pixel-index grid used by project-bound centre controls.
+pub(crate) fn reference_midpoint(grid: [u32; 2], limit: f32) -> Option<[f32; 2]> {
+    if grid.iter().any(|&n| n == 0 || n > 2 * limit as u32 + 1) {
+        return None;
+    }
+    Some(grid.map(|n| (n - 1) as f32 * 0.5))
+}
+
+/// Positive bilinear weights avoid losing tiny coverage by cancellation
+/// at the right/bottom edge of a transparent texel.
+pub(crate) fn sample_q24<const STRAIGHT: bool>(
+    data: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    column: usize,
+    row: usize,
+    offset: [i64; 2],
+) -> [f32; 4] {
+    let coord = |p: usize, d: i64, n: usize| {
+        let j = p as i64 + (d >> 24);
+        if j < 0 {
+            return (0, 0, 0.);
+        }
+        if j as usize >= n - 1 {
+            return (n - 1, n - 1, 0.);
+        }
+        (
+            j as usize,
+            j as usize + 1,
+            (d & 0xffffff) as f32 / 16777216.,
+        )
+    };
+    let (x, x1, fx) = coord(column, offset[0], width);
+    let (y, y1, fy) = coord(row, offset[1], height);
+    let load = |i| {
+        let [r, g, b, a]: [f32; 4] = data[i];
+        if !STRAIGHT {
+            return [r, g, b, a];
+        }
+        let a = a.clamp(0., 1.);
+        [r * a, g * a, b * a, a]
+    };
+    let blend =
+        |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
+    let line = |r: usize| blend(load(r * width + x), load(r * width + x1), fx);
+    blend(line(y), line(y1), fy)
+}
+
 /// Bilinear sample whose integer coordinates clamp to the frame edges.
 ///
 /// The fractional weights are taken from the clamped coordinate, so a position

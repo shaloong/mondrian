@@ -11,13 +11,12 @@
 //! * a rectilinear sample at radius `r` corresponds to the angle
 //!   `theta = atan(r / f)`, and the lens (fisheye) position of that sample is
 //!   `f * theta`. Sampling the source at that radius therefore removes the
-//!   barrel distortion and `invert` puts it back with `f * tan(r / f)`;
-//! * a field of view of zero degrees is a plain identity;
-//! * the resize mode scales the sampling radius so the frame keeps (or drops)
-//!   its corners, and the best-pixels switch averages four sub samples.
+//!   barrel distortion. The inverse takes the tangent only on the
+//!   front-facing hemisphere and extends the edge in the same direction.
+//! * Zero field of view is an exact identity. Best pixels averages four
+//!   subpixel positions during correction only.
 
-use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+mod projection;
 
 /// Largest field of view the effect accepts, in degrees.
 pub const LENS_DISTORTION_MAX_FOV_DEGREES: f32 = 180.0;
@@ -178,6 +177,7 @@ pub struct LensDistortionGrade {
     invert: bool,
     direction: LensDistortionDirection,
     centre: [f32; 2],
+    reference_grid: Option<[u32; 2]>,
     best_pixels: bool,
     resize: LensDistortionResize,
 }
@@ -208,6 +208,7 @@ impl LensDistortionGrade {
             invert,
             direction,
             centre,
+            reference_grid: None,
             best_pixels,
             resize,
         })
@@ -233,7 +234,7 @@ impl LensDistortionGrade {
         self.centre
     }
 
-    /// Whether four sub samples are averaged per output pixel.
+    /// Persisted quality setting. See [Self::samples_per_axis] for effective sampling.
     pub fn uses_best_pixels(&self) -> bool {
         self.best_pixels
     }
@@ -248,114 +249,107 @@ impl LensDistortionGrade {
         self.field_of_view <= 1.0e-6
     }
 
-    /// Focal length in pixels for a frame size, or `None` when the field of view
-    /// is too small to define one.
-    pub fn focal_length(&self, width: usize, height: usize) -> Option<f64> {
-        if self.is_identity() {
-            return None;
-        }
-        let half_extent = self.direction.half_extent(width, height);
-        let half_angle = f64::from(self.field_of_view) * std::f64::consts::PI / 360.0;
-        let tangent = half_angle.tan();
-        if !tangent.is_finite() || tangent <= 1.0e-9 {
-            return None;
-        }
-        Some(half_extent / tangent)
-    }
-
-    /// Scale applied to the sampling radius so the corners behave as authored.
-    pub fn resize_scale(&self, width: usize, height: usize) -> f64 {
-        if matches!(self.resize, LensDistortionResize::None) {
-            return 1.0;
-        }
-        let Some(focal) = self.focal_length(width, height) else {
-            return 1.0;
-        };
-        let half_width = width as f64 * 0.5;
-        let half_height = height as f64 * 0.5;
-        let corner = (half_width * half_width + half_height * half_height).sqrt();
-        if corner <= 0.0 {
-            return 1.0;
-        }
-        let mapped = self.map_radius(corner, focal);
-        if mapped <= 1.0e-9 {
-            return 1.0;
-        }
-        let gain = corner / mapped;
-        match self.resize {
-            LensDistortionResize::None => 1.0,
-            LensDistortionResize::Expand => gain,
-            LensDistortionResize::Contract => mapped / corner,
-            LensDistortionResize::Auto => gain.max(1.0),
-        }
-    }
-
-    /// Maps an undistorted radius onto the lens radius, or back when inverting.
-    fn map_radius(&self, radius: f64, focal: f64) -> f64 {
-        if self.invert {
-            focal * (radius / focal).tan()
+    /// One sample per axis for the inverse, even when the persisted quality
+    /// toggle is on. Restoring correction restores the authored quality.
+    pub fn samples_per_axis(&self) -> u32 {
+        if self.best_pixels && !self.invert {
+            2
         } else {
-            focal * (radius / focal).atan()
+            1
         }
     }
 
-    /// Source coordinate a destination sample reads from.
+    pub(crate) fn with_reference_grid(
+        mut self,
+        grid: [u32; 2],
+    ) -> Result<Self, LensDistortionError> {
+        crate::resample::reference_midpoint(grid, LENS_DISTORTION_MAX_CENTRE_PIXELS)
+            .ok_or(LensDistortionError::Centre)?;
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    pub(crate) fn reference_grid(&self) -> Option<[u32; 2]> {
+        self.reference_grid
+    }
+
+    fn projected_centre(&self, width: usize, height: usize) -> [f64; 2] {
+        let mut c = self.centre.map(f64::from);
+        if let Some(grid) = self.reference_grid {
+            for i in 0..2 {
+                c[i] = (c[i] + 0.5) * [width, height][i] as f64 / f64::from(grid[i]) - 0.5;
+            }
+        }
+        c
+    }
+
+    /// Focal length at the actual raster. A rectilinear lens cannot reach
+    /// 180 degrees. Use the closest representable interior angle at that stop.
+    pub fn focal_length(&self, width: usize, height: usize) -> Option<f64> {
+        if self.is_identity() || width == 0 || height == 0 {
+            return None;
+        }
+        let fov = self.field_of_view.min(f32::from_bits(180f32.to_bits() - 1));
+        Some(
+            self.direction.half_extent(width, height)
+                / (f64::from(fov) * std::f64::consts::PI / 360.).tan(),
+        )
+    }
+
+    /// Forward scaling multiplies the projected radius. The inverse must
+    /// undo that scaling before taking the tangent.
+    pub fn resize_scale(&self, width: usize, height: usize) -> f64 {
+        self.focal_length(width, height).map_or(1., |f| self.scale(width, height, f))
+    }
+
+    fn scale(&self, width: usize, height: usize, f: f64) -> f64 {
+        let ratio = LensDistortionDirection::Diagonal.half_extent(width, height) / f;
+        let compression = ratio.atan() / ratio;
+        let forward = match self.resize {
+            LensDistortionResize::None => 1.,
+            LensDistortionResize::Expand => compression.recip(),
+            LensDistortionResize::Contract => compression,
+            LensDistortionResize::Auto => compression.recip().max(1.),
+        };
+        if self.invert {
+            forward.recip()
+        } else {
+            forward
+        }
+    }
+
+    /// Analytic source position, before clamping the two texture axes.
     pub fn sample_position(&self, column: f64, row: f64, width: usize, height: usize) -> [f64; 2] {
-        let centre_x = f64::from(self.centre[0]);
-        let centre_y = f64::from(self.centre[1]);
-        let delta_x = column - centre_x;
-        let delta_y = row - centre_y;
-        let radius = (delta_x * delta_x + delta_y * delta_y).sqrt();
         let Some(focal) = self.focal_length(width, height) else {
             return [column, row];
         };
-        if radius <= 1.0e-9 {
-            return [centre_x, centre_y];
+        let [cx, cy] = self.projected_centre(width, height);
+        let dx = column - cx;
+        let dy = row - cy;
+        let radius = dx.hypot(dy);
+        if radius == 0. {
+            return [cx, cy];
         }
-        let scale = self.resize_scale(width, height);
-        let mapped = self.map_radius(radius, focal) * scale;
-        let factor = mapped / radius;
-        [centre_x + delta_x * factor, centre_y + delta_y * factor]
-    }
-
-    /// Reads one destination sample from the source frame.
-    fn sample(
-        &self,
-        source: &[[f32; 4]],
-        width: usize,
-        height: usize,
-        column: f64,
-        row: f64,
-    ) -> [f32; 4] {
-        let [sample_x, sample_y] = self.sample_position(column, row, width, height);
-        sample_bilinear_clamped(source, width, height, sample_x, sample_y)
+        let scale = self.scale(width, height, focal);
+        let gain = if self.invert {
+            let angle = radius * scale / focal;
+            if angle >= std::f64::consts::FRAC_PI_2 {
+                projection::OUTSIDE_GAIN
+            } else {
+                scale * (angle.tan() / angle)
+            }
+        } else {
+            let ratio = radius / focal;
+            scale * (ratio.atan() / ratio)
+        };
+        [cx + dx * gain, cy + dy * gain]
     }
 
     /// Applies the distortion to a premultiplied frame.
     pub fn apply(&self, frame: &mut [[f32; 4]], width: usize, height: usize) {
-        if self.is_identity() || width == 0 || height == 0 {
-            return;
-        }
-        let source = frame.to_vec();
-        let taps = if self.best_pixels { 2 } else { 1 };
-        let step = 1.0 / taps as f64;
-        let weight = 1.0 / (taps * taps) as f32;
-        for row in 0..height {
-            for column in 0..width {
-                let mut accumulated = [0.0_f32; 4];
-                for sub_row in 0..taps {
-                    for sub_column in 0..taps {
-                        let sample_x = column as f64 + (sub_column as f64 + 0.5) * step - 0.5;
-                        let sample_y = row as f64 + (sub_row as f64 + 0.5) * step - 0.5;
-                        let sample = self.sample(&source, width, height, sample_x, sample_y);
-                        for channel in 0..4 {
-                            accumulated[channel] += sample[channel] * weight;
-                        }
-                    }
-                }
-                frame[row * width + column] = accumulated;
-            }
-        }
+        let _ = projection::render::<false, _>(frame, width, height, *self, &mut || {
+            Ok::<(), std::convert::Infallible>(())
+        });
     }
 
     /// Packed GPU controls: `params` and `extra`.
@@ -398,18 +392,7 @@ pub(crate) fn apply_lens_distortion_f32_controlled<E>(
     grade: LensDistortionGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    let Some(expected) = width.checked_mul(height) else {
-        return Ok(false);
-    };
-    if expected == 0 || width < 2 || height < 2 || pixels.len() != expected {
-        return Ok(false);
-    }
-    checkpoint()?;
-    premultiply_rgba_controlled(pixels, checkpoint)?;
-    grade.apply(pixels, width, height);
-    unpremultiply_rgba_controlled(pixels, checkpoint)?;
-    checkpoint()?;
-    Ok(true)
+    projection::render::<true, _>(pixels, width, height, grade, checkpoint)
 }
 
 #[cfg(test)]
@@ -695,6 +678,146 @@ mod tests {
         assert!(!lens_distortion_frame_f32(&mut pixels, 5, 3, grade));
         assert!(!lens_distortion_frame_f32(&mut pixels, 4, 4, grade));
         assert!(!lens_distortion_frame_f32(&mut pixels, 0, 0, grade));
+    }
+
+    #[test]
+    fn the_inverse_undoes_resize_before_projection_and_never_changes_sides() {
+        let centre = [959.5, 539.5];
+        for direction in LensDistortionDirection::ALL {
+            for resize in LensDistortionResize::ALL {
+                let make = |invert| {
+                    LensDistortionGrade::new(140., invert, direction, centre, true, resize).unwrap()
+                };
+                let fwd = make(false);
+                let rev = make(true);
+                assert_eq!((fwd.samples_per_axis(), rev.samples_per_axis()), (2, 1));
+                assert!(rev.uses_best_pixels());
+                for [x, y] in [[0., 0.], [959.5, 539.5], [960., 230.], [1919., 1079.]] {
+                    let [a, b] = fwd.sample_position(x, y, 1920, 1080);
+                    let [u, v] = rev.sample_position(a, b, 1920, 1080);
+                    assert!(
+                        (u - x).abs() < 1e-8 && (v - y).abs() < 1e-8,
+                        "{direction:?} {resize:?}: {u},{v}"
+                    );
+                }
+                let mut previous = 0.;
+                for dx in 0..=960 {
+                    let [x, y] = rev.sample_position(959.5 + f64::from(dx), 539.5, 1920, 1080);
+                    assert_eq!(y, 539.5);
+                    assert!(x.is_finite() && x >= previous);
+                    previous = x;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_actual_raster_tracks_the_analytic_ray_including_poles_and_offscreen_centres() {
+        let (w, h) = (159, 95);
+        let src: Vec<_> = (0..w * h)
+            .map(|i| [(i % w) as f32 / 158., (i / w) as f32 / 94., -2., 1.])
+            .collect();
+        for (i, centre) in [
+            [79., 47.],
+            [79.375, 46.625],
+            [-13.5, 60.75],
+            [1_000_000., -1_000_000.],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for fov in [0.0001, 70., 145., 180.] {
+                for invert in [false, true] {
+                    let grade = LensDistortionGrade::new(
+                        fov,
+                        invert,
+                        LensDistortionDirection::ALL[i % 3],
+                        centre,
+                        true,
+                        LensDistortionResize::ALL[i],
+                    )
+                    .unwrap();
+                    let mut pixels = src.clone();
+                    assert!(lens_distortion_frame_f32(&mut pixels, w, h, grade));
+                    let n = grade.samples_per_axis();
+                    for (index, p) in pixels.iter().enumerate() {
+                        let mut expected = [0.; 2];
+                        for j in 0..n {
+                            for k in 0..n {
+                                let pos = grade.sample_position(
+                                    (index % w) as f64 + (f64::from(k) + 0.5) / f64::from(n) - 0.5,
+                                    (index / w) as f64 + (f64::from(j) + 0.5) / f64::from(n) - 0.5,
+                                    w,
+                                    h,
+                                );
+                                for c in 0..2 {
+                                    expected[c] +=
+                                        (pos[c] / [158., 94.][c]).clamp(0., 1.) / f64::from(n * n);
+                                }
+                            }
+                        }
+                        for c in 0..2 {
+                            assert!(
+                                (expected[c] - f64::from(p[c])).abs() <= 1e-5,
+                                "{index} {grade:?}: {expected:?} {p:?}"
+                            );
+                        }
+                        assert_eq!(&p[2..], &[-2., 1.]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn identity_and_cancellation_preserve_hidden_rgb_and_single_axes_are_supported() {
+        let mut pixels = vec![[1.5, -2., 0.4, 0.]; 8192];
+        let src = pixels.clone();
+        assert!(lens_distortion_frame_f32(&mut pixels, 8192, 1, grade(0.)));
+        assert_eq!(pixels, src);
+        let mut calls = 0;
+        assert_eq!(
+            apply_lens_distortion_f32_controlled(&mut pixels, 128, 64, grade(90.), &mut || {
+                calls += 1;
+                if calls == 4 {
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            }),
+            Err("stop")
+        );
+        assert_eq!(pixels, src);
+        assert!(lens_distortion_frame_f32(&mut pixels, 1, 8192, grade(90.)));
+        assert!(pixels.iter().all(|p| *p == [0.; 4]));
+    }
+
+    #[test]
+    fn inverse_quality_is_inert_and_upload_layout_matches_the_exact_extent() {
+        let make = |best| {
+            LensDistortionGrade::new(
+                145.,
+                true,
+                LensDistortionDirection::Horizontal,
+                [18., 8.],
+                best,
+                LensDistortionResize::None,
+            )
+            .unwrap()
+        };
+        let mut a = gradient_frame(37, 17);
+        let mut b = a.clone();
+        assert!(lens_distortion_frame_f32(&mut a, 37, 17, make(true)));
+        assert!(lens_distortion_frame_f32(&mut b, 37, 17, make(false)));
+        assert_eq!(a, b);
+        for g in [make(true), make(false), grade(0.), grade(90.)] {
+            for (w, h) in [(1, 1), (37, 17), (4096, 2160)] {
+                let packet = g.gpu_words(w, h).unwrap();
+                assert_eq!(packet.len() as u64 * 4, g.gpu_upload_bytes(w, h));
+            }
+            assert!(g.gpu_words(0, 1).is_none());
+        }
+        assert!(make(true).gpu_words(u32::MAX, 1).is_none());
     }
 
     #[test]

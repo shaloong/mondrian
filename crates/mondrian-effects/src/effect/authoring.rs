@@ -270,16 +270,60 @@ pub(super) fn properties(kind: &EffectType) -> PropertyBag {
     properties
 }
 
-/// Seed authored values once, without changing literal schemas or rebinding
-/// previously saved coordinates when the sequence settings change.
+const FLIP_GRID: &str = "flip_reference_grid_v1";
+const LENS_GRID: &str = "lens_reference_grid_v1";
+
+/// Bind authored pixel centres once. Templates and legacy effects without
+/// a reference retain their literal coordinates, including (128,128).
 pub(super) fn initialize_instance(
     effect: &mut EffectNode,
     geometry: EffectProjectGeometry,
 ) -> Result<(), EffectDefinitionError> {
-    if effect.effect_type == EffectType::Flip {
-        transforms::initialize_flip(effect, geometry)?;
+    let (key, limit) = match effect.effect_type {
+        EffectType::Flip => (FLIP_GRID, crate::flip::FLIP_MAX_CENTRE_PIXELS),
+        EffectType::LensDistortion => (
+            LENS_GRID,
+            crate::lens_distortion::LENS_DISTORTION_MAX_CENTRE_PIXELS,
+        ),
+        _ => return Ok(()),
+    };
+    let grid = [geometry.width(), geometry.height()];
+    let invalid = |reason| EffectDefinitionError::InvalidProjectProperties {
+        effect_key: effect.effect_type.key(),
+        reason,
+    };
+    let midpoint = crate::resample::reference_midpoint(grid, limit)
+        .ok_or_else(|| invalid("invalid reference grid for view centre".to_owned()))?;
+    for (key, centre) in ["centre_x", "centre_y"].into_iter().zip(midpoint) {
+        effect
+            .properties
+            .set_static_value(
+                &effect.effect_type.property_path(key),
+                PropertyValue::Float(centre),
+            )
+            .map_err(|error| invalid(error.to_string()))?;
     }
+    effect.params[key] = serde_json::json!(grid);
     Ok(())
+}
+
+fn reference_grid(
+    effect: &EffectNode,
+    key: &str,
+) -> Result<Option<[u32; 2]>, EffectGraphBuildError> {
+    effect
+        .params
+        .get(key)
+        .map(|value| {
+            <[u32; 2] as serde::Deserialize>::deserialize(value).map_err(|error| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key().to_string(),
+                    effect_id: effect.id,
+                    reason: format!("invalid reference grid: {error}"),
+                }
+            })
+        })
+        .transpose()
 }
 
 pub(super) fn definition(kind: EffectType) -> EffectDefinition {

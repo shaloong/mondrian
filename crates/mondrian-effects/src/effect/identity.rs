@@ -893,9 +893,12 @@ impl EffectRenderOp {
                 }
             }
             EffectRenderOp::LensDistortion { grade } => {
-                let (params, extra) = grade.gpu_controls();
+                let (params, _) = grade.gpu_controls();
                 params.map(f32::to_bits).hash(state);
-                extra.map(f32::to_bits).hash(state);
+                grade.direction().as_u32().hash(state);
+                grade.resize().as_u32().hash(state);
+                grade.samples_per_axis().hash(state);
+                grade.reference_grid().hash(state);
             }
             EffectRenderOp::LensFlare { grade } => {
                 let (params, extra) = grade.gpu_controls();

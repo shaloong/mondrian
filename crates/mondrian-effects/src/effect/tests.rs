@@ -14245,6 +14245,72 @@ fn author_lens_distortion(parameter: &str, value: PropertyValue) -> EffectNode {
 }
 
 #[test]
+fn lens_distortion_project_centres_survive_serialization_and_lower_on_the_actual_grid() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::LensDistortion, geometry)
+            .unwrap();
+    let set = |node: &mut EffectNode, key: &str, value| {
+        node.apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: EffectType::LensDistortion.property_path(key),
+            value,
+        })
+        .unwrap();
+    };
+    set(&mut node, "fov", PropertyValue::Float(100.));
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let compiled = compile(saved);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::LensDistortion { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected one lens pass");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    assert_eq!(grade.sample_position(4., 2., 9, 5), [4., 2.]);
+    let op = EffectRenderOp::LensDistortion { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        grade.projection_bytes(4096, 2160)
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let old = compile(legacy);
+    assert_ne!(old.semantic_fingerprint(), compiled.semantic_fingerprint());
+    assert_ne!(
+        lens_distortion_op(old.graph()).unwrap().sample_position(4., 2., 9, 5),
+        [4., 2.]
+    );
+    set(&mut node, "invert", PropertyValue::Enum("on".into()));
+    let inverse = compile(node.clone());
+    set(&mut node, "best_pixels", PropertyValue::Enum("on".into()));
+    let restored = compile(node.clone());
+    assert_eq!(
+        inverse.semantic_fingerprint(),
+        restored.semantic_fingerprint()
+    );
+    assert!(lens_distortion_op(restored.graph()).unwrap().uses_best_pixels());
+    node.params["lens_reference_grid_v1"] = serde_json::json!([0, 1]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
 fn lens_distortion_defaults_compile_to_identity() {
     let effect = instantiate_effect_node(EffectType::LensDistortion)
         .expect("lens distortion node should be instantiable");

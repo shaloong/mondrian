@@ -1719,6 +1719,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         // `render_op_f32_scratch_frame_upper_bound`; no tile bytes are added.
         EffectRenderOp::ThreeWayColor { .. } => 0,
         EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
+        EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
@@ -1761,6 +1762,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::LensDistortion { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::WaveWarp { grade } = op {
         return usize::from(!grade.is_identity());
     }
@@ -1958,7 +1962,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The gate needs the median of the same window, and the window itself
         // reads the staged source, so the repair still needs one scratch frame.
         EffectRenderOp::DustScratches { .. } => 1,
-        EffectRenderOp::LensDistortion { .. } => 0,
+        EffectRenderOp::LensDistortion { .. } => 1,
         EffectRenderOp::Threshold { .. } => 0,
         EffectRenderOp::Tint { .. } => 0,
         EffectRenderOp::Vibrance { .. } => 0,
