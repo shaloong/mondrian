@@ -2,10 +2,10 @@
 //!
 //! The working-frame seam stays straight-alpha, and the kernel blurs premultiplied
 //! color so fully transparent pixels cannot bleed their color into visible ones.
-//! Each pass evaluates a normalized box filter from prefix sums, which keeps the
-//! per-pixel cost independent of the radius: the authored range reaches 30000
-//! pixels, and a sliding-window implementation would make the cost grow with the
-//! radius instead of with the image.
+//! Each line is split into overlapping windows with a shared interior.
+//! Positive partial sums preserve faint coverage even next to bright pixels.
+//! Out-of-frame runs are weighted by their lengths, so the authored radius
+//! of 30000 does not require padding or thousands of reads per output.
 //!
 //! A fractional radius weights the two samples just outside the integer window,
 //! matching the fractional box kernel used by the Gaussian blur, so a radius of
@@ -159,9 +159,11 @@ pub(crate) fn valid_box_blur_radius(radius: f32) -> Option<f32> {
 /// smaller than the real read extent.
 pub(crate) fn box_blur_input_halo(radius: f32, iterations: u32) -> Option<u32> {
     let radius = valid_box_blur_radius(radius)?;
-    let whole_radius = radius.floor() as u64;
-    let has_fractional_tail = radius.fract() > f32::EPSILON;
-    let per_pass = whole_radius + u64::from(has_fractional_tail);
+    let per_pass = if radius <= f32::EPSILON {
+        0
+    } else {
+        radius.ceil() as u64
+    };
     let total = per_pass.checked_mul(u64::from(iterations.max(1)))?;
     if total > MAX_BOX_BLUR_INPUT_HALO_PIXELS {
         return None;
@@ -238,7 +240,7 @@ pub(crate) fn apply_box_blur_f32_controlled<E>(
         _ => return Ok(false),
     };
     let kernel = BoxKernel::new(radius);
-    if kernel.is_identity() {
+    if kernel.is_identity() || pixel_count == 0 {
         return Ok(true);
     }
     let iterations = iterations.max(1);
@@ -247,55 +249,18 @@ pub(crate) fn apply_box_blur_f32_controlled<E>(
     let mut scratch = vec![[0.0_f32; 4]; pixel_count];
     let mut working_is_source = true;
     for _ in 0..iterations {
-        if direction.blurs_horizontal() {
+        for axis in direction.axes() {
+            let pass = AxisPass {
+                axis,
+                width,
+                height,
+                kernel,
+                repeat: repeat_edge_pixels,
+            };
             if working_is_source {
-                blur_axis_controlled(
-                    &working[..pixel_count],
-                    &mut scratch,
-                    Axis::Horizontal,
-                    width,
-                    height,
-                    kernel,
-                    repeat_edge_pixels,
-                    checkpoint,
-                )?;
+                pass.apply(&working[..pixel_count], &mut scratch, checkpoint)?;
             } else {
-                blur_axis_controlled(
-                    &scratch,
-                    &mut working[..pixel_count],
-                    Axis::Horizontal,
-                    width,
-                    height,
-                    kernel,
-                    repeat_edge_pixels,
-                    checkpoint,
-                )?;
-            }
-            working_is_source = !working_is_source;
-        }
-        if direction.blurs_vertical() {
-            if working_is_source {
-                blur_axis_controlled(
-                    &working[..pixel_count],
-                    &mut scratch,
-                    Axis::Vertical,
-                    width,
-                    height,
-                    kernel,
-                    repeat_edge_pixels,
-                    checkpoint,
-                )?;
-            } else {
-                blur_axis_controlled(
-                    &scratch,
-                    &mut working[..pixel_count],
-                    Axis::Vertical,
-                    width,
-                    height,
-                    kernel,
-                    repeat_edge_pixels,
-                    checkpoint,
-                )?;
+                pass.apply(&scratch, &mut working[..pixel_count], checkpoint)?;
             }
             working_is_source = !working_is_source;
         }
@@ -337,162 +302,236 @@ enum Axis {
     Vertical,
 }
 
-/// One separable pass over one axis.
-///
-/// Both axes share the sample math through `origin` and `stride`: a row pass
-/// walks with stride 1 from `y * width`, a column pass walks with stride `width`
-/// from `x`. Prefix sums and neighbours are then addressed exactly like the
-/// same filter on a one-dimensional sequence.
-fn blur_axis_controlled<E>(
-    source: &[[f32; 4]],
-    destination: &mut [[f32; 4]],
+/// One output span fits in a kernel footprint. All its windows share an
+/// interior and differ only by a suffix on the left and a prefix on the
+/// right. Use positive sums throughout: subtracting adjacent large prefixes
+/// can erase the only contributing sample on a low-coverage edge.
+struct BoxStrip<'a> {
+    input: &'a [[f32; 4]],
+    extent: usize,
+    stride: usize,
+    kernel: BoxKernel,
+    repeat: bool,
+}
+
+impl BoxStrip<'_> {
+    fn filter<const N: usize>(
+        &self,
+        first: usize,
+        count: usize,
+        output: &mut [[f32; 4]],
+        suffix: &mut [[f64; 4]],
+    ) {
+        let radius = self.kernel.whole_radius as usize;
+        let fraction = f64::from(self.kernel.fraction);
+        let denom = self.kernel.normalization();
+        let last = self.extent - 1;
+        let stride = self.stride;
+        let sample = |index: usize| &self.input[index * stride..][..N];
+        let at = |p: isize| {
+            if self.repeat {
+                Some(sample(p.clamp(0, last as isize) as usize))
+            } else if (0..self.extent as isize).contains(&p) {
+                Some(sample(p as usize))
+            } else {
+                None
+            }
+        };
+        let accumulate = |sum: &mut [[f64; 4]; N], row: &[[f32; 4]], weight: f64| {
+            for (s, p) in sum.iter_mut().zip(row) {
+                for c in 0..4 {
+                    s[c] += weight * f64::from(p[c]);
+                }
+            }
+        };
+        let left = |p: usize| p as isize - radius as isize;
+        let right = |p: usize| (p + radius) as isize;
+
+        let (suffix, _) = suffix.as_chunks_mut::<N>();
+        // For output [start,end] the common part is [end-r, start+r].
+        let mut start = first;
+        while start < first + count {
+            let end = (start + 2 * radius).min(first + count - 1);
+            let mut sum = [[0.; 4]; N];
+            for p in (start..=end).rev() {
+                if p != end
+                    && let Some(row) = at(left(p))
+                {
+                    accumulate(&mut sum, row, 1.);
+                }
+                let mut partial = sum;
+                if fraction > 0.
+                    && let Some(row) = at(left(p) - 1)
+                {
+                    accumulate(&mut partial, row, fraction);
+                }
+                suffix[p - start] = partial;
+            }
+            sum.fill([0.; 4]);
+            if self.repeat {
+                if left(end) < 0 {
+                    accumulate(&mut sum, sample(0), -left(end) as f64);
+                }
+                if start + radius > last {
+                    accumulate(&mut sum, sample(last), (start + radius - last) as f64);
+                }
+            }
+            for p in end.saturating_sub(radius)..=(start + radius).min(last) {
+                accumulate(&mut sum, sample(p), 1.);
+            }
+            for p in start..=end {
+                if p != start
+                    && let Some(row) = at(right(p))
+                {
+                    accumulate(&mut sum, row, 1.);
+                }
+                let mut partial = sum;
+                if fraction > 0.
+                    && let Some(row) = at(right(p) + 1)
+                {
+                    accumulate(&mut partial, row, fraction);
+                }
+                for ((dest, s), t) in output[(p - first) * stride..][..N]
+                    .iter_mut()
+                    .zip(partial)
+                    .zip(&suffix[p - start])
+                {
+                    for c in 0..4 {
+                        dest[c] = ((t[c] + s[c]) / denom) as f32;
+                    }
+                }
+            }
+            start = end + 1;
+        }
+    }
+}
+
+const COLUMN_LANES: usize = 16;
+const MAX_BANDS_IN_FLIGHT: usize = 16;
+
+#[derive(Clone, Copy)]
+struct AxisPass {
     axis: Axis,
     width: usize,
     height: usize,
     kernel: BoxKernel,
-    repeat_edge_pixels: bool,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
-    // Rows are independent, so a horizontal pass fills row bands in parallel; a
-    // vertical pass walks one column at a time and stays on this thread because
-    // the columns interleave in memory and cannot be split without aliasing.
-    match axis {
-        Axis::Horizontal => {
-            let extent = width;
-            crate::parallel::for_each_row_band(destination, width, 0..height, |first_row, band| {
-                let mut prefix = vec![[0.0_f64; 4]; extent + 1];
-                for (offset, row) in band.chunks_mut(width).enumerate() {
-                    let origin = (first_row + offset) * width;
-                    fill_prefix(source, &mut prefix, origin, 1, extent);
-                    for (index, pixel) in row.iter_mut().enumerate() {
-                        *pixel = sample_box(
-                            source,
-                            prefix.as_slice(),
-                            origin,
-                            1,
-                            extent,
-                            index,
-                            kernel,
-                            repeat_edge_pixels,
-                        );
+    repeat: bool,
+}
+
+impl AxisPass {
+    // Fix the grouping independently of the machine's core count, including
+    // the sum order on partial bands. Limit repeated scans of a tall window.
+    fn rows(self) -> usize {
+        match self.axis {
+            Axis::Horizontal => self.height.min(32),
+            Axis::Vertical => self.height.div_ceil(MAX_BANDS_IN_FLIGHT).max(8).min(self.height),
+        }
+    }
+
+    fn suffix_len(self) -> usize {
+        let taps = 2 * self.kernel.whole_radius as usize + 1;
+        match self.axis {
+            Axis::Horizontal => self.width.min(taps),
+            Axis::Vertical => {
+                self.rows().min(taps)
+                    * if self.width >= COLUMN_LANES {
+                        COLUMN_LANES
+                    } else {
+                        1
                     }
-                }
-            });
+            }
         }
-        Axis::Vertical => {
-            let extent = height;
-            let mut prefix = vec![[0.0_f64; 4]; extent + 1];
-            for column in 0..width {
-                checkpoint()?;
-                let origin = column;
-                fill_prefix(source, &mut prefix, origin, width, extent);
-                for index in 0..extent {
-                    destination[origin + index * width] = sample_box(
-                        source,
-                        prefix.as_slice(),
-                        origin,
-                        width,
-                        extent,
-                        index,
+    }
+
+    fn render(self, source: &[[f32; 4]], first: usize, band: &mut [[f32; 4]]) {
+        if band.is_empty() {
+            return;
+        }
+        let Self { width, height, kernel, repeat, axis } = self;
+        let mut suffix = vec![[0.; 4]; self.suffix_len()];
+        match axis {
+            Axis::Horizontal => {
+                for (y, row) in band.chunks_exact_mut(width).enumerate() {
+                    BoxStrip {
+                        input: &source[(first + y) * width..],
+                        stride: 1,
+                        extent: width,
                         kernel,
-                        repeat_edge_pixels,
-                    );
+                        repeat,
+                    }
+                    .filter::<1>(0, width, row, &mut suffix);
+                }
+            }
+            Axis::Vertical => {
+                let count = band.len() / width;
+                let strip = |x: usize| BoxStrip {
+                    input: &source[x..],
+                    stride: width,
+                    extent: height,
+                    kernel,
+                    repeat,
+                };
+                let full = width / COLUMN_LANES * COLUMN_LANES;
+                for x in (0..full).step_by(COLUMN_LANES) {
+                    strip(x).filter::<COLUMN_LANES>(first, count, &mut band[x..], &mut suffix);
+                }
+                for x in full..width {
+                    strip(x).filter::<1>(first, count, &mut band[x..], &mut suffix);
                 }
             }
         }
     }
-    checkpoint()
-}
 
-/// Fills `prefix` with the running f64 sum of one row or column.
-fn fill_prefix(
-    source: &[[f32; 4]],
-    prefix: &mut [[f64; 4]],
-    origin: usize,
-    stride: usize,
-    extent: usize,
-) {
-    prefix[0] = [0.0; 4];
-    for index in 0..extent {
-        let pixel = source[origin + index * stride];
-        let previous = prefix[index];
-        prefix[index + 1] = [
-            previous[0] + f64::from(pixel[0]),
-            previous[1] + f64::from(pixel[1]),
-            previous[2] + f64::from(pixel[2]),
-            previous[3] + f64::from(pixel[3]),
-        ];
+    fn apply<E>(
+        self,
+        source: &[[f32; 4]],
+        destination: &mut [[f32; 4]],
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        crate::parallel::render_strides_controlled(
+            destination,
+            self.rows() * self.width,
+            crate::parallel::worker_count(self.height).min(MAX_BANDS_IN_FLIGHT),
+            |offset, band| {
+                self.render(source, offset / self.width, band);
+                Ok::<(), std::convert::Infallible>(())
+            },
+            |never| match never {},
+            checkpoint,
+        )
     }
 }
 
-/// One normalized box sample.
-///
-/// Samples inside the integer window come from the prefix sums. Samples the
-/// window reaches beyond the extent either replicate the boundary pixel or count
-/// as transparent, depending on `repeat_edge_pixels`; either way they stay in the
-/// normalization, which is what makes a non-repeating edge fade instead of
-/// brightening.
-fn sample_box(
-    source: &[[f32; 4]],
-    prefix: &[[f64; 4]],
-    origin: usize,
-    stride: usize,
-    extent: usize,
-    position: usize,
-    kernel: BoxKernel,
-    repeat_edge_pixels: bool,
-) -> [f32; 4] {
-    let last = extent as i64 - 1;
-    let low = position as i64 - i64::from(kernel.whole_radius);
-    let high = position as i64 + i64::from(kernel.whole_radius);
-    let low_inside = low.clamp(0, last) as usize;
-    let high_inside = high.clamp(0, last) as usize;
-    let mut sum = [0.0_f64; 4];
-    for channel in 0..4 {
-        sum[channel] = prefix[high_inside + 1][channel] - prefix[low_inside][channel];
+impl BoxBlurDirection {
+    fn axes(self) -> impl Iterator<Item = Axis> {
+        [
+            self.blurs_horizontal().then_some(Axis::Horizontal),
+            self.blurs_vertical().then_some(Axis::Vertical),
+        ]
+        .into_iter()
+        .flatten()
     }
-    if repeat_edge_pixels {
-        let left_repeat = (low_inside as i64 - low) as f64;
-        let right_repeat = (high - high_inside as i64) as f64;
-        if left_repeat > 0.0 {
-            let pixel = source[origin];
-            for channel in 0..4 {
-                sum[channel] += left_repeat * f64::from(pixel[channel]);
-            }
+
+    pub(crate) fn suffix_bytes(self, radius: f32, width: u32, height: u32) -> usize {
+        if width == 0 || height == 0 || radius <= f32::EPSILON {
+            return 0;
         }
-        if right_repeat > 0.0 {
-            let pixel = source[origin + (extent - 1) * stride];
-            for channel in 0..4 {
-                sum[channel] += right_repeat * f64::from(pixel[channel]);
-            }
-        }
+        let kernel = BoxKernel::new(radius);
+        self.axes()
+            .map(|axis| {
+                let pass = AxisPass {
+                    axis,
+                    width: width as usize,
+                    height: height as usize,
+                    kernel,
+                    repeat: false,
+                };
+                let bands = (pass.height / pass.rows()).min(MAX_BANDS_IN_FLIGHT);
+                bands * pass.suffix_len() * std::mem::size_of::<[f64; 4]>()
+            })
+            .max()
+            .unwrap_or_default()
     }
-    if kernel.fraction > f32::EPSILON {
-        let weight = f64::from(kernel.fraction);
-        let fractional_low = low - 1;
-        let fractional_high = high + 1;
-        if repeat_edge_pixels || fractional_low >= 0 {
-            let index = fractional_low.clamp(0, last) as usize;
-            let pixel = source[origin + index * stride];
-            for channel in 0..4 {
-                sum[channel] += weight * f64::from(pixel[channel]);
-            }
-        }
-        if repeat_edge_pixels || fractional_high <= last {
-            let index = fractional_high.clamp(0, last) as usize;
-            let pixel = source[origin + index * stride];
-            for channel in 0..4 {
-                sum[channel] += weight * f64::from(pixel[channel]);
-            }
-        }
-    }
-    let normalization = kernel.normalization();
-    [
-        (sum[0] / normalization) as f32,
-        (sum[1] / normalization) as f32,
-        (sum[2] / normalization) as f32,
-        (sum[3] / normalization) as f32,
-    ]
 }
 
 /// A constant-color shadow only needs the coverage component. Each pass
@@ -528,7 +567,7 @@ pub(crate) fn blur_coverage<E>(
                 let left = x.saturating_sub(whole);
                 let right = (x + whole).min(columns - 1);
                 let mut sum = prefix[right] - if left == 0 { 0. } else { prefix[left - 1] };
-                if kernel.fraction > f32::EPSILON {
+                if kernel.fraction > 0.0 {
                     if left > 0 {
                         sum += weight * f64::from(line[left - 1]);
                     }
@@ -551,6 +590,114 @@ pub(crate) fn blur_coverage<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_blur_positive_windows_keep_the_only_faint_contributor() {
+        let mut row = [[0.; 4]; 8];
+        row[0] = [1.; 4];
+        row[5] = [2., -0.5, 1., 1e-25];
+        assert!(box_blur_frame_f32(
+            &mut row,
+            8,
+            1,
+            1.,
+            1,
+            BoxBlurDirection::Horizontal,
+            false
+        ));
+        assert_eq!(row[3], [0.; 4]);
+        assert_eq!(row[4], [2., -0.5, 1., 1e-25f32 / 3.]);
+        assert_eq!(row[6], row[4]);
+    }
+
+    #[test]
+    fn box_blur_bands_match_direct_convolution_across_blocks_and_edges() {
+        let (width, height) = (35, 73);
+        let input: Vec<_> = (0..width * height)
+            .map(|i| {
+                let v = (i * 17 % 113) as f32 / 112.;
+                [3. * v - 1., 0.25 - v, 2., (i % 7) as f32 / 6.]
+            })
+            .collect();
+        for radius in [0.0001f32, 0.5, 1., 5.25, 42.75] {
+            for repeat in [false, true] {
+                let mut actual = input.clone();
+                assert!(box_blur_frame_f32(
+                    &mut actual,
+                    width,
+                    height,
+                    radius,
+                    2,
+                    BoxBlurDirection::HorizontalAndVertical,
+                    repeat
+                ));
+                let mut expected = input.clone();
+                for pixel in &mut expected {
+                    let alpha = pixel[3];
+                    for v in &mut pixel[..3] {
+                        *v *= alpha;
+                    }
+                }
+                for stride in [1, width, 1, width] {
+                    let previous = expected.clone();
+                    let length = if stride == 1 { width } else { height };
+                    for (i, out) in expected.iter_mut().enumerate() {
+                        let position = i / stride % length;
+                        let mut sum = [0f64; 4];
+                        let edge = radius.ceil() as isize;
+                        for offset in -edge..=edge {
+                            let p = position as isize + offset;
+                            let index = p.clamp(0, length as isize - 1);
+                            if !repeat && index != p {
+                                continue;
+                            }
+                            let v = previous[i - position * stride + index as usize * stride];
+                            let weight =
+                                (1. + f64::from(radius) - offset.unsigned_abs() as f64).min(1.);
+                            for c in 0..4 {
+                                sum[c] += weight * f64::from(v[c]);
+                            }
+                        }
+                        *out = sum.map(|s| (s / (1. + 2. * f64::from(radius))) as f32);
+                    }
+                }
+                for (p, q) in expected.into_iter().zip(actual) {
+                    let straight = crate::coverage::straight_rgba_from_premultiplied(p);
+                    for c in 0..4 {
+                        assert!(
+                            (straight[c] - q[c]).abs() < 2e-6,
+                            "{radius} {repeat} {straight:?} {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_blur_cancellation_is_observed_between_bands() {
+        let mut pixels = vec![[1.; 4]; 128 * 128];
+        let mut checks = 0;
+        let result = apply_box_blur_f32_controlled(
+            &mut pixels,
+            128,
+            128,
+            37.5,
+            50,
+            BoxBlurDirection::HorizontalAndVertical,
+            true,
+            &mut || {
+                checks += 1;
+                if checks == 7 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err("cancelled"));
+        assert_eq!(checks, 7);
+    }
 
     #[test]
     fn scalar_coverage_matches_the_rgba_filter_on_both_axes() {

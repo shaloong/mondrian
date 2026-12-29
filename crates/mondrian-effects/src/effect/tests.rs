@@ -2422,6 +2422,53 @@ fn box_blur_defaults_compile_to_identity() {
 }
 
 #[test]
+fn box_blur_authored_extremes_keep_gpu_eligibility_and_budget_both_axes() {
+    for (radius, iterations, halo) in [(0.0001f32, 1, 1), (3.25, 3, 12), (30000., 50, u32::MAX)] {
+        let mut effect = instantiate_effect_node(EffectType::BoxBlur).unwrap();
+        for (parameter, value) in [
+            ("radius", PropertyValue::Float(radius)),
+            ("iterations", PropertyValue::Int(iterations)),
+        ] {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::BoxBlur.property_path(parameter),
+                    value,
+                })
+                .unwrap();
+        }
+        let compiled =
+            compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+        let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+            panic!("expected a box pass")
+        };
+        assert!(
+            matches!(pass,crate::EffectGpuSpatialPass::BoxBlur{radius:r,iterations:n,..} if *r==radius && i64::from(*n)==iterations)
+        );
+        assert_eq!(
+            compiled.node_execution_modes(*node_id),
+            Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+        );
+        assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
+        if halo == u32::MAX {
+            assert_eq!(
+                compiled.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::FullFrame
+            );
+        }
+        let op = EffectRenderOp::BoxBlur {
+            radius,
+            iterations: iterations as u32,
+            direction: crate::BoxBlurDirection::HorizontalAndVertical,
+            repeat_edge_pixels: true,
+        };
+        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+        let scratch = crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160);
+        assert!((1..=4096 * 16 * 32).contains(&scratch));
+    }
+}
+
+#[test]
 fn box_blur_authored_state_reaches_the_operation() {
     let mut effect =
         instantiate_effect_node(EffectType::BoxBlur).expect("registered Box Blur definition");

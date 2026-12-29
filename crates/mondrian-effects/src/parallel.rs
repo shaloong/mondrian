@@ -70,27 +70,41 @@ pub(crate) fn render_controlled<const STRIDE: usize, T: Send, F: Send, E>(
     output: &mut [T],
     render: impl Fn(usize, &mut [T]) -> Result<(), F> + Sync,
     error: impl Fn(F) -> E,
+    checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let workers = worker_count(output.len() / STRIDE);
+    render_strides_controlled(output, STRIDE, workers, render, error, checkpoint)
+}
+
+/// Dynamic counterpart for kernels that have to keep whole raster rows
+/// together. The caller can bound concurrency to match its scratch budget.
+pub(crate) fn render_strides_controlled<T: Send, F: Send, E>(
+    output: &mut [T],
+    stride: usize,
+    workers: usize,
+    render: impl Fn(usize, &mut [T]) -> Result<(), F> + Sync,
+    error: impl Fn(F) -> E,
     mut checkpoint: impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     let total = output.len();
     let render = &render;
-    let chunks = total / STRIDE;
-    let (full, tail) = output.split_at_mut(chunks * STRIDE);
-    let workers = worker_count(chunks);
+    let chunks = total / stride;
+    let (full, tail) = output.split_at_mut(chunks * stride);
+    let workers = workers.min(chunks).max(1);
     if workers == 1 {
-        for (i, block) in full.chunks_exact_mut(STRIDE).enumerate() {
-            render(i * STRIDE, block).map_err(&error)?;
+        for (i, block) in full.chunks_exact_mut(stride).enumerate() {
+            render(i * stride, block).map_err(&error)?;
             checkpoint()?;
         }
     } else {
         std::thread::scope(|scope| -> Result<(), E> {
             let (tx, rx) = std::sync::mpsc::sync_channel(workers);
-            let span = chunks.div_ceil(workers) * STRIDE;
+            let span = chunks.div_ceil(workers) * stride;
             for (i, band) in full.chunks_mut(span).enumerate() {
                 let tx = tx.clone();
                 scope.spawn(move || {
-                    for (j, block) in band.chunks_exact_mut(STRIDE).enumerate() {
-                        let result = render(i * span + j * STRIDE, block);
+                    for (j, block) in band.chunks_exact_mut(stride).enumerate() {
+                        let result = render(i * span + j * stride, block);
                         let failed = result.is_err();
                         if tx.send(result).is_err() || failed {
                             break;
@@ -106,7 +120,7 @@ pub(crate) fn render_controlled<const STRIDE: usize, T: Send, F: Send, E>(
             Ok(())
         })?;
     }
-    render(chunks * STRIDE, tail).map_err(error)?;
+    render(chunks * stride, tail).map_err(error)?;
     Ok(())
 }
 

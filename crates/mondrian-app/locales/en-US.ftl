@@ -2529,9 +2529,9 @@ parameter-builtin-box-blur-direction-vertical = Vertical
 parameter-builtin-gaussian-blur-direction-horizontal-and-vertical = Horizontal and Vertical
 parameter-builtin-gaussian-blur-direction-horizontal = Horizontal
 parameter-builtin-gaussian-blur-direction-vertical = Vertical
-parameter-mondrian-effect-builtin-box-blur-iterations-label = Iterations
-parameter-mondrian-effect-builtin-box-blur-radius-label = Blur Radius
-parameter-mondrian-effect-builtin-box-blur-repeat-edge-pixels-label = Repeat Edge Pixels
+parameter-mondrian-effect-builtin-box-blur-iterations-label = Blur Iterations
+parameter-mondrian-effect-builtin-box-blur-radius-label = Radius per Iteration
+parameter-mondrian-effect-builtin-box-blur-repeat-edge-pixels-label = Extend Edge Pixels
 
 ## Twirl 旋转扭曲
 effect-twirl = Twirl

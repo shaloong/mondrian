@@ -209,7 +209,7 @@ pub(super) static BOX_BLUR: Builtin = Builtin {
         let repeat_edge_pixels_id = builtin_parameter_id(effect_type, "repeat_edge_pixels");
         Arc::new(move |effect, context, graph| {
             let radius = effect.evaluate_f32_parameter(&radius_id, context.time, 0.0);
-            if radius.abs() <= 1.0e-4 {
+            if (0.0..=f32::EPSILON).contains(&radius) {
                 return Ok(());
             }
             let Some(radius) = crate::box_blur::valid_box_blur_radius(radius) else {

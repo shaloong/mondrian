@@ -2457,8 +2457,8 @@ parameter-builtin-box-blur-direction-vertical = 垂直
 parameter-builtin-gaussian-blur-direction-horizontal-and-vertical = 水平和垂直
 parameter-builtin-gaussian-blur-direction-horizontal = 水平
 parameter-builtin-gaussian-blur-direction-vertical = 垂直
-parameter-mondrian-effect-builtin-box-blur-iterations-label = 迭代
-parameter-mondrian-effect-builtin-box-blur-radius-label = 模糊半径
+parameter-mondrian-effect-builtin-box-blur-iterations-label = 模糊迭代次数
+parameter-mondrian-effect-builtin-box-blur-radius-label = 每次迭代半径
 parameter-mondrian-effect-builtin-box-blur-repeat-edge-pixels-label = 重复边缘像素
 
 ## Twirl 旋转扭曲

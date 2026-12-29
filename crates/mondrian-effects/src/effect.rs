@@ -7131,7 +7131,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::BoxBlur => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // The authored radius can exceed any bounded expansion, so the
             // definition-level envelope is a full-frame input. The graph
             // planner still narrows it per instance from the authored radius.
