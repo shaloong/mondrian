@@ -54,6 +54,10 @@ pub enum EffectGpuPointOp {
     GamutCompression {
         grade: crate::GamutCompressionGrade,
     },
+    /// Per-pixel tone and gamut mapping in the working color space.
+    GamutMapping {
+        grade: crate::GamutMappingGrade,
+    },
     /// Scene-linear highlight chroma reconstruction.
     HighlightRecovery {
         grade: crate::HighlightRecoveryGrade,
@@ -978,6 +982,9 @@ pub(crate) fn lower_point_op(
         EffectRenderOp::GamutCompression { grade } => {
             Ok(EffectGpuPointOp::GamutCompression { grade: *grade })
         }
+        EffectRenderOp::GamutMapping { grade } => {
+            Ok(EffectGpuPointOp::GamutMapping { grade: *grade })
+        }
         EffectRenderOp::HighlightRecovery { grade } => {
             Ok(EffectGpuPointOp::HighlightRecovery { grade: *grade })
         }
@@ -1174,9 +1181,6 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // `EffectGpuPointOp::ColorCompressor` variant and no spatial pass.
         // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
-        // CMT-07 Gamut Mapping is CPU-only: there is no
-        // `EffectGpuPointOp::GamutMapping` variant and no spatial pass.
-        // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
         // COL-01 Lumetri Color is CPU-only: there is no
         // `EffectGpuPointOp::LumetriColor` variant and no spatial pass.

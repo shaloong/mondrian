@@ -6579,7 +6579,7 @@ fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_bot
         ("clip", "裁切", "Clip"),
         ("simple", "简单", "Simple"),
         ("luminance_mapping", "亮度映射", "Luminance Mapping"),
-        ("davinci", "DaVinci", "DaVinci"),
+        ("davinci", "自适应色度", "Adaptive Chroma"),
         (
             "saturation_preserving",
             "保留饱和度",

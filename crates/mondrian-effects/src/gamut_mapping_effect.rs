@@ -37,15 +37,11 @@
 //! The target gamut is the working RGB cube only: there are no source/output
 //! gamut menus in these fourteen rows and no RCM context. CMT-08 remains the
 //! explicit cross-gamut limiter. There is no PQ/HLG/Log/camera gamma menu,
-//! no LUT, histogram, temporal read, frame analysis, GPU lowering or spatial
-//! pass. Alpha is straight and never written; any non-finite RGB sample is
-//! returned bit-identically unchanged; alpha coverage gates only the frame
-//! helper, exactly like the other CPU point grades.
-//!
-//! The grade is CPU Float32 only, deterministic, stateless, `CURRENT_FRAME`
-//! and PixelLocal: one scalar RGB pipeline per pixel, fixed cost estimate `4`,
-//! zero frame-owned scratch. No GPU point kind, WGSL or renderer edit is
-//! added; GPU lowering reaches the typed `UnsupportedOperation` refusal.
+//! no LUT, histogram, temporal read, frame analysis or spatial pass.
+//! The CPU and fused GPU paths preserve straight alpha and skip non-finite
+//! RGB. Both use the same resolved transfer, luma weights and OOTF direction.
+//! The grade is deterministic, stateless, current-frame and pixel-local,
+//! with a fixed cost estimate of four and no frame-owned scratch.
 
 use std::hash::{Hash, Hasher};
 
@@ -266,7 +262,7 @@ impl GamutMappingToneMapping {
             Self::Clip => "Clip",
             Self::Simple => "Simple",
             Self::LuminanceMapping => "Luminance Mapping",
-            Self::Davinci => "DaVinci",
+            Self::Davinci => "Adaptive Chroma",
             Self::SaturationPreserving => "Saturation Preserving",
         }
     }
@@ -737,6 +733,46 @@ impl GamutMappingGrade {
             && self.effective_ootf == GamutMappingOotf::None
     }
 
+    /// Fused point controls in shader order. Resolve adaptation, timeline
+    /// transfer and mutually cancelling OOTF flags once per grade.
+    #[must_use]
+    pub fn gpu_controls(&self) -> [[f32; 4]; 5] {
+        let p = &self.parameters;
+        let [r, g, b] = self.luminance_coefficients;
+        let direction = match self.effective_ootf {
+            GamutMappingOotf::None => 0.0,
+            GamutMappingOotf::Forward => 1.0,
+            GamutMappingOotf::Inverse => -1.0,
+        };
+        [
+            [
+                f32::from(self.resolved_gamma.as_u8()),
+                f32::from(p.tone_mapping_method.as_u8()),
+                f32::from(p.gamut_mapping_method.as_u8()),
+                f32::from(p.dynamic_range.as_u8()),
+            ],
+            [r, g, b, direction],
+            [
+                p.max_input_luminance,
+                p.max_output_luminance,
+                p.max_input_luminance / p.max_output_luminance,
+                tone_knee(p.average_input_luminance),
+            ],
+            [
+                p.saturation_rolloff_start,
+                p.saturation_rolloff_limit,
+                p.saturation_knee,
+                p.saturation_max,
+            ],
+            [
+                SHADOW_DESATURATION_END,
+                HIGHLIGHT_RAMP_MIN,
+                OOTF_EXPONENT,
+                0.0,
+            ],
+        ]
+    }
+
     /// Fixed estimate of the incremental per-pixel scalar work.
     #[must_use]
     pub const fn estimated_cost(&self) -> u32 {
@@ -1152,6 +1188,60 @@ mod tests {
         grade_in(parameters, WS)
     }
 
+    #[test]
+    fn point_controls_resolve_working_luma_timeline_gamma_and_ootf() {
+        let space = WorkingColorSpace::LinearP3D65;
+        let [r, g, b] = space.luminance_coefficients();
+        for (advanced, forward, inverse, direction) in [
+            (0.49, 1.0, 0.0, 0.0),
+            (0.5, 0.5, 0.0, 1.0),
+            (1.0, 0.0, 0.5, -1.0),
+            (1.0, 1.0, 1.0, 0.0),
+        ] {
+            let p = GamutMappingParameters {
+                advanced,
+                apply_forward_ootf: forward,
+                apply_inverse_ootf: inverse,
+                max_input_luminance: 800.0,
+                max_output_luminance: 200.0,
+                ..params()
+            };
+            let cells = grade_in(p, space).gpu_controls();
+            assert_eq!(
+                cells[0],
+                [
+                    f32::from(ColorSpaceTransformGamma::Linear.as_u8()),
+                    4.0,
+                    0.0,
+                    0.0
+                ]
+            );
+            assert_eq!(cells[1], [r, g, b, direction]);
+            assert_eq!(
+                cells[2],
+                [800.0, 200.0, 4.0, tone_knee(p.average_input_luminance)]
+            );
+            assert_eq!(
+                cells[3],
+                [
+                    p.saturation_rolloff_start,
+                    p.saturation_rolloff_limit,
+                    p.saturation_knee,
+                    p.saturation_max
+                ]
+            );
+            assert_eq!(
+                cells[4],
+                [
+                    SHADOW_DESATURATION_END,
+                    HIGHLIGHT_RAMP_MIN,
+                    OOTF_EXPONENT,
+                    0.0
+                ]
+            );
+        }
+    }
+
     fn grade_error(control: impl FnOnce(&mut GamutMappingParameters)) -> GamutMappingEffectError {
         let mut parameters = params();
         control(&mut parameters);
@@ -1394,7 +1484,7 @@ mod tests {
                 "Clip",
                 "Simple",
                 "Luminance Mapping",
-                "DaVinci",
+                "Adaptive Chroma",
                 "Saturation Preserving"
             ]
         );

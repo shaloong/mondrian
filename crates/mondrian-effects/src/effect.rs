@@ -922,13 +922,8 @@ pub enum EffectRenderOp {
         /// Validated six-control grade with its precomputed target HSL.
         grade: crate::ColorCompressorGrade,
     },
-    /// CMT-07 Gamut Mapping: a validated clean-room CPU Float32 grade that
-    /// decodes, tone maps, gamut maps, optionally applies OOTF and re-encodes.
-    ///
-    /// This is a new effect (`builtin.gamut_mapping`), with no legacy op, no
-    /// GPU lowering and no CMT-08 dialect involvement. It takes hash/shape tag
-    /// 201 (next free 202/202), cost 4, zero scratch and PixelLocal CPU
-    /// Float32-only requirements.
+    /// Working-space tone and gamut mapping with optional OOTF.
+    /// Both Float32 backends use the same validated pixel-local grade.
     GamutMapping {
         /// Validated fourteen-control grade compiled for one working space.
         grade: crate::GamutMappingGrade,
@@ -7992,11 +7987,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::GamutMapping => EffectExecutionContract {
-            // CMT-07 is CPU Float32 only by definition: no GPU pass, admission
-            // or U8/temporal path exists. Deterministic, stateless,
-            // CURRENT_FRAME, PixelLocal, frame lifetime and LinearChain all come
-            // from cpu_linear; no per-instance narrowing is needed.
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
         EffectType::LumetriColor => EffectExecutionContract {

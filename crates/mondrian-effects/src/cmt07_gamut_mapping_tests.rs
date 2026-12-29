@@ -1,5 +1,5 @@
 //! CMT-07 Gamut Mapping: schema, registry/tags, authored graph execution,
-//! validation, animation, placement, working-space state, CPU-only admission
+//! validation, animation, placement, working-space state, CPU and fused GPU admission
 //! and CMT-08 / COL-23 / CMT-02 non-regression.
 //!
 //! The pixel model is the disclosed Mondrian clean-room contract in
@@ -471,7 +471,7 @@ fn fresh_schema_has_exactly_fourteen_workbook_controls_in_order() {
                 ("clip", "Clip"),
                 ("simple", "Simple"),
                 ("luminance_mapping", "Luminance Mapping"),
-                ("davinci", "DaVinci"),
+                ("davinci", "Adaptive Chroma"),
                 ("saturation_preserving", "Saturation Preserving"),
             ],
         ),
@@ -737,9 +737,11 @@ fn registration_counters_tags_cost_scratch_and_requirements_use_the_reserved_fre
     }
     assert_ne!(hash_tag(&op), 202);
 
-    // CPU Float32 only, PixelLocal, deterministic, stateless and current-frame.
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::PixelLocal
@@ -754,8 +756,7 @@ fn registration_counters_tags_cost_scratch_and_requirements_use_the_reserved_fre
         EffectResourceLifetime::Frame
     );
 
-    // The builtin contract is CPU Float32 only by definition; no temporal or
-    // GPU admission exists and no per-instance narrowing is involved.
+    // Both backends only require the current frame.
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&active_node()), &[], tt(0), WS)
         .expect("compile active");
     assert!(!compiled.requires_primary_temporal_execution());
@@ -1386,7 +1387,7 @@ fn invalid_animated_frames_fail_closed_at_the_exact_time() {
 }
 
 #[test]
-fn requirements_names_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only() {
+fn gamut_mapping_lowers_to_one_fused_point_and_refuses_u8() {
     let fresh = active_node();
     let grade = node_grade(&fresh);
     let op = EffectRenderOp::GamutMapping { grade };
@@ -1409,40 +1410,26 @@ fn requirements_names_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only
         "gamut_mapping"
     );
 
-    // No GPU point kind exists: direct lowering reaches the typed unsupported
-    // blocker with the op name, never a fused point op.
-    let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
-        .expect_err("Gamut Mapping must not lower to a GPU point op");
-    assert!(matches!(
-        lowered,
-        crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "gamut_mapping", .. }
-    ));
-
-    // The compiled fresh graph is CPU Float32 only: GPU admission and whole-
-    // graph lowering fail, while the CPU Float32 path runs.
+    let expected = crate::EffectGpuPointOp::GamutMapping { grade };
+    assert_eq!(
+        crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op).expect("point lowering"),
+        expected
+    );
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&fresh), &[], tt(0), WS)
         .expect("compile active Gamut Mapping");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("Gamut Mapping is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
-    assert!(
-        lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only Gamut Mapping cannot lower to a whole-graph GPU point plan"
-    );
+        .expect("GPU admission");
+    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("compiled point lowering");
+    assert_eq!(plan.operations(), &[expected]);
     assert!(
         apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "compiled U8 route refuses the CPU-only Float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
 
     // Raw RGBA8 op arm refuses explicitly with the op name and

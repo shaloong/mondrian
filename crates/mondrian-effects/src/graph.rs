@@ -3585,14 +3585,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         resource_lifetime: EffectResourceLifetime::Frame,
     };
     match op {
-        // Exposure Grade is a Float32-only point operation. It has no U8
-        // reference path: adjustment.rs rejects U8 with an explicit
-        // `requires_float32` error rather than silently claiming a second
-        // implementation mode.
-        EffectRenderOp::ExposureGrade { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            ..cpu_float
-        },
+        // Both point grades reject normalized U8 in adjustment.rs.
+        EffectRenderOp::ExposureGrade { .. } | EffectRenderOp::GamutMapping { .. } => {
+            EffectImplementationRequirements {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                ..cpu_float
+            }
+        }
         // COL-21 workbook White Balance is CPU Float32 only; legacy normalized
         // WhiteBalance keeps its existing CPU+GPU admission.
         EffectRenderOp::WhiteBalanceWorkbook { .. } => EffectImplementationRequirements {
@@ -4371,13 +4370,6 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         // stateless, current-frame scalar point grade: PixelLocal with no halo,
         // no temporal read, no spatial pass and no GPU admission.
         EffectRenderOp::ColorCompressor { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
-            ..cpu_float
-        },
-        // CMT-07 Gamut Mapping is a CPU Float32 only, deterministic, stateless,
-        // current-frame scalar point pipeline: PixelLocal with no halo, no
-        // temporal read, no spatial pass and no GPU admission.
-        EffectRenderOp::GamutMapping { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
