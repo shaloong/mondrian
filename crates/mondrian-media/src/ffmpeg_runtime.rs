@@ -373,12 +373,14 @@ fn require_packaged_tool(path: &Path, tool: FfmpegTool) -> Result<std::path::Pat
 fn command_output(path: &Path, command: &mut Command) -> Result<String> {
     command.stdin(Stdio::null()).stderr(Stdio::piped()).stdout(Stdio::piped());
     let program = command.get_program().to_string_lossy().into_owned();
-    let output = command.output().map_err(|error| {
-        runtime_error(
-            path,
-            format!("failed to start packaged media tool {program}: {error}"),
-        )
-    })?;
+    let output = mondrian_core::native_child_launch::ordinary(|| command.spawn())
+        .and_then(std::process::Child::wait_with_output)
+        .map_err(|error| {
+            runtime_error(
+                path,
+                format!("failed to start packaged media tool {program}: {error}"),
+            )
+        })?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {

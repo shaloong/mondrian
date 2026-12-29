@@ -203,12 +203,14 @@ pub fn inspect_openfx_binary_with_checkpoint(
     fs::write(&request_path, request)
         .map_err(|error| unavailable(format!("request write failed: {error}")))?;
     checkpoint()?;
-    let mut child = child_supervision::worker_command(helper_executable)
-        .arg(OPENFX_DISCOVERY_WORKER_ARGUMENT)
-        .env(REQUEST_ENV, &request_path)
-        .env(RESPONSE_ENV, &response_path)
-        .spawn()
-        .map_err(|error| unavailable(format!("worker start failed: {error}")))?;
+    let mut child = mondrian_core::native_child_launch::ordinary(|| {
+        child_supervision::worker_command(helper_executable)
+            .arg(OPENFX_DISCOVERY_WORKER_ARGUMENT)
+            .env(REQUEST_ENV, &request_path)
+            .env(RESPONSE_ENV, &response_path)
+            .spawn()
+    })
+    .map_err(|error| unavailable(format!("worker start failed: {error}")))?;
     let deadline = Instant::now() + DEADLINE;
     let status = wait_for_child(&mut child, deadline, checkpoint).map_err(|error| match error {
         ChildWaitError::Checkpoint(error) => error,

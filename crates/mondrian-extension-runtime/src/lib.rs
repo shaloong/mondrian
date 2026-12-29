@@ -18,12 +18,13 @@ pub mod provider_compute;
 pub mod script;
 #[cfg(target_os = "linux")]
 mod seccomp;
+#[cfg(test)]
 use launch::launch;
 #[cfg(target_os = "macos")]
 pub use launch::run_native_guard;
 pub use launch::{
     await_provider_ready, read_provider_ready, recover_native_instance, retire_native_image,
-    verify_provider_ready, NativeLaunch, Process, WebLaunch, Worker,
+    verify_provider_ready, NativeLaunch, Process, WebLaunch, Worker, WorkerLauncher,
 };
 
 // First launch of a newly installed image can spend several seconds in
@@ -163,21 +164,37 @@ pub fn run(
     timing: &[batch::Timing],
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, Failure> {
-    if !worker.is_absolute() || !module.starts_with(b"\0asm") || module.len() > MAX_MODULE {
-        return Err(Failure::InvalidInput);
+    WorkerLauncher::default().run(worker, module, layout, values, timing, cancel)
+}
+
+impl WorkerLauncher {
+    /// Run one bounded command. Supply one time row per visual row only when
+    /// requested. The worker never returns timing or accepts timeline edits.
+    pub fn run(
+        self,
+        worker: &Path,
+        module: &[u8],
+        layout: Layout,
+        values: &[f32],
+        timing: &[batch::Timing],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<f32>, Failure> {
+        if !worker.is_absolute() || !module.starts_with(b"\0asm") || module.len() > MAX_MODULE {
+            return Err(Failure::InvalidInput);
+        }
+        let frame = encode_frame(layout, values, timing, module, false)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let child = self.interpreter(worker, None)?;
+        let reply = exchange(child, frame, values.len() * 4, cancel, deadline)?;
+        let values = reply
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
     }
-    let frame = encode_frame(layout, values, timing, module, false)?;
-    if cancel.load(Ordering::Acquire) {
-        return Err(Failure::Cancelled);
-    }
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let child = launch(worker, None)?;
-    let reply = exchange(child, frame, values.len() * 4, cancel, deadline)?;
-    let values = reply
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-        .collect::<Vec<_>>();
-    layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
 }
 
 // Both language adapters project the same checked input lanes. Only the
@@ -253,15 +270,29 @@ pub fn check_module(
     interface: Interface,
     cancel: &AtomicBool,
 ) -> Result<(), Failure> {
-    if !worker.is_absolute() || !module.starts_with(b"\0asm") || module.len() > MAX_MODULE {
-        return Err(Failure::InvalidInput);
+    WorkerLauncher::default().check_module(worker, module, interface, cancel)
+}
+
+impl WorkerLauncher {
+    /// Check a module in the same disposable interpreter used for execution.
+    /// This blocks the caller. No project data is sent and no guest export runs.
+    pub fn check_module(
+        self,
+        worker: &Path,
+        module: &[u8],
+        interface: Interface,
+        cancel: &AtomicBool,
+    ) -> Result<(), Failure> {
+        if !worker.is_absolute() || !module.starts_with(b"\0asm") || module.len() > MAX_MODULE {
+            return Err(Failure::InvalidInput);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let child = self.interpreter(worker, Some(interface))?;
+        exchange(child, module.to_vec(), 0, cancel, deadline).map(|_| ())
     }
-    if cancel.load(Ordering::Acquire) {
-        return Err(Failure::Cancelled);
-    }
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let child = launch(worker, Some(interface))?;
-    exchange(child, module.to_vec(), 0, cancel, deadline).map(|_| ())
 }
 
 #[cfg(test)]

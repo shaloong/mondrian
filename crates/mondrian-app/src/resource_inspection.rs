@@ -263,7 +263,7 @@ fn supervise_inspection(
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let deadline = Instant::now() + timeout;
-    let Ok(mut child) = command.spawn() else {
+    let Ok(mut child) = mondrian_core::native_child_launch::ordinary(|| command.spawn()) else {
         return PathInspectionOutcome::Unavailable;
     };
     let disposition = loop {

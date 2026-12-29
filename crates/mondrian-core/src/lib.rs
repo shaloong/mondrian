@@ -51,6 +51,7 @@ pub mod native_audio_author;
 pub mod native_audio_editor;
 pub mod native_audio_parameter_observation;
 pub mod native_audio_port_names;
+pub mod native_child_launch;
 pub mod native_child_settlement;
 pub mod native_path;
 mod numeric_bezier;

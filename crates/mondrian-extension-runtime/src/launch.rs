@@ -48,21 +48,87 @@ pub(super) fn with_pipes<P>(
     Ok(Worker { process, input, output })
 }
 
-pub(super) fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Worker<impl Process>> {
-    let mode = check.map(|interface| match interface {
-        Interface::Scalar => "--check-module",
-        Interface::BatchV1 => "--check-batch-v1",
-        Interface::TimedBatchV1 => "--check-timed-batch-v1",
-    });
-    Launch {
-        program: worker,
-        args: mode.into_iter().map(OsString::from).collect(),
-        profile: None,
-        env: Vec::new(),
-        #[cfg(any(windows, target_os = "linux"))]
-        browser: false,
+/// Coordinates this runtime's explicitly allowlisted child endpoints with
+/// other launchers in the embedding process. Standalone interpreters need
+/// no host callbacks. The guard is never held during protocol I/O.
+#[derive(Clone, Copy, Default)]
+pub struct WorkerLauncher {
+    #[cfg(windows)]
+    acquire: Option<fn() -> std::sync::RwLockWriteGuard<'static, ()>>,
+}
+
+impl WorkerLauncher {
+    #[cfg(windows)]
+    pub fn with_handle_guard(acquire: fn() -> std::sync::RwLockWriteGuard<'static, ()>) -> Self {
+        Self { acquire: Some(acquire) }
     }
-    .start()
+
+    fn create<T>(self, spawn: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        #[cfg(windows)]
+        let _guard = self.acquire.map(|acquire| acquire());
+        // The closure owns the child endpoints. They must close even if
+        // process creation fails after marking only some inheritable.
+        spawn()
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn private_endpoints_close_inside_launch_guard_even_on_failure() {
+    use std::sync::{RwLock, TryLockError};
+    static TABLE: RwLock<()> = RwLock::new(());
+    struct Endpoint(PipeWriter);
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            assert!(matches!(TABLE.try_read(), Err(TryLockError::WouldBlock)));
+        }
+    }
+    let launcher = WorkerLauncher::with_handle_guard(|| TABLE.write().unwrap());
+    for fail in [false, true] {
+        use std::io::{Read, Write};
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut end = Endpoint(writer);
+        let result = launcher.create(move || {
+            end.0.write_all(b"x")?;
+            if fail {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), fail);
+        let _ordinary = TABLE.try_read().unwrap();
+        let mut reply = Vec::new();
+        reader.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"x");
+    }
+}
+
+#[cfg(test)]
+pub(super) fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Worker<impl Process>> {
+    WorkerLauncher::default().interpreter(worker, check)
+}
+
+impl WorkerLauncher {
+    pub(super) fn interpreter(
+        self,
+        worker: &Path,
+        check: Option<Interface>,
+    ) -> io::Result<Worker<impl Process + use<>>> {
+        let mode = check.map(|interface| match interface {
+            Interface::Scalar => "--check-module",
+            Interface::BatchV1 => "--check-batch-v1",
+            Interface::TimedBatchV1 => "--check-timed-batch-v1",
+        });
+        Launch {
+            program: worker,
+            args: mode.into_iter().map(OsString::from).collect(),
+            profile: None,
+            env: Vec::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            browser: false,
+        }
+        .start_in(self)
+    }
 }
 
 struct Launch<'a> {
@@ -75,8 +141,13 @@ struct Launch<'a> {
 }
 
 impl Launch<'_> {
+    #[cfg(any(test, target_os = "macos"))]
     fn start(self) -> io::Result<Worker<platform::Child>> {
-        with_pipes(|input, output| platform::spawn(&self, input, output))
+        self.start_in(WorkerLauncher::default())
+    }
+
+    fn start_in(self, launcher: WorkerLauncher) -> io::Result<Worker<platform::Child>> {
+        with_pipes(|input, output| launcher.create(move || platform::spawn(&self, input, output)))
     }
 }
 
@@ -96,6 +167,14 @@ pub struct WebLaunch<'a> {
 impl WebLaunch<'_> {
     pub fn spawn(
         self,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> io::Result<Worker<impl Process + use<>>> {
+        self.spawn_in(WorkerLauncher::default(), cancelled)
+    }
+
+    pub fn spawn_in(
+        self,
+        launcher: WorkerLauncher,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> io::Result<Worker<impl Process + use<>>> {
         let profile = std::path::absolute(self.profile)?;
@@ -139,7 +218,7 @@ impl WebLaunch<'_> {
             #[cfg(any(windows, target_os = "linux"))]
             browser: true,
         }
-        .start()?;
+        .start_in(launcher)?;
         native::await_provider_ready_with(worker, read_web_ready, cancelled)
     }
 }

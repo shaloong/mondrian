@@ -41,6 +41,13 @@ impl NativeLaunch<'_> {
     /// Launch using only an actual platform confinement adapter. No ordinary
     /// unconfined process is ever an alternative for an unsupported launch.
     pub fn spawn(self) -> io::Result<Worker<impl Process + use<>>> {
+        self.spawn_in(super::WorkerLauncher::default())
+    }
+
+    pub fn spawn_in(
+        self,
+        launcher: super::WorkerLauncher,
+    ) -> io::Result<Worker<impl Process + use<>>> {
         if !self.image.is_absolute()
             || !self.directory.is_absolute()
             || self.image.parent() != Some(self.payload.unwrap_or(self.directory))
@@ -51,7 +58,10 @@ impl NativeLaunch<'_> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
 
-        with_pipes(|input, output| spawn(&self, input, output))
+        #[cfg(windows)]
+        return with_pipes(|input, output| windows::spawn(&self, input, output, launcher));
+        #[cfg(not(windows))]
+        with_pipes(|input, output| launcher.create(move || spawn(&self, input, output)))
     }
 }
 
@@ -71,15 +81,6 @@ fn spawn(
     output: PipeWriter,
 ) -> io::Result<impl Process + use<>> {
     macos::spawn(launch, input, output)
-}
-
-#[cfg(windows)]
-fn spawn(
-    launch: &NativeLaunch<'_>,
-    input: PipeReader,
-    output: PipeWriter,
-) -> io::Result<impl Process + use<>> {
-    windows::spawn(launch, input, output)
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

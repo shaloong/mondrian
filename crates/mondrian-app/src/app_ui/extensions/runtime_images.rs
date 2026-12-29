@@ -455,7 +455,7 @@ impl LaunchImage {
             directory: &self.directory,
             instance: *self.id.as_bytes(),
         }
-        .spawn()?)
+        .spawn_in(super::worker_launcher())?)
     }
 
     fn retire_locked(&mut self) -> Result<()> {

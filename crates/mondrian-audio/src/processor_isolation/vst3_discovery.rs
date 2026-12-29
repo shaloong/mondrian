@@ -786,7 +786,7 @@ fn request(
         // Own Child and its staging immediately. No fallible post-spawn step may
         // release a bare child or delete files while termination is unconfirmed.
         super::supervisor::ProcessOwner::with_staging(
-            command.spawn().map_err(|error| {
+            mondrian_core::native_child_launch::ordinary(|| command.spawn()).map_err(|error| {
                 unavailable(format!("VST3 discovery worker failed to start: {error}"))
             })?,
             temp,

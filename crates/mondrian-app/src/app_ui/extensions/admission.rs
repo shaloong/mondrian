@@ -6,7 +6,7 @@ use super::{
     storage,
 };
 use anyhow::{ensure, Context, Result};
-use mondrian_extension_runtime::{check_module, Interface};
+use mondrian_extension_runtime::Interface;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -88,7 +88,8 @@ impl Modules {
     pub fn check(&self, stop: &AtomicBool) -> Result<()> {
         let worker = crate::app::extension_worker_path()?;
         for ((interface, bytes), key) in &self.0 {
-            check_module(&worker, bytes, *interface, stop)
+            super::worker_launcher()
+                .check_module(&worker, bytes, *interface, stop)
                 .map_err(|e| anyhow::anyhow!("{key}: {interface:?} module check failed: {e:?}"))?;
         }
         Ok(())

@@ -666,10 +666,13 @@ fn verify_guest_selection(
         pending.push(action);
         host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
     };
-    let poll = |host: &mut AppUiHost| {
+    let poll = |host: &mut AppUiHost, phase: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while host.root().has_extension_job() {
-            assert!(Instant::now() < deadline);
+            assert!(
+                Instant::now() < deadline,
+                "extension job stalled during {phase}"
+            );
             let _ = host.poll_background_tasks(bounds);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -692,16 +695,16 @@ fn verify_guest_selection(
     };
     start(&mut host);
     run(&mut host, app_shell_close_modal_action());
-    poll(&mut host);
+    poll(&mut host, "cancellation");
     assert!(host.root().extension_preview_action().is_none());
     assert_eq!(read(&host), before);
     start(&mut host);
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
-    poll(&mut host);
+    poll(&mut host, "inventory replacement");
     assert!(host.root().extension_preview_action().is_none());
     assert_eq!(read(&host), before);
     start(&mut host);
-    poll(&mut host);
+    poll(&mut host, "preview");
     assert_eq!(read(&host), before);
     let approval = host.root().extension_preview_action().expect("expected host review");
     run(&mut host, approval.clone());

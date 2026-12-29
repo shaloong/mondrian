@@ -957,7 +957,8 @@ impl PendingResidentWorker {
         #[cfg(target_os = "linux")]
         StartupBinaryVerification::start_monitor();
         let process = ProcessOwner {
-            child: command.spawn().map_err(control_error)?,
+            child: mondrian_core::native_child_launch::ordinary(|| command.spawn())
+                .map_err(control_error)?,
             binary: None,
             instance_lease: None,
             described_instance_policy: None,

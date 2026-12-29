@@ -2387,12 +2387,14 @@ fn invoke_worker_with_budget<T: Serialize, R: DeserializeOwned>(
     fs::write(&request_path, request_bytes)
         .map_err(|error| unavailable(format!("request staging failed: {error}")))?;
     checkpoint()?;
-    let mut child = crate::openfx_adapter::child_supervision::worker_command(helper_executable)
-        .arg(argument)
-        .env(REQUEST_ENV, request_path)
-        .env(RESPONSE_ENV, &response_path)
-        .spawn()
-        .map_err(|error| unavailable(format!("OpenFX worker start failed: {error}")))?;
+    let mut child = mondrian_core::native_child_launch::ordinary(|| {
+        crate::openfx_adapter::child_supervision::worker_command(helper_executable)
+            .arg(argument)
+            .env(REQUEST_ENV, request_path)
+            .env(RESPONSE_ENV, &response_path)
+            .spawn()
+    })
+    .map_err(|error| unavailable(format!("OpenFX worker start failed: {error}")))?;
     let deadline = Instant::now() + budget;
     let status = wait_for_child(&mut child, deadline, checkpoint).map_err(|error| match error {
         ChildWaitError::Checkpoint(error) => error,

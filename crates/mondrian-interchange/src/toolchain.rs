@@ -161,8 +161,7 @@ fn run_helper(
     } else {
         command.arg("--output").arg(&output_path);
     }
-    let mut child = command
-        .spawn()
+    let mut child = mondrian_core::native_child_launch::ordinary(|| command.spawn())
         .map_err(|error| InterchangeError::AafHelperUnavailable { reason: error.to_string() })?;
     let started = Instant::now();
     let status = loop {

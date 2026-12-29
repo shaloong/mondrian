@@ -827,9 +827,10 @@ pub fn try_resolve_app_shell_action(
         {
             let payload: AppShellRevealInFileManagerPayload = serde_json::from_value(payload)
                 .map_err(|err| app_shell_action_error(&name, err))?;
-            platform
-                .reveal_in_file_manager(&payload.path)
-                .map_err(|error| native_shell_error(&name, error))?;
+            mondrian_core::native_child_launch::ordinary(|| {
+                platform.reveal_in_file_manager(&payload.path)
+            })
+            .map_err(|error| native_shell_error(&name, error))?;
             Ok(None)
         }
         Action::Custom { namespace, name, payload }
