@@ -1712,7 +1712,15 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let EffectGpuSpatialPass::CropZoom { grade } = pass {
+                    if let EffectGpuSpatialPass::DropShadow { grade } = pass {
+                        self.spatial.drop_shadow.record(
+                            device,
+                            encoder,
+                            *grade,
+                            &current_texture,
+                            &output.resource().texture,
+                        );
+                    } else if let EffectGpuSpatialPass::CropZoom { grade } = pass {
                         self.spatial.record_crop_zoom(
                             device,
                             encoder,
@@ -5949,6 +5957,7 @@ fn clear_working_texture(
 #[cfg(test)]
 mod tests {
     mod crop_zoom;
+    mod drop_shadow;
     mod point_color;
     mod surface_map;
 

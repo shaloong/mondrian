@@ -29,6 +29,8 @@ mod dead_pixel_fixer_gpu;
 mod detail_preserving_upscale_gpu;
 pub mod display_calibration;
 mod display_matte;
+mod drop_shadow_gpu;
+mod dual_texture_pass;
 mod film_damage_gpu;
 mod glass_gpu;
 mod light_rays_gpu;

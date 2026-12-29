@@ -431,6 +431,12 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // shadow adds eight ring taps, so the tap budget only reaches twelve,
         // which keeps the pass below the two-pass neighbourhood kernels.
         "radial_shadow" => 2.2,
+        // The plan already counts the six axis draws and reduced block grids.
+        "drop_shadow" => match pass {
+            EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() >= 32.0 => 4.0,
+            EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() > 0.0 => 2.0,
+            _ => 1.1,
+        },
         // Three full-screen draws: two separable tents that each fold the
         // highlight extraction into their taps, plus the grade combine.
         "film_look" => 2.4,
@@ -560,6 +566,10 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // One clamped bilinear tap, or the twelve-tap average when the shadow
         // is soft, plus the straight-alpha composite the kernel writes back.
         "radial_shadow" => 4.0,
+        "drop_shadow" => match pass {
+            EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() > 0. => 24.0,
+            _ => 5.0,
+        },
         // Three row-band passes over the whole frame: two tent sweeps plus the
         // grade that reads the source, the plane and the grain hash.
         "film_look" => 4.2,

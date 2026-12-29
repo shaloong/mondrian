@@ -286,7 +286,15 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         limit: GPU_SPATIAL_MAX_RASTER_DIMENSION,
                     });
                 }
+                let mut minimum_draw_passes = 1;
+                let mut exact_draw_pixels = None;
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::DropShadow { grade } => {
+                        let plan = crate::drop_shadow_gpu::ShadowPlan::new(*grade, output);
+                        minimum_draw_passes = plan.draws();
+                        exact_draw_pixels = Some(plan.draw_pixels());
+                        Some(plan.scratch_bytes())
+                    }
                     EffectGpuSpatialPass::CropZoom { .. } => {
                         Some(EffectSpatialGpu::CROP_ZOOM_CONTROL_BYTES)
                     }
@@ -305,8 +313,6 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     _ => None,
                 };
-                let mut minimum_draw_passes = 1;
-                let mut exact_draw_pixels = None;
                 let passes = if let EffectGpuSpatialPass::DetailPreservingUpscale { grade } = pass {
                     let plan = crate::detail_preserving_upscale_gpu::UpscaleGpuPlan::new(
                         *grade,

@@ -1,10 +1,10 @@
 //! One-draw surface shaders sharing the same primary/map texture contract.
 
+use crate::dual_texture_pass::DualTexturePass;
 use crate::gpu_command::GpuCommandEncoder;
 use crate::spatial_pass_gpu::EffectSpatialGpuError;
 use mondrian_effects::lighting_effects::{lighting_effects_gpu_controls, LightingBumpGrid};
 use mondrian_effects::{EffectFrameExtent, EffectGpuSpatialPass, EffectRasterBounds};
-use wgpu::util::DeviceExt as _;
 
 use std::sync::OnceLock;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
@@ -21,80 +21,8 @@ pub(crate) const SURFACE_MAP_CONTROL_BYTES: u64 = 10 * 16;
 
 #[derive(Default)]
 pub(crate) struct SurfacePipelines {
-    lighting: OnceLock<Pipeline>,
-    projection: OnceLock<Pipeline>,
-}
-
-struct Pipeline {
-    bindings: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-}
-
-impl Pipeline {
-    fn new(device: &wgpu::Device, label: &str, shader: &'static str, control_bytes: u64) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(shader.into()),
-        });
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &[
-                texture(0),
-                texture(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(control_bytes),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &[Some(&bindings)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { bindings, pipeline }
-    }
+    lighting: OnceLock<DualTexturePass>,
+    projection: OnceLock<DualTexturePass>,
 }
 
 impl SurfacePipelines {
@@ -140,17 +68,19 @@ impl SurfacePipelines {
             ));
         }
         let (lighting, projection);
-        let (pipeline, controls): (&Pipeline, &[u8]) = match pass {
+        let (pipeline, controls): (&DualTexturePass, &[u8]) = match pass {
             EffectGpuSpatialPass::LightingEffects { grade, .. } => {
                 let bump = grid.map(|(transform, policy)| LightingBumpGrid { policy, transform });
                 lighting =
                     lighting_effects_gpu_controls(**grade, primary_extent, bounds, sampling, bump);
                 (
                     self.lighting.get_or_init(|| {
-                        Pipeline::new(
+                        DualTexturePass::new(
                             device,
                             label,
                             include_str!("lighting_effects.wgsl"),
+                            "fs_main",
+                            FORMAT,
                             LIGHTING_CONTROL_BYTES,
                         )
                     }),
@@ -161,10 +91,12 @@ impl SurfacePipelines {
                 projection = grade.gpu_controls(bounds, sampling, grid);
                 (
                     self.projection.get_or_init(|| {
-                        Pipeline::new(
+                        DualTexturePass::new(
                             device,
                             label,
                             include_str!("surface_map.wgsl"),
+                            "fs_main",
+                            FORMAT,
                             SURFACE_MAP_CONTROL_BYTES,
                         )
                     }),
@@ -173,48 +105,7 @@ impl SurfacePipelines {
             }
             _ => return Err(EffectSpatialGpuError::UnsupportedPass(label)),
         };
-        let payload = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: controls,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let source = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let map = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let destination = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &pipeline.bindings,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&map),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: payload.as_entire_binding() },
-            ],
-        });
-        let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &destination,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        render.set_pipeline(&pipeline.pipeline);
-        render.set_bind_group(0, &bindings, &[]);
-        render.draw(0..3, 0..1);
+        pipeline.draw(device, encoder, source, texture, destination, controls);
         Ok(())
     }
 }
