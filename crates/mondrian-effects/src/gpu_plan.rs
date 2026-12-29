@@ -83,6 +83,10 @@ pub enum EffectGpuPointOp {
     Grain {
         amount: f32,
     },
+    /// Inward edge feather without resampling or changing layer geometry.
+    CropFeather {
+        grade: crate::CropGrade,
+    },
     /// Hard source-frame crop using normalized edge insets.
     Crop {
         left: f32,
@@ -1009,6 +1013,9 @@ pub(crate) fn lower_point_op(
             Ok(EffectGpuPointOp::VignetteControlled { grade: grade.grade() })
         }
         EffectRenderOp::Grain { amount } => Ok(EffectGpuPointOp::Grain { amount: *amount }),
+        EffectRenderOp::CropControlled { grade } if !grade.zoom() => {
+            Ok(EffectGpuPointOp::CropFeather { grade: *grade })
+        }
         EffectRenderOp::Crop { left, top, right, bottom } => Ok(EffectGpuPointOp::Crop {
             left: *left,
             top: *top,

@@ -151,6 +151,8 @@ pub enum EffectGpuSpatialPass {
         /// Authored convolution parameters.
         grade: crate::ConvolutionGrade,
     },
+    /// Scale the retained rectangle to the stage extent.
+    CropZoom { grade: crate::CropGrade },
     /// Angular mirror reflection.
     Mirror {
         /// Authored mirror parameters.
@@ -669,6 +671,7 @@ impl EffectGpuSpatialPass {
             Self::WireRemoval { .. } => "wire_removal",
             Self::RoughenEdges { .. } => "roughen_edges",
             Self::Convolution { .. } => "convolution",
+            Self::CropZoom { .. } => "crop_zoom",
             Self::Mirror { .. } => "mirror",
             Self::PolarCoordinates { .. } => "polar_coordinates",
             Self::LensDistortion { .. } => "lens_distortion",
@@ -787,6 +790,7 @@ impl EffectGpuSpatialPass {
             | Self::VrSphereToPlane { .. }
             | Self::VrProject2D { .. }
             | Self::WireRemoval { .. }
+            | Self::CropZoom { .. }
             | Self::Mirror { .. }
             | Self::PolarCoordinates { .. } => u32::MAX,
             // The lens contracts the inverse map, so unlike the group above its
@@ -933,6 +937,7 @@ impl EffectGpuSpatialPass {
             | Self::VrSphereToPlane { .. }
             | Self::VrProject2D { .. }
             | Self::WireRemoval { .. }
+            | Self::CropZoom { .. }
             | Self::Mirror { .. }
             | Self::PolarCoordinates { .. } => u32::MAX,
             // Same reach as the horizontal halo.
@@ -1686,6 +1691,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::Convolution { grade } => {
             Some(EffectGpuSpatialPass::Convolution { grade: *grade })
+        }
+        EffectRenderOp::CropControlled { grade } if grade.zoom() => {
+            Some(EffectGpuSpatialPass::CropZoom { grade: *grade })
         }
         EffectRenderOp::Mirror { grade } => Some(EffectGpuSpatialPass::Mirror { grade: *grade }),
         EffectRenderOp::PolarCoordinates { grade } => {

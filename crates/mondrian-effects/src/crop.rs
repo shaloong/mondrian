@@ -1,7 +1,7 @@
 //! Builtin Crop (TRF-02) zoom and edge-feather controls.
 //!
 //! The legacy four-inset hard crop stays on [`crate::EffectRenderOp::Crop`].
-//! This module owns the controlled CPU Float32 grade used only when the new
+//! This module owns the controlled Float32 grade used only when the new
 //! 缩放 zoom toggle or 羽化边缘 edge feather actually changes the result.
 //!
 //! The edge feather is an inward straight-alpha ramp measured in **output
@@ -108,6 +108,21 @@ impl CropGrade {
         self.feather
     }
 
+    /// Normalized left/top inclusive and right/bottom exclusive edges.
+    pub fn kept_rect(self) -> [f32; 4] {
+        [self.left, self.top, 1. - self.right, 1. - self.bottom]
+    }
+
+    /// Freeze source bounds and inverse mapping on the actual stage grid.
+    pub fn gpu_zoom_controls(self, width: u32, height: u32) -> [[f32; 4]; 2] {
+        let b = CropBounds::from_grade(width, height, self);
+        let [sx, sy] = b.zoom_scale(width, height);
+        [
+            [b.left, b.top, b.right, b.bottom],
+            [sx, sy, self.feather, 0.],
+        ]
+    }
+
     /// Hashes every persisted control by its exact value bits.
     pub(crate) fn hash_controls(self, state: &mut impl Hasher) {
         self.left.to_bits().hash(state);
@@ -171,12 +186,20 @@ impl CropBounds {
     fn from_grade(frame_width: u32, frame_height: u32, grade: CropGrade) -> Self {
         let width = frame_width as f32;
         let height = frame_height as f32;
+        let [left, top, right, bottom] = grade.kept_rect();
         Self {
-            left: grade.left * width,
-            top: grade.top * height,
-            right: (1.0 - grade.right) * width,
-            bottom: (1.0 - grade.bottom) * height,
+            left: left * width,
+            top: top * height,
+            right: right * width,
+            bottom: bottom * height,
         }
+    }
+
+    fn zoom_scale(self, width: u32, height: u32) -> [f32; 2] {
+        [
+            (self.right - self.left) / width.max(1) as f32,
+            (self.bottom - self.top) / height.max(1) as f32,
+        ]
     }
 
     fn contains_center(self, x: f32, y: f32) -> bool {
@@ -309,8 +332,7 @@ pub(crate) fn apply_crop_f32_controlled<E>(
     let kept_height = bounds.bottom - bounds.top;
     // Precomputing the scale keeps an un-inset zoom (which maps every
     // pixel center onto itself) exactly on the integer-neighbor sample.
-    let zoom_x = kept_width / frame_width_f;
-    let zoom_y = kept_height / frame_height_f;
+    let [zoom_x, zoom_y] = bounds.zoom_scale(frame_width, frame_height);
     let row_width = region.width() as usize;
     let region_x = region.x() as f32;
     let region_y = region.y() as f32;

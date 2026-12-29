@@ -3625,11 +3625,11 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        // Controlled Crop is a CPU Float32-only operation. Zoom samples the
+        // Zoom samples the
         // whole kept rectangle back across the output frame, so it requires a
         // full-frame ROI; the output-local edge feather can stay pixel-local.
         EffectRenderOp::CropControlled { grade } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: if grade.zoom() {
                 EffectRoiPropagation::FullFrame
             } else {

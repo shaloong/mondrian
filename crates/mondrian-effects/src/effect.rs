@@ -7064,11 +7064,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
-        // Crop's authored envelope allows both backends and the full frame:
-        // legacy hard crop keeps its CPU+GPU PixelLocal kernel, while zoom and
-        // feather route to the CPU-only controlled kernel (FullFrame when
-        // zooming, PixelLocal otherwise). Per-node requirements narrow each
-        // authored instance from this envelope.
+        // Only zoom needs full-frame access. Both hard and feathered cuts are pixel-local.
         EffectType::Crop => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
@@ -9364,7 +9360,7 @@ mod gaussian_blur_render_tests {
             crate::EffectProcessingBackend::Cpu,
             crate::EffectWorkingPrecision::NormalizedU8,
         ));
-        assert!(!zoom_requirements.execution_modes.contains(
+        assert!(zoom_requirements.execution_modes.contains(
             crate::EffectProcessingBackend::Gpu,
             crate::EffectWorkingPrecision::Float32,
         ));
@@ -9381,7 +9377,7 @@ mod gaussian_blur_render_tests {
             crate::EffectProcessingBackend::Cpu,
             crate::EffectWorkingPrecision::Float32,
         ));
-        assert!(!feather_requirements.execution_modes.contains(
+        assert!(feather_requirements.execution_modes.contains(
             crate::EffectProcessingBackend::Gpu,
             crate::EffectWorkingPrecision::Float32,
         ));
@@ -9419,7 +9415,7 @@ mod gaussian_blur_render_tests {
     }
 
     #[test]
-    fn crop_definition_envelope_admits_authored_legacy_gpu_but_not_controlled_gpu() {
+    fn crop_definition_envelope_admits_authored_legacy_and_controlled_gpu() {
         use crate::EffectExecutionModes;
         use crate::EffectGraphNodeKind;
         use crate::EffectProcessingBackend::{Cpu, Gpu};
@@ -9458,6 +9454,28 @@ mod gaussian_blur_render_tests {
                 })
                 .expect("compiled Crop render node");
             let op = crop_render_op(compiled.graph()).expect("Crop render op");
+            let pipeline =
+                crate::lower_effect_graph_to_gpu_pipeline(&compiled).expect("crop pipeline");
+            match pipeline.stages() {
+                [crate::EffectGpuStage::Spatial {
+                    pass: crate::EffectGpuSpatialPass::CropZoom { grade },
+                    ..
+                }] => {
+                    assert!(grade.zoom());
+                    assert!(crate::lower_effect_graph_to_gpu_plan(&compiled).is_err());
+                }
+                [crate::EffectGpuStage::PointOps { operations, .. }] => match &operations[..] {
+                    [crate::EffectGpuPointOp::Crop { .. }] => {
+                        assert!(matches!(op, EffectRenderOp::Crop { .. }))
+                    }
+                    [crate::EffectGpuPointOp::CropFeather { grade }] => {
+                        assert!(!grade.zoom());
+                        assert!(grade.feather() > 0.);
+                    }
+                    _ => panic!("unexpected crop point operations"),
+                },
+                _ => panic!("unexpected crop stages"),
+            }
             (
                 op,
                 compiled.node_execution_modes(node.id).expect("Crop node execution modes"),
@@ -9496,8 +9514,11 @@ mod gaussian_blur_render_tests {
                 controlled_op,
                 EffectRenderOp::CropControlled { .. }
             ));
-            assert_eq!(controlled_modes, EffectExecutionModes::CPU_F32);
-            assert!(!controlled_modes.contains(Gpu, Float32));
+            assert_eq!(
+                controlled_modes,
+                EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+            );
+            assert!(controlled_modes.contains(Gpu, Float32));
             assert_eq!(
                 controlled_roi,
                 if zoom {
