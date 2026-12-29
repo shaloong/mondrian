@@ -5052,6 +5052,18 @@ fn effect_uniforms_for_ops(
                     extra3: [0.0; 4],
                 }
             }
+            EffectGpuPointOp::ColorCompressor { grade } => {
+                let [params, color, extra0] = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [66, 0, 0, 0],
+                    params,
+                    color,
+                    extra0,
+                    extra1: [0.0; 4],
+                    extra2: [0.0; 4],
+                    extra3: [0.0; 4],
+                }
+            }
             EffectGpuPointOp::GamutMapping { grade } => {
                 let [params, color, extra0, extra1, extra2] = grade.gpu_controls();
                 GpuEffectUniform {

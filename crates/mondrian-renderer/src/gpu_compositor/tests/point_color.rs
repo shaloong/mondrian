@@ -34,8 +34,21 @@ fn compare_grade(
         [1.0, 1.0, 1.0, 1.0],
         [2.5, 1.5, 0.5, 0.8],
         [0.7, 0.2, 0.04, 1.0],
+        // Opposite hues, wrap-around and barely chromatic inputs.
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 0.1, 0.5],
+        [1.0, 0.1, 0.0, 0.5],
+        [0.25, 0.25000024, 0.25, 1.0],
+        [0.25, 0.25, 0.25000024, 1.0],
+        [0.875, 0.75, 0.875, 1.0],
+        [0.25, 0.5, 0.75, 1.0],
     ]);
-    let (width, height) = (12, 9);
+    let (width, height) = (12, 10);
     let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
     let alpha = mondrian_core::ColorFrameAlpha::StraightCoverage;
     let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
@@ -97,6 +110,44 @@ fn compare_grade(
     }
     assert!(change > 1e-3, "inert fixture for {op:?}");
     peak
+}
+
+#[tokio::test]
+async fn gpu_color_compressor_matches_the_cpu_kernel() {
+    use mondrian_effects::{ColorCompressorGrade, ColorCompressorParameters};
+
+    let gpu = crate::GpuContext::new().await.expect("GPU required for fused point parity");
+    let context = PointParityContext::new(gpu);
+    let mut peak = 0.0_f32;
+    for (rgb, axes) in [
+        ([1.0, 0.0, 0.0], [0.5, 0.0, 0.0]),
+        ([0.0, 1.0, 1.0], [0.5, 0.0, 0.0]),
+        ([1.0, 0.0, 0.1], [0.75, 0.0, 0.0]),
+        ([1.0, 0.1, 0.0], [0.75, 0.0, 0.0]),
+        ([0.25; 3], [0.0, 1.0, 0.0]),
+        ([0.6; 3], [0.0, 1.0, 1.0]),
+        ([0.6; 3], [0.9, 0.3, 0.7]),
+        ([0.3, 0.9, 0.1], [0.0, 0.9, 0.0]),
+        ([0.1, 0.2, 0.8], [0.0, 0.0, 0.6]),
+        ([0.2, 0.4, 0.9], [1.0; 3]),
+        ([0.7, 0.5, 0.1], [0.25, 0.5, 0.75]),
+    ] {
+        let grade = ColorCompressorGrade::new(ColorCompressorParameters {
+            target_red: rgb[0],
+            target_green: rgb[1],
+            target_blue: rgb[2],
+            hue_compression: axes[0],
+            saturation_compression: axes[1],
+            luminance_compression: axes[2],
+        })
+        .expect("valid color grade");
+        peak = peak.max(compare_grade(
+            &context,
+            WorkingColorSpace::LinearRec709,
+            EffectRenderOp::ColorCompressor { grade },
+        ));
+    }
+    eprintln!("Color compressor peak absolute RGBA error: {peak:e}");
 }
 
 #[tokio::test]

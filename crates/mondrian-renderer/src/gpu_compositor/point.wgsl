@@ -1514,7 +1514,7 @@ fn colorama_hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> vec3<f32> {
     return vec3<f32>(value, p, q);
 }
 
-fn colorama_hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> vec3<f32> {
+fn point_hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> vec3<f32> {
     if (saturation <= 0.0) {
         return vec3<f32>(lightness, lightness, lightness);
     }
@@ -1683,41 +1683,41 @@ fn colorama_modify(pixel: vec4<f32>, palette: vec4<f32>, code: u32) -> vec3<f32>
         return source;
     }
     if (code == 8u) {
-        return colorama_hsl_to_rgb(
+        return point_hsl_to_rgb(
             colorama_hue(colour),
             colorama_saturation(source),
             colorama_lightness(source),
         );
     }
     if (code == 9u) {
-        return colorama_hsl_to_rgb(
+        return point_hsl_to_rgb(
             colorama_hue(source),
             colorama_saturation(source),
             colorama_lightness(colour),
         );
     }
     if (code == 10u) {
-        return colorama_hsl_to_rgb(
+        return point_hsl_to_rgb(
             colorama_hue(source),
             colorama_saturation(colour),
             colorama_lightness(source),
         );
     }
     if (code == 11u) {
-        return colorama_hsl_to_rgb(
+        return point_hsl_to_rgb(
             colorama_hue(colour),
             colorama_saturation(source),
             colorama_lightness(colour),
         );
     }
     if (code == 12u) {
-        return colorama_hsl_to_rgb(
+        return point_hsl_to_rgb(
             colorama_hue(source),
             colorama_saturation(colour),
             colorama_lightness(colour),
         );
     }
-    return colorama_hsl_to_rgb(
+    return point_hsl_to_rgb(
         colorama_hue(colour),
         colorama_saturation(colour),
         colorama_lightness(source),
@@ -2218,6 +2218,64 @@ fn color_space_transform_encode(value: f32, tag: u32) -> f32 {
     return value;
 }
 
+fn point_rgb_finite(rgb: vec3<f32>) -> bool {
+    let exponent = vec3<u32>(0x7f800000u);
+    return all((bitcast<vec3<u32>>(rgb) & exponent) != exponent);
+}
+
+fn color_compressor_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
+    let axes = effect.params;
+    if (axes.w != 0.0 || !(pixel.a > 0.0) || !point_rgb_finite(pixel.rgb)) {
+        return pixel;
+    }
+    if (effect.color.w != 0.0) {
+        return vec4<f32>(effect.color.rgb, pixel.a);
+    }
+    let rgb = clamp(pixel.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let hi = max(max(rgb.r, rgb.g), rgb.b);
+    let lo = min(min(rgb.r, rgb.g), rgb.b);
+    let chroma = hi - lo;
+    let lightness = (hi + lo) * 0.5;
+    let goal = effect.extra0;
+    // A neutral source takes the destination hue. Exact equality matters
+    // here: even faint chroma carries a direction when saturation increases.
+    var hue = goal.x;
+    var saturation = 0.0;
+    if (chroma > 0.0) {
+        if (hi == rgb.r) {
+            hue = 60.0 * ((rgb.g - rgb.b) / chroma);
+        } else if (hi == rgb.g) {
+            hue = 60.0 * ((rgb.b - rgb.r) / chroma + 2.0);
+        } else {
+            hue = 60.0 * ((rgb.r - rgb.g) / chroma + 4.0);
+        }
+        if (hue < 0.0) {
+            hue += 360.0;
+        }
+        if (hue >= 360.0) {
+            hue = 0.0;
+        }
+        let twice_l = lightness * 2.0;
+        saturation = chroma / select(2.0 - twice_l, twice_l, lightness <= 0.5);
+    }
+    if (goal.w == 0.0 && axes.x > 0.0) {
+        // The shortest arc is (-180, 180], including a positive half turn.
+        var arc = goal.x - hue;
+        if (arc > 180.0) {
+            arc -= 360.0;
+        } else if (arc <= -180.0) {
+            arc += 360.0;
+        }
+        hue += axes.x * arc;
+    }
+    let mapped = point_hsl_to_rgb(
+        hue / 360.0,
+        saturation + axes.y * (goal.y - saturation),
+        lightness + axes.z * (goal.z - lightness),
+    );
+    return vec4<f32>(mapped, pixel.a);
+}
+
 // GamutMappingGrade::gpu_controls supplies the resolved transfer, luma
 // weights, shoulder, saturation limits and OOTF direction for this frame.
 fn gamut_mapping_valid_luma(y: f32) -> bool {
@@ -2302,8 +2360,7 @@ fn gamut_mapping_limit(rgb: vec3<f32>, effect: EffectUniform) -> vec3<f32> {
 }
 
 fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
-    let exponent = vec3<u32>(0x7f800000u);
-    if (!(pixel.a > 0.0) || any((bitcast<vec3<u32>>(pixel.rgb) & exponent) == exponent)) {
+    if (!(pixel.a > 0.0) || !point_rgb_finite(pixel.rgb)) {
         return pixel;
     }
     let gamma = u32(effect.params.x);
@@ -4079,6 +4136,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
+        } else if (effect.header.x == 66u) {
+            pixel = color_compressor_apply(pixel, effect);
         } else if (effect.header.x == 65u) {
             pixel = gamut_mapping_apply(pixel, effect);
         } else if (effect.header.x == 64u) {
