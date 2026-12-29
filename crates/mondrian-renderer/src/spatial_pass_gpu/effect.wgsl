@@ -1723,28 +1723,34 @@ fn fs_ripple(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return unpremultiply(sample_bilinear_premultiplied(sample.x, sample.y));
 }
 
+fn flip_row(p: vec2<i32>, phase: f32) -> vec4<f32> {
+    let a = premultiply(load_clamped(p));
+    if phase == 0. { return a; }
+    let b = premultiply(load_clamped(p + vec2(1, 0)));
+    return a * (1. - phase) + b * phase;
+}
+
 @fragment
 fn fs_flip(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = uniforms.params.xy;
-    let weight = clamp(uniforms.params.z, 0.0, 1.0);
-    let axis = uniforms.params.w;
-    let column = f32(pixel.x);
-    let row = f32(pixel.y);
-    var sample_x = column;
-    var sample_y = row;
-    if (axis > 1.5 && axis < 2.5) {
-        sample_x = 2.0 * centre.x - column;
-    } else if (axis >= 2.5) {
-        sample_x = 2.0 * centre.x - column;
-        sample_y = 2.0 * centre.y - row;
-    } else {
-        sample_y = 2.0 * centre.y - row;
+    let pixel = vec2<i32>(position.xy);
+    let weight = uniforms.params.z;
+    if weight == 0. { return load_clamped(pixel); }
+    let axis = u32(uniforms.params.w);
+    // The host splits twice the resolved centre before any subtraction.
+    let p = select(pixel, vec2<i32>(uniforms.params.xy) - pixel, vec2(axis != 1u, axis != 2u));
+    let phase = uniforms.extra.xy;
+    if weight == 1. && all(phase == vec2(0.)) {
+        return load_clamped(p);
     }
-    let flipped = sample_bilinear_premultiplied(sample_x, sample_y);
-    let original = premultiply(load_clamped(pixel));
-    let mixed = original * (1.0 - weight) + flipped * weight;
-    return unpremultiply(mixed);
+    var value = flip_row(p, phase.x);
+    if phase.y != 0. {
+        let bottom = flip_row(p + vec2(0, 1), phase.x);
+        value = value * (1. - phase.y) + bottom * phase.y;
+    }
+    if weight != 1. {
+        value = premultiply(load_clamped(pixel)) * (1. - weight) + value * weight;
+    }
+    return unpremultiply(value);
 }
 
 fn wave_warp_smoothstep01(value: f32) -> f32 {

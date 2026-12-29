@@ -386,6 +386,13 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Flip { grade } = pass {
+        return if grade.is_frame_permutation() {
+            0.5
+        } else {
+            1.5
+        };
+    }
     if let EffectGpuSpatialPass::Bulge { grade } = pass {
         return if grade.antialias() { 8. } else { 2. };
     }
@@ -566,6 +573,13 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Flip { grade } = pass {
+        return if grade.is_frame_permutation() {
+            1.0
+        } else {
+            6.0
+        };
+    }
     if let EffectGpuSpatialPass::Bulge { grade } = pass {
         return if grade.antialias() { 32. } else { 8. };
     }
@@ -579,7 +593,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         return 30.0 * route.pass_count() as f64;
     }
     match pass.name() {
-        "box_blur" | "offset" | "mirror" | "flip" | "split" => 1.0,
+        "box_blur" | "offset" | "mirror" | "split" => 1.0,
         "channel_blur" => 3.0,
         "directional_blur" | "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "twirl" | "spherize" | "dent" | "polar_coordinates" | "lens_distortion" => 2.0,

@@ -224,41 +224,6 @@ impl EffectSpatialGpu {
         );
         Ok(destination.clone())
     }
-    /// Records the flip pass.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_flip(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniforms = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Flip,
-            &input_view,
-            &output_view,
-            &uniforms,
-        );
-        Ok(destination.clone())
-    }
     /// Records the ripple pass.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_ripple(
@@ -1999,7 +1964,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Convolution { .. }
             | EffectGpuSpatialPass::Mirror { .. }
             | EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(1),
-            EffectGpuSpatialPass::Flip { .. } => Ok(1),
+            EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(1),
             EffectGpuSpatialPass::WaveWarp { .. } => Ok(1),
             EffectGpuSpatialPass::Transform { .. } => Ok(1),
@@ -2850,17 +2815,15 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Flip { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_flip(
+                self.record_uniform_pass(
                     device,
                     encoder,
-                    params,
-                    extra,
+                    Kernel::Flip,
+                    grade.gpu_controls_for_extent(source.width(), source.height()),
                     source,
                     destination,
-                    width,
-                    height,
                 );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Ripple { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -7848,7 +7811,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 ];
             }
         }
-        pixels[16] = [0.0, 0.0, 0.0, 0.0];
+        pixels[16] = [8., -1., 0., 0.];
+        pixels[15] = [3., -2., 1., 1. / 65535.];
         pixels[81] = [2.5, -0.75, 1.25, 0.5];
         for (axis, centre, blend) in [
             (
@@ -7858,6 +7822,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             ),
             (mondrian_effects::FlipAxis::Vertical, [5.5, 4.5], 60.0),
             (mondrian_effects::FlipAxis::Both, [5.25, 4.75], 35.0),
+            (mondrian_effects::FlipAxis::Both, [6., 5.], 100.),
+            (mondrian_effects::FlipAxis::Vertical, [-0.2, 5.], 100.),
+            (mondrian_effects::FlipAxis::Both, [4.632, 3.179], 77.3),
         ] {
             let grade = mondrian_effects::FlipGrade::new(axis, centre, blend).expect("flip grade");
             let mut cpu = pixels.clone();
@@ -7874,15 +7841,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.flip-encoder"),
                 });
-            let (params, extra) = grade.gpu_controls();
             let output = executor
-                .record_flip(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
+                    &EffectGpuSpatialPass::Flip { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )

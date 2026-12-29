@@ -328,7 +328,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         exact_draw_pixels = Some(plan.draw_pixels());
                         Some(plan.scratch_bytes())
                     }
-                    EffectGpuSpatialPass::CropZoom { .. } | EffectGpuSpatialPass::Bevel { .. } => {
+                    EffectGpuSpatialPass::CropZoom { .. }
+                    | EffectGpuSpatialPass::Bevel { .. }
+                    | EffectGpuSpatialPass::Flip { .. } => {
                         Some(EffectSpatialGpu::SPATIAL_UNIFORM_BYTES)
                     }
                     EffectGpuSpatialPass::SurfaceMap { sampling: None, .. }
