@@ -2153,6 +2153,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
+            EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
@@ -2726,6 +2727,11 @@ impl EffectSpatialGpu {
                     width,
                     height,
                 );
+            }
+            EffectGpuSpatialPass::CropZoom { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.record_crop_zoom(device, encoder, *grade, source, destination);
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Mirror { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -4218,6 +4224,36 @@ impl EffectSpatialGpu {
             &uniform,
         );
         Ok(destination.clone())
+    }
+
+    pub(crate) const CROP_ZOOM_CONTROL_BYTES: u64 =
+        std::mem::size_of::<SpatialPassUniform>() as u64;
+
+    pub(crate) fn record_crop_zoom(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        grade: mondrian_effects::CropGrade,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+    ) {
+        let (width, height) = (source.width(), source.height());
+        let [params, extra] = grade.gpu_zoom_controls(width, height);
+        let uniforms = SpatialPassUniform {
+            size: [width as f32, height as f32, 0., 0.],
+            params,
+            extra,
+            aces: [0.; 4],
+            extra1: [0.; 4],
+        };
+        self.record_pass(
+            device,
+            encoder,
+            Kernel::CropZoom,
+            &source.create_view(&Default::default()),
+            &destination.create_view(&Default::default()),
+            &uniforms,
+        );
     }
 
     fn record_pass<T: bytemuck::Pod>(

@@ -87,6 +87,7 @@ kernels! {
     GridWarp => (Spatial, Primary, "grid-warp", "fs_grid_warp"),
     WireRemoval => (Spatial, Primary, "wire-removal", "fs_wire_removal"),
     RoughenEdges => (Spatial, Primary, "roughen-edges", "fs_roughen_edges"),
+    CropZoom => (Spatial, Primary, "crop-zoom", "fs_crop_zoom"),
     Mirror => (Spatial, Primary, "mirror", "fs_mirror"),
     PolarCoordinates => (Spatial, Primary, "polar-coordinates", "fs_polar"),
     LensDistortion => (Spatial, Primary, "lens-distortion", "fs_lens_distortion"),

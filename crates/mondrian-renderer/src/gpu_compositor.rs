@@ -1712,7 +1712,15 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let EffectGpuSpatialPass::OcioColorSpaceTransform { route } = pass {
+                    if let EffectGpuSpatialPass::CropZoom { grade } = pass {
+                        self.spatial.record_crop_zoom(
+                            device,
+                            encoder,
+                            *grade,
+                            &current_texture,
+                            &output.resource().texture,
+                        );
+                    } else if let EffectGpuSpatialPass::OcioColorSpaceTransform { route } = pass {
                         if working_descriptor.color_space.working() != Some(route.working_space()) {
                             return Err(GpuCompositeError::SpatialChainFailed {
                                 pass: pass.name(),
@@ -4545,6 +4553,12 @@ fn effect_uniforms_for_ops(
                 extra2: [0.0; 4],
                 extra3: [0.0; 4],
             },
+            EffectGpuPointOp::CropFeather { grade } => GpuEffectUniform {
+                header: [68, 0, 0, 0],
+                params: grade.kept_rect(),
+                color: [grade.feather(), 0., 0., 0.],
+                ..GpuEffectUniform::zeroed()
+            },
             EffectGpuPointOp::Crop { left, top, right, bottom } => GpuEffectUniform {
                 header: [5, 0, 0, 0],
                 params: [*left, *top, *right, *bottom],
@@ -5934,6 +5948,7 @@ fn clear_working_texture(
 
 #[cfg(test)]
 mod tests {
+    mod crop_zoom;
     mod point_color;
     mod surface_map;
 

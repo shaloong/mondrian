@@ -3027,6 +3027,36 @@ fn fs_polar(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return unpremultiply(sample_bilinear_premultiplied(source_position.x, source_position.y));
 }
+// Tap rejection happens before filtering so discarded colors cannot bleed
+// across a fractional crop boundary.
+fn crop_zoom_tap(at: vec2<i32>, weight: f32) -> vec4<f32> {
+    let center = vec2<f32>(at) + 0.5;
+    if (weight == 0.0 || any(center < uniforms.params.xy) || any(center >= uniforms.params.zw)) {
+        return vec4(0.0);
+    }
+    let texel = textureLoad(src, at, 0);
+    let a = weight * texel.a;
+    return vec4(a * texel.rgb, a);
+}
+
+@fragment
+fn fs_crop_zoom(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = uniforms.params.xy + position.xy * uniforms.extra.xy - 0.5;
+    let base = vec2<i32>(floor(coord));
+    let f = fract(coord);
+    var sum = crop_zoom_tap(base, (1.0 - f.x) * (1.0 - f.y));
+    sum += crop_zoom_tap(base + vec2(1, 0), f.x * (1.0 - f.y));
+    sum += crop_zoom_tap(base + vec2(0, 1), (1.0 - f.x) * f.y);
+    sum += crop_zoom_tap(base + vec2(1, 1), f.x * f.y);
+    if (sum.a <= 0.0) { return vec4(0.0); }
+    var coverage = sum.a;
+    if (uniforms.extra.z > 0.0) {
+        let margins = min(position.xy, uniforms.size.xy - position.xy);
+        coverage *= smoothstep(0.0, uniforms.extra.z, min(margins.x, margins.y));
+    }
+    return vec4(sum.rgb / sum.a, coverage);
+}
+
 @fragment
 fn fs_mirror(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);

@@ -4151,6 +4151,16 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
+        } else if (effect.header.x == 68u) {
+            let rect = effect.params * uniforms.geometry.zwzw;
+            let center = floor(position) + vec2(0.5);
+            if (any(center < rect.xy) || any(center >= rect.zw)) {
+                pixel = vec4(0.0);
+            } else if (effect.color.x > 0.0) {
+                let local = center - rect.xy;
+                let margins = min(local, rect.zw - rect.xy - local);
+                pixel.a *= smoothstep(0.0, effect.color.x, min(margins.x, margins.y));
+            }
         } else if (effect.header.x == 67u) {
             pixel = controlled_vignette_apply(pixel, position, effect);
         } else if (effect.header.x == 66u) {

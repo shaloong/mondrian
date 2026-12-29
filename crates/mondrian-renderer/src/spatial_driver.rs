@@ -286,6 +286,25 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         limit: GPU_SPATIAL_MAX_RASTER_DIMENSION,
                     });
                 }
+                let direct_controls = match pass {
+                    EffectGpuSpatialPass::CropZoom { .. } => {
+                        Some(EffectSpatialGpu::CROP_ZOOM_CONTROL_BYTES)
+                    }
+                    EffectGpuSpatialPass::SurfaceMap { sampling: None, .. }
+                    | EffectGpuSpatialPass::LightingEffects { sampling: None, .. } => {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "mapped surface requires image sampling".into(),
+                        });
+                    }
+                    EffectGpuSpatialPass::SurfaceMap { .. } => {
+                        Some(crate::mapped_surface_gpu::SURFACE_MAP_CONTROL_BYTES)
+                    }
+                    EffectGpuSpatialPass::LightingEffects { .. } => {
+                        Some(crate::mapped_surface_gpu::LIGHTING_CONTROL_BYTES)
+                    }
+                    _ => None,
+                };
                 let mut minimum_draw_passes = 1;
                 let mut exact_draw_pixels = None;
                 let passes = if let EffectGpuSpatialPass::DetailPreservingUpscale { grade } = pass {
@@ -373,20 +392,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
-                } else if let EffectGpuSpatialPass::SurfaceMap { sampling, .. }
-                | EffectGpuSpatialPass::LightingEffects { sampling, .. } = pass
-                {
-                    if sampling.is_none() {
-                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
-                            pass: pass.name(),
-                            detail: "mapped surface requires image sampling".into(),
-                        });
-                    }
-                    let payload = if matches!(pass, EffectGpuSpatialPass::SurfaceMap { .. }) {
-                        crate::mapped_surface_gpu::SURFACE_MAP_CONTROL_BYTES
-                    } else {
-                        crate::mapped_surface_gpu::LIGHTING_CONTROL_BYTES
-                    };
+                } else if let Some(payload) = direct_controls {
                     let texture_bytes = u64::from(output.width())
                         .saturating_mul(u64::from(output.height()))
                         .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);

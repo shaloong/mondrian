@@ -96,6 +96,9 @@ fn compare_grade(
     let mut peak = 0.0_f32;
     let mut change = 0.0_f32;
     for (i, (cpu, gpu)) in expected.pixels().iter().zip(&actual).enumerate() {
+        // The readback includes source-over. In particular a feathered edge
+        // can store straight color at zero coverage before composition.
+        let cpu = mondrian_effects::blend_rgba_f32_pixel([0.; 4], *cpu, 1., BlendMode::Normal);
         for c in 0..4 {
             let error = (gpu[c] - cpu[c]).abs();
             let tolerance = if c == 3 { 1e-6 } else { 1e-4 };
@@ -110,6 +113,29 @@ fn compare_grade(
     }
     assert!(change > 1e-3, "inert fixture for {op:?}");
     peak
+}
+
+#[tokio::test]
+async fn gpu_crop_feather_matches_the_cpu_kernel() {
+    let gpu = crate::GpuContext::new().await.expect("GPU required for crop parity");
+    let context = PointParityContext::new(gpu);
+    let mut peak = 0.0_f32;
+    for (insets, feather) in [
+        ([0.; 4], 3.),
+        ([0.125, 0.17, 0.21, 0.24], 2.25),
+        ([0.13, 0., 0.01, 0.08], 100.),
+        ([0.8, 0., 0.4, 0.], 1.),
+    ] {
+        let [left, top, right, bottom] = insets;
+        let grade =
+            mondrian_effects::CropGrade::new(left, top, right, bottom, false, feather).unwrap();
+        peak = peak.max(compare_grade(
+            &context,
+            WorkingColorSpace::LinearRec709,
+            EffectRenderOp::CropControlled { grade },
+        ));
+    }
+    eprintln!("Crop feather peak absolute RGBA error: {peak:e}");
 }
 
 #[tokio::test]

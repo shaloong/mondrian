@@ -467,6 +467,8 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // The bezier warp runs up to thirteen Newton iterations per pixel, and
         // every iteration evaluates the patch, both partials, and the corners.
         "bezier_warp" => 6.0,
+        // Four taps clipped against the kept source rectangle.
+        "crop_zoom" => 1.0,
         // Two clamped bilinear reads with alpha weighting and radial coordinates.
         "chromatic_aberration_removal" => 1.4,
         // One inverse perspective lookup and optional view-dependent lighting.
@@ -549,6 +551,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "channel_blur" => 3.0,
         "directional_blur" | "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "twirl" | "spherize" | "dent" | "polar_coordinates" | "lens_distortion" => 2.0,
+        "crop_zoom" => 2.0,
         "chromatic_aberration_removal" => 2.6,
         "deinterlace" => 2.4,
         "watercolor" => 9.0,
