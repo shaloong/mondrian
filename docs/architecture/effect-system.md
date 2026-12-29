@@ -17,6 +17,16 @@ cap. Preview disables the renderer's duplicate frame cache because its result
 task already owns that residency; Export instead owns one job-local rasterizer
 and no second result cache.
 
+Title measurement and drawing share a layout in
+`mondrian-renderer/src/basic_title/layout.rs`. The rasterizer resolves one
+font binding and sampling grid per request. For positioned text, the layout
+retains each line's original crop and folds those crops into one signed union.
+Measurement borrows geometry only. The consumer admits the exact output bytes
+once, before any working RGBA allocation or cache loan. The producer separately
+bounds the combined line and union pixel count. It applies title opacity to
+the composited group once and publishes frames only after the whole draw
+succeeds. Cache accounting removes both replaced and capacity-evicted frames.
+
 Effects are timeline-instance operations that transform image data through a compiled render graph.
 
 The public definition-registration error remains typed across the application
