@@ -3775,27 +3775,40 @@ fn render_timeline_frames_with_sink(
             Ok(samples) => samples,
             Err(error) => return JobExecutionResult::Failed(error.to_string()),
         };
+        // Both fields belong to one delivery frame. Keep diagnostics, cancellation
+        // and the sequential visual session bound for the whole sample pair.
+        let mut render_context = ExportFrameRenderContext {
+            media: &timeline.media,
+            color_environment: &timeline.color_environment,
+            alpha_mode,
+            delivery_pixels,
+            input_color_counts: Some(&mut frame_color_counts),
+            stage_diagnostics: Some(&mut frame_stage_diagnostics),
+            composite_diagnostics: Some(&mut frame_composite_diagnostics),
+            export_diagnostics: Some(&mut diagnostics.color),
+            visual_session,
+            cancellation: cancel,
+        };
+        let mut render_sample = |position, pixels: &mut Vec<u8>| {
+            render_sequence_sample_into(
+                timeline,
+                &mut render_context,
+                &timeline.sequence,
+                position,
+                Resolution { width, height },
+                root_color_context.clone(),
+                SequenceRenderTarget::Deliverable(pixels),
+            )
+        };
         let render_result = match samples {
             mondrian_renderer::picture_sampling::ProgramPictureSamples::Progressive(_) => {
                 let timeline_frame = match range.evaluation_frame(index) {
                     Ok(frame) => frame,
                     Err(error) => return JobExecutionResult::Failed(error),
                 };
-                render_timeline_frame_into_with_session_cancellable(
-                    timeline,
-                    timeline_frame,
-                    width,
-                    height,
-                    alpha_mode,
-                    root_color_context.clone(),
-                    delivery_pixels,
+                render_sample(
+                    FramePosition::new(timeline_frame, timeline.sequence.time_base()),
                     &mut canvas,
-                    Some(&mut frame_color_counts),
-                    Some(&mut frame_stage_diagnostics),
-                    Some(&mut frame_composite_diagnostics),
-                    Some(&mut diagnostics.color),
-                    visual_session,
-                    cancel,
                 )
             }
             mondrian_renderer::picture_sampling::ProgramPictureSamples::Interlaced {
@@ -3810,41 +3823,8 @@ fn render_timeline_frames_with_sink(
                     Ok(position) => second.with_position(position),
                     Err(error) => return JobExecutionResult::Failed(error),
                 };
-                let render_first = render_timeline_sample_into_with_session_cancellable(
-                    timeline,
-                    first.position(),
-                    width,
-                    height,
-                    alpha_mode,
-                    root_color_context.clone(),
-                    delivery_pixels,
-                    &mut first_field_canvas,
-                    Some(&mut frame_color_counts),
-                    Some(&mut frame_stage_diagnostics),
-                    Some(&mut frame_composite_diagnostics),
-                    Some(&mut diagnostics.color),
-                    visual_session,
-                    cancel,
-                );
-                render_first
-                    .and_then(|()| {
-                        render_timeline_sample_into_with_session_cancellable(
-                            timeline,
-                            second.position(),
-                            width,
-                            height,
-                            alpha_mode,
-                            root_color_context.clone(),
-                            delivery_pixels,
-                            &mut second_field_canvas,
-                            Some(&mut frame_color_counts),
-                            Some(&mut frame_stage_diagnostics),
-                            Some(&mut frame_composite_diagnostics),
-                            Some(&mut diagnostics.color),
-                            visual_session,
-                            cancel,
-                        )
-                    })
+                render_sample(first.position(), &mut first_field_canvas)
+                    .and_then(|()| render_sample(second.position(), &mut second_field_canvas))
                     .and_then(|()| {
                         crate::interlaced_delivery::assemble_interlaced_program_frame(
                             frame_contract,
@@ -4136,81 +4116,6 @@ fn render_timeline_frame_into_with_session(
     export_diagnostics: Option<&mut ExportJobColorDiagnostics>,
     visual_session: &mut ExportVisualRenderSession,
 ) -> Result<(), String> {
-    render_timeline_frame_into_with_session_cancellable(
-        timeline,
-        timeline_frame,
-        width,
-        height,
-        alpha_mode,
-        color_context,
-        delivery_pixels,
-        canvas,
-        input_color_counts,
-        stage_diagnostics,
-        composite_diagnostics,
-        export_diagnostics,
-        visual_session,
-        &ExecutionCancellationToken::new(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_timeline_frame_into_with_session_cancellable(
-    timeline: &TimelineExportSnapshot,
-    timeline_frame: i64,
-    width: u32,
-    height: u32,
-    alpha_mode: ExportAlphaMode,
-    color_context: ProgramColorContext,
-    delivery_pixels: ExportDeliveryPixelContract,
-    canvas: &mut Vec<u8>,
-    input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
-    stage_diagnostics: Option<&mut RenderColorStageDiagnostics>,
-    composite_diagnostics: Option<&mut TimelineCompositeDiagnostics>,
-    export_diagnostics: Option<&mut ExportJobColorDiagnostics>,
-    visual_session: &mut ExportVisualRenderSession,
-    cancellation: &ExecutionCancellationToken,
-) -> Result<(), String> {
-    render_timeline_sample_into_with_session_cancellable(
-        timeline,
-        FramePosition::new(timeline_frame, timeline.sequence.time_base()),
-        width,
-        height,
-        alpha_mode,
-        color_context,
-        delivery_pixels,
-        canvas,
-        input_color_counts,
-        stage_diagnostics,
-        composite_diagnostics,
-        export_diagnostics,
-        visual_session,
-        cancellation,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_timeline_sample_into_with_session_cancellable(
-    timeline: &TimelineExportSnapshot,
-    timeline_position: FramePosition,
-    width: u32,
-    height: u32,
-    alpha_mode: ExportAlphaMode,
-    color_context: ProgramColorContext,
-    delivery_pixels: ExportDeliveryPixelContract,
-    canvas: &mut Vec<u8>,
-    input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
-    stage_diagnostics: Option<&mut RenderColorStageDiagnostics>,
-    composite_diagnostics: Option<&mut TimelineCompositeDiagnostics>,
-    export_diagnostics: Option<&mut ExportJobColorDiagnostics>,
-    visual_session: &mut ExportVisualRenderSession,
-    cancellation: &ExecutionCancellationToken,
-) -> Result<(), String> {
-    let required_len = delivery_pixels.frame.canvas_len(width, height);
-    if canvas.len() != required_len {
-        canvas.resize(required_len, 0);
-    }
-
     let mut render_context = ExportFrameRenderContext {
         media: &timeline.media,
         color_environment: &timeline.color_environment,
@@ -4221,14 +4126,13 @@ fn render_timeline_sample_into_with_session_cancellable(
         composite_diagnostics,
         export_diagnostics,
         visual_session,
-        cancellation,
+        cancellation: &ExecutionCancellationToken::new(),
     };
-
-    render_sequence_sample_into(
+    render_sequence_frame_into(
         timeline,
         &mut render_context,
         &timeline.sequence,
-        timeline_position,
+        timeline_frame,
         Resolution { width, height },
         color_context,
         SequenceRenderTarget::Deliverable(canvas),
@@ -5557,7 +5461,6 @@ impl TimelineVisualExecutionIntent {
     }
 }
 
-#[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn render_sequence_frame_into(
     timeline: &TimelineExportSnapshot,
     context: &mut ExportFrameRenderContext<'_>,
@@ -5585,8 +5488,15 @@ fn render_sequence_sample_into(
     timeline_position: FramePosition,
     resolution: Resolution,
     color_context: ProgramColorContext,
-    target: SequenceRenderTarget<'_>,
+    mut target: SequenceRenderTarget<'_>,
 ) -> Result<(), String> {
+    // The delivery format alone defines byte geometry, for frames and fields.
+    if let SequenceRenderTarget::Deliverable(canvas) = &mut target {
+        canvas.resize(
+            context.delivery_pixels.frame.canvas_len(resolution.width, resolution.height),
+            0,
+        );
+    }
     let closure = prepare_export_visual_frame_closure(
         timeline,
         context.visual_session,
