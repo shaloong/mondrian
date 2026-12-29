@@ -1910,7 +1910,7 @@ pub enum EffectRenderOp {
         /// The twelve authored controls, stored as validated f64 values.
         grade: crate::BallActionGrade,
     },
-    /// Whole-frame CPU Float32 plasma generator (project-defined partial v1).
+    /// Whole-frame plasma generator with independent colour and coverage phases.
     Plasma {
         /// The twenty-four authored controls, stored as validated f64 values.
         grade: crate::PlasmaGrade,
@@ -7747,7 +7747,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::Plasma => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // A generator synthesizes every output pixel and reads no input image.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

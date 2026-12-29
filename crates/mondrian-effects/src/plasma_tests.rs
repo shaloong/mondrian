@@ -766,6 +766,67 @@ fn controlled_renderer_cancels_before_and_after_stride_without_committing_partia
 }
 
 #[test]
+fn plasma_preserves_atomic_publication_across_parallel_strides_and_a_short_tail() {
+    let (width, height) = (4097, 65);
+    let chunks = width * height / PLASMA_CHECKPOINT_STRIDE;
+    let original = [-1., 4., 1., 0.3];
+    let mut pixels = vec![original; width * height];
+    let mut calls = 0;
+    let result = apply_plasma_f32_controlled(&mut pixels, width, height, &grade(), &mut || {
+        calls += 1;
+        if calls == 4 {
+            Err("stop")
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(
+        result,
+        Err(PlasmaControlledError::Checkpoint("stop"))
+    ));
+    assert_eq!(calls, 4);
+    assert!(pixels.iter().all(|p| *p == original));
+    calls = 0;
+    apply_plasma_f32_controlled(&mut pixels, width, height, &grade(), &mut || {
+        calls += 1;
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(calls, chunks + 1);
+    for (i, pixel) in pixels.iter().enumerate() {
+        assert!(
+            close_pixel(
+                *pixel,
+                oracle_pixel(&grade(), i % width, i / width, width, height)
+            ),
+            "index {i}"
+        );
+    }
+}
+
+#[test]
+fn plasma_packs_the_projected_axes_without_a_per_pixel_map() {
+    let grade = grade_with(|p| {
+        p.scale = PLASMA_MIN_SCALE;
+        p.circles[0].center = [-2., -2., 0.];
+        p.circles[0].scale = PLASMA_MIN_SCALE;
+    });
+    let controls = grade.gpu_controls();
+    assert!(controls.gpu_words(0, 1).is_none());
+    assert!(controls.gpu_words(u32::MAX, 1).is_none());
+    assert_eq!(PlasmaGpuControls::gpu_upload_bytes(4096, 2160), 300_352);
+    let words = controls.gpu_words(8192, 1).unwrap();
+    assert_eq!(words.len(), 16 + 12 * 8193);
+    assert_eq!(&words[14..16], &[8192, 1]);
+    let i = 16 + 12 * 8191;
+    let n = (u64::from(words[i + 4]) << 32) | u64::from(words[i]);
+    assert!(n > u64::from(u32::MAX));
+    let projected = n as f64 + f64::from(f32::from_bits(words[i + 8]));
+    let expected = ((8191.5 + 2. * 8192.) * 1600f64).powi(2);
+    assert!((projected - expected).abs() < 1.);
+}
+
+#[test]
 fn raw_renderer_is_deterministic_and_controlled_render_matches_it_bitwise() {
     let mut first = vec![[0.0_f32; 4]; 80 * 45];
     let mut second = vec![[1.0_f32; 4]; 80 * 45];
@@ -780,14 +841,12 @@ fn raw_renderer_is_deterministic_and_controlled_render_matches_it_bitwise() {
 }
 
 #[test]
-fn graph_emits_one_cpu_only_full_frame_plasma_node_and_overwrites_input() {
+fn graph_emits_one_full_frame_plasma_pass_on_both_backends_and_overwrites_input() {
     let effect = crate::instantiate_effect_node(crate::EffectType::Plasma).expect("Plasma builtin");
     let definition = crate::effect_definition(&crate::EffectType::Plasma).expect("definition");
     let contract = definition.execution_contract();
-    assert_eq!(
-        contract.execution_modes,
-        crate::EffectExecutionModes::CPU_F32
-    );
+    let modes = crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32);
+    assert_eq!(contract.execution_modes, modes);
     assert_eq!(
         contract.roi_propagation,
         crate::EffectRoiPropagation::FullFrame
@@ -809,10 +868,17 @@ fn graph_emits_one_cpu_only_full_frame_plasma_node_and_overwrites_input() {
     });
     let node = plasma_nodes.next().expect("one Plasma generator node");
     assert!(plasma_nodes.next().is_none());
+    assert_eq!(compiled.node_execution_modes(node.id), Some(modes));
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+        panic!("expected one full-frame plasma pass");
+    };
+    assert_eq!(*node_id, node.id);
     assert_eq!(
-        compiled.node_execution_modes(node.id),
-        Some(crate::EffectExecutionModes::CPU_F32)
+        pass,
+        &crate::EffectGpuSpatialPass::Plasma { controls: grade().gpu_controls() }
     );
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (0, 0));
     match &node.kind {
         crate::EffectGraphNodeKind::UnaryEffect {
             op: op @ crate::EffectRenderOp::Plasma { grade: compiled_grade },
@@ -820,6 +886,7 @@ fn graph_emits_one_cpu_only_full_frame_plasma_node_and_overwrites_input() {
         } => {
             assert_eq!(*compiled_grade, grade());
             assert_eq!(op.estimated_cost(), 10);
+            assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 1);
         }
         other => panic!("unexpected Plasma node: {other:?}"),
     }

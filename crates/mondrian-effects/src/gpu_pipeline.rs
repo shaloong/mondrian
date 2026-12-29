@@ -163,7 +163,12 @@ pub enum EffectGpuSpatialPass {
         /// Authored conversion parameters.
         grade: crate::PolarCoordinatesGrade,
     },
-    /// Camera lens flare added over the source frame.
+    /// Four procedural radial fields evaluated at the actual raster size.
+    Plasma {
+        /// Validated circle geometry, profiles and phase controls.
+        controls: crate::plasma::PlasmaGpuControls,
+    },
+    /// Tapered elliptical magnification.
     Bulge {
         /// The authored bulge controls.
         grade: crate::BulgeGrade,
@@ -705,6 +710,7 @@ impl EffectGpuSpatialPass {
             Self::Minimax { .. } => "minimax",
             Self::LensFlare { .. } => "lens_flare",
             Self::Bulge { .. } => "bulge",
+            Self::Plasma { .. } => "plasma",
             Self::Split { .. } => "split",
             Self::LinearColorKey { .. } => "linear_color_key",
             Self::ColorOffset { .. } => "color_offset",
@@ -834,6 +840,7 @@ impl EffectGpuSpatialPass {
             Self::Minimax { .. } => u32::MAX,
             Self::LensFlare { .. } => 0,
             Self::Bulge { .. } => u32::MAX,
+            Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
             Self::LinearColorKey { .. } => 0,
             Self::ColorOffset { grade } => grade.halo_pixels(),
@@ -985,6 +992,7 @@ impl EffectGpuSpatialPass {
             Self::Minimax { .. } => u32::MAX,
             Self::LensFlare { .. } => 0,
             Self::Bulge { .. } => u32::MAX,
+            Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
             Self::LinearColorKey { .. } => 0,
             Self::ColorOffset { grade } => grade.halo_pixels(),
@@ -1694,6 +1702,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::Offset { grade } => Some(EffectGpuSpatialPass::Offset { grade: *grade }),
         EffectRenderOp::Bulge { grade } => Some(EffectGpuSpatialPass::Bulge { grade: *grade }),
+        EffectRenderOp::Plasma { grade } => {
+            Some(EffectGpuSpatialPass::Plasma { controls: grade.gpu_controls() })
+        }
         EffectRenderOp::Twirl { grade } => Some(EffectGpuSpatialPass::Twirl { grade: *grade }),
         EffectRenderOp::Spherize { grade } => {
             Some(EffectGpuSpatialPass::Spherize { grade: *grade })

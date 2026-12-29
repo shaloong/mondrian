@@ -1,17 +1,10 @@
-//! Partial CPU Float32 Plasma (`builtin.plasma`, GEN-05 project-defined v1).
-//!
-//! This module implements the optional, deliberately bounded v1 contract in
-//! `.work/gen05-design.md`. It is not a claim of Adobe/Resolve host parity:
-//! the 24 authored controls, their ranges and defaults, the four radial
-//! profiles, the echo depth meaning, the five combining operations and the
-//! straight-alpha channel synthesis are all project-authored choices.
-//!
-//! The effect is a pure, stateless, full-frame generator. Every nonempty
-//! frame is rebuilt from four procedural circular fields using f64
-//! intermediates, with a single f32 rounding at the final store. There is no
-//! input, mask, textual source, GPU path, external resource or temporal state.
-//! The 15 covered workbook rows expand to 24 controls; the eight frame/host
-//! rows and forty Gamut/color-management rows remain outside this v1 contract.
+//! Full-frame procedural plasma in straight RGBA. Four radial fields feed
+//! a common oscillator with independent colour and coverage phases.
+//! The CPU evaluates in f64. The GPU shares the projected geometry, with
+//! separate integer and fractional distance terms for long, narrow grids.
+
+mod gpu;
+pub use gpu::PlasmaGpuControls;
 
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
@@ -757,6 +750,11 @@ fn profile(kind: PlasmaCircleType, q: f64) -> f64 {
 }
 
 fn echo_profile(kind: PlasmaCircleType, q: f64, depth: u8) -> f64 {
+    // Both periodic profiles repeat every half turn in q, exactly the
+    // spacing of an echo. Their normalized sum is the first tap.
+    if depth == 0 || matches!(kind, PlasmaCircleType::Rings | PlasmaCircleType::Bands) {
+        return profile(kind, q);
+    }
     let mut sum = 0.0_f64;
     let mut norm = 0.0_f64;
     let mut weight = 1.0_f64;
@@ -782,13 +780,57 @@ fn combine_fields(operation: PlasmaOperation, fields: [f64; 4]) -> f64 {
     }
 }
 
+impl PlasmaGrade {
+    fn channel_phases(&self) -> [f64; 4] {
+        let offsets = [
+            self.red_phase,
+            self.green_phase,
+            self.blue_phase,
+            self.alpha_phase,
+        ];
+        std::array::from_fn(|i| (self.phase + offsets[i] + CHANNEL_BASELINE[i]).fract())
+    }
+
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            centre: self.circles.map(|c| [c.center[0], c.center[1]]),
+            inverse_radius: self.circles.map(|c| 4. / (self.scale * c.scale)),
+        }
+    }
+}
+
+/// Normalized circle geometry is resolved only on the actual raster.
+/// Each axis contributes independently to the squared radial distance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Geometry {
+    centre: [[f64; 2]; 4],
+    inverse_radius: [f64; 4],
+}
+
+impl Geometry {
+    fn projected(self, width: usize, height: usize) -> Self {
+        Self {
+            centre: self.centre.map(|[x, y]| [x * width as f64, y * height as f64]),
+            inverse_radius: self.inverse_radius.map(|r| r / width.min(height) as f64),
+        }
+    }
+
+    #[inline]
+    fn squared(&self, axis: usize, index: usize) -> [f64; 4] {
+        std::array::from_fn(|i| {
+            let d = (index as f64 + 0.5 - self.centre[i][axis]) * self.inverse_radius[i];
+            d * d
+        })
+    }
+}
+
 /// Renders one validated grade into a caller-owned frame raster.
 ///
 /// The destination is row-major straight RGBA with exactly `width * height`
 /// samples. Empty extents are a no-op returning `Ok(false)` before touching
 /// the buffer or calling `checkpoint`. A nonempty frame first calls
 /// `checkpoint`, then calls it again after every [`PLASMA_CHECKPOINT_STRIDE`]
-/// processed pixels in raster order. A failure or cancellation can leave
+/// completed pixels. A failure or cancellation can leave
 /// partially written samples in this low-level destination; the controlled
 /// dispatcher adapter publishes only a fully successful frame.
 fn render_plasma_into<E>(
@@ -807,62 +849,76 @@ fn render_plasma_into<E>(
     }
     checkpoint().map_err(PlasmaControlledError::Checkpoint)?;
 
-    let width_f = width as f64;
-    let height_f = height as f64;
-    let minimum_dimension = width_f.min(height_f);
-    let half_width = width_f / 2.0;
-    let half_height = height_f / 2.0;
-    let center_project = |center: [f64; 3]| -> [f64; 2] {
-        [
-            (center[0] - 0.5) * width_f / minimum_dimension,
-            (center[1] - 0.5) * height_f / minimum_dimension,
-        ]
+    let field = grade.geometry().projected(width, height);
+    // The four channels differ only by a fixed phase. Rotate the shared
+    // oscillator once per pixel, retaining f64 up to the final store.
+    let rotations = grade.channel_phases().map(|phase| (TAU * phase).sin_cos());
+    let render = |start: usize, mut block: &mut [[f32; 4]]| -> Result<(), PlasmaError> {
+        let (mut row, mut first) = (start / width, start % width);
+        while !block.is_empty() {
+            let (line, rest) = block.split_at_mut(block.len().min(width - first));
+            let y = field.squared(1, row);
+            for (column, pixel) in line.iter_mut().enumerate() {
+                let x = field.squared(0, first + column);
+                let fields = std::array::from_fn(|i| {
+                    let circle = grade.circles[i];
+                    let q = (x[i] + y[i]).sqrt();
+                    circle.weight * echo_profile(circle.profile, q, grade.depth)
+                });
+                let s = combine_fields(grade.operation, fields);
+                if !s.is_finite() || !fields.iter().all(|v| v.is_finite()) {
+                    return Err(PlasmaError::NonFiniteOutput);
+                }
+                let (sin, cos) = (2. * TAU * s).sin_cos();
+                *pixel = rotations.map(|(a, b)| {
+                    let value = 0.5 + 0.5 * (cos * b - sin * a);
+                    canonical_zero_f32(value.clamp(0., 1.) as f32)
+                });
+            }
+            first = 0;
+            row += 1;
+            block = rest;
+        }
+        Ok(())
     };
-    let centers = grade.circles.map(|circle| center_project(circle.center));
-    let radii = grade.circles.map(|circle| 0.25 * grade.scale * circle.scale);
-    let channel_phases = [
-        grade.red_phase,
-        grade.green_phase,
-        grade.blue_phase,
-        grade.alpha_phase,
-    ];
 
-    let mut processed = 0_usize;
-    for row in 0..height {
-        let y = (row as f64 + 0.5 - half_height) / minimum_dimension;
-        for column in 0..width {
-            let x = (column as f64 + 0.5 - half_width) / minimum_dimension;
-            let mut fields = [0.0_f64; 4];
-            for index in 0..4 {
-                let q = (x - centers[index][0]).hypot(y - centers[index][1]) / radii[index];
-                let field = grade.circles[index].weight
-                    * echo_profile(grade.circles[index].profile, q, grade.depth);
-                if !field.is_finite() {
-                    return Err(PlasmaError::NonFiniteOutput.into());
-                }
-                fields[index] = field;
+    // The cancellation hook belongs to the caller and need not be Send.
+    // Report exactly one completion per full stride. Dropping the receiver
+    // on failure stops the workers at their next completion boundary.
+    const STRIDE: usize = PLASMA_CHECKPOINT_STRIDE;
+    let chunks = total / STRIDE;
+    let (full, tail) = output.split_at_mut(chunks * STRIDE);
+    let workers = crate::parallel::worker_count(chunks);
+    if workers == 1 {
+        for (i, block) in full.chunks_exact_mut(STRIDE).enumerate() {
+            render(i * STRIDE, block)?;
+            checkpoint().map_err(PlasmaControlledError::Checkpoint)?;
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<(), PlasmaControlledError<E>> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(workers);
+            let span = chunks.div_ceil(workers) * STRIDE;
+            for (i, band) in full.chunks_mut(span).enumerate() {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    for (j, block) in band.chunks_exact_mut(STRIDE).enumerate() {
+                        let result = render(i * span + j * STRIDE, block);
+                        let failed = result.is_err();
+                        if tx.send(result).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
             }
-            let s = combine_fields(grade.operation, fields);
-            if !s.is_finite() {
-                return Err(PlasmaError::NonFiniteOutput.into());
-            }
-            let mut pixel = [0.0_f32; 4];
-            for channel in 0..4 {
-                let u = 2.0 * s + grade.phase + channel_phases[channel] + CHANNEL_BASELINE[channel];
-                let value = 0.5 + 0.5 * (TAU * u).cos();
-                let rounded = value as f32;
-                if !value.is_finite() || !rounded.is_finite() {
-                    return Err(PlasmaError::NonFiniteOutput.into());
-                }
-                pixel[channel] = canonical_zero_f32(rounded);
-            }
-            output[row * width + column] = pixel;
-            processed += 1;
-            if processed.is_multiple_of(PLASMA_CHECKPOINT_STRIDE) {
+            drop(tx);
+            for result in rx {
+                result?;
                 checkpoint().map_err(PlasmaControlledError::Checkpoint)?;
             }
-        }
+            Ok(())
+        })?;
     }
+    render(chunks * STRIDE, tail)?;
     Ok(true)
 }
 

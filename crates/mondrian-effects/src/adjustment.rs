@@ -1850,8 +1850,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::PixelPolly { .. } => 0,
         // Ball Action owns only its heap cell-mean table; no full-frame plane.
         EffectRenderOp::BallAction { .. } => 0,
-        // Plasma keeps no owned scratch at all: every per-pixel value is a scalar.
-        EffectRenderOp::Plasma { .. } => 0,
+        // The cancellable generator publishes its private output only on success.
+        EffectRenderOp::Plasma { .. } => 1,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
