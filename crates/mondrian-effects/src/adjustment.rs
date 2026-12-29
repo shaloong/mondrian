@@ -3727,13 +3727,19 @@ fn apply_render_op_f32_region_impl<E>(
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
             Ok(true)
         }
-        EffectRenderOp::Mosaic { grade } => crate::mosaic::apply_mosaic_f32_controlled(
-            working,
-            width as usize,
-            height as usize,
-            *grade,
-            checkpoint,
-        ),
+        EffectRenderOp::Mosaic { grade } => {
+            // A tile-local origin would shift the grid and omit parts of edge blocks.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::mosaic::apply_mosaic_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
         EffectRenderOp::Threshold { grade } => {
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
             Ok(true)

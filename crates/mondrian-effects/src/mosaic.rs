@@ -72,41 +72,6 @@ impl MosaicGrade {
             0.0,
         ]
     }
-
-    /// The block colour at the top-left corner of one block.
-    fn block_colour(
-        &self,
-        source: &[[f32; 4]],
-        width: usize,
-        height: usize,
-        x0: usize,
-        y0: usize,
-    ) -> [f32; 4] {
-        let x1 = (x0 + self.horizontal as usize).min(width);
-        let y1 = (y0 + self.vertical as usize).min(height);
-        if self.sharp_colors {
-            return source[y0 * width + x0];
-        }
-        let mut sum = [0.0_f32; 4];
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel = source[y * width + x];
-                let alpha = pixel[3].clamp(0.0, 1.0);
-                sum[0] += pixel[0] * alpha;
-                sum[1] += pixel[1] * alpha;
-                sum[2] += pixel[2] * alpha;
-                sum[3] += alpha;
-            }
-        }
-        let samples = ((x1 - x0) * (y1 - y0)) as f32;
-        let coverage = sum[3] / samples;
-        if sum[3] <= 0.0 {
-            return [0.0; 4];
-        }
-        // sum[0..3] are premultiplied sums, so dividing by the summed coverage
-        // yields the straight colour, while `coverage` stays the mean alpha.
-        [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], coverage]
-    }
 }
 
 /// Applies the mosaic grid, reporting cooperatively through `checkpoint`.
@@ -117,26 +82,59 @@ pub fn apply_mosaic_f32_controlled<E>(
     grade: MosaicGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 || pixels.len() != width * height {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Ok(false);
     }
-    let source = pixels.to_vec();
-    let step_x = grade.horizontal as usize;
-    let step_y = grade.vertical as usize;
-    let mut written = 0_usize;
-    for y0 in (0..height).step_by(step_y) {
-        for x0 in (0..width).step_by(step_x) {
-            let color = grade.block_colour(&source, width, height, x0, y0);
-            let x1 = (x0 + step_x).min(width);
-            let y1 = (y0 + step_y).min(height);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    pixels[y * width + x] = color;
-                    written += 1;
+    checkpoint()?;
+    if grade.is_identity() {
+        return Ok(true);
+    }
+    let block_width = grade.horizontal as usize;
+    let band_height = height.min(grade.vertical as usize);
+    let mut work = 0;
+    let mut visit = |count: usize| -> Result<(), E> {
+        work += count;
+        if work >= 65_536 {
+            checkpoint()?;
+            work = 0;
+        }
+        Ok(())
+    };
+    // Blocks partition the input. Consume a whole block before overwriting
+    // any part of it, so no snapshot or per-block allocation is needed.
+    for band in pixels.chunks_mut(width * band_height) {
+        for x in (0..width).step_by(block_width) {
+            let len = (width - x).min(block_width);
+            let color = if grade.sharp_colors {
+                band[x]
+            } else {
+                let mut sum = [0.0_f64; 4];
+                for row in band.chunks_exact(width) {
+                    visit(len)?;
+                    for &[r, g, b, a] in &row[x..x + len] {
+                        let a = f64::from(a.clamp(0., 1.));
+                        sum[0] += f64::from(r) * a;
+                        sum[1] += f64::from(g) * a;
+                        sum[2] += f64::from(b) * a;
+                        sum[3] += a;
+                    }
                 }
-            }
-            if written % 65_536 < step_x * step_y {
-                checkpoint()?;
+                let [r, g, b, a] = sum;
+                let samples = (len * (band.len() / width)) as f64;
+                if a <= 0. {
+                    [0.; 4]
+                } else {
+                    [
+                        (r / a) as f32,
+                        (g / a) as f32,
+                        (b / a) as f32,
+                        (a / samples) as f32,
+                    ]
+                }
+            };
+            for row in band.chunks_exact_mut(width) {
+                visit(len)?;
+                row[x..x + len].fill(color);
             }
         }
     }
@@ -272,6 +270,26 @@ mod tests {
     fn rejects_frames_whose_extent_disagrees_with_the_buffer() {
         let mut pixels = vec![[0.0; 4]; 3];
         assert!(!mosaic_frame_f32(&mut pixels, 2, 2, grade(2, 2)));
+    }
+
+    #[test]
+    fn a_large_constant_block_stays_constant_and_can_cancel_during_reduction() {
+        let value = [0.33, 0.45, 2.6, 0.37];
+        let mut pixels = vec![value; 512 * 513];
+        let mut calls = 0;
+        let whole = grade(4000, 4000);
+        let result = apply_mosaic_f32_controlled(&mut pixels, 512, 513, whole, &mut || {
+            calls += 1;
+            if calls == 2 {
+                Err("stop")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("stop"));
+        assert!(pixels.iter().all(|p| *p == value));
+        assert!(mosaic_frame_f32(&mut pixels, 512, 513, whole));
+        assert!(pixels.iter().all(|p| *p == value));
     }
 
     #[test]

@@ -4421,6 +4421,18 @@ fn mosaic_averages_blocks_on_scene_linear_float_frames() {
         .expect("author vertical block");
     let compiled = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
         .expect("compile mosaic");
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    assert!(matches!(
+        pipeline.stages(),
+        [crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::Mosaic { .. },
+            ..
+        }]
+    ));
     let input = [[0.2, 0.2, 0.2, 1.0], [0.6, 0.6, 0.6, 1.0]];
     let output = crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &compiled, 0)
         .expect("execute mosaic");
