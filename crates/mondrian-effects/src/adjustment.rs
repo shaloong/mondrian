@@ -1961,7 +1961,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Mirror { .. } => 0,
         EffectRenderOp::PolarCoordinates { .. } => 0,
         EffectRenderOp::LensFlare { .. } => 0,
-        EffectRenderOp::Bulge { .. } => 0,
+        EffectRenderOp::Bulge { grade } => !grade.is_identity() as usize,
         EffectRenderOp::Split { .. } => 0,
         EffectRenderOp::ColorOffset { .. } => 0,
         EffectRenderOp::Extract { .. } => 0,
@@ -2873,13 +2873,18 @@ fn apply_render_op_f32_region_impl<E>(
             *grade,
             checkpoint,
         ),
-        EffectRenderOp::Bulge { grade } => crate::bulge::apply_bulge_f32_controlled(
-            working,
-            region.width as usize,
-            region.height as usize,
-            *grade,
-            checkpoint,
-        ),
+        EffectRenderOp::Bulge { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::bulge::apply_bulge_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
         EffectRenderOp::Flip { grade } => crate::flip::apply_flip_f32_controlled(
             working,
             region.width as usize,

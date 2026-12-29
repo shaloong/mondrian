@@ -7498,6 +7498,42 @@ fn bulge_defaults_reach_the_operation() {
 }
 
 #[test]
+fn bulge_graph_reaches_a_single_gpu_pass_and_accounts_for_the_source_copy() {
+    let effect = author_bulge(&[
+        ("radius_x", PropertyValue::Float(4.)),
+        ("radius_y", PropertyValue::Float(1.)),
+        ("centre_x", PropertyValue::Float(4.)),
+        ("centre_y", PropertyValue::Float(0.)),
+        ("height", PropertyValue::Float(1.)),
+    ]);
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+        panic!("expected a single bulge pass")
+    };
+    let crate::EffectGpuSpatialPass::Bulge { grade } = pass else {
+        panic!("unexpected pass {pass:?}")
+    };
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        (u32::MAX, u32::MAX)
+    );
+    let op = EffectRenderOp::Bulge { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    let mut input = [[0., 4., 0., 0.]; 9];
+    input[4] = [2., 0., -1., 1.];
+    let output =
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &graph, 0).unwrap();
+    let p = output.pixels()[5];
+    assert_eq!(&p[..3], &[2., 0., -1.]);
+    assert!(p[3] > 0. && p[3] < 1.);
+}
+
+#[test]
 fn bulge_authored_state_reaches_the_operation() {
     let effect = author_bulge(&[
         ("radius_x", PropertyValue::Float(20.0)),

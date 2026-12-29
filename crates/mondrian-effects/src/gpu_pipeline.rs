@@ -1693,6 +1693,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::RadialBlur { grade: *grade })
         }
         EffectRenderOp::Offset { grade } => Some(EffectGpuSpatialPass::Offset { grade: *grade }),
+        EffectRenderOp::Bulge { grade } => Some(EffectGpuSpatialPass::Bulge { grade: *grade }),
         EffectRenderOp::Twirl { grade } => Some(EffectGpuSpatialPass::Twirl { grade: *grade }),
         EffectRenderOp::Spherize { grade } => {
             Some(EffectGpuSpatialPass::Spherize { grade: *grade })

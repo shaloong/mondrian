@@ -1,22 +1,11 @@
-//! Bulge: magnifies an elliptical region of the frame.
-//!
-//! The effect list names the horizontal and vertical radius, the centre, a
-//! height between -4 and 4, a taper radius, an antialias switch and a pin
-//! switch. It does not define how those numbers map to pixels, so the mapping
-//! is defined here and nowhere else:
-//!
-//! * the height is a power of two magnification, so `height = 0` is the exact
-//!   identity and `height = 1` doubles the middle of the ellipse,
-//! * the magnification falls off as `(1 - d^2)^2` inside the ellipse, where
-//!   `d` is the ellipse-normalised distance, which keeps the rim continuous
-//!   and its slope zero,
-//! * beyond the rim the taper radius fades the remaining magnification out
-//!   over that many pixels,
-//! * pinning pulls samples back onto the rim, so the ellipse never reaches
-//!   content outside its own footprint, and
-//! * the antialias switch averages four sub-pixel samples instead of one.
+//! A tapered elliptical magnifier in straight-alpha working space.
+//! Taper extends the two axes before applying one continuous squared falloff.
+//! Pinning limits the inverse sample to the rim, including for negative height.
 
-use crate::resample::sample_bilinear_clamped;
+mod profile;
+
+use crate::coverage::straight_rgba_from_premultiplied;
+use profile::{Axis, Profile};
 
 /// Smallest accepted ellipse radius, in pixels.
 pub const BULGE_MIN_RADIUS_PIXELS: f32 = 0.0;
@@ -32,7 +21,6 @@ pub const BULGE_MIN_HEIGHT: f32 = -4.0;
 pub const BULGE_MAX_HEIGHT: f32 = 4.0;
 
 const EPSILON: f32 = 1.0e-6;
-const CHECKPOINT_PIXELS: usize = 4_096;
 
 /// Reason a [`BulgeGrade`] could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,60 +127,13 @@ impl BulgeGrade {
     }
 
     /// Whether the grade leaves the frame untouched.
-    pub fn is_identity(&self) -> bool {
+    pub const fn is_identity(&self) -> bool {
         self.height.abs() <= EPSILON
             || self.radius[0].abs() <= EPSILON
             || self.radius[1].abs() <= EPSILON
     }
 
-    /// Magnification applied at one ellipse-normalised distance.
-    fn magnification(&self, distance: f64, rim_pixels: f64) -> f64 {
-        let factor = f64::from(self.height).exp2();
-        if distance <= 1.0 {
-            let falloff = 1.0 - distance * distance;
-            return 1.0 + (factor - 1.0) * falloff * falloff;
-        }
-        if self.taper_radius <= EPSILON || rim_pixels <= f64::EPSILON {
-            return 1.0;
-        }
-        let beyond = (distance - 1.0) * rim_pixels;
-        if beyond >= f64::from(self.taper_radius) {
-            return 1.0;
-        }
-        let falloff = 1.0 - beyond / f64::from(self.taper_radius);
-        1.0 + (factor - 1.0) * falloff * falloff
-    }
-
-    /// Maps one destination coordinate back into the source frame.
-    fn source_position(&self, column: f64, row: f64) -> (f64, f64) {
-        let centre_x = f64::from(self.centre[0]);
-        let centre_y = f64::from(self.centre[1]);
-        let delta_x = column - centre_x;
-        let delta_y = row - centre_y;
-        let radius_x = f64::from(self.radius[0].max(EPSILON));
-        let radius_y = f64::from(self.radius[1].max(EPSILON));
-        let normalized_x = delta_x / radius_x;
-        let normalized_y = delta_y / radius_y;
-        let distance = normalized_x.hypot(normalized_y);
-        if distance <= f64::EPSILON {
-            return (column, row);
-        }
-        if self.pinned && distance > 1.0 {
-            // Pull the sample back onto the rim so the ellipse never reaches
-            // content outside its own footprint.
-            return (
-                centre_x + normalized_x / distance * radius_x,
-                centre_y + normalized_y / distance * radius_y,
-            );
-        }
-        let magnification = self.magnification(distance, radius_x.min(radius_y)).max(1.0e-6);
-        (
-            centre_x + delta_x / magnification,
-            centre_y + delta_y / magnification,
-        )
-    }
-
-    /// Applies the bulge to one straight-alpha pixel of a frame snapshot.
+    /// Filter one pixel of a straight-alpha snapshot using the frame kernel.
     pub fn apply(
         &self,
         frame: &[[f32; 4]],
@@ -201,27 +142,15 @@ impl BulgeGrade {
         column: usize,
         row: usize,
     ) -> [f32; 4] {
-        let offsets: &[[f64; 2]] = if self.antialias {
-            &[[-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]]
-        } else {
-            &[[0.0, 0.0]]
-        };
-        let mut accumulated = [0.0_f64; 4];
-        for offset in offsets {
-            let (sample_x, sample_y) =
-                self.source_position(column as f64 + offset[0], row as f64 + offset[1]);
-            let sample = sample_bilinear_clamped(frame, width, height, sample_x, sample_y);
-            for channel in 0..4 {
-                accumulated[channel] += f64::from(sample[channel]);
-            }
+        if self.is_identity() {
+            return frame[row * width + column];
         }
-        let divisor = offsets.len() as f64;
-        [
-            (accumulated[0] / divisor) as f32,
-            (accumulated[1] / divisor) as f32,
-            (accumulated[2] / divisor) as f32,
-            (accumulated[3] / divisor) as f32,
-        ]
+        let image = Image::<false>::new(frame, width, height, *self);
+        image.pixel(
+            column,
+            frame[row * width + column],
+            image.profile.axes(1, row),
+        )
     }
 
     /// Packs the grade for the GPU spatial uniforms.
@@ -243,6 +172,104 @@ impl BulgeGrade {
     }
 }
 
+// Add the signed centre and offset in Q24, just like the shader. A single
+// f32 sum can round away small bilinear weights on large canvases.
+#[derive(Clone, Copy)]
+struct Origin(i64);
+
+impl Origin {
+    const UNIT: f32 = 16_777_216.;
+
+    fn new(centre: f32) -> Self {
+        // Leave one bit of headroom for the offset. Even before pinning
+        // its magnitude is bounded by 2^32 grid units times a gain of 16.
+        Self(((centre * Self::UNIT) as i64).clamp(i64::MIN / 2, i64::MAX / 2))
+    }
+
+    fn coordinate(self, offset: f32, limit: usize) -> (usize, usize, f32) {
+        let q = (self.0 + (offset * Self::UNIT) as i64).max(0);
+        let first = (q >> 24) as usize;
+        if first >= limit {
+            return (limit, limit, 0.);
+        }
+        (first, first + 1, (q & 0xff_ffff) as f32 / Self::UNIT)
+    }
+}
+
+fn associated([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    let a = a.clamp(0., 1.);
+    [r * a, g * a, b * a, a]
+}
+
+struct Image<'a, const PREMULTIPLIED: bool> {
+    data: &'a [[f32; 4]],
+    width: usize,
+    height: usize,
+    centre: [Origin; 2],
+    profile: Profile,
+}
+
+impl<'a, const PREMULTIPLIED: bool> Image<'a, PREMULTIPLIED> {
+    fn new(data: &'a [[f32; 4]], width: usize, height: usize, grade: BulgeGrade) -> Self {
+        Self {
+            data,
+            width,
+            height,
+            centre: grade.centre.map(Origin::new),
+            profile: Profile::new(grade),
+        }
+    }
+
+    fn sample(&self, offset: [f32; 2]) -> [f32; 4] {
+        let (x0, x1, fx) = self.centre[0].coordinate(offset[0], self.width - 1);
+        let (y0, y1, fy) = self.centre[1].coordinate(offset[1], self.height - 1);
+        let load = |x: usize, y: usize| {
+            let pixel = self.data[y * self.width + x];
+            if PREMULTIPLIED {
+                pixel
+            } else {
+                associated(pixel)
+            }
+        };
+        let mix =
+            |a: [f32; 4], b: [f32; 4], f: f32| std::array::from_fn(|i| a[i] * (1. - f) + b[i] * f);
+        mix(
+            mix(load(x0, y0), load(x1, y0), fx),
+            mix(load(x0, y1), load(x1, y1), fx),
+            fy,
+        )
+    }
+
+    fn pixel(&self, column: usize, original: [f32; 4], ys: [Axis; 2]) -> [f32; 4] {
+        let xs = self.profile.axes(0, column);
+        if !self.profile.antialias {
+            return self.profile.position(xs[0], ys[0]).map_or(original, |p| {
+                straight_rgba_from_premultiplied(self.sample(p))
+            });
+        }
+        let mut sum = [0.; 4];
+        let mut active = false;
+        for y in ys {
+            for x in xs {
+                let sample = if let Some(p) = self.profile.position(x, y) {
+                    active = true;
+                    self.sample(p)
+                } else {
+                    associated(original)
+                };
+                for c in 0..4 {
+                    sum[c] += sample[c];
+                }
+            }
+        }
+        if active {
+            straight_rgba_from_premultiplied(sum.map(|v| v * 0.25))
+        } else {
+            original
+        }
+    }
+}
+
 /// Applies the bulge to a whole frame, returning whether anything changed.
 pub fn bulge_frame_f32(
     pixels: &mut [[f32; 4]],
@@ -261,29 +288,49 @@ pub(crate) fn apply_bulge_f32_controlled<E>(
     grade: BulgeGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    let expected = width.checked_mul(height).unwrap_or(0);
-    if width == 0 || height == 0 || pixels.len() != expected {
+    if width == 0
+        || height == 0
+        || width.checked_mul(height) != Some(pixels.len())
+        || grade.is_identity()
+    {
         return Ok(false);
     }
-    if grade.is_identity() {
-        return Ok(false);
-    }
-    crate::straight_alpha::premultiply_rgba_controlled(pixels, checkpoint)?;
-    let source = pixels.to_vec();
-    let written = std::sync::atomic::AtomicBool::new(false);
-    crate::parallel::for_each_row_band(pixels, width, 0..height, |first_row, band| {
-        for (offset, pixel) in band.chunks_mut(width).enumerate() {
-            let row = first_row + offset;
-            for (column, destination) in pixel.iter_mut().enumerate() {
-                *destination = grade.apply(&source, width, height, column, row);
-            }
-        }
-        written.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = CHECKPOINT_PIXELS;
-    });
     checkpoint()?;
-    crate::straight_alpha::unpremultiply_rgba_controlled(pixels, checkpoint)?;
-    Ok(written.load(std::sync::atomic::Ordering::Relaxed))
+    let profile = Profile::new(grade);
+    let columns = profile.span(0, width);
+    let rows = profile.span(1, height);
+    if rows.is_empty() || columns.is_empty() {
+        return Ok(true);
+    }
+    // Associate once per source texel. The destination still holds its
+    // straight original for unaffected taps and for cancellation.
+    let mut source = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(65_536) {
+        source.extend(chunk.iter().copied().map(associated));
+        checkpoint()?;
+    }
+    let image = Image::<true>::new(&source, width, height, grade);
+    // Give parallel workers up to a megapixel per band. Split unusually
+    // wide rows separately to keep cancellation responsive on a single row.
+    const BATCH: usize = 262_144;
+    let row_count = (4 * BATCH / columns.len()).max(1);
+    for start in (rows.start..rows.end).step_by(row_count) {
+        let end = (start + row_count).min(rows.end);
+        for left in (columns.start..columns.end).step_by(BATCH) {
+            let right = (left + BATCH).min(columns.end);
+            crate::parallel::for_each_row_band(pixels, width, start..end, |first, band| {
+                for (i, line) in band.chunks_exact_mut(width).enumerate() {
+                    let y = first + i;
+                    let ys = image.profile.axes(1, y);
+                    for (j, pixel) in line[left..right].iter_mut().enumerate() {
+                        *pixel = image.pixel(left + j, *pixel, ys);
+                    }
+                }
+            });
+            checkpoint()?;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -453,6 +500,97 @@ mod tests {
         assert!(bulge_frame_f32(&mut first, 9, 9, grade([4.0, 4.0], 1.5)));
         assert!(bulge_frame_f32(&mut second, 9, 9, grade([4.0, 4.0], 1.5)));
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_taper_is_continuous_at_both_the_original_and_the_extended_rim() {
+        let grade = BulgeGrade::new([8., 5.], [16., 3.], 2., 4., false, false).unwrap();
+        let frame = frame(40, 7);
+        let sample = |x| grade.apply(&frame, 40, 7, x, 3)[0];
+        for x in 16..=30 {
+            let d = (x as f64 - 16.) / 12.;
+            let scale = 1. / (1. + 3. * (1. - d * d).max(0.).powi(2));
+            let expected = 16. + (x as f64 - 16.) * scale;
+            assert!((f64::from(sample(x)) - expected).abs() < 1e-5);
+            if x > 16 {
+                assert!(sample(x) > sample(x - 1));
+            }
+        }
+        assert_eq!(sample(28), 28.);
+        assert!(sample(24) < 24.);
+    }
+
+    #[test]
+    fn pinning_limits_minified_samples_on_both_sides_of_the_rim() {
+        let pixels = frame(65, 3);
+        let grade = BulgeGrade::new([10., 2.], [32., 1.], -4., 0., false, true).unwrap();
+        for x in 0..65 {
+            let sample = grade.apply(&pixels, 65, 3, x, 1)[0];
+            assert!((22. - 1e-5..=42. + 1e-5).contains(&sample));
+        }
+        // At a fifth of the radius, unrestricted inverse magnification
+        // would already read beyond the rim.
+        assert!((grade.apply(&pixels, 65, 3, 34, 1)[0] - 42.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn antialias_leaves_unaffected_impulses_and_hidden_colors_bit_exact() {
+        let mut pixels = vec![[0.; 4]; 33 * 17];
+        pixels[6] = [3., -1., 0., 1.];
+        pixels[7] = [42., 0., 0., 0.];
+        pixels[8 * 33 + 17] = [1., -2., 4., 1. / 65535.];
+        let original = pixels.clone();
+        let grade = BulgeGrade::new([5., 4.], [16., 8.], 2., 0., true, false).unwrap();
+        assert!(bulge_frame_f32(&mut pixels, 33, 17, grade));
+        assert_eq!(&pixels[..33], &original[..33]);
+        let p = pixels[8 * 33 + 18];
+        assert!(p[3] > 0. && p[3] < 1. / 65535.);
+        assert_eq!(&p[..3], &[1., -2., 4.]);
+        for (i, pixel) in pixels.iter().enumerate() {
+            assert_eq!(*pixel, grade.apply(&original, 33, 17, i % 33, i / 33));
+        }
+    }
+
+    #[test]
+    fn cancellation_never_leaves_an_associated_snapshot_in_the_output() {
+        let grade = BulgeGrade::new([2., 2.], [0., 0.], 1., 0., false, true).unwrap();
+        let width = 262145;
+        let input = [1., 0., -1., 0.25];
+        for stop in [2, 7] {
+            let mut pixels = vec![input; width];
+            pixels[2] = [2., 1., 0., 1.];
+            let held = grade.apply(&pixels, width, 1, width - 2, 0);
+            assert!(held[0] > 1.99);
+            let mut calls = 0;
+            let result = apply_bulge_f32_controlled(&mut pixels, width, 1, grade, &mut || {
+                calls += 1;
+                if calls == stop {
+                    Err("cancel")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err("cancel"));
+            assert_eq!(pixels[width - 1], input);
+            assert_eq!(pixels[width - 2], if stop == 2 { input } else { held });
+        }
+    }
+
+    #[test]
+    fn extreme_centres_and_subpixel_axes_keep_finite_clamped_coordinates() {
+        let pixels = frame(11, 7);
+        for centre in [[f32::MAX, -f32::MAX], [-1e30, 0.5], [1., 2.]] {
+            for pinned in [false, true] {
+                let grade = BulgeGrade::new([2e-6, 8000.], centre, -4., 0., true, pinned).unwrap();
+                let mut output = pixels.clone();
+                assert!(bulge_frame_f32(&mut output, 11, 7, grade));
+                assert!(output.iter().flatten().all(|v| v.is_finite()));
+                assert_eq!(
+                    grade.gpu_words(11, 7).len() * 4,
+                    BulgeGrade::gpu_upload_bytes(11, 7) as usize
+                );
+            }
+        }
     }
 
     #[test]
