@@ -1389,13 +1389,15 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             lowering_count = lowering_count.saturating_add(1);
             let key = match self.media_preview_key_for_timeline_request(
                 snapshot,
-                proxy_demands,
                 &demand,
-                crate::app::preview_quality::preview_representation_quality(
-                    self.raster_requirement.get().execution_scale(runtime_scale),
-                ),
-                false,
-                false,
+                MediaKeyIntent::Demand {
+                    quality: crate::app::preview_quality::preview_representation_quality(
+                        self.raster_requirement.get().execution_scale(runtime_scale),
+                    ),
+                    proxy_demands,
+                    record_color_rejection: false,
+                    request_missing_proxy_generation: false,
+                },
             ) {
                 Ok(key) => key,
                 Err(_) => {

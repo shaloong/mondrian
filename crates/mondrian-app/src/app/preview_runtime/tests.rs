@@ -7732,19 +7732,25 @@ fn playback_video_preroll_requires_next_media_payload_and_observes_cache_residen
         .expect("valid test context")
         .media_input(media.auto_tone_map);
     let key = service
-        .media_preview_key_for_asset(
+        .media_preview_key_for_timeline_request(
             &snapshot,
-            &state,
-            &media.asset_id,
-            media.color_space_override,
-            media.alpha_interpretation,
-            media.source_sample.time(),
-            width,
-            height,
-            mondrian_playback::PreviewResolutionScale::Full,
-            &input_color,
-            false,
-            false,
+            &crate::app::preview_timeline_execution::PreviewTimelineMediaRequest::from_plan(
+                &media,
+                Resolution { width, height },
+                input_color,
+                false,
+            ),
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    service
+                        .raster_requirement
+                        .get()
+                        .execution_scale(mondrian_playback::PreviewResolutionScale::Full),
+                ),
+                proxy_demands: &state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
         )
         .expect("next media cache key");
     admit_test_media_frame(
@@ -8378,19 +8384,22 @@ fn media_preview_key_for_simple_sequence_frame_at_scale<O: Clone>(
         .expect("valid test context")
         .media_input(media.auto_tone_map);
     service
-        .media_preview_key_for_asset(
+        .media_preview_key_for_timeline_request(
             &snapshot,
-            state,
-            &media.asset_id,
-            media.color_space_override,
-            media.alpha_interpretation,
-            media.source_sample.time(),
-            width,
-            height,
-            runtime_scale,
-            &input_color,
-            false,
-            false,
+            &crate::app::preview_timeline_execution::PreviewTimelineMediaRequest::from_plan(
+                &media,
+                Resolution { width, height },
+                input_color,
+                false,
+            ),
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    service.raster_requirement.get().execution_scale(runtime_scale),
+                ),
+                proxy_demands: state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
         )
         .expect("future media key")
 }
@@ -13299,6 +13308,111 @@ fn preview_decode_bottleneck_uses_queue_wait_from_same_slowest_frame() {
 }
 
 #[test]
+fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream() {
+    use crate::app::preview_media_source::PreviewMediaSourceOutcome;
+    use crate::app::preview_timeline_execution::{
+        PreviewTimelineMediaRequest, TimelineMediaAccess,
+    };
+    use mondrian_effects::stabilization::StabilizationSource;
+
+    let (state, asset_id, root) = state_with_invalid_video_asset();
+    let service = WindowPreviewAdapter::new_without_workers_for_test();
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let sequence = state.active_sequence().unwrap();
+    let mut demands = collect_preview_timeline_media_demands(
+        sequence,
+        &[],
+        0,
+        sequence.settings.resolution,
+        mondrian_playback::PreviewResolutionScale::Full,
+        sequence
+            .settings
+            .root_program_color_context(state.project_color_environment())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(demands.len(), 1);
+    let mut request = demands.pop().unwrap();
+    let author = snapshot.authoring().unwrap();
+    let asset = author.asset_library().get_asset(asset_id).unwrap().unwrap();
+    let original = StabilizationSource {
+        asset: asset_id,
+        media: asset.source_fingerprint().unwrap(),
+        video_stream: asset.media_probe().unwrap().primary_video().unwrap().index,
+    };
+    request.stabilization_sources.push(original);
+    request.image_scale_requirement = mondrian_effects::EffectImageScaleRequirement::Unit;
+    let quality = mondrian_media::PreviewRepresentationQuality::Reduced {
+        divisor: std::num::NonZeroU32::new(4).unwrap(),
+    };
+    let ordered = |request: &PreviewTimelineMediaRequest| {
+        request
+            .resolve_source(
+                &asset,
+                author.proxy().config(),
+                service.hardware_decode_admission.get(),
+                quality,
+                TimelineMediaAccess::Ordered,
+            )
+            .map(|outcome| match outcome {
+                PreviewMediaSourceOutcome::Ready(source) => source.key,
+                other => panic!("unexpected ordered media outcome {other:?}"),
+            })
+    };
+    let viewer = MediaKeyIntent::Demand {
+        quality,
+        proxy_demands: &state,
+        record_color_rejection: true,
+        request_missing_proxy_generation: true,
+    };
+    let key = ordered(&request).expect("original revision");
+    assert_eq!(
+        key.decode.representation(),
+        mondrian_media::PreviewDecodeRepresentation::NativeCpu
+    );
+    for intent in [viewer, MediaKeyIntent::FrozenRecipe] {
+        assert_eq!(
+            service
+                .media_preview_key_for_timeline_request(&snapshot, &request, intent)
+                .unwrap(),
+            key
+        );
+    }
+    // Validate every binding, even after the first one matched.
+    let mut stale = original;
+    stale.media.len = Some(original.media.len.unwrap() + 1);
+    for other in [
+        stale,
+        StabilizationSource { asset: AssetId::new(), ..original },
+        StabilizationSource {
+            video_stream: original.video_stream + 1,
+            ..original
+        },
+    ] {
+        request.stabilization_sources.push(other);
+        let rejected = ordered(&request).unwrap_err();
+        assert_eq!(rejected.stage(), PreviewOutputStage::MediaResolution);
+        assert_eq!(
+            rejected.disposition(),
+            PreviewUnavailabilityDisposition::Blocked
+        );
+        assert!(rejected.detail().contains("stabilization analysis"));
+        for intent in [viewer, MediaKeyIntent::FrozenRecipe] {
+            let error = service
+                .media_preview_key_for_timeline_request(&snapshot, &request, intent)
+                .unwrap_err();
+            assert_eq!(error.stage(), rejected.stage());
+            assert_eq!(error.detail(), rejected.detail());
+        }
+        request.stabilization_sources.pop();
+    }
+    drop(snapshot);
+    drop(service);
+    drop(state);
+    std::fs::remove_dir_all(root).expect("owned metadata fixture cleanup");
+}
+
+#[test]
 fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
     let (state, asset_id, root) = state_with_invalid_video_asset();
     let service = WindowPreviewAdapter::new_without_workers_for_test();
@@ -13345,7 +13459,7 @@ fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
     let before = service.diagnostics();
     let queued = service.jobs.diagnostics();
     let frozen = service
-        .freeze_media_preview_key_for_timeline_request(&snapshot, &state, &request)
+        .media_preview_key_for_timeline_request(&snapshot, &request, MediaKeyIntent::FrozenRecipe)
         .unwrap();
     let after = service.diagnostics();
     assert_eq!(
@@ -13368,13 +13482,15 @@ fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
     let demanded = service
         .media_preview_key_for_timeline_request(
             &snapshot,
-            &state,
             &request,
-            crate::app::preview_quality::preview_representation_quality(
-                service.execution_scale(&snapshot),
-            ),
-            false,
-            false,
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    service.execution_scale(&snapshot),
+                ),
+                proxy_demands: &state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
         )
         .unwrap();
     assert_eq!(
@@ -18067,7 +18183,16 @@ fn single_viewer_media_cache_key(
     let scale = service.execution_scale(snapshot);
     let quality = crate::app::preview_quality::preview_representation_quality(scale);
     let key = service
-        .media_preview_key_for_timeline_request(snapshot, state, &request, quality, false, false)
+        .media_preview_key_for_timeline_request(
+            snapshot,
+            &request,
+            MediaKeyIntent::Demand {
+                quality,
+                proxy_demands: state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
+        )
         .expect("media preview key");
     (key, request.input_color.working_color_space)
 }
@@ -18737,22 +18862,36 @@ fn media_preview_cache_identity_changes_with_range_override() {
         .root_program_color_context(state.project_color_environment())
         .expect("valid test context")
         .media_input(sequence.settings.color.input.auto_tone_map_media);
-    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let request = crate::app::preview_timeline_execution::PreviewTimelineMediaRequest {
+        asset_id,
+        color_space_override: None,
+        alpha_interpretation: AlphaInterpretation::Straight,
+        source_sample: mondrian_core::SourceSampleTarget::covering(
+            mondrian_core::TimelineTime::ZERO,
+        ),
+        picture_overrides: Default::default(),
+        target_resolution: Resolution { width, height },
+        input_color,
+        cpu_working_required: false,
+        stabilization_sources: Vec::new(),
+        image_scale_requirement: mondrian_effects::EffectImageScaleRequirement::Any,
+    };
     let key_for_state = || {
         service
-            .media_preview_key_for_asset(
+            .media_preview_key_for_timeline_request(
                 &snapshot,
-                &state,
-                &asset_id,
-                None,
-                AlphaInterpretation::Straight,
-                mondrian_core::TimelineTime::ZERO,
-                width,
-                height,
-                mondrian_playback::PreviewResolutionScale::Full,
-                &input_color,
-                false,
-                false,
+                &request,
+                MediaKeyIntent::Demand {
+                    quality: crate::app::preview_quality::preview_representation_quality(
+                        service
+                            .raster_requirement
+                            .get()
+                            .execution_scale(mondrian_playback::PreviewResolutionScale::Full),
+                    ),
+                    proxy_demands: &state,
+                    record_color_rejection: false,
+                    request_missing_proxy_generation: false,
+                },
             )
             .expect("media preview key")
     };
@@ -23181,11 +23320,14 @@ fn unit_media_requests_use_original_full_cpu_without_changing_any_clip_quality()
             let key = runtime
                 .media_preview_key_for_timeline_request(
                     &snapshot,
-                    &state,
                     &request,
-                    quality,
-                    false,
-                    request.image_scale_requirement == EffectImageScaleRequirement::Unit,
+                    MediaKeyIntent::Demand {
+                        quality,
+                        proxy_demands: &state,
+                        record_color_rejection: false,
+                        request_missing_proxy_generation: request.image_scale_requirement
+                            == EffectImageScaleRequirement::Unit,
+                    },
                 )
                 .unwrap();
             assert_eq!(request.target_resolution, target);
@@ -23247,11 +23389,13 @@ fn unit_media_requests_use_original_full_cpu_without_changing_any_clip_quality()
         let key = runtime
             .media_preview_key_for_timeline_request(
                 &snapshot,
-                &state,
                 &requests[0],
-                quality,
-                false,
-                true,
+                MediaKeyIntent::Demand {
+                    quality,
+                    proxy_demands: &state,
+                    record_color_rejection: false,
+                    request_missing_proxy_generation: true,
+                },
             )
             .unwrap();
         if frame == 1 {
@@ -23313,7 +23457,14 @@ fn unit_media_requests_use_original_full_cpu_without_changing_any_clip_quality()
             .map(|request| {
                 runtime
                     .media_preview_key_for_timeline_request(
-                        &snapshot, &state, request, quality, false, false,
+                        &snapshot,
+                        request,
+                        MediaKeyIntent::Demand {
+                            quality,
+                            proxy_demands: &state,
+                            record_color_rejection: false,
+                            request_missing_proxy_generation: false,
+                        },
                     )
                     .unwrap()
             })
@@ -23495,13 +23646,15 @@ fn openfx_unit_media_original_decode_reaches_native_before_preview_downscale() {
                     let key = runtime
                         .media_preview_key_for_timeline_request(
                             &snapshot,
-                            &state,
                             &request,
-                            mondrian_media::PreviewRepresentationQuality::Reduced {
-                                divisor: std::num::NonZeroU32::new(4).unwrap(),
+                            MediaKeyIntent::Demand {
+                                quality: mondrian_media::PreviewRepresentationQuality::Reduced {
+                                    divisor: std::num::NonZeroU32::new(4).unwrap(),
+                                },
+                                proxy_demands: &state,
+                                record_color_rejection: false,
+                                request_missing_proxy_generation: true,
                             },
-                            false,
-                            true,
                         )
                         .unwrap();
                     assert_eq!(key.decode.source().path(), registered_source);

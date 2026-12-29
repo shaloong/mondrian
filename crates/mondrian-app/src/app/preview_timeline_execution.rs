@@ -49,7 +49,7 @@ use mondrian_renderer::{
 use mondrian_renderer::{
     prepared_visual_execution_semantic_trace, PreparedVisualExecutionSemanticTrace,
 };
-use mondrian_timeline::sequence::{MediaInputColorContext, ProgramColorContext, Sequence};
+use mondrian_timeline::sequence::{ProgramColorContext, Sequence};
 
 use super::preview_auxiliary::{
     collect_auxiliary_bindings, PreviewAuxiliaryAssetPlan, PreviewAuxiliaryAssetRequest,
@@ -76,33 +76,9 @@ pub(crate) use clean_plate::CleanPlateSourceEvidence;
 mod ordered;
 pub(super) use ordered::{OrderedPlayback, OrderedPreviewSources};
 
-/// Complete media-layer request emitted while materializing a prepared node.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PreviewTimelineMediaRequest {
-    pub(crate) stabilization_sources: Vec<mondrian_effects::stabilization::StabilizationSource>,
-    /// Frozen requirement of the original reachable Clip graph.
-    pub(crate) image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
-    pub(crate) asset_id: AssetId,
-    pub(crate) color_space_override: Option<ColorSpace>,
-    pub(crate) alpha_interpretation: AlphaInterpretation,
-    pub(crate) picture_overrides: mondrian_core::PictureInterpretationOverrides,
-    /// Exact source-local decode target. The media Adapter alone lowers this
-    /// value into an FFmpeg stream PTS.
-    pub(crate) source_sample: mondrian_core::SourceSampleTarget,
-    pub(crate) target_resolution: Resolution,
-    pub(crate) input_color: MediaInputColorContext,
-    /// Temporal execution, renderer-owned CPU prefixes and the existing nested
-    /// CPU compositor require a working-memory result. Root full-GPU graphs
-    /// retain the native/source-domain path.
-    pub(crate) cpu_working_required: bool,
-}
-
-impl PreviewTimelineMediaRequest {
-    pub(crate) fn requires_cpu_working_frame(&self) -> bool {
-        self.cpu_working_required
-            || self.image_scale_requirement == mondrian_effects::EffectImageScaleRequirement::Unit
-    }
-}
+mod media_source;
+pub(crate) use media_source::PreviewTimelineMediaRequest;
+pub(super) use media_source::TimelineMediaAccess;
 
 /// Exhaustive Adapter response for one media layer needed by Timeline execution.
 #[derive(Clone)]
@@ -5498,25 +5474,14 @@ fn preview_timeline_media_request(
     root: PreparedVisualFrameNodeId,
 ) -> Result<PreviewTimelineMediaRequest, TimelinePreviewEffectRouteError> {
     let route = node.evaluation().payload().route_for(media.placement, &media.effect_graph)?;
-    Ok(PreviewTimelineMediaRequest {
-        stabilization_sources: media.effect_graph.stabilization_sources().collect(),
-        asset_id: media.asset_id,
-        color_space_override: media.color_space_override,
-        alpha_interpretation: media.alpha_interpretation,
-        picture_overrides: mondrian_core::PictureInterpretationOverrides {
-            pixel_aspect_ratio: media.pixel_aspect_ratio_override,
-            field_order: media.field_order_override,
-        },
-        source_sample: media.source_sample,
-        target_resolution: node.execution_resolution(),
-        input_color: node.color_context().media_input(media.auto_tone_map),
-        image_scale_requirement: media.effect_graph.image_scale_requirement(),
-        // This Adapter materializes non-root nodes with the existing CPU
-        // compositor. Its media must be CPU-addressable even when the Clip's
-        // own graph has a complete GPU route. Derive preparation, frozen keys
-        // and execution requests from the same node and consumer boundary.
-        cpu_working_required: node.id() != root || route.requires_cpu_working_frame(),
-    })
+    // Non-root nodes use the CPU compositor even when their Clip graph has
+    // a complete GPU route. Freeze this fact with the original media demand.
+    Ok(PreviewTimelineMediaRequest::from_plan(
+        media,
+        node.execution_resolution(),
+        node.color_context().media_input(media.auto_tone_map),
+        node.id() != root || route.requires_cpu_working_frame(),
+    ))
 }
 
 fn preview_node_media_request(

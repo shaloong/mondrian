@@ -630,7 +630,11 @@ fn run_registered_preview_media_handoff(graph: SourceGraph) {
             };
             let decode = |request: &PreviewTimelineMediaRequest| {
                 let source = runtime
-                    .freeze_media_preview_key_for_timeline_request(&snapshot, &state, request)
+                    .media_preview_key_for_timeline_request(
+                        &snapshot,
+                        request,
+                        MediaKeyIntent::FrozenRecipe,
+                    )
                     .unwrap();
                 let until = Instant::now() + Duration::from_secs(10);
                 loop {

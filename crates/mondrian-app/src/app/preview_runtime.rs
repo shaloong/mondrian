@@ -126,14 +126,14 @@ use crate::app::preview_visual_execution_task::{
 use crate::app::preview_work_notification::{
     preview_work_notification_channel, PreviewWorkNotifier, PreviewWorkWatch,
 };
-use crate::app::proxy_generation::{
-    resolve_asset_proxy_color_contract, ProxyGenerationRequestOutcome,
-};
+use crate::app::proxy_generation::ProxyGenerationRequestOutcome;
 use mondrian_assets::AssetKind;
 use mondrian_core::display_contract::{
     DisplayOutputIdentity, DisplayOutputSnapshot, MonitorProfileStatus,
 };
-use mondrian_core::timeline_data::{AlphaInterpretation, AssetMediaInterpretation};
+#[cfg(test)]
+use mondrian_core::timeline_data::AlphaInterpretation;
+use mondrian_core::timeline_data::AssetMediaInterpretation;
 use mondrian_core::types::{AssetId, ColorSpace, SequenceId};
 #[cfg(test)]
 use mondrian_core::types::{BlendMode, ColorEngine, Rational};
@@ -180,7 +180,7 @@ use mondrian_renderer::{
 use mondrian_timeline::sequence::ResolvedInputColor;
 use mondrian_timeline::sequence::{
     InputColorResolution, InputColorResolutionSource, InputColorResolutionSourceCounts,
-    MediaInputColorContext, MissingColorMetadataPolicy, ProgramColorContext, Sequence,
+    MissingColorMetadataPolicy, ProgramColorContext, Sequence,
 };
 /// Default ticketless Window CPU staging horizon, in playback frames.
 pub(crate) const WINDOW_CPU_LOOKAHEAD: usize = 4;
@@ -4308,6 +4308,7 @@ mod evidence;
 pub(super) mod grain_calibration;
 mod hardware_admission;
 mod media_adapter;
+use media_adapter::MediaKeyIntent;
 mod presentation;
 mod request_scheduler;
 mod result_pump;

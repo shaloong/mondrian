@@ -471,26 +471,41 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let Some(authoring) = snapshot.authoring() else {
             return false;
         };
+        if !evidence.sequences.iter().all(|&(id, revision)| {
+            authoring
+                .sequences()
+                .iter()
+                .any(|sequence| sequence.id == id && sequence.revision == revision)
+        }) {
+            return false;
+        }
+        if !evidence.auxiliary.iter().all(|(request, expected)| {
+            matches!(self.resolve_auxiliary_asset(snapshot, request), Ok(current) if &current == expected)
+        }) || !evidence.unavailable_auxiliary.iter().all(|request| {
+            matches!(self.resolve_auxiliary_asset(snapshot, request), Err(reason) if reason.permits_missing_source_fallback())
+        }) {
+            return false;
+        }
         let mut current_media = HashMap::new();
-        let quality = crate::app::preview_quality::preview_representation_quality(
-            self.execution_scale(snapshot),
-        );
-        evidence.sequences.iter().all(|&(id, revision)| {
-            authoring.sequences().iter().any(|sequence| sequence.id == id && sequence.revision == revision)
-        }) && evidence.auxiliary.iter().all(|(request, expected)| {
-                matches!(self.resolve_auxiliary_asset(snapshot, request), Ok(current) if &current == expected)
-            }) && evidence.unavailable_auxiliary.iter().all(|request| {
-                matches!(self.resolve_auxiliary_asset(snapshot, request), Err(reason) if reason.permits_missing_source_fallback())
-            })
-            && evidence.media.iter().all(|(request, expected)| {
-                // Frames from the same source configuration share one physical
-                // revision check. The exact sample is still part of each key.
-                let Ok(current) = current_media.entry(clean_plate_media_configuration(request)).or_insert_with(|| {
-                    self.media_preview_key_for_timeline_request(snapshot, proxy_demands, request, quality, false, false)
-                }) else { return false };
-                retarget_clean_plate_media(current, request.source_sample)
-                    .is_ok_and(|retargeted| &retargeted == expected)
-            })
+        let intent = MediaKeyIntent::Demand {
+            quality: crate::app::preview_quality::preview_representation_quality(
+                self.execution_scale(snapshot),
+            ),
+            proxy_demands,
+            record_color_rejection: false,
+            request_missing_proxy_generation: false,
+        };
+        evidence.media.iter().all(|(request, expected)| {
+            // Revalidate the physical revision once per source configuration.
+            // Each comparison still checks the exact source sample.
+            let current =
+                current_media.entry(clean_plate_media_configuration(request)).or_insert_with(
+                    || self.media_preview_key_for_timeline_request(snapshot, request, intent),
+                );
+            let Ok(current) = current else { return false };
+            retarget_clean_plate_media(current, request.source_sample)
+                .is_ok_and(|retargeted| &retargeted == expected)
+        })
     }
 
     fn request_timeline_render_cache_lookup(&self, evaluation: &ResolvedFrameEvaluation) {
@@ -683,16 +698,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                             .entry(clean_plate_media_configuration(request))
                             .or_insert_with(|| {
                                 let policy = self.media_source_work_policy(snapshot);
-                                self.media_preview_key_for_timeline_request(
+                                let intent = self.observed_media_intent(
                                     snapshot,
                                     proxy_demands,
-                                    request,
-                                    crate::app::preview_quality::preview_representation_quality(
-                                        self.execution_scale(snapshot),
-                                    ),
-                                    true,
-                                    policy.access_mode
-                                        == mondrian_media::PreviewDecodeAccessMode::PlaybackCursor,
+                                    policy.access_mode,
+                                );
+                                self.media_preview_key_for_timeline_request(
+                                    snapshot, request, intent,
                                 )
                             });
                         let frozen = frozen.as_ref().map_err(Clone::clone)?;
@@ -737,7 +749,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     dependencies.push(EvaluationDependency::CleanPlate(Arc::clone(evidence)));
                 }
             }
-            self.execute_prepared_timeline_work(snapshot, proxy_demands, work)
+            self.execute_prepared_timeline_work(snapshot, work)
         };
         let mut grain_binding = |binding: PreviewGrainGraphBinding<'_>, graph| {
             self.bind_preview_grain_graph(
@@ -816,7 +828,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     pub(super) fn execute_prepared_timeline_work(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
-        proxy_demands: &dyn PreviewProxyDemandSink,
         work: Arc<PreparedPreviewTimelineWork>,
     ) -> PreviewTimelineWorkPoll {
         let unavailable = |reason| {
@@ -832,10 +843,10 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let processor_sources = || {
             work.processor_sources(self.media_source_work_policy(snapshot), |request| {
-                self.freeze_media_preview_key_for_timeline_request(
+                self.media_preview_key_for_timeline_request(
                     snapshot,
-                    proxy_demands,
                     &request,
+                    MediaKeyIntent::FrozenRecipe,
                 )
             })
         };

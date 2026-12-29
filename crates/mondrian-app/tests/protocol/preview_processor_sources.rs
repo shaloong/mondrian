@@ -564,7 +564,7 @@ fn preplanned_real_media(source_width: u32, source_height: u32, modes: &[u8]) {
                 if work_weak.is_none() {
                     work_weak = Some(Arc::downgrade(&work));
                 }
-                runtime.execute_prepared_timeline_work(&snapshot, &state, work)
+                runtime.execute_prepared_timeline_work(&snapshot, work)
             };
             let result = resolve_preview_timeline_with_programs_and_observer(
                 PreviewTimelineFrameRequest::new(
@@ -689,8 +689,7 @@ fn preplanned_real_media(source_width: u32, source_height: u32, modes: &[u8]) {
                 runtime.pump_processor_source_requests();
                 let mut media = |_| panic!("ready static source cannot be reacquired");
                 let mut title = |_| panic!("no title");
-                let mut execute =
-                    |work| runtime.execute_prepared_timeline_work(&snapshot, &state, work);
+                let mut execute = |work| runtime.execute_prepared_timeline_work(&snapshot, work);
                 match resolve_preview_timeline_with_programs_and_observer(
                     PreviewTimelineFrameRequest::new(
                         sequence,

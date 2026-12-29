@@ -21,9 +21,7 @@ use mondrian_renderer::{PreparedVisualNestedRange, PreparedVisualRangeClosure};
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
 
-use crate::app::preview_media_source::{
-    resolve_preview_media_source, PreviewMediaSourceOutcome, PreviewMediaSourceRequest,
-};
+use crate::app::preview_media_source::PreviewMediaSourceOutcome;
 use crate::app::preview_runtime::grain_calibration::{
     PreviewGrainBindingUse, PreviewGrainCalibrationCache, PreviewGrainSource,
 };
@@ -77,29 +75,13 @@ impl OrderedPreviewSources {
                 ),
             )
         })?;
-        let unit =
-            request.image_scale_requirement == mondrian_effects::EffectImageScaleRequirement::Unit;
-        let resolved = resolve_preview_media_source(PreviewMediaSourceRequest {
+        let resolved = request.resolve_source(
             asset,
-            color_space_override: request.color_space_override,
-            alpha_interpretation: request.alpha_interpretation,
-            picture_overrides: request.picture_overrides,
-            source_sample: request.source_sample,
-            input_color: &request.input_color,
-            // An asynchronous proxy promotion must not change the physical
-            // source halfway through the ordered interval.
-            prefer_proxy: false,
-            request_missing_proxy_generation: false,
-            proxy_config: &self.config,
-            proxy_color: None,
-            hardware_admission: self.hardware,
-            cpu_working_required: true,
-            representation_quality: if unit {
-                mondrian_media::PreviewRepresentationQuality::Full
-            } else {
-                self.quality
-            },
-        });
+            &self.config,
+            self.hardware,
+            self.quality,
+            TimelineMediaAccess::Ordered,
+        )?;
         let blocked =
             |detail| PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, detail);
         match resolved {

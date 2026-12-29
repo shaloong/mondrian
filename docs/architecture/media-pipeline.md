@@ -1963,6 +1963,20 @@ projection. The shallow `app_ui::preview` Adapter owns only Widget conversion.
 None of them duplicate clock math, construct a second media key, or reinterpret
 nesting.
 
+For Timeline media, `PreviewTimelineMediaRequest` carries the exact source
+sample, picture overrides, graph scale requirement and stabilization bindings.
+Interactive Preview, processor recipe capture and ordered playback lower this
+same request through `preview_timeline_execution::media_source`. Every analysis
+must match the original Asset, its revision and primary video stream before
+proxy selection. A mismatch blocks media resolution even if another binding
+for that Clip is valid.
+
+Unit-scale demand requires a full CPU representation of the original source.
+The ordered worker pins the original source throughout the interval. Recipe
+capture may use an existing eligible proxy from its snapshot and cannot
+enqueue proxy work or record a consumed input. Only a decode demand carries
+the proxy sink. The canonical resolver still checks the actual file revision.
+
 The same current request carries an opaque Frame Demand identity end-to-end.
 The preview queue and worker may transport but must not interpret that identity;
 the poll Adapter converts the exact result into a terminal Frame Delivery and
