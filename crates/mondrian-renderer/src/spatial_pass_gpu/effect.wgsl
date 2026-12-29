@@ -1644,54 +1644,6 @@ fn flare_emission(coordinate: vec2<f32>) -> vec3<f32> {
     return emission;
 }
 
-/// Lens flare: adds camera flare light over the source frame.
-fn lens_half_extent(direction: u32) -> f32 {
-    if (direction == 1u) {
-        return uniforms.size.x * 0.5;
-    }
-    if (direction == 2u) {
-        return uniforms.size.y * 0.5;
-    }
-    return length(uniforms.size.xy) * 0.5;
-}
-
-fn lens_map_radius(radius: f32, focal: f32, invert: bool) -> f32 {
-    if (invert) {
-        return focal * tan(radius / focal);
-    }
-    return focal * atan(radius / focal);
-}
-
-fn lens_resize_scale(focal: f32, direction: u32, resize: u32, invert: bool) -> f32 {
-    if (resize == 1u) {
-        return 1.0;
-    }
-    let corner = length(uniforms.size.xy * 0.5);
-    let mapped = lens_map_radius(corner, focal, invert);
-    if (mapped <= 1.0e-9) {
-        return 1.0;
-    }
-    let gain = corner / mapped;
-    if (resize == 2u) {
-        return gain;
-    }
-    if (resize == 3u) {
-        return mapped / corner;
-    }
-    return max(gain, 1.0);
-}
-
-fn lens_sample_position(column: f32, row: f32, focal: f32, scale: f32, invert: bool) -> vec2<f32> {
-    let centre = uniforms.params.xy;
-    let delta = vec2<f32>(column, row) - centre;
-    let radius = length(delta);
-    if (radius <= 1.0e-9) {
-        return centre;
-    }
-    let mapped = lens_map_radius(radius, focal, invert) * scale;
-    return centre + delta * (mapped / radius);
-}
-
 fn ripple_displacement(distance: f32, radius: f32) -> f32 {
     let normalized = distance / radius;
     let envelope = 1.0 - normalized * normalized;
@@ -2075,35 +2027,6 @@ fn fs_turbulent_displace(@builtin(position) position: vec4<f32>) -> @location(0)
     return unpremultiply(accumulated * (step * step));
 }
 
-@fragment
-fn fs_lens_distortion(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let original = load_clamped(pixel);
-    let field_of_view = uniforms.params.z;
-    if (field_of_view <= 1.0e-6) {
-        return original;
-    }
-    let direction = u32(uniforms.extra.x + 0.5);
-    let resize = u32(uniforms.extra.y + 0.5);
-    let invert = uniforms.params.w > 0.5;
-    let half_extent = lens_half_extent(direction);
-    let half_angle = field_of_view * 3.141592653589793 / 360.0;
-    let focal = half_extent / tan(half_angle);
-    let scale = lens_resize_scale(focal, direction, resize, invert);
-    let base = position.xy - vec2<f32>(0.5);
-    let taps: i32 = select(1, 2, uniforms.extra.z > 0.5);
-    let step = 1.0 / f32(taps);
-    var accumulated = vec4<f32>(0.0);
-    for (var sub_y = 0; sub_y < taps; sub_y = sub_y + 1) {
-        for (var sub_x = 0; sub_x < taps; sub_x = sub_x + 1) {
-            let offset = (vec2<f32>(f32(sub_x) + 0.5, f32(sub_y) + 0.5)) * step - vec2<f32>(0.5);
-            let destination = base + offset;
-            let source = lens_sample_position(destination.x, destination.y, focal, scale, invert);
-            accumulated += sample_bilinear_premultiplied(source.x, source.y);
-        }
-    }
-    return unpremultiply(accumulated / f32(taps * taps));
-}
 @fragment
 fn fs_chromatic_aberration_removal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = floor(position.xy);

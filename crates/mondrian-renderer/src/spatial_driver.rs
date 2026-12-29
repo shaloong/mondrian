@@ -298,6 +298,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     Ok(Some(bytes))
                 };
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::LensDistortion { grade } => {
+                        storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
+                    }
                     EffectGpuSpatialPass::WaveWarp { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }

@@ -91,7 +91,6 @@ kernels! {
     CropZoom => (Spatial, Primary, "crop-zoom", "fs_crop_zoom"),
     Mirror => (Spatial, Primary, "mirror", "fs_mirror"),
     PolarCoordinates => (Spatial, Primary, "polar-coordinates", "fs_polar"),
-    LensDistortion => (Spatial, Primary, "lens-distortion", "fs_lens_distortion"),
     ChromaticAberrationRemoval => (Spatial, Primary, "chromatic-aberration-removal", "fs_chromatic_aberration_removal"),
     Deinterlace => (Spatial, Primary, "deinterlace", "fs_deinterlace"),
     Watercolor => (Spatial, Primary, "watercolor", "fs_watercolor"),

@@ -1721,6 +1721,7 @@ impl GpuFrameCompositor {
                             | EffectGpuSpatialPass::Bulge { .. }
                             | EffectGpuSpatialPass::Plasma { .. }
                             | EffectGpuSpatialPass::WaveWarp { .. }
+                            | EffectGpuSpatialPass::LensDistortion { .. }
                             | EffectGpuSpatialPass::Flip { .. }
                             | EffectGpuSpatialPass::Bevel { .. }
                             | EffectGpuSpatialPass::CropZoom { .. }
@@ -5990,6 +5991,7 @@ mod tests {
     mod drop_shadow;
     mod flip;
     mod kaleidoscope;
+    mod lens_distortion;
     mod mosaic;
     mod motion_tile;
     mod plasma;

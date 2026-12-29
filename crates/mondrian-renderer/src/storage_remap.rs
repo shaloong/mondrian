@@ -53,11 +53,30 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn lens_distortion() -> Self {
+        Self {
+            label: "mondrian.lens-distortion",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("associated_sample.wgsl"),
+                "\n",
+                include_str!("lens_distortion.wgsl")
+            ),
+            payload: Payload::Variable { minimum: 48 },
+            format_error: "lens_distortion_texture_format",
+            budget_error: "lens_distortion_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn wave_warp() -> Self {
         Self {
             label: "mondrian.wave-warp",
             shader: concat!(
                 include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("associated_sample.wgsl"),
                 "\n",
                 include_str!("wave_warp.wgsl")
             ),
