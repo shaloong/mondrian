@@ -2000,7 +2000,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Noise { .. } => 0,
         EffectRenderOp::Mosaic { .. } => 0,
         EffectRenderOp::Scatter { grade } => !grade.is_identity() as usize,
-        EffectRenderOp::BrushStrokes { .. } => 0,
+        EffectRenderOp::BrushStrokes { grade } => !grade.is_identity() as usize,
         EffectRenderOp::Bevel { .. } => 0,
         EffectRenderOp::Kaleidoscope { grade } => !grade.is_identity() as usize,
         EffectRenderOp::MotionTile { .. } => 1,
@@ -3696,6 +3696,10 @@ fn apply_render_op_f32_region_impl<E>(
             )
         }
         EffectRenderOp::BrushStrokes { grade } => {
+            // Surface jitter is keyed by absolute raster coordinates.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
             crate::brush_strokes::apply_brush_strokes_f32_controlled(
                 working,
                 region.width as usize,

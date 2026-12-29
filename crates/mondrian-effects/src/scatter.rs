@@ -5,6 +5,7 @@
 //! index, so a frame always scatters the same way and repeated processing is
 //! stable; there is no time or frame-seed dependency.
 
+use crate::raster_pattern::hash_u32;
 use thiserror::Error;
 
 /// Pixels of source neighbourhood the kernel reads on every side.
@@ -119,21 +120,6 @@ impl ScatterGrade {
             mondrian_core::types::BlendMode::Normal,
         )
     }
-}
-
-/// Deterministic 32-bit mix of the sample position and copy index.
-fn hash_u32(x: u32, y: u32, copy: u32, salt: u32) -> u32 {
-    let mut value = x
-        .wrapping_mul(0x1b87_3593)
-        .wrapping_add(y.wrapping_mul(0xcc9e_2d51))
-        .wrapping_add(copy.wrapping_mul(0x7feb_352d))
-        .wrapping_add(salt);
-    value ^= value >> 16;
-    value = value.wrapping_mul(0x7feb_352d);
-    value ^= value >> 15;
-    value = value.wrapping_mul(0x846c_a68b);
-    value ^= value >> 16;
-    value
 }
 
 // A full turn uses all 24 hashed bits. Each quadrant has 4096 intervals

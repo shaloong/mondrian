@@ -231,6 +231,7 @@ pub use picture_in_picture::{
 mod project_properties;
 pub mod radial_blur;
 pub mod radial_shadow;
+mod raster_pattern;
 pub(crate) mod resample;
 pub mod ripple;
 pub mod roughen_edges;

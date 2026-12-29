@@ -5078,6 +5078,44 @@ fn brush_strokes_defaults_reach_the_operation() {
 }
 
 #[test]
+fn brush_strokes_graph_blends_in_coverage_space_and_budgets_the_snapshot() {
+    let mut effect = instantiate_effect_node(EffectType::BrushStrokes).unwrap();
+    for (parameter, value) in [
+        ("angle", 0.),
+        ("length", 2.),
+        ("randomness", 0.),
+        ("blend_with_original", 0.5),
+    ] {
+        effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::BrushStrokes.property_path(parameter),
+                value: PropertyValue::Float(value),
+            })
+            .unwrap();
+    }
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+        panic!("expected one brush pass")
+    };
+    let crate::EffectGpuSpatialPass::BrushStrokes { grade } = pass else {
+        panic!("unexpected pass {pass:?}")
+    };
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (1, 0));
+    let op = EffectRenderOp::BrushStrokes { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    let input = [[2., 0., -0.125, 0.5], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    let output =
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &graph, 0).unwrap();
+    assert_eq!(output.pixels()[1], [2., 0., -0.125, 0.125]);
+    assert_eq!(output.pixels()[2], [0.; 4]);
+}
+
+#[test]
 fn brush_strokes_authored_state_reaches_the_operation() {
     let mut effect = instantiate_effect_node(EffectType::BrushStrokes)
         .expect("registered brush strokes definition");
