@@ -288,13 +288,28 @@ pub(crate) enum PreviewGpuWorkingInput {
     },
 }
 
-/// UI-independent Viewer GPU execution contract for one resolved frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreviewGpuFramePurpose {
-    /// Exact visible output carrying current presentation authority.
-    Current,
-    /// Ticketless immediate successor retained for later atomic promotion.
+/// Speculative work has no presentation authority. A current frame may be
+/// untimed, or may carry the exact ticket for its playback demand.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PreviewGpuFramePurpose {
+    Current(Option<mondrian_playback::FramePresentationTicket>),
     SuccessorPreparation,
+}
+
+pub(super) struct PreviewGpuCandidate {
+    pub(super) candidate_id: u64,
+    pub(super) generation: u64,
+    pub(super) purpose: PreviewGpuFramePurpose,
+    pub(super) playback_intent: PreviewPlaybackIntent,
+    pub(super) quality: FramePresentationQuality,
+}
+
+/// Physical inputs survive staging, promotion and GPU submission. These
+/// leases are released together only when the last submitted owner retires.
+pub(super) struct PreviewGpuResidency {
+    pub(super) _media: Vec<super::preview_media_residency::PreviewMediaResidencyGuard>,
+    pub(super) _working: Option<mondrian_playback::ViewerFrameResourceLease>,
+    pub(super) _auxiliary: Option<super::preview_auxiliary::PreviewAuxiliaryWorkReservation>,
 }
 
 /// Native work observed on a candidate's accepted CPU prefix. These are
@@ -492,67 +507,44 @@ pub(crate) struct PreviewGpuFrame {
     pub(crate) working_input: PreviewGpuWorkingInput,
     pub(crate) program_output_boundary: ProgramOutputBoundary,
     pub(crate) monitor_adaptation: RenderMonitorAdaptation,
-    candidate_id: u64,
-    generation: u64,
-    purpose: PreviewGpuFramePurpose,
-    playback_intent: PreviewPlaybackIntent,
-    presentation_quality: FramePresentationQuality,
-    presentation_ticket: Option<mondrian_playback::FramePresentationTicket>,
+    candidate: PreviewGpuCandidate,
     native_frames: Option<std::sync::Arc<PreviewNativeFrameOrigins>>,
     heterogeneous_execution: Option<PreviewGpuHeterogeneousExecution>,
-    // Intentionally unread: dropping the complete submitted frame releases
-    // these physical Frame Store leases only after exact GPU completion.
-    _media_residency_guards: Vec<super::preview_media_residency::PreviewMediaResidencyGuard>,
-    _working_resource: Option<mondrian_playback::ViewerFrameResourceLease>,
-    _auxiliary_work_reservation: Option<super::preview_auxiliary::PreviewAuxiliaryWorkReservation>,
+    _residency: PreviewGpuResidency,
     #[cfg_attr(not(test), allow(dead_code))]
     decode_execution: PreviewDecodeExecutionSummary,
 }
 
 impl PreviewGpuFrame {
-    /// Construct a closed Viewer GPU execution contract.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    /// Seal the frame with its original presentation state and residency.
+    pub(super) fn new(
         output_key: PreviewOutputKey,
         sequence_id: SequenceId,
         frame: i64,
-        width: u32,
-        height: u32,
+        resolution: mondrian_core::Resolution,
         working_color_space: WorkingColorSpace,
         working_input: PreviewGpuWorkingInput,
         program_output_boundary: ProgramOutputBoundary,
         monitor_adaptation: RenderMonitorAdaptation,
-        candidate_id: u64,
-        generation: u64,
-        purpose: PreviewGpuFramePurpose,
-        playback_intent: PreviewPlaybackIntent,
-        presentation_quality: FramePresentationQuality,
-        presentation_ticket: Option<mondrian_playback::FramePresentationTicket>,
+        candidate: PreviewGpuCandidate,
         decode_execution: PreviewDecodeExecutionSummary,
         heterogeneous_execution: Option<PreviewGpuHeterogeneousExecution>,
-        media_residency_guards: Vec<super::preview_media_residency::PreviewMediaResidencyGuard>,
+        residency: PreviewGpuResidency,
     ) -> Self {
         Self {
             output_key,
             sequence_id,
             frame,
-            width,
-            height,
+            width: resolution.width,
+            height: resolution.height,
             working_color_space,
             working_input,
             program_output_boundary,
             monitor_adaptation,
-            candidate_id,
-            generation,
-            purpose,
-            playback_intent,
-            presentation_quality,
-            presentation_ticket,
+            candidate,
             native_frames: None,
             heterogeneous_execution,
-            _media_residency_guards: media_residency_guards,
-            _working_resource: None,
-            _auxiliary_work_reservation: None,
+            _residency: residency,
             decode_execution,
         }
     }
@@ -574,46 +566,35 @@ impl PreviewGpuFrame {
 
     /// Candidate identity used to correlate one execution attempt.
     pub(crate) const fn candidate_id(&self) -> u64 {
-        self.candidate_id
-    }
-
-    /// Retain the admitted CPU working allocation through candidate/submission retirement.
-    pub(crate) fn retain_working_resource(
-        mut self,
-        resource: Option<mondrian_playback::ViewerFrameResourceLease>,
-    ) -> Self {
-        self._working_resource = resource;
-        self
-    }
-
-    pub(crate) fn retain_auxiliary_work_reservation(
-        mut self,
-        reservation: Option<super::preview_auxiliary::PreviewAuxiliaryWorkReservation>,
-    ) -> Self {
-        self._auxiliary_work_reservation = reservation;
-        self
+        self.candidate.candidate_id
     }
 
     /// Preview execution generation that proved this complete CPU candidate.
     pub(crate) const fn generation(&self) -> u64 {
-        self.generation
+        self.candidate.generation
     }
 
     /// Whether this output is ticketless immediate-successor preparation.
     pub(crate) const fn is_successor_preparation(&self) -> bool {
-        matches!(self.purpose, PreviewGpuFramePurpose::SuccessorPreparation)
+        matches!(
+            self.candidate.purpose,
+            PreviewGpuFramePurpose::SuccessorPreparation
+        )
     }
 
     /// Exact running coordinate evaluated by this candidate.
     pub(crate) const fn playback_intent(&self) -> PreviewPlaybackIntent {
-        self.playback_intent
+        self.candidate.playback_intent
     }
 
     /// Exact terminal authority completed only after usable presentation.
     pub(crate) const fn presentation_ticket(
         &self,
     ) -> Option<mondrian_playback::FramePresentationTicket> {
-        self.presentation_ticket
+        match self.candidate.purpose {
+            PreviewGpuFramePurpose::Current(ticket) => ticket,
+            PreviewGpuFramePurpose::SuccessorPreparation => None,
+        }
     }
 
     /// Convert an exact CPU-complete speculative candidate into the current
@@ -629,24 +610,23 @@ impl PreviewGpuFrame {
         debug_assert!(self.is_successor_preparation());
         debug_assert_eq!(
             presentation_ticket.identity().epoch,
-            self.playback_intent.epoch
+            self.candidate.playback_intent.epoch
         );
         debug_assert_eq!(
             presentation_ticket.identity().quality_revision,
-            self.playback_intent.quality_revision
+            self.candidate.playback_intent.quality_revision
         );
         debug_assert_eq!(
             presentation_ticket.identity().target_frame,
-            self.playback_intent.frame
+            self.candidate.playback_intent.frame
         );
-        self.purpose = PreviewGpuFramePurpose::Current;
-        self.presentation_ticket = Some(presentation_ticket);
+        self.candidate.purpose = PreviewGpuFramePurpose::Current(Some(presentation_ticket));
     }
 
     /// Frame-local quality used when a speculative candidate later acquires
     /// the exact current presentation authority.
     pub(crate) const fn presentation_quality(&self) -> FramePresentationQuality {
-        self.presentation_quality
+        self.candidate.quality
     }
 
     /// Move the exact CPU-prefix completions into Viewer command recording.

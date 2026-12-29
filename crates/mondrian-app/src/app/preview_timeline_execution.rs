@@ -2159,13 +2159,8 @@ where
         let scope = node.sequential_render_scope();
         let materialize = |control: &mut mondrian_effects::EffectProcessorControl<'_>| {
             materialize_prepared_nested_node(
-                node.sequence_id(),
-                node.author_resolution(),
-                node.frame(),
-                node.execution_resolution(),
-                node.materialization_contract(),
+                node,
                 parent_working_color_space,
-                node.color_context().clone(),
                 resolved.unwrap_or_default(),
                 resolved_visual_identity,
                 self.scratch,
@@ -5328,18 +5323,9 @@ where
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Pass the exact frozen child canvas, color, sources and execution authority together without a second context model"
-)]
 fn materialize_prepared_nested_node(
-    sequence_id: SequenceId,
-    author_resolution: Resolution,
-    frame: i64,
-    target_resolution: Resolution,
-    materialization: PreparedVisualMaterializationContract,
+    node: &PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
     parent_working_color_space: mondrian_core::WorkingColorSpace,
-    color_context: ProgramColorContext,
     resolved: Vec<ResolvedPreviewElement>,
     resolved_visual_identity: Option<mondrian_renderer::ResolvedVisualFrameIdentity>,
     scratch: &RefCell<TimelineCompositeScratch>,
@@ -5348,6 +5334,19 @@ fn materialize_prepared_nested_node(
     inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
     blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
 ) -> Result<MediaPreviewFrame, PreviewTimelineAbort> {
+    let sequence_id = node.sequence_id();
+    let target_resolution = node.execution_resolution();
+    let color_context = node.color_context();
+    // The reuse key and compositor must describe precisely the same grid.
+    let sampling =
+        node.materialization_contract()
+            .image_sampling(target_resolution)
+            .map_err(|error| {
+                PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                    PreviewOutputStage::TimelineComposite,
+                    error.to_string(),
+                ))
+            })?;
     let approximate = control.allows_interactive_preview();
     let presentation_quality = if approximate {
         FramePresentationQuality::Degraded
@@ -5360,13 +5359,8 @@ fn materialize_prepared_nested_node(
         target_resolution.width,
         target_resolution.height,
         &resolved,
-        &color_context,
-        materialization.image_sampling(target_resolution).map_err(|error| {
-            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-                PreviewOutputStage::TimelineComposite,
-                error.to_string(),
-            ))
-        })?,
+        color_context,
+        sampling,
     )
     .plan_identity;
     let cross_call_reusable =
@@ -5376,13 +5370,8 @@ fn materialize_prepared_nested_node(
         target_resolution.width,
         target_resolution.height,
         &resolved,
-        &color_context,
-        materialization.image_sampling(target_resolution).map_err(|error| {
-            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-                PreviewOutputStage::TimelineComposite,
-                error.to_string(),
-            ))
-        })?,
+        color_context,
+        sampling,
         &mut scratch,
         control,
         inputs,
@@ -5439,7 +5428,7 @@ fn materialize_prepared_nested_node(
     }
     let frame_identity = nested_preview_frame_identity(
         sequence_id,
-        frame.max(0),
+        node.frame().max(0),
         target_resolution,
         nested_plan_identity,
         parent_working_color_space,
@@ -5455,7 +5444,7 @@ fn materialize_prepared_nested_node(
     }
     Ok(MediaPreviewFrame::from_working(
         working_frame,
-        author_resolution,
+        node.author_resolution(),
         frame_identity,
         presentation_quality,
         decode_execution,

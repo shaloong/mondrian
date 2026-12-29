@@ -2414,34 +2414,43 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             &self.metrics.gpu_preview_candidate_pixels,
             (width as u64).saturating_mul(height as u64),
         );
+        use crate::app::preview_execution::{
+            PreviewGpuCandidate, PreviewGpuFramePurpose, PreviewGpuResidency,
+        };
+        let quality = self.execution.borrow().presentation_quality();
+        let purpose = if transport.is_speculative_preparation() {
+            PreviewGpuFramePurpose::SuccessorPreparation
+        } else {
+            PreviewGpuFramePurpose::Current(snapshot.presentation_ticket(quality))
+        };
+        let candidate = PreviewGpuCandidate {
+            candidate_id,
+            generation,
+            purpose,
+            playback_intent,
+            quality,
+        };
+        let residency = PreviewGpuResidency {
+            _media: media_residency_guards,
+            _working: owned_working.as_ref().map(|owned| owned.resource().clone()),
+            _auxiliary: auxiliary_work_reservation,
+        };
         PreviewGpuFrameState::Ready(Box::new(
             PreviewGpuFrame::new(
                 cache_key,
                 sequence.id,
                 frame,
-                width,
-                height,
+                Resolution { width, height },
                 resolved.color_context.working_color_space(),
                 working_input,
                 program_output_boundary,
                 monitor_adaptation,
-                candidate_id,
-                generation,
-                if transport.is_speculative_preparation() {
-                    crate::app::preview_execution::PreviewGpuFramePurpose::SuccessorPreparation
-                } else {
-                    crate::app::preview_execution::PreviewGpuFramePurpose::Current
-                },
-                playback_intent,
-                self.execution.borrow().presentation_quality(),
-                self.playback_presentation_ticket(snapshot),
+                candidate,
                 decode_execution,
                 heterogeneous_execution,
-                media_residency_guards,
+                residency,
             )
-            .with_native_frame_origins(native_frame_origins)
-            .retain_working_resource(owned_working.as_ref().map(|owned| owned.resource().clone()))
-            .retain_auxiliary_work_reservation(auxiliary_work_reservation),
+            .with_native_frame_origins(native_frame_origins),
         ))
     }
 
