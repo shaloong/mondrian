@@ -253,7 +253,112 @@ pub enum PlasmaError {
     NonFiniteOutput,
 }
 
-/// Authorable parameters of one `builtin.plasma` node.
+/// Controls for one of the four Plasma circles, in the order used by the schema.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlasmaCircleParameters {
+    /// Normalized [x, y, z] coordinates. The reserved z component must be zero.
+    pub center: [f64; 3],
+    /// Contribution of this circle, from zero to one.
+    pub weight: f64,
+    /// Radius multiplier before the global scale.
+    pub scale: f64,
+    /// Authored [`PlasmaCircleType`] code (1 through 4).
+    pub profile: u8,
+}
+
+/// Plasma authoring values before phase normalization and menu decoding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlasmaParameters {
+    /// Alpha phase in turns.
+    pub alpha_phase: f64,
+    /// Shared phase in turns.
+    pub phase: f64,
+    /// Red phase in turns.
+    pub red_phase: f64,
+    /// Green phase in turns.
+    pub green_phase: f64,
+    /// Blue phase in turns.
+    pub blue_phase: f64,
+    /// Circle 1 through circle 4. Order affects identity even at zero weight.
+    pub circles: [PlasmaCircleParameters; 4],
+    /// Global radius multiplier.
+    pub scale: f64,
+    /// Echo depth in the inclusive range 0 to 4.
+    pub depth: i64,
+    /// Authored [`PlasmaOperation`] code (0 through 4).
+    pub operation: u8,
+}
+
+impl Default for PlasmaParameters {
+    fn default() -> Self {
+        Self {
+            alpha_phase: PLASMA_DEFAULT_ALPHA_PHASE,
+            phase: PLASMA_DEFAULT_PHASE,
+            red_phase: PLASMA_DEFAULT_RED_PHASE,
+            green_phase: PLASMA_DEFAULT_GREEN_PHASE,
+            blue_phase: PLASMA_DEFAULT_BLUE_PHASE,
+            circles: [
+                PlasmaCircleParameters {
+                    center: PLASMA_DEFAULT_CIRCLE_1_CENTER,
+                    weight: PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    scale: PLASMA_DEFAULT_CIRCLE_SCALE,
+                    profile: PLASMA_DEFAULT_CIRCLE_1_TYPE,
+                },
+                PlasmaCircleParameters {
+                    center: PLASMA_DEFAULT_CIRCLE_2_CENTER,
+                    weight: PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    scale: PLASMA_DEFAULT_CIRCLE_SCALE,
+                    profile: PLASMA_DEFAULT_CIRCLE_2_TYPE,
+                },
+                PlasmaCircleParameters {
+                    center: PLASMA_DEFAULT_CIRCLE_3_CENTER,
+                    weight: PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    scale: PLASMA_DEFAULT_CIRCLE_SCALE,
+                    profile: PLASMA_DEFAULT_CIRCLE_3_TYPE,
+                },
+                PlasmaCircleParameters {
+                    center: PLASMA_DEFAULT_CIRCLE_4_CENTER,
+                    weight: PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    scale: PLASMA_DEFAULT_CIRCLE_SCALE,
+                    profile: PLASMA_DEFAULT_CIRCLE_4_TYPE,
+                },
+            ],
+            scale: PLASMA_DEFAULT_SCALE,
+            depth: PLASMA_DEFAULT_DEPTH,
+            operation: PLASMA_DEFAULT_OPERATION,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlasmaCircle {
+    center: [f64; 3],
+    weight: f64,
+    scale: f64,
+    profile: PlasmaCircleType,
+}
+
+impl PlasmaCircle {
+    fn validate(
+        circle: PlasmaCircleParameters,
+        [center, weight, scale, profile]: [&'static str; 4],
+    ) -> Result<Self, PlasmaError> {
+        Ok(Self {
+            center: validate_center(circle.center, center)?,
+            weight: validate_field(
+                circle.weight,
+                weight,
+                PLASMA_MIN_CIRCLE_WEIGHT,
+                PLASMA_MAX_CIRCLE_WEIGHT,
+            )?,
+            scale: validate_field(circle.scale, scale, PLASMA_MIN_SCALE, PLASMA_MAX_SCALE)?,
+            profile: PlasmaCircleType::from_code(circle.profile)
+                .ok_or(PlasmaError::InvalidOption { field: profile, code: circle.profile })?,
+        })
+    }
+}
+
+/// Canonical parameters of one `builtin.plasma` node.
 ///
 /// Fields stay private so only a fully validated value can enter the kernel.
 /// Validation never clamps authored state. Phases are canonicalized to the
@@ -266,22 +371,7 @@ pub struct PlasmaGrade {
     red_phase: f64,
     green_phase: f64,
     blue_phase: f64,
-    circle_1_center: [f64; 3],
-    circle_1: f64,
-    circle_1_scale: f64,
-    circle_1_type: PlasmaCircleType,
-    circle_2_center: [f64; 3],
-    circle_2: f64,
-    circle_2_scale: f64,
-    circle_2_type: PlasmaCircleType,
-    circle_3_center: [f64; 3],
-    circle_3: f64,
-    circle_3_scale: f64,
-    circle_3_type: PlasmaCircleType,
-    circle_4_center: [f64; 3],
-    circle_4: f64,
-    circle_4_scale: f64,
-    circle_4_type: PlasmaCircleType,
+    circles: [PlasmaCircle; 4],
     scale: f64,
     depth: u8,
     operation: PlasmaOperation,
@@ -340,110 +430,66 @@ fn validate_center(value: [f64; 3], field: &'static str) -> Result<[f64; 3], Pla
 }
 
 impl PlasmaGrade {
-    /// Builds a grade from the 24 authored controls in canonical schema order.
-    ///
-    /// The argument order is `alpha_phase, phase, red_phase, green_phase,
-    /// blue_phase`, then for each circle `1..4`: `center, weight, scale, type`,
-    /// then `scale, depth, operation`. Center arrays are `[x, y, z]`; the z
-    /// component must be zero. Types are codes `1..=4`, depth is `0..=4` and
-    /// operation codes are `0..=4`.
+    /// Validate every circle and phase in schema order, including inactive controls.
     ///
     /// # Errors
     ///
-    /// Returns [`PlasmaError`] describing the first invalid field; values are
-    /// never clamped or replaced by defaults.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        alpha_phase: f64,
-        phase: f64,
-        red_phase: f64,
-        green_phase: f64,
-        blue_phase: f64,
-        circle_1_center: [f64; 3],
-        circle_1: f64,
-        circle_1_scale: f64,
-        circle_1_type: u8,
-        circle_2_center: [f64; 3],
-        circle_2: f64,
-        circle_2_scale: f64,
-        circle_2_type: u8,
-        circle_3_center: [f64; 3],
-        circle_3: f64,
-        circle_3_scale: f64,
-        circle_3_type: u8,
-        circle_4_center: [f64; 3],
-        circle_4: f64,
-        circle_4_scale: f64,
-        circle_4_type: u8,
-        scale: f64,
-        depth: i64,
-        operation: u8,
-    ) -> Result<Self, PlasmaError> {
+    /// Returns [`PlasmaError`] for the first invalid field without clamping.
+    pub fn new(parameters: PlasmaParameters) -> Result<Self, PlasmaError> {
+        let PlasmaParameters {
+            alpha_phase,
+            phase,
+            red_phase,
+            green_phase,
+            blue_phase,
+            circles,
+            scale,
+            depth,
+            operation,
+        } = parameters;
         let alpha_phase = validate_phase(alpha_phase, "alpha_phase")?;
         let phase = validate_phase(phase, "phase")?;
         let red_phase = validate_phase(red_phase, "red_phase")?;
         let green_phase = validate_phase(green_phase, "green_phase")?;
         let blue_phase = validate_phase(blue_phase, "blue_phase")?;
-        let circle_1_center = validate_center(circle_1_center, "circle_1_center")?;
-        let circle_1 = validate_field(
-            circle_1,
-            "circle_1",
-            PLASMA_MIN_CIRCLE_WEIGHT,
-            PLASMA_MAX_CIRCLE_WEIGHT,
-        )?;
-        let circle_1_scale = validate_field(
-            circle_1_scale,
-            "circle_1_scale",
-            PLASMA_MIN_SCALE,
-            PLASMA_MAX_SCALE,
-        )?;
-        let circle_1_type = PlasmaCircleType::from_code(circle_1_type)
-            .ok_or(PlasmaError::InvalidOption { field: "circle_1_type", code: circle_1_type })?;
-        let circle_2_center = validate_center(circle_2_center, "circle_2_center")?;
-        let circle_2 = validate_field(
-            circle_2,
-            "circle_2",
-            PLASMA_MIN_CIRCLE_WEIGHT,
-            PLASMA_MAX_CIRCLE_WEIGHT,
-        )?;
-        let circle_2_scale = validate_field(
-            circle_2_scale,
-            "circle_2_scale",
-            PLASMA_MIN_SCALE,
-            PLASMA_MAX_SCALE,
-        )?;
-        let circle_2_type = PlasmaCircleType::from_code(circle_2_type)
-            .ok_or(PlasmaError::InvalidOption { field: "circle_2_type", code: circle_2_type })?;
-        let circle_3_center = validate_center(circle_3_center, "circle_3_center")?;
-        let circle_3 = validate_field(
-            circle_3,
-            "circle_3",
-            PLASMA_MIN_CIRCLE_WEIGHT,
-            PLASMA_MAX_CIRCLE_WEIGHT,
-        )?;
-        let circle_3_scale = validate_field(
-            circle_3_scale,
-            "circle_3_scale",
-            PLASMA_MIN_SCALE,
-            PLASMA_MAX_SCALE,
-        )?;
-        let circle_3_type = PlasmaCircleType::from_code(circle_3_type)
-            .ok_or(PlasmaError::InvalidOption { field: "circle_3_type", code: circle_3_type })?;
-        let circle_4_center = validate_center(circle_4_center, "circle_4_center")?;
-        let circle_4 = validate_field(
-            circle_4,
-            "circle_4",
-            PLASMA_MIN_CIRCLE_WEIGHT,
-            PLASMA_MAX_CIRCLE_WEIGHT,
-        )?;
-        let circle_4_scale = validate_field(
-            circle_4_scale,
-            "circle_4_scale",
-            PLASMA_MIN_SCALE,
-            PLASMA_MAX_SCALE,
-        )?;
-        let circle_4_type = PlasmaCircleType::from_code(circle_4_type)
-            .ok_or(PlasmaError::InvalidOption { field: "circle_4_type", code: circle_4_type })?;
+        let circles = [
+            PlasmaCircle::validate(
+                circles[0],
+                [
+                    "circle_1_center",
+                    "circle_1",
+                    "circle_1_scale",
+                    "circle_1_type",
+                ],
+            )?,
+            PlasmaCircle::validate(
+                circles[1],
+                [
+                    "circle_2_center",
+                    "circle_2",
+                    "circle_2_scale",
+                    "circle_2_type",
+                ],
+            )?,
+            PlasmaCircle::validate(
+                circles[2],
+                [
+                    "circle_3_center",
+                    "circle_3",
+                    "circle_3_scale",
+                    "circle_3_type",
+                ],
+            )?,
+            PlasmaCircle::validate(
+                circles[3],
+                [
+                    "circle_4_center",
+                    "circle_4",
+                    "circle_4_scale",
+                    "circle_4_type",
+                ],
+            )?,
+        ];
         let scale = validate_field(scale, "scale", PLASMA_MIN_SCALE, PLASMA_MAX_SCALE)?;
         if !(PLASMA_MIN_DEPTH..=PLASMA_MAX_DEPTH).contains(&depth) {
             return Err(PlasmaError::OutOfRange("depth"));
@@ -456,22 +502,7 @@ impl PlasmaGrade {
             red_phase,
             green_phase,
             blue_phase,
-            circle_1_center,
-            circle_1,
-            circle_1_scale,
-            circle_1_type,
-            circle_2_center,
-            circle_2,
-            circle_2_scale,
-            circle_2_type,
-            circle_3_center,
-            circle_3,
-            circle_3_scale,
-            circle_3_type,
-            circle_4_center,
-            circle_4,
-            circle_4_scale,
-            circle_4_type,
+            circles,
             scale,
             depth: depth as u8,
             operation,
@@ -511,97 +542,97 @@ impl PlasmaGrade {
     /// The canonicalized first circle center `[x, y, 0]`.
     #[must_use]
     pub const fn circle_1_center(self) -> [f64; 3] {
-        self.circle_1_center
+        self.circles[0].center
     }
 
     /// The first circle field weight.
     #[must_use]
     pub const fn circle_1_weight(self) -> f64 {
-        self.circle_1
+        self.circles[0].weight
     }
 
     /// The first circle radius scale.
     #[must_use]
     pub const fn circle_1_scale(self) -> f64 {
-        self.circle_1_scale
+        self.circles[0].scale
     }
 
     /// The first circle profile selector.
     #[must_use]
     pub const fn circle_1_type(self) -> PlasmaCircleType {
-        self.circle_1_type
+        self.circles[0].profile
     }
 
     /// The canonicalized second circle center `[x, y, 0]`.
     #[must_use]
     pub const fn circle_2_center(self) -> [f64; 3] {
-        self.circle_2_center
+        self.circles[1].center
     }
 
     /// The second circle field weight.
     #[must_use]
     pub const fn circle_2_weight(self) -> f64 {
-        self.circle_2
+        self.circles[1].weight
     }
 
     /// The second circle radius scale.
     #[must_use]
     pub const fn circle_2_scale(self) -> f64 {
-        self.circle_2_scale
+        self.circles[1].scale
     }
 
     /// The second circle profile selector.
     #[must_use]
     pub const fn circle_2_type(self) -> PlasmaCircleType {
-        self.circle_2_type
+        self.circles[1].profile
     }
 
     /// The canonicalized third circle center `[x, y, 0]`.
     #[must_use]
     pub const fn circle_3_center(self) -> [f64; 3] {
-        self.circle_3_center
+        self.circles[2].center
     }
 
     /// The third circle field weight.
     #[must_use]
     pub const fn circle_3_weight(self) -> f64 {
-        self.circle_3
+        self.circles[2].weight
     }
 
     /// The third circle radius scale.
     #[must_use]
     pub const fn circle_3_scale(self) -> f64 {
-        self.circle_3_scale
+        self.circles[2].scale
     }
 
     /// The third circle profile selector.
     #[must_use]
     pub const fn circle_3_type(self) -> PlasmaCircleType {
-        self.circle_3_type
+        self.circles[2].profile
     }
 
     /// The canonicalized fourth circle center `[x, y, 0]`.
     #[must_use]
     pub const fn circle_4_center(self) -> [f64; 3] {
-        self.circle_4_center
+        self.circles[3].center
     }
 
     /// The fourth circle field weight.
     #[must_use]
     pub const fn circle_4_weight(self) -> f64 {
-        self.circle_4
+        self.circles[3].weight
     }
 
     /// The fourth circle radius scale.
     #[must_use]
     pub const fn circle_4_scale(self) -> f64 {
-        self.circle_4_scale
+        self.circles[3].scale
     }
 
     /// The fourth circle profile selector.
     #[must_use]
     pub const fn circle_4_type(self) -> PlasmaCircleType {
-        self.circle_4_type
+        self.circles[3].profile
     }
 
     /// The global radius scale.
@@ -633,30 +664,14 @@ impl PlasmaGrade {
         self.red_phase.to_bits().hash(state);
         self.green_phase.to_bits().hash(state);
         self.blue_phase.to_bits().hash(state);
-        for component in self.circle_1_center {
-            component.to_bits().hash(state);
+        for circle in &self.circles {
+            for component in circle.center {
+                component.to_bits().hash(state);
+            }
+            circle.weight.to_bits().hash(state);
+            circle.scale.to_bits().hash(state);
+            circle.profile.code().hash(state);
         }
-        self.circle_1.to_bits().hash(state);
-        self.circle_1_scale.to_bits().hash(state);
-        self.circle_1_type.code().hash(state);
-        for component in self.circle_2_center {
-            component.to_bits().hash(state);
-        }
-        self.circle_2.to_bits().hash(state);
-        self.circle_2_scale.to_bits().hash(state);
-        self.circle_2_type.code().hash(state);
-        for component in self.circle_3_center {
-            component.to_bits().hash(state);
-        }
-        self.circle_3.to_bits().hash(state);
-        self.circle_3_scale.to_bits().hash(state);
-        self.circle_3_type.code().hash(state);
-        for component in self.circle_4_center {
-            component.to_bits().hash(state);
-        }
-        self.circle_4.to_bits().hash(state);
-        self.circle_4_scale.to_bits().hash(state);
-        self.circle_4_type.code().hash(state);
         self.scale.to_bits().hash(state);
         self.depth.hash(state);
         self.operation.code().hash(state);
@@ -665,32 +680,7 @@ impl PlasmaGrade {
 
 impl Default for PlasmaGrade {
     fn default() -> Self {
-        Self {
-            alpha_phase: PLASMA_DEFAULT_ALPHA_PHASE,
-            phase: PLASMA_DEFAULT_PHASE,
-            red_phase: PLASMA_DEFAULT_RED_PHASE,
-            green_phase: PLASMA_DEFAULT_GREEN_PHASE,
-            blue_phase: PLASMA_DEFAULT_BLUE_PHASE,
-            circle_1_center: PLASMA_DEFAULT_CIRCLE_1_CENTER,
-            circle_1: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_1_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_1_type: PlasmaCircleType::Rings,
-            circle_2_center: PLASMA_DEFAULT_CIRCLE_2_CENTER,
-            circle_2: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_2_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_2_type: PlasmaCircleType::Bands,
-            circle_3_center: PLASMA_DEFAULT_CIRCLE_3_CENTER,
-            circle_3: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_3_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_3_type: PlasmaCircleType::Bands,
-            circle_4_center: PLASMA_DEFAULT_CIRCLE_4_CENTER,
-            circle_4: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_4_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_4_type: PlasmaCircleType::Bands,
-            scale: PLASMA_DEFAULT_SCALE,
-            depth: 0,
-            operation: PlasmaOperation::Average,
-        }
+        Self::new(PlasmaParameters::default()).expect("Plasma schema defaults are valid")
     }
 }
 
@@ -701,22 +691,8 @@ impl PartialEq for PlasmaGrade {
             && self.red_phase.to_bits() == other.red_phase.to_bits()
             && self.green_phase.to_bits() == other.green_phase.to_bits()
             && self.blue_phase.to_bits() == other.blue_phase.to_bits()
-            && self.circle_1_center.map(f64::to_bits) == other.circle_1_center.map(f64::to_bits)
-            && self.circle_1.to_bits() == other.circle_1.to_bits()
-            && self.circle_1_scale.to_bits() == other.circle_1_scale.to_bits()
-            && self.circle_1_type == other.circle_1_type
-            && self.circle_2_center.map(f64::to_bits) == other.circle_2_center.map(f64::to_bits)
-            && self.circle_2.to_bits() == other.circle_2.to_bits()
-            && self.circle_2_scale.to_bits() == other.circle_2_scale.to_bits()
-            && self.circle_2_type == other.circle_2_type
-            && self.circle_3_center.map(f64::to_bits) == other.circle_3_center.map(f64::to_bits)
-            && self.circle_3.to_bits() == other.circle_3.to_bits()
-            && self.circle_3_scale.to_bits() == other.circle_3_scale.to_bits()
-            && self.circle_3_type == other.circle_3_type
-            && self.circle_4_center.map(f64::to_bits) == other.circle_4_center.map(f64::to_bits)
-            && self.circle_4.to_bits() == other.circle_4.to_bits()
-            && self.circle_4_scale.to_bits() == other.circle_4_scale.to_bits()
-            && self.circle_4_type == other.circle_4_type
+            // Validated circles contain only finite components and canonical zeros.
+            && self.circles == other.circles
             && self.scale.to_bits() == other.scale.to_bits()
             && self.depth == other.depth
             && self.operation == other.operation
@@ -842,30 +818,8 @@ fn render_plasma_into<E>(
             (center[1] - 0.5) * height_f / minimum_dimension,
         ]
     };
-    let centers = [
-        center_project(grade.circle_1_center),
-        center_project(grade.circle_2_center),
-        center_project(grade.circle_3_center),
-        center_project(grade.circle_4_center),
-    ];
-    let radii = [
-        0.25 * grade.scale * grade.circle_1_scale,
-        0.25 * grade.scale * grade.circle_2_scale,
-        0.25 * grade.scale * grade.circle_3_scale,
-        0.25 * grade.scale * grade.circle_4_scale,
-    ];
-    let weights = [
-        grade.circle_1,
-        grade.circle_2,
-        grade.circle_3,
-        grade.circle_4,
-    ];
-    let types = [
-        grade.circle_1_type,
-        grade.circle_2_type,
-        grade.circle_3_type,
-        grade.circle_4_type,
-    ];
+    let centers = grade.circles.map(|circle| center_project(circle.center));
+    let radii = grade.circles.map(|circle| 0.25 * grade.scale * circle.scale);
     let channel_phases = [
         grade.red_phase,
         grade.green_phase,
@@ -881,7 +835,8 @@ fn render_plasma_into<E>(
             let mut fields = [0.0_f64; 4];
             for index in 0..4 {
                 let q = (x - centers[index][0]).hypot(y - centers[index][1]) / radii[index];
-                let field = weights[index] * echo_profile(types[index], q, grade.depth);
+                let field = grade.circles[index].weight
+                    * echo_profile(grade.circles[index].profile, q, grade.depth);
                 if !field.is_finite() {
                     return Err(PlasmaError::NonFiniteOutput.into());
                 }

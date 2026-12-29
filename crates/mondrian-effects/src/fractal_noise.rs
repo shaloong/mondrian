@@ -575,433 +575,95 @@ pub struct FractalNoiseUniform {
     pub extra5: [f32; 4],
 }
 
-/// A validated fractal-noise configuration.
+/// Fractal noise controls in author units, before GPU packing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FractalNoiseGrade {
-    fractal_type: FractalType,
-    noise_type: FractalNoiseType,
-    invert: bool,
-    contrast: f32,
-    brightness: f32,
-    overflow: FractalOverflow,
-    rotation: f32,
-    uniform_scale: bool,
-    scale: f32,
-    scale_width: f32,
-    scale_height: f32,
-    offset_turbulence: [f32; 2],
-    perspective_offset: bool,
-    complexity: u32,
-    sub_influence: f32,
-    sub_scale: f32,
-    sub_rotation: f32,
-    sub_offset: [f32; 2],
-    centre_auxiliary: f32,
-    evolution: f32,
-    cycle_evolution: bool,
-    cycle: u32,
-    random_seed: u32,
-    opacity: f32,
-    blend_mode: BlendMode,
+pub struct FractalNoiseParameters {
+    /// The fractal shape.
+    pub fractal_type: FractalType,
+    /// The hash interpolation.
+    pub noise_type: FractalNoiseType,
+    /// Whether the field is inverted before grading.
+    pub invert: bool,
+    /// The contrast percentage.
+    pub contrast: f32,
+    /// The brightness percentage.
+    pub brightness: f32,
+    /// The overflow mode.
+    pub overflow: FractalOverflow,
+    /// The authored rotation, in degrees.
+    pub rotation: f32,
+    /// Whether both scale axes use `scale`.
+    pub uniform_scale: bool,
+    /// The uniform scale percentage.
+    pub scale: f32,
+    /// The horizontal scale percentage.
+    pub scale_width: f32,
+    /// The vertical scale percentage.
+    pub scale_height: f32,
+    /// The authored turbulence offset, in pixels.
+    pub offset_turbulence: [f32; 2],
+    /// Whether the perspective shear is applied.
+    pub perspective_offset: bool,
+    /// The octave count.
+    pub complexity: u32,
+    /// The sub influence percentage.
+    pub sub_influence: f32,
+    /// The sub scale percentage.
+    pub sub_scale: f32,
+    /// The authored sub rotation, in degrees.
+    pub sub_rotation: f32,
+    /// The authored sub offset, in noise units.
+    pub sub_offset: [f32; 2],
+    /// The centre auxiliary ratio.
+    pub centre_auxiliary: f32,
+    /// The authored evolution, in degrees.
+    pub evolution: f32,
+    /// Whether the evolution loops instead of drifting.
+    pub cycle_evolution: bool,
+    /// The cycle length, in turns.
+    pub cycle: u32,
+    /// The authored random seed.
+    pub random_seed: u32,
+    /// The opacity percentage.
+    pub opacity: f32,
+    /// The compositing blend mode.
+    pub blend_mode: BlendMode,
 }
 
-impl FractalNoiseGrade {
-    /// Builds a fractal-noise configuration.
-    ///
-    /// The graph builder converts the authored percentages into the values this
-    /// type stores; every authored range is validated here so the kernel and the
-    /// shader can use the stored values unclamped.
-    ///
-    /// # Errors
-    ///
-    /// Returns the matching [`FractalNoiseError`] for the first field outside its
-    /// authored range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        fractal_type: FractalType,
-        noise_type: FractalNoiseType,
-        invert: bool,
-        contrast: f32,
-        brightness: f32,
-        overflow: FractalOverflow,
-        rotation: f32,
-        uniform_scale: bool,
-        scale: f32,
-        scale_width: f32,
-        scale_height: f32,
-        offset_turbulence: [f32; 2],
-        perspective_offset: bool,
-        complexity: u32,
-        sub_influence: f32,
-        sub_scale: f32,
-        sub_rotation: f32,
-        sub_offset: [f32; 2],
-        centre_auxiliary: f32,
-        evolution: f32,
-        cycle_evolution: bool,
-        cycle: u32,
-        random_seed: u32,
-        opacity: f32,
-        blend_mode: BlendMode,
-    ) -> Result<Self, FractalNoiseError> {
-        let grade = Self {
-            fractal_type,
-            noise_type,
-            invert,
-            contrast,
-            brightness,
-            overflow,
-            rotation,
-            uniform_scale,
-            scale,
-            scale_width,
-            scale_height,
-            offset_turbulence,
-            perspective_offset,
-            complexity,
-            sub_influence,
-            sub_scale,
-            sub_rotation,
-            sub_offset,
-            centre_auxiliary,
-            evolution,
-            cycle_evolution,
-            cycle,
-            random_seed,
-            opacity,
-            blend_mode,
-        };
-        grade.validate()?;
-        Ok(grade)
-    }
-
-    /// The fractal shape.
-    #[must_use]
-    pub const fn fractal_type(&self) -> FractalType {
-        self.fractal_type
-    }
-
-    /// The hash interpolation.
-    #[must_use]
-    pub const fn noise_type(&self) -> FractalNoiseType {
-        self.noise_type
-    }
-
-    /// Whether the field is inverted before grading.
-    #[must_use]
-    pub const fn invert(&self) -> bool {
-        self.invert
-    }
-
-    /// The contrast percentage.
-    #[must_use]
-    pub const fn contrast(&self) -> f32 {
-        self.contrast
-    }
-
-    /// The brightness percentage.
-    #[must_use]
-    pub const fn brightness(&self) -> f32 {
-        self.brightness
-    }
-
-    /// The overflow mode.
-    #[must_use]
-    pub const fn overflow(&self) -> FractalOverflow {
-        self.overflow
-    }
-
-    /// The authored rotation, in degrees.
-    #[must_use]
-    pub const fn rotation(&self) -> f32 {
-        self.rotation
-    }
-
-    /// Whether both scale axes use [`Self::scale`].
-    #[must_use]
-    pub const fn uniform_scale(&self) -> bool {
-        self.uniform_scale
-    }
-
-    /// The uniform scale percentage.
-    #[must_use]
-    pub const fn scale(&self) -> f32 {
-        self.scale
-    }
-
-    /// The horizontal scale percentage.
-    #[must_use]
-    pub const fn scale_width(&self) -> f32 {
-        self.scale_width
-    }
-
-    /// The vertical scale percentage.
-    #[must_use]
-    pub const fn scale_height(&self) -> f32 {
-        self.scale_height
-    }
-
-    /// The authored turbulence offset, in pixels.
-    #[must_use]
-    pub const fn offset_turbulence(&self) -> [f32; 2] {
-        self.offset_turbulence
-    }
-
-    /// Whether the perspective shear is applied.
-    #[must_use]
-    pub const fn perspective_offset(&self) -> bool {
-        self.perspective_offset
-    }
-
-    /// The octave count.
-    #[must_use]
-    pub const fn complexity(&self) -> u32 {
-        self.complexity
-    }
-
-    /// The sub influence percentage.
-    #[must_use]
-    pub const fn sub_influence(&self) -> f32 {
-        self.sub_influence
-    }
-
-    /// The sub scale percentage.
-    #[must_use]
-    pub const fn sub_scale(&self) -> f32 {
-        self.sub_scale
-    }
-
-    /// The authored sub rotation, in degrees.
-    #[must_use]
-    pub const fn sub_rotation(&self) -> f32 {
-        self.sub_rotation
-    }
-
-    /// The authored sub offset, in noise units.
-    #[must_use]
-    pub const fn sub_offset(&self) -> [f32; 2] {
-        self.sub_offset
-    }
-
-    /// The centre auxiliary ratio.
-    #[must_use]
-    pub const fn centre_auxiliary(&self) -> f32 {
-        self.centre_auxiliary
-    }
-
-    /// The authored evolution, in degrees.
-    #[must_use]
-    pub const fn evolution(&self) -> f32 {
-        self.evolution
-    }
-
-    /// Whether the evolution loops instead of drifting.
-    #[must_use]
-    pub const fn cycle_evolution(&self) -> bool {
-        self.cycle_evolution
-    }
-
-    /// The cycle length, in turns.
-    #[must_use]
-    pub const fn cycle(&self) -> u32 {
-        self.cycle
-    }
-
-    /// The authored random seed.
-    #[must_use]
-    pub const fn random_seed(&self) -> u32 {
-        self.random_seed
-    }
-
-    /// The opacity percentage.
-    #[must_use]
-    pub const fn opacity(&self) -> f32 {
-        self.opacity
-    }
-
-    /// The compositing blend mode.
-    #[must_use]
-    pub const fn blend_mode(&self) -> BlendMode {
-        self.blend_mode
-    }
-
-    /// Whether the grade leaves the frame untouched.
-    ///
-    /// Only a zero opacity is the identity: every other parameter still changes
-    /// the field, and a zero contrast is a real (flat) grade.
-    #[must_use]
-    pub fn is_identity(&self) -> bool {
-        self.opacity == 0.0
-    }
-
-    /// The horizontal noise-space scale.
-    fn scale_x(&self) -> f32 {
-        self.scale / 100.0
-            * if self.uniform_scale {
-                1.0
-            } else {
-                self.scale_width / 100.0
-            }
-    }
-
-    /// The vertical noise-space scale.
-    fn scale_y(&self) -> f32 {
-        self.scale / 100.0
-            * if self.uniform_scale {
-                1.0
-            } else {
-                self.scale_height / 100.0
-            }
-    }
-
-    /// The turbulence offset in noise units.
-    fn offset_noise_units(&self) -> [f32; 2] {
-        [
-            self.offset_turbulence[0] / FRACTAL_FEATURE_PIXELS,
-            self.offset_turbulence[1] / FRACTAL_FEATURE_PIXELS,
-        ]
-    }
-
-    /// The diagonal origin shift in noise units.
-    fn centre_shift(&self) -> f32 {
-        self.centre_auxiliary / 10.0 * 0.5
-    }
-
-    /// The main rotation as a `(cos, sin)` pair.
-    fn rotation_cos_sin(&self) -> (f32, f32) {
-        let radians = self.rotation * DEGREES_TO_RADIANS;
-        (radians.cos(), radians.sin())
-    }
-
-    /// The sub rotation as a `(cos, sin)` pair.
-    fn sub_rotation_cos_sin(&self) -> (f32, f32) {
-        let radians = self.sub_rotation * DEGREES_TO_RADIANS;
-        (radians.cos(), radians.sin())
-    }
-
-    /// The resolved evolution, in turns, wrapped into `[0, cycle)` when the
-    /// authored evolution loops.
-    fn evolution_turns(&self) -> f32 {
-        let turns = self.evolution / 360.0;
-        if self.cycle_evolution {
-            wrap_turns(turns, self.cycle as f32)
-        } else {
-            turns
+impl Default for FractalNoiseParameters {
+    fn default() -> Self {
+        Self {
+            fractal_type: FractalType::Basic,
+            noise_type: FractalNoiseType::SoftLinear,
+            invert: false,
+            contrast: 100.0,
+            brightness: 0.0,
+            overflow: FractalOverflow::Clip,
+            rotation: 0.0,
+            uniform_scale: true,
+            scale: 100.0,
+            scale_width: 100.0,
+            scale_height: 100.0,
+            offset_turbulence: [0.0, 0.0],
+            perspective_offset: false,
+            complexity: 6,
+            sub_influence: 50.0,
+            sub_scale: 50.0,
+            sub_rotation: 0.0,
+            sub_offset: [0.0, 0.0],
+            centre_auxiliary: 0.0,
+            evolution: 0.0,
+            cycle_evolution: false,
+            cycle: 1,
+            random_seed: 0,
+            opacity: 100.0,
+            blend_mode: BlendMode::Normal,
         }
     }
+}
 
-    /// The evolution shift as a `(cos, sin)` pair, scaled by the caller.
-    fn evolution_cos_sin(&self) -> (f32, f32) {
-        let radians = self.evolution_turns() * 360.0 * DEGREES_TO_RADIANS;
-        (radians.cos(), radians.sin())
-    }
-
-    /// The per-octave amplitude multiplier.
-    fn sub_influence_fraction(&self) -> f32 {
-        self.sub_influence / 100.0
-    }
-
-    /// The per-octave frequency multiplier.
-    fn lacunarity(&self) -> f32 {
-        1.0 + self.sub_scale / 50.0
-    }
-
-    /// The contrast gain applied around the midpoint.
-    fn contrast_gain(&self) -> f32 {
-        self.contrast / 100.0
-    }
-
-    /// The brightness offset applied after the contrast.
-    fn brightness_offset(&self) -> f32 {
-        self.brightness / 100.0
-    }
-
-    /// The opacity as a fraction.
-    fn opacity_fraction(&self) -> f32 {
-        self.opacity / 100.0
-    }
-
-    /// The packed uniform flags: bit 0 inverts, bit 1 loops the evolution.
-    fn flags(&self) -> u32 {
-        u32::from(self.invert) | (u32::from(self.cycle_evolution) << 1)
-    }
-
-    /// Packs the eight cells of [`FractalNoiseUniform`].
-    ///
-    /// `width` and `height` only feed the frame size; the centre is derived from
-    /// them at both call sites, exactly like the CPU kernel does.
-    #[must_use]
-    pub fn gpu_controls(&self, width: u32, height: u32) -> FractalNoiseUniform {
-        let offset = self.offset_noise_units();
-        let (rotation_cos, rotation_sin) = self.rotation_cos_sin();
-        let (sub_rotation_cos, sub_rotation_sin) = self.sub_rotation_cos_sin();
-        FractalNoiseUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params: [self.scale_x(), self.scale_y(), rotation_cos, rotation_sin],
-            extra0: [
-                offset[0],
-                offset[1],
-                self.centre_auxiliary,
-                if self.perspective_offset { 1.0 } else { 0.0 },
-            ],
-            extra1: [
-                self.evolution_turns(),
-                self.complexity as f32,
-                self.sub_influence_fraction(),
-                self.lacunarity(),
-            ],
-            extra2: [
-                sub_rotation_cos,
-                sub_rotation_sin,
-                self.sub_offset[0],
-                self.sub_offset[1],
-            ],
-            extra3: [
-                self.contrast_gain(),
-                self.brightness_offset(),
-                self.fractal_type.as_u32() as f32,
-                self.noise_type.as_u32() as f32,
-            ],
-            extra4: [
-                self.overflow.as_u32() as f32,
-                self.flags() as f32,
-                self.random_seed as f32,
-                self.opacity_fraction(),
-            ],
-            extra5: [blend_mode_index(self.blend_mode) as f32, 0.0, 0.0, 0.0],
-        }
-    }
-
-    /// Hashes every field, used by the render-operation content hash.
-    pub(crate) fn hash_state<H: Hasher>(&self, state: &mut H) {
-        self.fractal_type.as_u32().hash(state);
-        self.noise_type.as_u32().hash(state);
-        self.overflow.as_u32().hash(state);
-        self.invert.hash(state);
-        self.contrast.to_bits().hash(state);
-        self.brightness.to_bits().hash(state);
-        self.rotation.to_bits().hash(state);
-        self.uniform_scale.hash(state);
-        self.scale.to_bits().hash(state);
-        self.scale_width.to_bits().hash(state);
-        self.scale_height.to_bits().hash(state);
-        self.offset_turbulence.map(f32::to_bits).hash(state);
-        self.perspective_offset.hash(state);
-        self.complexity.hash(state);
-        self.sub_influence.to_bits().hash(state);
-        self.sub_scale.to_bits().hash(state);
-        self.sub_rotation.to_bits().hash(state);
-        self.sub_offset.map(f32::to_bits).hash(state);
-        self.centre_auxiliary.to_bits().hash(state);
-        self.evolution.to_bits().hash(state);
-        self.cycle_evolution.hash(state);
-        self.cycle.hash(state);
-        self.random_seed.hash(state);
-        self.opacity.to_bits().hash(state);
-        self.blend_mode.hash(state);
-    }
-
-    /// Validates every authored range.
+impl FractalNoiseParameters {
+    /// Validate the authored ranges, including inactive axis and cycle controls.
     fn validate(&self) -> Result<(), FractalNoiseError> {
         if !self.contrast.is_finite()
             || !(FRACTAL_MIN_CONTRAST..=FRACTAL_MAX_CONTRAST).contains(&self.contrast)
@@ -1082,6 +744,368 @@ impl FractalNoiseGrade {
             return Err(FractalNoiseError::Opacity);
         }
         Ok(())
+    }
+}
+
+/// A validated fractal noise grade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FractalNoiseGrade {
+    parameters: FractalNoiseParameters,
+}
+
+impl FractalNoiseGrade {
+    /// Builds a fractal-noise configuration.
+    ///
+    /// Percentages stay in author units until the kernel or GPU packer uses them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the matching [`FractalNoiseError`] for the first field outside its
+    /// authored range.
+    pub fn new(parameters: FractalNoiseParameters) -> Result<Self, FractalNoiseError> {
+        parameters.validate()?;
+        Ok(Self { parameters })
+    }
+
+    /// Return an editable copy in author units. Revalidate it with [`Self::new`].
+    #[must_use]
+    pub const fn parameters(&self) -> FractalNoiseParameters {
+        self.parameters
+    }
+
+    /// The fractal shape.
+    #[must_use]
+    pub const fn fractal_type(&self) -> FractalType {
+        self.parameters.fractal_type
+    }
+
+    /// The hash interpolation.
+    #[must_use]
+    pub const fn noise_type(&self) -> FractalNoiseType {
+        self.parameters.noise_type
+    }
+
+    /// Whether the field is inverted before grading.
+    #[must_use]
+    pub const fn invert(&self) -> bool {
+        self.parameters.invert
+    }
+
+    /// The contrast percentage.
+    #[must_use]
+    pub const fn contrast(&self) -> f32 {
+        self.parameters.contrast
+    }
+
+    /// The brightness percentage.
+    #[must_use]
+    pub const fn brightness(&self) -> f32 {
+        self.parameters.brightness
+    }
+
+    /// The overflow mode.
+    #[must_use]
+    pub const fn overflow(&self) -> FractalOverflow {
+        self.parameters.overflow
+    }
+
+    /// The authored rotation, in degrees.
+    #[must_use]
+    pub const fn rotation(&self) -> f32 {
+        self.parameters.rotation
+    }
+
+    /// Whether both scale axes use [`Self::scale`].
+    #[must_use]
+    pub const fn uniform_scale(&self) -> bool {
+        self.parameters.uniform_scale
+    }
+
+    /// The uniform scale percentage.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.parameters.scale
+    }
+
+    /// The horizontal scale percentage.
+    #[must_use]
+    pub const fn scale_width(&self) -> f32 {
+        self.parameters.scale_width
+    }
+
+    /// The vertical scale percentage.
+    #[must_use]
+    pub const fn scale_height(&self) -> f32 {
+        self.parameters.scale_height
+    }
+
+    /// The authored turbulence offset, in pixels.
+    #[must_use]
+    pub const fn offset_turbulence(&self) -> [f32; 2] {
+        self.parameters.offset_turbulence
+    }
+
+    /// Whether the perspective shear is applied.
+    #[must_use]
+    pub const fn perspective_offset(&self) -> bool {
+        self.parameters.perspective_offset
+    }
+
+    /// The octave count.
+    #[must_use]
+    pub const fn complexity(&self) -> u32 {
+        self.parameters.complexity
+    }
+
+    /// The sub influence percentage.
+    #[must_use]
+    pub const fn sub_influence(&self) -> f32 {
+        self.parameters.sub_influence
+    }
+
+    /// The sub scale percentage.
+    #[must_use]
+    pub const fn sub_scale(&self) -> f32 {
+        self.parameters.sub_scale
+    }
+
+    /// The authored sub rotation, in degrees.
+    #[must_use]
+    pub const fn sub_rotation(&self) -> f32 {
+        self.parameters.sub_rotation
+    }
+
+    /// The authored sub offset, in noise units.
+    #[must_use]
+    pub const fn sub_offset(&self) -> [f32; 2] {
+        self.parameters.sub_offset
+    }
+
+    /// The centre auxiliary ratio.
+    #[must_use]
+    pub const fn centre_auxiliary(&self) -> f32 {
+        self.parameters.centre_auxiliary
+    }
+
+    /// The authored evolution, in degrees.
+    #[must_use]
+    pub const fn evolution(&self) -> f32 {
+        self.parameters.evolution
+    }
+
+    /// Whether the evolution loops instead of drifting.
+    #[must_use]
+    pub const fn cycle_evolution(&self) -> bool {
+        self.parameters.cycle_evolution
+    }
+
+    /// The cycle length, in turns.
+    #[must_use]
+    pub const fn cycle(&self) -> u32 {
+        self.parameters.cycle
+    }
+
+    /// The authored random seed.
+    #[must_use]
+    pub const fn random_seed(&self) -> u32 {
+        self.parameters.random_seed
+    }
+
+    /// The opacity percentage.
+    #[must_use]
+    pub const fn opacity(&self) -> f32 {
+        self.parameters.opacity
+    }
+
+    /// The compositing blend mode.
+    #[must_use]
+    pub const fn blend_mode(&self) -> BlendMode {
+        self.parameters.blend_mode
+    }
+
+    /// Whether the grade leaves the frame untouched.
+    ///
+    /// Only a zero opacity is the identity: every other parameter still changes
+    /// the field, and a zero contrast is a real (flat) grade.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.parameters.opacity == 0.0
+    }
+
+    /// The horizontal noise-space scale.
+    fn scale_x(&self) -> f32 {
+        self.parameters.scale / 100.0
+            * if self.parameters.uniform_scale {
+                1.0
+            } else {
+                self.parameters.scale_width / 100.0
+            }
+    }
+
+    /// The vertical noise-space scale.
+    fn scale_y(&self) -> f32 {
+        self.parameters.scale / 100.0
+            * if self.parameters.uniform_scale {
+                1.0
+            } else {
+                self.parameters.scale_height / 100.0
+            }
+    }
+
+    /// The turbulence offset in noise units.
+    fn offset_noise_units(&self) -> [f32; 2] {
+        [
+            self.parameters.offset_turbulence[0] / FRACTAL_FEATURE_PIXELS,
+            self.parameters.offset_turbulence[1] / FRACTAL_FEATURE_PIXELS,
+        ]
+    }
+
+    /// The diagonal origin shift in noise units.
+    fn centre_shift(&self) -> f32 {
+        self.parameters.centre_auxiliary / 10.0 * 0.5
+    }
+
+    /// The main rotation as a `(cos, sin)` pair.
+    fn rotation_cos_sin(&self) -> (f32, f32) {
+        let radians = self.parameters.rotation * DEGREES_TO_RADIANS;
+        (radians.cos(), radians.sin())
+    }
+
+    /// The sub rotation as a `(cos, sin)` pair.
+    fn sub_rotation_cos_sin(&self) -> (f32, f32) {
+        let radians = self.parameters.sub_rotation * DEGREES_TO_RADIANS;
+        (radians.cos(), radians.sin())
+    }
+
+    /// The resolved evolution, in turns, wrapped into `[0, cycle)` when the
+    /// authored evolution loops.
+    fn evolution_turns(&self) -> f32 {
+        let turns = self.parameters.evolution / 360.0;
+        if self.parameters.cycle_evolution {
+            wrap_turns(turns, self.parameters.cycle as f32)
+        } else {
+            turns
+        }
+    }
+
+    /// The evolution shift as a `(cos, sin)` pair, scaled by the caller.
+    fn evolution_cos_sin(&self) -> (f32, f32) {
+        let radians = self.evolution_turns() * 360.0 * DEGREES_TO_RADIANS;
+        (radians.cos(), radians.sin())
+    }
+
+    /// The per-octave amplitude multiplier.
+    fn sub_influence_fraction(&self) -> f32 {
+        self.parameters.sub_influence / 100.0
+    }
+
+    /// The per-octave frequency multiplier.
+    fn lacunarity(&self) -> f32 {
+        1.0 + self.parameters.sub_scale / 50.0
+    }
+
+    /// The contrast gain applied around the midpoint.
+    fn contrast_gain(&self) -> f32 {
+        self.parameters.contrast / 100.0
+    }
+
+    /// The brightness offset applied after the contrast.
+    fn brightness_offset(&self) -> f32 {
+        self.parameters.brightness / 100.0
+    }
+
+    /// The opacity as a fraction.
+    fn opacity_fraction(&self) -> f32 {
+        self.parameters.opacity / 100.0
+    }
+
+    /// The packed uniform flags: bit 0 inverts, bit 1 loops the evolution.
+    fn flags(&self) -> u32 {
+        u32::from(self.parameters.invert) | (u32::from(self.parameters.cycle_evolution) << 1)
+    }
+
+    /// Packs the eight cells of [`FractalNoiseUniform`].
+    ///
+    /// `width` and `height` only feed the frame size; the centre is derived from
+    /// them at both call sites, exactly like the CPU kernel does.
+    #[must_use]
+    pub fn gpu_controls(&self, width: u32, height: u32) -> FractalNoiseUniform {
+        let offset = self.offset_noise_units();
+        let (rotation_cos, rotation_sin) = self.rotation_cos_sin();
+        let (sub_rotation_cos, sub_rotation_sin) = self.sub_rotation_cos_sin();
+        FractalNoiseUniform {
+            size: [width as f32, height as f32, 0.0, 0.0],
+            params: [self.scale_x(), self.scale_y(), rotation_cos, rotation_sin],
+            extra0: [
+                offset[0],
+                offset[1],
+                self.parameters.centre_auxiliary,
+                if self.parameters.perspective_offset {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            extra1: [
+                self.evolution_turns(),
+                self.parameters.complexity as f32,
+                self.sub_influence_fraction(),
+                self.lacunarity(),
+            ],
+            extra2: [
+                sub_rotation_cos,
+                sub_rotation_sin,
+                self.parameters.sub_offset[0],
+                self.parameters.sub_offset[1],
+            ],
+            extra3: [
+                self.contrast_gain(),
+                self.brightness_offset(),
+                self.parameters.fractal_type.as_u32() as f32,
+                self.parameters.noise_type.as_u32() as f32,
+            ],
+            extra4: [
+                self.parameters.overflow.as_u32() as f32,
+                self.flags() as f32,
+                self.parameters.random_seed as f32,
+                self.opacity_fraction(),
+            ],
+            extra5: [
+                blend_mode_index(self.parameters.blend_mode) as f32,
+                0.0,
+                0.0,
+                0.0,
+            ],
+        }
+    }
+
+    /// Hashes every field, used by the render-operation content hash.
+    pub(crate) fn hash_state<H: Hasher>(&self, state: &mut H) {
+        self.parameters.fractal_type.as_u32().hash(state);
+        self.parameters.noise_type.as_u32().hash(state);
+        self.parameters.overflow.as_u32().hash(state);
+        self.parameters.invert.hash(state);
+        self.parameters.contrast.to_bits().hash(state);
+        self.parameters.brightness.to_bits().hash(state);
+        self.parameters.rotation.to_bits().hash(state);
+        self.parameters.uniform_scale.hash(state);
+        self.parameters.scale.to_bits().hash(state);
+        self.parameters.scale_width.to_bits().hash(state);
+        self.parameters.scale_height.to_bits().hash(state);
+        self.parameters.offset_turbulence.map(f32::to_bits).hash(state);
+        self.parameters.perspective_offset.hash(state);
+        self.parameters.complexity.hash(state);
+        self.parameters.sub_influence.to_bits().hash(state);
+        self.parameters.sub_scale.to_bits().hash(state);
+        self.parameters.sub_rotation.to_bits().hash(state);
+        self.parameters.sub_offset.map(f32::to_bits).hash(state);
+        self.parameters.centre_auxiliary.to_bits().hash(state);
+        self.parameters.evolution.to_bits().hash(state);
+        self.parameters.cycle_evolution.hash(state);
+        self.parameters.cycle.hash(state);
+        self.parameters.random_seed.hash(state);
+        self.parameters.opacity.to_bits().hash(state);
+        self.parameters.blend_mode.hash(state);
     }
 }
 
@@ -1226,14 +1250,14 @@ impl FractalSetup {
         let (evolution_cos, evolution_sin) = grade.evolution_cos_sin();
         let (sub_rotation_cos, sub_rotation_sin) = grade.sub_rotation_cos_sin();
         Self {
-            fractal_type: grade.fractal_type,
-            noise_type: grade.noise_type,
-            invert: grade.invert,
-            overflow: grade.overflow,
+            fractal_type: grade.parameters.fractal_type,
+            noise_type: grade.parameters.noise_type,
+            invert: grade.parameters.invert,
+            overflow: grade.parameters.overflow,
             contrast_gain: grade.contrast_gain(),
             brightness_offset: grade.brightness_offset(),
             opacity: grade.opacity_fraction(),
-            blend_mode: grade.blend_mode,
+            blend_mode: grade.parameters.blend_mode,
             scale_x: grade.scale_x(),
             scale_y: grade.scale_y(),
             centre_x: 0.5 * (width as f32 - 1.0),
@@ -1242,16 +1266,16 @@ impl FractalSetup {
             offset: grade.offset_noise_units(),
             rotation_cos,
             rotation_sin,
-            perspective_offset: grade.perspective_offset,
+            perspective_offset: grade.parameters.perspective_offset,
             evolution_cos,
             evolution_sin,
-            complexity: grade.complexity,
+            complexity: grade.parameters.complexity,
             sub_influence: grade.sub_influence_fraction(),
             lacunarity: grade.lacunarity(),
             sub_rotation_cos,
             sub_rotation_sin,
-            sub_offset: grade.sub_offset,
-            seed_hash: FRACTAL_SEED_BASE ^ grade.random_seed,
+            sub_offset: grade.parameters.sub_offset,
+            seed_hash: FRACTAL_SEED_BASE ^ grade.parameters.random_seed,
         }
     }
 
@@ -1430,8 +1454,8 @@ pub(crate) fn apply_fractal_noise_f32_controlled<E>(
 mod tests {
     use super::{
         catmull_rom_weights, fractal_noise_frame_f32, interpolation_weight, sample_noise,
-        FractalNoiseError, FractalNoiseGrade, FractalNoiseType, FractalOverflow, FractalSetup,
-        FractalType,
+        FractalNoiseError, FractalNoiseGrade, FractalNoiseParameters, FractalNoiseType,
+        FractalOverflow, FractalSetup, FractalType,
     };
     use crate::noise::noise_sample;
     use mondrian_core::BlendMode;
@@ -1440,40 +1464,14 @@ mod tests {
     const HEIGHT: usize = 11;
 
     fn defaults() -> FractalNoiseGrade {
-        FractalNoiseGrade::new(
-            FractalType::Basic,
-            FractalNoiseType::SoftLinear,
-            false,
-            100.0,
-            0.0,
-            FractalOverflow::Clip,
-            0.0,
-            true,
-            100.0,
-            100.0,
-            100.0,
-            [0.0, 0.0],
-            false,
-            6,
-            50.0,
-            50.0,
-            0.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            false,
-            1,
-            0,
-            100.0,
-            BlendMode::Normal,
-        )
-        .expect("the checked-in defaults must validate")
+        FractalNoiseGrade::new(FractalNoiseParameters::default())
+            .expect("the checked-in defaults must validate")
     }
 
-    fn mutated(mutate: impl FnOnce(&mut FractalNoiseGrade)) -> FractalNoiseGrade {
-        let mut grade = defaults();
-        mutate(&mut grade);
-        grade
+    fn mutated(mutate: impl FnOnce(&mut FractalNoiseParameters)) -> FractalNoiseGrade {
+        let mut parameters = FractalNoiseParameters::default();
+        mutate(&mut parameters);
+        FractalNoiseGrade::new(parameters).expect("valid grade")
     }
 
     fn field_values(grade: &FractalNoiseGrade) -> Vec<f32> {
@@ -1881,11 +1879,11 @@ mod tests {
     }
 
     /// One invalid-field mutation paired with the error it must produce.
-    type RejectionCase = (FractalNoiseError, fn(&mut FractalNoiseGrade));
+    type RejectionCase = (FractalNoiseError, fn(&mut FractalNoiseParameters));
 
     #[test]
     fn out_of_range_parameters_are_rejected() {
-        assert!(defaults().validate().is_ok());
+        assert_eq!(defaults().parameters(), FractalNoiseParameters::default());
         let cases: [RejectionCase; 17] = [
             (FractalNoiseError::Contrast, |grade| grade.contrast = -1.0),
             (FractalNoiseError::Brightness, |grade| {
@@ -1928,10 +1926,10 @@ mod tests {
             (FractalNoiseError::Opacity, |grade| grade.opacity = 100.1),
         ];
         for (expected, mutate) in cases {
-            let mut grade = defaults();
-            mutate(&mut grade);
+            let mut parameters = FractalNoiseParameters::default();
+            mutate(&mut parameters);
             assert_eq!(
-                grade.validate(),
+                FractalNoiseGrade::new(parameters),
                 Err(expected),
                 "{expected:?} was not rejected"
             );

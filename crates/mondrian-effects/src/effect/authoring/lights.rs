@@ -447,43 +447,45 @@ pub(super) static GLOW: Builtin = Builtin {
                 }
             };
             let grade = crate::GlowGrade::for_space(
-                based_on,
-                effect.evaluate_f32_parameter(
-                    &threshold_id,
-                    context.time,
-                    crate::GLOW_DEFAULT_THRESHOLD,
-                ),
-                effect.evaluate_f32_parameter(
-                    &radius_id,
-                    context.time,
-                    crate::GLOW_DEFAULT_RADIUS_PIXELS,
-                ),
-                effect.evaluate_f32_parameter(
-                    &strength_id,
-                    context.time,
-                    crate::GLOW_DEFAULT_STRENGTH,
-                ),
-                composite,
-                operation,
-                colors,
-                effect.evaluate_f32_parameter(
-                    &color_loops_id,
-                    context.time,
-                    crate::GLOW_DEFAULT_COLOR_LOOPS,
-                ),
-                effect.evaluate_f32_parameter(
-                    &color_phase_id,
-                    context.time,
-                    crate::GLOW_DEFAULT_COLOR_PHASE,
-                ),
-                effect.evaluate_f32_parameter(
-                    &midpoint_id,
-                    context.time,
-                    crate::GLOW_DEFAULT_MIDPOINT,
-                ),
-                colour(&color_a_id, "colour A", [1.0, 1.0, 1.0])?,
-                colour(&color_b_id, "colour B", [0.0, 0.0, 0.0])?,
-                dimensions,
+                crate::GlowParameters {
+                    based_on,
+                    threshold: effect.evaluate_f32_parameter(
+                        &threshold_id,
+                        context.time,
+                        crate::GLOW_DEFAULT_THRESHOLD,
+                    ),
+                    radius: effect.evaluate_f32_parameter(
+                        &radius_id,
+                        context.time,
+                        crate::GLOW_DEFAULT_RADIUS_PIXELS,
+                    ),
+                    strength: effect.evaluate_f32_parameter(
+                        &strength_id,
+                        context.time,
+                        crate::GLOW_DEFAULT_STRENGTH,
+                    ),
+                    composite_original: composite,
+                    operation,
+                    colors,
+                    color_loops: effect.evaluate_f32_parameter(
+                        &color_loops_id,
+                        context.time,
+                        crate::GLOW_DEFAULT_COLOR_LOOPS,
+                    ),
+                    color_phase: effect.evaluate_f32_parameter(
+                        &color_phase_id,
+                        context.time,
+                        crate::GLOW_DEFAULT_COLOR_PHASE,
+                    ),
+                    midpoint: effect.evaluate_f32_parameter(
+                        &midpoint_id,
+                        context.time,
+                        crate::GLOW_DEFAULT_MIDPOINT,
+                    ),
+                    color_a: colour(&color_a_id, "colour A", [1.0, 1.0, 1.0])?,
+                    color_b: colour(&color_b_id, "colour B", [0.0, 0.0, 0.0])?,
+                    dimensions,
+                },
                 context.working_color_space,
             )
             .map_err(|error| EffectGraphBuildError::InvalidAuthorState {

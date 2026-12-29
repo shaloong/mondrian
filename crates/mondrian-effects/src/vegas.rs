@@ -359,6 +359,131 @@ impl<E> From<VegasError> for VegasControlledError<E> {
 // Validated authored grade
 // ---------------------------------------------------------------------------
 
+/// Contour source, detection and selection in author units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VegasContours {
+    /// Source of contours (image threshold or native mask paths).
+    pub stroke: VegasStrokeSource,
+    /// Authored analysis source binding; only meaningful in image mode.
+    pub input_layer: VisualSourceReference,
+    /// Whether the scalar field is inverted before the threshold.
+    pub invert_input: bool,
+    /// How a bound auxiliary frame is normalized to the primary extent.
+    pub if_layer_size_differs: VegasSizeFit,
+    /// Scalar channel selector.
+    pub channel: VegasChannel,
+    /// Raw threshold code, `0..=255`.
+    pub threshold: f64,
+    /// Scalar Gaussian pre-blur sigma in pixels.
+    pub preblur: f64,
+    /// Closed-loop RDP tolerance in pixels.
+    pub tolerance: f64,
+    /// Selected/all canonical contour rendering.
+    pub render: VegasRender,
+    /// 1-based selected canonical contour index.
+    pub selected_contour: u32,
+    /// Short-contour policy.
+    pub if_shorter_contour: VegasShortRule,
+}
+
+impl Default for VegasContours {
+    fn default() -> Self {
+        Self {
+            stroke: VegasStrokeSource::ImageContours,
+            input_layer: VisualSourceReference::Unbound,
+            invert_input: VEGAS_DEFAULT_INVERT_INPUT,
+            if_layer_size_differs: VegasSizeFit::Stretch,
+            channel: VegasChannel::Luminance,
+            threshold: VEGAS_DEFAULT_THRESHOLD,
+            preblur: VEGAS_DEFAULT_PREBLUR,
+            tolerance: VEGAS_DEFAULT_TOLERANCE,
+            render: VegasRender::Selected,
+            selected_contour: VEGAS_DEFAULT_SELECTED_CONTOUR,
+            if_shorter_contour: VegasShortRule::Reduce,
+        }
+    }
+}
+
+/// Dash distribution along a contour, including deterministic jitter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VegasDashes {
+    /// Signed cyclic phase in turns.
+    pub path: f64,
+    /// Authored segments before short-contour adaptation.
+    pub segments: u32,
+    /// Fraction of each slot occupied by its dash.
+    pub length: f64,
+    /// Slot weight distribution.
+    pub segment_distribution: VegasDistribution,
+    /// Dash rotation in degrees, positive clockwise.
+    pub rotation: f64,
+    /// Bounded per-dash arclength jitter amount.
+    pub random_phase: f64,
+    /// Integer PRNG domain separator.
+    pub random_seed: u32,
+}
+
+impl Default for VegasDashes {
+    fn default() -> Self {
+        Self {
+            path: 0.0,
+            segments: VEGAS_DEFAULT_SEGMENTS,
+            length: VEGAS_DEFAULT_LENGTH,
+            segment_distribution: VegasDistribution::Random,
+            rotation: 0.0,
+            random_phase: VEGAS_DEFAULT_RANDOM_PHASE,
+            random_seed: VEGAS_DEFAULT_RANDOM_SEED,
+        }
+    }
+}
+
+/// Stroke color, opacity profile and compositing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VegasInk {
+    /// Dash blend mode.
+    pub blend_mode: VegasBlend,
+    /// Ink RGB, unbounded finite HDR values in authored order.
+    pub ink_rgb: [f32; 3],
+    /// Full stroke width in pixels.
+    pub width: f64,
+    /// Edge hardness in `0..=1`.
+    pub hardness: f64,
+    /// Opacity profile value at `t=0`.
+    pub start_opacity: f64,
+    /// Raw signed midpoint opacity in `-1..=1`.
+    pub mid_opacity: f64,
+    /// Opacity profile knot `p` in `(0,1)`.
+    pub mid_position: f64,
+    /// Opacity profile value at `t=1`.
+    pub end_opacity: f64,
+}
+
+impl Default for VegasInk {
+    fn default() -> Self {
+        Self {
+            blend_mode: VegasBlend::Add,
+            ink_rgb: VEGAS_DEFAULT_COLOR,
+            width: VEGAS_DEFAULT_WIDTH,
+            hardness: VEGAS_DEFAULT_HARDNESS,
+            start_opacity: VEGAS_DEFAULT_START_OPACITY,
+            mid_opacity: VEGAS_DEFAULT_MID_OPACITY,
+            mid_position: VEGAS_DEFAULT_MID_POSITION,
+            end_opacity: VEGAS_DEFAULT_END_OPACITY,
+        }
+    }
+}
+
+/// Vegas controls. Inactive contour and stroke fields also participate in identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VegasParameters {
+    /// Input and contour extraction.
+    pub contours: VegasContours,
+    /// Placement, phasing and distribution.
+    pub dashes: VegasDashes,
+    /// Stroke appearance.
+    pub ink: VegasInk,
+}
+
 /// Validated authored parameters of one `builtin.vegas` node.
 ///
 /// Fields are private so only a fully validated value can reach the kernel.
@@ -415,41 +540,50 @@ fn validate_bounded(
     Ok(value)
 }
 
-#[allow(clippy::too_many_arguments)]
 impl VegasGrade {
-    /// Builds a grade from the 26 workbook-order controls.
+    /// Validate all controls, retaining the original precision of the authored geometry.
     ///
     /// `ink_rgb` is the ink color's RGB triplet; its alpha slot is ignored and
     /// cannot be passed here. Integers are validated against the schema's
     /// inclusive domains. No authored value is clamped.
-    pub fn new(
-        stroke: VegasStrokeSource,
-        input_layer: VisualSourceReference,
-        invert_input: bool,
-        if_layer_size_differs: VegasSizeFit,
-        channel: VegasChannel,
-        threshold: f64,
-        preblur: f64,
-        tolerance: f64,
-        render: VegasRender,
-        selected_contour: u32,
-        if_shorter_contour: VegasShortRule,
-        path: f64,
-        segments: u32,
-        length: f64,
-        segment_distribution: VegasDistribution,
-        rotation: f64,
-        random_phase: f64,
-        random_seed: u32,
-        blend_mode: VegasBlend,
-        ink_rgb: [f32; 3],
-        width: f64,
-        hardness: f64,
-        start_opacity: f64,
-        mid_opacity: f64,
-        mid_position: f64,
-        end_opacity: f64,
-    ) -> Result<Self, VegasError> {
+    pub fn new(parameters: VegasParameters) -> Result<Self, VegasError> {
+        let VegasParameters {
+            contours:
+                VegasContours {
+                    stroke,
+                    input_layer,
+                    invert_input,
+                    if_layer_size_differs,
+                    channel,
+                    threshold,
+                    preblur,
+                    tolerance,
+                    render,
+                    selected_contour,
+                    if_shorter_contour,
+                },
+            dashes:
+                VegasDashes {
+                    path,
+                    segments,
+                    length,
+                    segment_distribution,
+                    rotation,
+                    random_phase,
+                    random_seed,
+                },
+            ink:
+                VegasInk {
+                    blend_mode,
+                    ink_rgb,
+                    width,
+                    hardness,
+                    start_opacity,
+                    mid_opacity,
+                    mid_position,
+                    end_opacity,
+                },
+        } = parameters;
         let threshold = validate_bounded(
             threshold,
             "threshold",

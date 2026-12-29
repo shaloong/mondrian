@@ -14,109 +14,14 @@ use mondrian_core::{
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
-/// Mutable copy of the 26 schema controls used to build validated grades.
-struct Spec {
-    stroke: VegasStrokeSource,
-    input_layer: VisualSourceReference,
-    invert_input: bool,
-    if_layer_size_differs: VegasSizeFit,
-    channel: VegasChannel,
-    threshold: f64,
-    preblur: f64,
-    tolerance: f64,
-    render: VegasRender,
-    selected_contour: u32,
-    if_shorter_contour: VegasShortRule,
-    path: f64,
-    segments: u32,
-    length: f64,
-    segment_distribution: VegasDistribution,
-    rotation: f64,
-    random_phase: f64,
-    random_seed: u32,
-    blend_mode: VegasBlend,
-    color: [f32; 3],
-    width: f64,
-    hardness: f64,
-    start_opacity: f64,
-    mid_opacity: f64,
-    mid_position: f64,
-    end_opacity: f64,
-}
-
-impl Spec {
-    /// Every value equals the schema default.
-    fn new() -> Self {
-        Self {
-            stroke: VegasStrokeSource::ImageContours,
-            input_layer: VisualSourceReference::Unbound,
-            invert_input: VEGAS_DEFAULT_INVERT_INPUT,
-            if_layer_size_differs: VegasSizeFit::Stretch,
-            channel: VegasChannel::Luminance,
-            threshold: VEGAS_DEFAULT_THRESHOLD,
-            preblur: VEGAS_DEFAULT_PREBLUR,
-            tolerance: VEGAS_DEFAULT_TOLERANCE,
-            render: VegasRender::Selected,
-            selected_contour: VEGAS_DEFAULT_SELECTED_CONTOUR,
-            if_shorter_contour: VegasShortRule::Reduce,
-            path: 0.0,
-            segments: VEGAS_DEFAULT_SEGMENTS,
-            length: VEGAS_DEFAULT_LENGTH,
-            segment_distribution: VegasDistribution::Random,
-            rotation: 0.0,
-            random_phase: VEGAS_DEFAULT_RANDOM_PHASE,
-            random_seed: VEGAS_DEFAULT_RANDOM_SEED,
-            blend_mode: VegasBlend::Add,
-            color: VEGAS_DEFAULT_COLOR,
-            width: VEGAS_DEFAULT_WIDTH,
-            hardness: VEGAS_DEFAULT_HARDNESS,
-            start_opacity: VEGAS_DEFAULT_START_OPACITY,
-            mid_opacity: VEGAS_DEFAULT_MID_OPACITY,
-            mid_position: VEGAS_DEFAULT_MID_POSITION,
-            end_opacity: VEGAS_DEFAULT_END_OPACITY,
-        }
-    }
-
-    fn build(&self) -> Result<VegasGrade, VegasError> {
-        VegasGrade::new(
-            self.stroke,
-            self.input_layer,
-            self.invert_input,
-            self.if_layer_size_differs,
-            self.channel,
-            self.threshold,
-            self.preblur,
-            self.tolerance,
-            self.render,
-            self.selected_contour,
-            self.if_shorter_contour,
-            self.path,
-            self.segments,
-            self.length,
-            self.segment_distribution,
-            self.rotation,
-            self.random_phase,
-            self.random_seed,
-            self.blend_mode,
-            self.color,
-            self.width,
-            self.hardness,
-            self.start_opacity,
-            self.mid_opacity,
-            self.mid_position,
-            self.end_opacity,
-        )
-    }
-}
-
 fn grade() -> VegasGrade {
-    Spec::new().build().expect("the schema defaults form a valid grade")
+    VegasGrade::new(VegasParameters::default()).expect("the schema defaults form a valid grade")
 }
 
-fn grade_with(change: impl FnOnce(&mut Spec)) -> VegasGrade {
-    let mut spec = Spec::new();
+fn grade_with(change: impl FnOnce(&mut VegasParameters)) -> VegasGrade {
+    let mut spec = VegasParameters::default();
     change(&mut spec);
-    spec.build().expect("the modified grade is valid")
+    VegasGrade::new(spec).expect("the modified grade is valid")
 }
 
 fn grade_hash(grade: &VegasGrade) -> u64 {
@@ -368,116 +273,146 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
 
 #[test]
 fn grade_rejects_non_finite_out_of_range_and_wrong_domain_values() {
-    fn rejected(change: impl FnOnce(&mut Spec), expected: VegasError) {
-        let mut spec = Spec::new();
+    fn rejected(change: impl FnOnce(&mut VegasParameters), expected: VegasError) {
+        let mut spec = VegasParameters::default();
         change(&mut spec);
-        assert_eq!(spec.build().unwrap_err(), expected);
+        assert_eq!(VegasGrade::new(spec).unwrap_err(), expected);
     }
     rejected(
-        |s| s.threshold = f64::NAN,
+        |s| s.contours.threshold = f64::NAN,
         VegasError::NonFinite("threshold"),
     );
-    rejected(|s| s.threshold = 255.5, VegasError::OutOfRange("threshold"));
-    rejected(|s| s.threshold = -0.5, VegasError::OutOfRange("threshold"));
-    rejected(|s| s.preblur = -0.1, VegasError::OutOfRange("preblur"));
-    rejected(|s| s.preblur = 50.5, VegasError::OutOfRange("preblur"));
     rejected(
-        |s| s.preblur = f64::INFINITY,
+        |s| s.contours.threshold = 255.5,
+        VegasError::OutOfRange("threshold"),
+    );
+    rejected(
+        |s| s.contours.threshold = -0.5,
+        VegasError::OutOfRange("threshold"),
+    );
+    rejected(
+        |s| s.contours.preblur = -0.1,
+        VegasError::OutOfRange("preblur"),
+    );
+    rejected(
+        |s| s.contours.preblur = 50.5,
+        VegasError::OutOfRange("preblur"),
+    );
+    rejected(
+        |s| s.contours.preblur = f64::INFINITY,
         VegasError::NonFinite("preblur"),
     );
-    rejected(|s| s.tolerance = 5.1, VegasError::OutOfRange("tolerance"));
-    rejected(|s| s.width = 0.4, VegasError::OutOfRange("width"));
-    rejected(|s| s.width = 100.1, VegasError::OutOfRange("width"));
-    rejected(|s| s.width = f64::NAN, VegasError::NonFinite("width"));
-    rejected(|s| s.hardness = 1.1, VegasError::OutOfRange("hardness"));
     rejected(
-        |s| s.start_opacity = -0.1,
+        |s| s.contours.tolerance = 5.1,
+        VegasError::OutOfRange("tolerance"),
+    );
+    rejected(|s| s.ink.width = 0.4, VegasError::OutOfRange("width"));
+    rejected(|s| s.ink.width = 100.1, VegasError::OutOfRange("width"));
+    rejected(|s| s.ink.width = f64::NAN, VegasError::NonFinite("width"));
+    rejected(|s| s.ink.hardness = 1.1, VegasError::OutOfRange("hardness"));
+    rejected(
+        |s| s.ink.start_opacity = -0.1,
         VegasError::OutOfRange("start_opacity"),
     );
     rejected(
-        |s| s.mid_opacity = 1.1,
+        |s| s.ink.mid_opacity = 1.1,
         VegasError::OutOfRange("mid_opacity"),
     );
     rejected(
-        |s| s.mid_opacity = -1.1,
+        |s| s.ink.mid_opacity = -1.1,
         VegasError::OutOfRange("mid_opacity"),
     );
     rejected(
-        |s| s.mid_position = 0.0001,
+        |s| s.ink.mid_position = 0.0001,
         VegasError::OutOfRange("mid_position"),
     );
     rejected(
-        |s| s.mid_position = 0.9999,
+        |s| s.ink.mid_position = 0.9999,
         VegasError::OutOfRange("mid_position"),
     );
     rejected(
-        |s| s.end_opacity = 1.1,
+        |s| s.ink.end_opacity = 1.1,
         VegasError::OutOfRange("end_opacity"),
     );
-    rejected(|s| s.length = -0.01, VegasError::OutOfRange("length"));
-    rejected(|s| s.length = 1.01, VegasError::OutOfRange("length"));
-    rejected(|s| s.path = f64::INFINITY, VegasError::NonFinite("path"));
     rejected(
-        |s| s.rotation = f64::NEG_INFINITY,
+        |s| s.dashes.length = -0.01,
+        VegasError::OutOfRange("length"),
+    );
+    rejected(|s| s.dashes.length = 1.01, VegasError::OutOfRange("length"));
+    rejected(
+        |s| s.dashes.path = f64::INFINITY,
+        VegasError::NonFinite("path"),
+    );
+    rejected(
+        |s| s.dashes.rotation = f64::NEG_INFINITY,
         VegasError::NonFinite("rotation"),
     );
     rejected(
-        |s| s.random_phase = 1.1,
+        |s| s.dashes.random_phase = 1.1,
         VegasError::OutOfRange("random_phase"),
     );
     rejected(
-        |s| s.selected_contour = 0,
+        |s| s.contours.selected_contour = 0,
         VegasError::OutOfRange("selected_contour"),
     );
     rejected(
-        |s| s.selected_contour = 1_001,
+        |s| s.contours.selected_contour = 1_001,
         VegasError::OutOfRange("selected_contour"),
     );
-    rejected(|s| s.segments = 0, VegasError::OutOfRange("segments"));
-    rejected(|s| s.segments = 251, VegasError::OutOfRange("segments"));
-    rejected(|s| s.random_seed = 0, VegasError::OutOfRange("random_seed"));
     rejected(
-        |s| s.random_seed = 1_001,
+        |s| s.dashes.segments = 0,
+        VegasError::OutOfRange("segments"),
+    );
+    rejected(
+        |s| s.dashes.segments = 251,
+        VegasError::OutOfRange("segments"),
+    );
+    rejected(
+        |s| s.dashes.random_seed = 0,
         VegasError::OutOfRange("random_seed"),
     );
     rejected(
-        |s| s.color = [f32::NAN, 0.0, 0.0],
+        |s| s.dashes.random_seed = 1_001,
+        VegasError::OutOfRange("random_seed"),
+    );
+    rejected(
+        |s| s.ink.ink_rgb = [f32::NAN, 0.0, 0.0],
         VegasError::NonFinite("color"),
     );
     rejected(
-        |s| s.color = [0.0, f32::INFINITY, 0.0],
+        |s| s.ink.ink_rgb = [0.0, f32::INFINITY, 0.0],
         VegasError::NonFinite("color"),
     );
     rejected(
-        |s| s.color = [0.0, 0.0, f32::NEG_INFINITY],
+        |s| s.ink.ink_rgb = [0.0, 0.0, f32::NEG_INFINITY],
         VegasError::NonFinite("color"),
     );
 
     // The closed ranges accept their endpoints exactly; nothing is clamped.
-    let mut low = Spec::new();
-    low.threshold = 0.0;
-    low.preblur = 0.0;
-    low.tolerance = 0.0;
-    low.length = 0.0;
-    low.width = 0.5;
-    low.hardness = 0.0;
-    low.start_opacity = 0.0;
-    low.mid_opacity = -1.0;
-    low.mid_position = VEGAS_MIN_MID_POSITION;
-    low.end_opacity = 0.0;
-    low.random_phase = 0.0;
-    low.selected_contour = 1_000;
-    low.segments = 1;
-    low.random_seed = 1_000;
-    let grade = low.build().expect("closed lower/upper endpoints are valid");
+    let mut low = VegasParameters::default();
+    low.contours.threshold = 0.0;
+    low.contours.preblur = 0.0;
+    low.contours.tolerance = 0.0;
+    low.dashes.length = 0.0;
+    low.ink.width = 0.5;
+    low.ink.hardness = 0.0;
+    low.ink.start_opacity = 0.0;
+    low.ink.mid_opacity = -1.0;
+    low.ink.mid_position = VEGAS_MIN_MID_POSITION;
+    low.ink.end_opacity = 0.0;
+    low.dashes.random_phase = 0.0;
+    low.contours.selected_contour = 1_000;
+    low.dashes.segments = 1;
+    low.dashes.random_seed = 1_000;
+    let grade = VegasGrade::new(low).expect("closed lower/upper endpoints are valid");
     assert_eq!(grade.threshold(), 0.0);
     assert_eq!(grade.width(), 0.5);
     assert!(grade.is_identity(), "length 0 is an identity grade");
 
     // HDR ink components are finite and unbounded, including negative values.
     let hdr = grade_with(|s| {
-        s.color = [-2.5, 3.0, 7.75];
-        s.blend_mode = VegasBlend::Normal;
+        s.ink.ink_rgb = [-2.5, 3.0, 7.75];
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     assert_eq!(hdr.ink_rgb(), [-2.5_f64, 3.0, 7.75]);
     assert_eq!(hdr.blend_mode(), VegasBlend::Normal);
@@ -486,16 +421,16 @@ fn grade_rejects_non_finite_out_of_range_and_wrong_domain_values() {
 #[test]
 fn negative_zero_is_canonicalized_and_hashes_like_positive_zero() {
     let positive = grade_with(|s| {
-        s.path = 0.0;
-        s.rotation = 0.0;
-        s.random_phase = 0.0;
-        s.threshold = 0.0;
+        s.dashes.path = 0.0;
+        s.dashes.rotation = 0.0;
+        s.dashes.random_phase = 0.0;
+        s.contours.threshold = 0.0;
     });
     let negative = grade_with(|s| {
-        s.path = -0.0;
-        s.rotation = -0.0;
-        s.random_phase = -0.0;
-        s.threshold = -0.0;
+        s.dashes.path = -0.0;
+        s.dashes.rotation = -0.0;
+        s.dashes.random_phase = -0.0;
+        s.contours.threshold = -0.0;
     });
     assert_eq!(positive, negative, "−0 and +0 are one authored value");
     assert_eq!(grade_hash(&positive), grade_hash(&negative));
@@ -507,11 +442,11 @@ fn negative_zero_is_canonicalized_and_hashes_like_positive_zero() {
 
 #[test]
 fn hash_signature_covers_all_26_fields_including_mode_inactive_controls() {
-    fn changes(change: impl FnOnce(&mut Spec)) {
-        let mut spec = Spec::new();
-        let base = spec.build().unwrap();
+    fn changes(change: impl FnOnce(&mut VegasParameters)) {
+        let mut spec = VegasParameters::default();
+        let base = VegasGrade::new(spec).unwrap();
         change(&mut spec);
-        let changed = spec.build().unwrap();
+        let changed = VegasGrade::new(spec).unwrap();
         assert_ne!(
             base, changed,
             "grade equality must observe a changed control"
@@ -522,39 +457,39 @@ fn hash_signature_covers_all_26_fields_including_mode_inactive_controls() {
             "hash must observe a changed control"
         );
     }
-    changes(|s| s.stroke = VegasStrokeSource::MaskPaths);
-    changes(|s| s.input_layer = asset_reference());
-    changes(|s| s.invert_input = true);
-    changes(|s| s.if_layer_size_differs = VegasSizeFit::CenterCrop);
-    changes(|s| s.channel = VegasChannel::Saturation);
-    changes(|s| s.threshold = 128.0);
-    changes(|s| s.preblur = 0.5);
-    changes(|s| s.tolerance = 0.4);
-    changes(|s| s.render = VegasRender::All);
-    changes(|s| s.selected_contour = 2);
-    changes(|s| s.if_shorter_contour = VegasShortRule::Skip);
-    changes(|s| s.path = 0.25);
-    changes(|s| s.segments = 31);
-    changes(|s| s.length = 0.75);
-    changes(|s| s.segment_distribution = VegasDistribution::Even);
-    changes(|s| s.rotation = 45.0);
-    changes(|s| s.random_phase = 0.5);
-    changes(|s| s.random_seed = 2);
-    changes(|s| s.blend_mode = VegasBlend::Normal);
-    changes(|s| s.color = [0.25, 0.5, 0.75]);
-    changes(|s| s.width = 3.0);
-    changes(|s| s.hardness = 0.5);
-    changes(|s| s.start_opacity = 0.9);
-    changes(|s| s.mid_opacity = 0.3);
-    changes(|s| s.mid_position = 0.6);
-    changes(|s| s.end_opacity = 0.4);
+    changes(|s| s.contours.stroke = VegasStrokeSource::MaskPaths);
+    changes(|s| s.contours.input_layer = asset_reference());
+    changes(|s| s.contours.invert_input = true);
+    changes(|s| s.contours.if_layer_size_differs = VegasSizeFit::CenterCrop);
+    changes(|s| s.contours.channel = VegasChannel::Saturation);
+    changes(|s| s.contours.threshold = 128.0);
+    changes(|s| s.contours.preblur = 0.5);
+    changes(|s| s.contours.tolerance = 0.4);
+    changes(|s| s.contours.render = VegasRender::All);
+    changes(|s| s.contours.selected_contour = 2);
+    changes(|s| s.contours.if_shorter_contour = VegasShortRule::Skip);
+    changes(|s| s.dashes.path = 0.25);
+    changes(|s| s.dashes.segments = 31);
+    changes(|s| s.dashes.length = 0.75);
+    changes(|s| s.dashes.segment_distribution = VegasDistribution::Even);
+    changes(|s| s.dashes.rotation = 45.0);
+    changes(|s| s.dashes.random_phase = 0.5);
+    changes(|s| s.dashes.random_seed = 2);
+    changes(|s| s.ink.blend_mode = VegasBlend::Normal);
+    changes(|s| s.ink.ink_rgb = [0.25, 0.5, 0.75]);
+    changes(|s| s.ink.width = 3.0);
+    changes(|s| s.ink.hardness = 0.5);
+    changes(|s| s.ink.start_opacity = 0.9);
+    changes(|s| s.ink.mid_opacity = 0.3);
+    changes(|s| s.ink.mid_position = 0.6);
+    changes(|s| s.ink.end_opacity = 0.4);
 
     // Inactive controls in mask mode still change the content hash: the
     // binding participates even though it is not used for analysis.
-    let mask_mode = grade_with(|s| s.stroke = VegasStrokeSource::MaskPaths);
+    let mask_mode = grade_with(|s| s.contours.stroke = VegasStrokeSource::MaskPaths);
     let mask_mode_bound = grade_with(|s| {
-        s.stroke = VegasStrokeSource::MaskPaths;
-        s.input_layer = asset_reference();
+        s.contours.stroke = VegasStrokeSource::MaskPaths;
+        s.contours.input_layer = asset_reference();
     });
     assert_ne!(grade_hash(&mask_mode), grade_hash(&mask_mode_bound));
     assert_ne!(mask_mode, mask_mode_bound);
@@ -563,10 +498,10 @@ fn hash_signature_covers_all_26_fields_including_mode_inactive_controls() {
 #[test]
 fn opacity_profile_is_piecewise_linear_around_the_mapped_midpoint() {
     let grade = grade_with(|s| {
-        s.start_opacity = 0.2;
-        s.mid_opacity = 0.4;
-        s.mid_position = 0.25;
-        s.end_opacity = 0.8;
+        s.ink.start_opacity = 0.2;
+        s.ink.mid_opacity = 0.4;
+        s.ink.mid_position = 0.25;
+        s.ink.end_opacity = 0.8;
     });
     assert!(approx(grade.mapped_mid_opacity(), 0.7));
     assert!(approx(grade.profile_opacity(0.0), 0.2));
@@ -578,27 +513,27 @@ fn opacity_profile_is_piecewise_linear_around_the_mapped_midpoint() {
     ));
     assert!(approx(grade.profile_opacity(1.0), 0.8));
 
-    let low = grade_with(|s| s.mid_opacity = -1.0);
+    let low = grade_with(|s| s.ink.mid_opacity = -1.0);
     assert_eq!(low.mapped_mid_opacity(), 0.0);
     assert_eq!(low.profile_opacity(low.mid_position()), 0.0);
-    let high = grade_with(|s| s.mid_opacity = 1.0);
+    let high = grade_with(|s| s.ink.mid_opacity = 1.0);
     assert_eq!(high.mapped_mid_opacity(), 1.0);
     assert_eq!(high.profile_opacity(high.mid_position()), 1.0);
 
     let faded_out = grade_with(|s| {
-        s.start_opacity = 0.0;
-        s.mid_opacity = -1.0;
-        s.end_opacity = 0.0;
+        s.ink.start_opacity = 0.0;
+        s.ink.mid_opacity = -1.0;
+        s.ink.end_opacity = 0.0;
     });
     assert!(faded_out.is_identity(), "a zero profile inks nothing");
     let mid_visible = grade_with(|s| {
-        s.start_opacity = 0.0;
-        s.mid_opacity = 0.0;
-        s.end_opacity = 0.0;
+        s.ink.start_opacity = 0.0;
+        s.ink.mid_opacity = 0.0;
+        s.ink.end_opacity = 0.0;
     });
     assert!(!mid_visible.is_identity(), "mapped midpoint 0.5 is visible");
     assert_eq!(mid_visible.profile_opacity(0.5), 0.5);
-    assert!(grade_with(|s| s.length = 0.0).is_identity());
+    assert!(grade_with(|s| s.dashes.length = 0.0).is_identity());
 }
 
 // ---------------------------------------------------------------------------
@@ -656,11 +591,11 @@ fn threshold_is_f64_greater_or_equal_and_inversion_precedes_it() {
         [0.5_f32, 0.5, 0.5, 1.0],
         [0.6_f32, 0.6, 0.6, 1.0],
     ];
-    let base = grade_with(|s| s.channel = VegasChannel::Red);
+    let base = grade_with(|s| s.contours.channel = VegasChannel::Red);
     assert_eq!(high_field(&frame, 3, 1, &base), vec![false, true, true]);
     let at_threshold = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.threshold = 127.5;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 127.5;
     });
     // 0.5 == 127.5/255 is on the high side: equality belongs to high.
     assert_eq!(
@@ -668,25 +603,25 @@ fn threshold_is_f64_greater_or_equal_and_inversion_precedes_it() {
         vec![false, true, true]
     );
     let lower = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.threshold = 0.0;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 0.0;
     });
     assert_eq!(high_field(&frame, 3, 1, &lower), vec![true, true, true]);
     let upper = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.threshold = 255.0;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 255.0;
     });
     assert_eq!(high_field(&frame, 3, 1, &upper), vec![false, false, false]);
     let inverted = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.invert_input = true;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.invert_input = true;
     });
     // f <- 1-f then >= threshold: 0.6 vs 0.5 pairs with 0.4, 0.4 with 0.6.
     assert_eq!(high_field(&frame, 3, 1, &inverted), vec![true, true, false]);
     let inverted_upper = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.invert_input = true;
-        s.threshold = 255.0;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.invert_input = true;
+        s.contours.threshold = 255.0;
     });
     assert_eq!(high_field(&frame, 3, 1, &inverted_upper), vec![false; 3]);
 }
@@ -706,10 +641,10 @@ fn gaussian_preblur_uses_edge_clamped_separable_weights() {
         })
         .collect::<Vec<_>>();
     let grade = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.preblur = 1.0;
-        s.threshold = 32.0;
-        s.invert_input = false;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.preblur = 1.0;
+        s.contours.threshold = 32.0;
+        s.contours.invert_input = false;
     });
     let high = high_field(&frame, width, height, &grade);
     assert!(high[2], "the blurred peak is 1.0");
@@ -722,19 +657,19 @@ fn gaussian_preblur_uses_edge_clamped_separable_weights() {
     // Edge clamp keeps the total weight of a constant field constant.
     let constant = vec![[1.0_f32, 0.0, 0.0, 1.0]; 5];
     let grade = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.preblur = 2.0;
-        s.threshold = 255.0;
-        s.invert_input = true;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.preblur = 2.0;
+        s.contours.threshold = 255.0;
+        s.contours.invert_input = true;
     });
     let high = high_field(&constant, 5, 1, &grade);
     assert_eq!(high, vec![false; 5], "1 - 1 = 0 never reaches 1.0");
 
     // Pre-blur runs in scalar space on the selected channel.
     let grade = grade_with(|s| {
-        s.channel = VegasChannel::Blue;
-        s.preblur = 1.0;
-        s.threshold = 0.0;
+        s.contours.channel = VegasChannel::Blue;
+        s.contours.preblur = 1.0;
+        s.contours.threshold = 0.0;
     });
     let frame = vec![[0.0_f32, 0.0, 0.0, 0.0], [0.0_f32, 0.0, 1.0, 0.0]];
     assert_eq!(
@@ -1042,13 +977,13 @@ fn even_full_dashes_cover_a_ring_and_half_length_inks_less() {
     let height = 14;
     let contour = square_contour(32.0, 0);
     let full = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 8;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 8;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let output = paint(&contour, width, height, &full);
     let input = zero_frame(width, height);
@@ -1062,13 +997,13 @@ fn even_full_dashes_cover_a_ring_and_half_length_inks_less() {
     assert_eq!(output[side_center], input[side_center]);
 
     let half = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 8;
-        s.length = 0.5;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 8;
+        s.dashes.length = 0.5;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let half_output = paint(&contour, width, height, &half);
     let half_inked = changed_pixels(&input, &half_output);
@@ -1086,13 +1021,13 @@ fn short_contour_rule_skips_or_reduces_effective_segments() {
     let contour = square_contour(32.0, 0);
     let input = zero_frame(width, height);
     let skip = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 250; // mean slot 0.128 px < stroke width 2 px
-        s.if_shorter_contour = VegasShortRule::Skip;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 250; // mean slot 0.128 px < stroke width 2 px
+        s.contours.if_shorter_contour = VegasShortRule::Skip;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let skipped = paint(&contour, width, height, &skip);
     assert_eq!(
@@ -1102,13 +1037,13 @@ fn short_contour_rule_skips_or_reduces_effective_segments() {
     );
 
     let reduce = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 250;
-        s.if_shorter_contour = VegasShortRule::Reduce;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 250;
+        s.contours.if_shorter_contour = VegasShortRule::Reduce;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let reduced = paint(&contour, width, height, &reduce);
     assert!(
@@ -1123,36 +1058,36 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     let height = 14;
     let contour = square_contour(32.0, 0);
     let base = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 2;
-        s.length = 0.5;
-        s.width = 3.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 2;
+        s.dashes.length = 0.5;
+        s.ink.width = 3.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let base_output = paint(&contour, width, height, &base);
     let shifted = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 2;
-        s.length = 0.5;
-        s.width = 3.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.path = 0.25;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 2;
+        s.dashes.length = 0.5;
+        s.ink.width = 3.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.dashes.path = 0.25;
     });
     let shifted_output = paint(&contour, width, height, &shifted);
     assert_ne!(base_output, shifted_output, "path shifts the dash phase");
     let wrapped = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 2;
-        s.length = 0.5;
-        s.width = 3.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.path = 1.25;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 2;
+        s.dashes.length = 0.5;
+        s.ink.width = 3.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.dashes.path = 1.25;
     });
     assert_eq!(
         shifted_output,
@@ -1161,23 +1096,23 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     );
 
     let rotated = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 0.25;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.rotation = 90.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 0.25;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.dashes.rotation = 90.0;
     });
     let unrotated = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 0.25;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 0.25;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     assert_ne!(
         paint(&contour, width, height, &rotated),
@@ -1185,14 +1120,14 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
         "rotation rotates the visible dash about its midpoint"
     );
     let full_turn = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 0.25;
-        s.width = 2.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.rotation = 360.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 0.25;
+        s.ink.width = 2.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.dashes.rotation = 360.0;
     });
     assert_eq!(
         paint(&contour, width, height, &full_turn),
@@ -1204,15 +1139,15 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     // seed changes.
     let random = |seed: u32| {
         grade_with(|s| {
-            s.segment_distribution = VegasDistribution::Random;
-            s.segments = 6;
-            s.length = 0.6;
-            s.random_phase = 1.0;
-            s.random_seed = seed;
-            s.width = 2.0;
-            s.start_opacity = 1.0;
-            s.mid_opacity = 1.0;
-            s.end_opacity = 1.0;
+            s.dashes.segment_distribution = VegasDistribution::Random;
+            s.dashes.segments = 6;
+            s.dashes.length = 0.6;
+            s.dashes.random_phase = 1.0;
+            s.dashes.random_seed = seed;
+            s.ink.width = 2.0;
+            s.ink.start_opacity = 1.0;
+            s.ink.mid_opacity = 1.0;
+            s.ink.end_opacity = 1.0;
         })
     };
     let first = paint(&contour, width, height, &random(3));
@@ -1226,24 +1161,24 @@ fn hardness_changes_edge_coverage_from_soft_to_antialiased_hard() {
     let height = 10;
     let contour = square_contour(16.0, 0);
     let soft = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 4.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 4.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let hard = grade_with(|s| {
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 4.0;
-        s.hardness = 1.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 4.0;
+        s.ink.hardness = 1.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     let soft_output = paint(&contour, width, height, &soft);
     let hard_output = paint(&contour, width, height, &hard);
@@ -1346,16 +1281,16 @@ fn applying_a_dash_once_per_pixel_and_per_dash_profile_are_observed() {
     }
     let contours = trace(&high, 5, 5, 0.0);
     let uniform = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 1.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.channel = VegasChannel::Red;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 1.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let input = zero_frame(5, 5);
     let mut output = input.clone();
@@ -1380,16 +1315,16 @@ fn applying_a_dash_once_per_pixel_and_per_dash_profile_are_observed() {
     // The opacity profile changes the per-dash result: zero end opacity fades
     // the stroke toward the dash end.
     let fading = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 1.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 0.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.channel = VegasChannel::Red;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 1.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 0.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let mut faded = input.clone();
     paint_contour(&mut faded, 5, 5, &contours[0], &fading, &mut checkpoint).unwrap();
@@ -1493,7 +1428,7 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
     ));
 
     // Identity grade copies input verbatim, including fractional/HDR values.
-    let identity = grade_with(|s| s.length = 0.0);
+    let identity = grade_with(|s| s.dashes.length = 0.0);
     let hdr = vec![
         [1.5_f32, -0.25, 7.0, 0.75],
         [0.0_f32, 0.0, 0.0, 1.0],
@@ -1526,18 +1461,18 @@ fn unbound_image_mode_analyzes_the_canvas_and_never_requires_auxiliary() {
         }
     }
     let grade = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.threshold = 0.5;
-        s.tolerance = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 0.5;
+        s.contours.tolerance = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let mut output = input.clone();
     let mut checkpoint = no_checkpoint();
@@ -1561,18 +1496,18 @@ fn unbound_image_mode_analyzes_the_canvas_and_never_requires_auxiliary() {
         "the block interior is not on its boundary"
     );
     let red = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.threshold = 90.0; // the 0.8 luminance block passes 90/255 = 0.353
-        s.tolerance = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 90.0; // the 0.8 luminance block passes 90/255 = 0.353
+        s.contours.tolerance = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let mut red_output = input.clone();
     apply_vegas_f32_controlled::<()>(
@@ -1595,19 +1530,19 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
     let height = 5;
     let bound = asset_reference();
     let grade = grade_with(|s| {
-        s.input_layer = bound;
-        s.channel = VegasChannel::Red;
-        s.threshold = 0.5;
-        s.tolerance = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.input_layer = bound;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 0.5;
+        s.contours.tolerance = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let black = zero_frame(width, height);
     let mut output = black.clone();
@@ -1689,20 +1624,20 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
     let height = 10;
     let masks = vec![rectangle(0.2, 0.2, 0.4, 0.4)];
     let grade = grade_with(|s| {
-        s.stroke = VegasStrokeSource::MaskPaths;
-        s.channel = VegasChannel::Red;
-        s.threshold = 0.0;
-        s.invert_input = false;
-        s.preblur = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 4;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.stroke = VegasStrokeSource::MaskPaths;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 0.0;
+        s.contours.invert_input = false;
+        s.contours.preblur = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 4;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let black = vec![[0.0_f32; 4]; width * height];
     let mut output = black.clone();
@@ -1752,23 +1687,23 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
     }
 
     let odd_analysis = grade_with(|s| {
-        s.stroke = VegasStrokeSource::MaskPaths;
-        s.channel = VegasChannel::Saturation;
-        s.threshold = 255.0;
-        s.invert_input = true;
-        s.preblur = 7.0;
-        s.tolerance = 5.0;
-        s.if_layer_size_differs = VegasSizeFit::CenterCrop;
-        s.input_layer = asset_reference();
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 4;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.stroke = VegasStrokeSource::MaskPaths;
+        s.contours.channel = VegasChannel::Saturation;
+        s.contours.threshold = 255.0;
+        s.contours.invert_input = true;
+        s.contours.preblur = 7.0;
+        s.contours.tolerance = 5.0;
+        s.contours.if_layer_size_differs = VegasSizeFit::CenterCrop;
+        s.contours.input_layer = asset_reference();
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 4;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let mut odd_output = black.clone();
     apply_vegas_f32_controlled::<()>(
@@ -1875,19 +1810,19 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
     let mut pixels = zero_frame(primary_width, primary_height);
     let before = pixels.clone();
     let grade = grade_with(|s| {
-        s.input_layer = asset_reference();
-        s.channel = VegasChannel::Red;
-        s.threshold = 1.0;
-        s.tolerance = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.input_layer = asset_reference();
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 1.0;
+        s.contours.tolerance = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let mut checkpoint = no_checkpoint();
     execute_vegas_auxiliary_controlled::<()>(
@@ -1908,20 +1843,20 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
     // primary column centres then map outside the fitted raster (uv -0.5 and
     // 1.5 horizontally), return transparent, and generate no contour.
     let crop_grade = grade_with(|s| {
-        s.input_layer = asset_reference();
-        s.if_layer_size_differs = VegasSizeFit::CenterCrop;
-        s.channel = VegasChannel::Red;
-        s.threshold = 1.0;
-        s.tolerance = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 1;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
-        s.blend_mode = VegasBlend::Normal;
+        s.contours.input_layer = asset_reference();
+        s.contours.if_layer_size_differs = VegasSizeFit::CenterCrop;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 1.0;
+        s.contours.tolerance = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 1;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
+        s.ink.blend_mode = VegasBlend::Normal;
     });
     let mut cropped_pixels = before.clone();
     execute_vegas_auxiliary_controlled::<()>(
@@ -1954,17 +1889,17 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
         }
     }
     let grade = grade_with(|s| {
-        s.channel = VegasChannel::Red;
-        s.threshold = 0.5;
-        s.tolerance = 0.0;
-        s.segment_distribution = VegasDistribution::Even;
-        s.segments = 4;
-        s.length = 1.0;
-        s.width = 2.0;
-        s.hardness = 0.0;
-        s.start_opacity = 1.0;
-        s.mid_opacity = 1.0;
-        s.end_opacity = 1.0;
+        s.contours.channel = VegasChannel::Red;
+        s.contours.threshold = 0.5;
+        s.contours.tolerance = 0.0;
+        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segments = 4;
+        s.dashes.length = 1.0;
+        s.ink.width = 2.0;
+        s.ink.hardness = 0.0;
+        s.ink.start_opacity = 1.0;
+        s.ink.mid_opacity = 1.0;
+        s.ink.end_opacity = 1.0;
     });
     // Sanity: the successful staged run changes pixels.
     let mut success = input.clone();

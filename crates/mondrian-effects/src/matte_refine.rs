@@ -173,35 +173,84 @@ fn checked(
     value: f32,
     minimum: f32,
     maximum: f32,
-) -> Result<f32, MatteRefineError> {
+) -> Result<(), MatteRefineError> {
     if value.is_finite() && (minimum..=maximum).contains(&value) {
-        Ok(value)
+        Ok(())
     } else {
         Err(MatteRefineError::OutOfRange { parameter, value, minimum, maximum })
     }
 }
 
-/// The authored parameters of one matte refine operation.
+/// Matte refinement controls including the reserved temporal fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatteRefineParameters {
+    /// The authored edge detail.
+    pub edge_detail: f32,
+    /// The authored other-edge tap radius in pixels.
+    pub other_edge_radius: f32,
+    /// The authored view-edge-region amount.
+    pub view_edge_region: f32,
+    /// The authored smooth radius in pixels.
+    pub smooth: f32,
+    /// The authored feather radius in pixels.
+    pub feather: f32,
+    /// The authored contrast amount.
+    pub contrast: f32,
+    /// The authored edge shift in pixels.
+    pub shift_edge: f32,
+    /// Whether the better-quality toggle is on.
+    pub better_quality: bool,
+    /// Whether the edge colour cleanup is on.
+    pub clean_edge_color: bool,
+    /// The authored edge colour cleanup amount.
+    pub clean_amount: f32,
+    /// Whether smoothing runs before the shift.
+    pub extend_smooth: bool,
+    /// The authored expand radius in pixels.
+    pub expand_radius: f32,
+    /// The authored view-map amount.
+    pub view_map: f32,
+    /// The reserved tremor reduction.
+    pub tremor_reduction: f32,
+    /// The reserved tremor amount.
+    pub tremor_amount: f32,
+    /// The reserved extra motion blur amount.
+    pub more_motion_blur: f32,
+    /// The reserved per-frame sample count.
+    pub per_frame_samples: f32,
+    /// The reserved shutter angle in degrees.
+    pub shutter_angle_degrees: f32,
+}
+
+impl Default for MatteRefineParameters {
+    fn default() -> Self {
+        Self {
+            edge_detail: MATTE_REFINE_DEFAULT_EDGE_DETAIL,
+            other_edge_radius: MATTE_REFINE_DEFAULT_OTHER_EDGE_RADIUS_PIXELS,
+            view_edge_region: MATTE_REFINE_DEFAULT_VIEW_EDGE_REGION,
+            smooth: MATTE_REFINE_DEFAULT_SMOOTH_PIXELS,
+            feather: MATTE_REFINE_DEFAULT_FEATHER_PIXELS,
+            contrast: MATTE_REFINE_DEFAULT_CONTRAST,
+            shift_edge: MATTE_REFINE_DEFAULT_SHIFT_EDGE_PIXELS,
+            better_quality: MATTE_REFINE_DEFAULT_BETTER_QUALITY,
+            clean_edge_color: MATTE_REFINE_DEFAULT_CLEAN_EDGE_COLOR,
+            clean_amount: MATTE_REFINE_DEFAULT_CLEAN_AMOUNT,
+            extend_smooth: MATTE_REFINE_DEFAULT_EXTEND_SMOOTH,
+            expand_radius: MATTE_REFINE_DEFAULT_EXPAND_RADIUS_PIXELS,
+            view_map: MATTE_REFINE_DEFAULT_VIEW_MAP,
+            tremor_reduction: MATTE_REFINE_DEFAULT_TREMOR_REDUCTION,
+            tremor_amount: MATTE_REFINE_DEFAULT_TREMOR_AMOUNT,
+            more_motion_blur: MATTE_REFINE_DEFAULT_MORE_MOTION_BLUR,
+            per_frame_samples: MATTE_REFINE_DEFAULT_PER_FRAME_SAMPLES,
+            shutter_angle_degrees: MATTE_REFINE_DEFAULT_SHUTTER_ANGLE_DEGREES,
+        }
+    }
+}
+
+/// A validated matte refinement grade.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatteRefineGrade {
-    edge_detail: f32,
-    other_edge_radius: f32,
-    view_edge_region: f32,
-    smooth: f32,
-    feather: f32,
-    contrast: f32,
-    shift_edge: f32,
-    better_quality: bool,
-    clean_edge_color: bool,
-    clean_amount: f32,
-    extend_smooth: bool,
-    expand_radius: f32,
-    view_map: f32,
-    tremor_reduction: f32,
-    tremor_amount: f32,
-    more_motion_blur: f32,
-    per_frame_samples: f32,
-    shutter_angle_degrees: f32,
+    parameters: MatteRefineParameters,
 }
 
 impl MatteRefineGrade {
@@ -211,107 +260,104 @@ impl MatteRefineGrade {
     ///
     /// Returns the [`MatteRefineError`] of the first field outside its
     /// documented range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        edge_detail: f32,
-        other_edge_radius: f32,
-        view_edge_region: f32,
-        smooth: f32,
-        feather: f32,
-        contrast: f32,
-        shift_edge: f32,
-        better_quality: bool,
-        clean_edge_color: bool,
-        clean_amount: f32,
-        extend_smooth: bool,
-        expand_radius: f32,
-        view_map: f32,
-        tremor_reduction: f32,
-        tremor_amount: f32,
-        more_motion_blur: f32,
-        per_frame_samples: f32,
-        shutter_angle_degrees: f32,
-    ) -> Result<Self, MatteRefineError> {
-        Ok(Self {
-            edge_detail: checked(
-                "edge detail",
-                edge_detail,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_EDGE_DETAIL,
-            )?,
-            other_edge_radius: checked(
-                "other edge radius",
-                other_edge_radius,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_OTHER_EDGE_RADIUS_PIXELS,
-            )?,
-            view_edge_region: checked(
-                "view edge region",
-                view_edge_region,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_VIEW,
-            )?,
-            smooth: checked("smooth", smooth, 0.0, MATTE_REFINE_AUTHOR_MAX_SMOOTH_PIXELS)?,
-            feather: checked(
-                "feather",
-                feather,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_FEATHER_PIXELS,
-            )?,
-            contrast: checked("contrast", contrast, 0.0, MATTE_REFINE_AUTHOR_MAX_CONTRAST)?,
-            shift_edge: checked(
-                "shift edge",
-                shift_edge,
-                -MATTE_REFINE_AUTHOR_MAX_SHIFT_EDGE_PIXELS,
-                MATTE_REFINE_AUTHOR_MAX_SHIFT_EDGE_PIXELS,
-            )?,
-            better_quality,
-            clean_edge_color,
-            clean_amount: checked(
-                "clean amount",
-                clean_amount,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_CLEAN_AMOUNT,
-            )?,
-            extend_smooth,
-            expand_radius: checked(
-                "expand radius",
-                expand_radius,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_EXPAND_RADIUS_PIXELS,
-            )?,
-            view_map: checked("view map", view_map, 0.0, MATTE_REFINE_AUTHOR_MAX_VIEW)?,
-            tremor_reduction: checked(
-                "tremor reduction",
-                tremor_reduction,
-                1.0,
-                MATTE_REFINE_AUTHOR_MAX_TREMOR_REDUCTION,
-            )?,
-            tremor_amount: checked(
-                "tremor amount",
-                tremor_amount,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_TREMOR_AMOUNT,
-            )?,
-            more_motion_blur: checked(
-                "more motion blur",
-                more_motion_blur,
-                0.0,
-                MATTE_REFINE_AUTHOR_MAX_MORE_MOTION_BLUR,
-            )?,
-            per_frame_samples: checked(
-                "per frame samples",
-                per_frame_samples,
-                2.0,
-                MATTE_REFINE_AUTHOR_MAX_PER_FRAME_SAMPLES,
-            )?,
-            shutter_angle_degrees: checked(
-                "shutter angle",
-                shutter_angle_degrees,
-                1.0,
-                MATTE_REFINE_AUTHOR_MAX_SHUTTER_ANGLE_DEGREES,
-            )?,
-        })
+    pub fn new(parameters: MatteRefineParameters) -> Result<Self, MatteRefineError> {
+        checked(
+            "edge detail",
+            parameters.edge_detail,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_EDGE_DETAIL,
+        )?;
+        checked(
+            "other edge radius",
+            parameters.other_edge_radius,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_OTHER_EDGE_RADIUS_PIXELS,
+        )?;
+        checked(
+            "view edge region",
+            parameters.view_edge_region,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_VIEW,
+        )?;
+        checked(
+            "smooth",
+            parameters.smooth,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_SMOOTH_PIXELS,
+        )?;
+        checked(
+            "feather",
+            parameters.feather,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_FEATHER_PIXELS,
+        )?;
+        checked(
+            "contrast",
+            parameters.contrast,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_CONTRAST,
+        )?;
+        checked(
+            "shift edge",
+            parameters.shift_edge,
+            -MATTE_REFINE_AUTHOR_MAX_SHIFT_EDGE_PIXELS,
+            MATTE_REFINE_AUTHOR_MAX_SHIFT_EDGE_PIXELS,
+        )?;
+        checked(
+            "clean amount",
+            parameters.clean_amount,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_CLEAN_AMOUNT,
+        )?;
+        checked(
+            "expand radius",
+            parameters.expand_radius,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_EXPAND_RADIUS_PIXELS,
+        )?;
+        checked(
+            "view map",
+            parameters.view_map,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_VIEW,
+        )?;
+        checked(
+            "tremor reduction",
+            parameters.tremor_reduction,
+            1.0,
+            MATTE_REFINE_AUTHOR_MAX_TREMOR_REDUCTION,
+        )?;
+        checked(
+            "tremor amount",
+            parameters.tremor_amount,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_TREMOR_AMOUNT,
+        )?;
+        checked(
+            "more motion blur",
+            parameters.more_motion_blur,
+            0.0,
+            MATTE_REFINE_AUTHOR_MAX_MORE_MOTION_BLUR,
+        )?;
+        checked(
+            "per frame samples",
+            parameters.per_frame_samples,
+            2.0,
+            MATTE_REFINE_AUTHOR_MAX_PER_FRAME_SAMPLES,
+        )?;
+        checked(
+            "shutter angle",
+            parameters.shutter_angle_degrees,
+            1.0,
+            MATTE_REFINE_AUTHOR_MAX_SHUTTER_ANGLE_DEGREES,
+        )?;
+        Ok(Self { parameters })
+    }
+
+    /// Return an editable copy in author units. Revalidate it with [`Self::new`].
+    #[must_use]
+    pub const fn parameters(&self) -> MatteRefineParameters {
+        self.parameters
     }
 
     /// The documented defaults.
@@ -321,158 +367,139 @@ impl MatteRefineGrade {
     /// The defaults are all inside their ranges, so this never fails; the result
     /// keeps the same shape as [`Self::new`].
     pub fn documented_defaults() -> Result<Self, MatteRefineError> {
-        Self::new(
-            MATTE_REFINE_DEFAULT_EDGE_DETAIL,
-            MATTE_REFINE_DEFAULT_OTHER_EDGE_RADIUS_PIXELS,
-            MATTE_REFINE_DEFAULT_VIEW_EDGE_REGION,
-            MATTE_REFINE_DEFAULT_SMOOTH_PIXELS,
-            MATTE_REFINE_DEFAULT_FEATHER_PIXELS,
-            MATTE_REFINE_DEFAULT_CONTRAST,
-            MATTE_REFINE_DEFAULT_SHIFT_EDGE_PIXELS,
-            MATTE_REFINE_DEFAULT_BETTER_QUALITY,
-            MATTE_REFINE_DEFAULT_CLEAN_EDGE_COLOR,
-            MATTE_REFINE_DEFAULT_CLEAN_AMOUNT,
-            MATTE_REFINE_DEFAULT_EXTEND_SMOOTH,
-            MATTE_REFINE_DEFAULT_EXPAND_RADIUS_PIXELS,
-            MATTE_REFINE_DEFAULT_VIEW_MAP,
-            MATTE_REFINE_DEFAULT_TREMOR_REDUCTION,
-            MATTE_REFINE_DEFAULT_TREMOR_AMOUNT,
-            MATTE_REFINE_DEFAULT_MORE_MOTION_BLUR,
-            MATTE_REFINE_DEFAULT_PER_FRAME_SAMPLES,
-            MATTE_REFINE_DEFAULT_SHUTTER_ANGLE_DEGREES,
-        )
+        Self::new(MatteRefineParameters::default())
     }
 
     /// The authored edge detail.
     #[must_use]
     pub const fn edge_detail(&self) -> f32 {
-        self.edge_detail
+        self.parameters.edge_detail
     }
 
     /// The authored other-edge tap radius in pixels.
     #[must_use]
     pub const fn other_edge_radius(&self) -> f32 {
-        self.other_edge_radius
+        self.parameters.other_edge_radius
     }
 
     /// The authored view-edge-region amount.
     #[must_use]
     pub const fn view_edge_region(&self) -> f32 {
-        self.view_edge_region
+        self.parameters.view_edge_region
     }
 
     /// The authored smooth radius in pixels.
     #[must_use]
     pub const fn smooth(&self) -> f32 {
-        self.smooth
+        self.parameters.smooth
     }
 
     /// The authored feather radius in pixels.
     #[must_use]
     pub const fn feather(&self) -> f32 {
-        self.feather
+        self.parameters.feather
     }
 
     /// The authored contrast amount.
     #[must_use]
     pub const fn contrast(&self) -> f32 {
-        self.contrast
+        self.parameters.contrast
     }
 
     /// The authored edge shift in pixels.
     #[must_use]
     pub const fn shift_edge(&self) -> f32 {
-        self.shift_edge
+        self.parameters.shift_edge
     }
 
     /// Whether the better-quality toggle is on.
     #[must_use]
     pub const fn better_quality(&self) -> bool {
-        self.better_quality
+        self.parameters.better_quality
     }
 
     /// Whether the edge colour cleanup is on.
     #[must_use]
     pub const fn clean_edge_color(&self) -> bool {
-        self.clean_edge_color
+        self.parameters.clean_edge_color
     }
 
     /// The authored edge colour cleanup amount.
     #[must_use]
     pub const fn clean_amount(&self) -> f32 {
-        self.clean_amount
+        self.parameters.clean_amount
     }
 
     /// Whether smoothing runs before the shift.
     #[must_use]
     pub const fn extend_smooth(&self) -> bool {
-        self.extend_smooth
+        self.parameters.extend_smooth
     }
 
     /// The authored expand radius in pixels.
     #[must_use]
     pub const fn expand_radius(&self) -> f32 {
-        self.expand_radius
+        self.parameters.expand_radius
     }
 
     /// The authored view-map amount.
     #[must_use]
     pub const fn view_map(&self) -> f32 {
-        self.view_map
+        self.parameters.view_map
     }
 
     /// The reserved tremor reduction.
     #[must_use]
     pub const fn tremor_reduction(&self) -> f32 {
-        self.tremor_reduction
+        self.parameters.tremor_reduction
     }
 
     /// The reserved tremor amount.
     #[must_use]
     pub const fn tremor_amount(&self) -> f32 {
-        self.tremor_amount
+        self.parameters.tremor_amount
     }
 
     /// The reserved extra motion blur amount.
     #[must_use]
     pub const fn more_motion_blur(&self) -> f32 {
-        self.more_motion_blur
+        self.parameters.more_motion_blur
     }
 
     /// The reserved per-frame sample count.
     #[must_use]
     pub const fn per_frame_samples(&self) -> f32 {
-        self.per_frame_samples
+        self.parameters.per_frame_samples
     }
 
     /// The reserved shutter angle in degrees.
     #[must_use]
     pub const fn shutter_angle_degrees(&self) -> f32 {
-        self.shutter_angle_degrees
+        self.parameters.shutter_angle_degrees
     }
 
     /// The grow radius: the positive shift plus the expand radius.
     #[must_use]
     pub fn grow_radius(&self) -> f32 {
-        self.shift_edge.max(0.0) + self.expand_radius
+        self.parameters.shift_edge.max(0.0) + self.parameters.expand_radius
     }
 
     /// The shrink radius: the negative shift.
     #[must_use]
     pub fn shrink_radius(&self) -> f32 {
-        (-self.shift_edge).max(0.0)
+        (-self.parameters.shift_edge).max(0.0)
     }
 
     /// The smooth radius rounded to a whole number of pixels.
     #[must_use]
     pub fn smooth_radius(&self) -> u32 {
-        self.smooth.round() as u32
+        self.parameters.smooth.round() as u32
     }
 
     /// How many times each blur axis runs: the quality toggle doubles it.
     #[must_use]
     pub fn blur_iterations(&self) -> u32 {
-        if self.better_quality {
+        if self.parameters.better_quality {
             2
         } else {
             1
@@ -500,25 +527,25 @@ impl MatteRefineGrade {
     /// Whether the matte is feathered.
     #[must_use]
     pub fn feathers(&self) -> bool {
-        self.feather > 0.0
+        self.parameters.feather > 0.0
     }
 
     /// Whether the edge colour cleanup pass runs.
     #[must_use]
     pub fn cleans_edge_color(&self) -> bool {
-        self.clean_edge_color && self.clean_amount > 0.0
+        self.parameters.clean_edge_color && self.parameters.clean_amount > 0.0
     }
 
     /// Whether the edge-region view is active.
     #[must_use]
     pub fn views_edge_region(&self) -> bool {
-        self.view_edge_region > 0.0
+        self.parameters.view_edge_region > 0.0
     }
 
     /// Whether the matte view is active.
     #[must_use]
     pub fn views_map(&self) -> bool {
-        self.view_map > 0.0
+        self.parameters.view_map > 0.0
     }
 
     /// Every authored value is at its documented neutral default.
@@ -527,19 +554,19 @@ impl MatteRefineGrade {
     /// cannot change the image, so the builder elides the stage.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.edge_detail == MATTE_REFINE_DEFAULT_EDGE_DETAIL
-            && self.other_edge_radius == MATTE_REFINE_DEFAULT_OTHER_EDGE_RADIUS_PIXELS
-            && self.view_edge_region == MATTE_REFINE_DEFAULT_VIEW_EDGE_REGION
-            && self.smooth == MATTE_REFINE_DEFAULT_SMOOTH_PIXELS
-            && self.feather == MATTE_REFINE_DEFAULT_FEATHER_PIXELS
-            && self.contrast == MATTE_REFINE_DEFAULT_CONTRAST
-            && self.shift_edge == MATTE_REFINE_DEFAULT_SHIFT_EDGE_PIXELS
-            && self.better_quality == MATTE_REFINE_DEFAULT_BETTER_QUALITY
-            && self.clean_edge_color == MATTE_REFINE_DEFAULT_CLEAN_EDGE_COLOR
-            && self.clean_amount == MATTE_REFINE_DEFAULT_CLEAN_AMOUNT
-            && self.extend_smooth == MATTE_REFINE_DEFAULT_EXTEND_SMOOTH
-            && self.expand_radius == MATTE_REFINE_DEFAULT_EXPAND_RADIUS_PIXELS
-            && self.view_map == MATTE_REFINE_DEFAULT_VIEW_MAP
+        self.parameters.edge_detail == MATTE_REFINE_DEFAULT_EDGE_DETAIL
+            && self.parameters.other_edge_radius == MATTE_REFINE_DEFAULT_OTHER_EDGE_RADIUS_PIXELS
+            && self.parameters.view_edge_region == MATTE_REFINE_DEFAULT_VIEW_EDGE_REGION
+            && self.parameters.smooth == MATTE_REFINE_DEFAULT_SMOOTH_PIXELS
+            && self.parameters.feather == MATTE_REFINE_DEFAULT_FEATHER_PIXELS
+            && self.parameters.contrast == MATTE_REFINE_DEFAULT_CONTRAST
+            && self.parameters.shift_edge == MATTE_REFINE_DEFAULT_SHIFT_EDGE_PIXELS
+            && self.parameters.better_quality == MATTE_REFINE_DEFAULT_BETTER_QUALITY
+            && self.parameters.clean_edge_color == MATTE_REFINE_DEFAULT_CLEAN_EDGE_COLOR
+            && self.parameters.clean_amount == MATTE_REFINE_DEFAULT_CLEAN_AMOUNT
+            && self.parameters.extend_smooth == MATTE_REFINE_DEFAULT_EXTEND_SMOOTH
+            && self.parameters.expand_radius == MATTE_REFINE_DEFAULT_EXPAND_RADIUS_PIXELS
+            && self.parameters.view_map == MATTE_REFINE_DEFAULT_VIEW_MAP
     }
 
     /// The number of GPU passes the stage records.
@@ -571,8 +598,8 @@ impl MatteRefineGrade {
     #[must_use]
     pub fn cleanup_gpu_controls(&self) -> [f32; 4] {
         [
-            self.other_edge_radius.round(),
-            self.clean_amount / 100.0,
+            self.parameters.other_edge_radius.round(),
+            self.parameters.clean_amount / 100.0,
             0.0,
             0.0,
         ]
@@ -584,7 +611,7 @@ impl MatteRefineGrade {
         [
             self.smooth_radius() as f32,
             axis,
-            self.edge_detail,
+            self.parameters.edge_detail,
             f32::from(u8::from(read_frame_alpha)),
         ]
     }
@@ -633,7 +660,7 @@ impl MatteRefineGrade {
             [
                 f32::from(u8::from(self.views_map())),
                 f32::from(u8::from(self.views_edge_region())),
-                self.contrast,
+                self.parameters.contrast,
                 f32::from(u8::from(read_frame_alpha)),
             ],
             [0.0; 4],
@@ -649,8 +676,8 @@ impl MatteRefineGrade {
     #[must_use]
     pub fn composite(&self, colour: [f32; 4], matte: f32, edge_strength: f32) -> [f32; 4] {
         let mut alpha = matte;
-        if self.contrast > 0.0 {
-            let factor = 1.0 + self.contrast / 50.0;
+        if self.parameters.contrast > 0.0 {
+            let factor = 1.0 + self.parameters.contrast / 50.0;
             alpha = ((alpha - 0.5) * factor + 0.5).clamp(0.0, 1.0);
         }
         if self.views_map() {
@@ -666,27 +693,27 @@ impl MatteRefineGrade {
     pub(crate) fn hash_state<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::hash::Hash;
         for value in [
-            self.edge_detail,
-            self.other_edge_radius,
-            self.view_edge_region,
-            self.smooth,
-            self.feather,
-            self.contrast,
-            self.shift_edge,
-            self.clean_amount,
-            self.expand_radius,
-            self.view_map,
-            self.tremor_reduction,
-            self.tremor_amount,
-            self.more_motion_blur,
-            self.per_frame_samples,
-            self.shutter_angle_degrees,
+            self.parameters.edge_detail,
+            self.parameters.other_edge_radius,
+            self.parameters.view_edge_region,
+            self.parameters.smooth,
+            self.parameters.feather,
+            self.parameters.contrast,
+            self.parameters.shift_edge,
+            self.parameters.clean_amount,
+            self.parameters.expand_radius,
+            self.parameters.view_map,
+            self.parameters.tremor_reduction,
+            self.parameters.tremor_amount,
+            self.parameters.more_motion_blur,
+            self.parameters.per_frame_samples,
+            self.parameters.shutter_angle_degrees,
         ] {
             value.to_bits().hash(state);
         }
-        self.better_quality.hash(state);
-        self.clean_edge_color.hash(state);
-        self.extend_smooth.hash(state);
+        self.parameters.better_quality.hash(state);
+        self.parameters.clean_edge_color.hash(state);
+        self.parameters.extend_smooth.hash(state);
     }
 }
 
@@ -1123,88 +1150,120 @@ mod tests {
         for (label, update) in [
             (
                 "edge detail",
-                MatteRefineGrade { edge_detail: 1.5, ..defaults() },
+                MatteRefineParameters {
+                    edge_detail: 1.5,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "edge detail",
-                MatteRefineGrade { edge_detail: -0.1, ..defaults() },
+                MatteRefineParameters {
+                    edge_detail: -0.1,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "other edge radius",
-                MatteRefineGrade { other_edge_radius: 251.0, ..defaults() },
+                MatteRefineParameters {
+                    other_edge_radius: 251.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "view edge region",
-                MatteRefineGrade { view_edge_region: 2.0, ..defaults() },
+                MatteRefineParameters {
+                    view_edge_region: 2.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
-            ("smooth", MatteRefineGrade { smooth: 51.0, ..defaults() }),
+            (
+                "smooth",
+                MatteRefineParameters { smooth: 51.0, ..MatteRefineParameters::default() },
+            ),
             (
                 "feather",
-                MatteRefineGrade { feather: 1001.0, ..defaults() },
+                MatteRefineParameters {
+                    feather: 1001.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "contrast",
-                MatteRefineGrade { contrast: 101.0, ..defaults() },
+                MatteRefineParameters {
+                    contrast: 101.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "shift edge",
-                MatteRefineGrade { shift_edge: 101.0, ..defaults() },
+                MatteRefineParameters {
+                    shift_edge: 101.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "shift edge",
-                MatteRefineGrade { shift_edge: -101.0, ..defaults() },
+                MatteRefineParameters {
+                    shift_edge: -101.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "clean amount",
-                MatteRefineGrade { clean_amount: 101.0, ..defaults() },
+                MatteRefineParameters {
+                    clean_amount: 101.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "expand radius",
-                MatteRefineGrade { expand_radius: 81.0, ..defaults() },
+                MatteRefineParameters {
+                    expand_radius: 81.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
-            ("view map", MatteRefineGrade { view_map: 1.5, ..defaults() }),
+            (
+                "view map",
+                MatteRefineParameters { view_map: 1.5, ..MatteRefineParameters::default() },
+            ),
             (
                 "tremor reduction",
-                MatteRefineGrade { tremor_reduction: 0.5, ..defaults() },
+                MatteRefineParameters {
+                    tremor_reduction: 0.5,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "tremor amount",
-                MatteRefineGrade { tremor_amount: 401.0, ..defaults() },
+                MatteRefineParameters {
+                    tremor_amount: 401.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "more motion blur",
-                MatteRefineGrade { more_motion_blur: 1.5, ..defaults() },
+                MatteRefineParameters {
+                    more_motion_blur: 1.5,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "per frame samples",
-                MatteRefineGrade { per_frame_samples: 1.0, ..defaults() },
+                MatteRefineParameters {
+                    per_frame_samples: 1.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
             (
                 "shutter angle",
-                MatteRefineGrade { shutter_angle_degrees: 721.0, ..defaults() },
+                MatteRefineParameters {
+                    shutter_angle_degrees: 721.0,
+                    ..MatteRefineParameters::default()
+                },
             ),
         ] {
-            let error = MatteRefineGrade::new(
-                update.edge_detail,
-                update.other_edge_radius,
-                update.view_edge_region,
-                update.smooth,
-                update.feather,
-                update.contrast,
-                update.shift_edge,
-                update.better_quality,
-                update.clean_edge_color,
-                update.clean_amount,
-                update.extend_smooth,
-                update.expand_radius,
-                update.view_map,
-                update.tremor_reduction,
-                update.tremor_amount,
-                update.more_motion_blur,
-                update.per_frame_samples,
-                update.shutter_angle_degrees,
-            )
-            .expect_err("out-of-range value must be rejected");
+            let error =
+                MatteRefineGrade::new(update).expect_err("out-of-range value must be rejected");
             assert!(matches!(
                 error,
                 MatteRefineError::OutOfRange { parameter, .. } if parameter == label
@@ -1214,26 +1273,26 @@ mod tests {
 
     #[test]
     fn non_finite_parameters_are_rejected() {
-        let error = MatteRefineGrade::new(
-            f32::NAN,
-            10.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            100.0,
-            false,
-            0.0,
-            0.0,
-            1.0,
-            50.0,
-            0.0,
-            8.0,
-            180.0,
-        )
+        let error = MatteRefineGrade::new(MatteRefineParameters {
+            edge_detail: f32::NAN,
+            other_edge_radius: 10.0,
+            view_edge_region: 0.0,
+            smooth: 0.0,
+            feather: 0.0,
+            contrast: 0.0,
+            shift_edge: 0.0,
+            better_quality: false,
+            clean_edge_color: false,
+            clean_amount: 100.0,
+            extend_smooth: false,
+            expand_radius: 0.0,
+            view_map: 0.0,
+            tremor_reduction: 1.0,
+            tremor_amount: 50.0,
+            more_motion_blur: 0.0,
+            per_frame_samples: 8.0,
+            shutter_angle_degrees: 180.0,
+        })
         .expect_err("nan must be rejected");
         assert!(matches!(error, MatteRefineError::OutOfRange { .. }));
     }
@@ -1248,7 +1307,11 @@ mod tests {
 
     #[test]
     fn feather_widens_the_soft_band() {
-        let grade = MatteRefineGrade { feather: 1.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            feather: 1.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         assert!(close(alpha(&pixels, 9, 3, 1), 1.0));
@@ -1259,7 +1322,11 @@ mod tests {
 
     #[test]
     fn shift_grows_the_matte() {
-        let grade = MatteRefineGrade { shift_edge: 2.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            shift_edge: 2.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         assert!(close(alpha(&pixels, 9, 6, 1), 1.0));
@@ -1268,7 +1335,11 @@ mod tests {
 
     #[test]
     fn shift_shrinks_the_matte() {
-        let grade = MatteRefineGrade { shift_edge: -2.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            shift_edge: -2.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         assert!(close(alpha(&pixels, 9, 2, 1), 1.0));
@@ -1277,13 +1348,22 @@ mod tests {
 
     #[test]
     fn expand_and_shift_add_up() {
-        let shift_only = MatteRefineGrade { shift_edge: 2.0, ..defaults() };
+        let shift_only = MatteRefineGrade::new(MatteRefineParameters {
+            shift_edge: 2.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut with_shift = island(20, 3, 8, 11);
         assert!(matte_refine_frame_f32(&mut with_shift, 20, 3, &shift_only));
         assert!(close(alpha(&with_shift, 20, 6, 1), 1.0));
         assert!(close(alpha(&with_shift, 20, 5, 1), 0.0));
 
-        let grown = MatteRefineGrade { shift_edge: 2.0, expand_radius: 3.0, ..defaults() };
+        let grown = MatteRefineGrade::new(MatteRefineParameters {
+            shift_edge: 2.0,
+            expand_radius: 3.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut with_expand = island(20, 3, 8, 11);
         assert!(matte_refine_frame_f32(&mut with_expand, 20, 3, &grown));
         assert!(close(alpha(&with_expand, 20, 3, 1), 1.0));
@@ -1292,7 +1372,12 @@ mod tests {
 
     #[test]
     fn grow_runs_before_shrink() {
-        let grow_first = MatteRefineGrade { shift_edge: -2.0, expand_radius: 4.0, ..defaults() };
+        let grow_first = MatteRefineGrade::new(MatteRefineParameters {
+            shift_edge: -2.0,
+            expand_radius: 4.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = island(20, 3, 8, 11);
         assert!(matte_refine_frame_f32(&mut pixels, 20, 3, &grow_first));
         // Growing by 4 and shrinking by 2 leaves the island four columns wide
@@ -1307,7 +1392,11 @@ mod tests {
     fn contrast_hardens_the_matte() {
         let mut pixels = frame(3, 1, [0.2, 0.4, 0.6]);
         pixels[1][3] = 0.4;
-        let grade = MatteRefineGrade { contrast: 100.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            contrast: 100.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert!(matte_refine_frame_f32(&mut pixels, 3, 1, &grade));
         assert!(close(alpha(&pixels, 3, 1, 0), 0.2));
     }
@@ -1330,11 +1419,12 @@ mod tests {
                 pixels[row * 9 + column] = [1.0, 1.0, 1.0, 1.0];
             }
         }
-        let grade = MatteRefineGrade {
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
             clean_edge_color: true,
             other_edge_radius: 2.0,
-            ..defaults()
-        };
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         let fringe = pixels[9 + 5];
         assert!(close(fringe[0], 1.0));
@@ -1363,19 +1453,25 @@ mod tests {
                 pixels[row * 9 + column] = [1.0, 1.0, 1.0, 1.0];
             }
         }
-        let grade = MatteRefineGrade {
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
             clean_edge_color: true,
             other_edge_radius: 2.0,
             clean_amount: 50.0,
-            ..defaults()
-        };
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         assert!(close(pixels[9 + 5][0], 0.55));
     }
 
     #[test]
     fn view_map_shows_the_refined_alpha() {
-        let grade = MatteRefineGrade { feather: 1.0, view_map: 1.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            feather: 1.0,
+            view_map: 1.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         let pixel = pixels[9 + 4];
@@ -1387,7 +1483,12 @@ mod tests {
 
     #[test]
     fn view_edge_region_shows_the_gradient() {
-        let grade = MatteRefineGrade { feather: 1.0, view_edge_region: 1.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            feather: 1.0,
+            view_edge_region: 1.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut pixels, 9, 3, &grade));
         // Far from the edge the band is empty; on the edge it is wide.
@@ -1401,7 +1502,12 @@ mod tests {
 
     #[test]
     fn view_map_wins_over_the_edge_region_view() {
-        let grade = MatteRefineGrade { view_map: 1.0, view_edge_region: 1.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            view_map: 1.0,
+            view_edge_region: 1.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = frame(3, 1, [0.2, 0.4, 0.6]);
         pixels[1][3] = 0.25;
         assert!(matte_refine_frame_f32(&mut pixels, 3, 1, &grade));
@@ -1412,12 +1518,13 @@ mod tests {
     #[test]
     fn transparent_frames_stay_transparent() {
         let mut pixels = vec![[0.0, 0.0, 0.0, 0.0]; 12 * 5];
-        let grade = MatteRefineGrade {
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
             feather: 2.0,
             shift_edge: 4.0,
             contrast: 50.0,
-            ..defaults()
-        };
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert!(matte_refine_frame_f32(&mut pixels, 12, 5, &grade));
         assert!(pixels.iter().all(|pixel| pixel[3] == 0.0));
     }
@@ -1439,14 +1546,15 @@ mod tests {
 
     #[test]
     fn reserved_parameters_are_validated_but_inert() {
-        let grade = MatteRefineGrade {
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
             tremor_reduction: 4.0,
             tremor_amount: 400.0,
             more_motion_blur: 1.0,
             per_frame_samples: 128.0,
             shutter_angle_degrees: 720.0,
-            ..defaults()
-        };
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert!(grade.is_identity());
         let mut pixels = step(9, 3, 4);
         let before = pixels.clone();
@@ -1458,33 +1566,61 @@ mod tests {
     fn pass_count_matches_the_stage_plan() {
         assert_eq!(defaults().pass_count(), 1);
         assert_eq!(
-            MatteRefineGrade { feather: 12.0, ..defaults() }.pass_count(),
+            MatteRefineGrade::new(MatteRefineParameters {
+                feather: 12.0,
+                ..MatteRefineParameters::default()
+            })
+            .unwrap()
+            .pass_count(),
             3
         );
         assert_eq!(
-            MatteRefineGrade { smooth: 6.0, ..defaults() }.pass_count(),
+            MatteRefineGrade::new(MatteRefineParameters {
+                smooth: 6.0,
+                ..MatteRefineParameters::default()
+            })
+            .unwrap()
+            .pass_count(),
             3
         );
         assert_eq!(
-            MatteRefineGrade { shift_edge: -4.0, ..defaults() }.pass_count(),
+            MatteRefineGrade::new(MatteRefineParameters {
+                shift_edge: -4.0,
+                ..MatteRefineParameters::default()
+            })
+            .unwrap()
+            .pass_count(),
             3
         );
         assert_eq!(
-            MatteRefineGrade { shift_edge: 2.0, expand_radius: 2.0, ..defaults() }.pass_count(),
+            MatteRefineGrade::new(MatteRefineParameters {
+                shift_edge: 2.0,
+                expand_radius: 2.0,
+                ..MatteRefineParameters::default()
+            })
+            .unwrap()
+            .pass_count(),
             3
         );
         assert_eq!(
-            MatteRefineGrade { shift_edge: -2.0, expand_radius: 4.0, ..defaults() }.pass_count(),
+            MatteRefineGrade::new(MatteRefineParameters {
+                shift_edge: -2.0,
+                expand_radius: 4.0,
+                ..MatteRefineParameters::default()
+            })
+            .unwrap()
+            .pass_count(),
             5
         );
         assert_eq!(
-            MatteRefineGrade {
+            MatteRefineGrade::new(MatteRefineParameters {
                 clean_edge_color: true,
                 smooth: 6.0,
                 feather: 8.0,
                 better_quality: true,
-                ..defaults()
-            }
+                ..MatteRefineParameters::default()
+            })
+            .unwrap()
             .pass_count(),
             10
         );
@@ -1492,15 +1628,16 @@ mod tests {
 
     #[test]
     fn gpu_controls_pack_the_passes() {
-        let grade = MatteRefineGrade {
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
             edge_detail: 0.5,
             other_edge_radius: 10.0,
             smooth: 6.0,
             view_map: 1.0,
             contrast: 60.0,
             clean_edge_color: true,
-            ..defaults()
-        };
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert_eq!(grade.cleanup_gpu_controls(), [10.0, 1.0, 0.0, 0.0]);
         assert_eq!(grade.smooth_gpu_controls(0.0, false), [6.0, 0.0, 0.5, 0.0]);
         assert_eq!(grade.smooth_gpu_controls(1.0, true), [6.0, 1.0, 0.5, 1.0]);
@@ -1532,18 +1669,31 @@ mod tests {
         for pixel in &mut pixels {
             pixel[3] = 0.5;
         }
-        let grade = MatteRefineGrade { smooth: 3.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            smooth: 3.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         assert!(matte_refine_frame_f32(&mut pixels, 7, 5, &grade));
         assert!(pixels.iter().all(|pixel| close(pixel[3], 0.5)));
     }
 
     #[test]
     fn better_quality_blurs_more() {
-        let single = MatteRefineGrade { feather: 2.0, ..defaults() };
+        let single = MatteRefineGrade::new(MatteRefineParameters {
+            feather: 2.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut once = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut once, 9, 3, &single));
 
-        let double = MatteRefineGrade { feather: 2.0, better_quality: true, ..defaults() };
+        let double = MatteRefineGrade::new(MatteRefineParameters {
+            feather: 2.0,
+            better_quality: true,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut twice = step(9, 3, 5);
         assert!(matte_refine_frame_f32(&mut twice, 9, 3, &double));
 
@@ -1555,7 +1705,11 @@ mod tests {
 
     #[test]
     fn checkpoint_cancellation_stops_the_kernel() {
-        let grade = MatteRefineGrade { feather: 8.0, ..defaults() };
+        let grade = MatteRefineGrade::new(MatteRefineParameters {
+            feather: 8.0,
+            ..MatteRefineParameters::default()
+        })
+        .unwrap();
         let mut pixels = step(9, 3, 5);
         let mut calls = 0_usize;
         let result: Result<bool, &'static str> =
@@ -1584,11 +1738,23 @@ mod tests {
         assert_eq!(hash(&defaults()), hash(&defaults()));
         assert_ne!(
             hash(&defaults()),
-            hash(&MatteRefineGrade { feather: 1.0, ..defaults() })
+            hash(
+                &MatteRefineGrade::new(MatteRefineParameters {
+                    feather: 1.0,
+                    ..MatteRefineParameters::default()
+                })
+                .unwrap()
+            )
         );
         assert_ne!(
             hash(&defaults()),
-            hash(&MatteRefineGrade { tremor_amount: 200.0, ..defaults() })
+            hash(
+                &MatteRefineGrade::new(MatteRefineParameters {
+                    tremor_amount: 200.0,
+                    ..MatteRefineParameters::default()
+                })
+                .unwrap()
+            )
         );
     }
 }

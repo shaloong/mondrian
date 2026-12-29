@@ -576,33 +576,37 @@ pub(super) static FRACTAL_NOISE: Builtin = Builtin {
                 })?,
                 None => mondrian_core::BlendMode::Normal,
             };
-            let grade = crate::FractalNoiseGrade::new(
+            let grade = crate::FractalNoiseGrade::new(crate::FractalNoiseParameters {
                 fractal_type,
                 noise_type,
-                boolean(&invert_id, "invert", false)?,
-                effect.evaluate_f32_parameter(&contrast_id, context.time, 100.0),
-                effect.evaluate_f32_parameter(&brightness_id, context.time, 0.0),
+                invert: boolean(&invert_id, "invert", false)?,
+                contrast: effect.evaluate_f32_parameter(&contrast_id, context.time, 100.0),
+                brightness: effect.evaluate_f32_parameter(&brightness_id, context.time, 0.0),
                 overflow,
-                effect.evaluate_f32_parameter(&rotation_id, context.time, 0.0),
-                boolean(&uniform_scale_id, "uniform scale", true)?,
-                effect.evaluate_f32_parameter(&scale_id, context.time, 100.0),
-                effect.evaluate_f32_parameter(&scale_width_id, context.time, 100.0),
-                effect.evaluate_f32_parameter(&scale_height_id, context.time, 100.0),
-                point(&offset_turbulence_id, "offset turbulence", [0.0, 0.0])?,
-                boolean(&perspective_offset_id, "perspective offset", false)?,
-                integer(&complexity_id, "complexity", 6)?,
-                effect.evaluate_f32_parameter(&sub_influence_id, context.time, 50.0),
-                effect.evaluate_f32_parameter(&sub_scale_id, context.time, 50.0),
-                effect.evaluate_f32_parameter(&sub_rotation_id, context.time, 0.0),
-                point(&sub_offset_id, "sub offset", [0.0, 0.0])?,
-                effect.evaluate_f32_parameter(&centre_auxiliary_id, context.time, 0.0),
-                effect.evaluate_f32_parameter(&evolution_id, context.time, 0.0),
-                boolean(&cycle_evolution_id, "cycle evolution", false)?,
-                integer(&cycle_id, "cycle", 1)?,
-                integer(&random_seed_id, "random seed", 0)?,
-                effect.evaluate_f32_parameter(&opacity_id, context.time, 100.0),
+                rotation: effect.evaluate_f32_parameter(&rotation_id, context.time, 0.0),
+                uniform_scale: boolean(&uniform_scale_id, "uniform scale", true)?,
+                scale: effect.evaluate_f32_parameter(&scale_id, context.time, 100.0),
+                scale_width: effect.evaluate_f32_parameter(&scale_width_id, context.time, 100.0),
+                scale_height: effect.evaluate_f32_parameter(&scale_height_id, context.time, 100.0),
+                offset_turbulence: point(&offset_turbulence_id, "offset turbulence", [0.0, 0.0])?,
+                perspective_offset: boolean(&perspective_offset_id, "perspective offset", false)?,
+                complexity: integer(&complexity_id, "complexity", 6)?,
+                sub_influence: effect.evaluate_f32_parameter(&sub_influence_id, context.time, 50.0),
+                sub_scale: effect.evaluate_f32_parameter(&sub_scale_id, context.time, 50.0),
+                sub_rotation: effect.evaluate_f32_parameter(&sub_rotation_id, context.time, 0.0),
+                sub_offset: point(&sub_offset_id, "sub offset", [0.0, 0.0])?,
+                centre_auxiliary: effect.evaluate_f32_parameter(
+                    &centre_auxiliary_id,
+                    context.time,
+                    0.0,
+                ),
+                evolution: effect.evaluate_f32_parameter(&evolution_id, context.time, 0.0),
+                cycle_evolution: boolean(&cycle_evolution_id, "cycle evolution", false)?,
+                cycle: integer(&cycle_id, "cycle", 1)?,
+                random_seed: integer(&random_seed_id, "random seed", 0)?,
+                opacity: effect.evaluate_f32_parameter(&opacity_id, context.time, 100.0),
                 blend_mode,
-            )
+            })
             .map_err(|error| invalid(error.to_string()))?;
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::FractalNoise { grade });
@@ -1927,26 +1931,38 @@ pub(super) static CELL_PATTERN: Builtin = Builtin {
                 }
                 None => crate::CELL_PATTERN_DEFAULT_OVERFLOW,
             };
-            let grade = crate::CellPatternGrade::new(
+            let grade = crate::CellPatternGrade::new(crate::CellPatternParameters {
                 pattern,
-                flag(&invert_id, "invert")?,
-                effect.evaluate_f32_parameter(&contrast_id, context.time, 100.0),
+                invert: flag(&invert_id, "invert")?,
+                contrast: effect.evaluate_f32_parameter(&contrast_id, context.time, 100.0),
                 overflow,
-                effect.evaluate_f32_parameter(&disperse_id, context.time, 1.0),
-                effect.evaluate_f32_parameter(
+                disperse: effect.evaluate_f32_parameter(&disperse_id, context.time, 1.0),
+                size: effect.evaluate_f32_parameter(
                     &size_id,
                     context.time,
                     crate::CELL_PATTERN_DEFAULT_SIZE,
                 ),
-                point(&offset_id, "offset", crate::CELL_PATTERN_DEFAULT_OFFSET)?,
-                flag(&tiling_id, "tiling")?,
-                effect.evaluate_f32_parameter(&cells_horizontal_id, context.time, 4.0),
-                effect.evaluate_f32_parameter(&cells_vertical_id, context.time, 4.0),
-                effect.evaluate_f32_parameter(&evolution_id, context.time, 0.0),
-                flag(&cycle_evolution_id, "cycle evolution")?,
-                effect.evaluate_f32_parameter(&cycle_revolutions_id, context.time, 1.0),
-                effect.evaluate_f32_parameter(&seed_id, context.time, 0.0),
-            )
+                offset: point(&offset_id, "offset", crate::CELL_PATTERN_DEFAULT_OFFSET)?,
+                tiling: flag(&tiling_id, "tiling")?,
+                cells_horizontal: effect.evaluate_f32_parameter(
+                    &cells_horizontal_id,
+                    context.time,
+                    4.0,
+                ),
+                cells_vertical: effect.evaluate_f32_parameter(
+                    &cells_vertical_id,
+                    context.time,
+                    4.0,
+                ),
+                evolution: effect.evaluate_f32_parameter(&evolution_id, context.time, 0.0),
+                cycle_evolution: flag(&cycle_evolution_id, "cycle evolution")?,
+                cycle_revolutions: effect.evaluate_f32_parameter(
+                    &cycle_revolutions_id,
+                    context.time,
+                    1.0,
+                ),
+                seed: effect.evaluate_f32_parameter(&seed_id, context.time, 0.0),
+            })
             .map_err(|error| invalid(error.to_string()))?;
             // A cell pattern always paints, so there is no identity check.
             graph.append_unary(EffectRenderOp::CellPattern { grade });
@@ -2308,54 +2324,58 @@ pub(super) static FRACTAL: Builtin = Builtin {
                 }
                 None => crate::FractalOversampleMethod::EdgeDetect,
             };
-            let grade = crate::FractalGrade::new(
-                set_choice.index(),
-                equation.index(),
-                [
-                    effect.evaluate_f32_parameter(
-                        &mandelbrot_x_id,
+            let grade = crate::FractalGrade::new(crate::FractalParameters {
+                set_choice,
+                equation,
+                mandelbrot: crate::FractalView {
+                    center: [
+                        effect.evaluate_f32_parameter(
+                            &mandelbrot_x_id,
+                            context.time,
+                            crate::FRACTAL_DEFAULT_MANDELBROT_X,
+                        ),
+                        effect.evaluate_f32_parameter(
+                            &mandelbrot_y_id,
+                            context.time,
+                            crate::FRACTAL_DEFAULT_MANDELBROT_Y,
+                        ),
+                    ],
+                    magnification: effect.evaluate_f32_parameter(
+                        &mandelbrot_magnification_id,
                         context.time,
-                        crate::FRACTAL_DEFAULT_MANDELBROT_X,
+                        crate::FRACTAL_DEFAULT_MANDELBROT_MAGNIFICATION,
                     ),
-                    effect.evaluate_f32_parameter(
-                        &mandelbrot_y_id,
+                    escape_limit: effect.evaluate_f32_parameter(
+                        &mandelbrot_escape_limit_id,
                         context.time,
-                        crate::FRACTAL_DEFAULT_MANDELBROT_Y,
+                        crate::FRACTAL_DEFAULT_ESCAPE_LIMIT,
                     ),
-                ],
-                effect.evaluate_f32_parameter(
-                    &mandelbrot_magnification_id,
-                    context.time,
-                    crate::FRACTAL_DEFAULT_MANDELBROT_MAGNIFICATION,
-                ),
-                effect.evaluate_f32_parameter(
-                    &mandelbrot_escape_limit_id,
-                    context.time,
-                    crate::FRACTAL_DEFAULT_ESCAPE_LIMIT,
-                ),
-                [
-                    effect.evaluate_f32_parameter(
-                        &julia_x_id,
+                },
+                julia: crate::FractalView {
+                    center: [
+                        effect.evaluate_f32_parameter(
+                            &julia_x_id,
+                            context.time,
+                            crate::FRACTAL_DEFAULT_JULIA_X,
+                        ),
+                        effect.evaluate_f32_parameter(
+                            &julia_y_id,
+                            context.time,
+                            crate::FRACTAL_DEFAULT_JULIA_Y,
+                        ),
+                    ],
+                    magnification: effect.evaluate_f32_parameter(
+                        &julia_magnification_id,
                         context.time,
-                        crate::FRACTAL_DEFAULT_JULIA_X,
+                        crate::FRACTAL_DEFAULT_JULIA_MAGNIFICATION,
                     ),
-                    effect.evaluate_f32_parameter(
-                        &julia_y_id,
+                    escape_limit: effect.evaluate_f32_parameter(
+                        &julia_escape_limit_id,
                         context.time,
-                        crate::FRACTAL_DEFAULT_JULIA_Y,
+                        crate::FRACTAL_DEFAULT_ESCAPE_LIMIT,
                     ),
-                ],
-                effect.evaluate_f32_parameter(
-                    &julia_magnification_id,
-                    context.time,
-                    crate::FRACTAL_DEFAULT_JULIA_MAGNIFICATION,
-                ),
-                effect.evaluate_f32_parameter(
-                    &julia_escape_limit_id,
-                    context.time,
-                    crate::FRACTAL_DEFAULT_ESCAPE_LIMIT,
-                ),
-                [
+                },
+                post_inversion_offset: [
                     effect.evaluate_f32_parameter(
                         &post_inversion_offset_x_id,
                         context.time,
@@ -2367,40 +2387,44 @@ pub(super) static FRACTAL: Builtin = Builtin {
                         crate::FRACTAL_DEFAULT_POST_INVERSION_OFFSET[1],
                     ),
                 ],
-                effect.evaluate_f32_parameter(
+                overlay: effect.evaluate_f32_parameter(
                     &overlay_id,
                     context.time,
                     crate::FRACTAL_DEFAULT_OVERLAY,
                 ),
-                effect.evaluate_f32_parameter(
+                transparency: effect.evaluate_f32_parameter(
                     &transparency_id,
                     context.time,
                     crate::FRACTAL_DEFAULT_TRANSPARENCY,
                 ),
-                palette.index(),
-                effect.evaluate_f32_parameter(&hue_id, context.time, crate::FRACTAL_DEFAULT_HUE),
-                effect.evaluate_f32_parameter(
+                palette,
+                hue: effect.evaluate_f32_parameter(
+                    &hue_id,
+                    context.time,
+                    crate::FRACTAL_DEFAULT_HUE,
+                ),
+                cycle_steps: effect.evaluate_f32_parameter(
                     &cycle_steps_id,
                     context.time,
                     crate::FRACTAL_DEFAULT_CYCLE_STEPS,
                 ),
-                effect.evaluate_f32_parameter(
+                cycle_offset: effect.evaluate_f32_parameter(
                     &cycle_offset_id,
                     context.time,
                     crate::FRACTAL_DEFAULT_CYCLE_OFFSET,
                 ),
-                effect.evaluate_f32_parameter(
+                edge_highlight: effect.evaluate_f32_parameter(
                     &edge_highlight_id,
                     context.time,
                     crate::FRACTAL_DEFAULT_EDGE_HIGHLIGHT,
                 ),
-                oversample_method.index(),
-                effect.evaluate_f32_parameter(
+                oversample_method,
+                oversample_factor: effect.evaluate_f32_parameter(
                     &oversample_factor_id,
                     context.time,
                     crate::FRACTAL_DEFAULT_OVERSAMPLE_FACTOR,
                 ),
-            )
+            })
             .map_err(|error| invalid(error.to_string()))?;
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Fractal { grade });

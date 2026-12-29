@@ -563,7 +563,7 @@ pub enum GlowError {
     ColorA,
     /// Colour B is not a finite RGB triple.
     ColorB,
-    /// The luminance coefficients are not finite and positive.
+    /// Luminance weights must be nonnegative with a finite, positive sum.
     Luminance,
 }
 
@@ -578,7 +578,9 @@ impl std::fmt::Display for GlowError {
             Self::Midpoint => "glow A/B midpoint must be a finite value inside [0.009995, 0.99]",
             Self::ColorA => "glow colour A must be a finite rgb triple",
             Self::ColorB => "glow colour B must be a finite rgb triple",
-            Self::Luminance => "glow luminance coefficients must be finite and positive",
+            Self::Luminance => {
+                "glow luminance weights must be nonnegative with a finite, positive sum"
+            }
         };
         formatter.write_str(message)
     }
@@ -586,22 +588,61 @@ impl std::fmt::Display for GlowError {
 
 impl std::error::Error for GlowError {}
 
-/// The authored parameters of one glow operation.
+/// Authored glow controls, independent of the working primaries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlowParameters {
+    /// The glow mask source.
+    pub based_on: GlowBasedOn,
+    /// The authored threshold in 8-bit target levels.
+    pub threshold: f32,
+    /// The authored blur radius, in pixels.
+    pub radius: f32,
+    /// The authored strength.
+    pub strength: f32,
+    /// How the glow is combined with the original.
+    pub composite_original: GlowComposite,
+    /// The blend operation.
+    pub operation: GlowOperation,
+    /// The glow colour source.
+    pub colors: GlowColors,
+    /// The authored colour loop count.
+    pub color_loops: f32,
+    /// The authored colour phase, in degrees.
+    pub color_phase: f32,
+    /// The authored A/B midpoint.
+    pub midpoint: f32,
+    /// Colour A.
+    pub color_a: [f32; 3],
+    /// Colour B.
+    pub color_b: [f32; 3],
+    /// The blurred axes.
+    pub dimensions: GlowDimensions,
+}
+
+impl Default for GlowParameters {
+    fn default() -> Self {
+        Self {
+            based_on: GlowBasedOn::Color,
+            threshold: GLOW_DEFAULT_THRESHOLD,
+            radius: GLOW_DEFAULT_RADIUS_PIXELS,
+            strength: GLOW_DEFAULT_STRENGTH,
+            composite_original: GlowComposite::OnTop,
+            operation: GlowOperation::Screen,
+            colors: GlowColors::Original,
+            color_loops: GLOW_DEFAULT_COLOR_LOOPS,
+            color_phase: GLOW_DEFAULT_COLOR_PHASE,
+            midpoint: GLOW_DEFAULT_MIDPOINT,
+            color_a: [1.0, 1.0, 1.0],
+            color_b: [0.0, 0.0, 0.0],
+            dimensions: GlowDimensions::Both,
+        }
+    }
+}
+
+/// A validated authored glow grade.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlowGrade {
-    based_on: GlowBasedOn,
-    threshold: f32,
-    radius: f32,
-    strength: f32,
-    composite_original: GlowComposite,
-    operation: GlowOperation,
-    colors: GlowColors,
-    color_loops: f32,
-    color_phase: f32,
-    midpoint: f32,
-    color_a: [f32; 3],
-    color_b: [f32; 3],
-    dimensions: GlowDimensions,
+    parameters: GlowParameters,
     luminance: [f32; 3],
 }
 
@@ -613,23 +654,18 @@ impl GlowGrade {
     ///
     /// Returns the [`GlowError`] of the first field outside its documented
     /// range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        based_on: GlowBasedOn,
-        threshold: f32,
-        radius: f32,
-        strength: f32,
-        composite_original: GlowComposite,
-        operation: GlowOperation,
-        colors: GlowColors,
-        color_loops: f32,
-        color_phase: f32,
-        midpoint: f32,
-        color_a: [f32; 3],
-        color_b: [f32; 3],
-        dimensions: GlowDimensions,
-        luminance: [f32; 3],
-    ) -> Result<Self, GlowError> {
+    pub fn new(parameters: GlowParameters, luminance: [f32; 3]) -> Result<Self, GlowError> {
+        let GlowParameters {
+            threshold,
+            radius,
+            strength,
+            color_loops,
+            color_phase,
+            midpoint,
+            color_a,
+            color_b,
+            ..
+        } = parameters;
         if !threshold.is_finite() || !(0.0..=GLOW_AUTHOR_MAX_THRESHOLD).contains(&threshold) {
             return Err(GlowError::Threshold);
         }
@@ -659,149 +695,108 @@ impl GlowGrade {
             return Err(GlowError::ColorB);
         }
         let total: f32 = luminance.iter().sum();
-        if luminance.iter().any(|value| !value.is_finite()) || total <= 0.0 {
+        if !total.is_finite() || total <= 0.0 || luminance.iter().any(|&value| value < 0.0) {
             return Err(GlowError::Luminance);
         }
-        Ok(Self {
-            based_on,
-            threshold,
-            radius,
-            strength,
-            composite_original,
-            operation,
-            colors,
-            color_loops,
-            color_phase,
-            midpoint,
-            color_a,
-            color_b,
-            dimensions,
-            luminance,
-        })
+        Ok(Self { parameters, luminance })
     }
 
-    /// Builds a grade whose luminance comes from the working colour space.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the field checks of [`Self::new`].
-    #[allow(clippy::too_many_arguments)]
+    /// Resolve working-space luminance and validate the same controls as [`Self::new`].
     pub fn for_space(
-        based_on: GlowBasedOn,
-        threshold: f32,
-        radius: f32,
-        strength: f32,
-        composite_original: GlowComposite,
-        operation: GlowOperation,
-        colors: GlowColors,
-        color_loops: f32,
-        color_phase: f32,
-        midpoint: f32,
-        color_a: [f32; 3],
-        color_b: [f32; 3],
-        dimensions: GlowDimensions,
+        parameters: GlowParameters,
         space: mondrian_core::WorkingColorSpace,
     ) -> Result<Self, GlowError> {
-        Self::new(
-            based_on,
-            threshold,
-            radius,
-            strength,
-            composite_original,
-            operation,
-            colors,
-            color_loops,
-            color_phase,
-            midpoint,
-            color_a,
-            color_b,
-            dimensions,
-            space.luminance_coefficients(),
-        )
+        Self::new(parameters, space.luminance_coefficients())
+    }
+
+    /// Return an editable copy in author units. Revalidate it with [`Self::new`].
+    #[must_use]
+    pub const fn parameters(&self) -> GlowParameters {
+        self.parameters
     }
 
     /// The glow mask source.
     #[must_use]
     pub const fn based_on(&self) -> GlowBasedOn {
-        self.based_on
+        self.parameters.based_on
     }
 
     /// The authored threshold in 8-bit target levels.
     #[must_use]
     pub const fn threshold(&self) -> f32 {
-        self.threshold
+        self.parameters.threshold
     }
 
     /// The authored blur radius, in pixels.
     #[must_use]
     pub const fn radius(&self) -> f32 {
-        self.radius
+        self.parameters.radius
     }
 
     /// The authored strength.
     #[must_use]
     pub const fn strength(&self) -> f32 {
-        self.strength
+        self.parameters.strength
     }
 
     /// The blend intensity: `strength / 100`.
     #[must_use]
     pub fn intensity(&self) -> f32 {
-        self.strength / GLOW_INTENSITY_SCALE
+        self.parameters.strength / GLOW_INTENSITY_SCALE
     }
 
     /// How the glow is combined with the original.
     #[must_use]
     pub const fn composite_original(&self) -> GlowComposite {
-        self.composite_original
+        self.parameters.composite_original
     }
 
     /// The blend operation.
     #[must_use]
     pub const fn operation(&self) -> GlowOperation {
-        self.operation
+        self.parameters.operation
     }
 
     /// The glow colour source.
     #[must_use]
     pub const fn colors(&self) -> GlowColors {
-        self.colors
+        self.parameters.colors
     }
 
     /// The authored colour loop count.
     #[must_use]
     pub const fn color_loops(&self) -> f32 {
-        self.color_loops
+        self.parameters.color_loops
     }
 
     /// The authored colour phase, in degrees.
     #[must_use]
     pub const fn color_phase(&self) -> f32 {
-        self.color_phase
+        self.parameters.color_phase
     }
 
     /// The authored A/B midpoint.
     #[must_use]
     pub const fn midpoint(&self) -> f32 {
-        self.midpoint
+        self.parameters.midpoint
     }
 
     /// Colour A.
     #[must_use]
     pub const fn color_a(&self) -> [f32; 3] {
-        self.color_a
+        self.parameters.color_a
     }
 
     /// Colour B.
     #[must_use]
     pub const fn color_b(&self) -> [f32; 3] {
-        self.color_b
+        self.parameters.color_b
     }
 
     /// The blurred axes.
     #[must_use]
     pub const fn dimensions(&self) -> GlowDimensions {
-        self.dimensions
+        self.parameters.dimensions
     }
 
     /// The luminance coefficients used by the mask and the A/B ramp.
@@ -813,7 +808,7 @@ impl GlowGrade {
     /// Whether the grade is a no-op and the graph builder may elide it.
     #[must_use]
     pub const fn is_identity(&self) -> bool {
-        self.radius == 0.0 || self.strength == 0.0
+        self.parameters.radius == 0.0 || self.parameters.strength == 0.0
     }
 
     /// The luminance of one straight-alpha pixel under the grade's working
@@ -829,10 +824,10 @@ impl GlowGrade {
     /// always defined.
     #[must_use]
     pub fn ab_ramp(&self, luminance: f32) -> f32 {
-        if luminance < self.midpoint {
-            0.5 * luminance / self.midpoint
+        if luminance < self.parameters.midpoint {
+            0.5 * luminance / self.parameters.midpoint
         } else {
-            0.5 + 0.5 * (luminance - self.midpoint) / (1.0 - self.midpoint)
+            0.5 + 0.5 * (luminance - self.parameters.midpoint) / (1.0 - self.parameters.midpoint)
         }
     }
 
@@ -845,29 +840,33 @@ impl GlowGrade {
         if pixel[3] <= 0.0 {
             return [0.0; 4];
         }
-        let signal = if self.based_on == GlowBasedOn::Alpha {
+        let signal = if self.parameters.based_on == GlowBasedOn::Alpha {
             pixel[3].clamp(0.0, 1.0)
         } else {
             self.luminance_of(pixel)
         };
         let threshold_weight = self.threshold_mask(signal);
-        let weight = match self.based_on {
+        let weight = match self.parameters.based_on {
             GlowBasedOn::Color | GlowBasedOn::Alpha => threshold_weight,
             GlowBasedOn::ColorAndAlpha => threshold_weight.max(pixel[3]),
         };
-        let colour = match self.based_on {
+        let colour = match self.parameters.based_on {
             GlowBasedOn::Alpha => [1.0, 1.0, 1.0],
             GlowBasedOn::Color | GlowBasedOn::ColorAndAlpha => [pixel[0], pixel[1], pixel[2]],
         };
-        let tint = match self.colors {
+        let tint = match self.parameters.colors {
             GlowColors::Original => colour,
-            GlowColors::AAndB => mix_rgb(self.color_a, self.color_b, self.ab_ramp(signal)),
+            GlowColors::AAndB => mix_rgb(
+                self.parameters.color_a,
+                self.parameters.color_b,
+                self.ab_ramp(signal),
+            ),
             GlowColors::Cycle => {
-                let phase = self.color_phase / GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES;
+                let phase = self.parameters.color_phase / GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES;
                 mix_rgb(
-                    self.color_a,
-                    self.color_b,
-                    fract(phase + signal * self.color_loops),
+                    self.parameters.color_a,
+                    self.parameters.color_b,
+                    fract(phase + signal * self.parameters.color_loops),
                 )
             }
         };
@@ -875,7 +874,7 @@ impl GlowGrade {
     }
 
     fn threshold_mask(&self, signal: f32) -> f32 {
-        let threshold = (self.threshold / GLOW_AUTHOR_MAX_THRESHOLD).clamp(0.0, 1.0);
+        let threshold = (self.parameters.threshold / GLOW_AUTHOR_MAX_THRESHOLD).clamp(0.0, 1.0);
         if threshold >= 1.0 {
             0.0
         } else {
@@ -886,7 +885,7 @@ impl GlowGrade {
     /// Composites one extracted-and-blurred glow pixel back onto the source.
     #[must_use]
     pub fn composite(&self, source: [f32; 4], glow: [f32; 4]) -> [f32; 4] {
-        if self.based_on == GlowBasedOn::Alpha {
+        if self.parameters.based_on == GlowBasedOn::Alpha {
             return self.composite_alpha_glow(source, glow);
         }
         if source[3] <= 0.0 {
@@ -899,14 +898,14 @@ impl GlowGrade {
             glow[2] * glow[3] * intensity,
         ];
         let source_rgb = [source[0], source[1], source[2]];
-        let blended = match self.composite_original {
+        let blended = match self.parameters.composite_original {
             GlowComposite::OnTop => crate::adjustment::blend_mode_rgb(
-                self.operation.blend_mode(),
+                self.parameters.operation.blend_mode(),
                 source_rgb,
                 contribution,
             ),
             GlowComposite::Behind => crate::adjustment::blend_mode_rgb(
-                self.operation.blend_mode(),
+                self.parameters.operation.blend_mode(),
                 contribution,
                 source_rgb,
             ),
@@ -921,7 +920,7 @@ impl GlowGrade {
         let intensity = self.intensity();
         // Summed-area blur can leave a small residual in flat regions.
         if edge <= 1.0e-6 || intensity == 0.0 {
-            return if self.composite_original == GlowComposite::None {
+            return if self.parameters.composite_original == GlowComposite::None {
                 [0.0; 4]
             } else {
                 source
@@ -930,19 +929,19 @@ impl GlowGrade {
         let glow_alpha = edge.min(1.0) * intensity.min(1.0);
         let gain = intensity.max(1.0);
         let glow_rgb = [glow[0] * gain, glow[1] * gain, glow[2] * gain];
-        if self.composite_original == GlowComposite::None || source_alpha == 0.0 {
+        if self.parameters.composite_original == GlowComposite::None || source_alpha == 0.0 {
             return [glow_rgb[0], glow_rgb[1], glow_rgb[2], glow_alpha];
         }
 
         let source_rgb = [source[0], source[1], source[2]];
-        let (base, base_alpha, front, front_alpha) = match self.composite_original {
+        let (base, base_alpha, front, front_alpha) = match self.parameters.composite_original {
             GlowComposite::OnTop | GlowComposite::None => {
                 (source_rgb, source_alpha, glow_rgb, glow_alpha)
             }
             GlowComposite::Behind => (glow_rgb, glow_alpha, source_rgb, source_alpha),
         };
         let overlap_rgb =
-            crate::adjustment::blend_mode_rgb(self.operation.blend_mode(), base, front);
+            crate::adjustment::blend_mode_rgb(self.parameters.operation.blend_mode(), base, front);
         let base_only = base_alpha * (1.0 - front_alpha);
         let front_only = front_alpha * (1.0 - base_alpha);
         let overlap = base_alpha * front_alpha;
@@ -963,24 +962,29 @@ impl GlowGrade {
     pub fn extract_gpu_controls(&self) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
         (
             [
-                self.threshold / GLOW_AUTHOR_MAX_THRESHOLD,
+                self.parameters.threshold / GLOW_AUTHOR_MAX_THRESHOLD,
                 self.luminance[0],
                 self.luminance[1],
                 self.luminance[2],
             ],
             [
-                self.based_on.as_index() as f32,
-                self.colors.as_index() as f32,
-                self.midpoint,
-                self.color_phase / GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES,
+                self.parameters.based_on.as_index() as f32,
+                self.parameters.colors.as_index() as f32,
+                self.parameters.midpoint,
+                self.parameters.color_phase / GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES,
             ],
             [
-                self.color_a[0],
-                self.color_a[1],
-                self.color_a[2],
-                self.color_loops,
+                self.parameters.color_a[0],
+                self.parameters.color_a[1],
+                self.parameters.color_a[2],
+                self.parameters.color_loops,
             ],
-            [self.color_b[0], self.color_b[1], self.color_b[2], 0.0],
+            [
+                self.parameters.color_b[0],
+                self.parameters.color_b[1],
+                self.parameters.color_b[2],
+                0.0,
+            ],
         )
     }
 
@@ -989,16 +993,21 @@ impl GlowGrade {
     /// The Alpha mode also passes the threshold to compare the center mask.
     #[must_use]
     pub fn composite_gpu_controls(&self) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
-        let extra = if self.based_on == GlowBasedOn::Alpha {
-            [1.0, self.threshold / GLOW_AUTHOR_MAX_THRESHOLD, 0.0, 0.0]
+        let extra = if self.parameters.based_on == GlowBasedOn::Alpha {
+            [
+                1.0,
+                self.parameters.threshold / GLOW_AUTHOR_MAX_THRESHOLD,
+                0.0,
+                0.0,
+            ]
         } else {
             [0.0; 4]
         };
         (
             [
                 self.intensity(),
-                self.operation.blend_mode_index() as f32,
-                self.composite_original.as_index() as f32,
+                self.parameters.operation.blend_mode_index() as f32,
+                self.parameters.composite_original.as_index() as f32,
                 0.0,
             ],
             extra,
@@ -1010,27 +1019,27 @@ impl GlowGrade {
     /// Hashes every authored scalar so a cache key cannot alias two grades.
     pub(crate) fn hash_state<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::hash::Hash as _;
-        self.based_on.as_index().hash(state);
-        if self.based_on == GlowBasedOn::Alpha {
+        self.parameters.based_on.as_index().hash(state);
+        if self.parameters.based_on == GlowBasedOn::Alpha {
             // The original internal Alpha grade emitted no coverage outside the source.
             "alpha_edges".hash(state);
         }
-        self.threshold.to_bits().hash(state);
-        self.radius.to_bits().hash(state);
-        self.strength.to_bits().hash(state);
-        self.composite_original.as_index().hash(state);
-        self.operation.as_menu().hash(state);
-        self.colors.as_index().hash(state);
-        self.color_loops.to_bits().hash(state);
-        self.color_phase.to_bits().hash(state);
-        self.midpoint.to_bits().hash(state);
-        for value in self.color_a {
+        self.parameters.threshold.to_bits().hash(state);
+        self.parameters.radius.to_bits().hash(state);
+        self.parameters.strength.to_bits().hash(state);
+        self.parameters.composite_original.as_index().hash(state);
+        self.parameters.operation.as_menu().hash(state);
+        self.parameters.colors.as_index().hash(state);
+        self.parameters.color_loops.to_bits().hash(state);
+        self.parameters.color_phase.to_bits().hash(state);
+        self.parameters.midpoint.to_bits().hash(state);
+        for value in self.parameters.color_a {
             value.to_bits().hash(state);
         }
-        for value in self.color_b {
+        for value in self.parameters.color_b {
             value.to_bits().hash(state);
         }
-        self.dimensions.as_index().hash(state);
+        self.parameters.dimensions.as_index().hash(state);
         for value in self.luminance {
             value.to_bits().hash(state);
         }
@@ -1095,9 +1104,9 @@ pub(crate) fn apply_glow_f32_controlled<E>(
         &mut glow,
         width,
         height,
-        grade.radius,
+        grade.parameters.radius,
         GLOW_BLUR_ITERATIONS,
-        grade.dimensions.blur_direction(),
+        grade.parameters.dimensions.blur_direction(),
         true,
     ) {
         return Ok(false);
@@ -1123,11 +1132,12 @@ const CHECKPOINT_STRIDE: usize = 4096;
 mod tests {
     use super::{
         glow_frame_f32, GlowBasedOn, GlowColors, GlowComposite, GlowDimensions, GlowError,
-        GlowGrade, GlowOperation, GLOW_AUTHOR_MAX_COLOR_LOOPS, GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES,
-        GLOW_AUTHOR_MAX_MIDPOINT, GLOW_AUTHOR_MAX_RADIUS_PIXELS, GLOW_AUTHOR_MAX_STRENGTH,
-        GLOW_AUTHOR_MAX_THRESHOLD, GLOW_AUTHOR_MIN_COLOR_LOOPS, GLOW_AUTHOR_MIN_MIDPOINT,
-        GLOW_DEFAULT_COLOR_LOOPS, GLOW_DEFAULT_COLOR_PHASE, GLOW_DEFAULT_MIDPOINT,
-        GLOW_DEFAULT_RADIUS_PIXELS, GLOW_DEFAULT_STRENGTH, GLOW_DEFAULT_THRESHOLD,
+        GlowGrade, GlowOperation, GlowParameters, GLOW_AUTHOR_MAX_COLOR_LOOPS,
+        GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES, GLOW_AUTHOR_MAX_MIDPOINT,
+        GLOW_AUTHOR_MAX_RADIUS_PIXELS, GLOW_AUTHOR_MAX_STRENGTH, GLOW_AUTHOR_MAX_THRESHOLD,
+        GLOW_AUTHOR_MIN_COLOR_LOOPS, GLOW_AUTHOR_MIN_MIDPOINT, GLOW_DEFAULT_COLOR_LOOPS,
+        GLOW_DEFAULT_COLOR_PHASE, GLOW_DEFAULT_MIDPOINT, GLOW_DEFAULT_RADIUS_PIXELS,
+        GLOW_DEFAULT_STRENGTH, GLOW_DEFAULT_THRESHOLD,
     };
 
     const WORKING: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -1152,58 +1162,47 @@ mod tests {
     }
 
     fn default_grade() -> GlowGrade {
-        GlowGrade::new(
-            GlowBasedOn::Color,
-            GLOW_DEFAULT_THRESHOLD,
-            GLOW_DEFAULT_RADIUS_PIXELS,
-            GLOW_DEFAULT_STRENGTH,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            GLOW_DEFAULT_COLOR_LOOPS,
-            GLOW_DEFAULT_COLOR_PHASE,
-            GLOW_DEFAULT_MIDPOINT,
-            [1.0, 1.0, 1.0],
-            [0.0, 0.0, 0.0],
-            GlowDimensions::Both,
-            WORKING,
-        )
-        .expect("the documented defaults form a valid grade")
+        GlowGrade::new(GlowParameters::default(), WORKING)
+            .expect("the documented defaults form a valid grade")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn custom_grade(
-        based_on: GlowBasedOn,
-        threshold: f32,
-        radius: f32,
-        strength: f32,
-        composite_original: GlowComposite,
-        operation: GlowOperation,
-        colors: GlowColors,
-        color_loops: f32,
-        color_phase: f32,
-        midpoint: f32,
-        color_a: [f32; 3],
-        color_b: [f32; 3],
-        dimensions: GlowDimensions,
-    ) -> GlowGrade {
-        GlowGrade::new(
-            based_on,
-            threshold,
-            radius,
-            strength,
-            composite_original,
-            operation,
-            colors,
-            color_loops,
-            color_phase,
-            midpoint,
-            color_a,
-            color_b,
-            dimensions,
-            WORKING,
-        )
-        .expect("a valid grade")
+    fn custom_grade(parameters: GlowParameters) -> GlowGrade {
+        GlowGrade::new(parameters, WORKING).expect("a valid grade")
+    }
+
+    #[test]
+    fn working_space_and_explicit_luminance_share_one_validation_boundary() {
+        use mondrian_core::WorkingColorSpace;
+        let parameters = GlowParameters {
+            strength: 0.75,
+            color_a: [1.0, 1.5, -0.25],
+            ..GlowParameters::default()
+        };
+        for space in [
+            WorkingColorSpace::LinearRec709,
+            WorkingColorSpace::LinearRec2020,
+            WorkingColorSpace::LinearP3D65,
+            WorkingColorSpace::AcesCg,
+        ] {
+            let grade = GlowGrade::for_space(parameters, space).unwrap();
+            assert_eq!(grade.parameters(), parameters);
+            assert_eq!(
+                GlowGrade::new(parameters, space.luminance_coefficients()).unwrap(),
+                grade
+            );
+        }
+        for weights in [
+            [-0.5, 1.0, 0.25],
+            [f32::MAX; 3],
+            [f32::NAN, 0.0, 1.0],
+            [0.0; 3],
+        ] {
+            assert_eq!(
+                GlowGrade::new(parameters, weights),
+                Err(GlowError::Luminance)
+            );
+        }
+        assert!(GlowGrade::new(parameters, [0.0, 1.0, 0.0]).is_ok());
     }
 
     #[test]
@@ -1229,57 +1228,45 @@ mod tests {
 
     #[test]
     fn identity_is_a_zero_radius_or_a_zero_strength() {
-        assert!(custom_grade(
-            GlowBasedOn::Color,
-            153.0,
-            0.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        )
+        assert!(custom_grade(GlowParameters {
+            threshold: 153.0,
+            radius: 0.0,
+            strength: 1.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        })
         .is_identity());
-        assert!(custom_grade(
-            GlowBasedOn::Color,
-            153.0,
-            10.0,
-            0.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        )
+        assert!(custom_grade(GlowParameters {
+            threshold: 153.0,
+            radius: 10.0,
+            strength: 0.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        })
         .is_identity());
     }
 
     #[test]
     fn identity_grade_leaves_the_frame_bit_identical() {
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            153.0,
-            0.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 153.0,
+            radius: 0.0,
+            strength: 1.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         let before = frame(9, 5, |column, row| {
             [column as f32 * 0.05, row as f32 * 0.1, 0.3, 1.0]
         });
@@ -1298,21 +1285,17 @@ mod tests {
         // A black pixel is below the threshold and contributes no mask.
         assert_eq!(grade.extract([0.0, 0.0, 0.0, 1.0]), [0.0, 0.0, 0.0, 0.0]);
         // A threshold of 255 saturates the mask off for every pixel.
-        let saturated = custom_grade(
-            GlowBasedOn::Color,
-            GLOW_AUTHOR_MAX_THRESHOLD,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let saturated = custom_grade(GlowParameters {
+            threshold: GLOW_AUTHOR_MAX_THRESHOLD,
+            radius: 1.0,
+            strength: 1.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         assert_eq!(
             saturated.extract([1.0, 1.0, 1.0, 1.0]),
             [1.0, 1.0, 1.0, 0.0]
@@ -1321,42 +1304,35 @@ mod tests {
 
     #[test]
     fn a_zero_threshold_exposes_the_whole_luminance() {
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 1.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         let extracted = grade.extract([0.25, 0.25, 0.25, 1.0]);
         assert!((extracted[3] - 0.25).abs() <= 1.0e-6);
     }
 
     #[test]
     fn the_alpha_mask_uses_coverage_and_a_white_glow() {
-        let grade = custom_grade(
-            GlowBasedOn::Alpha,
-            153.0,
-            1.0,
-            100.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            based_on: GlowBasedOn::Alpha,
+            threshold: 153.0,
+            radius: 1.0,
+            strength: 100.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         assert_eq!(grade.extract([0.3, 0.4, 0.5, 0.25]), [1.0, 1.0, 1.0, 0.0]);
         let edge = grade.extract([0.3, 0.4, 0.5, 0.8]);
         assert_eq!(&edge[..3], &[1.0; 3]);
@@ -1366,11 +1342,13 @@ mod tests {
 
     #[test]
     fn alpha_glow_spreads_into_transparency_and_leaves_flat_interiors_unchanged() {
-        let mut grade = default_grade();
-        grade.based_on = GlowBasedOn::Alpha;
-        grade.radius = 2.0;
-        grade.strength = 100.0;
-        grade.dimensions = GlowDimensions::Horizontal;
+        let parameters = GlowParameters {
+            based_on: GlowBasedOn::Alpha,
+            radius: 2.0,
+            strength: 100.0,
+            dimensions: GlowDimensions::Horizontal,
+            ..GlowParameters::default()
+        };
         let opaque = [0.1, 0.2, 0.3, 1.0];
         let transparent = [0.9, 0.0, 0.0, 0.0];
         let before = frame(21, 1, |x, _| {
@@ -1385,7 +1363,8 @@ mod tests {
             GlowComposite::Behind,
             GlowComposite::None,
         ] {
-            grade.composite_original = composite;
+            let grade =
+                custom_grade(GlowParameters { composite_original: composite, ..parameters });
             let mut after = before.clone();
             assert!(glow_frame_f32(&mut after, 21, 1, &grade));
             assert!(after[4][3] > 0.0, "{composite:?}: {:?}", after[4]);
@@ -1402,44 +1381,50 @@ mod tests {
 
     #[test]
     fn alpha_glow_composites_the_edge_once_in_straight_alpha() {
-        let mut grade = default_grade();
-        grade.based_on = GlowBasedOn::Alpha;
-        grade.strength = 50.0;
-        grade.threshold = 0.0;
-        grade.operation = GlowOperation::Normal;
+        let parameters = GlowParameters {
+            based_on: GlowBasedOn::Alpha,
+            strength: 50.0,
+            threshold: 0.0,
+            operation: GlowOperation::Normal,
+            ..GlowParameters::default()
+        };
+        let grade = custom_grade(parameters);
         let source = [0.0, 0.0, 0.0, 0.5];
         let blurred = [1.0, 1.0, 1.0, 0.25];
         assert_eq!(
             grade.composite(source, blurred),
             [2.0 / 9.0, 2.0 / 9.0, 2.0 / 9.0, 0.5625]
         );
-        grade.composite_original = GlowComposite::Behind;
+        let grade = custom_grade(GlowParameters {
+            composite_original: GlowComposite::Behind,
+            ..parameters
+        });
         assert_eq!(
             grade.composite(source, blurred),
             [1.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 0.5625]
         );
-        grade.composite_original = GlowComposite::None;
-        grade.strength = 200.0;
+        let grade = custom_grade(GlowParameters {
+            composite_original: GlowComposite::None,
+            strength: 200.0,
+            ..parameters
+        });
         assert_eq!(grade.composite(source, blurred), [2.0, 2.0, 2.0, 0.25]);
     }
 
     #[test]
     fn colour_and_alpha_keeps_the_stronger_mask_and_the_source_colour() {
-        let grade = custom_grade(
-            GlowBasedOn::ColorAndAlpha,
-            128.0,
-            1.0,
-            100.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            based_on: GlowBasedOn::ColorAndAlpha,
+            threshold: 128.0,
+            radius: 1.0,
+            strength: 100.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         // Luminance 0.1 is below the 0.502 threshold, coverage is 1.0.
         let extracted = grade.extract([0.1, 0.1, 0.1, 1.0]);
         assert_eq!(extracted[0], 0.1);
@@ -1448,21 +1433,18 @@ mod tests {
 
     #[test]
     fn the_a_and_b_ramp_follows_the_midpoint() {
-        let midpoint = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::AAndB,
-            1.0,
-            0.0,
-            0.5,
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            GlowDimensions::Both,
-        );
+        let midpoint = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 1.0,
+            colors: GlowColors::AAndB,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0, 0.0, 0.0],
+            color_b: [0.0, 0.0, 1.0],
+            ..GlowParameters::default()
+        });
         assert_eq!(midpoint.extract([0.0, 0.0, 0.0, 1.0]), [1.0, 0.0, 0.0, 0.0]);
         let half = midpoint.extract([0.5, 0.5, 0.5, 1.0]);
         assert!((half[0] - 0.5).abs() <= 1.0e-6);
@@ -1475,40 +1457,34 @@ mod tests {
 
     #[test]
     fn the_cycle_tint_wraps_the_phase() {
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Cycle,
-            1.0,
-            0.0,
-            0.5,
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 1.0,
+            colors: GlowColors::Cycle,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0, 0.0, 0.0],
+            color_b: [0.0, 0.0, 1.0],
+            ..GlowParameters::default()
+        });
         let quarter = grade.extract([0.25, 0.25, 0.25, 1.0]);
         assert!((quarter[0] - 0.75).abs() <= 1.0e-6);
         assert!((quarter[2] - 0.25).abs() <= 1.0e-6);
         // A half turn moves the ramp back to colour A.
-        let wrapped = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Cycle,
-            1.0,
-            GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES / 2.0,
-            0.5,
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            GlowDimensions::Both,
-        );
+        let wrapped = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 1.0,
+            colors: GlowColors::Cycle,
+            color_loops: 1.0,
+            color_phase: GLOW_AUTHOR_MAX_COLOR_PHASE_DEGREES / 2.0,
+            midpoint: 0.5,
+            color_a: [1.0, 0.0, 0.0],
+            color_b: [0.0, 0.0, 1.0],
+            ..GlowParameters::default()
+        });
         let turned = wrapped.extract([0.5, 0.5, 0.5, 1.0]);
         assert!((turned[0] - 1.0).abs() <= 1.0e-6);
         assert!(turned[2].abs() <= 1.0e-6);
@@ -1516,21 +1492,18 @@ mod tests {
 
     #[test]
     fn the_composite_blends_on_top_regardless_of_alpha() {
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            100.0,
-            GlowComposite::OnTop,
-            GlowOperation::Subtract,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 100.0,
+            operation: GlowOperation::Subtract,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         let composited = grade.composite([0.5, 0.5, 0.5, 0.25], [0.5, 0.5, 0.5, 0.6]);
         assert!((composited[0] - 0.2).abs() <= 1.0e-6);
         assert_eq!(composited[3], 0.25);
@@ -1538,21 +1511,19 @@ mod tests {
 
     #[test]
     fn the_composite_behind_swaps_the_blend_operands() {
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            100.0,
-            GlowComposite::Behind,
-            GlowOperation::Subtract,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 100.0,
+            composite_original: GlowComposite::Behind,
+            operation: GlowOperation::Subtract,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         let composited = grade.composite([0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 0.6]);
         assert_eq!(composited[0], 0.0);
         assert_eq!(composited[3], 1.0);
@@ -1560,21 +1531,18 @@ mod tests {
 
     #[test]
     fn the_composite_none_writes_the_contribution_alone() {
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.0,
-            1.0,
-            50.0,
-            GlowComposite::None,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.0,
+            radius: 1.0,
+            strength: 50.0,
+            composite_original: GlowComposite::None,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         let composited = grade.composite([0.2, 0.3, 0.4, 1.0], [0.5, 0.5, 0.5, 1.0]);
         assert!((composited[0] - 0.25).abs() <= 1.0e-6);
         assert!((composited[1] - 0.25).abs() <= 1.0e-6);
@@ -1584,21 +1552,18 @@ mod tests {
 
     #[test]
     fn transparent_source_pixels_stay_bit_identical() {
-        let grade = custom_grade(
-            GlowBasedOn::ColorAndAlpha,
-            0.0,
-            2.0,
-            255.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            based_on: GlowBasedOn::ColorAndAlpha,
+            threshold: 0.0,
+            radius: 2.0,
+            strength: 255.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         let hidden = [7.5, -3.0, 0.25, 0.0];
         let composited = grade.composite(hidden, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(composited.map(f32::to_bits), hidden.map(f32::to_bits));
@@ -1617,21 +1582,17 @@ mod tests {
                 [0.0, 0.0, 0.0, 1.0]
             }
         });
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.5,
-            2.0,
-            100.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.5,
+            radius: 2.0,
+            strength: 100.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            ..GlowParameters::default()
+        });
         assert!(glow_frame_f32(&mut pixels, width, 1, &grade));
         // The source pixel keeps its full white, and the neighbours pick up a
         // fraction of the blurred mask through the Screen blend.
@@ -1655,21 +1616,18 @@ mod tests {
                 [0.0, 0.0, 0.0, 1.0]
             }
         });
-        let grade = custom_grade(
-            GlowBasedOn::Color,
-            0.5,
-            1.0,
-            100.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Vertical,
-        );
+        let grade = custom_grade(GlowParameters {
+            threshold: 0.5,
+            radius: 1.0,
+            strength: 100.0,
+            color_loops: 1.0,
+            color_phase: 0.0,
+            midpoint: 0.5,
+            color_a: [1.0; 3],
+            color_b: [0.0; 3],
+            dimensions: GlowDimensions::Vertical,
+            ..GlowParameters::default()
+        });
         assert!(glow_frame_f32(&mut pixels, width, 3, &grade));
         // The same-row neighbour keeps zero coverage contribution ...
         assert_eq!(pixels[3][0], 0.0);
@@ -1693,19 +1651,17 @@ mod tests {
     fn out_of_range_thresholds_are_rejected() {
         for threshold in [-1.0, 255.5, f32::NAN, f32::INFINITY] {
             let error = GlowGrade::new(
-                GlowBasedOn::Color,
-                threshold,
-                1.0,
-                1.0,
-                GlowComposite::OnTop,
-                GlowOperation::Screen,
-                GlowColors::Original,
-                1.0,
-                0.0,
-                0.5,
-                [1.0; 3],
-                [0.0; 3],
-                GlowDimensions::Both,
+                GlowParameters {
+                    threshold,
+                    radius: 1.0,
+                    strength: 1.0,
+                    color_loops: 1.0,
+                    color_phase: 0.0,
+                    midpoint: 0.5,
+                    color_a: [1.0; 3],
+                    color_b: [0.0; 3],
+                    ..GlowParameters::default()
+                },
                 WORKING,
             )
             .expect_err("an out-of-range threshold must be rejected");
@@ -1720,37 +1676,33 @@ mod tests {
     #[test]
     fn out_of_range_radius_and_strength_are_rejected() {
         let radius = GlowGrade::new(
-            GlowBasedOn::Color,
-            153.0,
-            GLOW_AUTHOR_MAX_RADIUS_PIXELS + 1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
+            GlowParameters {
+                threshold: 153.0,
+                radius: GLOW_AUTHOR_MAX_RADIUS_PIXELS + 1.0,
+                strength: 1.0,
+                color_loops: 1.0,
+                color_phase: 0.0,
+                midpoint: 0.5,
+                color_a: [1.0; 3],
+                color_b: [0.0; 3],
+                ..GlowParameters::default()
+            },
             WORKING,
         )
         .expect_err("an oversized radius must be rejected");
         assert_eq!(radius, GlowError::Radius);
         let strength = GlowGrade::new(
-            GlowBasedOn::Color,
-            153.0,
-            1.0,
-            GLOW_AUTHOR_MAX_STRENGTH + 0.5,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
+            GlowParameters {
+                threshold: 153.0,
+                radius: 1.0,
+                strength: GLOW_AUTHOR_MAX_STRENGTH + 0.5,
+                color_loops: 1.0,
+                color_phase: 0.0,
+                midpoint: 0.5,
+                color_a: [1.0; 3],
+                color_b: [0.0; 3],
+                ..GlowParameters::default()
+            },
             WORKING,
         )
         .expect_err("an oversized strength must be rejected");
@@ -1764,19 +1716,18 @@ mod tests {
             GLOW_AUTHOR_MAX_COLOR_LOOPS + 0.5,
         ] {
             let error = GlowGrade::new(
-                GlowBasedOn::Color,
-                153.0,
-                1.0,
-                1.0,
-                GlowComposite::OnTop,
-                GlowOperation::Screen,
-                GlowColors::Cycle,
-                loops,
-                0.0,
-                0.5,
-                [1.0; 3],
-                [0.0; 3],
-                GlowDimensions::Both,
+                GlowParameters {
+                    threshold: 153.0,
+                    radius: 1.0,
+                    strength: 1.0,
+                    colors: GlowColors::Cycle,
+                    color_loops: loops,
+                    color_phase: 0.0,
+                    midpoint: 0.5,
+                    color_a: [1.0; 3],
+                    color_b: [0.0; 3],
+                    ..GlowParameters::default()
+                },
                 WORKING,
             )
             .expect_err("an out-of-range loop count must be rejected");
@@ -1787,19 +1738,18 @@ mod tests {
             GLOW_AUTHOR_MAX_MIDPOINT + 0.001,
         ] {
             let error = GlowGrade::new(
-                GlowBasedOn::Color,
-                153.0,
-                1.0,
-                1.0,
-                GlowComposite::OnTop,
-                GlowOperation::Screen,
-                GlowColors::AAndB,
-                1.0,
-                0.0,
-                midpoint,
-                [1.0; 3],
-                [0.0; 3],
-                GlowDimensions::Both,
+                GlowParameters {
+                    threshold: 153.0,
+                    radius: 1.0,
+                    strength: 1.0,
+                    colors: GlowColors::AAndB,
+                    color_loops: 1.0,
+                    color_phase: 0.0,
+                    midpoint,
+                    color_a: [1.0; 3],
+                    color_b: [0.0; 3],
+                    ..GlowParameters::default()
+                },
                 WORKING,
             )
             .expect_err("an out-of-range midpoint must be rejected");
@@ -1810,37 +1760,34 @@ mod tests {
     #[test]
     fn non_finite_colours_and_coefficients_are_rejected() {
         let colour = GlowGrade::new(
-            GlowBasedOn::Color,
-            153.0,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::AAndB,
-            1.0,
-            0.0,
-            0.5,
-            [f32::NAN, 1.0, 1.0],
-            [0.0; 3],
-            GlowDimensions::Both,
+            GlowParameters {
+                threshold: 153.0,
+                radius: 1.0,
+                strength: 1.0,
+                colors: GlowColors::AAndB,
+                color_loops: 1.0,
+                color_phase: 0.0,
+                midpoint: 0.5,
+                color_a: [f32::NAN, 1.0, 1.0],
+                color_b: [0.0; 3],
+                ..GlowParameters::default()
+            },
             WORKING,
         )
         .expect_err("a non-finite colour must be rejected");
         assert_eq!(colour, GlowError::ColorA);
         let coefficients = GlowGrade::new(
-            GlowBasedOn::Color,
-            153.0,
-            1.0,
-            1.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0; 3],
-            [0.0; 3],
-            GlowDimensions::Both,
+            GlowParameters {
+                threshold: 153.0,
+                radius: 1.0,
+                strength: 1.0,
+                color_loops: 1.0,
+                color_phase: 0.0,
+                midpoint: 0.5,
+                color_a: [1.0; 3],
+                color_b: [0.0; 3],
+                ..GlowParameters::default()
+            },
             [0.0, 0.0, 0.0],
         )
         .expect_err("all-zero coefficients must be rejected");
@@ -1934,21 +1881,21 @@ mod tests {
 
     #[test]
     fn the_gpu_controls_pack_the_documented_composite_cells() {
-        let grade = custom_grade(
-            GlowBasedOn::ColorAndAlpha,
-            90.0,
-            12.0,
-            120.0,
-            GlowComposite::Behind,
-            GlowOperation::Color,
-            GlowColors::AAndB,
-            3.0,
-            120.0,
-            0.25,
-            [0.5, 0.25, 0.0],
-            [0.0, 0.25, 0.5],
-            GlowDimensions::Horizontal,
-        );
+        let grade = custom_grade(GlowParameters {
+            based_on: GlowBasedOn::ColorAndAlpha,
+            threshold: 90.0,
+            radius: 12.0,
+            strength: 120.0,
+            composite_original: GlowComposite::Behind,
+            operation: GlowOperation::Color,
+            colors: GlowColors::AAndB,
+            color_loops: 3.0,
+            color_phase: 120.0,
+            midpoint: 0.25,
+            color_a: [0.5, 0.25, 0.0],
+            color_b: [0.0, 0.25, 0.5],
+            dimensions: GlowDimensions::Horizontal,
+        });
         let (params, extra, aces, extra1) = grade.extract_gpu_controls();
         assert_eq!(params, [90.0 / 255.0, WORKING[0], WORKING[1], WORKING[2]]);
         assert_eq!(extra, [2.0, 1.0, 0.25, 120.0 / 360.0]);

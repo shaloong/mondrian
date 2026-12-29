@@ -298,26 +298,30 @@ fn report_kernel_throughput() {
 
     // `edge_highlight > 0` forces one sample per pixel, so this row measures
     // the documented p=2 / 300-iteration / one-sample reference workload.
-    let fractal = FractalGrade::new(
-        1,
-        1,
-        [-0.703, 0.0],
-        0.0,
-        300.0,
-        [0.0, 0.0],
-        0.0,
-        300.0,
-        [0.0, 0.0],
-        0.0,
-        0.0,
-        1,
-        0.0,
-        29.0,
-        0.0,
-        0.5,
-        1,
-        4.0,
-    )
+    let fractal = FractalGrade::new(crate::FractalParameters {
+        set_choice: crate::FractalSetChoice::Mandelbrot,
+        equation: crate::FractalEquation::Power2,
+        mandelbrot: crate::FractalView {
+            center: [-0.703, 0.0],
+            magnification: 0.0,
+            escape_limit: 300.0,
+        },
+        julia: crate::FractalView {
+            center: [0.0, 0.0],
+            magnification: 0.0,
+            escape_limit: 300.0,
+        },
+        post_inversion_offset: [0.0, 0.0],
+        overlay: 0.0,
+        transparency: 0.0,
+        palette: crate::FractalPalette::LightnessGradient,
+        hue: 0.0,
+        cycle_steps: 29.0,
+        cycle_offset: 0.0,
+        edge_highlight: 0.5,
+        oversample_method: crate::FractalOversampleMethod::EdgeDetect,
+        oversample_factor: 4.0,
+    })
     .expect("valid fractal");
     time("point: fractal p=2 300 iter 1 sample", || {
         buffer.copy_from_slice(&source);

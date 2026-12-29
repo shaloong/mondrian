@@ -960,62 +960,65 @@ pub(super) static MATTE_REFINE: Builtin = Builtin {
             let numeric = |parameter_id: &ParameterId, fallback: f32| {
                 effect.evaluate_f32_parameter(parameter_id, context.time, fallback)
             };
-            let grade = crate::MatteRefineGrade::new(
-                numeric(&edge_detail_id, crate::MATTE_REFINE_DEFAULT_EDGE_DETAIL),
-                numeric(
+            let grade = crate::MatteRefineGrade::new(crate::MatteRefineParameters {
+                edge_detail: numeric(&edge_detail_id, crate::MATTE_REFINE_DEFAULT_EDGE_DETAIL),
+                other_edge_radius: numeric(
                     &other_edge_radius_id,
                     crate::MATTE_REFINE_DEFAULT_OTHER_EDGE_RADIUS_PIXELS,
                 ),
-                numeric(
+                view_edge_region: numeric(
                     &view_edge_region_id,
                     crate::MATTE_REFINE_DEFAULT_VIEW_EDGE_REGION,
                 ),
-                numeric(&smooth_id, crate::MATTE_REFINE_DEFAULT_SMOOTH_PIXELS),
-                numeric(&feather_id, crate::MATTE_REFINE_DEFAULT_FEATHER_PIXELS),
-                numeric(&contrast_id, crate::MATTE_REFINE_DEFAULT_CONTRAST),
-                numeric(
+                smooth: numeric(&smooth_id, crate::MATTE_REFINE_DEFAULT_SMOOTH_PIXELS),
+                feather: numeric(&feather_id, crate::MATTE_REFINE_DEFAULT_FEATHER_PIXELS),
+                contrast: numeric(&contrast_id, crate::MATTE_REFINE_DEFAULT_CONTRAST),
+                shift_edge: numeric(
                     &shift_edge_id,
                     crate::MATTE_REFINE_DEFAULT_SHIFT_EDGE_PIXELS,
                 ),
-                flag(
+                better_quality: flag(
                     &better_quality_id,
                     "better quality",
                     crate::MATTE_REFINE_DEFAULT_BETTER_QUALITY,
                 )?,
-                flag(
+                clean_edge_color: flag(
                     &clean_edge_color_id,
                     "clean edge colour",
                     crate::MATTE_REFINE_DEFAULT_CLEAN_EDGE_COLOR,
                 )?,
-                numeric(&clean_amount_id, crate::MATTE_REFINE_DEFAULT_CLEAN_AMOUNT),
-                flag(
+                clean_amount: numeric(&clean_amount_id, crate::MATTE_REFINE_DEFAULT_CLEAN_AMOUNT),
+                extend_smooth: flag(
                     &extend_smooth_id,
                     "extend smooth",
                     crate::MATTE_REFINE_DEFAULT_EXTEND_SMOOTH,
                 )?,
-                numeric(
+                expand_radius: numeric(
                     &expand_radius_id,
                     crate::MATTE_REFINE_DEFAULT_EXPAND_RADIUS_PIXELS,
                 ),
-                numeric(&view_map_id, crate::MATTE_REFINE_DEFAULT_VIEW_MAP),
-                numeric(
+                view_map: numeric(&view_map_id, crate::MATTE_REFINE_DEFAULT_VIEW_MAP),
+                tremor_reduction: numeric(
                     &tremor_reduction_id,
                     crate::MATTE_REFINE_DEFAULT_TREMOR_REDUCTION,
                 ),
-                numeric(&tremor_amount_id, crate::MATTE_REFINE_DEFAULT_TREMOR_AMOUNT),
-                numeric(
+                tremor_amount: numeric(
+                    &tremor_amount_id,
+                    crate::MATTE_REFINE_DEFAULT_TREMOR_AMOUNT,
+                ),
+                more_motion_blur: numeric(
                     &more_motion_blur_id,
                     crate::MATTE_REFINE_DEFAULT_MORE_MOTION_BLUR,
                 ),
-                numeric(
+                per_frame_samples: numeric(
                     &per_frame_samples_id,
                     crate::MATTE_REFINE_DEFAULT_PER_FRAME_SAMPLES,
                 ),
-                numeric(
+                shutter_angle_degrees: numeric(
                     &shutter_angle_degrees_id,
                     crate::MATTE_REFINE_DEFAULT_SHUTTER_ANGLE_DEGREES,
                 ),
-            )
+            })
             .map_err(|error| invalid(error.to_string()))?;
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::MatteRefine { grade });

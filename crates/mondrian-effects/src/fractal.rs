@@ -178,6 +178,11 @@ impl fmt::Display for FractalError {
 
 impl std::error::Error for FractalError {}
 
+fn menu_entry<T: Copy>(choices: &[T], index: u32) -> Option<T> {
+    let position = usize::try_from(index).ok()?.checked_sub(1)?;
+    choices.get(position).copied()
+}
+
 /// The six set combinations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FractalSetChoice {
@@ -270,10 +275,7 @@ impl FractalSetChoice {
     ///
     /// Returns [`FractalError::InvalidSetChoice`] for any other position.
     pub fn from_index(index: u32) -> Result<Self, FractalError> {
-        Self::ALL
-            .get(usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX))
-            .copied()
-            .ok_or(FractalError::InvalidSetChoice(index))
+        menu_entry(&Self::ALL, index).ok_or(FractalError::InvalidSetChoice(index))
     }
 
     /// Whether this mode routes the viewport coordinate through inversion.
@@ -397,10 +399,7 @@ impl FractalEquation {
     ///
     /// Returns [`FractalError::InvalidEquation`] for any other position.
     pub fn from_index(index: u32) -> Result<Self, FractalError> {
-        Self::ALL
-            .get(usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX))
-            .copied()
-            .ok_or(FractalError::InvalidEquation(index))
+        menu_entry(&Self::ALL, index).ok_or(FractalError::InvalidEquation(index))
     }
 }
 
@@ -509,10 +508,7 @@ impl FractalPalette {
     ///
     /// Returns [`FractalError::InvalidPalette`] for any other position.
     pub fn from_index(index: u32) -> Result<Self, FractalError> {
-        Self::ALL
-            .get(usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX))
-            .copied()
-            .ok_or(FractalError::InvalidPalette(index))
+        menu_entry(&Self::ALL, index).ok_or(FractalError::InvalidPalette(index))
     }
 }
 
@@ -579,10 +575,7 @@ impl FractalOversampleMethod {
     ///
     /// Returns [`FractalError::InvalidOversampleMethod`] for any other position.
     pub fn from_index(index: u32) -> Result<Self, FractalError> {
-        Self::ALL
-            .get(usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX))
-            .copied()
-            .ok_or(FractalError::InvalidOversampleMethod(index))
+        menu_entry(&Self::ALL, index).ok_or(FractalError::InvalidOversampleMethod(index))
     }
 }
 
@@ -631,6 +624,79 @@ impl FractalBudget {
 /// `extra2`. The unused `extra3` cell is omitted, as required by design §4.
 pub type FractalControls = ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 2]);
 
+/// An authored viewport. For Julia, the center can also serve as the equation constant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FractalView {
+    /// Coordinates in the complex plane.
+    pub center: [f32; 2],
+    /// Base-two zoom exponent, from -29 to 100.
+    pub magnification: f32,
+    /// Requested escape iteration count before execution budgeting.
+    pub escape_limit: f32,
+}
+
+/// Fractal settings before inactive fields are normalized or sampling is budgeted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FractalParameters {
+    /// The selected set mode.
+    pub set_choice: FractalSetChoice,
+    /// The selected iteration equation.
+    pub equation: FractalEquation,
+    /// Mandelbrot viewport.
+    pub mandelbrot: FractalView,
+    /// Julia viewport and constant.
+    pub julia: FractalView,
+    /// Translation after inversion.
+    pub post_inversion_offset: [f32; 2],
+    /// Overlay amount.
+    pub overlay: f32,
+    /// Transparency switch.
+    pub transparency: f32,
+    /// The selected palette.
+    pub palette: FractalPalette,
+    /// Palette hue in degrees.
+    pub hue: f32,
+    /// Number of palette bands.
+    pub cycle_steps: f32,
+    /// Palette phase offset in degrees.
+    pub cycle_offset: f32,
+    /// Edge-highlight amount.
+    pub edge_highlight: f32,
+    /// The selected oversampling method.
+    pub oversample_method: FractalOversampleMethod,
+    /// Authored oversampling factor.
+    pub oversample_factor: f32,
+}
+
+impl Default for FractalParameters {
+    fn default() -> Self {
+        Self {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [FRACTAL_DEFAULT_MANDELBROT_X, FRACTAL_DEFAULT_MANDELBROT_Y],
+                magnification: FRACTAL_DEFAULT_MANDELBROT_MAGNIFICATION,
+                escape_limit: FRACTAL_DEFAULT_ESCAPE_LIMIT,
+            },
+            julia: FractalView {
+                center: [FRACTAL_DEFAULT_JULIA_X, FRACTAL_DEFAULT_JULIA_Y],
+                magnification: FRACTAL_DEFAULT_JULIA_MAGNIFICATION,
+                escape_limit: FRACTAL_DEFAULT_ESCAPE_LIMIT,
+            },
+            post_inversion_offset: FRACTAL_DEFAULT_POST_INVERSION_OFFSET,
+            overlay: FRACTAL_DEFAULT_OVERLAY,
+            transparency: FRACTAL_DEFAULT_TRANSPARENCY,
+            palette: FractalPalette::LightnessGradient,
+            hue: FRACTAL_DEFAULT_HUE,
+            cycle_steps: FRACTAL_DEFAULT_CYCLE_STEPS,
+            cycle_offset: FRACTAL_DEFAULT_CYCLE_OFFSET,
+            edge_highlight: FRACTAL_DEFAULT_EDGE_HIGHLIGHT,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: FRACTAL_DEFAULT_OVERSAMPLE_FACTOR,
+        }
+    }
+}
+
 /// Validated, normalised fractal state shared by the CPU and GPU kernels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FractalGrade {
@@ -663,29 +729,34 @@ impl FractalGrade {
     ///
     /// # Errors
     ///
-    /// Returns [`FractalError`] for non-finite values, finite values outside
-    /// their schema range, or menu positions the design does not define.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        set_choice: u32,
-        equation: u32,
-        mandelbrot: [f32; 2],
-        mandelbrot_magnification: f32,
-        mandelbrot_escape_limit: f32,
-        julia: [f32; 2],
-        julia_magnification: f32,
-        julia_escape_limit: f32,
-        post_inversion_offset: [f32; 2],
-        overlay: f32,
-        transparency: f32,
-        palette: u32,
-        hue: f32,
-        cycle_steps: f32,
-        cycle_offset: f32,
-        edge_highlight: f32,
-        oversample_method: u32,
-        oversample_factor: f32,
-    ) -> Result<Self, FractalError> {
+    /// Returns [`FractalError`] for non-finite or out-of-range values, including inactive views.
+    pub fn new(parameters: FractalParameters) -> Result<Self, FractalError> {
+        let FractalParameters {
+            set_choice,
+            equation,
+            mandelbrot:
+                FractalView {
+                    center: mandelbrot,
+                    magnification: mandelbrot_magnification,
+                    escape_limit: mandelbrot_escape_limit,
+                },
+            julia:
+                FractalView {
+                    center: julia,
+                    magnification: julia_magnification,
+                    escape_limit: julia_escape_limit,
+                },
+            post_inversion_offset,
+            overlay,
+            transparency,
+            palette,
+            hue,
+            cycle_steps,
+            cycle_offset,
+            edge_highlight,
+            oversample_method,
+            oversample_factor,
+        } = parameters;
         finite("mandelbrot.x", mandelbrot[0])?;
         finite("mandelbrot.y", mandelbrot[1])?;
         finite("mandelbrot.magnification", mandelbrot_magnification)?;
@@ -723,11 +794,6 @@ impl FractalGrade {
         bounded("cycle_steps", cycle_steps, 1.0, 32_768.0)?;
         bounded("edge_highlight", edge_highlight, 0.0, 1.0)?;
         bounded("oversample_factor", oversample_factor, 2.0, 16.0)?;
-
-        let set_choice = FractalSetChoice::from_index(set_choice)?;
-        let equation = FractalEquation::from_index(equation)?;
-        let palette = FractalPalette::from_index(palette)?;
-        let oversample_method = FractalOversampleMethod::from_index(oversample_method)?;
 
         let uses_mandelbrot = set_choice.uses_mandelbrot_family();
         let uses_julia = !matches!(
@@ -1524,51 +1590,107 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::Hasher;
 
+    #[test]
+    fn menu_indices_are_one_based_and_round_trip_every_variant() {
+        for invalid in [0, u32::MAX] {
+            assert_eq!(
+                FractalSetChoice::from_index(invalid),
+                Err(FractalError::InvalidSetChoice(invalid))
+            );
+            assert_eq!(
+                FractalEquation::from_index(invalid),
+                Err(FractalError::InvalidEquation(invalid))
+            );
+            assert_eq!(
+                FractalPalette::from_index(invalid),
+                Err(FractalError::InvalidPalette(invalid))
+            );
+            assert_eq!(
+                FractalOversampleMethod::from_index(invalid),
+                Err(FractalError::InvalidOversampleMethod(invalid))
+            );
+        }
+        for option in FractalSetChoice::ALL {
+            assert_eq!(FractalSetChoice::from_index(option.index()), Ok(option));
+        }
+        for option in FractalEquation::ALL {
+            assert_eq!(FractalEquation::from_index(option.index()), Ok(option));
+        }
+        for option in FractalPalette::ALL {
+            assert_eq!(FractalPalette::from_index(option.index()), Ok(option));
+        }
+        for option in FractalOversampleMethod::ALL {
+            assert_eq!(
+                FractalOversampleMethod::from_index(option.index()),
+                Ok(option)
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_views_are_checked_before_canonicalization() {
+        let mut parameters = FractalParameters::default();
+        assert_eq!(FractalGrade::new(parameters).unwrap(), grade(1, 1, 1));
+        parameters.julia.escape_limit = f32::NAN;
+        assert!(matches!(
+            FractalGrade::new(parameters),
+            Err(FractalError::NonFinite { parameter: "julia.escape_limit" })
+        ));
+    }
+
     fn grade(mode: u32, equation: u32, palette: u32) -> FractalGrade {
-        FractalGrade::new(
-            mode,
-            equation,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            palette,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            4.0,
-        )
+        FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::from_index(mode).expect("declared set_choice"),
+            equation: FractalEquation::from_index(equation).expect("declared equation"),
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::from_index(palette).expect("declared palette"),
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .expect("default fractal grade")
     }
 
     fn grade_with_post(post: [f32; 2]) -> FractalGrade {
-        FractalGrade::new(
-            2,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            post,
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            4.0,
-        )
+        FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::MandelbrotInverse,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: post,
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .expect("inverse fractal grade")
     }
 
@@ -1717,47 +1839,55 @@ mod tests {
 
     #[test]
     fn t5_hue_zero_and_360_are_identical() {
-        let zero = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            96.0,
-            [0.0, 0.0],
-            0.0,
-            96.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            2,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            2.0,
-        )
+        let zero = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::HueWheel,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 2.0,
+        })
         .unwrap();
-        let full = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            96.0,
-            [0.0, 0.0],
-            0.0,
-            96.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            2,
-            360.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            2.0,
-        )
+        let full = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::HueWheel,
+            hue: 360.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 2.0,
+        })
         .unwrap();
         for row in 0..16 {
             for column in 0..24 {
@@ -1822,47 +1952,55 @@ mod tests {
 
     #[test]
     fn t8_inactive_parameters_do_not_change_pixels_or_hash() {
-        let base = FractalGrade::new(
-            5,
-            1,
-            [0.0, 0.0],
-            0.0,
-            96.0,
-            [0.0, 0.0],
-            0.0,
-            96.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            2,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            2.0,
-        )
+        let base = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Julia,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::HueWheel,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 2.0,
+        })
         .unwrap();
-        let changed = FractalGrade::new(
-            5,
-            1,
-            [5.0, -3.0],
-            2.0,
-            16.0,
-            [0.0, 0.0],
-            0.0,
-            96.0,
-            [4.0, 3.0],
-            0.0,
-            0.0,
-            2,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            2.0,
-        )
+        let changed = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Julia,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [5.0, -3.0],
+                magnification: 2.0,
+                escape_limit: 16.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 96.0,
+            },
+            post_inversion_offset: [4.0, 3.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::HueWheel,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 2.0,
+        })
         .unwrap();
         assert_eq!(base.gpu_controls(), changed.gpu_controls());
         assert_eq!(op_hash(base), op_hash(changed));
@@ -1881,26 +2019,32 @@ mod tests {
         for set_choice in 1..=6 {
             for palette in 1..=7 {
                 for method in 1..=2 {
-                    let grade = FractalGrade::new(
-                        set_choice,
-                        1,
-                        [0.0, 0.0],
-                        0.0,
-                        32.0,
-                        [0.0, 0.0],
-                        0.0,
-                        32.0,
-                        [0.0, 0.0],
-                        0.0,
-                        0.0,
-                        palette,
-                        0.0,
-                        29.0,
-                        0.0,
-                        0.0,
-                        method,
-                        2.0,
-                    )
+                    let grade = FractalGrade::new(FractalParameters {
+                        set_choice: FractalSetChoice::from_index(set_choice)
+                            .expect("declared set_choice"),
+                        equation: FractalEquation::Power2,
+                        mandelbrot: FractalView {
+                            center: [0.0, 0.0],
+                            magnification: 0.0,
+                            escape_limit: 32.0,
+                        },
+                        julia: FractalView {
+                            center: [0.0, 0.0],
+                            magnification: 0.0,
+                            escape_limit: 32.0,
+                        },
+                        post_inversion_offset: [0.0, 0.0],
+                        overlay: 0.0,
+                        transparency: 0.0,
+                        palette: FractalPalette::from_index(palette).expect("declared palette"),
+                        hue: 0.0,
+                        cycle_steps: 29.0,
+                        cycle_offset: 0.0,
+                        edge_highlight: 0.0,
+                        oversample_method: FractalOversampleMethod::from_index(method)
+                            .expect("declared oversample_method"),
+                        oversample_factor: 2.0,
+                    })
                     .unwrap();
                     assert!(
                         !grade.is_identity(),
@@ -1914,26 +2058,30 @@ mod tests {
     #[test]
     fn t10_edge_zero_is_the_default_and_edge_forces_one_sample() {
         let default = grade(1, 1, 1);
-        let edge_zero = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            4.0,
-        )
+        let edge_zero = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .unwrap();
         assert_eq!(default.gpu_controls(), edge_zero.gpu_controls());
         for row in 0..8 {
@@ -1944,26 +2092,30 @@ mod tests {
                 );
             }
         }
-        let edge = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.5,
-            1,
-            4.0,
-        )
+        let edge = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.5,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .unwrap();
         assert_eq!(edge.oversample_side(), 1);
     }
@@ -1971,26 +2123,30 @@ mod tests {
     #[test]
     fn t11_overlay_is_a_nonnegative_maximum() {
         let base = grade(1, 1, 2);
-        let overlay = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            1.0,
-            0.0,
-            2,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            4.0,
-        )
+        let overlay = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 1.0,
+            transparency: 0.0,
+            palette: FractalPalette::HueWheel,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .unwrap();
         let mut changed = 0usize;
         for row in 0..24 {
@@ -2031,26 +2187,30 @@ mod tests {
         let region_y = 300usize;
         let region_width = 64usize;
         let region_height = 64usize;
-        let grade = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            64.0,
-            [0.0, 0.0],
-            0.0,
-            64.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            2.0,
-        )
+        let grade = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 64.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 64.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 2.0,
+        })
         .unwrap();
         let mut full = vec![[0.0f32; 4]; width * height];
         assert!(fractal_frame_f32(&mut full, width, height, &grade));
@@ -2103,26 +2263,30 @@ mod tests {
 
     #[test]
     fn t15_rendering_is_deterministic_and_checkpoints_every_4096_pixels() {
-        let grade = FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            64.0,
-            [0.0, 0.0],
-            0.0,
-            64.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            2.0,
-        )
+        let grade = FractalGrade::new(FractalParameters {
+            set_choice: FractalSetChoice::Mandelbrot,
+            equation: FractalEquation::Power2,
+            mandelbrot: FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 64.0,
+            },
+            julia: FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 64.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 2.0,
+        })
         .unwrap();
         let width = 64usize;
         let height = 128usize;

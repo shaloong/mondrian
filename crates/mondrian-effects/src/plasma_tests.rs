@@ -10,112 +10,26 @@ use mondrian_core::{ColorFrameAlpha, ImageSampling, PropertyHost, PropertyValue,
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-#[derive(Clone, Copy)]
-struct Spec {
-    alpha_phase: f64,
-    phase: f64,
-    red_phase: f64,
-    green_phase: f64,
-    blue_phase: f64,
-    circle_1_center: [f64; 3],
-    circle_1: f64,
-    circle_1_scale: f64,
-    circle_1_type: u8,
-    circle_2_center: [f64; 3],
-    circle_2: f64,
-    circle_2_scale: f64,
-    circle_2_type: u8,
-    circle_3_center: [f64; 3],
-    circle_3: f64,
-    circle_3_scale: f64,
-    circle_3_type: u8,
-    circle_4_center: [f64; 3],
-    circle_4: f64,
-    circle_4_scale: f64,
-    circle_4_type: u8,
-    scale: f64,
-    depth: i64,
-    operation: u8,
-}
-
-impl Default for Spec {
-    fn default() -> Self {
-        Self {
-            alpha_phase: PLASMA_DEFAULT_ALPHA_PHASE,
-            phase: PLASMA_DEFAULT_PHASE,
-            red_phase: PLASMA_DEFAULT_RED_PHASE,
-            green_phase: PLASMA_DEFAULT_GREEN_PHASE,
-            blue_phase: PLASMA_DEFAULT_BLUE_PHASE,
-            circle_1_center: PLASMA_DEFAULT_CIRCLE_1_CENTER,
-            circle_1: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_1_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_1_type: PLASMA_DEFAULT_CIRCLE_1_TYPE,
-            circle_2_center: PLASMA_DEFAULT_CIRCLE_2_CENTER,
-            circle_2: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_2_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_2_type: PLASMA_DEFAULT_CIRCLE_2_TYPE,
-            circle_3_center: PLASMA_DEFAULT_CIRCLE_3_CENTER,
-            circle_3: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_3_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_3_type: PLASMA_DEFAULT_CIRCLE_3_TYPE,
-            circle_4_center: PLASMA_DEFAULT_CIRCLE_4_CENTER,
-            circle_4: PLASMA_DEFAULT_CIRCLE_WEIGHT,
-            circle_4_scale: PLASMA_DEFAULT_CIRCLE_SCALE,
-            circle_4_type: PLASMA_DEFAULT_CIRCLE_4_TYPE,
-            scale: PLASMA_DEFAULT_SCALE,
-            depth: PLASMA_DEFAULT_DEPTH,
-            operation: PLASMA_DEFAULT_OPERATION,
-        }
-    }
-}
-
-impl Spec {
-    fn build(self) -> Result<PlasmaGrade, PlasmaError> {
-        PlasmaGrade::new(
-            self.alpha_phase,
-            self.phase,
-            self.red_phase,
-            self.green_phase,
-            self.blue_phase,
-            self.circle_1_center,
-            self.circle_1,
-            self.circle_1_scale,
-            self.circle_1_type,
-            self.circle_2_center,
-            self.circle_2,
-            self.circle_2_scale,
-            self.circle_2_type,
-            self.circle_3_center,
-            self.circle_3,
-            self.circle_3_scale,
-            self.circle_3_type,
-            self.circle_4_center,
-            self.circle_4,
-            self.circle_4_scale,
-            self.circle_4_type,
-            self.scale,
-            self.depth,
-            self.operation,
-        )
-    }
+fn try_grade_with(change: impl FnOnce(&mut PlasmaParameters)) -> Result<PlasmaGrade, PlasmaError> {
+    let mut parameters = PlasmaParameters::default();
+    change(&mut parameters);
+    PlasmaGrade::new(parameters)
 }
 
 fn grade() -> PlasmaGrade {
-    Spec::default().build().expect("schema defaults are valid")
+    PlasmaGrade::default()
 }
 
-fn grade_with(change: impl FnOnce(&mut Spec)) -> PlasmaGrade {
-    let mut spec = Spec::default();
-    change(&mut spec);
-    spec.build().expect("valid test grade")
+fn grade_with(change: impl FnOnce(&mut PlasmaParameters)) -> PlasmaGrade {
+    try_grade_with(change).expect("valid test grade")
 }
 
 fn control_baseline() -> PlasmaGrade {
     grade_with(|s| {
-        s.circle_1_type = 3;
-        s.circle_2_type = 4;
-        s.circle_3_type = 3;
-        s.circle_4_type = 4;
+        s.circles[0].profile = 3;
+        s.circles[1].profile = 4;
+        s.circles[2].profile = 3;
+        s.circles[3].profile = 4;
     })
 }
 
@@ -152,28 +66,28 @@ fn oracle_pixel(grade: &PlasmaGrade, x: usize, y: usize, width: usize, height: u
     let px = (x as f64 + 0.5 - half_width) / m;
     let py = (y as f64 + 0.5 - half_height) / m;
     let centers = [
-        grade.circle_1_center,
-        grade.circle_2_center,
-        grade.circle_3_center,
-        grade.circle_4_center,
+        grade.circles[0].center,
+        grade.circles[1].center,
+        grade.circles[2].center,
+        grade.circles[3].center,
     ];
     let weights = [
-        grade.circle_1,
-        grade.circle_2,
-        grade.circle_3,
-        grade.circle_4,
+        grade.circles[0].weight,
+        grade.circles[1].weight,
+        grade.circles[2].weight,
+        grade.circles[3].weight,
     ];
     let radii = [
-        grade.circle_1_scale,
-        grade.circle_2_scale,
-        grade.circle_3_scale,
-        grade.circle_4_scale,
+        grade.circles[0].scale,
+        grade.circles[1].scale,
+        grade.circles[2].scale,
+        grade.circles[3].scale,
     ];
     let kinds = [
-        grade.circle_1_type,
-        grade.circle_2_type,
-        grade.circle_3_type,
-        grade.circle_4_type,
+        grade.circles[0].profile,
+        grade.circles[1].profile,
+        grade.circles[2].profile,
+        grade.circles[3].profile,
     ];
     let mut fields = [0.0_f64; 4];
     for n in 0..4 {
@@ -324,90 +238,112 @@ fn schema_has_24_controls_in_contract_order_with_typed_enums() {
 
 #[test]
 fn validation_rejects_every_out_of_domain_author_value_without_clamping() {
-    assert_eq!(grade(), Spec::default().build().unwrap());
+    assert_eq!(
+        grade(),
+        PlasmaGrade::new(PlasmaParameters::default()).unwrap()
+    );
 
     for (change, expected) in [(0.049, "low scale"), (8.001, "high scale")] {
-        let error = Spec { scale: change, ..Spec::default() }.build().unwrap_err();
+        let error = try_grade_with(|s| {
+            s.scale = change;
+        })
+        .unwrap_err();
         if expected == "low scale" || expected == "high scale" {
             assert!(matches!(error, PlasmaError::OutOfRange("scale")));
         }
     }
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let error = Spec { alpha_phase: value, ..Spec::default() }.build().unwrap_err();
+        let error = try_grade_with(|s| {
+            s.alpha_phase = value;
+        })
+        .unwrap_err();
         assert!(matches!(error, PlasmaError::NonFinite("alpha_phase")));
-        let error = Spec {
-            circle_1_center: [value, 0.0, 0.0],
-            ..Spec::default()
-        }
-        .build()
+        let error = try_grade_with(|s| {
+            s.circles[0].center = [value, 0.0, 0.0];
+        })
         .unwrap_err();
         assert!(matches!(error, PlasmaError::NonFinite("circle_1_center")));
     }
     assert!(matches!(
-        Spec { circle_1: -0.001, ..Spec::default() }.build().unwrap_err(),
+        try_grade_with(|s| {
+            s.circles[0].weight = -0.001;
+        })
+        .unwrap_err(),
         PlasmaError::OutOfRange("circle_1")
     ));
     assert!(matches!(
-        Spec { circle_1: 1.001, ..Spec::default() }.build().unwrap_err(),
+        try_grade_with(|s| {
+            s.circles[0].weight = 1.001;
+        })
+        .unwrap_err(),
         PlasmaError::OutOfRange("circle_1")
     ));
     assert!(matches!(
-        Spec { circle_1_scale: 0.0, ..Spec::default() }.build().unwrap_err(),
+        try_grade_with(|s| {
+            s.circles[0].scale = 0.0;
+        })
+        .unwrap_err(),
         PlasmaError::OutOfRange("circle_1_scale")
     ));
     assert!(matches!(
-        Spec {
-            circle_2_center: [2.001, 0.0, 0.0],
-            ..Spec::default()
-        }
-        .build()
+        try_grade_with(|s| {
+            s.circles[1].center = [2.001, 0.0, 0.0];
+        })
         .unwrap_err(),
         PlasmaError::OutOfRange("circle_2_center")
     ));
     assert!(matches!(
-        Spec {
-            circle_3_center: [0.0, -2.001, 0.0],
-            ..Spec::default()
-        }
-        .build()
+        try_grade_with(|s| {
+            s.circles[2].center = [0.0, -2.001, 0.0];
+        })
         .unwrap_err(),
         PlasmaError::OutOfRange("circle_3_center")
     ));
     for z in [-1.0, 1.0e-9] {
         assert!(matches!(
-            Spec { circle_4_center: [0.0, 0.0, z], ..Spec::default() }.build().unwrap_err(),
+            try_grade_with(|s| {
+                s.circles[3].center = [0.0, 0.0, z];
+            })
+            .unwrap_err(),
             PlasmaError::InvalidCenterZ("circle_4_center")
         ));
     }
     for depth in [-1, 5] {
         assert!(matches!(
-            Spec { depth, ..Spec::default() }.build().unwrap_err(),
+            try_grade_with(|s| {
+                s.depth = depth;
+            })
+            .unwrap_err(),
             PlasmaError::OutOfRange("depth")
         ));
     }
     for kind in [0, 5] {
         assert!(matches!(
-            Spec { circle_1_type: kind, ..Spec::default() }.build().unwrap_err(),
+            try_grade_with(|s| {
+                s.circles[0].profile = kind;
+            })
+            .unwrap_err(),
             PlasmaError::InvalidOption { field: "circle_1_type", .. }
         ));
     }
     assert!(matches!(
-        Spec { operation: 5, ..Spec::default() }.build().unwrap_err(),
+        try_grade_with(|s| {
+            s.operation = 5;
+        })
+        .unwrap_err(),
         PlasmaError::InvalidOption { field: "operation", .. }
     ));
     // Inclusive endpoints are valid, including off-frame centers.
-    let _ = Spec {
-        circle_1: 0.0,
-        circle_1_scale: 0.05,
-        circle_1_center: [-2.0, 2.0, -0.0],
-        circle_2: 1.0,
-        circle_2_scale: 8.0,
-        scale: 8.0,
-        depth: 4,
-        operation: 4,
-        ..Spec::default()
-    }
-    .build()
+    let _ = try_grade_with(|s| {
+        s.circles[0].weight = 0.0;
+        s.circles[0].scale = 0.05;
+        s.circles[0].center = [-2.0, 2.0, -0.0];
+        s.circles[1].weight = 1.0;
+        s.circles[1].scale = 8.0;
+        s.scale = 8.0;
+        s.depth = 4;
+        s.operation = 4;
+    })
     .unwrap();
 }
 
@@ -561,10 +497,10 @@ fn default_render_is_procedural_nonuniform_and_keeps_straight_rgba() {
 fn zero_weights_emit_the_phase_color_for_every_operation_and_depth() {
     for operation in 0..=4 {
         let grade = grade_with(|s| {
-            s.circle_1 = 0.0;
-            s.circle_2 = 0.0;
-            s.circle_3 = 0.0;
-            s.circle_4 = 0.0;
+            s.circles[0].weight = 0.0;
+            s.circles[1].weight = 0.0;
+            s.circles[2].weight = 0.0;
+            s.circles[3].weight = 0.0;
             s.operation = operation;
             s.depth = 4;
         });
@@ -596,33 +532,45 @@ fn each_of_the_24_controls_changes_a_valid_rendered_frame() {
         ("red_phase", Box::new(|g| g.red_phase = 0.2)),
         ("green_phase", Box::new(|g| g.green_phase = 0.3)),
         ("blue_phase", Box::new(|g| g.blue_phase = 0.4)),
-        ("circle_1_center", Box::new(|g| g.circle_1_center[0] = 0.2)),
-        ("circle_1", Box::new(|g| g.circle_1 = 0.4)),
-        ("circle_1_scale", Box::new(|g| g.circle_1_scale = 0.6)),
+        (
+            "circle_1_center",
+            Box::new(|g| g.circles[0].center[0] = 0.2),
+        ),
+        ("circle_1", Box::new(|g| g.circles[0].weight = 0.4)),
+        ("circle_1_scale", Box::new(|g| g.circles[0].scale = 0.6)),
         (
             "circle_1_type",
-            Box::new(|g| g.circle_1_type = PlasmaCircleType::Ripple),
+            Box::new(|g| g.circles[0].profile = PlasmaCircleType::Ripple),
         ),
-        ("circle_2_center", Box::new(|g| g.circle_2_center[1] = 0.2)),
-        ("circle_2", Box::new(|g| g.circle_2 = 0.4)),
-        ("circle_2_scale", Box::new(|g| g.circle_2_scale = 0.6)),
+        (
+            "circle_2_center",
+            Box::new(|g| g.circles[1].center[1] = 0.2),
+        ),
+        ("circle_2", Box::new(|g| g.circles[1].weight = 0.4)),
+        ("circle_2_scale", Box::new(|g| g.circles[1].scale = 0.6)),
         (
             "circle_2_type",
-            Box::new(|g| g.circle_2_type = PlasmaCircleType::Core),
+            Box::new(|g| g.circles[1].profile = PlasmaCircleType::Core),
         ),
-        ("circle_3_center", Box::new(|g| g.circle_3_center[0] = 0.2)),
-        ("circle_3", Box::new(|g| g.circle_3 = 0.4)),
-        ("circle_3_scale", Box::new(|g| g.circle_3_scale = 0.6)),
+        (
+            "circle_3_center",
+            Box::new(|g| g.circles[2].center[0] = 0.2),
+        ),
+        ("circle_3", Box::new(|g| g.circles[2].weight = 0.4)),
+        ("circle_3_scale", Box::new(|g| g.circles[2].scale = 0.6)),
         (
             "circle_3_type",
-            Box::new(|g| g.circle_3_type = PlasmaCircleType::Ripple),
+            Box::new(|g| g.circles[2].profile = PlasmaCircleType::Ripple),
         ),
-        ("circle_4_center", Box::new(|g| g.circle_4_center[1] = 0.2)),
-        ("circle_4", Box::new(|g| g.circle_4 = 0.4)),
-        ("circle_4_scale", Box::new(|g| g.circle_4_scale = 0.6)),
+        (
+            "circle_4_center",
+            Box::new(|g| g.circles[3].center[1] = 0.2),
+        ),
+        ("circle_4", Box::new(|g| g.circles[3].weight = 0.4)),
+        ("circle_4_scale", Box::new(|g| g.circles[3].scale = 0.6)),
         (
             "circle_4_type",
-            Box::new(|g| g.circle_4_type = PlasmaCircleType::Core),
+            Box::new(|g| g.circles[3].profile = PlasmaCircleType::Core),
         ),
         ("scale", Box::new(|g| g.scale = 0.5)),
         ("depth", Box::new(|g| g.depth = 1)),
@@ -694,22 +642,22 @@ fn hash_covers_all_24_controls_and_is_stable_across_render_and_debug() {
     variant!(|g: &mut PlasmaGrade| g.red_phase = 0.2);
     variant!(|g: &mut PlasmaGrade| g.green_phase = 0.3);
     variant!(|g: &mut PlasmaGrade| g.blue_phase = 0.4);
-    variant!(|g: &mut PlasmaGrade| g.circle_1_center[0] += 0.01);
-    variant!(|g: &mut PlasmaGrade| g.circle_2_center[1] -= 0.01);
-    variant!(|g: &mut PlasmaGrade| g.circle_3_center[0] += 0.01);
-    variant!(|g: &mut PlasmaGrade| g.circle_4_center[1] -= 0.01);
-    variant!(|g: &mut PlasmaGrade| g.circle_1 = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_2 = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_3 = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_4 = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_1_scale = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_2_scale = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_3_scale = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_4_scale = 0.5);
-    variant!(|g: &mut PlasmaGrade| g.circle_1_type = PlasmaCircleType::Core);
-    variant!(|g: &mut PlasmaGrade| g.circle_2_type = PlasmaCircleType::Rings);
-    variant!(|g: &mut PlasmaGrade| g.circle_3_type = PlasmaCircleType::Core);
-    variant!(|g: &mut PlasmaGrade| g.circle_4_type = PlasmaCircleType::Ripple);
+    variant!(|g: &mut PlasmaGrade| g.circles[0].center[0] += 0.01);
+    variant!(|g: &mut PlasmaGrade| g.circles[1].center[1] -= 0.01);
+    variant!(|g: &mut PlasmaGrade| g.circles[2].center[0] += 0.01);
+    variant!(|g: &mut PlasmaGrade| g.circles[3].center[1] -= 0.01);
+    variant!(|g: &mut PlasmaGrade| g.circles[0].weight = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[1].weight = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[2].weight = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[3].weight = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[0].scale = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[1].scale = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[2].scale = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[3].scale = 0.5);
+    variant!(|g: &mut PlasmaGrade| g.circles[0].profile = PlasmaCircleType::Core);
+    variant!(|g: &mut PlasmaGrade| g.circles[1].profile = PlasmaCircleType::Rings);
+    variant!(|g: &mut PlasmaGrade| g.circles[2].profile = PlasmaCircleType::Core);
+    variant!(|g: &mut PlasmaGrade| g.circles[3].profile = PlasmaCircleType::Ripple);
     variant!(|g: &mut PlasmaGrade| g.scale = 0.5);
     variant!(|g: &mut PlasmaGrade| g.depth = 2);
     variant!(|g: &mut PlasmaGrade| g.operation = PlasmaOperation::Product);
@@ -934,7 +882,7 @@ fn graph_builder_honours_each_property_value_kind() {
             "scale" => grade_with(|s| s.scale = 0.5),
             "depth" => grade_with(|s| s.depth = 2),
             "operation" => grade_with(|s| s.operation = 4),
-            _ => grade_with(|s| s.circle_1_center = [-0.75, 1.25, 0.0]),
+            _ => grade_with(|s| s.circles[0].center = [-0.75, 1.25, 0.0]),
         };
         assert_eq!(*node, expected, "mutated {name}");
         let input = vec![[0.0_f32; 4]; 12 * 8];
@@ -994,31 +942,9 @@ fn invalid_authored_plasma_state_fails_build_instead_of_clamping() {
     assert!(!plasma_frame_f32(0, 0, &grade(), &mut no_pixels).unwrap());
     // Types that cannot enter the validated grade are rejected with errors;
     // callers never receive a silently clamped grade.
-    let invalid = PlasmaGrade::new(
-        f64::NAN,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        [0.0, 0.0, 0.0],
-        1.0,
-        1.0,
-        1,
-        [0.0, 0.0, 0.0],
-        1.0,
-        1.0,
-        1,
-        [0.0, 0.0, 0.0],
-        1.0,
-        1.0,
-        1,
-        [0.0, 0.0, 0.0],
-        1.0,
-        1.0,
-        1,
-        1.0,
-        0,
-        0,
-    );
+    let invalid = PlasmaGrade::new(PlasmaParameters {
+        alpha_phase: f64::NAN,
+        ..PlasmaParameters::default()
+    });
     assert!(invalid.is_err());
 }

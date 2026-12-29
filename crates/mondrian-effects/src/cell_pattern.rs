@@ -344,23 +344,64 @@ impl fmt::Display for CellPatternError {
 
 impl std::error::Error for CellPatternError {}
 
-/// A validated cell pattern generator.
+/// Cell pattern controls in author units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellPatternParameters {
+    /// Authored pattern type.
+    pub pattern: CellPatternType,
+    /// Whether the final value is complemented.
+    pub invert: bool,
+    /// Authored contrast on the AE slider scale.
+    pub contrast: f32,
+    /// Authored overflow mode.
+    pub overflow: CellPatternOverflow,
+    /// Authored feature-point dispersion.
+    pub disperse: f32,
+    /// Authored cell edge length in pixels.
+    pub size: f32,
+    /// Authored pattern-space translation in pixels.
+    pub offset: [f32; 2],
+    /// Whether the pattern wraps at the tiling period.
+    pub tiling: bool,
+    /// Authored tiling column count.
+    pub cells_horizontal: f32,
+    /// Authored tiling row count.
+    pub cells_vertical: f32,
+    /// Authored evolution phase.
+    pub evolution: f32,
+    /// Whether the evolution phase wraps at `cycle_revolutions`.
+    pub cycle_evolution: bool,
+    /// Authored evolution cycle length.
+    pub cycle_revolutions: f32,
+    /// Authored random seed.
+    pub seed: f32,
+}
+
+impl Default for CellPatternParameters {
+    fn default() -> Self {
+        Self {
+            pattern: CELL_PATTERN_DEFAULT_PATTERN,
+            invert: false,
+            contrast: 100.0,
+            overflow: CELL_PATTERN_DEFAULT_OVERFLOW,
+            disperse: 1.0,
+            size: CELL_PATTERN_DEFAULT_SIZE,
+            offset: CELL_PATTERN_DEFAULT_OFFSET,
+            tiling: false,
+            cells_horizontal: 4.0,
+            cells_vertical: 4.0,
+            evolution: 0.0,
+            cycle_evolution: false,
+            cycle_revolutions: 1.0,
+            seed: 0.0,
+        }
+    }
+}
+
+/// A validated cell pattern grade.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CellPatternGrade {
-    pattern: CellPatternType,
-    invert: bool,
-    contrast: f32,
-    overflow: CellPatternOverflow,
-    disperse: f32,
-    size: f32,
-    offset: [f32; 2],
-    tiling: bool,
-    cells_horizontal: f32,
-    cells_vertical: f32,
-    evolution: f32,
-    cycle_evolution: bool,
-    cycle_revolutions: f32,
-    seed: f32,
+    parameters: CellPatternParameters,
 }
 
 impl CellPatternGrade {
@@ -371,23 +412,19 @@ impl CellPatternGrade {
     /// Returns [`CellPatternError::NonFinite`] for NaN or infinite values and
     /// [`CellPatternError::OutOfRange`] when a value leaves its documented
     /// closed range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        pattern: CellPatternType,
-        invert: bool,
-        contrast: f32,
-        overflow: CellPatternOverflow,
-        disperse: f32,
-        size: f32,
-        offset: [f32; 2],
-        tiling: bool,
-        cells_horizontal: f32,
-        cells_vertical: f32,
-        evolution: f32,
-        cycle_evolution: bool,
-        cycle_revolutions: f32,
-        seed: f32,
-    ) -> Result<Self, CellPatternError> {
+    pub fn new(parameters: CellPatternParameters) -> Result<Self, CellPatternError> {
+        let CellPatternParameters {
+            contrast,
+            disperse,
+            size,
+            offset,
+            cells_horizontal,
+            cells_vertical,
+            evolution,
+            cycle_revolutions,
+            seed,
+            ..
+        } = parameters;
         bounded("contrast", contrast, 0.0, CELL_PATTERN_MAX_CONTRAST)?;
         bounded("disperse", disperse, 0.0, CELL_PATTERN_MAX_DISPERSE)?;
         bounded("size", size, CELL_PATTERN_MIN_SIZE, CELL_PATTERN_MAX_SIZE)?;
@@ -428,106 +465,97 @@ impl CellPatternGrade {
             CELL_PATTERN_MAX_CYCLE_REVOLUTIONS,
         )?;
         bounded("seed", seed, 0.0, CELL_PATTERN_MAX_SEED)?;
-        Ok(Self {
-            pattern,
-            invert,
-            contrast,
-            overflow,
-            disperse,
-            size,
-            offset,
-            tiling,
-            cells_horizontal,
-            cells_vertical,
-            evolution,
-            cycle_evolution,
-            cycle_revolutions,
-            seed,
-        })
+        Ok(Self { parameters })
+    }
+
+    /// Return an editable copy in author units. Revalidate it with [`Self::new`].
+    #[must_use]
+    pub const fn parameters(&self) -> CellPatternParameters {
+        self.parameters
     }
 
     /// Authored pattern type.
     #[must_use]
     pub const fn pattern(self) -> CellPatternType {
-        self.pattern
+        self.parameters.pattern
     }
 
     /// Whether the final value is complemented.
     #[must_use]
     pub const fn invert(self) -> bool {
-        self.invert
+        self.parameters.invert
     }
 
     /// Authored contrast on the AE slider scale.
     #[must_use]
     pub const fn contrast(self) -> f32 {
-        self.contrast
+        self.parameters.contrast
     }
 
     /// Authored overflow mode.
     #[must_use]
     pub const fn overflow(self) -> CellPatternOverflow {
-        self.overflow
+        self.parameters.overflow
     }
 
     /// Authored feature-point dispersion.
     #[must_use]
     pub const fn disperse(self) -> f32 {
-        self.disperse
+        self.parameters.disperse
     }
 
     /// Authored cell edge length in pixels.
     #[must_use]
     pub const fn size(self) -> f32 {
-        self.size
+        self.parameters.size
     }
 
     /// Authored pattern-space translation in pixels.
     #[must_use]
     pub const fn offset(self) -> [f32; 2] {
-        self.offset
+        self.parameters.offset
     }
 
     /// Whether the pattern wraps at the tiling period.
     #[must_use]
     pub const fn tiling(self) -> bool {
-        self.tiling
+        self.parameters.tiling
     }
 
     /// Authored tiling column count.
     #[must_use]
     pub const fn cells_horizontal(self) -> f32 {
-        self.cells_horizontal
+        self.parameters.cells_horizontal
     }
 
     /// Authored tiling row count.
     #[must_use]
     pub const fn cells_vertical(self) -> f32 {
-        self.cells_vertical
+        self.parameters.cells_vertical
     }
 
     /// Authored evolution phase.
     #[must_use]
     pub const fn evolution(self) -> f32 {
-        self.evolution
+        self.parameters.evolution
     }
 
     /// Whether the evolution phase wraps at `cycle_revolutions`.
     #[must_use]
     pub const fn cycle_evolution(self) -> bool {
-        self.cycle_evolution
+        self.parameters.cycle_evolution
     }
 
     /// Authored evolution cycle length.
     #[must_use]
     pub const fn cycle_revolutions(self) -> f32 {
-        self.cycle_revolutions
+        self.parameters.cycle_revolutions
     }
 
     /// Authored random seed.
     #[must_use]
     pub const fn seed(self) -> f32 {
-        self.seed
+        self.parameters.seed
     }
 
     /// Three uniform cells plus the reserved fourth, in packing order:
@@ -537,14 +565,24 @@ impl CellPatternGrade {
     #[must_use]
     pub fn gpu_controls(self) -> CellPatternControls {
         (
-            [self.size, self.offset[0], self.offset[1], self.disperse],
             [
-                self.cells_horizontal,
-                self.cells_vertical,
-                self.evolution,
-                self.contrast,
+                self.parameters.size,
+                self.parameters.offset[0],
+                self.parameters.offset[1],
+                self.parameters.disperse,
             ],
-            [self.seed, self.cycle_revolutions, 0.0, 0.0],
+            [
+                self.parameters.cells_horizontal,
+                self.parameters.cells_vertical,
+                self.parameters.evolution,
+                self.parameters.contrast,
+            ],
+            [
+                self.parameters.seed,
+                self.parameters.cycle_revolutions,
+                0.0,
+                0.0,
+            ],
             [0.0; 4],
         )
     }
@@ -553,13 +591,13 @@ impl CellPatternGrade {
     #[must_use]
     pub const fn header_flags(self) -> u32 {
         let mut flags = 0;
-        if self.invert {
+        if self.parameters.invert {
             flags |= 1 << 0;
         }
-        if self.tiling {
+        if self.parameters.tiling {
             flags |= 1 << 1;
         }
-        if self.cycle_evolution {
+        if self.parameters.cycle_evolution {
             flags |= 1 << 2;
         }
         flags
@@ -601,23 +639,33 @@ impl CellPatternGrade {
     /// Evaluates one pixel centre.
     fn value_at(self, centre: [f32; 2]) -> f32 {
         let p = [
-            (centre[0] - self.offset[0]) / self.size,
-            (centre[1] - self.offset[1]) / self.size,
+            (centre[0] - self.parameters.offset[0]) / self.parameters.size,
+            (centre[1] - self.parameters.offset[1]) / self.parameters.size,
         ];
-        let gain = self.contrast * 0.01;
-        let width = 8.0 / self.contrast.max(1.0);
+        let gain = self.parameters.contrast * 0.01;
+        let width = 8.0 / self.parameters.contrast.max(1.0);
         let ramp = width.min(0.5);
         let (step, weight) = self.field_phase();
         let second = [2.0 * p[0] + 0.5, 2.0 * p[1] + 0.5];
-        let shaped = match self.pattern {
-            CellPatternType::Bubbles => {
-                self.overflow
-                    .apply(self.bubble_raw(p, 1.0, Metric::L2, step, weight, 4.0, gain))
-            }
-            CellPatternType::Crystals => {
-                self.overflow
-                    .apply(self.bubble_raw(p, 1.0, Metric::L1, step, weight, 6.0, gain))
-            }
+        let shaped = match self.parameters.pattern {
+            CellPatternType::Bubbles => self.parameters.overflow.apply(self.bubble_raw(
+                p,
+                1.0,
+                Metric::L2,
+                step,
+                weight,
+                4.0,
+                gain,
+            )),
+            CellPatternType::Crystals => self.parameters.overflow.apply(self.bubble_raw(
+                p,
+                1.0,
+                Metric::L1,
+                step,
+                weight,
+                6.0,
+                gain,
+            )),
             CellPatternType::Plates => clamp01(self.plates_raw(p, 1.0, step, weight, ramp, false)),
             CellPatternType::StaticPlates => {
                 clamp01(self.plates_raw(p, 1.0, step, weight, ramp, true))
@@ -627,10 +675,10 @@ impl CellPatternGrade {
             }
             CellPatternType::Pillow => {
                 let field = self.field(p, 1.0, Metric::L2, step, weight);
-                self.overflow.apply(0.5 + (0.62 - field.f1 * field.f1) * 2.5 * gain)
+                self.parameters.overflow.apply(0.5 + (0.62 - field.f1 * field.f1) * 2.5 * gain)
             }
             CellPatternType::CrystalsHq => {
-                let first = self.overflow.apply(self.bubble_raw(
+                let first = self.parameters.overflow.apply(self.bubble_raw(
                     p,
                     1.0,
                     Metric::L1,
@@ -639,7 +687,7 @@ impl CellPatternGrade {
                     6.0,
                     gain,
                 ));
-                let next = self.overflow.apply(self.bubble_raw(
+                let next = self.parameters.overflow.apply(self.bubble_raw(
                     second,
                     2.0,
                     Metric::L1,
@@ -665,22 +713,27 @@ impl CellPatternGrade {
                 let next = self.crystallize_raw(second, 2.0, step, weight, width, false);
                 0.65 * first + 0.35 * next
             }
-            CellPatternType::MixedCrystals => {
-                self.overflow.apply(self.mixed_crystals_raw(p, step, weight, ramp, gain))
-            }
+            CellPatternType::MixedCrystals => self
+                .parameters
+                .overflow
+                .apply(self.mixed_crystals_raw(p, step, weight, ramp, gain)),
             CellPatternType::Tubular => {
                 let field = self.field(p, 1.0, Metric::L2, step, weight);
                 let gap = field.f2 - field.f1;
-                self.overflow.apply(0.5 + (0.40 - (gap - 0.18).abs() * 5.0) * gain)
+                self.parameters.overflow.apply(0.5 + (0.40 - (gap - 0.18).abs() * 5.0) * gain)
             }
         };
-        let value = if self.invert { 1.0 - shaped } else { shaped };
+        let value = if self.parameters.invert {
+            1.0 - shaped
+        } else {
+            shaped
+        };
         clamp01(value)
     }
 
     /// Evolution phase index and smoothstep weight for this grade.
     fn field_phase(self) -> (u32, f32) {
-        if self.pattern.is_static() {
+        if self.parameters.pattern.is_static() {
             return (EVOLUTION_BASE_STEP, 0.0);
         }
         self.evolution_phase()
@@ -688,10 +741,10 @@ impl CellPatternGrade {
 
     /// Integer phase index plus interpolation weight, from the authored phase.
     fn evolution_phase(self) -> (u32, f32) {
-        let phase = if self.cycle_evolution {
-            wrap_period(self.evolution, self.cycle_revolutions)
+        let phase = if self.parameters.cycle_evolution {
+            wrap_period(self.parameters.evolution, self.parameters.cycle_revolutions)
         } else {
-            self.evolution
+            self.parameters.evolution
         };
         let bounded = phase.clamp(-CELL_PATTERN_MAX_EVOLUTION, CELL_PATTERN_MAX_EVOLUTION);
         // Split the integer phase off *before* rebasing onto the non-negative
@@ -706,7 +759,7 @@ impl CellPatternGrade {
 
     /// Normalised seed salt, mixed into the hash salts only.
     fn seed_mix(self) -> u32 {
-        let bits = self.seed.clamp(0.0, CELL_PATTERN_MAX_SEED).floor() as u32;
+        let bits = self.parameters.seed.clamp(0.0, CELL_PATTERN_MAX_SEED).floor() as u32;
         bits.wrapping_mul(CELL_PATTERN_SALT_STRIDE)
     }
 
@@ -740,8 +793,8 @@ impl CellPatternGrade {
         // shift of both terms, while the absolute site position is not.
         let local_x = q[0] - base_x as f32;
         let local_y = q[1] - base_y as f32;
-        let period_x = self.tiling_period(self.cells_horizontal, frequency);
-        let period_y = self.tiling_period(self.cells_vertical, frequency);
+        let period_x = self.tiling_period(self.parameters.cells_horizontal, frequency);
+        let period_y = self.tiling_period(self.parameters.cells_vertical, frequency);
         let mut f1 = 1.0e9;
         let mut f2 = 1.0e9;
         let mut winner_x = base_x;
@@ -750,14 +803,14 @@ impl CellPatternGrade {
             for offset_x in -1..=1 {
                 let cell_x = base_x + offset_x;
                 let cell_y = base_y + offset_y;
-                let (hash_x, hash_y) = if self.tiling {
+                let (hash_x, hash_y) = if self.parameters.tiling {
                     (wrap_index(cell_x, period_x), wrap_index(cell_y, period_y))
                 } else {
                     (cell_x, cell_y)
                 };
                 let jitter = self.jitter(hash_x, hash_y, step, weight);
-                let site_x = offset_x as f32 + 0.5 + self.disperse * jitter[0];
-                let site_y = offset_y as f32 + 0.5 + self.disperse * jitter[1];
+                let site_x = offset_x as f32 + 0.5 + self.parameters.disperse * jitter[0];
+                let site_y = offset_y as f32 + 0.5 + self.parameters.disperse * jitter[1];
                 let distance = metric.distance(local_x - site_x, local_y - site_y);
                 if distance < f1 {
                     f2 = f1;
@@ -774,7 +827,7 @@ impl CellPatternGrade {
 
     /// Integer wrap period for one axis, or `0` when tiling is off.
     fn tiling_period(self, cells: f32, frequency: f32) -> i32 {
-        if !self.tiling {
+        if !self.parameters.tiling {
             return 0;
         }
         // The modulo is defined on cell indices, so a fractional authored cell
@@ -1071,22 +1124,11 @@ mod tests {
     }
 
     fn grade(pattern: CellPatternType) -> CellPatternGrade {
-        CellPatternGrade::new(
+        CellPatternGrade::new(CellPatternParameters {
             pattern,
-            false,
-            100.0,
-            CellPatternOverflow::Clip,
-            1.0,
-            CELL_PATTERN_DEFAULT_SIZE,
-            CELL_PATTERN_DEFAULT_OFFSET,
-            false,
-            4.0,
-            4.0,
-            0.0,
-            false,
-            1.0,
-            0.0,
-        )
+            overflow: CellPatternOverflow::Clip,
+            ..CellPatternParameters::default()
+        })
         .expect("default cell pattern grade is valid")
     }
 
@@ -1158,7 +1200,11 @@ mod tests {
     #[test]
     fn every_pattern_is_non_degenerate() {
         for pattern in CellPatternType::ALL {
-            let grade = CellPatternGrade { size: 8.0, ..grade(pattern) };
+            let grade = CellPatternGrade::new(CellPatternParameters {
+                size: 8.0,
+                ..grade(pattern).parameters()
+            })
+            .unwrap();
             let mut values = Vec::with_capacity(64 * 64);
             for row in 0..64 {
                 for column in 0..64 {
@@ -1181,7 +1227,11 @@ mod tests {
         }
         // Crystallize is hard-edged: every sample is either a cell luminance or
         // an exact zero, so the distinct value count stays near the cell count.
-        let grade = CellPatternGrade { size: 8.0, ..grade(CellPatternType::Crystallize) };
+        let grade = CellPatternGrade::new(CellPatternParameters {
+            size: 8.0,
+            ..grade(CellPatternType::Crystallize).parameters()
+        })
+        .unwrap();
         let mut distinct = Vec::new();
         for row in 0..64 {
             for column in 0..64 {
@@ -1197,15 +1247,21 @@ mod tests {
 
     #[test]
     fn static_plates_ignores_evolution() {
-        let static_zero = CellPatternGrade {
+        let static_zero = CellPatternGrade::new(CellPatternParameters {
             evolution: 0.0,
-            ..grade(CellPatternType::StaticPlates)
-        };
-        let static_moved = CellPatternGrade {
+            ..grade(CellPatternType::StaticPlates).parameters()
+        })
+        .unwrap();
+        let static_moved = CellPatternGrade::new(CellPatternParameters {
             evolution: 0.37,
-            ..grade(CellPatternType::StaticPlates)
-        };
-        let plates_moved = CellPatternGrade { evolution: 0.37, ..grade(CellPatternType::Plates) };
+            ..grade(CellPatternType::StaticPlates).parameters()
+        })
+        .unwrap();
+        let plates_moved = CellPatternGrade::new(CellPatternParameters {
+            evolution: 0.37,
+            ..grade(CellPatternType::Plates).parameters()
+        })
+        .unwrap();
         let plates_zero = grade(CellPatternType::Plates);
         let mut differs = false;
         for row in 0..32 {
@@ -1224,14 +1280,17 @@ mod tests {
 
     #[test]
     fn tiling_is_exactly_periodic() {
-        let tiled = CellPatternGrade {
+        let tiled = CellPatternGrade::new(CellPatternParameters {
             tiling: true,
             cells_horizontal: 4.0,
             cells_vertical: 4.0,
             size: 16.0,
-            ..grade(CellPatternType::Bubbles)
-        };
-        let untiled = CellPatternGrade { tiling: false, ..tiled };
+            ..grade(CellPatternType::Bubbles).parameters()
+        })
+        .unwrap();
+        let untiled =
+            CellPatternGrade::new(CellPatternParameters { tiling: false, ..tiled.parameters() })
+                .unwrap();
         let mut untiled_differs = false;
         for row in 0..64 {
             for column in 0..64 {
@@ -1250,7 +1309,9 @@ mod tests {
     #[test]
     fn invert_is_the_exact_complement() {
         let plain = grade(CellPatternType::Bubbles);
-        let inverted = CellPatternGrade { invert: true, ..plain };
+        let inverted =
+            CellPatternGrade::new(CellPatternParameters { invert: true, ..plain.parameters() })
+                .unwrap();
         for row in 0..32 {
             for column in 0..32 {
                 assert_eq!(
@@ -1264,7 +1325,11 @@ mod tests {
     #[test]
     fn size_and_offset_move_the_pattern() {
         let small = grade(CellPatternType::Bubbles);
-        let large = CellPatternGrade { size: 2.0 * CELL_PATTERN_DEFAULT_SIZE, ..small };
+        let large = CellPatternGrade::new(CellPatternParameters {
+            size: 2.0 * CELL_PATTERN_DEFAULT_SIZE,
+            ..small.parameters()
+        })
+        .unwrap();
         let crossings = |grade: CellPatternGrade| {
             let mut previous = grade.value(0, 32) - 0.5;
             let mut count = 0usize;
@@ -1283,7 +1348,11 @@ mod tests {
             crossings(large),
             crossings(small)
         );
-        let shifted = CellPatternGrade { offset: [0.0, 0.0], ..small };
+        let shifted = CellPatternGrade::new(CellPatternParameters {
+            offset: [0.0, 0.0],
+            ..small.parameters()
+        })
+        .unwrap();
         for row in 0..64 {
             for column in 0..64 {
                 assert_eq!(
@@ -1296,14 +1365,25 @@ mod tests {
 
     #[test]
     fn seed_changes_pattern_not_layout() {
-        let first = CellPatternGrade {
+        let first = CellPatternGrade::new(CellPatternParameters {
             disperse: 0.0,
             seed: 11.0,
-            ..grade(CellPatternType::Crystallize)
-        };
-        let second = CellPatternGrade { seed: 4242.0, ..first };
-        let plates_first = CellPatternGrade { pattern: CellPatternType::Plates, ..first };
-        let plates_second = CellPatternGrade { pattern: CellPatternType::Plates, ..second };
+            ..grade(CellPatternType::Crystallize).parameters()
+        })
+        .unwrap();
+        let second =
+            CellPatternGrade::new(CellPatternParameters { seed: 4242.0, ..first.parameters() })
+                .unwrap();
+        let plates_first = CellPatternGrade::new(CellPatternParameters {
+            pattern: CellPatternType::Plates,
+            ..first.parameters()
+        })
+        .unwrap();
+        let plates_second = CellPatternGrade::new(CellPatternParameters {
+            pattern: CellPatternType::Plates,
+            ..second.parameters()
+        })
+        .unwrap();
         let mut brightness_differs = false;
         for row in 0..32 {
             for column in 0..32 {
@@ -1318,7 +1398,11 @@ mod tests {
         }
         assert!(brightness_differs, "seed must change cell luminance");
         let scattered_first = grade(CellPatternType::Bubbles);
-        let scattered_second = CellPatternGrade { seed: 4242.0, ..scattered_first };
+        let scattered_second = CellPatternGrade::new(CellPatternParameters {
+            seed: 4242.0,
+            ..scattered_first.parameters()
+        })
+        .unwrap();
         let mut patterns_differ = false;
         for row in 0..32 {
             for column in 0..32 {
@@ -1333,13 +1417,18 @@ mod tests {
     #[test]
     fn cycle_evolution_repeats_exactly() {
         for period in [1.0f32, 2.0, 3.0] {
-            let grade = CellPatternGrade {
+            let grade = CellPatternGrade::new(CellPatternParameters {
                 cycle_evolution: true,
                 cycle_revolutions: period,
                 evolution: 0.25,
-                ..grade(CellPatternType::Bubbles)
-            };
-            let shifted = CellPatternGrade { evolution: 0.25 + period, ..grade };
+                ..grade(CellPatternType::Bubbles).parameters()
+            })
+            .unwrap();
+            let shifted = CellPatternGrade::new(CellPatternParameters {
+                evolution: 0.25 + period,
+                ..grade.parameters()
+            })
+            .unwrap();
             for row in 0..16 {
                 for column in 0..16 {
                     assert_eq!(
@@ -1352,12 +1441,15 @@ mod tests {
         }
         // The default contrast saturates most of the tile to pure black or pure
         // white, so compare a low-contrast grade where the pattern stays graded.
-        let free = CellPatternGrade {
+        let free = CellPatternGrade::new(CellPatternParameters {
             contrast: 20.0,
             size: 12.0,
-            ..grade(CellPatternType::Bubbles)
-        };
-        let later = CellPatternGrade { evolution: 10.25, ..free };
+            ..grade(CellPatternType::Bubbles).parameters()
+        })
+        .unwrap();
+        let later =
+            CellPatternGrade::new(CellPatternParameters { evolution: 10.25, ..free.parameters() })
+                .unwrap();
         let mut scattered = false;
         for row in 0..32 {
             for column in 0..32 {
@@ -1375,11 +1467,19 @@ mod tests {
         // the only thing that moves; patterns that carry a random luminance step
         // at every cell border (bubbles, crystals, ...) are discontinuous there
         // by design, not flicker.
-        let base = CellPatternGrade { evolution: 0.0, ..grade(CellPatternType::Pillow) };
+        let base = CellPatternGrade::new(CellPatternParameters {
+            evolution: 0.0,
+            ..grade(CellPatternType::Pillow).parameters()
+        })
+        .unwrap();
         let mut previous = base.value(17, 23);
         let mut largest = 0.0f32;
         for step in 1..1000 {
-            let grade = CellPatternGrade { evolution: step as f32 * 0.001, ..base };
+            let grade = CellPatternGrade::new(CellPatternParameters {
+                evolution: step as f32 * 0.001,
+                ..base.parameters()
+            })
+            .unwrap();
             let current = grade.value(17, 23);
             largest = largest.max((current - previous).abs());
             previous = current;
@@ -1413,15 +1513,21 @@ mod tests {
             CellPatternType::CrystallizeHq,
         ];
         for pattern in patterns {
-            let clipped = CellPatternGrade {
+            let clipped = CellPatternGrade::new(CellPatternParameters {
                 overflow: CellPatternOverflow::Clip,
-                ..grade(pattern)
-            };
-            let soft = CellPatternGrade {
+                ..grade(pattern).parameters()
+            })
+            .unwrap();
+            let soft = CellPatternGrade::new(CellPatternParameters {
                 overflow: CellPatternOverflow::SoftClamp,
-                ..clipped
-            };
-            let wrapped = CellPatternGrade { overflow: CellPatternOverflow::WrapBack, ..clipped };
+                ..clipped.parameters()
+            })
+            .unwrap();
+            let wrapped = CellPatternGrade::new(CellPatternParameters {
+                overflow: CellPatternOverflow::WrapBack,
+                ..clipped.parameters()
+            })
+            .unwrap();
             for row in 0..16 {
                 for column in 0..16 {
                     let expected = clipped.pixel(column, row);
@@ -1456,60 +1562,34 @@ mod tests {
         assert_eq!(CellPatternOverflow::from_key("bounce"), None);
         let defaults = grade(CellPatternType::Bubbles);
         assert!(matches!(
-            CellPatternGrade::new(
-                CellPatternType::Bubbles,
-                false,
-                f32::NAN,
-                CellPatternOverflow::Clip,
-                1.0,
-                60.0,
-                [0.0, 0.0],
-                false,
-                4.0,
-                4.0,
-                0.0,
-                false,
-                1.0,
-                0.0,
-            ),
+            CellPatternGrade::new(CellPatternParameters {
+                pattern: CellPatternType::Bubbles,
+                contrast: f32::NAN,
+                overflow: CellPatternOverflow::Clip,
+                size: 60.0,
+                offset: [0.0, 0.0],
+                ..CellPatternParameters::default()
+            }),
             Err(CellPatternError::NonFinite("contrast"))
         ));
         assert!(matches!(
-            CellPatternGrade::new(
-                CellPatternType::Bubbles,
-                false,
-                100.0,
-                CellPatternOverflow::Clip,
-                1.0,
-                1.9,
-                [0.0, 0.0],
-                false,
-                4.0,
-                4.0,
-                0.0,
-                false,
-                1.0,
-                0.0,
-            ),
+            CellPatternGrade::new(CellPatternParameters {
+                pattern: CellPatternType::Bubbles,
+                overflow: CellPatternOverflow::Clip,
+                size: 1.9,
+                offset: [0.0, 0.0],
+                ..CellPatternParameters::default()
+            }),
             Err(CellPatternError::OutOfRange { parameter: "size", .. })
         ));
         assert!(matches!(
-            CellPatternGrade::new(
-                CellPatternType::Bubbles,
-                false,
-                100.0,
-                CellPatternOverflow::Clip,
-                1.0,
-                60.0,
-                [f32::INFINITY, 0.0],
-                false,
-                4.0,
-                4.0,
-                0.0,
-                false,
-                1.0,
-                0.0,
-            ),
+            CellPatternGrade::new(CellPatternParameters {
+                pattern: CellPatternType::Bubbles,
+                overflow: CellPatternOverflow::Clip,
+                size: 60.0,
+                offset: [f32::INFINITY, 0.0],
+                ..CellPatternParameters::default()
+            }),
             Err(CellPatternError::NonFinite("offset"))
         ));
         assert!(!defaults.is_identity());

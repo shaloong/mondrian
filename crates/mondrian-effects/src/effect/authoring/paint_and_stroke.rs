@@ -924,34 +924,40 @@ pub(super) static VEGAS: Builtin = Builtin {
             let mid_opacity = number(&ids[23], "mid_opacity", crate::VEGAS_DEFAULT_MID_OPACITY)?;
             let mid_position = number(&ids[24], "mid_position", crate::VEGAS_DEFAULT_MID_POSITION)?;
             let end_opacity = number(&ids[25], "end_opacity", crate::VEGAS_DEFAULT_END_OPACITY)?;
-            let grade = crate::VegasGrade::new(
-                stroke,
-                input_layer,
-                invert_input,
-                if_layer_size_differs,
-                channel,
-                threshold,
-                preblur,
-                tolerance,
-                render,
-                selected_contour,
-                if_shorter_contour,
-                path,
-                segments,
-                length,
-                segment_distribution,
-                rotation,
-                random_phase,
-                random_seed,
-                blend_mode,
-                ink_rgb,
-                width,
-                hardness,
-                start_opacity,
-                mid_opacity,
-                mid_position,
-                end_opacity,
-            )
+            let grade = crate::VegasGrade::new(crate::VegasParameters {
+                contours: crate::VegasContours {
+                    stroke,
+                    input_layer,
+                    invert_input,
+                    if_layer_size_differs,
+                    channel,
+                    threshold,
+                    preblur,
+                    tolerance,
+                    render,
+                    selected_contour,
+                    if_shorter_contour,
+                },
+                dashes: crate::VegasDashes {
+                    path,
+                    segments,
+                    length,
+                    segment_distribution,
+                    rotation,
+                    random_phase,
+                    random_seed,
+                },
+                ink: crate::VegasInk {
+                    blend_mode,
+                    ink_rgb,
+                    width,
+                    hardness,
+                    start_opacity,
+                    mid_opacity,
+                    mid_position,
+                    end_opacity,
+                },
+            })
             .map_err(|error| invalid(format!("Vegas: {error}")))?;
             match stroke {
                 crate::VegasStrokeSource::ImageContours => {

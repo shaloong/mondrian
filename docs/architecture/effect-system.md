@@ -60,6 +60,31 @@ alone never constructs an evaluator. The definition installs the authored
 execution contract last, so its topology survives factory installation.
 Extensions continue to use the external registry.
 
+Use named authoring parameters to construct a grade. Keep authored units in
+the parameter value, validate inactive controls too, and pass only the checked
+grade to render operations. Working-space coefficients belong to the execution
+context. A renderer must be able to reuse the same authored values in a
+different working space without editing the project.
+
+The following Rust constructors now take named inputs. These changes affect
+source callers only. Project property paths, operation identities and uniform
+layouts keep their existing order.
+
+| Grade | Input |
+| --- | --- |
+| `CellPatternGrade` | `CellPatternParameters` |
+| `FractalGrade` | `FractalParameters` with typed menus and two `FractalView` values |
+| `FractalNoiseGrade` | `FractalNoiseParameters` |
+| `GlowGrade` | `new(GlowParameters, weights)` or `for_space(GlowParameters, space)` |
+| `MatteRefineGrade` | `MatteRefineParameters` |
+| `PlasmaGrade` | `PlasmaParameters` with four ordered `PlasmaCircleParameters` |
+| `VegasGrade` | `VegasParameters` containing `VegasContours`, `VegasDashes` and `VegasInk` |
+
+Use the corresponding Fractal enum's `from_index` at numeric menu boundaries.
+The first valid position is one. Named keys already decoded by an authoring
+factory pass through as enum variants. Plasma still accepts the numeric
+profile and operation codes so errors identify the exact authored circle.
+
 Render operations have separate identities. A graph can use internal operations
 with no authoring type, and one authoring type may lower to several operations.
 Allocate both explicit columns in `mondrian-effects/src/effect/identity.rs`.

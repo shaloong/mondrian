@@ -14183,22 +14183,22 @@ mod tests {
         // registration the fused pass would short-circuit it and leave black.
         let mut data = vec![[0.25, 0.25, 0.25, 1.0]; (width * height) as usize];
         data[0] = [0.0; 4];
-        let grade = CellPatternGrade::new(
-            CellPatternType::Bubbles,
-            false,
-            100.0,
-            CellPatternOverflow::Clip,
-            1.0,
-            60.0,
-            [128.0, 128.0],
-            true,
-            2.0,
-            2.0,
-            0.0,
-            false,
-            1.0,
-            0.0,
-        )
+        let grade = CellPatternGrade::new(mondrian_effects::CellPatternParameters {
+            pattern: CellPatternType::Bubbles,
+            invert: false,
+            contrast: 100.0,
+            overflow: CellPatternOverflow::Clip,
+            disperse: 1.0,
+            size: 60.0,
+            offset: [128.0, 128.0],
+            tiling: true,
+            cells_horizontal: 2.0,
+            cells_vertical: 2.0,
+            evolution: 0.0,
+            cycle_evolution: false,
+            cycle_revolutions: 1.0,
+            seed: 0.0,
+        })
         .expect("valid cell pattern grade");
         let (expected_pixels, actual) =
             cell_pattern_parity_pixels(&context, width, height, &data, grade);
@@ -14308,26 +14308,30 @@ mod tests {
     }
 
     fn default_fractal_grade() -> mondrian_effects::FractalGrade {
-        mondrian_effects::FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            4.0,
-        )
+        mondrian_effects::FractalGrade::new(mondrian_effects::FractalParameters {
+            set_choice: mondrian_effects::FractalSetChoice::Mandelbrot,
+            equation: mondrian_effects::FractalEquation::Power2,
+            mandelbrot: mondrian_effects::FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: mondrian_effects::FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: mondrian_effects::FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: mondrian_effects::FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .expect("valid default fractal grade")
     }
 
@@ -14352,26 +14356,30 @@ mod tests {
         let width = 96_u32;
         let height = 96_u32;
         let data = vec![[0.0, 0.0, 0.0, 1.0]; (width * height) as usize];
-        let grade = mondrian_effects::FractalGrade::new(
-            1,
-            1,
-            [-0.703, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            300.0,
-            [0.0, 0.0],
-            0.0,
-            0.0,
-            1,
-            0.0,
-            29.0,
-            0.0,
-            0.0,
-            1,
-            4.0,
-        )
+        let grade = mondrian_effects::FractalGrade::new(mondrian_effects::FractalParameters {
+            set_choice: mondrian_effects::FractalSetChoice::Mandelbrot,
+            equation: mondrian_effects::FractalEquation::Power2,
+            mandelbrot: mondrian_effects::FractalView {
+                center: [-0.703, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            julia: mondrian_effects::FractalView {
+                center: [0.0, 0.0],
+                magnification: 0.0,
+                escape_limit: 300.0,
+            },
+            post_inversion_offset: [0.0, 0.0],
+            overlay: 0.0,
+            transparency: 0.0,
+            palette: mondrian_effects::FractalPalette::LightnessGradient,
+            hue: 0.0,
+            cycle_steps: 29.0,
+            cycle_offset: 0.0,
+            edge_highlight: 0.0,
+            oversample_method: mondrian_effects::FractalOversampleMethod::EdgeDetect,
+            oversample_factor: 4.0,
+        })
         .expect("valid default fractal grade");
         let (expected, actual, grade) =
             fractal_parity_pixels(&context, width, height, &data, grade);
@@ -27787,19 +27795,21 @@ colorspaces:
         let pixels = spatial_test_pixels(width, height);
         let frame = spatial_test_frame(&pixels, width, height);
         let grade = GlowGrade::new(
-            GlowBasedOn::Color,
-            153.0,
-            4.0,
-            60.0,
-            GlowComposite::OnTop,
-            GlowOperation::Screen,
-            GlowColors::Original,
-            1.0,
-            0.0,
-            0.5,
-            [1.0, 1.0, 1.0],
-            [0.0, 0.0, 0.0],
-            GlowDimensions::Both,
+            mondrian_effects::GlowParameters {
+                based_on: GlowBasedOn::Color,
+                threshold: 153.0,
+                radius: 4.0,
+                strength: 60.0,
+                composite_original: GlowComposite::OnTop,
+                operation: GlowOperation::Screen,
+                colors: GlowColors::Original,
+                color_loops: 1.0,
+                color_phase: 0.0,
+                midpoint: 0.5,
+                color_a: [1.0, 1.0, 1.0],
+                color_b: [0.0, 0.0, 0.0],
+                dimensions: GlowDimensions::Both,
+            },
             [0.2126, 0.7152, 0.0722],
         )
         .expect("valid glow grade");

@@ -824,108 +824,118 @@ pub(super) static PLASMA: Builtin = Builtin {
                 }
                 None => crate::PLASMA_DEFAULT_DEPTH,
             };
-            let grade = crate::PlasmaGrade::new(
-                number(
+            let grade = crate::PlasmaGrade::new(crate::PlasmaParameters {
+                alpha_phase: number(
                     &alpha_phase_id,
                     "alpha_phase",
                     crate::PLASMA_DEFAULT_ALPHA_PHASE,
                 )?,
-                number(&phase_id, "phase", crate::PLASMA_DEFAULT_PHASE)?,
-                number(&red_phase_id, "red_phase", crate::PLASMA_DEFAULT_RED_PHASE)?,
-                number(
+                phase: number(&phase_id, "phase", crate::PLASMA_DEFAULT_PHASE)?,
+                red_phase: number(&red_phase_id, "red_phase", crate::PLASMA_DEFAULT_RED_PHASE)?,
+                green_phase: number(
                     &green_phase_id,
                     "green_phase",
                     crate::PLASMA_DEFAULT_GREEN_PHASE,
                 )?,
-                number(
+                blue_phase: number(
                     &blue_phase_id,
                     "blue_phase",
                     crate::PLASMA_DEFAULT_BLUE_PHASE,
                 )?,
-                center(
-                    &circle_1_center_id,
-                    "circle_1_center",
-                    crate::PLASMA_DEFAULT_CIRCLE_1_CENTER,
-                )?,
-                number(
-                    &circle_1_id,
-                    "circle_1",
-                    crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
-                )?,
-                number(
-                    &circle_1_scale_id,
-                    "circle_1_scale",
-                    crate::PLASMA_DEFAULT_CIRCLE_SCALE,
-                )?,
-                option(
-                    &circle_1_type_id,
-                    "circle_1_type",
-                    crate::PLASMA_DEFAULT_CIRCLE_1_TYPE,
-                )?,
-                center(
-                    &circle_2_center_id,
-                    "circle_2_center",
-                    crate::PLASMA_DEFAULT_CIRCLE_2_CENTER,
-                )?,
-                number(
-                    &circle_2_id,
-                    "circle_2",
-                    crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
-                )?,
-                number(
-                    &circle_2_scale_id,
-                    "circle_2_scale",
-                    crate::PLASMA_DEFAULT_CIRCLE_SCALE,
-                )?,
-                option(
-                    &circle_2_type_id,
-                    "circle_2_type",
-                    crate::PLASMA_DEFAULT_CIRCLE_2_TYPE,
-                )?,
-                center(
-                    &circle_3_center_id,
-                    "circle_3_center",
-                    crate::PLASMA_DEFAULT_CIRCLE_3_CENTER,
-                )?,
-                number(
-                    &circle_3_id,
-                    "circle_3",
-                    crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
-                )?,
-                number(
-                    &circle_3_scale_id,
-                    "circle_3_scale",
-                    crate::PLASMA_DEFAULT_CIRCLE_SCALE,
-                )?,
-                option(
-                    &circle_3_type_id,
-                    "circle_3_type",
-                    crate::PLASMA_DEFAULT_CIRCLE_3_TYPE,
-                )?,
-                center(
-                    &circle_4_center_id,
-                    "circle_4_center",
-                    crate::PLASMA_DEFAULT_CIRCLE_4_CENTER,
-                )?,
-                number(
-                    &circle_4_id,
-                    "circle_4",
-                    crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
-                )?,
-                number(
-                    &circle_4_scale_id,
-                    "circle_4_scale",
-                    crate::PLASMA_DEFAULT_CIRCLE_SCALE,
-                )?,
-                option(
-                    &circle_4_type_id,
-                    "circle_4_type",
-                    crate::PLASMA_DEFAULT_CIRCLE_4_TYPE,
-                )?,
-                number(&scale_id, "scale", crate::PLASMA_DEFAULT_SCALE)?,
+                circles: [
+                    crate::PlasmaCircleParameters {
+                        center: center(
+                            &circle_1_center_id,
+                            "circle_1_center",
+                            crate::PLASMA_DEFAULT_CIRCLE_1_CENTER,
+                        )?,
+                        weight: number(
+                            &circle_1_id,
+                            "circle_1",
+                            crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                        )?,
+                        scale: number(
+                            &circle_1_scale_id,
+                            "circle_1_scale",
+                            crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                        )?,
+                        profile: option(
+                            &circle_1_type_id,
+                            "circle_1_type",
+                            crate::PLASMA_DEFAULT_CIRCLE_1_TYPE,
+                        )?,
+                    },
+                    crate::PlasmaCircleParameters {
+                        center: center(
+                            &circle_2_center_id,
+                            "circle_2_center",
+                            crate::PLASMA_DEFAULT_CIRCLE_2_CENTER,
+                        )?,
+                        weight: number(
+                            &circle_2_id,
+                            "circle_2",
+                            crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                        )?,
+                        scale: number(
+                            &circle_2_scale_id,
+                            "circle_2_scale",
+                            crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                        )?,
+                        profile: option(
+                            &circle_2_type_id,
+                            "circle_2_type",
+                            crate::PLASMA_DEFAULT_CIRCLE_2_TYPE,
+                        )?,
+                    },
+                    crate::PlasmaCircleParameters {
+                        center: center(
+                            &circle_3_center_id,
+                            "circle_3_center",
+                            crate::PLASMA_DEFAULT_CIRCLE_3_CENTER,
+                        )?,
+                        weight: number(
+                            &circle_3_id,
+                            "circle_3",
+                            crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                        )?,
+                        scale: number(
+                            &circle_3_scale_id,
+                            "circle_3_scale",
+                            crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                        )?,
+                        profile: option(
+                            &circle_3_type_id,
+                            "circle_3_type",
+                            crate::PLASMA_DEFAULT_CIRCLE_3_TYPE,
+                        )?,
+                    },
+                    crate::PlasmaCircleParameters {
+                        center: center(
+                            &circle_4_center_id,
+                            "circle_4_center",
+                            crate::PLASMA_DEFAULT_CIRCLE_4_CENTER,
+                        )?,
+                        weight: number(
+                            &circle_4_id,
+                            "circle_4",
+                            crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                        )?,
+                        scale: number(
+                            &circle_4_scale_id,
+                            "circle_4_scale",
+                            crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                        )?,
+                        profile: option(
+                            &circle_4_type_id,
+                            "circle_4_type",
+                            crate::PLASMA_DEFAULT_CIRCLE_4_TYPE,
+                        )?,
+                    },
+                ],
+                scale: number(&scale_id, "scale", crate::PLASMA_DEFAULT_SCALE)?,
                 depth,
-                option(&operation_id, "operation", crate::PLASMA_DEFAULT_OPERATION)?,
-            )
+                operation: option(&operation_id, "operation", crate::PLASMA_DEFAULT_OPERATION)?,
+            })
             .map_err(|error| invalid(format!("plasma: {error}")))?;
             graph.append_unary(EffectRenderOp::Plasma { grade });
             Ok(())
