@@ -434,6 +434,8 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "mosaic" => 1.0,
         // Two shared axis indices and one unfiltered source load.
         "motion_tile" => 1.0,
+        // At most six short spans per row and one unfiltered texel.
+        "kaleidoscope" => 1.6,
         // The plan already counts the six axis draws and reduced block grids.
         "drop_shadow" => match pass {
             EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() >= 32.0 => 4.0,
@@ -571,6 +573,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "radial_shadow" => 4.0,
         "mosaic" => 3.0,
         "motion_tile" => 2.0,
+        "kaleidoscope" => 4.0,
         "drop_shadow" => match pass {
             EffectGpuSpatialPass::DropShadow { grade } if grade.blur_radius() > 0. => 24.0,
             _ => 5.0,

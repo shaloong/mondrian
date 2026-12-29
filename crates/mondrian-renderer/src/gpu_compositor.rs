@@ -1712,14 +1712,20 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let EffectGpuSpatialPass::MotionTile { grade } = pass {
+                    if matches!(
+                        pass,
+                        EffectGpuSpatialPass::MotionTile { .. }
+                            | EffectGpuSpatialPass::Kaleidoscope { .. }
+                    ) {
                         self.spatial
-                            .record_motion_tile(
+                            .record(
                                 device,
                                 encoder,
+                                pass,
                                 &current_texture,
-                                &output.resource().texture,
-                                *grade,
+                                std::slice::from_ref(&output.resource().texture),
+                                width,
+                                height,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: pass.name(),
@@ -5979,6 +5985,7 @@ fn clear_working_texture(
 mod tests {
     mod crop_zoom;
     mod drop_shadow;
+    mod kaleidoscope;
     mod mosaic;
     mod motion_tile;
     mod point_color;

@@ -76,6 +76,7 @@ pub(crate) struct EffectSpatialGpu {
     dead_pixel_fixer: std::sync::OnceLock<crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu>,
     liquify: crate::storage_remap::StorageRemap,
     motion_tile: crate::storage_remap::StorageRemap,
+    kaleidoscope: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -103,6 +104,7 @@ impl EffectSpatialGpu {
             dead_pixel_fixer: std::sync::OnceLock::new(),
             liquify: crate::storage_remap::StorageRemap::liquify(),
             motion_tile: crate::storage_remap::StorageRemap::motion_tile(),
+            kaleidoscope: crate::storage_remap::StorageRemap::kaleidoscope(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -2166,7 +2168,8 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
-            EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. } => Ok(0),
+            EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. }
+            | EffectGpuSpatialPass::Kaleidoscope { .. } => Ok(0),
             EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 Err(EffectSpatialGpuError::UnsupportedPass("ocio_color_space_transform_requires_color_runtime"))
             }
@@ -2293,7 +2296,17 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::MotionTile { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                self.record_motion_tile(device, encoder, source, destination, *grade)?;
+                let indices: Vec<_> =
+                    grade.source_indices(source.width(), source.height()).collect();
+                self.motion_tile.record(device, encoder, source, destination, &indices)?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::Kaleidoscope { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let words = grade.gpu_words(source.width(), source.height()).ok_or(
+                    EffectSpatialGpuError::UnsupportedPass("kaleidoscope_span_layout"),
+                )?;
+                self.kaleidoscope.record(device, encoder, source, destination, &words)?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Mosaic { grade } => {
@@ -3788,18 +3801,6 @@ impl EffectSpatialGpu {
         packet: &mondrian_effects::liquify::LiquifyPacket,
     ) -> Result<(), EffectSpatialGpuError> {
         self.liquify.record(device, encoder, source, output, packet.words())
-    }
-
-    pub(crate) fn record_motion_tile(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        source: &wgpu::Texture,
-        output: &wgpu::Texture,
-        grade: mondrian_effects::MotionTileGrade,
-    ) -> Result<(), EffectSpatialGpuError> {
-        let indices: Vec<_> = grade.source_indices(source.width(), source.height()).collect();
-        self.motion_tile.record(device, encoder, source, output, &indices)
     }
 
     pub(crate) fn record_mapped_surface(

@@ -4,11 +4,36 @@ use wgpu::util::DeviceExt as _;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
+/// A raster-indexed map must describe every row of the bound source.
+/// Liquify validates its variable-size sparse data when building the packet.
+enum Payload {
+    Sparse,
+    ColumnsAndRows,
+    AffineRows,
+}
+
+impl Payload {
+    fn bytes(&self, width: u32, height: u32) -> Option<u64> {
+        match self {
+            Self::Sparse => None,
+            Self::ColumnsAndRows => Some(motion_tile_bytes(width, height)),
+            Self::AffineRows => Some(mondrian_effects::KaleidoscopeGrade::gpu_upload_bytes(
+                height,
+            )),
+        }
+    }
+
+    fn min_bytes(&self) -> u64 {
+        self.bytes(1, 1).unwrap_or(4)
+    }
+}
+
 /// One unfiltered float input and a read-only buffer of effect-specific words.
 /// Delay pipeline creation until the actual device admits the payload.
 pub(crate) struct StorageRemap {
     label: &'static str,
     shader: &'static str,
+    payload: Payload,
     format_error: &'static str,
     budget_error: &'static str,
     pipeline: OnceLock<wgpu::RenderPipeline>,
@@ -19,6 +44,7 @@ impl StorageRemap {
         Self {
             label: "mondrian.liquify",
             shader: include_str!("liquify.wgsl"),
+            payload: Payload::Sparse,
             format_error: "liquify_texture_format",
             budget_error: "liquify_device_budget",
             pipeline: OnceLock::new(),
@@ -29,8 +55,20 @@ impl StorageRemap {
         Self {
             label: "mondrian.motion_tile",
             shader: include_str!("motion_tile.wgsl"),
+            payload: Payload::ColumnsAndRows,
             format_error: "motion_tile_texture_format",
             budget_error: "motion_tile_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn kaleidoscope() -> Self {
+        Self {
+            label: "mondrian.kaleidoscope",
+            shader: include_str!("kaleidoscope.wgsl"),
+            payload: Payload::AffineRows,
+            format_error: "kaleidoscope_texture_format",
+            budget_error: "kaleidoscope_device_budget",
             pipeline: OnceLock::new(),
         }
     }
@@ -57,7 +95,7 @@ impl StorageRemap {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(4),
+                    min_binding_size: wgpu::BufferSize::new(self.payload.min_bytes()),
                 },
                 count: None,
             },
@@ -117,7 +155,17 @@ impl StorageRemap {
         {
             return Err(EffectSpatialGpuError::UnsupportedPass(self.format_error));
         }
-        if !Self::fits(std::mem::size_of_val(words) as u64, &device.limits()) {
+        let bytes = std::mem::size_of_val(words) as u64;
+        if self
+            .payload
+            .bytes(source.width(), source.height())
+            .is_some_and(|expected| bytes != expected)
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass(
+                "spatial_index_map_size",
+            ));
+        }
+        if !Self::fits(bytes, &device.limits()) {
             return Err(EffectSpatialGpuError::UnsupportedPass(self.budget_error));
         }
         let pipeline = self.pipeline.get_or_init(|| self.create_pipeline(device));
@@ -168,6 +216,16 @@ pub(crate) fn motion_tile_bytes(width: u32, height: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kaleidoscope_binding_admits_a_complete_row_and_scales_with_height() {
+        let layout = StorageRemap::kaleidoscope().payload;
+        assert_eq!(layout.min_bytes(), 216);
+        assert_eq!(layout.bytes(1, 8192), Some(216 * 8192));
+        assert_eq!(layout.bytes(8192, 1), Some(216));
+        assert_eq!(StorageRemap::motion_tile().payload.min_bytes(), 8);
+        assert_eq!(StorageRemap::liquify().payload.min_bytes(), 4);
+    }
 
     #[test]
     fn motion_tile_checks_both_binding_limits_and_fragment_storage_support() {

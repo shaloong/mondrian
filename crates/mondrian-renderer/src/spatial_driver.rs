@@ -288,23 +288,22 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 }
                 let mut minimum_draw_passes = 1;
                 let mut exact_draw_pixels = None;
-                let direct_controls = match pass {
-                    EffectGpuSpatialPass::MotionTile { .. } => {
-                        let bytes = crate::storage_remap::motion_tile_bytes(
-                            output.width(),
-                            output.height(),
-                        );
-                        if !crate::storage_remap::StorageRemap::fits(
-                            bytes,
-                            &wgpu::Limits::default(),
-                        ) {
-                            return Err(GpuSpatialChainBlocker::UnsupportedPass {
-                                pass: pass.name(),
-                                detail: "Motion tile exceeds device storage limits".into(),
-                            });
-                        }
-                        Some(bytes)
+                let storage_payload = |bytes| {
+                    if !crate::storage_remap::StorageRemap::fits(bytes, &wgpu::Limits::default()) {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Index map exceeds device storage limits".into(),
+                        });
                     }
+                    Ok(Some(bytes))
+                };
+                let direct_controls = match pass {
+                    EffectGpuSpatialPass::MotionTile { .. } => storage_payload(
+                        crate::storage_remap::motion_tile_bytes(output.width(), output.height()),
+                    )?,
+                    EffectGpuSpatialPass::Kaleidoscope { .. } => storage_payload(
+                        mondrian_effects::KaleidoscopeGrade::gpu_upload_bytes(output.height()),
+                    )?,
                     EffectGpuSpatialPass::Mosaic { grade } => {
                         let plan = crate::mosaic_gpu::MosaicPlan::new(*grade, output);
                         minimum_draw_passes = plan.draws();
