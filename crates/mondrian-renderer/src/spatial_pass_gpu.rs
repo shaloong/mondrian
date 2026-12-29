@@ -70,6 +70,7 @@ pub(crate) struct EffectSpatialGpu {
     light_rays: std::sync::OnceLock<crate::light_rays_gpu::LightRaysGpu>,
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
     surfaces: crate::mapped_surface_gpu::SurfacePipelines,
+    pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
     pub(crate) drop_shadow: crate::drop_shadow_gpu::DropShadowGpu,
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
     dead_pixel_fixer: std::sync::OnceLock<crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu>,
@@ -95,6 +96,7 @@ impl EffectSpatialGpu {
             light_rays: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
+            mosaic: Default::default(),
             drop_shadow: Default::default(),
             paint: std::sync::OnceLock::new(),
             dead_pixel_fixer: std::sync::OnceLock::new(),
@@ -2137,9 +2139,11 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Cartoon { .. } => Ok(3),
             // The ray marches in one full-screen draw over the source.
             EffectGpuSpatialPass::Highlight { .. } => Ok(1),
+            // Intermediate grids and coverage planes are budgeted by their plans.
+            EffectGpuSpatialPass::Mosaic { .. } => Ok(0),
+            EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             // The projection, the tap average and the composite all happen in
             // one full-screen draw over the source.
-            EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             EffectGpuSpatialPass::RadialShadow { .. } => Ok(1),
             // The sweep, the tap average and the composite all happen in one
             // full-screen draw over the source.
@@ -2284,6 +2288,11 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Highlight { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 return Ok(self.record_highlight(device, encoder, *grade, source, destination));
+            }
+            EffectGpuSpatialPass::Mosaic { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.mosaic.record(device, encoder, *grade, source, destination);
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::DropShadow { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;

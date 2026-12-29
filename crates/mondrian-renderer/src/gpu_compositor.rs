@@ -1712,7 +1712,15 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let EffectGpuSpatialPass::DropShadow { grade } = pass {
+                    if let EffectGpuSpatialPass::Mosaic { grade } = pass {
+                        self.spatial.mosaic.record(
+                            device,
+                            encoder,
+                            *grade,
+                            &current_texture,
+                            &output.resource().texture,
+                        );
+                    } else if let EffectGpuSpatialPass::DropShadow { grade } = pass {
                         self.spatial.drop_shadow.record(
                             device,
                             encoder,
@@ -5958,7 +5966,9 @@ fn clear_working_texture(
 mod tests {
     mod crop_zoom;
     mod drop_shadow;
+    mod mosaic;
     mod point_color;
+    mod spatial_parity;
     mod surface_map;
 
     use super::*;

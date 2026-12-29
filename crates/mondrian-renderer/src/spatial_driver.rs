@@ -289,6 +289,12 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 let mut minimum_draw_passes = 1;
                 let mut exact_draw_pixels = None;
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::Mosaic { grade } => {
+                        let plan = crate::mosaic_gpu::MosaicPlan::new(*grade, output);
+                        minimum_draw_passes = plan.draws();
+                        exact_draw_pixels = Some(plan.draw_pixels());
+                        Some(plan.scratch_bytes())
+                    }
                     EffectGpuSpatialPass::DropShadow { grade } => {
                         let plan = crate::drop_shadow_gpu::ShadowPlan::new(*grade, output);
                         minimum_draw_passes = plan.draws();
