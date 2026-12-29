@@ -380,6 +380,8 @@ pub(super) static POSTERIZE: Builtin = Builtin {
     }),
 };
 
+const DEFAULT_TILE_CENTER: f32 = 128.0;
+
 pub(super) static MOTION_TILE: Builtin = Builtin {
     define: |properties, effect_type| {
         define_builtin_property(
@@ -388,7 +390,7 @@ pub(super) static MOTION_TILE: Builtin = Builtin {
             "center_x",
             "拼贴",
             "拼贴中心 X",
-            PropertyValue::Float(128.0),
+            PropertyValue::Float(DEFAULT_TILE_CENTER),
             None,
             None,
             None,
@@ -399,7 +401,7 @@ pub(super) static MOTION_TILE: Builtin = Builtin {
             "center_y",
             "拼贴",
             "拼贴中心 Y",
-            PropertyValue::Float(128.0),
+            PropertyValue::Float(DEFAULT_TILE_CENTER),
             None,
             None,
             None,
@@ -506,8 +508,8 @@ pub(super) static MOTION_TILE: Builtin = Builtin {
             };
             let grade = crate::MotionTileGrade::new(
                 [
-                    effect.evaluate_f32_parameter(&center_x_id, context.time, 128.0),
-                    effect.evaluate_f32_parameter(&center_y_id, context.time, 128.0),
+                    effect.evaluate_f32_parameter(&center_x_id, context.time, DEFAULT_TILE_CENTER),
+                    effect.evaluate_f32_parameter(&center_y_id, context.time, DEFAULT_TILE_CENTER),
                 ],
                 effect.evaluate_f32_parameter(&tile_width_id, context.time, 100.0),
                 effect.evaluate_f32_parameter(&tile_height_id, context.time, 100.0),
@@ -522,7 +524,9 @@ pub(super) static MOTION_TILE: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
-            if !grade.is_identity() {
+            // Before the raster extent is known only the unmodified preset
+            // is a no-op. A centre edit alone translates the repeated field.
+            if !grade.is_identity() || grade.center() != [DEFAULT_TILE_CENTER; 2] {
                 graph.append_unary(EffectRenderOp::MotionTile { grade });
             }
             Ok(())

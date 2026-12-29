@@ -2003,7 +2003,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::BrushStrokes { .. } => 0,
         EffectRenderOp::Bevel { .. } => 0,
         EffectRenderOp::Kaleidoscope { .. } => 0,
-        EffectRenderOp::MotionTile { .. } => 0,
+        EffectRenderOp::MotionTile { .. } => 1,
         EffectRenderOp::Posterize { .. } => 0,
         EffectRenderOp::ColorEmboss { .. } => 1,
         EffectRenderOp::Emboss { .. } => 1,
@@ -3715,6 +3715,9 @@ fn apply_render_op_f32_region_impl<E>(
             )
         }
         EffectRenderOp::MotionTile { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
             crate::motion_tile::apply_motion_tile_f32_controlled(
                 working,
                 region.width as usize,

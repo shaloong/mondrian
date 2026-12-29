@@ -4486,6 +4486,36 @@ fn motion_tile_defaults_compile_to_identity() {
 }
 
 #[test]
+fn motion_tile_centre_alone_translates_and_lowers_as_a_full_frame_pass() {
+    let mut effect = instantiate_effect_node(EffectType::MotionTile).unwrap();
+    effect
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: EffectType::MotionTile.property_path("center_x"),
+            value: PropertyValue::Float(0.),
+        })
+        .unwrap();
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::MotionTile { grade },
+        ..
+    }] = pipeline.stages()
+    else {
+        panic!("expected one motion tile pass")
+    };
+    let op = EffectRenderOp::MotionTile { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    let input = [[2., -0.25, 0., 1.], [0., 1., 0., 0.5]];
+    let output =
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &graph, 0).unwrap();
+    assert_eq!(output.pixels(), &[input[1], input[0]]);
+}
+
+#[test]
 fn motion_tile_authored_state_reaches_the_operation() {
     let mut effect =
         instantiate_effect_node(EffectType::MotionTile).expect("registered motion tile definition");

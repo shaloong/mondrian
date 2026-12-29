@@ -10,8 +10,8 @@
 //! coordinate is clamped, which keeps the edge pixel replicated and avoids
 //! inventing colour.
 //!
-//! The op is a coordinate remap, so it is O(1) per pixel and can run as a
-//! fragment pass on the GPU with the same arithmetic.
+//! Both renderers use the same separable source index calculation. The
+//! fragment pass fetches a single texel from the resolved column and row.
 
 use thiserror::Error;
 
@@ -142,8 +142,8 @@ impl MotionTileGrade {
         self.horizontal_phase
     }
 
-    /// A tile that leaves every pixel untouched: full-size tile, full-size
-    /// output, no mirroring and no phase.
+    /// Whether the tile field has unit geometry and no phase or mirroring.
+    /// This is an identity only when the centre is also the frame centre.
     pub fn is_identity(&self) -> bool {
         !self.mirror_edges
             && self.phase == 0.0
@@ -154,9 +154,8 @@ impl MotionTileGrade {
             && (self.output_height_percent - 100.0).abs() <= f32::EPSILON
     }
 
-    /// Packed GPU controls: `[tile_w, tile_h, out_w, out_h, center_x,
-    /// center_y, phase, horizontal_phase * tile_w]` plus a mirror flag the
-    /// shader reads from `params.w`.
+    /// Resolved geometry for callers inspecting the original eight controls.
+    /// Mirroring is separate. Rendering uses the resolved source indices.
     pub fn gpu_controls(&self, width: u32, height: u32) -> [f32; 8] {
         let (tile_width, tile_height) = self.tile_pixels(width, height);
         let (output_width, output_height) = self.output_pixels(width, height);
@@ -188,31 +187,57 @@ impl MotionTileGrade {
         (output_width, output_height)
     }
 
-    /// Resolves the source coordinate for one destination pixel.
-    pub fn source_pixel(&self, x: u32, y: u32, width: u32, height: u32) -> (usize, usize) {
-        let (tile_width, tile_height) = self.tile_pixels(width, height);
-        // Scale the destination back into the tile field: an output extent
-        // above the frame spreads the same tiles over more pixels.
-        let output_scale_x = (self.output_width_percent / 100.0).max(0.01);
-        let output_scale_y = (self.output_height_percent / 100.0).max(0.01);
-        let mut qx = (x as f32 + 0.5 - self.center[0]) / (tile_width * output_scale_x) + 0.5;
-        let mut qy = (y as f32 + 0.5 - self.center[1]) / (tile_height * output_scale_y) + 0.5;
-        qx -= self.phase / tile_width;
-        qy -= self.phase / tile_height;
-        qx -= self.horizontal_phase;
-        (self.resolve_axis(qx, width), self.resolve_axis(qy, height))
+    fn axes(&self, width: u32, height: u32) -> [TileAxis; 2] {
+        let (w, h) = self.tile_pixels(width, height);
+        let output = [self.output_width_percent, self.output_height_percent];
+        [0, 1].map(|i| {
+            let tile = [w, h][i];
+            TileAxis {
+                length: [width, height][i].max(1),
+                center: self.center[i],
+                period: tile * (output[i] / 100.).max(0.01),
+                phase: self.phase / tile,
+                shift: if i == 0 { self.horizontal_phase } else { 0. },
+                mirror: self.mirror_edges,
+            }
+        })
     }
 
-    /// Resolves a tile-unit coordinate into a source pixel index, mirroring
-    /// odd tiles when the authored flag asks for it.
-    fn resolve_axis(&self, q: f32, extent: u32) -> usize {
-        let index = q.floor();
-        let mut fraction = q - index;
-        if self.mirror_edges && (index as i64).rem_euclid(2) == 1 {
+    /// Source columns followed by source rows. Resolve nearest-neighbour
+    /// decisions once on the host so a GPU cannot round across a tile seam.
+    pub fn source_indices(&self, width: u32, height: u32) -> impl Iterator<Item = u32> {
+        let [horizontal, vertical] = self.axes(width, height);
+        (0..width)
+            .map(move |x| horizontal.index(x))
+            .chain((0..height).map(move |y| vertical.index(y)))
+    }
+
+    /// Resolves the source coordinate for one destination pixel.
+    pub fn source_pixel(&self, x: u32, y: u32, width: u32, height: u32) -> (usize, usize) {
+        let [horizontal, vertical] = self.axes(width, height);
+        (horizontal.index(x) as usize, vertical.index(y) as usize)
+    }
+}
+
+struct TileAxis {
+    length: u32,
+    center: f32,
+    period: f32,
+    phase: f32,
+    shift: f32,
+    mirror: bool,
+}
+
+impl TileAxis {
+    fn index(&self, i: u32) -> u32 {
+        // Preserve the original evaluation order at fractional tile boundaries.
+        let q = (i as f32 + 0.5 - self.center) / self.period + 0.5 - self.phase - self.shift;
+        let tile = q.floor();
+        let mut fraction = q - tile;
+        if self.mirror && (tile as i64).rem_euclid(2) == 1 {
             fraction = 1.0 - fraction;
         }
-        let pixel = (fraction * extent.max(1) as f32).floor();
-        (pixel.max(0.0) as usize).min(extent.max(1) as usize - 1)
+        ((fraction * self.length as f32) as u32).min(self.length - 1)
     }
 }
 
@@ -225,23 +250,44 @@ pub(crate) fn apply_motion_tile_f32_controlled<E>(
     grade: &MotionTileGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 || pixels.len() != width.saturating_mul(height) {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Ok(false);
     }
-    let width = width as u32;
-    let height = height as u32;
-    let source = pixels.to_vec();
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Ok(false);
+    };
     checkpoint()?;
-    for y in 0..height {
-        for x in 0..width {
-            let (source_x, source_y) = grade.source_pixel(x, y, width, height);
-            let source_x = source_x.min(width as usize - 1);
-            let source_y = source_y.min(height as usize - 1);
-            let index = source_y * width as usize + source_x;
-            pixels[y as usize * width as usize + x as usize] = source[index];
+    if grade.is_identity() && grade.center == [w as f32 * 0.5, h as f32 * 0.5] {
+        return Ok(true);
+    }
+    const INTERVAL: usize = 65_536;
+    let mut source = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(INTERVAL) {
+        source.extend_from_slice(chunk);
+        checkpoint()?;
+    }
+
+    // Reuse the horizontal mapping across rows without a second heap allocation.
+    let [horizontal, vertical] = grade.axes(w, h);
+    let mut columns = [0_u32; 1024];
+    let mut written = 0;
+    for start in (0..width).step_by(columns.len()) {
+        let count = (width - start).min(columns.len());
+        let indices = &mut columns[..count];
+        for (i, index) in indices.iter_mut().enumerate() {
+            *index = horizontal.index((start + i) as u32);
         }
-        if y % 512 == 0 {
-            checkpoint()?;
+        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+            let base = vertical.index(y as u32) as usize * width;
+            let input = &source[base..base + width];
+            for (dst, &x) in row[start..start + count].iter_mut().zip(indices.iter()) {
+                *dst = input[x as usize];
+            }
+            written += count;
+            if written >= INTERVAL {
+                checkpoint()?;
+                written = 0;
+            }
         }
     }
     checkpoint()?;
@@ -387,6 +433,78 @@ mod tests {
         assert_eq!(grade.source_pixel(0, 0, 4, 4), (0, 0));
         assert_eq!(grade.source_pixel(2, 2, 4, 4), (2, 2));
         assert_eq!(grade.source_pixel(4, 2, 4, 4), (0, 2));
+    }
+
+    #[test]
+    fn blocked_execution_preserves_the_original_mapping_across_seams() {
+        let (w, h) = (2063, 7);
+        let input = ramp(w, h);
+        for tile in [
+            MotionTileGrade::new([1050.25, -8.5], 30.25, 45., 74.5, 104., true, -11.25, 0.32)
+                .unwrap(),
+            MotionTileGrade::new([0., 0.], 0., 0., 0., 30000., false, 0., 1.).unwrap(),
+            MotionTileGrade::new([64., 0.], 150., 30000., 60., 0., false, 17.5, 0.25).unwrap(),
+        ] {
+            let mut result = input.clone();
+            assert!(motion_tile_frame_f32(&mut result, w, h, &tile));
+            let indices: Vec<_> = tile.source_indices(w as u32, h as u32).collect();
+            assert_eq!(indices.len(), w + h);
+            let original =
+                |i: usize, extent: usize, center: f32, size: f32, scale: f32, shift: f32| {
+                    let length = (extent as f32 * size / 100.).max(1.);
+                    let q = (i as f32 + 0.5 - center) / (length * (scale / 100.).max(0.01)) + 0.5
+                        - tile.phase / length
+                        - shift;
+                    let segment = q.floor();
+                    let mut f = q - segment;
+                    if tile.mirror_edges && (segment as i64).rem_euclid(2) == 1 {
+                        f = 1. - f;
+                    }
+                    ((f * extent as f32).floor() as usize).min(extent - 1)
+                };
+            for (i, pixel) in result.iter().enumerate() {
+                let x = original(
+                    i % w,
+                    w,
+                    tile.center[0],
+                    tile.tile_width_percent,
+                    tile.output_width_percent,
+                    tile.horizontal_phase,
+                );
+                let y = original(
+                    i / w,
+                    h,
+                    tile.center[1],
+                    tile.tile_height_percent,
+                    tile.output_height_percent,
+                    0.,
+                );
+                assert_eq!((indices[i % w], indices[w + i / w]), (x as u32, y as u32));
+                assert_eq!(*pixel, input[y * w + x]);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_can_stop_a_wide_row_during_snapshot_and_remap() {
+        let tile = grade(50., 100., false, 0.);
+        let mut pixels = ramp(131072, 1);
+        for stop in [2, 4] {
+            let mut calls = 0;
+            let result =
+                apply_motion_tile_f32_controlled(&mut pixels, 131072, 1, &tile, &mut || {
+                    calls += 1;
+                    if calls == stop {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert_eq!(result, Err("cancelled"));
+            if stop == 2 {
+                assert_eq!(pixels, ramp(131072, 1));
+            }
+        }
     }
 
     #[test]
