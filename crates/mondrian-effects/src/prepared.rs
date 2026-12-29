@@ -857,57 +857,9 @@ pub(crate) fn validate_effect_schema_in_project(
             }
             crate::three_way_color::ColorWheelDialect::ThreeWay
             | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
-                // The structurally valid bag carries either the 35 Stage-A
-                // identities or all 50 identities. Compare against exactly
-                // that subset of the bound 50-row definition so a preserved
-                // Stage A bag is not asked to materialise secondary rows.
-                let mut bag_ids: Vec<mondrian_core::ParameterId> =
-                    crate::three_way_color::THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS
-                        .iter()
-                        .map(|parameter| {
-                            effect
-                                .effect_type
-                                .parameter_id(parameter)
-                                .expect("builtin Color Wheel Stage-A parameter id")
-                        })
-                        .collect();
-                if dialect == crate::three_way_color::ColorWheelDialect::ThreeWayStageB {
-                    bag_ids.extend(
-                        crate::three_way_color::THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.iter().map(
-                            |parameter| {
-                                effect
-                                    .effect_type
-                                    .parameter_id(parameter)
-                                    .expect("builtin Color Wheel Stage-B parameter id")
-                            },
-                        ),
-                    );
-                }
-                let bag_id_set = bag_ids.iter().collect::<HashSet<_>>();
-                let mut missing = expected
-                    .keys()
-                    .filter(|parameter_id| {
-                        bag_id_set.contains(parameter_id) && !actual.contains_key(*parameter_id)
-                    })
-                    .map(|parameter_id| parameter_id.as_str().to_owned())
-                    .collect::<Vec<_>>();
-                let mut unexpected = actual
-                    .keys()
-                    .filter(|parameter_id| !bag_id_set.contains(parameter_id))
-                    .map(|parameter_id| parameter_id.as_str().to_owned())
-                    .collect::<Vec<_>>();
-                missing.sort_unstable();
-                unexpected.sort_unstable();
-                if !missing.is_empty() || !unexpected.is_empty() {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}"
-                        ),
-                    });
-                }
-                for parameter_id in &bag_ids {
+                // The dialect already proves exact membership and uniqueness.
+                // The bound definition must still accept every stored schema.
+                for (parameter_id, actual_schema) in &actual {
                     let Some(expected_schema) = expected.get(parameter_id) else {
                         return Err(EffectGraphBuildError::InvalidAuthorState {
                             effect_key: effect.effect_type.key(),
@@ -915,13 +867,6 @@ pub(crate) fn validate_effect_schema_in_project(
                             reason: format!(
                                 "bound definition has no schema for parameter `{parameter_id}`"
                             ),
-                        });
-                    };
-                    let Some(actual_schema) = actual.get(parameter_id) else {
-                        return Err(EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: format!("missing parameter schema `{parameter_id}`"),
                         });
                     };
                     if *actual_schema != *expected_schema {
@@ -992,49 +937,8 @@ pub(crate) fn validate_effect_schema_in_project(
             })?;
             return Ok(());
         }
-        // Legacy 19-key bags keep the frozen descriptors and are validated
-        // against the old `PreparedQualifier` contract; they never fall back
-        // into the fresh 41-key (or frozen 39-key Stage-A) path.
-        let legacy = crate::effect::legacy_qualifier_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        if actual.len() != expected_legacy.len() {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "legacy Qualifier carries {} parameters; expected exactly the frozen 19 legacy parameters",
-                    actual.len()
-                ),
-            });
-        }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "unexpected legacy Qualifier parameter schema `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Qualifier parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
+        // Dialect recognition already checks every frozen legacy descriptor.
+        // Value validation still uses the legacy PreparedQualifier contract.
         legacy_qualifier_parameters_valid(effect).map_err(|reason| {
             EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),

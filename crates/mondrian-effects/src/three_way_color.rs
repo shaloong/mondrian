@@ -116,6 +116,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 
 use mondrian_core::{
     automation::PropertyValue, Color, ParameterId, TimelineTime, WorkingColorSpace,
@@ -1831,20 +1832,12 @@ fn color_wheel_parameter_id(parameter: &str) -> ParameterId {
         .unwrap_or_else(|_| panic!("builtin color wheel parameter `{parameter}`"))
 }
 
-fn legacy_parameter_id(parameter: &str) -> ParameterId {
-    color_wheel_parameter_id(parameter)
-}
-
-fn is_legacy_color_wheel_id(parameter_id: &ParameterId) -> bool {
-    LEGACY_COLOR_WHEEL_PARAMETER_IDS
-        .iter()
-        .any(|parameter| &legacy_parameter_id(parameter) == parameter_id)
-}
-
-fn three_way_parameter_id(parameter: &str) -> ParameterId {
-    color_wheel_parameter_id(parameter)
-}
-
+static LEGACY_IDS: LazyLock<[ParameterId; LEGACY_COLOR_WHEEL_PARAMETER_IDS.len()]> =
+    LazyLock::new(|| LEGACY_COLOR_WHEEL_PARAMETER_IDS.map(color_wheel_parameter_id));
+static STAGE_A_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.len()]> =
+    LazyLock::new(|| THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.map(color_wheel_parameter_id));
+static STAGE_B_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.len()]> =
+    LazyLock::new(|| THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.map(color_wheel_parameter_id));
 /// Structurally classifies a `builtin.color_wheel` bag and enforces the
 /// complete-bag rule.
 ///
@@ -1870,63 +1863,48 @@ pub fn color_wheel_dialect(effect: &EffectNode) -> Result<ColorWheelDialect, Str
             effect.effect_type.key()
         ));
     }
-    let stored = effect
-        .properties
-        .iter()
-        .map(|(_, property)| property.descriptor.parameter_id())
-        .collect::<Vec<&ParameterId>>();
-    let mut unique = HashSet::with_capacity(stored.len());
-    for parameter_id in &stored {
-        if !unique.insert(*parameter_id) {
+    let mut stored = HashSet::with_capacity(effect.properties.iter().size_hint().0);
+    for (_, property) in effect.properties.iter() {
+        let id = property.descriptor.parameter_id();
+        if !stored.insert(id) {
             return Err(format!(
-                "duplicate builtin.color_wheel parameter identity `{}`",
-                parameter_id.as_str()
+                "duplicate builtin.color_wheel parameter identity `{id}`"
             ));
         }
     }
-    if stored.iter().all(|parameter_id| is_legacy_color_wheel_id(parameter_id)) {
+    if stored.iter().all(|id| LEGACY_IDS.contains(id)) {
         return Ok(ColorWheelDialect::Legacy);
     }
-    let stage_a_ids = THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.map(three_way_parameter_id);
-    let stage_b_ids = THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.map(color_wheel_parameter_id);
-    let missing_a = stage_a_ids
+    // Unique identities plus exact cardinality prove that no extra keys
+    // were supplied. Build sorted diagnostics only for malformed bags.
+    if STAGE_A_IDS.iter().all(|id| stored.contains(id)) {
+        if stored.len() == STAGE_A_IDS.len() {
+            return Ok(ColorWheelDialect::ThreeWay);
+        }
+        if stored.len() == STAGE_A_IDS.len() + STAGE_B_IDS.len()
+            && STAGE_B_IDS.iter().all(|id| stored.contains(id))
+        {
+            return Ok(ColorWheelDialect::ThreeWayStageB);
+        }
+    }
+    let mut missing = STAGE_A_IDS
         .iter()
-        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
-        .map(|id| id.as_str().to_owned())
+        .chain(STAGE_B_IDS.iter())
+        .filter(|id| !stored.contains(*id))
+        .map(ParameterId::as_str)
         .collect::<Vec<_>>();
-    let missing_b = stage_b_ids
+    let mut present_b = STAGE_B_IDS
         .iter()
-        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let mut present_b = stored
-        .iter()
-        .filter(|stored_id| stage_b_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
-        .map(|id| id.as_str().to_owned())
+        .filter(|id| stored.contains(*id))
+        .map(ParameterId::as_str)
         .collect::<Vec<_>>();
     let mut unexpected = stored
-        .iter()
-        .filter(|stored_id| {
-            !stage_a_ids.iter().any(|stage_a| stage_a.as_str() == stored_id.as_str())
-                && !stage_b_ids.iter().any(|stage_b| stage_b.as_str() == stored_id.as_str())
-        })
-        .map(|id| id.as_str().to_owned())
+        .into_iter()
+        .filter(|id| !STAGE_A_IDS.contains(id) && !STAGE_B_IDS.contains(id))
+        .map(ParameterId::as_str)
         .collect::<Vec<_>>();
-    let mut missing = missing_a.iter().chain(missing_b.iter()).cloned().collect::<Vec<_>>();
     missing.sort_unstable();
     unexpected.sort_unstable();
-    let has_all_a = missing_a.is_empty();
-    let complete_bag_a = has_all_a
-        && stored
-            .iter()
-            .all(|id| stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str()));
-    let complete_bag_b = has_all_a && missing_b.is_empty() && unexpected.is_empty();
-    if complete_bag_b {
-        return Ok(ColorWheelDialect::ThreeWayStageB);
-    }
-    if complete_bag_a {
-        return Ok(ColorWheelDialect::ThreeWay);
-    }
     present_b.sort_unstable();
     Err(format!(
         "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}{}",
@@ -1952,7 +1930,7 @@ pub fn color_wheel_uses_three_way_dialect(effect: &EffectNode) -> bool {
         && effect
             .properties
             .iter()
-            .any(|(_, property)| !is_legacy_color_wheel_id(property.descriptor.parameter_id()))
+            .any(|(_, property)| !LEGACY_IDS.contains(property.descriptor.parameter_id()))
 }
 
 /// Evaluates the canonical three-way bag at `time` and compiles the validated
@@ -1986,14 +1964,14 @@ pub fn three_way_color_parameters(
         return Err(ThreeWayColorError::WrongDialect);
     }
     let number = |parameter: &'static str| -> Result<f32, ThreeWayColorError> {
-        match effect.evaluate_parameter(&three_way_parameter_id(parameter), time) {
+        match effect.evaluate_parameter(&color_wheel_parameter_id(parameter), time) {
             Some(PropertyValue::Float(value)) => Ok(value),
             Some(_) => Err(ThreeWayColorError::WrongType { parameter }),
             None => Err(ThreeWayColorError::MissingParameter { parameter }),
         }
     };
     let color = |parameter: &'static str| -> Result<[f32; 3], ThreeWayColorError> {
-        match effect.evaluate_parameter(&three_way_parameter_id(parameter), time) {
+        match effect.evaluate_parameter(&color_wheel_parameter_id(parameter), time) {
             Some(PropertyValue::Color(Color { r, g, b, .. })) => Ok([r, g, b]),
             Some(_) => Err(ThreeWayColorError::WrongType { parameter }),
             None => Err(ThreeWayColorError::MissingParameter { parameter }),
@@ -2052,22 +2030,22 @@ pub fn three_way_color_parameters(
         parameters.luminance_end_softness = number("luminance_end_softness")?;
         parameters.soften = number("soften")?;
         parameters.edge_thinning = number("edge_thinning")?;
-        parameters.invert = match effect.evaluate_parameter(&three_way_parameter_id("invert"), time)
-        {
-            Some(PropertyValue::Enum(value)) => match value.as_str() {
-                "none" => ThreeWayColorInvert::None,
-                "invert_limit_color" => ThreeWayColorInvert::InvertLimitColor,
-                "invert_mask" => ThreeWayColorInvert::InvertMask,
-                other => {
-                    return Err(ThreeWayColorError::InvalidOption {
-                        parameter: "invert",
-                        value: other.to_owned(),
-                    });
-                }
-            },
-            Some(_) => return Err(ThreeWayColorError::WrongType { parameter: "invert" }),
-            None => return Err(ThreeWayColorError::MissingParameter { parameter: "invert" }),
-        };
+        parameters.invert =
+            match effect.evaluate_parameter(&color_wheel_parameter_id("invert"), time) {
+                Some(PropertyValue::Enum(value)) => match value.as_str() {
+                    "none" => ThreeWayColorInvert::None,
+                    "invert_limit_color" => ThreeWayColorInvert::InvertLimitColor,
+                    "invert_mask" => ThreeWayColorInvert::InvertMask,
+                    other => {
+                        return Err(ThreeWayColorError::InvalidOption {
+                            parameter: "invert",
+                            value: other.to_owned(),
+                        });
+                    }
+                },
+                Some(_) => return Err(ThreeWayColorError::WrongType { parameter: "invert" }),
+                None => return Err(ThreeWayColorError::MissingParameter { parameter: "invert" }),
+            };
     }
     ThreeWayColorGrade::new(parameters, working_color_space)
 }
@@ -2133,6 +2111,27 @@ pub fn apply_three_way_color_rgba_f32_controlled<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_identity_sets_are_disjoint_and_reject_same_size_substitutions() {
+        let all: HashSet<_> =
+            LEGACY_IDS.iter().chain(STAGE_A_IDS.iter()).chain(STAGE_B_IDS.iter()).collect();
+        assert_eq!(all.len(), 4 + 35 + 15);
+        let mut node = crate::instantiate_effect_node(EffectType::ColorWheel).unwrap();
+        let mut mixed = mondrian_core::automation::PropertyBag::default();
+        for (_, property) in node.properties.iter() {
+            let id = property.descriptor.parameter_id();
+            if id != &STAGE_A_IDS[0] && (STAGE_A_IDS.contains(id) || id == &STAGE_B_IDS[0]) {
+                mixed.upsert(property.clone());
+            }
+        }
+        assert_eq!(mixed.iter().count(), 35);
+        node.properties = mixed;
+        let error = color_wheel_dialect(&node).unwrap_err();
+        assert!(error.contains(STAGE_A_IDS[0].as_str()));
+        assert!(error.contains("Stage-B controls present"));
+        assert!(error.contains(STAGE_B_IDS[0].as_str()));
+    }
 
     const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
     const WORKING_SPACES: [WorkingColorSpace; 4] = [

@@ -86,11 +86,14 @@
 //! kernel is deterministic, stateless and checkpointed at entry, per row band
 //! and per 4096-pixel output chunk.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
-use mondrian_core::automation::{QualifierSampleOperation, QualifierSampleSet};
+use mondrian_core::automation::{
+    ParameterSchema, PropertyBag, QualifierSampleOperation, QualifierSampleSet,
+};
 use mondrian_core::effect_data::{EffectNode, EffectType};
-use mondrian_core::{TimelineTime, WorkingColorSpace};
+use mondrian_core::{ParameterId, TimelineTime, WorkingColorSpace};
 use sha2::{Digest, Sha256};
 
 use crate::qualifier::QualifierMode;
@@ -109,33 +112,6 @@ const FINGERPRINT_DOMAIN: &[u8] = b"mondrian.qualifier-keyer.v1";
 const CHECKPOINT_PIXELS: usize = 4096;
 /// Number of separable fractional-box passes used by the blur approximation.
 const GAUSSIAN_BOX_PASS_COUNT: usize = 3;
-
-/// The 20 Stage-A plus 2 Stage-B properties that select the fresh HSL Keyer
-/// dialect.
-pub(crate) const KEY14_NEW_PARAMETERS: [&str; 22] = [
-    "use_hue",
-    "use_saturation",
-    "use_luminance",
-    "pre_filter",
-    "black_clip",
-    "white_clip",
-    "in_out_ratio",
-    "morph_operation",
-    "morph_shape",
-    "morph_radius",
-    "morph_iterations",
-    "shadow",
-    "midtone",
-    "highlight",
-    "post_filter",
-    "garbage_matte_shape",
-    "garbage_matte_softness",
-    "garbage_matte_invert",
-    "garbage_matte_center",
-    "garbage_matte_width",
-    "garbage_matte_height",
-    "garbage_matte_rotation",
-];
 
 /// The two Stage-B filter controls. A Stage-A 39-key bag omits both and reads
 /// them as `0.0`; a bag carrying exactly one of them is partial and rejected.
@@ -506,86 +482,72 @@ fn qualifier_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
     })
 }
 
-fn is_key14_new_parameter(parameter_id: &mondrian_core::ParameterId) -> bool {
-    KEY14_NEW_PARAMETERS
-        .iter()
-        .any(|parameter| &qualifier_parameter_id(parameter) == parameter_id)
-}
+// Keep only immutable definition data. A placement's paths, values and
+// animation are never shared or part of dialect identity.
+type SchemaIndex = HashMap<ParameterId, ParameterSchema>;
 
-fn is_key14_filter_parameter(parameter_id: &mondrian_core::ParameterId) -> bool {
-    KEY14_FILTER_PARAMETERS
-        .iter()
-        .any(|parameter| &qualifier_parameter_id(parameter) == parameter_id)
-}
-
-/// The frozen 39-key Stage-A fresh schema: today's fresh bag without the two
-/// Stage-B filter descriptors. Used only for exact Stage-A bag recognition.
-fn stage_a_qualifier_properties() -> mondrian_core::automation::PropertyBag {
-    let fresh = crate::effect::fresh_qualifier_properties();
-    let mut stage_a = mondrian_core::automation::PropertyBag::default();
-    for (_, property) in fresh.iter() {
-        if !is_key14_filter_parameter(property.descriptor.parameter_id()) {
-            stage_a.upsert(property.clone());
-        }
-    }
-    stage_a
-}
-
-fn describe_bag_difference(
-    effect: &EffectNode,
-    expected: &mondrian_core::automation::PropertyBag,
-    label: &str,
-) -> Result<(), String> {
-    use std::collections::HashMap;
-    let expected_map = expected
+fn index_schemas(properties: PropertyBag) -> SchemaIndex {
+    properties
         .iter()
         .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                property.descriptor.schema.clone(),
-            )
+            let schema = &property.descriptor.schema;
+            (schema.parameter_id.clone(), schema.clone())
         })
-        .collect::<HashMap<_, _>>();
-    let mut actual_count = HashMap::<mondrian_core::ParameterId, usize>::new();
+        .collect()
+}
+
+static LEGACY: LazyLock<SchemaIndex> =
+    LazyLock::new(|| index_schemas(crate::effect::legacy_qualifier_properties()));
+static FRESH: LazyLock<SchemaIndex> =
+    LazyLock::new(|| index_schemas(crate::effect::fresh_qualifier_properties()));
+static FILTERS: LazyLock<[ParameterId; 2]> =
+    LazyLock::new(|| KEY14_FILTER_PARAMETERS.map(qualifier_parameter_id));
+
+fn check_schemas(
+    effect: &EffectNode,
+    expected: &SchemaIndex,
+    omitted: &[ParameterId],
+    label: &str,
+) -> Result<(), String> {
+    let mut actual_count = HashMap::with_capacity(expected.len());
     let mut unexpected = Vec::new();
+    let mut stale = None;
     for (_, property) in effect.properties.iter() {
-        let id = property.descriptor.parameter_id().clone();
-        let count = actual_count.entry(id.clone()).or_insert(0);
-        *count += 1;
-        if !expected_map.contains_key(&id) {
-            unexpected.push(id.as_str().to_owned());
+        let id = property.descriptor.parameter_id();
+        *actual_count.entry(id).or_insert(0usize) += 1;
+        match expected.get(id) {
+            Some(schema) if !omitted.contains(id) => {
+                if schema != &property.descriptor.schema {
+                    stale.get_or_insert(id);
+                }
+            }
+            _ => unexpected.push(id.as_str()),
         }
     }
     let mut duplicate = actual_count
         .iter()
         .filter(|(_, count)| **count > 1)
-        .map(|(id, _)| id.as_str().to_owned())
+        .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>();
     duplicate.sort_unstable();
-    let mut missing = expected_map
+    let mut missing = expected
         .keys()
-        .filter(|id| !actual_count.contains_key(*id))
-        .map(|id| id.as_str().to_owned())
+        .filter(|id| !omitted.contains(id) && !actual_count.contains_key(*id))
+        .map(|id| id.as_str())
         .collect::<Vec<_>>();
     missing.sort_unstable();
     unexpected.sort_unstable();
     if !missing.is_empty() || !unexpected.is_empty() || !duplicate.is_empty() {
         return Err(format!(
             "{label} must carry exactly the {} declared parameters; missing: {missing:?}; unexpected: {unexpected:?}; duplicate: {duplicate:?}",
-            expected_map.len()
+            expected.len() - omitted.len()
         ));
     }
-    // Exact parameter identity set first, then exact schemas. Placed nodes
-    // namespace authoring paths, so only the schema is descriptor identity.
-    for (_, property) in effect.properties.iter() {
-        let id = property.descriptor.parameter_id();
-        let expected_schema = expected_map.get(id).expect("exact parameter set proven above");
-        if &property.descriptor.schema != expected_schema {
-            return Err(format!(
-                "{label} parameter `{}` schema differs from the frozen contract",
-                id.as_str()
-            ));
-        }
+    // Report incomplete or duplicate identities before descriptor differences.
+    if let Some(id) = stale {
+        return Err(format!(
+            "{label} parameter `{id}` schema differs from the frozen contract"
+        ));
     }
     Ok(())
 }
@@ -602,34 +564,21 @@ pub fn qualifier_keyer_dialect(effect: &EffectNode) -> Result<QualifierKeyerDial
     if effect.effect_type != EffectType::Qualifier {
         return Err("HSL Keyer dialect requested for another effect type".to_owned());
     }
-    let fresh = crate::effect::fresh_qualifier_properties();
-    let has_new_key = effect
-        .properties
-        .iter()
-        .any(|(_, property)| is_key14_new_parameter(property.descriptor.parameter_id()));
-    if has_new_key {
-        let full_error = describe_bag_difference(effect, &fresh, "HSL Keyer").err();
-        if full_error.is_none() {
-            return Ok(QualifierKeyerDialect::HslKeyer);
-        }
-        let has_filter = effect
-            .properties
-            .iter()
-            .any(|(_, property)| is_key14_filter_parameter(property.descriptor.parameter_id()));
-        if !has_filter {
-            let stage_a = stage_a_qualifier_properties();
-            match describe_bag_difference(effect, &stage_a, "HSL Keyer") {
-                Ok(()) => return Ok(QualifierKeyerDialect::HslKeyer),
-                // A Stage-A candidate with no filter key gets the clearer
-                // 39-key error (for example a missing Stage-A control).
-                Err(stage_a_error) => return Err(stage_a_error),
-            }
-        }
-        return Err(full_error.expect("full fresh mismatch was just observed"));
+    // New controls are the set difference between the two frozen schemas.
+    // Keep incomplete Stage A diagnostics scoped to the 39 original controls.
+    let ids = || effect.properties.iter().map(|(_, p)| p.descriptor.parameter_id());
+    if ids().any(|id| FRESH.contains_key(id) && !LEGACY.contains_key(id)) {
+        let omitted = if ids().any(|id| FILTERS.contains(id)) {
+            &[][..]
+        } else {
+            FILTERS.as_slice()
+        };
+        check_schemas(effect, &FRESH, omitted, "HSL Keyer")?;
+        Ok(QualifierKeyerDialect::HslKeyer)
+    } else {
+        check_schemas(effect, &LEGACY, &[], "legacy Qualifier")?;
+        Ok(QualifierKeyerDialect::Legacy)
     }
-    let legacy = crate::effect::legacy_qualifier_properties();
-    describe_bag_difference(effect, &legacy, "legacy Qualifier")?;
-    Ok(QualifierKeyerDialect::Legacy)
 }
 
 fn finite(value: f32, parameter: &'static str) -> Result<f32, QualifierKeyerError> {
@@ -1987,6 +1936,37 @@ mod tests {
     use super::*;
     use crate::{PreparedQualifier, QualifierAuthoring};
     use mondrian_core::automation::{QualifierSample, QualifierSampleSet};
+
+    #[test]
+    fn frozen_keyer_schemas_do_not_capture_placement_or_later_edits() {
+        assert_eq!(LEGACY.len(), 19);
+        assert_eq!(FRESH.len(), 41);
+        assert!(LEGACY.keys().all(|id| FRESH.contains_key(id)));
+        assert!(FILTERS.iter().all(|id| FRESH.contains_key(id) && !LEGACY.contains_key(id)));
+        let mut node = crate::instantiate_effect_node(EffectType::Qualifier).unwrap();
+        let original = node.clone();
+        let mut stage_a = PropertyBag::default();
+        for (_, property) in original.properties.iter() {
+            if !FILTERS.contains(property.descriptor.parameter_id()) {
+                let mut placed = property.clone();
+                placed.descriptor.path = format!("placed.{}", placed.descriptor.path);
+                stage_a.upsert(placed);
+            }
+        }
+        node.properties = stage_a;
+        assert_eq!(
+            qualifier_keyer_dialect(&node),
+            Ok(QualifierKeyerDialect::HslKeyer)
+        );
+        let mut stale = node.properties.iter().next().unwrap().1.clone();
+        stale.descriptor.schema.schema_version += 1;
+        node.properties.upsert(stale);
+        assert!(qualifier_keyer_dialect(&node).unwrap_err().contains("schema differs"));
+        assert_eq!(
+            qualifier_keyer_dialect(&original),
+            Ok(QualifierKeyerDialect::HslKeyer)
+        );
+    }
 
     const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
 

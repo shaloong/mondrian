@@ -868,7 +868,7 @@ operation that produces opaque grayscale. The preview switch therefore has
 `Topology` cache impact, while the structured sample set has ordinary `Value`
 impact. Preview and Export compile and execute the same graph.
 
-`PreparedQualifier` is the sole execution interpretation for both HSL and 3D
+The frozen 19-parameter layout uses `PreparedQualifier` for both HSL and 3D
 selection. HSL uses circular hue plus bounded saturation/luminance ranges in
 the exact working-space luminance basis and safely maps negative/extended
 scene-linear samples. The 3D mode evaluates up to sixteen normalized RGB-cube
@@ -880,6 +880,13 @@ identity. CPU execution uses two bounded scalar scratch planes; GPU execution
 uses one, two, or four explicit passes according to the admitted refinement.
 No UI-private key color, hidden matte allocation, or Preview-only algorithm is
 allowed.
+
+The same persisted key also admits the HSL Keyer layouts with 39 or 41
+parameters. Both use `PreparedQualifierKeyer` on the full-frame Float32 CPU
+path. The 39-parameter layout supplies zero for both filters. Supplying only
+one filter is an error. Inversion precedes matte refinement and must not be
+repeated at the preview or mask node. The legacy GPU implementation remains
+specific to the original layout.
 
 `builtin.luma_key` reuses this graph contract. Its threshold and softness
 select bright pixels from tone-mapped positive working-space luminance; the
@@ -1027,15 +1034,28 @@ exact Linear Rec.709, Linear Rec.2020, Linear P3-D65, or ACEScg/AP1 matrices.
 The compiled matrix is the sole CPU/GPU payload, so neither backend reinterprets
 color temperature and extended scene-linear/HDR values are not clipped.
 
-Primaries retains the persisted compatibility identity `builtin.color_wheel`
-while presenting itself as `Primaries`. Its executable contract is
-shadow-preserving Lift, Gain, signed reciprocal Gamma, then final Offset. ASC
+The persisted identity `builtin.color_wheel` admits any saved subset of the
+four legacy Primaries controls. Missing values retain their legacy defaults.
+Their executable contract is shadow-preserving Lift, Gain, signed reciprocal
+Gamma, then final Offset. ASC
 CDL has the new stable identity `builtin.asc_cdl` and implements the v1.2
 no-clamp SOP formula followed by Saturation using the fixed ASC Rec.709
 coefficients `[0.2126, 0.7152, 0.0722]`. Both operations preserve positive HDR
 headroom. All three grade families use the same typed, animatable PropertyBag,
 CPU Float32 reference, GPU Float32 lowering, graph/cache identity, Preview, and
 Export path.
+
+Three-Way Color also uses `builtin.color_wheel`. It requires exactly the 35
+primary controls or all 50 primary and secondary controls. The shorter layout
+keeps the secondary correction neutral. Both layouts run on the full-frame
+Float32 CPU path. They cannot use the Primaries GPU operation.
+
+Both Qualifier and Color Wheel recognize layouts by stable parameter IDs.
+Only immutable definition data is shared between instances. Classification
+checks for duplicate, missing and unexpected identities even if the number
+of stored parameters matches. Placement paths do not participate. Preparation
+checks schemas against the applicable definition, and evaluation reads
+animated values at the requested time.
 
 Crop is one ordinary built-in Effect, not a second `Clip` geometry model. Its
 four stable, animatable percent parameters evaluate to normalized source-edge
