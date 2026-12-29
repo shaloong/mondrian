@@ -9,6 +9,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 enum Payload {
     Sparse,
     Fixed(u64),
+    Bulge,
     ColumnsAndRows,
     AffineRows,
 }
@@ -18,6 +19,9 @@ impl Payload {
         match self {
             Self::Sparse => None,
             Self::Fixed(size) => Some(*size),
+            Self::Bulge => Some(mondrian_effects::BulgeGrade::gpu_upload_bytes(
+                width, height,
+            )),
             Self::ColumnsAndRows => Some(motion_tile_bytes(width, height)),
             Self::AffineRows => Some(mondrian_effects::KaleidoscopeGrade::gpu_upload_bytes(
                 height,
@@ -49,6 +53,21 @@ impl StorageRemap {
             payload: Payload::Sparse,
             format_error: "liquify_texture_format",
             budget_error: "liquify_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn bulge() -> Self {
+        Self {
+            label: "mondrian.bulge",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("bulge.wgsl")
+            ),
+            payload: Payload::Bulge,
+            format_error: "bulge_texture_format",
+            budget_error: "bulge_device_budget",
             pipeline: OnceLock::new(),
         }
     }

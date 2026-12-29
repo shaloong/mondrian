@@ -114,7 +114,6 @@ kernels! {
     Transform => (Spatial, Primary, "transform", "fs_transform"),
     TurbulentDisplace => (Spatial, Primary, "turbulent-displace", "fs_turbulent_displace"),
     LensFlare => (Spatial, Primary, "lens-flare", "fs_lens_flare"),
-    Bulge => (Spatial, Primary, "bulge", "fs_bulge"),
     LinearColorKey => (Spatial, Primary, "linear_color_key", "fs_linear_color_key"),
     ColorOffset => (Spatial, Primary, "color_offset", "fs_color_offset"),
     GrowBounds => (Spatial, Primary, "grow-bounds", "fs_grow_bounds"),

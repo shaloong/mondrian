@@ -386,6 +386,9 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Bulge { grade } = pass {
+        return if grade.antialias() { 8. } else { 2. };
+    }
     if let EffectGpuSpatialPass::BrushStrokes { grade } = pass {
         // Two jitter axes once per output, then a clamped load per tap.
         return 1.5 + 0.35 * f64::from(grade.taps());
@@ -563,6 +566,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Bulge { grade } = pass {
+        return if grade.antialias() { 32. } else { 8. };
+    }
     if let EffectGpuSpatialPass::BrushStrokes { grade } = pass {
         return 3.0 + 0.9 * f64::from(grade.taps());
     }

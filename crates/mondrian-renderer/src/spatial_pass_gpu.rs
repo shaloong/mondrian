@@ -79,6 +79,7 @@ pub(crate) struct EffectSpatialGpu {
     kaleidoscope: crate::storage_remap::StorageRemap,
     scatter: crate::storage_remap::StorageRemap,
     brush_strokes: crate::storage_remap::StorageRemap,
+    bulge: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -109,46 +110,11 @@ impl EffectSpatialGpu {
             kaleidoscope: crate::storage_remap::StorageRemap::kaleidoscope(),
             scatter: crate::storage_remap::StorageRemap::scatter(),
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
+            bulge: crate::storage_remap::StorageRemap::bulge(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
         }
-    }
-
-    /// Records the bulge magnification stage.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_bulge(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Bulge,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
     }
 
     /// Records the linear colour key stage.
@@ -2185,7 +2151,7 @@ impl EffectSpatialGpu {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(1),
-            EffectGpuSpatialPass::Bulge { .. } => Ok(1),
+            EffectGpuSpatialPass::Bulge { .. } => Ok(0),
             EffectGpuSpatialPass::Split { .. } => Ok(1),
             EffectGpuSpatialPass::LinearColorKey { .. } => Ok(1),
             EffectGpuSpatialPass::ColorOffset { .. } => Ok(1),
@@ -2836,17 +2802,9 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Bulge { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_bulge(
-                    device,
-                    encoder,
-                    params,
-                    extra,
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade.gpu_words(source.width(), source.height());
+                self.bulge.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::LinearColorKey { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -10232,6 +10190,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         pixels[17] = [0.0, 0.0, 0.0, 0.0];
         pixels[63] = [2.5, -0.75, 1.25, 0.5];
+        pixels[65] = [1.25, -0.25, 0.5, 1. / 65535.];
         for (radius, centre, height_value, taper, antialias, pinned) in [
             (
                 [3.5_f32, 3.0],
@@ -10243,6 +10202,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             ),
             ([5.0, 2.0], [3.0, 7.0], -1.5, 2.0, true, false),
             ([4.0, 4.0], [10.0, 9.0], 2.0, 0.0, false, true),
+            ([8.125, 4.25], [-0.35, 5.125], -1.25, 2.5, true, true),
+            ([8., 4.], [f32::MAX, -f32::MAX], -4., 0., true, true),
         ] {
             let grade = mondrian_effects::BulgeGrade::new(
                 radius,
@@ -10267,15 +10228,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.bulge-encoder"),
                 });
-            let (params, extra) = grade.gpu_controls();
             let output = executor
-                .record_bulge(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
+                    &EffectGpuSpatialPass::Bulge { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )

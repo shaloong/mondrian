@@ -1718,6 +1718,7 @@ impl GpuFrameCompositor {
                             | EffectGpuSpatialPass::Kaleidoscope { .. }
                             | EffectGpuSpatialPass::Scatter { .. }
                             | EffectGpuSpatialPass::BrushStrokes { .. }
+                            | EffectGpuSpatialPass::Bulge { .. }
                             | EffectGpuSpatialPass::Bevel { .. }
                             | EffectGpuSpatialPass::CropZoom { .. }
                     ) {
@@ -5981,6 +5982,7 @@ fn clear_working_texture(
 mod tests {
     mod bevel;
     mod brush_strokes;
+    mod bulge;
     mod crop_zoom;
     mod drop_shadow;
     mod kaleidoscope;

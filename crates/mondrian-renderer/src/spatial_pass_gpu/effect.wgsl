@@ -1236,45 +1236,6 @@ fn sample_nearest_premultiplied(x: f32, y: f32) -> vec4<f32> {
     return premultiply(load_clamped(vec2<i32>(rounded)));
 }
 
-/// Ellipse-normalised magnification for one bulge sample.
-fn bulge_magnification(distance: f32, height: f32, taper: f32, rim_pixels: f32) -> f32 {
-    let factor = exp2(height);
-    if (distance <= 1.0) {
-        let falloff = 1.0 - distance * distance;
-        return 1.0 + (factor - 1.0) * falloff * falloff;
-    }
-    if (taper <= 1.0e-6 || rim_pixels <= 1.0e-6) {
-        return 1.0;
-    }
-    let beyond = (distance - 1.0) * rim_pixels;
-    if (beyond >= taper) {
-        return 1.0;
-    }
-    let falloff = 1.0 - beyond / taper;
-    return 1.0 + (factor - 1.0) * falloff * falloff;
-}
-
-/// Maps one destination coordinate back into the source frame.
-fn bulge_sample_position(coordinate: vec2<f32>) -> vec2<f32> {
-    let centre = uniforms.params.xy;
-    let radius = vec2<f32>(max(uniforms.params.z, 1.0e-6), max(uniforms.params.w, 1.0e-6));
-    let height = uniforms.extra.x;
-    let taper = uniforms.extra.y;
-    let pinned = uniforms.extra.w > 0.5;
-    let delta = coordinate - centre;
-    let normalized = delta / radius;
-    let distance = length(normalized);
-    if (distance <= 1.0e-6) {
-        return coordinate;
-    }
-    if (pinned && distance > 1.0) {
-        return centre + normalized / distance * radius;
-    }
-    let rim = min(radius.x, radius.y);
-    let magnification = max(bulge_magnification(distance, height, taper, rim), 1.0e-6);
-    return centre + delta / magnification;
-}
-
 /// Normalised chromaticity `(r, g) / (r + g + b)` with the same fallback as the CPU key.
 fn linear_key_chromaticity(rgb: vec3<f32>) -> vec2<f32> {
     let total = rgb.r + rgb.g + rgb.b;
@@ -1555,32 +1516,6 @@ fn fs_roughen_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     let aim_colour = select(own, tint, ((menu - 1u) % 2u) == 1u);
     let blended = final_alpha * mix(own, aim_colour, fill);
     return unpremultiply(vec4<f32>(blended, final_alpha));
-}
-
-/// Bulge: magnifies an elliptical region of the frame.
-@fragment
-fn fs_bulge(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = position.xy - vec2<f32>(0.5);
-    let antialias = uniforms.extra.z > 0.5;
-    let offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.25, -0.25),
-        vec2<f32>(0.25, -0.25),
-        vec2<f32>(-0.25, 0.25),
-        vec2<f32>(0.25, 0.25),
-    );
-    var accumulated = vec4<f32>(0.0);
-    var taps = 1.0;
-    if (antialias) {
-        taps = 4.0;
-        for (var index = 0; index < 4; index = index + 1) {
-            let sampled = bulge_sample_position(pixel + offsets[index]);
-            accumulated += sample_bilinear_premultiplied(sampled.x, sampled.y);
-        }
-    } else {
-        let sampled = bulge_sample_position(pixel);
-        accumulated = sample_bilinear_premultiplied(sampled.x, sampled.y);
-    }
-    return unpremultiply(accumulated / taps);
 }
 
 /// Ghost position along the light-centre axis for one lens preset.
