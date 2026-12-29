@@ -1720,6 +1720,7 @@ impl GpuFrameCompositor {
                             | EffectGpuSpatialPass::BrushStrokes { .. }
                             | EffectGpuSpatialPass::Bulge { .. }
                             | EffectGpuSpatialPass::Plasma { .. }
+                            | EffectGpuSpatialPass::WaveWarp { .. }
                             | EffectGpuSpatialPass::Flip { .. }
                             | EffectGpuSpatialPass::Bevel { .. }
                             | EffectGpuSpatialPass::CropZoom { .. }
@@ -5996,6 +5997,7 @@ mod tests {
     mod scatter;
     mod spatial_parity;
     mod surface_map;
+    mod wave_warp;
 
     use super::*;
     use mondrian_core::{

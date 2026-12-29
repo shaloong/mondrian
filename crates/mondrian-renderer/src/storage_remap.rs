@@ -5,9 +5,9 @@ use wgpu::util::DeviceExt as _;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 /// A raster-indexed map must describe every row of the bound source.
-/// Liquify validates its variable-size sparse data when building the packet.
+/// Variable-size packets are validated by the effect when it builds them.
 enum Payload {
-    Sparse,
+    Variable { minimum: u64 },
     Fixed(u64),
     Raster(fn(u32, u32) -> u64),
 }
@@ -15,14 +15,18 @@ enum Payload {
 impl Payload {
     fn bytes(&self, width: u32, height: u32) -> Option<u64> {
         match self {
-            Self::Sparse => None,
+            Self::Variable { .. } => None,
             Self::Fixed(size) => Some(*size),
             Self::Raster(bytes) => Some(bytes(width, height)),
         }
     }
 
     fn min_bytes(&self) -> u64 {
-        self.bytes(1, 1).unwrap_or(4)
+        match self {
+            Self::Variable { minimum } => *minimum,
+            Self::Fixed(size) => *size,
+            Self::Raster(bytes) => bytes(1, 1),
+        }
     }
 }
 
@@ -42,9 +46,25 @@ impl StorageRemap {
         Self {
             label: "mondrian.liquify",
             shader: include_str!("liquify.wgsl"),
-            payload: Payload::Sparse,
+            payload: Payload::Variable { minimum: 4 },
             format_error: "liquify_texture_format",
             budget_error: "liquify_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn wave_warp() -> Self {
+        Self {
+            label: "mondrian.wave-warp",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("wave_warp.wgsl")
+            ),
+            // Eight header words and at least one four-word sample per axis.
+            payload: Payload::Variable { minimum: 64 },
+            format_error: "wave_warp_texture_format",
+            budget_error: "wave_warp_device_budget",
             pipeline: OnceLock::new(),
         }
     }
@@ -216,10 +236,11 @@ impl StorageRemap {
             return Err(EffectSpatialGpuError::UnsupportedPass(self.format_error));
         }
         let bytes = std::mem::size_of_val(words) as u64;
-        if self
-            .payload
-            .bytes(source.width(), source.height())
-            .is_some_and(|expected| bytes != expected)
+        if bytes < self.payload.min_bytes()
+            || self
+                .payload
+                .bytes(source.width(), source.height())
+                .is_some_and(|expected| bytes != expected)
         {
             return Err(EffectSpatialGpuError::UnsupportedPass(
                 "spatial_index_map_size",

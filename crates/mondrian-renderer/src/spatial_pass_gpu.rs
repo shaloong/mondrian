@@ -81,6 +81,7 @@ pub(crate) struct EffectSpatialGpu {
     brush_strokes: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
     plasma: crate::storage_remap::StorageRemap,
+    wave_warp: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -113,6 +114,7 @@ impl EffectSpatialGpu {
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
             plasma: crate::storage_remap::StorageRemap::plasma(),
+            wave_warp: crate::storage_remap::StorageRemap::wave_warp(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -255,41 +257,6 @@ impl EffectSpatialGpu {
             device,
             encoder,
             Kernel::Ripple,
-            &input_view,
-            &output_view,
-            &uniforms,
-        );
-        Ok(destination.clone())
-    }
-    /// Records the wave warp pass.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_wave_warp(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniforms = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::WaveWarp,
             &input_view,
             &output_view,
             &uniforms,
@@ -1968,7 +1935,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(1),
             EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(1),
-            EffectGpuSpatialPass::WaveWarp { .. } => Ok(1),
+            EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
             EffectGpuSpatialPass::Transform { .. } => Ok(1),
             EffectGpuSpatialPass::StabilizationWarp { .. } | EffectGpuSpatialPass::CornerPin { .. } => Ok(1),
             EffectGpuSpatialPass::TurbulentDisplace { .. } => Ok(1),
@@ -2852,17 +2819,11 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::WaveWarp { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_wave_warp(
-                    device,
-                    encoder,
-                    params,
-                    extra,
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade.gpu_words(source.width(), source.height()).ok_or(
+                    EffectSpatialGpuError::UnsupportedPass("wave_warp_axis_layout"),
+                )?;
+                self.wave_warp.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Transform { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -6106,6 +6067,7 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 #[cfg(test)]
 mod tests {
     mod plasma;
+    mod wave_warp;
 
     use super::*;
     use mondrian_effects::find_edges::{find_edges_frame_f32, FindEdgesGrade};
@@ -7958,15 +7920,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.wave-warp-encoder"),
                 });
-            let (params, extra) = grade.gpu_controls();
             let output = executor
-                .record_wave_warp(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
+                    &EffectGpuSpatialPass::WaveWarp { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
