@@ -5815,12 +5815,12 @@ fn run_cpal_av_external_smoke(
                 };
                 let (stream_generation, recovery) =
                     recover(state, realtime, &mut gpu_summary, stream_generation)?;
+                let prepared_memory = ProfessionalProcessMemorySampler::prepare()?;
                 state.begin_playback_evidence_run(
                     mondrian_playback::PlaybackEvidenceConfig::default(),
                 )?;
                 let observation_started = Instant::now();
-                let process_memory_sampler =
-                    ProfessionalProcessMemorySampler::start(observation_started)?;
+                let process_memory_sampler = prepared_memory.start(observation_started)?;
                 let mut process_memory_evidence = PreviewProcessMemoryEvidenceCollector::default();
                 let mut readiness = PreviewReadinessCounts::default();
                 for _ in 0..frame_count {
@@ -6109,6 +6109,7 @@ fn run_professional_cpal_av_probe(
             };
             let initial_audio = state.audio_playback_snapshot();
 
+            let prepared_memory = ProfessionalProcessMemorySampler::prepare()?;
             state
                 .begin_playback_evidence_run(mondrian_playback::PlaybackEvidenceConfig::default())?;
             let mut process_memory_evidence = PreviewProcessMemoryEvidenceCollector::default();
@@ -6117,8 +6118,7 @@ fn run_professional_cpal_av_probe(
             // evidence, including the controlled device-loss/recovery interval. Starting
             // after recovery made a valid 30-minute run appear about one second short.
             let observation_started = Instant::now();
-            let process_memory_sampler =
-                ProfessionalProcessMemorySampler::start(observation_started)?;
+            let process_memory_sampler = prepared_memory.start(observation_started)?;
             let recovery_started = Instant::now();
             state.request_controlled_audio_output_recycle(initial_stream_generation)?;
             let recovery = wait_for_production_av_recovery(
@@ -7937,12 +7937,12 @@ fn run_preview_media_continuous_playback_probe(
                     // priming has established a presentable current frame. Startup
                     // skips remain observable in Preview diagnostics but must not be
                     // charged to the later fixed-size clock-displacement ledger.
+                    let prepared_memory = ProfessionalProcessMemorySampler::prepare()?;
                     state.begin_playback_evidence_run(
                         mondrian_playback::PlaybackEvidenceConfig::default(),
                     )?;
                     let playback_started = Instant::now();
-                    process_memory_sampler =
-                        Some(ProfessionalProcessMemorySampler::start(playback_started)?);
+                    process_memory_sampler = Some(prepared_memory.start(playback_started)?);
                     let start_frame = state.current_frame();
                     let mut opportunity_ledger = ContinuousPlaybackOpportunityLedger::new(
                         state.playback_epoch(),

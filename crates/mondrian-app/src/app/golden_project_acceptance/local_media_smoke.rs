@@ -541,6 +541,7 @@ fn run_phase(
                 .as_mut()
                 .context("playback owner")?
                 .refresh_pre_measurement_picture(state, owner, deadline)?;
+            let prepared_memory = ProfessionalProcessMemorySampler::prepare()?;
             let run_started = Instant::now();
             let finish_at = run_started + Duration::from_secs(seconds);
             // A measured duration is a minimum, not the deadline for its last
@@ -553,7 +554,7 @@ fn run_phase(
                 deadline.min(finish_at + Duration::from_secs(export_grace_seconds))
             };
             report["minimum_export_completion_grace_seconds"] = json!(export_grace_seconds);
-            let memory_sampler = ProfessionalProcessMemorySampler::start(run_started)?;
+            let memory_sampler = prepared_memory.start(run_started)?;
             let mut memory_sample_count = 0_usize;
             let mut recovery_done = false;
             // Match `EnduranceProductRuntime::pump_until`: all fallible
