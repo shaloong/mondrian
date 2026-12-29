@@ -20,6 +20,8 @@
 //!   pixel, and the measured CPU row-band implementation already beats a
 //!   gather-based GPU pass. Callers must keep that pass on the CPU.
 
+mod box_filter;
+pub(crate) use box_filter::BoxBlurPlan;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
 
@@ -60,6 +62,7 @@ pub(crate) enum EffectSpatialGpuError {
 
 /// Reusable pipelines for GPU spatial effect passes.
 pub(crate) struct EffectSpatialGpu {
+    wide_box: std::sync::OnceLock<box_filter::WideBox>,
     bilateral: std::sync::OnceLock<crate::bilateral_gpu::BilateralGpu>,
     mask_deformation: std::sync::OnceLock<crate::mask_deformation_gpu::MaskDeformationGpu>,
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
@@ -95,6 +98,7 @@ impl EffectSpatialGpu {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self {
             pipelines: Pipelines::new(device),
+            wide_box: std::sync::OnceLock::new(),
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
             mask_path_stroke: std::sync::OnceLock::new(),
@@ -1860,10 +1864,8 @@ impl EffectSpatialGpu {
         Ok(())
     }
 
-    /// Number of texture passes one spatial pass expands into.
-    ///
-    /// Box blur expands per axis and per iteration; callers use this to size a
-    /// ping-pong scratch pool before recording.
+    /// Number of output planes required by the low-level recording API.
+    /// A chain may reuse a plane across many dispatches.
     pub(crate) fn texture_pass_count(
         pass: &EffectGpuSpatialPass,
     ) -> Result<u32, EffectSpatialGpuError> {
@@ -1871,11 +1873,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
-            EffectGpuSpatialPass::BoxBlur { direction, iterations, .. } => {
-                let axes =
-                    u32::from(direction.blurs_horizontal()) + u32::from(direction.blurs_vertical());
-                Ok(axes * (*iterations).max(1))
-            }
+            EffectGpuSpatialPass::BoxBlur { .. } => Ok(BoxBlurPlan::new(pass)?.planes()),
             EffectGpuSpatialPass::DirectionalBlur { .. } => {
                 Err(EffectSpatialGpuError::UnsupportedPass("directional_blur"))
             }
@@ -3093,71 +3091,16 @@ impl EffectSpatialGpu {
                 return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
             }
         }
-        let EffectGpuSpatialPass::BoxBlur { radius, iterations, direction, repeat_edge_pixels } =
-            pass
-        else {
-            return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
-        };
-        let box_kernel = BoxKernel::new(*radius);
-        let iterations = (*iterations).max(1);
-        let mut axes = Vec::with_capacity(2);
-        if direction.blurs_horizontal() {
-            axes.push(0_u32);
-        }
-        if direction.blurs_vertical() {
-            axes.push(1_u32);
-        }
-        let total_passes = (axes.len() as u32 * iterations) as usize;
-        if scratch.len() < total_passes {
-            return Err(EffectSpatialGpuError::UnsupportedPass(
-                "box_blur_scratch_geometry",
-            ));
-        }
-        let mut written = 0_usize;
-        for iteration in 0..iterations {
-            for axis in &axes {
-                let uniform = SpatialPassUniform {
-                    size: [width as f32, height as f32, 0.0, 0.0],
-                    params: [
-                        0.0,
-                        *axis as f32,
-                        box_kernel.whole_radius as f32,
-                        box_kernel.fraction,
-                    ],
-                    extra: [
-                        box_kernel.normalization(),
-                        f32::from(u8::from(*repeat_edge_pixels)),
-                        f32::from(u8::from(written == 0)),
-                        f32::from(u8::from(
-                            written + 1 == total_passes && iteration + 1 == iterations,
-                        )),
-                    ],
-                    aces: [0.0; 4],
-                    extra1: [0.0; 4],
-                };
-                let input_view_owner;
-                let input_view = if written == 0 {
-                    input_view_owner = source.create_view(&wgpu::TextureViewDescriptor::default());
-                    &input_view_owner
-                } else {
-                    input_view_owner =
-                        scratch[written - 1].create_view(&wgpu::TextureViewDescriptor::default());
-                    &input_view_owner
-                };
-                let output = &scratch[written];
-                let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
-                self.record_pass(
-                    device,
-                    encoder,
-                    Kernel::BoxBlur,
-                    input_view,
-                    &output_view,
-                    &uniform,
-                );
-                written += 1;
-            }
-        }
-        Ok(scratch[written - 1].clone())
+        let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+        self.record_box_blur(
+            device,
+            encoder,
+            BoxBlurPlan::new(pass)?,
+            source,
+            destination,
+            scratch.get(1),
+        )?;
+        Ok(destination.clone())
     }
 
     /// Records the find edges pass: one fullscreen pass over the frame.
@@ -6026,6 +5969,7 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 
 #[cfg(test)]
 mod tests {
+    mod box_blur_tests;
     mod lens_distortion;
     mod plasma;
     mod wave_warp;
@@ -6144,6 +6088,7 @@ mod tests {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba32Float,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
@@ -13042,7 +12987,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         };
         for (width, height) in [(1280_u32, 720_u32), (1920, 1080), (3840, 2160)] {
             let pixels = vec![[0.2_f32, 0.4, 0.6, 1.0]; (width * height) as usize];
-            for radius in [8.0_f32, 50.0] {
+            for radius in [8.0_f32, 50.0, 128.5, 30000.0] {
                 let mut cpu_pixels = pixels.clone();
                 let cpu_start = std::time::Instant::now();
                 assert!(box_blur::box_blur_frame_f32(
@@ -13068,7 +13013,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 );
                 let gpu_elapsed = gpu_start.elapsed();
                 eprintln!(
-                    "box blur {width}x{height} r={radius}: cpu(1 thread) {:.1} ms, gpu(incl. upload+readback) {:.1} ms",
+                    "box blur {width}x{height} r={radius}: cpu {:.1} ms, gpu(incl. upload+readback) {:.1} ms",
                     cpu_elapsed.as_secs_f64() * 1000.0,
                     gpu_elapsed.as_secs_f64() * 1000.0,
                 );

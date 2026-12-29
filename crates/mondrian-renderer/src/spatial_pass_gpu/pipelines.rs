@@ -311,11 +311,32 @@ impl Pipelines {
         output: &wgpu::TextureView,
         entries: &[wgpu::BindGroupEntry<'_>],
     ) {
-        let (pipeline, layout) = self.resolve(kernel);
+        let group = self.bind(kernel, entries);
+        self.draw_bound(encoder, kernel, output, &group);
+    }
+
+    pub(super) fn bind(
+        &self,
+        kernel: Kernel,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) -> wgpu::BindGroup {
+        let (_, layout) = self.resolve(kernel);
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(kernel.recipe().label),
+            layout,
+            entries,
+        })
+    }
+
+    pub(super) fn draw_bound(
+        &self,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        kernel: Kernel,
+        output: &wgpu::TextureView,
+        group: &wgpu::BindGroup,
+    ) {
+        let (pipeline, _) = self.resolve(kernel);
         let label = Some(kernel.recipe().label);
-        let group =
-            self.device
-                .create_bind_group(&wgpu::BindGroupDescriptor { label, layout, entries });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -333,7 +354,7 @@ impl Pipelines {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.draw(0..4, 0..1);
     }
 }

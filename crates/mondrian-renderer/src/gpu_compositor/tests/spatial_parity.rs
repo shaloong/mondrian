@@ -13,6 +13,17 @@ pub(super) fn compare(
     visible: bool,
     check_dci: impl FnOnce(&crate::spatial_driver::GpuSpatialChainPlan),
 ) {
+    compare_graph(context, extent, &[op], draws, visible, check_dci);
+}
+
+pub(super) fn compare_graph(
+    context: &crate::GpuContext,
+    extent: EffectFrameExtent,
+    ops: &[EffectRenderOp],
+    draws: u32,
+    visible: bool,
+    check_dci: impl FnOnce(&crate::spatial_driver::GpuSpatialChainPlan),
+) {
     let (width, height) = (extent.width(), extent.height());
     let space = WorkingColorSpace::LinearRec709;
     let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
@@ -38,7 +49,9 @@ pub(super) fn compare(
         data: pixels.clone(),
     });
     let mut builder = EffectGraphBuilderState::new();
-    builder.append_unary(op.clone());
+    for op in ops {
+        builder.append_unary(op.clone());
+    }
     let graph = compile_reference_render_graph(builder.finish()).unwrap();
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     let plan = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, height).unwrap();
@@ -81,6 +94,6 @@ pub(super) fn compare(
     assert_eq!(diagnostics.spatial_effect_passes, u64::from(draws));
     assert_eq!(diagnostics.cpu_fallback_composites, 0);
     let error = max_spatial_float_error(&composed, &actual);
-    eprintln!("{op:?} {width}x{height}: {error:e}");
+    eprintln!("{ops:?} {width}x{height}: {error:e}");
     assert_spatial_chain_matches(&composed, &actual);
 }

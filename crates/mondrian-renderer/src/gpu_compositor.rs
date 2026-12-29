@@ -1705,14 +1705,56 @@ impl GpuFrameCompositor {
                     let (width, height) = (output_extent.width(), output_extent.height());
                     working_descriptor.width = width;
                     working_descriptor.height = height;
-                    let output = create_working_resource(
+                    let box_plan =
+                        if matches!(pass, EffectGpuSpatialPass::BoxBlur { .. }) {
+                            Some(crate::spatial_pass_gpu::BoxBlurPlan::new(pass).map_err(
+                                |error| GpuCompositeError::SpatialChainFailed {
+                                    pass: pass.name(),
+                                    detail: error.to_string(),
+                                },
+                            )?)
+                        } else {
+                            None
+                        };
+                    // Only the wide-window compute path needs writable storage.
+                    // The resource pool keys allocations by usage as well as size.
+                    let usage =
+                        box_plan.map_or(wgpu::TextureUsages::empty(), |p| p.additional_usage());
+                    let output = create_working_resource_with_usage(
                         device,
                         ids,
                         working_descriptor,
                         "gpu-spatial-pass",
                         resource_pool,
+                        usage,
                     )?;
-                    if matches!(
+                    if let Some(plan) = box_plan {
+                        let intermediate = if plan.planes() > 1 {
+                            Some(create_working_resource_with_usage(
+                                device,
+                                ids,
+                                working_descriptor,
+                                "gpu-box-blur-intermediate",
+                                resource_pool,
+                                usage,
+                            )?)
+                        } else {
+                            None
+                        };
+                        self.spatial
+                            .record_box_blur(
+                                device,
+                                encoder,
+                                plan,
+                                &current_texture,
+                                &output.resource().texture,
+                                intermediate.as_ref().map(|r| &r.resource().texture),
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
+                    } else if matches!(
                         pass,
                         EffectGpuSpatialPass::MotionTile { .. }
                             | EffectGpuSpatialPass::Kaleidoscope { .. }
@@ -5946,13 +5988,32 @@ fn create_working_resource(
     label: &'static str,
     resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
 ) -> Result<GpuColorFrameResource<GpuColorFrameWgpuResource>, GpuCompositeError> {
+    create_working_resource_with_usage(
+        device,
+        ids,
+        descriptor,
+        label,
+        resource_pool,
+        wgpu::TextureUsages::empty(),
+    )
+}
+
+fn create_working_resource_with_usage(
+    device: &wgpu::Device,
+    ids: &mut GpuColorFrameIdAllocator,
+    descriptor: ColorFrameDescriptor,
+    label: &'static str,
+    resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
+    additional_usage: wgpu::TextureUsages,
+) -> Result<GpuColorFrameResource<GpuColorFrameWgpuResource>, GpuCompositeError> {
     let handle = GpuColorFrameHandle::new(
         ids.allocate()?,
         descriptor,
         product_gpu_working_texture_format(),
         label,
     )?;
-    let allocation = GpuColorFrameAllocationPlan::for_handle(handle);
+    let mut allocation = GpuColorFrameAllocationPlan::for_handle(handle);
+    allocation.usage |= additional_usage;
     Ok(resource_pool.map_or_else(
         || GpuColorFrameUploader::allocate(device, &allocation),
         |pool| pool.acquire(device, &allocation),
@@ -5985,6 +6046,7 @@ fn clear_working_texture(
 #[cfg(test)]
 mod tests {
     mod bevel;
+    mod box_blur;
     mod brush_strokes;
     mod bulge;
     mod crop_zoom;

@@ -298,6 +298,17 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     Ok(Some(bytes))
                 };
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::BoxBlur { .. } => {
+                        let plan =
+                            crate::spatial_pass_gpu::BoxBlurPlan::new(pass).map_err(|error| {
+                                GpuSpatialChainBlocker::UnsupportedPass {
+                                    pass: pass.name(),
+                                    detail: error.to_string(),
+                                }
+                            })?;
+                        minimum_draw_passes = plan.draws();
+                        Some(plan.scratch_bytes(output))
+                    }
                     EffectGpuSpatialPass::LensDistortion { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }

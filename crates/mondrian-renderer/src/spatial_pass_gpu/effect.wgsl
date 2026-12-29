@@ -142,6 +142,10 @@ fn fs_box_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
     let axis = uniforms.params.y;
     let whole = i32(uniforms.params.z);
     let fraction = uniforms.params.w;
+    // Preserve hidden RGB on an explicitly constructed identity pass.
+    if whole == 0 && fraction == 0.0 && uniforms.extra.z > 0.5 && uniforms.extra.w > 0.5 {
+        return load_clamped(pixel);
+    }
     let repeat_edge = uniforms.extra.y > 0.5;
     let premultiply_input = uniforms.extra.z > 0.5;
 

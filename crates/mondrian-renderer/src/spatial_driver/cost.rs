@@ -352,10 +352,11 @@ fn estimate_ns(
                 if *scratch_textures > 0 {
                     gpu += copy_out_ns(pixels);
                 }
-                // CPU rates include all internal passes of each spatial kernel.
+                // Selected kernels have per-dispatch rates, others include every pass.
                 let cpu_pixels = if matches!(
                     pass,
-                    EffectGpuSpatialPass::DetailPreservingUpscale { .. }
+                    EffectGpuSpatialPass::BoxBlur { .. }
+                        | EffectGpuSpatialPass::DetailPreservingUpscale { .. }
                         | EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::LightRays { .. }
@@ -386,6 +387,15 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::BoxBlur { radius, .. } = pass {
+        // Price one axis. A wide window shares its interior across 128
+        // outputs rather than sampling the full width for every pixel.
+        return if crate::spatial_pass_gpu::BoxBlurPlan::wide_window(*radius) {
+            2.5
+        } else {
+            0.5 + 0.05 * f64::from(radius.ceil())
+        };
+    }
     if let EffectGpuSpatialPass::LensDistortion { grade } = pass {
         return 2. * f64::from(grade.samples_per_axis()).powi(2);
     }
@@ -426,7 +436,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     match pass.name() {
         // Separable blurs and multi-pass morphology stay close to the two
         // texture reads and one write that bound every pass.
-        "box_blur" | "channel_blur" => 0.5,
+        "channel_blur" => 0.5,
         // Neighbourhood kernels and whole-chain morphology jobs cost more.
         "bevel" | "convolution" | "glow" | "matte_refine" | "deband" | "fill_matte" => 0.9,
         // The key cleaner is three separable morphology passes: one axis of
@@ -612,7 +622,8 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         return 30.0 * route.pass_count() as f64;
     }
     match pass.name() {
-        "box_blur" | "offset" | "mirror" | "split" => 1.0,
+        "box_blur" => 4.5,
+        "offset" | "mirror" | "split" => 1.0,
         "channel_blur" => 3.0,
         "directional_blur" | "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "twirl" | "spherize" | "dent" | "polar_coordinates" | "lens_distortion" => 2.0,
