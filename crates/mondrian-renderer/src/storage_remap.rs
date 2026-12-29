@@ -9,9 +9,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 enum Payload {
     Sparse,
     Fixed(u64),
-    Bulge,
-    ColumnsAndRows,
-    AffineRows,
+    Raster(fn(u32, u32) -> u64),
 }
 
 impl Payload {
@@ -19,13 +17,7 @@ impl Payload {
         match self {
             Self::Sparse => None,
             Self::Fixed(size) => Some(*size),
-            Self::Bulge => Some(mondrian_effects::BulgeGrade::gpu_upload_bytes(
-                width, height,
-            )),
-            Self::ColumnsAndRows => Some(motion_tile_bytes(width, height)),
-            Self::AffineRows => Some(mondrian_effects::KaleidoscopeGrade::gpu_upload_bytes(
-                height,
-            )),
+            Self::Raster(bytes) => Some(bytes(width, height)),
         }
     }
 
@@ -57,6 +49,21 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn plasma() -> Self {
+        Self {
+            label: "mondrian.plasma",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("plasma.wgsl")
+            ),
+            payload: Payload::Raster(mondrian_effects::plasma::PlasmaGpuControls::gpu_upload_bytes),
+            format_error: "plasma_texture_format",
+            budget_error: "plasma_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn bulge() -> Self {
         Self {
             label: "mondrian.bulge",
@@ -65,7 +72,7 @@ impl StorageRemap {
                 "\n",
                 include_str!("bulge.wgsl")
             ),
-            payload: Payload::Bulge,
+            payload: Payload::Raster(mondrian_effects::BulgeGrade::gpu_upload_bytes),
             format_error: "bulge_texture_format",
             budget_error: "bulge_device_budget",
             pipeline: OnceLock::new(),
@@ -106,7 +113,7 @@ impl StorageRemap {
         Self {
             label: "mondrian.motion_tile",
             shader: include_str!("motion_tile.wgsl"),
-            payload: Payload::ColumnsAndRows,
+            payload: Payload::Raster(motion_tile_bytes),
             format_error: "motion_tile_texture_format",
             budget_error: "motion_tile_device_budget",
             pipeline: OnceLock::new(),
@@ -117,7 +124,9 @@ impl StorageRemap {
         Self {
             label: "mondrian.kaleidoscope",
             shader: include_str!("kaleidoscope.wgsl"),
-            payload: Payload::AffineRows,
+            payload: Payload::Raster(|_, height| {
+                mondrian_effects::KaleidoscopeGrade::gpu_upload_bytes(height)
+            }),
             format_error: "kaleidoscope_texture_format",
             budget_error: "kaleidoscope_device_budget",
             pipeline: OnceLock::new(),

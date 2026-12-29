@@ -80,6 +80,7 @@ pub(crate) struct EffectSpatialGpu {
     scatter: crate::storage_remap::StorageRemap,
     brush_strokes: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
+    plasma: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -111,6 +112,7 @@ impl EffectSpatialGpu {
             scatter: crate::storage_remap::StorageRemap::scatter(),
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
+            plasma: crate::storage_remap::StorageRemap::plasma(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -2117,6 +2119,7 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(1),
             EffectGpuSpatialPass::Bulge { .. } => Ok(0),
+            EffectGpuSpatialPass::Plasma { .. } => Ok(0),
             EffectGpuSpatialPass::Split { .. } => Ok(1),
             EffectGpuSpatialPass::LinearColorKey { .. } => Ok(1),
             EffectGpuSpatialPass::ColorOffset { .. } => Ok(1),
@@ -2764,6 +2767,14 @@ impl EffectSpatialGpu {
                     width,
                     height,
                 );
+            }
+            EffectGpuSpatialPass::Plasma { controls } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let words = controls
+                    .gpu_words(source.width(), source.height())
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("plasma_axis_layout"))?;
+                self.plasma.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Bulge { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -6094,6 +6105,8 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 
 #[cfg(test)]
 mod tests {
+    mod plasma;
+
     use super::*;
     use mondrian_effects::find_edges::{find_edges_frame_f32, FindEdgesGrade};
     use mondrian_effects::{box_blur, BoxBlurDirection};

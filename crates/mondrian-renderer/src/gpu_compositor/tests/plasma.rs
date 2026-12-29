@@ -1,0 +1,82 @@
+use super::*;
+use mondrian_effects::{
+    compile_clip_effect_graph, instantiate_effect_node, lower_effect_graph_to_gpu_pipeline,
+    EffectRenderOp, EffectType, PlasmaGrade, PlasmaParameters,
+};
+
+#[test]
+fn spatial_chain_plasma_authors_coverage_on_a_transparent_layer_and_matches_cpu() {
+    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+        .expect("GPU required for plasma parity");
+    let space = WorkingColorSpace::LinearRec709;
+    let node = instantiate_effect_node(EffectType::Plasma).unwrap();
+    let graph =
+        compile_clip_effect_graph(&[node], &[], mondrian_core::TimelineTime::ZERO, space).unwrap();
+    let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let (width, height) = (367, 197);
+    let mut pixels = vec![[8., -2., 3., 0.]; (width * height) as usize];
+    let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+        width,
+        height,
+        sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+        color_space: space,
+        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+        data: pixels.clone(),
+    });
+    let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+        &context,
+        &[GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&frame),
+            spatial_plan: Some(&pipeline),
+        }],
+        width,
+        height,
+        space,
+    );
+    assert_eq!(diagnostics.spatial_effect_passes, 1);
+    assert_eq!(diagnostics.cpu_fallback_composites, 0);
+    assert!(actual.iter().any(|p| p[3] > 0.9));
+    assert!(actual.iter().any(|p| p[3] < 1e-5));
+    mondrian_effects::plasma_frame_f32(
+        width as usize,
+        height as usize,
+        &PlasmaGrade::default(),
+        &mut pixels,
+    )
+    .unwrap();
+    for pixel in &mut pixels {
+        *pixel = mondrian_effects::blend_rgba_f32_pixel([0.; 4], *pixel, 1., BlendMode::Normal);
+    }
+    eprintln!(
+        "plasma transparent: {:e}",
+        max_spatial_float_error(&pixels, &actual)
+    );
+    assert_spatial_chain_matches(&pixels, &actual);
+
+    for operation in 0..=4 {
+        let mut params = PlasmaParameters {
+            operation,
+            depth: i64::from(operation),
+            scale: 0.05,
+            phase: -0.375,
+            ..Default::default()
+        };
+        for (i, c) in params.circles.iter_mut().enumerate() {
+            c.profile = i as u8 + 1;
+            c.scale = [0.05, 0.1, 1., 8.][i];
+            c.weight = [0.75, 1., 0.125, 0.5][i];
+        }
+        let grade = PlasmaGrade::new(params).unwrap();
+        super::spatial_parity::compare(
+            &context,
+            EffectFrameExtent::new(127, 61),
+            EffectRenderOp::Plasma { grade },
+            1,
+            true,
+            |dci| {
+                assert_eq!(dci.spatial_passes, 1);
+                assert_eq!(dci.scratch_bytes, 300_352);
+            },
+        );
+    }
+}

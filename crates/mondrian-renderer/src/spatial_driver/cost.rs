@@ -386,6 +386,10 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Plasma { controls } = pass {
+        // Four radial profiles and a colour oscillator, without source loads.
+        return 2.5 + 0.125 * f64::from(controls.echo_taps());
+    }
     if let EffectGpuSpatialPass::Flip { grade } = pass {
         return if grade.is_frame_permutation() {
             0.5
@@ -573,6 +577,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Plasma { controls } = pass {
+        return 5.0 + 0.6 * f64::from(controls.echo_taps());
+    }
     if let EffectGpuSpatialPass::Flip { grade } = pass {
         return if grade.is_frame_permutation() {
             1.0

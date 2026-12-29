@@ -1719,6 +1719,7 @@ impl GpuFrameCompositor {
                             | EffectGpuSpatialPass::Scatter { .. }
                             | EffectGpuSpatialPass::BrushStrokes { .. }
                             | EffectGpuSpatialPass::Bulge { .. }
+                            | EffectGpuSpatialPass::Plasma { .. }
                             | EffectGpuSpatialPass::Flip { .. }
                             | EffectGpuSpatialPass::Bevel { .. }
                             | EffectGpuSpatialPass::CropZoom { .. }
@@ -5990,6 +5991,7 @@ mod tests {
     mod kaleidoscope;
     mod mosaic;
     mod motion_tile;
+    mod plasma;
     mod point_color;
     mod scatter;
     mod spatial_parity;

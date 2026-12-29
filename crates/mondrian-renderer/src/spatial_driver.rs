@@ -298,6 +298,12 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     Ok(Some(bytes))
                 };
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::Plasma { .. } => storage_payload(
+                        mondrian_effects::plasma::PlasmaGpuControls::gpu_upload_bytes(
+                            output.width(),
+                            output.height(),
+                        ),
+                    )?,
                     EffectGpuSpatialPass::Scatter { .. } => {
                         storage_payload(mondrian_effects::ScatterGrade::GPU_BYTES)?
                     }
