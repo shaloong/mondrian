@@ -1841,118 +1841,89 @@ fn pause_seek_resume_gate_requires_bounded_presentation_continuity() {
 
 #[test]
 fn playback_resize_gate_requires_geometry_change_and_bounded_presentation_continuity() {
-    let authored_full_extent = HeadlessViewerGpuExtent { width: 3840, height: 2160 };
-    let passing = evaluate_playback_resize(
-        8,
-        8,
-        20,
-        28,
-        Some(17),
-        Some(17),
-        4,
-        1,
-        4,
-        true,
-        true,
-        PreviewReadinessCounts {
-            ready: 7,
-            stale: 1,
-            ..PreviewReadinessCounts::default()
-        },
-        &authored_full_extent,
-        &authored_full_extent,
-        &[HeadlessViewerGpuExtent { width: 3840, height: 2160 }],
-    );
+    let full = HeadlessViewerGpuExtent { width: 3840, height: 2160 };
+    let half = HeadlessViewerGpuExtent { width: 1920, height: 1080 };
+    let evaluate = |window: PlaybackResizeWindow, end, advance, stale, runtime| {
+        let mut timing = HeadlessRealtimeCoordinatorTiming::default();
+        timing.maximum_frame_advance = advance;
+        timing.max_consecutive_stale = stale;
+        window.finish(end, &timing, true, &full, &runtime, &[runtime])
+    };
+    let passing = evaluate(resize_window(4, 1), 28, 4, 1, full);
     assert!(passing.passed, "{:?}", passing.failures);
+    assert_eq!(passing.unique_presentation_extents, 4);
+    assert_eq!(passing.readiness.ready, 7);
+    assert_eq!(passing.readiness.stale, 1);
 
-    let stale_burst = evaluate_playback_resize(
-        8,
-        8,
-        20,
-        28,
-        Some(17),
-        Some(17),
-        4,
-        2,
-        4,
-        true,
-        true,
-        PreviewReadinessCounts {
-            ready: 6,
-            stale: 2,
-            ..PreviewReadinessCounts::default()
-        },
-        &authored_full_extent,
-        &authored_full_extent,
-        &[HeadlessViewerGpuExtent { width: 3840, height: 2160 }],
-    );
+    let stale_burst = evaluate(resize_window(4, 2), 28, 4, 2, full);
     assert_eq!(stale_burst.failures, vec!["resize_presentation_continuity"]);
 
-    let excessive_displacement = evaluate_playback_resize(
-        8,
-        8,
-        20,
+    let excessive_displacement = evaluate(
+        resize_window(4, 0),
         33,
-        Some(17),
-        Some(17),
         QUALIFIED_MAX_FRAME_DISPLACEMENT + 1,
         0,
-        4,
-        true,
-        true,
-        PreviewReadinessCounts { ready: 8, ..PreviewReadinessCounts::default() },
-        &authored_full_extent,
-        &authored_full_extent,
-        &[HeadlessViewerGpuExtent { width: 3840, height: 2160 }],
+        full,
     );
     assert_eq!(
         excessive_displacement.failures,
         vec!["resize_frame_displacement_exceeded"]
     );
 
-    let unchanged_geometry = evaluate_playback_resize(
-        8,
-        8,
-        20,
-        28,
-        Some(17),
-        Some(17),
-        1,
-        0,
-        1,
-        true,
-        true,
-        PreviewReadinessCounts { ready: 8, ..PreviewReadinessCounts::default() },
-        &authored_full_extent,
-        &authored_full_extent,
-        &[HeadlessViewerGpuExtent { width: 3840, height: 2160 }],
-    );
+    let unchanged_geometry = evaluate(resize_window(1, 0), 28, 1, 0, full);
     assert!(!unchanged_geometry.passed);
     assert_eq!(
         unchanged_geometry.failures,
         vec!["viewer_geometry_unchanged"]
     );
 
-    let capacity_scaled_gpu_output = evaluate_playback_resize(
-        8,
-        8,
-        20,
-        28,
-        Some(17),
-        Some(17),
-        4,
-        0,
-        4,
-        true,
-        true,
-        PreviewReadinessCounts { ready: 8, ..PreviewReadinessCounts::default() },
-        &authored_full_extent,
-        &HeadlessViewerGpuExtent { width: 1920, height: 1080 },
-        &[HeadlessViewerGpuExtent { width: 1920, height: 1080 }],
-    );
+    let capacity_scaled_gpu_output = evaluate(resize_window(4, 0), 28, 4, 0, half);
     assert!(capacity_scaled_gpu_output.passed);
     assert!(!capacity_scaled_gpu_output.authored_full_gpu_extent_executed);
     assert!(capacity_scaled_gpu_output.runtime_gpu_extents_valid);
+}
+
+fn resize_window(extents: u32, stale: u32) -> PlaybackResizeWindow {
+    let mut window = PlaybackResizeWindow::new(8, 20);
+    for index in 0..8 {
+        record_resize_sample(&mut window, 17, 960 + index % extents, index < stale);
+    }
+    window
+}
+
+fn record_resize_sample(window: &mut PlaybackResizeWindow, epoch: u64, width: u32, stale: bool) {
+    let bounds = Rect::new(0.0, 0.0, width as f32, 540.0);
+    window.observe(
+        bounds,
+        mondrian_ui_widgets::ViewerPresentationGeometry {
+            canvas_rect: bounds,
+            visible_rect: bounds,
+            presentation: mondrian_ui_widgets::ViewerExternalTexturePresentation::full_frame(
+                width, 540,
+            )
+            .unwrap(),
+        },
+        epoch,
+        HeadlessPreviewSample {
+            current_gpu_ready: !stale,
+            stale_output_available: stale,
+            unavailable: false,
+        },
+    );
+}
+
+#[test]
+fn playback_resize_gate_remembers_an_intermediate_epoch_change() {
+    let mut window = PlaybackResizeWindow::new(3, 20);
+    for (epoch, width) in [(17, 960), (18, 1280), (17, 960)] {
+        record_resize_sample(&mut window, epoch, width, false);
+    }
+    let mut timing = HeadlessRealtimeCoordinatorTiming::default();
+    timing.maximum_frame_advance = 1;
+    let full = HeadlessViewerGpuExtent { width: 3840, height: 2160 };
+    let evidence = window.finish(23, &timing, true, &full, &full, &[full]);
+    assert_eq!(evidence.first_epoch, evidence.last_epoch);
+    assert_eq!(evidence.failures, vec!["resize_epoch_changed"]);
 }
 
 #[test]
@@ -2246,83 +2217,142 @@ fn runtime_gpu_extents_are_valid(
     !observed.is_empty() && observed.iter().all(|extent| allowed.contains(extent))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_playback_resize(
+/// Accumulates only completed intervals. Geometry, clock and readiness
+/// must refer to the same presentation attempt.
+struct PlaybackResizeWindow {
     requested_observations: usize,
-    observed_observations: usize,
     start_frame: i64,
-    end_frame: i64,
+    observed_observations: usize,
     first_epoch: Option<u64>,
     last_epoch: Option<u64>,
-    maximum_frame_advance: u64,
-    maximum_consecutive_stale: u64,
-    unique_presentation_extents: usize,
+    epoch_changed: bool,
+    presentation_extents: HashSet<(u32, u32)>,
     presentation_geometry_valid: bool,
-    authored_output_unchanged: bool,
     readiness: PreviewReadinessCounts,
-    authored_full_extent: &HeadlessViewerGpuExtent,
-    expected_runtime_extent: &HeadlessViewerGpuExtent,
-    gpu_output_extents: &[HeadlessViewerGpuExtent],
-) -> PreviewPlaybackResizeEvidence {
-    let mut failures = Vec::new();
-    if observed_observations != requested_observations {
-        failures.push("resize_observation_window_incomplete");
+}
+
+impl PlaybackResizeWindow {
+    fn new(requested_observations: usize, start_frame: i64) -> Self {
+        Self {
+            requested_observations,
+            start_frame,
+            observed_observations: 0,
+            first_epoch: None,
+            last_epoch: None,
+            epoch_changed: false,
+            presentation_extents: HashSet::new(),
+            presentation_geometry_valid: true,
+            readiness: PreviewReadinessCounts::default(),
+        }
     }
-    if end_frame <= start_frame {
-        failures.push("resize_no_forward_progress");
+
+    fn observe(
+        &mut self,
+        bounds: Rect,
+        geometry: mondrian_ui_widgets::ViewerPresentationGeometry,
+        epoch: u64,
+        sample: HeadlessPreviewSample,
+    ) {
+        self.presentation_extents.insert((
+            geometry.presentation.output_width,
+            geometry.presentation.output_height,
+        ));
+        let visible = geometry.visible_rect;
+        self.presentation_geometry_valid &= visible.width > 0.0
+            && visible.height > 0.0
+            && visible.x >= bounds.x
+            && visible.y >= bounds.y
+            && visible.x + visible.width <= bounds.x + bounds.width
+            && visible.y + visible.height <= bounds.y + bounds.height;
+        self.epoch_changed |= *self.first_epoch.get_or_insert(epoch) != epoch;
+        self.last_epoch = Some(epoch);
+        self.observed_observations = self.observed_observations.saturating_add(1);
+        record_headless_preview_readiness(&mut self.readiness, sample);
     }
-    if maximum_frame_advance == 0 || maximum_frame_advance > QUALIFIED_MAX_FRAME_DISPLACEMENT {
-        failures.push("resize_frame_displacement_exceeded");
-    }
-    if first_epoch.is_none() || first_epoch != last_epoch {
-        failures.push("resize_epoch_changed");
-    }
-    if unique_presentation_extents < 2 {
-        failures.push("viewer_geometry_unchanged");
-    }
-    if !presentation_geometry_valid {
-        failures.push("viewer_geometry_invalid");
-    }
-    if !authored_output_unchanged {
-        failures.push("authored_output_changed_during_resize");
-    }
-    let allowed_stale_observations = requested_observations.div_ceil(8);
-    if readiness.ready.saturating_add(readiness.stale) != requested_observations
-        || readiness.stale > allowed_stale_observations
-        || maximum_consecutive_stale > 1
-        || readiness.loading > 0
-        || readiness.unavailable > 0
-        || readiness.missed_deadline > 0
-    {
-        failures.push("resize_presentation_continuity");
-    }
-    let authored_full_gpu_extent_executed = gpu_output_extents.contains(authored_full_extent);
-    let runtime_gpu_extents_valid = runtime_gpu_extents_are_valid(
-        gpu_output_extents,
-        authored_full_extent,
-        expected_runtime_extent,
-    );
-    if !runtime_gpu_extents_valid {
-        failures.push("runtime_gpu_extent_invalid");
-    }
-    PreviewPlaybackResizeEvidence {
-        requested_observations,
-        observed_observations,
-        start_frame,
-        end_frame,
-        first_epoch,
-        last_epoch,
-        maximum_frame_advance,
-        maximum_consecutive_stale,
-        allowed_stale_observations,
-        unique_presentation_extents,
-        presentation_geometry_valid,
-        authored_output_unchanged,
-        readiness,
-        authored_full_gpu_extent_executed,
-        runtime_gpu_extents_valid,
-        passed: failures.is_empty(),
-        failures,
+
+    fn finish(
+        self,
+        end_frame: i64,
+        timing: &HeadlessRealtimeCoordinatorTiming,
+        authored_output_unchanged: bool,
+        authored_full_extent: &HeadlessViewerGpuExtent,
+        expected_runtime_extent: &HeadlessViewerGpuExtent,
+        gpu_output_extents: &[HeadlessViewerGpuExtent],
+    ) -> PreviewPlaybackResizeEvidence {
+        let Self {
+            requested_observations,
+            observed_observations,
+            start_frame,
+            first_epoch,
+            last_epoch,
+            epoch_changed,
+            presentation_extents,
+            presentation_geometry_valid,
+            readiness,
+        } = self;
+        let unique_presentation_extents = presentation_extents.len();
+        let maximum_frame_advance = timing.maximum_frame_advance;
+        let maximum_consecutive_stale = timing.max_consecutive_stale;
+        let mut failures = Vec::new();
+        if observed_observations != requested_observations {
+            failures.push("resize_observation_window_incomplete");
+        }
+        if end_frame <= start_frame {
+            failures.push("resize_no_forward_progress");
+        }
+        if maximum_frame_advance == 0 || maximum_frame_advance > QUALIFIED_MAX_FRAME_DISPLACEMENT {
+            failures.push("resize_frame_displacement_exceeded");
+        }
+        if first_epoch.is_none() || epoch_changed {
+            failures.push("resize_epoch_changed");
+        }
+        if unique_presentation_extents < 2 {
+            failures.push("viewer_geometry_unchanged");
+        }
+        if !presentation_geometry_valid {
+            failures.push("viewer_geometry_invalid");
+        }
+        if !authored_output_unchanged {
+            failures.push("authored_output_changed_during_resize");
+        }
+        let allowed_stale_observations = requested_observations.div_ceil(8);
+        if readiness.ready.saturating_add(readiness.stale) != requested_observations
+            || readiness.stale > allowed_stale_observations
+            || maximum_consecutive_stale > 1
+            || readiness.loading > 0
+            || readiness.unavailable > 0
+            || readiness.missed_deadline > 0
+        {
+            failures.push("resize_presentation_continuity");
+        }
+        let authored_full_gpu_extent_executed = gpu_output_extents.contains(authored_full_extent);
+        let runtime_gpu_extents_valid = runtime_gpu_extents_are_valid(
+            gpu_output_extents,
+            authored_full_extent,
+            expected_runtime_extent,
+        );
+        if !runtime_gpu_extents_valid {
+            failures.push("runtime_gpu_extent_invalid");
+        }
+        PreviewPlaybackResizeEvidence {
+            requested_observations,
+            observed_observations,
+            start_frame,
+            end_frame,
+            first_epoch,
+            last_epoch,
+            maximum_frame_advance,
+            maximum_consecutive_stale,
+            allowed_stale_observations,
+            unique_presentation_extents,
+            presentation_geometry_valid,
+            authored_output_unchanged,
+            readiness,
+            authored_full_gpu_extent_executed,
+            runtime_gpu_extents_valid,
+            passed: failures.is_empty(),
+            failures,
+        }
     }
 }
 
@@ -8850,13 +8880,7 @@ fn run_headless_playback_resize_probe(
         (1024.0, 768.0),
         (1920.0, 1080.0),
     ];
-    let start_frame = context.start_frame;
-    let mut readiness = PreviewReadinessCounts::default();
-    let mut observed_observations = 0usize;
-    let mut first_epoch = None;
-    let mut last_epoch = None;
-    let mut presentation_extents = HashSet::new();
-    let mut presentation_geometry_valid = true;
+    let mut window = PlaybackResizeWindow::new(observation_count, context.start_frame);
     for index in 0..observation_count {
         let (width, height) = WINDOW_BOUNDS[index % WINDOW_BOUNDS.len()];
         let bounds = Rect::new(0.0, 0.0, width, height);
@@ -8864,26 +8888,9 @@ fn run_headless_playback_resize_probe(
         TreeWalker::layout(&mut context.root, bounds);
         let geometry = crate::app_ui::shell::viewer_presentation_geometry(&context.root, 1.0)
             .context("resized production UI root omitted Viewer presentation geometry")?;
-        presentation_extents.insert((
-            geometry.presentation.output_width,
-            geometry.presentation.output_height,
-        ));
-        let visible_right = geometry.visible_rect.x + geometry.visible_rect.width;
-        let visible_bottom = geometry.visible_rect.y + geometry.visible_rect.height;
-        presentation_geometry_valid &= geometry.visible_rect.width > 0.0
-            && geometry.visible_rect.height > 0.0
-            && geometry.visible_rect.x >= bounds.x
-            && geometry.visible_rect.y >= bounds.y
-            && visible_right <= bounds.x + bounds.width
-            && visible_bottom <= bounds.y + bounds.height;
-
         match realtime.run_video_interval(state, gpu_summary, timeout)? {
             HeadlessRealtimeIntervalOutcome::Advanced { epoch, sample, .. } => {
-                let epoch = epoch.get();
-                first_epoch.get_or_insert(epoch);
-                last_epoch = Some(epoch);
-                observed_observations = observed_observations.saturating_add(1);
-                record_headless_preview_readiness(&mut readiness, sample);
+                window.observe(bounds, geometry, epoch.get(), sample);
             }
             HeadlessRealtimeIntervalOutcome::NaturalEnd { terminal_frame } => {
                 anyhow::bail!(
@@ -8904,19 +8911,10 @@ fn run_headless_playback_resize_probe(
         width: authored_resolution.width,
         height: authored_resolution.height,
     };
-    let evidence = evaluate_playback_resize(
-        observation_count,
-        observed_observations,
-        start_frame,
+    let evidence = window.finish(
         end_frame,
-        first_epoch,
-        last_epoch,
-        coordinator_timing.maximum_frame_advance,
-        coordinator_timing.max_consecutive_stale,
-        presentation_extents.len(),
-        presentation_geometry_valid,
+        &coordinator_timing,
         authored_output_unchanged,
-        readiness,
         &authored_full_extent,
         &expected_runtime_extent,
         &gpu_summary.output_extents,
