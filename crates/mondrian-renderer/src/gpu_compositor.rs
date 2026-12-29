@@ -4518,6 +4518,15 @@ fn effect_uniforms_for_ops(
                     extra3: [0.0; 4],
                 }
             }
+            EffectGpuPointOp::VignetteControlled { grade } => {
+                let [params, color] = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [67, 0, 0, 0],
+                    params,
+                    color,
+                    ..GpuEffectUniform::zeroed()
+                }
+            }
             EffectGpuPointOp::Vignette { intensity, feather } => GpuEffectUniform {
                 header: [3, 0, 0, 0],
                 params: [*intensity, *feather, 0.0, 0.0],

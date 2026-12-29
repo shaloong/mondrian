@@ -2223,6 +2223,21 @@ fn point_rgb_finite(rgb: vec3<f32>) -> bool {
     return all((bitcast<vec3<u32>>(rgb) & exponent) != exponent);
 }
 
+fn controlled_vignette_apply(pixel: vec4<f32>, position: vec2<f32>, effect: EffectUniform) -> vec4<f32> {
+    let size = uniforms.geometry.zw;
+    let delta = floor(position) + vec2(0.5) - effect.params.xy * size;
+    let radius = length(delta) * (1.0 / (0.5 * length(size)));
+    let tangent = effect.params.z;
+    let d = 1.0 + tangent * tangent * radius * radius;
+    let falloff = clamp((1.0 - 1.0 / (d * d)) / effect.params.w, 0.0, 1.0);
+    var stops = effect.color.x * falloff;
+    if (stops < 0.0 && effect.color.y > 0.0) {
+        let luma = dot(pixel.rgb, vec3(0.2126, 0.7152, 0.0722));
+        stops *= 1.0 - effect.color.y * smoothstep(0.5, 1.0, luma);
+    }
+    return vec4(pixel.rgb * exp2(stops), pixel.a);
+}
+
 fn color_compressor_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
     let axes = effect.params;
     if (axes.w != 0.0 || !(pixel.a > 0.0) || !point_rgb_finite(pixel.rgb)) {
@@ -4136,6 +4151,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
+        } else if (effect.header.x == 67u) {
+            pixel = controlled_vignette_apply(pixel, position, effect);
         } else if (effect.header.x == 66u) {
             pixel = color_compressor_apply(pixel, effect);
         } else if (effect.header.x == 65u) {

@@ -113,6 +113,34 @@ fn compare_grade(
 }
 
 #[tokio::test]
+async fn gpu_controlled_vignette_matches_the_cpu_kernel() {
+    use mondrian_effects::VignetteGrade;
+
+    let gpu = crate::GpuContext::new().await.expect("GPU required for vignette parity");
+    let context = PointParityContext::new(gpu);
+    let mut peak = 0.0_f32;
+    for (amount, angle, x, y, pin) in [
+        (100., 45., 128., 128., 0.),
+        (100., 45., 128., 128., 100.),
+        (160., 73., 173., 65., 61.),
+        (-200., 50., 0., 256., 100.),
+        (1000., 120., 256., 0., 50.),
+        (-1000., 120., 256., 0., 0.),
+    ] {
+        let grade = VignetteGrade::new(amount, angle, x, y, pin)
+            .unwrap()
+            .for_frame(1920, 1080)
+            .unwrap();
+        peak = peak.max(compare_grade(
+            &context,
+            WorkingColorSpace::LinearRec709,
+            EffectRenderOp::VignetteControlled { grade },
+        ));
+    }
+    eprintln!("Controlled vignette peak absolute RGBA error: {peak:e}");
+}
+
+#[tokio::test]
 async fn gpu_color_compressor_matches_the_cpu_kernel() {
     use mondrian_effects::{ColorCompressorGrade, ColorCompressorParameters};
 

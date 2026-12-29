@@ -47,6 +47,7 @@ fn coverage(op: &EffectGpuPointOp) -> Coverage {
         | HighlightRecovery { .. }
         | ColorCurves { .. }
         | Vignette { .. }
+        | VignetteControlled { .. }
         | Grain { .. }
         | HueSaturation { .. }
         | BlackAndWhite { .. }
