@@ -608,7 +608,7 @@ impl crate::processor_residency::FloatProcessorExecution<'_> {
         crate::EffectExecutionError,
     > {
         use crate::{
-            processor_residency::FloatProcessorRenderMode, EffectExecutionError as Error,
+            processor_residency::ProcessorImageAction, EffectExecutionError as Error,
             EffectFloatProcessorInputRole as Role,
         };
         let produce = coverage.is_some();
@@ -666,7 +666,11 @@ impl crate::processor_residency::FloatProcessorExecution<'_> {
                 budget_bytes: self.working_bytes,
             }
         })?;
-        let render_mode = if produce
+        let independent = || match coverage {
+            Some(region) => ProcessorImageAction::Independent { region, frontier },
+            None => ProcessorImageAction::Layout,
+        };
+        let action = if produce
             && control.allows_interactive_preview()
             && !control.is_processor_input_call()
         {
@@ -679,9 +683,9 @@ impl crate::processor_residency::FloatProcessorExecution<'_> {
                         .into(),
                     );
                 }
-                FloatProcessorRenderMode::InteractivePreview
+                ProcessorImageAction::InteractivePreview
             } else {
-                FloatProcessorRenderMode::Independent
+                independent()
             }
         } else if let Some(frame) = compiled
             .sequential_frame_for_node(node_id)
@@ -702,9 +706,9 @@ impl crate::processor_residency::FloatProcessorExecution<'_> {
                 )
                 .into());
             }
-            FloatProcessorRenderMode::Ordered(frame)
+            ProcessorImageAction::Ordered(frame)
         } else {
-            FloatProcessorRenderMode::Independent
+            independent()
         };
         if produce && !binding.supports_image_output() {
             return Err(Error::ProcessorImageOutputUnavailable { key: key.clone() });
@@ -784,57 +788,19 @@ impl crate::processor_residency::FloatProcessorExecution<'_> {
                         json: params,
                         binary: binding.binary_parameters(),
                     };
-                    if let Some(region) = coverage {
-                        let region = if matches!(render_mode, FloatProcessorRenderMode::Independent)
-                        {
-                            region
-                        } else {
-                            crate::EffectProcessorInputRegion::FullFrame
-                        };
-                        self.bank.produce_image(
-                            factory,
-                            preparation,
-                            binding.revision(),
-                            self.retention_limits.0,
-                            self.retention_limits.1,
-                            available,
-                            input,
-                            sampling,
-                            region,
-                            if matches!(render_mode, FloatProcessorRenderMode::Independent) {
-                                frontier
-                            } else {
-                                None
-                            },
-                            render_mode,
-                            params,
-                            frame_seed,
-                            control,
-                        )
-                    } else {
-                        self.bank
-                            .query_image_layout(
-                                factory,
-                                preparation,
-                                binding.revision(),
-                                self.retention_limits.0,
-                                self.retention_limits.1,
-                                available,
-                                input,
-                                sampling,
-                                params,
-                                frame_seed,
-                                control,
-                            )
-                            .map(|(layout, peak)| {
-                                (
-                                    crate::processor_residency::FloatProcessorImageResult::Layout(
-                                        layout,
-                                    ),
-                                    peak,
-                                )
-                            })
-                    }
+                    self.bank.invoke_image(
+                        factory,
+                        preparation,
+                        binding.revision(),
+                        self.retention_limits,
+                        available,
+                        input,
+                        sampling,
+                        action,
+                        params,
+                        frame_seed,
+                        control,
+                    )
                 };
                 if let Some(named) = named {
                     control.with_named_input_binding(named, invoke)
@@ -852,11 +818,11 @@ impl crate::processor_residency::FloatProcessorExecution<'_> {
             result,
         )?;
         if let (
-            FloatProcessorRenderMode::Ordered(frame),
+            ProcessorImageAction::Ordered(frame),
             crate::processor_residency::FloatProcessorImageResult::Output(
                 crate::EffectFloatImageOutput::Complete(image),
             ),
-        ) = (render_mode, &value)
+        ) = (action, &value)
         {
             let feedback = self.feedback_bytes(control);
             let remaining =
