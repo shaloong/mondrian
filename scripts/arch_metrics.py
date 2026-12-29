@@ -8,30 +8,52 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+CORE_FORBIDDEN = {
+    "mondrian-app", "mondrian-media", "mondrian-renderer", "mondrian-export",
+    "mondrian-timeline", "mondrian-platform", "mondrian-platform-core",
+}
 
 
 def output(*args):
     return subprocess.check_output(args, cwd=ROOT).decode("utf-8")
 
 
-def violations(packages):
-    # Cargo resolves aliases and inherited dependencies. Include conditional
-    # and optional normal edges, but not dev-only fixtures or build scripts.
-    edges = {
-        (package["name"], dep["name"])
-        for package in packages
-        for dep in package["dependencies"]
-        if dep["kind"] is None
-    }
-    upper = {"mondrian-app", "mondrian-media", "mondrian-renderer",
-             "mondrian-export", "mondrian-timeline", "mondrian-platform",
-             "mondrian-platform-core"}
-    return sorted(
-        f"{source} -> {target}" for source, target in edges
-        if (source == "mondrian-core" and (target in upper or target.startswith("mondrian-ui-")))
+def forbidden(source, target):
+    return (
+        (source == "mondrian-core" and (target in CORE_FORBIDDEN or target.startswith("mondrian-ui-")))
         or (source == "mondrian-timeline" and target == "mondrian-effects")
         or (source != "mondrian-app" and target == "mondrian-app")
     )
+
+
+def violations(packages):
+    # Cargo resolves aliases and inherited dependencies. This is the union
+    # of declared normal edges across targets, including optional features.
+    # A dev or build edge must never bridge two production dependencies.
+    edges = {
+        package["name"]: sorted({
+            dep["name"] for dep in package["dependencies"] if dep["kind"] is None
+        })
+        for package in packages
+    }
+    failures = []
+    for source in edges:
+        # One stable shortest witness per forbidden pair, even through a
+        # diamond. External dependencies are leaves in --no-deps metadata.
+        pending = collections.deque([(source,)])
+        seen = {source}
+        while pending:
+            path = pending.popleft()
+            for target in edges.get(path[-1], ()):
+                if target in seen:
+                    continue
+                seen.add(target)
+                route = (*path, target)
+                if forbidden(source, target):
+                    failures.append(" -> ".join(route))
+                if target in edges:
+                    pending.append(route)
+    return sorted(failures)
 
 
 def report():
