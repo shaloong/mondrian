@@ -744,9 +744,9 @@ pub(super) static COLOR_COMPRESSOR: Builtin = Builtin {
         const GROUP: &str = "色彩压缩";
         let defaults = crate::ColorCompressorParameters::default();
         for (parameter, label, default) in [
-            ("target_red", "目标色彩 Red", defaults.target_red),
-            ("target_green", "目标色彩 Green", defaults.target_green),
-            ("target_blue", "目标色彩 Blue", defaults.target_blue),
+            ("target_red", "目标色红色分量", defaults.target_red),
+            ("target_green", "目标色绿色分量", defaults.target_green),
+            ("target_blue", "目标色蓝色分量", defaults.target_blue),
             ("hue_compression", "压缩色相", defaults.hue_compression),
             (
                 "saturation_compression",

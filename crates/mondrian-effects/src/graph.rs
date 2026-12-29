@@ -3585,13 +3585,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         resource_lifetime: EffectResourceLifetime::Frame,
     };
     match op {
-        // Both point grades reject normalized U8 in adjustment.rs.
-        EffectRenderOp::ExposureGrade { .. } | EffectRenderOp::GamutMapping { .. } => {
-            EffectImplementationRequirements {
-                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-                ..cpu_float
-            }
-        }
+        // These point grades reject normalized U8 in adjustment.rs.
+        EffectRenderOp::ExposureGrade { .. }
+        | EffectRenderOp::ColorCompressor { .. }
+        | EffectRenderOp::GamutMapping { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_float
+        },
         // COL-21 workbook White Balance is CPU Float32 only; legacy normalized
         // WhiteBalance keeps its existing CPU+GPU admission.
         EffectRenderOp::WhiteBalanceWorkbook { .. } => EffectImplementationRequirements {
@@ -4364,13 +4364,6 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
                     extent.merge(temporal_input_extent_for_sample_offset(*shift))
                 }),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
-            ..cpu_float
-        },
-        // COL-23 Color Compressor is a CPU Float32 only, deterministic,
-        // stateless, current-frame scalar point grade: PixelLocal with no halo,
-        // no temporal read, no spatial pass and no GPU admission.
-        EffectRenderOp::ColorCompressor { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
         // COL-01 Lumetri Color Stage A+B+C is CPU Float32 only, deterministic,

@@ -5910,9 +5910,9 @@ parameter-group-grain-preview = Preview Region
 
 effect-color-compressor = Color Compressor
 parameter-group-color-compressor = Color Compressor
-parameter-mondrian-effect-builtin-color-compressor-target-red-label = Target Color Red
-parameter-mondrian-effect-builtin-color-compressor-target-green-label = Target Color Green
-parameter-mondrian-effect-builtin-color-compressor-target-blue-label = Target Color Blue
+parameter-mondrian-effect-builtin-color-compressor-target-red-label = Target Red
+parameter-mondrian-effect-builtin-color-compressor-target-green-label = Target Green
+parameter-mondrian-effect-builtin-color-compressor-target-blue-label = Target Blue
 parameter-mondrian-effect-builtin-color-compressor-hue-compression-label = Compress Hue
 parameter-mondrian-effect-builtin-color-compressor-saturation-compression-label = Compress Saturation
 parameter-mondrian-effect-builtin-color-compressor-luminance-compression-label = Compress Luminance

@@ -4976,9 +4976,9 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
     // Six workbook-order labels, each with the definition's message id, copy
     // and group literal; no option ids are added.
     let labels = [
-        ("target_red", "目标色彩 Red", "Target Color Red"),
-        ("target_green", "目标色彩 Green", "Target Color Green"),
-        ("target_blue", "目标色彩 Blue", "Target Color Blue"),
+        ("target_red", "目标色红色分量", "Target Red"),
+        ("target_green", "目标色绿色分量", "Target Green"),
+        ("target_blue", "目标色蓝色分量", "Target Blue"),
         ("hue_compression", "压缩色相", "Compress Hue"),
         (
             "saturation_compression",

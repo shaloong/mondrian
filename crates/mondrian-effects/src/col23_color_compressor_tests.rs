@@ -1,5 +1,5 @@
 //! COL-23 Color Compressor: schema, registry/tags, authored graph execution,
-//! validation, animation, placement, working-space independence, CPU-only
+//! validation, animation, placement, working-space independence, CPU and fused GPU
 //! admission and CMT-08 non-regression.
 //!
 //! The pixel model is the disclosed Mondrian clean-room contract in
@@ -323,9 +323,9 @@ fn fresh_schema_has_exactly_six_workbook_controls_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::ColorCompressor);
     let ordered = default_grouped_schema();
     let expected = [
-        ("target_red", "目标色彩 Red"),
-        ("target_green", "目标色彩 Green"),
-        ("target_blue", "目标色彩 Blue"),
+        ("target_red", "目标色红色分量"),
+        ("target_green", "目标色绿色分量"),
+        ("target_blue", "目标色蓝色分量"),
         ("hue_compression", "压缩色相"),
         ("saturation_compression", "压缩饱和度"),
         ("luminance_compression", "压缩亮度"),
@@ -532,9 +532,11 @@ fn registration_counters_tags_cost_scratch_and_requirements_are_the_reserved_fre
         );
     }
 
-    // CPU Float32 only, PixelLocal, deterministic, stateless and current-frame.
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::PixelLocal
@@ -1194,7 +1196,7 @@ fn invalid_animated_frames_fail_closed_at_the_exact_time() {
 }
 
 #[test]
-fn requirements_names_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only() {
+fn color_compressor_lowers_to_one_fused_point_and_refuses_u8() {
     let fresh = fresh_node(&[
         ("target_red", float(0.9)),
         ("target_green", float(0.1)),
@@ -1224,40 +1226,26 @@ fn requirements_names_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only
         "color_compressor"
     );
 
-    // No GPU point kind exists: direct lowering reaches the typed unsupported
-    // blocker with the op name, never a fused point op.
-    let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
-        .expect_err("Color Compressor must not lower to a GPU point op");
-    assert!(matches!(
-        lowered,
-        crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "color_compressor", .. }
-    ));
-
-    // The compiled fresh graph is CPU Float32 only: GPU admission and whole-
-    // graph lowering fail, while the CPU Float32 path runs.
+    let expected = crate::EffectGpuPointOp::ColorCompressor { grade };
+    assert_eq!(
+        crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op).expect("point lowering"),
+        expected
+    );
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&fresh), &[], tt(0), WS)
         .expect("compile active Color Compressor");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("Color Compressor is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
-    assert!(
-        lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only Color Compressor cannot lower to a whole-graph GPU point plan"
-    );
+        .expect("GPU admission");
+    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("compiled point lowering");
+    assert_eq!(plan.operations(), &[expected]);
     assert!(
         apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "compiled U8 route refuses the CPU-only Float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
 
     // Raw RGBA8 op arm refuses explicitly with the op name and

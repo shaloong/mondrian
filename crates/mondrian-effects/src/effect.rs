@@ -911,13 +911,7 @@ pub enum EffectRenderOp {
         /// Exact resolved sample shifts including the current-frame zero.
         plan: crate::AutoCorrectTemporalPlan,
     },
-    /// COL-23 Color Compressor: a validated clean-room CPU Float32 grade that
-    /// converges HSL coordinates toward one target colour.
-    ///
-    /// This is a new effect (`builtin.color_compressor`), with no legacy op,
-    /// no GPU lowering and no CMT-08 dialect involvement. It takes hash/shape
-    /// tag 199 (next free 200/200), cost 2, zero scratch and PixelLocal CPU
-    /// Float32-only requirements.
+    /// Compresses straight Float32 pixels toward an authored color in HSL.
     ColorCompressor {
         /// Validated six-control grade with its precomputed target HSL.
         grade: crate::ColorCompressorGrade,
@@ -7978,15 +7972,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::ColorCompressor => EffectExecutionContract {
-            // COL-23 is CPU Float32 only by definition: no GPU pass, admission
-            // or U8/temporal path exists. Deterministic, stateless,
-            // CURRENT_FRAME, PixelLocal, frame lifetime and LinearChain all come
-            // from cpu_linear; no per-instance narrowing is needed.
-            execution_modes: EffectExecutionModes::CPU_F32,
-            ..cpu_linear
-        },
-        EffectType::GamutMapping => EffectExecutionContract {
+        EffectType::ColorCompressor | EffectType::GamutMapping => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },

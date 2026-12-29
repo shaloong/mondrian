@@ -5838,9 +5838,9 @@ parameter-group-grain-preview = 颗粒预览区域
 
 effect-color-compressor = 色彩压缩
 parameter-group-color-compressor = 色彩压缩
-parameter-mondrian-effect-builtin-color-compressor-target-red-label = 目标色彩 Red
-parameter-mondrian-effect-builtin-color-compressor-target-green-label = 目标色彩 Green
-parameter-mondrian-effect-builtin-color-compressor-target-blue-label = 目标色彩 Blue
+parameter-mondrian-effect-builtin-color-compressor-target-red-label = 目标色红色分量
+parameter-mondrian-effect-builtin-color-compressor-target-green-label = 目标色绿色分量
+parameter-mondrian-effect-builtin-color-compressor-target-blue-label = 目标色蓝色分量
 parameter-mondrian-effect-builtin-color-compressor-hue-compression-label = 压缩色相
 parameter-mondrian-effect-builtin-color-compressor-saturation-compression-label = 压缩饱和度
 parameter-mondrian-effect-builtin-color-compressor-luminance-compression-label = 压缩亮度

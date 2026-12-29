@@ -54,6 +54,10 @@ pub enum EffectGpuPointOp {
     GamutCompression {
         grade: crate::GamutCompressionGrade,
     },
+    /// Independent HSL compression toward a target color.
+    ColorCompressor {
+        grade: crate::ColorCompressorGrade,
+    },
     /// Per-pixel tone and gamut mapping in the working color space.
     GamutMapping {
         grade: crate::GamutMappingGrade,
@@ -982,6 +986,9 @@ pub(crate) fn lower_point_op(
         EffectRenderOp::GamutCompression { grade } => {
             Ok(EffectGpuPointOp::GamutCompression { grade: *grade })
         }
+        EffectRenderOp::ColorCompressor { grade } => {
+            Ok(EffectGpuPointOp::ColorCompressor { grade: *grade })
+        }
         EffectRenderOp::GamutMapping { grade } => {
             Ok(EffectGpuPointOp::GamutMapping { grade: *grade })
         }
@@ -1177,9 +1184,6 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
         EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
-        // COL-23 Color Compressor is CPU-only: there is no
-        // `EffectGpuPointOp::ColorCompressor` variant and no spatial pass.
-        // Lowering reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
         // COL-01 Lumetri Color is CPU-only: there is no

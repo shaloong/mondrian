@@ -10,9 +10,9 @@
 //!
 //! | parameter | label | default |
 //! |---|---|---:|
-//! | `target_red` | 目标色彩 Red | 1.0 |
-//! | `target_green` | 目标色彩 Green | 1.0 |
-//! | `target_blue` | 目标色彩 Blue | 1.0 |
+//! | `target_red` | 目标色红色分量 | 1.0 |
+//! | `target_green` | 目标色绿色分量 | 1.0 |
+//! | `target_blue` | 目标色蓝色分量 | 1.0 |
 //! | `hue_compression` | 压缩色相 | 0.0 |
 //! | `saturation_compression` | 压缩饱和度 | 0.0 |
 //! | `luminance_compression` | 压缩亮度 | 0.0 |
@@ -72,11 +72,9 @@
 //!    no colour-picker/eyedropper state, target preset menu, colour-space menu,
 //!    qualifier, threshold, distance weight, soft knee or frame analysis.
 //!
-//! The grade is CPU Float32 only, deterministic, stateless, `CURRENT_FRAME`
-//! and PixelLocal: one scalar RGB conversion per pixel, cost estimate `2`,
-//! zero frame-owned scratch. No GPU point kind, WGSL, spatial pass or renderer
-//! edit is added; GPU lowering reaches the typed `UnsupportedOperation`
-//! refusal. Nothing here claims host ResolveFX Color Compressor pixel equality.
+//! The CPU and fused GPU implementations use the same resolved HSL target.
+//! Both operate on straight Float32 pixels with no frame scratch, spatial
+//! sampling or history.
 
 use std::hash::{Hash, Hasher};
 
@@ -352,6 +350,38 @@ impl ColorCompressorGrade {
                 && p.luminance_compression == 0.0)
     }
 
+    /// The target is exact when compression removes all source coordinates
+    /// that can affect the result. Hue has no effect at zero saturation.
+    fn outputs_target(&self) -> bool {
+        let p = &self.parameters;
+        (self.target_achromatic || p.hue_compression == 1.0)
+            && p.saturation_compression == 1.0
+            && p.luminance_compression == 1.0
+    }
+
+    /// Compression strengths, exact target RGB and canonical target HSL.
+    /// The fourth lanes select identity, constant output and neutral hue.
+    #[must_use]
+    pub fn gpu_controls(&self) -> [[f32; 4]; 3] {
+        let p = &self.parameters;
+        let [h, s, l] = self.target_hsl;
+        [
+            [
+                p.hue_compression,
+                p.saturation_compression,
+                p.luminance_compression,
+                f32::from(self.is_identity()),
+            ],
+            [
+                p.target_red,
+                p.target_green,
+                p.target_blue,
+                f32::from(self.outputs_target()),
+            ],
+            [h, s, l, f32::from(self.target_achromatic)],
+        ]
+    }
+
     /// Fixed estimate of the incremental per-pixel scalar work.
     #[must_use]
     pub const fn estimated_cost(&self) -> u32 {
@@ -392,13 +422,7 @@ impl ColorCompressorGrade {
             return rgb;
         }
         let p = &self.parameters;
-        let all_axes_full = p.hue_compression == 1.0
-            && p.saturation_compression == 1.0
-            && p.luminance_compression == 1.0;
-        let achromatic_full = self.target_achromatic
-            && p.saturation_compression == 1.0
-            && p.luminance_compression == 1.0;
-        if all_axes_full || achromatic_full {
+        if self.outputs_target() {
             return [p.target_red, p.target_green, p.target_blue];
         }
 
@@ -666,6 +690,23 @@ mod tests {
         let mut hasher = RecordingHasher::default();
         grade.hash_state(&mut hasher);
         hasher.bytes
+    }
+
+    #[test]
+    fn fused_controls_resolve_identity_and_exact_target_before_dispatch() {
+        for (rgb, strengths, identity, constant, neutral) in [
+            ([0.5; 3], [1.0, 0.0, 0.0], 1.0, 0.0, 1.0),
+            ([0.5; 3], [0.0, 1.0, 1.0], 0.0, 1.0, 1.0),
+            ([0.3, 0.7, 0.2], [1.0; 3], 0.0, 1.0, 0.0),
+            ([0.3, 0.7, 0.2], [0.5, 1.0, 1.0], 0.0, 0.0, 0.0),
+        ] {
+            let grade = ColorCompressorGrade::new(parameters(rgb, strengths)).expect("valid grade");
+            let [axes, color, hsl] = grade.gpu_controls();
+            assert_eq!(axes[..3], strengths);
+            assert_eq!(color[..3], rgb);
+            assert_eq!(hsl[..3], grade.target_hsl());
+            assert_eq!([axes[3], color[3], hsl[3]], [identity, constant, neutral]);
+        }
     }
 
     #[test]
