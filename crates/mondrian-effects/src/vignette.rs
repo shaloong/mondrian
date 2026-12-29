@@ -1,4 +1,4 @@
-//! Builtin Vignette (FLM-04) controlled CPU Float32 grade.
+//! Builtin Vignette (FLM-04) controlled Float32 grade.
 //!
 //! The legacy `intensity` / `feather` Vignette keeps using
 //! [`crate::EffectRenderOp::Vignette`] and its old CPU/GPU kernels. This
@@ -7,7 +7,7 @@
 //! `angle_of_view`, `center_x`, `center_y`, `pin_highlights`).
 //!
 //! The controlled grade is one deterministic full-frame point operator in
-//! scene-linear premultiplied RGBA Float32. It owns an opt-in focal falloff
+//! scene-linear straight RGBA Float32. It owns an opt-in focal falloff
 //! field (normalized at a 45 degree shape reference), a signed
 //! optical-density-like Amount in stops per 100 units, a 0..256 Center box and
 //! a luminance highlight-protection weight. It is a Mondrian contract, not a
@@ -147,6 +147,20 @@ impl VignetteGrade {
     /// Pin and Center never make an otherwise identity grade non-identity.
     pub fn is_identity(self) -> bool {
         self.amount == 0.0 || self.angle_of_view == 0.0
+    }
+
+    /// Geometry is resolved on the actual point-pass grid, including when
+    /// the authored frame differs from the current preview dimensions.
+    pub fn gpu_controls(self) -> [[f32; 4]; 2] {
+        [
+            [
+                self.center_x / 256.,
+                self.center_y / 256.,
+                self.tan_half_angle,
+                focal_reference(),
+            ],
+            [-self.amount / 100., self.pin_highlights / 100., 0., 0.],
+        ]
     }
 
     /// Hashes every evaluated control by its stabilized exact value bits.
@@ -330,7 +344,7 @@ fn highlight_weight(straight_rgb: [f32; 3]) -> f32 {
 ///
 /// `falloff` is `V` (`0..=1`) and `straight_rgb` is the unpremultiplied
 /// scene-linear color used only for highlight classification. The returned
-/// positive gain multiplies premultiplied RGB; alpha is not part of the gain.
+/// positive gain multiplies straight RGB; alpha is not part of the gain.
 pub fn vignette_gain_for(grade: VignetteGrade, falloff: f32, straight_rgb: [f32; 3]) -> f32 {
     let amount = grade.amount.clamp(VIGNETTE_AUTHOR_MIN_AMOUNT, VIGNETTE_AUTHOR_MAX_AMOUNT);
     let pin = grade.pin_highlights.clamp(0.0, VIGNETTE_AUTHOR_MAX_PIN_HIGHLIGHTS);
@@ -457,8 +471,9 @@ pub(crate) fn apply_vignette_f32_controlled<E>(
             if falloff == 0.0 {
                 continue;
             }
-            let straight = [pixel[0] / alpha, pixel[1] / alpha, pixel[2] / alpha];
-            let gain = vignette_gain_for(grade, falloff, straight);
+            // The region dispatcher supplies straight RGB. Dividing by coverage
+            // here would turn translucent shadows into protected highlights.
+            let gain = vignette_gain_for(grade, falloff, [pixel[0], pixel[1], pixel[2]]);
             pixel[0] *= gain;
             pixel[1] *= gain;
             pixel[2] *= gain;
@@ -837,11 +852,7 @@ mod tests {
         for (index, (pixel, before)) in pixels.iter().zip(&original).enumerate() {
             let x = (index as u32 % width) as f32 + 0.5;
             let y = (index as u32 / width) as f32 + 0.5;
-            let straight = [
-                before[0] / before[3],
-                before[1] / before[3],
-                before[2] / before[3],
-            ];
+            let straight = [before[0], before[1], before[2]];
             let gain = vignette_gain_for(g, prepared.falloff_at(x, y), straight);
             assert_eq!(pixel[3], before[3], "alpha is untouched");
             for channel in 0..3 {
@@ -866,9 +877,9 @@ mod tests {
 
     #[test]
     fn translucent_white_pin_alpha_and_unclipped_brightening() {
-        let opaque_white_f32 = [0.25_f32, 0.25, 0.25];
+        let white = [1.0_f32; 3];
         let protect = grade(100.0, 45.0, 0.0, 0.0, 100.0);
-        let mut pixels = vec![[0.25_f32, 0.25, 0.25, 0.25]; 16];
+        let mut pixels = vec![[1.0_f32, 1.0, 1.0, 0.25]; 16];
         apply_vignette_f32_controlled(
             &mut pixels,
             EffectRasterRegion::new(4, 4, 0, 0, 4, 4),
@@ -877,8 +888,8 @@ mod tests {
         )
         .unwrap();
         for pixel in &pixels {
-            assert_eq!(pixel[0..3], opaque_white_f32, "straight white is protected");
-            assert_eq!(pixel[3], 0.25, "premultiplied alpha is untouched");
+            assert_eq!(pixel[0..3], white, "straight white is protected");
+            assert_eq!(pixel[3], 0.25, "coverage is untouched");
         }
         let unprotected = grade(100.0, 45.0, 0.0, 0.0, 0.0);
         let mut pixels = vec![[0.25_f32, 0.25, 0.25, 0.25]; 4];
@@ -916,6 +927,31 @@ mod tests {
         )
         .unwrap();
         assert!(pixels.iter().all(|pixel| pixel[0..3].iter().all(|value| *value >= 0.0)));
+    }
+    #[test]
+    fn highlight_protection_classifies_straight_color_independently_of_coverage() {
+        let protect = grade(100.0, 120.0, 0., 0., 100.);
+        let region = EffectRasterRegion::new(1, 1, 0, 0, 1, 1);
+        let prepared = protect.for_frame(1, 1).unwrap();
+        assert_eq!(prepared.falloff_at(0.5, 0.5), 1.);
+        for alpha in [1., 0.5, 0.25, 0.01] {
+            for (value, expected) in [
+                (0.25, 0.125),
+                (0.75, 0.75 * 0.5_f32.sqrt()),
+                (1., 1.),
+                (2., 2.),
+            ] {
+                let mut pixels = [[value, value, value, alpha]];
+                apply_vignette_f32_controlled(&mut pixels, region, prepared, &mut || {
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+                for channel in &pixels[0][..3] {
+                    assert_close(*channel, expected, 1e-6);
+                }
+                assert_eq!(pixels[0][3], alpha);
+            }
+        }
     }
 
     #[test]
@@ -1022,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn controlled_hash_requirements_cost_and_shape_are_distinct_and_cpu_only() {
+    fn controlled_hash_requirements_cost_and_shape_are_distinct_from_legacy() {
         fn signature(op: &EffectRenderOp) -> u64 {
             let mut hasher = DefaultHasher::new();
             op.hash_signature(&mut hasher);
@@ -1073,7 +1109,7 @@ mod tests {
             EffectProcessingBackend::Cpu,
             EffectWorkingPrecision::NormalizedU8
         ));
-        assert!(!requirements.execution_modes.contains(
+        assert!(requirements.execution_modes.contains(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         ));
@@ -1084,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_stage_contract_narrows_controlled_and_preserves_legacy() {
+    fn prepared_stage_contract_admits_controlled_and_preserves_legacy() {
         use crate::{EffectExecutionModes, PreparedEffectProgram};
 
         let controlled = fresh();
@@ -1099,8 +1135,8 @@ mod tests {
         let controlled_stage = &prepared.stage_bindings()[0];
         assert_eq!(
             controlled_stage.contract().execution_modes,
-            EffectExecutionModes::CPU_F32,
-            "controlled Vignette must reach the prepared stage as CPU f32 only"
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            "controlled Vignette must support both float backends"
         );
         assert_eq!(
             controlled_stage.contract().roi_propagation,
@@ -1108,6 +1144,17 @@ mod tests {
             "controlled Vignette reads the full frame even when ROI-cropped"
         );
         assert_eq!(controlled_stage.emitted_nodes().len(), 1);
+        let plan = crate::lower_effect_graph_to_gpu_plan(&prepared).unwrap();
+        let [crate::EffectGpuPointOp::VignetteControlled { grade }] = plan.operations() else {
+            panic!("expected a single controlled grade");
+        };
+        assert_eq!(*grade, default_grade());
+        let [geometry, gain] = grade.gpu_controls();
+        assert_eq!(
+            geometry,
+            [0.5, 0.5, grade.tan_half_angle(), focal_reference()]
+        );
+        assert_eq!(gain, [-1., 0., 0., 0.]);
         assert!(prepared.graph().nodes.iter().any(|node| matches!(
             &node.kind,
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::VignetteControlled { .. }, .. }

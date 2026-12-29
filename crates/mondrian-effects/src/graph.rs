@@ -3619,11 +3619,9 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
-        // Controlled Vignette is CPU Float32-only and derives the focal field
-        // from frame-global Center coordinates, so it requires the complete
-        // frame rather than a spatially local region.
+        // Focal falloff uses a center and half-diagonal relative to the full raster.
         EffectRenderOp::VignetteControlled { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },

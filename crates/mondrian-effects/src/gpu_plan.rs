@@ -70,6 +70,10 @@ pub enum EffectGpuPointOp {
     ColorCurves {
         curves: Arc<crate::PreparedColorCurves>,
     },
+    /// Focal falloff with luminance-based highlight protection.
+    VignetteControlled {
+        grade: crate::VignetteGrade,
+    },
     /// Source-relative radial vignette.
     Vignette {
         intensity: f32,
@@ -1000,6 +1004,9 @@ pub(crate) fn lower_point_op(
         }
         EffectRenderOp::Vignette { intensity, feather } => {
             Ok(EffectGpuPointOp::Vignette { intensity: *intensity, feather: *feather })
+        }
+        EffectRenderOp::VignetteControlled { grade } => {
+            Ok(EffectGpuPointOp::VignetteControlled { grade: grade.grade() })
         }
         EffectRenderOp::Grain { amount } => Ok(EffectGpuPointOp::Grain { amount: *amount }),
         EffectRenderOp::Crop { left, top, right, bottom } => Ok(EffectGpuPointOp::Crop {
