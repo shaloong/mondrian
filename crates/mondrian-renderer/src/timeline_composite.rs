@@ -2809,13 +2809,13 @@ fn composite_supported_elements_to_working_frame_with_inputs(
     let cpu = scratch.cpu_visual_execution.lease_ref();
     control.with_processor_parallelism(cpu.processor_parallelism(), |control| {
         composite_float_elements(
-            width,
-            height,
+            FloatCanvas::Clear {
+                extent: mondrian_effects::EffectFrameExtent::new(width, height),
+                options,
+                sampling: runtime.sampling,
+            },
             elements,
-            options,
             working_color_space,
-            runtime.sampling,
-            None,
             &mut scratch.float_buffers,
             cpu,
             &mut FloatGraphExecution::Resident {
@@ -2848,15 +2848,21 @@ fn observe_composited_layer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// A backdrop already owns its grid. A fresh canvas instead takes its grid
+// and coverage from the delivery contract. There is no second grid to drift.
+enum FloatCanvas<'a> {
+    Clear {
+        extent: mondrian_effects::EffectFrameExtent,
+        sampling: mondrian_core::ImageSampling,
+        options: TimelineCompositeOptions,
+    },
+    Over(mondrian_effects::EffectFloatFrameView<'a>),
+}
+
 fn composite_float_elements(
-    width: u32,
-    height: u32,
+    start: FloatCanvas<'_>,
     elements: &[TimelineCompositeElement<'_>],
-    options: TimelineCompositeOptions,
     working_color_space: WorkingColorSpace,
-    sampling: mondrian_core::ImageSampling,
-    initial_canvas: Option<mondrian_effects::EffectFloatFrameView<'_>>,
     buffers: &mut FloatCompositeBuffers,
     cpu: &TimelineCpuVisualExecutionLease,
     graphs: &mut FloatGraphExecution<'_, '_, '_>,
@@ -2879,7 +2885,16 @@ fn composite_float_elements(
         session.is_some() && control.allows_interactive_preview(),
     )
     .map_err(EffectFloatExecutionError::ExecutionContract)?;
-    let extent = mondrian_effects::EffectFrameExtent::new(width, height);
+    let (extent, sampling, options, backdrop) = match start {
+        FloatCanvas::Clear { extent, sampling, options } => (extent, sampling, options, None),
+        FloatCanvas::Over(base) => (
+            base.extent(),
+            base.sampling(),
+            TimelineCompositeOptions::default(),
+            Some(base),
+        ),
+    };
+    let (width, height) = (extent.width(), extent.height());
     let pixel_count = (width as usize).checked_mul(height as usize).ok_or(
         EffectFloatExecutionError::FrameContract(
             mondrian_effects::EffectFloatFrameError::ExtentOverflow,
@@ -2894,17 +2909,14 @@ fn composite_float_elements(
         TimelineCompositeBackground::OpaqueBlack => ([0.0, 0.0, 0.0, 1.0], ColorFrameAlpha::Opaque),
     };
     let format = scene_linear_float_format(initial_alpha);
-    let (mut canvas, mut has_composited_layer, consumed_elements) = if let Some(base) =
-        initial_canvas
-    {
+    let (mut canvas, mut has_composited_layer, consumed_elements) = if let Some(base) = backdrop {
         base.validate_controlled(&mut || timeline_processor_checkpoint(control))?;
-        if base.extent() != extent
-            || base.sampling() != sampling
-            || base.format() != scene_linear_float_format(base.format().alpha())
-        {
-            return Err(EffectFloatExecutionError::CustomProcessor(EffectExecutionError::InputUnavailable {
-                reason: "initial Timeline canvas differs from its working extent, sampling or format".into(),
-            }));
+        if base.format() != scene_linear_float_format(base.format().alpha()) {
+            return Err(EffectFloatExecutionError::CustomProcessor(
+                EffectExecutionError::InputUnavailable {
+                    reason: "initial Timeline canvas requires scene-linear Float32".into(),
+                },
+            ));
         }
         let mut data = Vec::with_capacity(pixel_count);
         graphs.admit(float_bytes([

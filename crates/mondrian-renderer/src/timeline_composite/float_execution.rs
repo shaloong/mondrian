@@ -354,30 +354,21 @@ pub fn composite_timeline_input_f32_with_resources_and_auxiliary<'aux>(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
-    timeline_processor_checkpoint(control)?;
-    validate_timeline_media_frame_contracts(elements, working_color_space, control)?;
-    admit_composite_feedback(elements, control)?;
-    composite_float_elements(
-        width,
-        height,
-        elements,
-        options,
-        working_color_space,
-        sampling,
-        None,
-        &mut FloatCompositeBuffers::default(),
-        &cpu.inline_input_work(),
-        &mut FloatGraphExecution::Borrowed {
-            resources,
-            held_bytes,
-            auxiliary: TimelineAuxiliaryInvocation::new(auxiliary),
+    composite_borrowed(
+        FloatCanvas::Clear {
+            extent: mondrian_effects::EffectFrameExtent::new(width, height),
+            options,
+            sampling,
         },
-        &mut TimelineCompositeExecutionDiagnostics::default(),
+        elements,
+        working_color_space,
+        cpu,
+        resources,
+        held_bytes,
+        auxiliary,
         control,
         inputs,
-        None,
     )
-    .map_err(Into::into)
 }
 
 /// Composite canonical endpoint elements over an already evaluated lower stack.
@@ -422,17 +413,39 @@ pub fn composite_timeline_input_f32_over_with_resources_and_auxiliary<'aux>(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
+    composite_borrowed(
+        FloatCanvas::Over(backdrop),
+        elements,
+        working_color_space,
+        cpu,
+        resources,
+        held_bytes,
+        auxiliary,
+        control,
+        inputs,
+    )
+}
+
+// Keep validation, feedback admission and resource accounting identical for
+// the lower stack and a transition endpoint composited over that stack.
+fn composite_borrowed<'aux>(
+    start: FloatCanvas<'_>,
+    elements: &[TimelineCompositeElement<'_>],
+    working_color_space: WorkingColorSpace,
+    cpu: &TimelineCpuVisualExecutionLease,
+    resources: &mut EffectProcessorResources<'_>,
+    held_bytes: usize,
+    auxiliary: &'aux [TimelineAuxiliaryInputs<'aux>],
+    control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
+) -> Result<WorkingRgbaF32Frame, TimelineCompositeError> {
     timeline_processor_checkpoint(control)?;
     validate_timeline_media_frame_contracts(elements, working_color_space, control)?;
     admit_composite_feedback(elements, control)?;
     composite_float_elements(
-        backdrop.extent().width(),
-        backdrop.extent().height(),
+        start,
         elements,
-        TimelineCompositeOptions::default(),
         working_color_space,
-        backdrop.sampling(),
-        Some(backdrop),
         &mut FloatCompositeBuffers::default(),
         &cpu.inline_input_work(),
         &mut FloatGraphExecution::Borrowed {

@@ -1547,41 +1547,43 @@ fn ordered_registered_transition_rejects_byte_precision_and_tight_grants_before_
 #[test]
 fn explicit_initial_canvas_preserves_emission_and_alpha_association() {
     let extent = EffectFrameExtent::new(2, 1);
-    let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
-    let format = scene_linear_float_format(ColorFrameAlpha::PremultipliedFloat);
-    let pixels = vec![[1.5, -0.25, 2.0, 0.0], [0.25, 0.5, 1.0, 0.5]];
-    let base = EffectFloatFrame::from_pixels(extent, format, sampling, pixels.clone()).unwrap();
-    let mut scratch = TimelineCompositeScratch::default();
-    let cpu = scratch.cpu_visual_execution_lease();
-    let frame = composite_float_elements(
-        2,
-        1,
-        &[],
-        TimelineCompositeOptions::default(),
-        SPACE,
-        sampling,
-        Some(base.view()),
-        &mut FloatCompositeBuffers::default(),
-        &cpu,
-        &mut FloatGraphExecution::Resident {
-            effects: &mut scratch.effect_execution,
-            color: &mut scratch.color_execution,
-            runtime: test_color_runtime(SPACE),
-            max_active_bytes: base.retained_bytes(),
-        },
-        &mut TimelineCompositeExecutionDiagnostics::default(),
-        &mut EffectProcessorControl::uncancelled(),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(frame.alpha, format.alpha());
-    assert_eq!(frame.data, pixels);
-    assert_eq!(
-        base.pixels(),
-        frame.data,
-        "the immutable shared backdrop is unchanged"
-    );
+    use mondrian_core::{ImageSampling, SampleAspectRatio};
+    for sampling in [
+        ImageSampling::UNIT_SQUARE,
+        ImageSampling::from_uniform_f32(SampleAspectRatio::SQUARE, 0.5).unwrap(),
+    ] {
+        let format = scene_linear_float_format(ColorFrameAlpha::PremultipliedFloat);
+        let pixels = vec![[1.5, -0.25, 2.0, 0.0], [0.25, 0.5, 1.0, 0.5]];
+        let base = EffectFloatFrame::from_pixels(extent, format, sampling, pixels.clone()).unwrap();
+        let mut scratch = TimelineCompositeScratch::default();
+        let cpu = scratch.cpu_visual_execution_lease();
+        let frame = composite_float_elements(
+            FloatCanvas::Over(base.view()),
+            &[],
+            SPACE,
+            &mut FloatCompositeBuffers::default(),
+            &cpu,
+            &mut FloatGraphExecution::Resident {
+                effects: &mut scratch.effect_execution,
+                color: &mut scratch.color_execution,
+                runtime: test_color_runtime(SPACE),
+                max_active_bytes: base.retained_bytes(),
+            },
+            &mut TimelineCompositeExecutionDiagnostics::default(),
+            &mut EffectProcessorControl::uncancelled(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(frame.sampling, sampling);
+        assert_eq!(frame.alpha, format.alpha());
+        assert_eq!(frame.data, pixels);
+        assert_eq!(
+            base.pixels(),
+            frame.data,
+            "the immutable shared backdrop is unchanged"
+        );
+    }
 }
 
 #[test]

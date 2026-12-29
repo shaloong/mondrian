@@ -2272,29 +2272,38 @@ fn prepare_composite<'a>(
         fallback_reasons: Vec::new(),
     };
 
+    // Normal layers and dissolve endpoints consume the same upload slots and
+    // record into this encoder. Cull before consuming any heterogeneous input.
+    let mut prepare = |source: &'a crate::ViewerGpuSourceLayer,
+                       prepared: &mut PreparedComposite<'a>| {
+        if source_layer_has_zero_contribution(source) {
+            return Ok(None);
+        }
+        prepare_source_layer(
+            source,
+            request,
+            heterogeneous_inputs,
+            prepared,
+            runtime,
+            native_runtime,
+            cpu_yuv_upload,
+            compositor,
+            resource_pool,
+            device,
+            queue,
+            encoder,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            native_frontier,
+        )
+        .map(Some)
+    };
+
     for node in request.layers {
         match node {
             ViewerGpuExecutionLayer::Source(source) => {
-                if source_layer_has_zero_contribution(source) {
-                    continue;
+                if let Some(layer) = prepare(source, &mut prepared)? {
+                    prepared.nodes.push(PreparedCompositeNode::Layer(layer));
                 }
-                let layer = prepare_source_layer(
-                    source,
-                    request,
-                    heterogeneous_inputs,
-                    &mut prepared,
-                    runtime,
-                    native_runtime,
-                    cpu_yuv_upload,
-                    compositor,
-                    resource_pool,
-                    device,
-                    queue,
-                    encoder,
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-                    native_frontier,
-                )?;
-                prepared.nodes.push(PreparedCompositeNode::Layer(layer));
             }
             ViewerGpuExecutionLayer::Adjustment {
                 effect_plan,
@@ -2329,40 +2338,16 @@ fn prepare_composite<'a>(
                     )));
                 }
                 let progress = progress.clamp(0.0, 1.0);
-                let left = prepare_transition_input(
-                    left,
-                    1.0 - progress,
-                    request,
-                    heterogeneous_inputs,
-                    &mut prepared,
-                    runtime,
-                    native_runtime,
-                    cpu_yuv_upload,
-                    compositor,
-                    resource_pool,
-                    device,
-                    queue,
-                    encoder,
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-                    native_frontier,
-                )?;
-                let right = prepare_transition_input(
-                    right,
-                    progress,
-                    request,
-                    heterogeneous_inputs,
-                    &mut prepared,
-                    runtime,
-                    native_runtime,
-                    cpu_yuv_upload,
-                    compositor,
-                    resource_pool,
-                    device,
-                    queue,
-                    encoder,
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-                    native_frontier,
-                )?;
+                let mut endpoint =
+                    |input: &'a crate::ViewerGpuTransitionInput, weight: f32| match input {
+                        crate::ViewerGpuTransitionInput::Source(source) if weight > 0.0 => {
+                            prepare(source, &mut prepared)
+                        }
+                        crate::ViewerGpuTransitionInput::Transparent
+                        | crate::ViewerGpuTransitionInput::Source(_) => Ok(None),
+                    };
+                let left = endpoint(left, 1.0 - progress)?;
+                let right = endpoint(right, progress)?;
                 if left.is_some() || right.is_some() {
                     prepared.nodes.push(PreparedCompositeNode::CrossDissolve {
                         left,
@@ -2375,54 +2360,6 @@ fn prepare_composite<'a>(
     }
 
     Ok(prepared)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_transition_input<'a>(
-    input: &'a crate::ViewerGpuTransitionInput,
-    weight: f32,
-    request: &ViewerGpuExecutionRequest<'a>,
-    heterogeneous_inputs: &mut [Option<ViewerHeterogeneousGpuInput>],
-    prepared: &mut PreparedComposite<'a>,
-    runtime: &mut RenderGpuOutputBoundaryRuntime,
-    native_runtime: &mut NativeVideoImportRuntime,
-    cpu_yuv_upload: &crate::cpu_yuv::CpuYuvUploadRuntime,
-    compositor: &GpuFrameCompositor,
-    resource_pool: &Arc<GpuColorFrameWgpuResourcePool>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    native_frontier: Option<&crate::heterogeneous_gpu::DeviceFrontierAdmission>,
-) -> Result<Option<PreparedCompositeLayer<'a>>, ViewerGpuExecutionError> {
-    if weight <= 0.0 {
-        return Ok(None);
-    }
-    match input {
-        crate::ViewerGpuTransitionInput::Transparent => Ok(None),
-        crate::ViewerGpuTransitionInput::Source(source)
-            if source_layer_has_zero_contribution(source) =>
-        {
-            Ok(None)
-        }
-        crate::ViewerGpuTransitionInput::Source(source) => prepare_source_layer(
-            source,
-            request,
-            heterogeneous_inputs,
-            prepared,
-            runtime,
-            native_runtime,
-            cpu_yuv_upload,
-            compositor,
-            resource_pool,
-            device,
-            queue,
-            encoder,
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            native_frontier,
-        )
-        .map(Some),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
