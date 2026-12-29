@@ -51,11 +51,39 @@ Keep reports you need outside that directory. Direct cargo test, a killed
 launcher and explicit external paths do not have this cleanup guarantee.
 Run python scripts/test_scratch.py to check isolation and exit propagation.
 
+### Windows native Worker qualification
+
+In an ordinary Medium-integrity developer shell with a trusted checkout,
+activate the [Windows development environment](windows-development.md)
+before running the qualification.
+
+```powershell
+. ./scripts/enter-windows-development.ps1
+python -B scripts/test_windows_native_workers.py
+```
+
+The runner builds the test-profile Worker and App in the same Cargo tree,
+checks the exact three ignored tests for script execution, error retirement
+and temporary editor previews, then runs them serially in a private scratch
+directory. It respects `CARGO_TARGET_DIR` and defaults to
+`%LOCALAPPDATA%\Mondrian\target-windows`. If an inherited target is Low,
+pass `--target-dir` with a separate, trusted local build directory.
+
+Windows uses the [lower of the caller and executable integrity levels](https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control).
+Starting a Low test executable from a normal terminal can still prevent
+AppContainer profile creation. Build the host in its own directory. Keep
+the source sandbox, existing artifacts and Worker confinement intact.
+The default instance-retirement tests do not exercise a real launch.
+
 Ignored performance smoke tests write JSONL output when their env vars are set.
 
 Run `python3 scripts/arch_metrics.py --json` from a Git checkout to inspect
-direct normal workspace dependencies across targets. A forbidden dependency
-returns a nonzero status. Renderer preparation may read an immutable Timeline
+direct and indirect normal workspace dependencies. The check combines all
+declared targets and optional features, excludes build and dev edges, and
+prints a shortest path for each forbidden pair. This describes the workspace
+architecture across configurations. A forbidden dependency returns a nonzero
+status. Run `python -B scripts/test_arch_metrics.py` to verify the checker.
+Renderer preparation may read an immutable Timeline
 revision. Review the boundary with frame evaluation separately. File sizes,
 literal shader includes and Rust text matches include tests and only guide
 inspection. They cannot measure test coverage or prove a shader is unused.

@@ -8,6 +8,33 @@ import unittest
 from unittest.mock import patch
 
 from cargo_test import main, run_tests
+import test_windows_native_workers as workers
+
+
+class NativeWorkerTests(unittest.TestCase):
+    def test_low_caller_stops_before_cargo(self):
+        with patch.dict("os.environ", {"SystemRoot": "Windows"}), patch(
+            "test_windows_native_workers.subprocess.check_output",
+            return_value=b'"label","type","S-1-16-4096",""',
+        ), self.assertRaisesRegex(SystemExit, "Medium"):
+            workers.host_target()
+
+    def test_missing_ignored_test_cannot_give_a_false_pass(self):
+        listing = "\n".join(f"{case}: test" for case in workers.CASES[:-1])
+        with patch("test_windows_native_workers.subprocess.check_output", return_value=listing), \
+                self.assertRaisesRegex(SystemExit, "Missing ignored"):
+            workers.run(Path("debug/deps/app.exe"))
+
+    def test_real_worker_failures_propagate(self):
+        listing = "\n".join(f"{case}: test" for case in workers.CASES)
+        app = Path("debug/deps/app.exe")
+        with patch("test_windows_native_workers.subprocess.check_output", return_value=listing), \
+                patch("test_windows_native_workers.run_tests", return_value=101) as run:
+            self.assertEqual(workers.run(app), 101)
+            run.assert_called_once_with(
+                [str(app), "--ignored", "--exact", *workers.CASES, "--test-threads=1"],
+                parent=app.parent.parent,
+            )
 
 
 class ScratchTests(unittest.TestCase):
