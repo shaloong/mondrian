@@ -87,16 +87,25 @@ fn spawn(_: &NativeLaunch<'_>, _: PipeReader, _: PipeWriter) -> io::Result<impl 
     Err::<std::process::Child, _>(io::ErrorKind::Unsupported.into())
 }
 
+/// Remove a private executable while respecting platform mapping and sharing
+/// checks. Only use this on its own for an exclusively owned image known to
+/// have never launched. Otherwise use [`recover_native_instance`].
+pub fn retire_native_image(image: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::retire_image(image)
+    }
+    #[cfg(not(windows))]
+    std::fs::remove_file(image)
+}
+
 /// Recover a private image and platform identity for an instance whose
 /// exclusive lifecycle lock has been acquired by the host. The identifier
 /// and optional image path must come from a host-owned instance directory.
 /// Preserve the platform identity if the executable is still in use.
 pub fn recover_native_instance(instance: [u8; 16], image: Option<&Path>) -> io::Result<()> {
     if let Some(image) = image {
-        #[cfg(windows)]
-        windows::retire_image(image)?;
-        #[cfg(not(windows))]
-        std::fs::remove_file(image)?;
+        retire_native_image(image)?;
     }
     #[cfg(windows)]
     {

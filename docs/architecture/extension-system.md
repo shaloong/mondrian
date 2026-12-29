@@ -348,7 +348,14 @@ resources. Copy and expansion happen outside the inventory lock after reservatio
 launch rechecks the exact publication. Each instance
 has a unique directory and owns a file lock through retirement. Startup and
 explicit reclamation skip live locks and unknown files; on Windows they
-also reclaim orphaned AppContainer profiles. The
+also reclaim orphaned AppContainer profiles. A new Windows owner lock
+records that the instance has never launched. Before calling the platform
+launcher the host clears and flushes that marker under the exclusive lock.
+Only an exact, intact pre-launch marker permits image-only retirement.
+Legacy, interrupted and unrecognized owner records require full profile
+recovery, including when an earlier cleanup already removed the image.
+Both paths check executable mappings and delete sharing before releasing
+the owner. The
 [platform launchers](../../crates/mondrian-extension-runtime/src/native_launch.rs)
 apply confinement before execution. Windows replaces the fresh private
 AppContainer profile's default write grants with protected read/execute ACLs,

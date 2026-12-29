@@ -184,6 +184,11 @@ const OWNER: &str = "owner.lock";
 const IMAGE: &str = bundle::WORKER;
 const RESERVATION: &str = "reserved";
 
+// Positive proof that this host-owned lease has never crossed the Windows
+// launch boundary. An empty owner is also the format used by older hosts.
+#[cfg(windows)]
+const UNLAUNCHED: &[u8] = b"Mondrian.unlaunched.v1";
+
 fn instance_id(name: &str) -> Option<super::Uuid> {
     let id = super::Uuid::parse_str(name).ok()?;
     (id.simple().to_string() == name).then_some(id)
@@ -209,7 +214,33 @@ fn owner_file(path: &Path, create: bool) -> Result<fs::File> {
         metadata.is_file() && !is_reparse(&metadata),
         "invalid instance owner"
     );
+    #[cfg(windows)]
+    if create {
+        (&owner).write_all(UNLAUNCHED)?;
+    }
     Ok(owner)
+}
+
+#[cfg(windows)]
+fn is_unlaunched(owner: &fs::File) -> Result<bool> {
+    use std::os::windows::fs::FileExt;
+    if owner.metadata()?.len() != UNLAUNCHED.len() as u64 {
+        return Ok(false);
+    }
+    let mut bytes = [0; UNLAUNCHED.len()];
+    Ok(owner.seek_read(&mut bytes, 0)? == bytes.len() && bytes == UNLAUNCHED)
+}
+
+#[cfg(windows)]
+fn commit_launch_intent(owner: &fs::File) -> Result<()> {
+    ensure!(
+        is_unlaunched(owner)?,
+        "native instance already committed to launch"
+    );
+    // Invalidate the proof durably before the OS can create a profile.
+    // Even an interrupted or failed spawn must take the full recovery path.
+    owner.set_len(0)?;
+    owner.sync_all().context("persist native launch intent")
 }
 
 #[derive(Default)]
@@ -259,8 +290,17 @@ fn retire_locked(dir: &Path, id: super::Uuid, owner: &mut Option<fs::File>) -> R
     };
     // The platform's executable mapping check must precede profile removal,
     // including after a crash. Remaining bundle files have no live owner.
-    mondrian_extension_runtime::recover_native_instance(*id.as_bytes(), image.as_deref())
-        .context("retire native instance image and platform identity")?;
+    if let Some(owner) = owner.as_ref() {
+        retire_owned_instance(owner, id, image.as_deref())
+            .context("retire native instance image and platform identity")?;
+    } else {
+        // Only the empty directory before owner publication or after owner
+        // removal is recoverable without a lease.
+        ensure!(
+            fs::read_dir(dir)?.next().is_none(),
+            "instance missing its owner marker"
+        );
+    }
     if leaves.payload {
         bundle::remove_payload(&dir.join(bundle::PAYLOAD))?;
     }
@@ -275,6 +315,18 @@ fn retire_locked(dir: &Path, id: super::Uuid, owner: &mut Option<fs::File>) -> R
         fs::remove_file(dir.join(OWNER)).context("remove native instance owner marker")?;
     }
     fs::remove_dir(dir).context("remove retired native instance directory")?;
+    Ok(())
+}
+
+fn retire_owned_instance(_owner: &fs::File, id: super::Uuid, image: Option<&Path>) -> Result<()> {
+    #[cfg(windows)]
+    if is_unlaunched(_owner)? {
+        if let Some(image) = image {
+            mondrian_extension_runtime::retire_native_image(image)?;
+        }
+        return Ok(());
+    }
+    mondrian_extension_runtime::recover_native_instance(*id.as_bytes(), image)?;
     Ok(())
 }
 
@@ -295,12 +347,6 @@ fn recover_instance(dir: &Path, id: super::Uuid) -> Result<bool> {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
         {
-            // A crash between directory creation and owner publication
-            // can leave an empty directory, never an executable.
-            ensure!(
-                fs::read_dir(dir)?.next().is_none(),
-                "instance missing its owner marker"
-            );
             None
         }
         Err(error) => return Err(error),
@@ -397,6 +443,8 @@ impl LaunchImage {
     {
         let _operation = INSTANCE_FILES.lock();
         let _guard = storage::guard_epoch(&self.inventory, self.publication)?;
+        #[cfg(windows)]
+        commit_launch_intent(self.owner.as_ref().context("native instance already retired")?)?;
         #[cfg(target_os = "macos")]
         let guardian = crate::app::extension_worker_path()?;
         Ok(mondrian_extension_runtime::NativeLaunch {
@@ -692,6 +740,50 @@ impl LaunchImage {
 #[cfg(test)]
 mod instance_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_intent_survives_reopening_and_cannot_be_reused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(OWNER);
+        let owner = owner_file(&path, true).unwrap();
+        owner.try_lock().unwrap();
+        assert!(is_unlaunched(&owner).unwrap());
+        commit_launch_intent(&owner).unwrap();
+        drop(owner);
+        let recovered = owner_file(&path, false).unwrap();
+        recovered.try_lock().unwrap();
+        assert!(!is_unlaunched(&recovered).unwrap());
+        assert!(commit_launch_intent(&recovered).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_and_damaged_owners_require_platform_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(OWNER);
+        for contents in [&[][..], &UNLAUNCHED[..4], &[0; UNLAUNCHED.len()]] {
+            fs::write(&path, contents).unwrap();
+            let owner = owner_file(&path, false).unwrap();
+            owner.try_lock().unwrap();
+            assert!(!is_unlaunched(&owner).unwrap());
+            assert!(commit_launch_intent(&owner).is_err());
+        }
+    }
+
+    #[test]
+    fn recovery_requires_an_owner_before_removing_any_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = super::super::Uuid::new_v4();
+        let dir = temp.path().join(id.simple().to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(IMAGE), b"keep me").unwrap();
+        assert!(recover_instance(&dir, id).is_err());
+        assert_eq!(fs::read(dir.join(IMAGE)).unwrap(), b"keep me");
+        fs::remove_file(dir.join(IMAGE)).unwrap();
+        assert!(recover_instance(&dir, id).unwrap());
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn private_reservation_counts_pending_payload_before_any_file_is_copied() {
