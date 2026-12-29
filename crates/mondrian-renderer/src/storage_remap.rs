@@ -53,10 +53,29 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn brush_strokes() -> Self {
+        Self {
+            label: "mondrian.brush-strokes",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("brush_strokes.wgsl")
+            ),
+            payload: Payload::Fixed(mondrian_effects::BrushStrokesGrade::GPU_BYTES),
+            format_error: "brush_strokes_texture_format",
+            budget_error: "brush_strokes_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn scatter() -> Self {
         Self {
             label: "mondrian.scatter",
-            shader: include_str!("scatter.wgsl"),
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("scatter.wgsl")
+            ),
             payload: Payload::Fixed(mondrian_effects::ScatterGrade::GPU_BYTES),
             format_error: "scatter_texture_format",
             budget_error: "scatter_device_budget",

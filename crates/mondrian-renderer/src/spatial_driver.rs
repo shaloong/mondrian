@@ -301,6 +301,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::Scatter { .. } => {
                         storage_payload(mondrian_effects::ScatterGrade::GPU_BYTES)?
                     }
+                    EffectGpuSpatialPass::BrushStrokes { .. } => {
+                        storage_payload(mondrian_effects::BrushStrokesGrade::GPU_BYTES)?
+                    }
                     EffectGpuSpatialPass::MotionTile { .. } => storage_payload(
                         crate::storage_remap::motion_tile_bytes(output.width(), output.height()),
                     )?,

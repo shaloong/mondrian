@@ -1717,6 +1717,7 @@ impl GpuFrameCompositor {
                         EffectGpuSpatialPass::MotionTile { .. }
                             | EffectGpuSpatialPass::Kaleidoscope { .. }
                             | EffectGpuSpatialPass::Scatter { .. }
+                            | EffectGpuSpatialPass::BrushStrokes { .. }
                             | EffectGpuSpatialPass::Bevel { .. }
                             | EffectGpuSpatialPass::CropZoom { .. }
                     ) {
@@ -5979,6 +5980,7 @@ fn clear_working_texture(
 #[cfg(test)]
 mod tests {
     mod bevel;
+    mod brush_strokes;
     mod crop_zoom;
     mod drop_shadow;
     mod kaleidoscope;

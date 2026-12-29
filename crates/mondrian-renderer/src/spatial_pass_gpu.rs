@@ -78,6 +78,7 @@ pub(crate) struct EffectSpatialGpu {
     motion_tile: crate::storage_remap::StorageRemap,
     kaleidoscope: crate::storage_remap::StorageRemap,
     scatter: crate::storage_remap::StorageRemap,
+    brush_strokes: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -107,6 +108,7 @@ impl EffectSpatialGpu {
             motion_tile: crate::storage_remap::StorageRemap::motion_tile(),
             kaleidoscope: crate::storage_remap::StorageRemap::kaleidoscope(),
             scatter: crate::storage_remap::StorageRemap::scatter(),
+            brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -2171,7 +2173,8 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
             EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. }
-            | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Bevel { .. } | EffectGpuSpatialPass::Scatter { .. } => Ok(0),
+            | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Bevel { .. }
+            | EffectGpuSpatialPass::Scatter { .. } | EffectGpuSpatialPass::BrushStrokes { .. } => Ok(0),
             EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 Err(EffectSpatialGpuError::UnsupportedPass("ocio_color_space_transform_requires_color_runtime"))
             }
@@ -2318,6 +2321,17 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Scatter { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 self.scatter.record(device, encoder, source, destination, &grade.gpu_words())?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::BrushStrokes { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.brush_strokes.record(
+                    device,
+                    encoder,
+                    source,
+                    destination,
+                    &grade.gpu_words(),
+                )?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Kaleidoscope { grade } => {
