@@ -2479,7 +2479,20 @@ fn evaluate_instance_into_builder(
             } else {
                 staged
                     .validate_execution_contract_since(checkpoint, contract)
-                    .map(|()| contract)
+                    .map(|requirements| {
+                        // The definition covers every legal radius. Only specialize
+                        // after strict validation, preserving all backend guarantees
+                        // and the conservative envelopes of unrelated definitions.
+                        match instance.effect.effect_type {
+                            crate::EffectType::BoxBlur | crate::EffectType::DirectionalBlur => {
+                                EffectExecutionContract {
+                                    roi_propagation: requirements.roi_from_effect_input,
+                                    ..contract
+                                }
+                            }
+                            _ => contract,
+                        }
+                    })
             }
             .map_err(|violation| {
                 EffectGraphBuildError::ExecutionContractViolation {

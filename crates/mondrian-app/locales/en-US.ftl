@@ -2516,8 +2516,8 @@ parameter-mondrian-effect-builtin-bevel-thickness-label = Edge Thickness
 ## Directional Blur 方向模糊
 effect-directional-blur = Directional Blur
 parameter-group-directional-blur = Directional Blur
-parameter-mondrian-effect-builtin-directional-blur-direction-label = Direction
-parameter-mondrian-effect-builtin-directional-blur-length-label = Blur Length
+parameter-mondrian-effect-builtin-directional-blur-direction-label = Blur Angle
+parameter-mondrian-effect-builtin-directional-blur-length-label = Streak Length
 
 ## Box Blur 方框模糊
 effect-box-blur = Box Blur

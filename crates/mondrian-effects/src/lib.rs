@@ -1345,8 +1345,8 @@ pub use color_balance::{
     COLOR_BALANCE_MAX_BALANCE, COLOR_BALANCE_MIN_BALANCE,
 };
 pub use directional_blur::{
-    directional_blur_step, directional_blur_taps, DIRECTIONAL_BLUR_AUTHOR_MAX_LENGTH_PIXELS,
-    MAX_DIRECTIONAL_BLUR_TAPS,
+    directional_blur_frame_f32, directional_blur_step, directional_blur_taps, DirectionalBlurPlan,
+    DIRECTIONAL_BLUR_AUTHOR_MAX_LENGTH_PIXELS, MAX_DIRECTIONAL_BLUR_TAPS,
 };
 pub use drop_shadow::{
     DropShadowError, DropShadowGrade, DROP_SHADOW_AUTHOR_MAX_DISTANCE_PIXELS,

@@ -2450,12 +2450,17 @@ fn box_blur_authored_extremes_keep_gpu_eligibility_and_budget_both_axes() {
             Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
         );
         assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
-        if halo == u32::MAX {
-            assert_eq!(
-                compiled.execution_envelope().aggregate().roi_propagation,
+        assert_eq!(
+            compiled.execution_envelope().aggregate().roi_propagation,
+            if halo == u32::MAX {
                 crate::EffectRoiPropagation::FullFrame
-            );
-        }
+            } else {
+                crate::EffectRoiPropagation::Expand {
+                    horizontal_pixels: halo,
+                    vertical_pixels: halo,
+                }
+            }
+        );
         let op = EffectRenderOp::BoxBlur {
             radius,
             iterations: iterations as u32,
@@ -2655,6 +2660,55 @@ fn directional_blur_defaults_compile_to_identity() {
         )),
         "a zero authored length is the identity and must not emit an operation"
     );
+}
+
+#[test]
+fn directional_blur_graph_preserves_the_integrated_span_and_half_turn_identity() {
+    let mut node = instantiate_effect_node(EffectType::DirectionalBlur).unwrap();
+    let mut compile = |length, angle| {
+        for (name, value) in [("length", length), ("direction", angle)] {
+            node.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::DirectionalBlur.property_path(name),
+                value: PropertyValue::Float(value),
+            })
+            .unwrap();
+        }
+        compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), TEST_WORKING_SPACE)
+            .unwrap()
+    };
+    for (length, angle, halo) in [
+        (0.5, 0., 3),
+        (128., -34.5, 66),
+        (1000., 90., 502),
+        (1000., 37.5, 502),
+    ] {
+        let graph = compile(length, angle);
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+            panic!("expected one directional pass")
+        };
+        assert_eq!(
+            graph.node_execution_modes(*node_id),
+            Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+        );
+        assert_eq!(pass.name(), "directional_blur");
+        assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
+        assert_eq!(
+            graph.execution_envelope().aggregate().roi_propagation,
+            crate::EffectRoiPropagation::Expand { horizontal_pixels: halo, vertical_pixels: halo }
+        );
+        let op = EffectRenderOp::DirectionalBlur { length, direction_degrees: angle };
+        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+        assert!(crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160) > 0);
+        assert_eq!(
+            graph.semantic_fingerprint(),
+            compile(length, angle + 180.).semantic_fingerprint()
+        );
+        assert_ne!(
+            graph.semantic_fingerprint(),
+            compile(length, angle + 1.).semantic_fingerprint()
+        );
+    }
 }
 
 #[test]

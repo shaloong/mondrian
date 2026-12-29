@@ -2904,7 +2904,7 @@ impl EffectGraphBuilderState {
         &self,
         checkpoint: EffectGraphBuilderCheckpoint,
         declared: EffectExecutionContract,
-    ) -> Result<(), EffectExecutionContractViolation> {
+    ) -> Result<EffectImplementationRequirements, EffectExecutionContractViolation> {
         let requirements = self.implementation_requirements_since(checkpoint);
         if !declared.execution_modes.is_subset_of(requirements.execution_modes) {
             return Err(
@@ -2940,7 +2940,7 @@ impl EffectGraphBuilderState {
                 required: requirements.resource_lifetime,
             });
         }
-        Ok(())
+        Ok(requirements)
     }
 
     /// Crop, Vignette, Luma Key and Chroma Key authoring controls select
@@ -4269,7 +4269,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             ..cpu_float
         },
         EffectRenderOp::DirectionalBlur { length, .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: crate::directional_blur::directional_blur_axis_halo(*length)
                 .map_or(EffectRoiPropagation::FullFrame, |(horizontal, vertical)| {
                     EffectRoiPropagation::Expand {

@@ -1014,7 +1014,7 @@ impl EffectRenderOp {
             }
             EffectRenderOp::DirectionalBlur { length, direction_degrees } => {
                 length.to_bits().hash(state);
-                direction_degrees.to_bits().hash(state);
+                crate::directional_blur::line_angle(*direction_degrees).to_bits().hash(state);
             }
             EffectRenderOp::ShiftChannels { grade } => {
                 grade.packed_sources().hash(state);

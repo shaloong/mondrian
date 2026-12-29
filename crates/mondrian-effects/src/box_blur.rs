@@ -235,64 +235,129 @@ pub(crate) fn apply_box_blur_f32_controlled<E>(
     let Some(radius) = valid_box_blur_radius(radius) else {
         return Ok(false);
     };
-    let pixel_count = match width.checked_mul(height) {
-        Some(pixel_count) if working.len() >= pixel_count => pixel_count,
-        _ => return Ok(false),
-    };
-    let kernel = BoxKernel::new(radius);
-    if kernel.is_identity() || pixel_count == 0 {
-        return Ok(true);
-    }
-    let iterations = iterations.max(1);
-
-    crate::straight_alpha::premultiply_rgba_controlled(&mut working[..pixel_count], checkpoint)?;
-    let mut scratch = vec![[0.0_f32; 4]; pixel_count];
-    let mut working_is_source = true;
-    for _ in 0..iterations {
-        for axis in direction.axes() {
-            let pass = AxisPass {
-                axis,
-                width,
-                height,
-                kernel,
-                repeat: repeat_edge_pixels,
-            };
-            if working_is_source {
-                pass.apply(&working[..pixel_count], &mut scratch, checkpoint)?;
-            } else {
-                pass.apply(&scratch, &mut working[..pixel_count], checkpoint)?;
-            }
-            working_is_source = !working_is_source;
-        }
-    }
-    if !working_is_source {
-        working[..pixel_count].copy_from_slice(&scratch);
-    }
-    crate::straight_alpha::unpremultiply_rgba_controlled(&mut working[..pixel_count], checkpoint)?;
-    Ok(true)
+    BoxKernel::new(radius).apply(
+        working,
+        [width, height],
+        iterations,
+        direction,
+        repeat_edge_pixels,
+        checkpoint,
+    )
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BoxKernel {
+/// Symmetric unit-weight window and its two fractional pairs. A box blur
+/// uses just the first pair. Integrating a linear reconstruction over an
+/// axial line segment can also reach the next pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxKernel {
     whole_radius: u32,
     fraction: f32,
+    outer: f32,
 }
 
 impl BoxKernel {
-    fn new(radius: f32) -> Self {
-        let whole = radius.floor();
+    /// Split a nonnegative pixel radius into integral and fractional parts.
+    pub fn new(radius: f32) -> Self {
+        let radius = radius.max(0.);
         Self {
-            whole_radius: whole as u32,
-            fraction: radius - whole,
+            whole_radius: radius.floor() as u32,
+            fraction: radius.fract(),
+            outer: 0.,
         }
+    }
+
+    /// Unit-height plateau and integrated linear basis functions at the ends.
+    pub(crate) fn integrated(length: f32) -> Self {
+        let half = f64::from(length) * 0.5;
+        if half < 1. {
+            // Central mass 1 - L/4 and two neighbours of mass L/8 each.
+            return Self::new((half / (4. - 2. * half)) as f32);
+        }
+        let d = half.fract();
+        Self {
+            whole_radius: half as u32 - 1,
+            fraction: (0.5 + d - 0.5 * d * d) as f32,
+            outer: (0.5 * d * d) as f32,
+        }
+    }
+
+    /// Radius of the unit-weight plateau.
+    pub fn whole_radius(self) -> u32 {
+        self.whole_radius
+    }
+    /// Weight one pixel beyond the plateau.
+    pub fn fraction(self) -> f32 {
+        self.fraction
+    }
+    /// Weight two pixels beyond the plateau.
+    pub fn outer(self) -> f32 {
+        self.outer
+    }
+    /// Total window weight used by the device.
+    pub fn normalization(self) -> f32 {
+        self.weight_sum() as f32
+    }
+
+    pub(crate) fn apply<E>(
+        self,
+        working: &mut [[f32; 4]],
+        [width, height]: [usize; 2],
+        iterations: u32,
+        direction: BoxBlurDirection,
+        repeat_edge_pixels: bool,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let pixel_count = match width.checked_mul(height) {
+            Some(pixel_count) if working.len() >= pixel_count => pixel_count,
+            _ => return Ok(false),
+        };
+        let kernel = self;
+        if kernel.is_identity() || pixel_count == 0 {
+            return Ok(true);
+        }
+        let iterations = iterations.max(1);
+
+        crate::straight_alpha::premultiply_rgba_controlled(
+            &mut working[..pixel_count],
+            checkpoint,
+        )?;
+        let mut scratch = vec![[0.0_f32; 4]; pixel_count];
+        let mut working_is_source = true;
+        for _ in 0..iterations {
+            for axis in direction.axes() {
+                let pass = AxisPass {
+                    axis,
+                    width,
+                    height,
+                    kernel,
+                    repeat: repeat_edge_pixels,
+                };
+                if working_is_source {
+                    pass.apply(&working[..pixel_count], &mut scratch, checkpoint)?;
+                } else {
+                    pass.apply(&scratch, &mut working[..pixel_count], checkpoint)?;
+                }
+                working_is_source = !working_is_source;
+            }
+        }
+        if !working_is_source {
+            working[..pixel_count].copy_from_slice(&scratch);
+        }
+        crate::straight_alpha::unpremultiply_rgba_controlled(
+            &mut working[..pixel_count],
+            checkpoint,
+        )?;
+        Ok(true)
     }
 
     fn is_identity(self) -> bool {
         self.whole_radius == 0 && self.fraction <= f32::EPSILON
     }
 
-    fn normalization(self) -> f64 {
-        2.0 * f64::from(self.whole_radius) + 1.0 + 2.0 * f64::from(self.fraction)
+    fn weight_sum(self) -> f64 {
+        2.0 * f64::from(self.whole_radius)
+            + 1.0
+            + 2.0 * (f64::from(self.fraction) + f64::from(self.outer))
     }
 }
 
@@ -324,7 +389,8 @@ impl BoxStrip<'_> {
     ) {
         let radius = self.kernel.whole_radius as usize;
         let fraction = f64::from(self.kernel.fraction);
-        let denom = self.kernel.normalization();
+        let outer = f64::from(self.kernel.outer);
+        let denom = self.kernel.weight_sum();
         let last = self.extent - 1;
         let stride = self.stride;
         let sample = |index: usize| &self.input[index * stride..][..N];
@@ -365,6 +431,11 @@ impl BoxStrip<'_> {
                 {
                     accumulate(&mut partial, row, fraction);
                 }
+                if outer > 0.
+                    && let Some(row) = at(left(p) - 2)
+                {
+                    accumulate(&mut partial, row, outer);
+                }
                 suffix[p - start] = partial;
             }
             sum.fill([0.; 4]);
@@ -390,6 +461,11 @@ impl BoxStrip<'_> {
                     && let Some(row) = at(right(p) + 1)
                 {
                     accumulate(&mut partial, row, fraction);
+                }
+                if outer > 0.
+                    && let Some(row) = at(right(p) + 2)
+                {
+                    accumulate(&mut partial, row, outer);
                 }
                 for ((dest, s), t) in output[(p - first) * stride..][..N]
                     .iter_mut()
@@ -513,11 +589,23 @@ impl BoxBlurDirection {
     }
 
     pub(crate) fn suffix_bytes(self, radius: f32, width: u32, height: u32) -> usize {
-        if width == 0 || height == 0 || radius <= f32::EPSILON {
+        BoxKernel::new(radius).suffix_bytes(self, width, height)
+    }
+}
+
+impl BoxKernel {
+    pub(crate) fn suffix_bytes(
+        self,
+        direction: BoxBlurDirection,
+        width: u32,
+        height: u32,
+    ) -> usize {
+        if width == 0 || height == 0 || self.is_identity() {
             return 0;
         }
-        let kernel = BoxKernel::new(radius);
-        self.axes()
+        let kernel = self;
+        direction
+            .axes()
             .map(|axis| {
                 let pass = AxisPass {
                     axis,
@@ -553,7 +641,7 @@ pub(crate) fn blur_coverage<E>(
     let mut prefix = vec![0.0_f64; width.max(height)];
     let whole = kernel.whole_radius as usize;
     let weight = f64::from(kernel.fraction);
-    let scale = kernel.normalization();
+    let scale = kernel.weight_sum();
     let mut axis = |input: &[f32], output: &mut [f32], columns: usize| -> Result<(), E> {
         let rows = input.len() / columns;
         for (y, line) in input.chunks_exact(columns).enumerate() {

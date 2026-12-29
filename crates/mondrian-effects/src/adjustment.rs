@@ -1720,6 +1720,10 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::ThreeWayColor { .. } => 0,
         EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
         EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
+        EffectRenderOp::DirectionalBlur { length, direction_degrees } => {
+            crate::DirectionalBlurPlan::new(*length, *direction_degrees)
+                .map_or(0, |plan| plan.scratch_bytes(width, height))
+        }
         EffectRenderOp::BoxBlur { radius, direction, .. } => {
             direction.suffix_bytes(*radius, width, height)
         }
@@ -1765,6 +1769,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::DirectionalBlur { length, .. } = op {
+        return usize::from(*length > crate::directional_blur::LENGTH_EPSILON);
+    }
     if let EffectRenderOp::BoxBlur { radius, .. } = op {
         return usize::from(*radius > f32::EPSILON);
     }
@@ -1827,7 +1834,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // arrays, not full-frame planes. The schedule charges these two frame
         // equivalents while the N window rasters are still resident.
         EffectRenderOp::ShadowHighlightTemporal { .. } => 2,
-        EffectRenderOp::BoxBlur { .. } => 1,
+        EffectRenderOp::BoxBlur { .. } | EffectRenderOp::DirectionalBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
         EffectRenderOp::Flip { grade } => {
             (!grade.is_identity() && !grade.is_frame_permutation()) as usize
@@ -2050,7 +2057,6 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::HueSaturation { .. }
         | EffectRenderOp::BlackAndWhite { .. }
         | EffectRenderOp::ShiftChannels { .. }
-        | EffectRenderOp::DirectionalBlur { .. }
         | EffectRenderOp::ChannelMixer { .. }
         | EffectRenderOp::FindEdges { .. }
         | EffectRenderOp::ChromaKey { .. }

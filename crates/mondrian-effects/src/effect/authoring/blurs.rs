@@ -385,9 +385,7 @@ pub(super) static DIRECTIONAL_BLUR: Builtin = Builtin {
         let direction_id = builtin_parameter_id(effect_type, "direction");
         Arc::new(move |effect, context, graph| {
             let length = effect.evaluate_f32_parameter(&length_id, context.time, 0.0);
-            if !length.is_finite()
-                || !(0.0..=crate::DIRECTIONAL_BLUR_AUTHOR_MAX_LENGTH_PIXELS).contains(&length)
-            {
+            if crate::directional_blur::valid_directional_blur_length(length).is_none() {
                 return Err(EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
@@ -407,7 +405,7 @@ pub(super) static DIRECTIONAL_BLUR: Builtin = Builtin {
                     ),
                 });
             }
-            if length > 1.0e-4 {
+            if length > crate::directional_blur::LENGTH_EPSILON {
                 graph.append_unary(EffectRenderOp::DirectionalBlur { length, direction_degrees });
             }
             Ok(())

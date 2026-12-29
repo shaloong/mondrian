@@ -7937,11 +7937,11 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::DirectionalBlur => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
-            // The authored length can exceed any bounded expansion, so the
-            // definition-level envelope is a full-frame input. The graph planner
-            // still narrows it per instance from the authored length.
-            roi_propagation: EffectRoiPropagation::FullFrame,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::directional_blur::MAX_HALO,
+                vertical_pixels: crate::directional_blur::MAX_HALO,
+            },
             ..cpu_linear
         },
         EffectType::ShiftChannels => EffectExecutionContract {

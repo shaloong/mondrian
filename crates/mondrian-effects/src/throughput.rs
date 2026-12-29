@@ -102,7 +102,7 @@ fn report_kernel_throughput() {
     });
 
     let mut buffer = source.clone();
-    time("directional blur length=100 (101 taps)", || {
+    time("directional blur length=100 angle=30", || {
         buffer.copy_from_slice(&source);
         crate::directional_blur::apply_directional_blur_f32_controlled(
             &mut buffer,
