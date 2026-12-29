@@ -9,8 +9,8 @@ struct Axis {
     repeat_edge: u32,
     fraction: f32,
     normalization: f32,
-    first: u32,
-    last: u32,
+    coverage: u32,
+    outer: f32,
 }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var destination: texture_storage_2d<rgba32float, write>;
@@ -26,7 +26,7 @@ fn sample_at(p: i32, line: i32) -> vec4f {
         return vec4f(0.);
     }
     let color = textureLoad(source, coord(index, line), 0);
-    if axis.first != 0u {
+    if (axis.coverage & 1u) != 0u {
         let alpha = clamp(color.a, 0., 1.);
         return vec4f(color.rgb * alpha, alpha);
     }
@@ -39,7 +39,7 @@ var<workgroup> prefix: array<vec4f, 256>;
 
 fn store_result(p: i32, line: i32, sum: vec4f) {
     var value = sum / axis.normalization;
-    if axis.last != 0u {
+    if (axis.coverage & 2u) != 0u {
         let alpha = clamp(value.a, 0., 1.);
         if alpha > 0. { value = vec4f(value.rgb / alpha, alpha); }
         else { value = vec4f(0.); }
@@ -67,8 +67,8 @@ fn whole_line(lane: u32, line: i32) {
         var value = interior[0];
         if axis.repeat_edge != 0u {
             let radius = i32(axis.radius);
-            value += left * (f32(radius - p) + axis.fraction);
-            value += right * (f32(radius + p - limit) + axis.fraction);
+            value += left * (f32(radius - p) + axis.fraction + axis.outer);
+            value += right * (f32(radius + p - limit) + axis.fraction + axis.outer);
         }
         store_result(p, line, value);
     }
@@ -124,6 +124,9 @@ fn blur(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     sum = interior[0] + (suffix[bank + lane] + prefix[bank + lane]);
     if axis.fraction > 0. {
         sum += axis.fraction * (sample_at(p - radius - 1, line) + sample_at(p + radius + 1, line));
+    }
+    if axis.outer > 0. {
+        sum += axis.outer * (sample_at(p - radius - 2, line) + sample_at(p + radius + 2, line));
     }
     store_result(p, line, sum);
 }

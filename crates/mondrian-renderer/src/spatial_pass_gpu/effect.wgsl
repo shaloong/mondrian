@@ -181,6 +181,13 @@ fn fs_box_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
         }
         sum = sum + fraction * (sample_a + sample_b);
     }
+    // A continuous axial exposure integrates two pairs of partial tents.
+    // Only a single straight-to-straight axis pass supplies the outer pair.
+    if uniforms.extra1.x > 0.0 {
+        let delta = select(vec2i(0, whole + 2), vec2i(whole + 2, 0), axis < 0.5);
+        sum += uniforms.extra1.x * (premultiply(load_clamped(pixel - delta))
+            + premultiply(load_clamped(pixel + delta)));
+    }
     var result = sum / max(uniforms.extra.x, 1.0);
     if (uniforms.extra.w > 0.5) {
         result = unpremultiply(result);

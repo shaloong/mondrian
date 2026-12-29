@@ -16,15 +16,16 @@
 //! - Edge behavior follows the authored `repeat_edge_pixels` flag: out-of-frame
 //!   samples either repeat the edge pixel or count as zero coverage, and the
 //!   divisor always uses the authored normalization `2r + 1 + 2f`.
-//! - Directional blur is intentionally unsupported here: it is `O(taps)` per
-//!   pixel, and the measured CPU row-band implementation already beats a
-//!   gather-based GPU pass. Callers must keep that pass on the CPU.
+//! - Directional blur integrates the line through the source's bilinear
+//!   reconstruction. Axial exposures share the box machinery, oblique
+//!   exposures use a symmetric stencil of integer offsets.
 
 mod box_filter;
 pub(crate) use box_filter::BoxBlurPlan;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
 
+use mondrian_effects::box_blur::BoxKernel;
 use mondrian_effects::{
     AuxiliaryCoordinateMapping, AuxiliaryFilter, AuxiliaryOutOfBounds, EffectGpuSpatialPass,
 };
@@ -85,6 +86,7 @@ pub(crate) struct EffectSpatialGpu {
     bulge: crate::storage_remap::StorageRemap,
     plasma: crate::storage_remap::StorageRemap,
     wave_warp: crate::storage_remap::StorageRemap,
+    directional_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
@@ -120,6 +122,7 @@ impl EffectSpatialGpu {
             bulge: crate::storage_remap::StorageRemap::bulge(),
             plasma: crate::storage_remap::StorageRemap::plasma(),
             wave_warp: crate::storage_remap::StorageRemap::wave_warp(),
+            directional_blur: crate::storage_remap::StorageRemap::directional_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
@@ -1874,8 +1877,9 @@ impl EffectSpatialGpu {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
             EffectGpuSpatialPass::BoxBlur { .. } => Ok(BoxBlurPlan::new(pass)?.planes()),
-            EffectGpuSpatialPass::DirectionalBlur { .. } => {
-                Err(EffectSpatialGpuError::UnsupportedPass("directional_blur"))
+            EffectGpuSpatialPass::DirectionalBlur{..}=>{
+                BoxBlurPlan::for_pass(pass)?;
+                Ok(0)
             }
             // Every single-pass kernel needs one texture pass.
             EffectGpuSpatialPass::FindEdges { .. }
@@ -2852,6 +2856,20 @@ impl EffectSpatialGpu {
                     height,
                 );
             }
+            EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let plan = mondrian_effects::DirectionalBlurPlan::new(*length, *direction_degrees)
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("directional_blur"))?;
+                if let Some(axis) = BoxBlurPlan::axial(plan) {
+                    self.record_box_blur(device, encoder, axis, source, destination, None)?;
+                } else {
+                    let words = plan
+                        .gpu_words()
+                        .ok_or(EffectSpatialGpuError::UnsupportedPass("directional_blur"))?;
+                    self.directional_blur.record(device, encoder, source, destination, &words)?;
+                }
+                return Ok(destination.clone());
+            }
             EffectGpuSpatialPass::LensDistortion { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 let words = grade.gpu_words(source.width(), source.height()).ok_or(
@@ -3086,8 +3104,7 @@ impl EffectSpatialGpu {
                     .record_smart_blur(device, encoder, *grade, source, scratch, width, height);
             }
             EffectGpuSpatialPass::BoxBlur { .. } => {}
-            EffectGpuSpatialPass::DirectionalBlur { .. }
-            | EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
+            EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
             }
         }
@@ -4235,8 +4252,8 @@ impl EffectSpatialGpu {
                 &destination.create_view(&Default::default()),
             ],
             [
-                kernel.whole_radius as f32,
-                kernel.fraction,
+                kernel.whole_radius() as f32,
+                kernel.fraction(),
                 kernel.normalization(),
             ],
             true,
@@ -4323,8 +4340,8 @@ impl EffectSpatialGpu {
             params: [
                 0.0,
                 0.0,
-                box_kernel.whole_radius as f32,
-                box_kernel.fraction,
+                box_kernel.whole_radius() as f32,
+                box_kernel.fraction(),
             ],
             extra: [
                 box_kernel.normalization(),
@@ -4350,8 +4367,8 @@ impl EffectSpatialGpu {
             params: [
                 0.0,
                 1.0,
-                box_kernel.whole_radius as f32,
-                box_kernel.fraction,
+                box_kernel.whole_radius() as f32,
+                box_kernel.fraction(),
             ],
             extra: [box_kernel.normalization(), 1.0, 0.0, 0.0],
             aces: [0.0; 4],
@@ -4451,8 +4468,8 @@ impl EffectSpatialGpu {
                     params: [
                         0.0,
                         *axis as f32,
-                        box_kernel.whole_radius as f32,
-                        box_kernel.fraction,
+                        box_kernel.whole_radius() as f32,
+                        box_kernel.fraction(),
                     ],
                     extra: [
                         box_kernel.normalization(),
@@ -4544,8 +4561,8 @@ impl EffectSpatialGpu {
                     params: [
                         0.0,
                         axis,
-                        box_kernel.whole_radius as f32,
-                        box_kernel.fraction,
+                        box_kernel.whole_radius() as f32,
+                        box_kernel.fraction(),
                     ],
                     extra: [
                         box_kernel.normalization(),
@@ -4643,8 +4660,8 @@ impl EffectSpatialGpu {
                     params: [
                         0.0,
                         pass_index as f32,
-                        box_kernel.whole_radius as f32,
-                        box_kernel.fraction,
+                        box_kernel.whole_radius() as f32,
+                        box_kernel.fraction(),
                     ],
                     extra: [
                         box_kernel.normalization(),
@@ -4832,8 +4849,8 @@ impl EffectSpatialGpu {
                 for axis in 0..2_u32 {
                     let (params, extra, extra1) = grade.feather_gpu_controls(
                         axis as f32,
-                        box_kernel.whole_radius,
-                        box_kernel.fraction,
+                        box_kernel.whole_radius(),
+                        box_kernel.fraction(),
                         box_kernel.normalization(),
                         false,
                     );
@@ -5751,29 +5768,6 @@ impl EffectSpatialGpu {
     }
 }
 
-/// Integer/fractional split of an authored box blur radius.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct BoxKernel {
-    whole_radius: u32,
-    fraction: f32,
-}
-
-impl BoxKernel {
-    fn new(radius: f32) -> Self {
-        let radius = radius.max(0.0);
-        let whole = radius.floor();
-        Self {
-            whole_radius: whole as u32,
-            fraction: radius - whole,
-        }
-    }
-
-    /// Total authored weight: `2r + 1 + 2f`, matching the CPU kernel divisor.
-    fn normalization(self) -> f32 {
-        2.0 * self.whole_radius as f32 + 1.0 + 2.0 * self.fraction
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SpatialPassUniform {
@@ -5970,6 +5964,7 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 #[cfg(test)]
 mod tests {
     mod box_blur_tests;
+    mod directional_blur;
     mod lens_distortion;
     mod plasma;
     mod wave_warp;
@@ -12956,8 +12951,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 
     #[test]
-    fn directional_blur_reports_that_it_has_no_gpu_math() {
-        let pass = EffectGpuSpatialPass::DirectionalBlur { length: 8.0, direction_degrees: 30.0 };
+    fn directional_blur_rejects_invalid_parameters_before_allocating() {
+        let pass =
+            EffectGpuSpatialPass::DirectionalBlur { length: 1001.0, direction_degrees: 30.0 };
         assert_eq!(
             EffectSpatialGpu::texture_pass_count(&pass),
             Err(EffectSpatialGpuError::UnsupportedPass("directional_blur"))
@@ -12967,8 +12963,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     #[test]
     fn box_kernel_normalization_matches_the_authored_weight_sum() {
         let kernel = BoxKernel::new(4.5);
-        assert_eq!(kernel.whole_radius, 4);
-        assert!((kernel.fraction - 0.5).abs() <= f32::EPSILON);
+        assert_eq!(kernel.whole_radius(), 4);
+        assert!((kernel.fraction() - 0.5).abs() <= f32::EPSILON);
         assert!((kernel.normalization() - 10.0).abs() <= 1.0e-6);
     }
 

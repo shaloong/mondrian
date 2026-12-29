@@ -53,6 +53,21 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn directional_blur() -> Self {
+        Self {
+            label: "mondrian.directional-blur",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("directional_blur.wgsl")
+            ),
+            payload: Payload::Variable { minimum: 8 },
+            format_error: "directional_blur_texture_format",
+            budget_error: "directional_blur_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn lens_distortion() -> Self {
         Self {
             label: "mondrian.lens-distortion",

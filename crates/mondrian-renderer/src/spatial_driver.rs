@@ -309,6 +309,19 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         minimum_draw_passes = plan.draws();
                         Some(plan.scratch_bytes(output))
                     }
+                    EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } => {
+                        let plan =
+                            mondrian_effects::DirectionalBlurPlan::new(*length, *direction_degrees)
+                                .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
+                                    pass: pass.name(),
+                                    detail: "invalid directional blur parameters".into(),
+                                })?;
+                        if let Some(axis) = crate::spatial_pass_gpu::BoxBlurPlan::axial(plan) {
+                            Some(axis.scratch_bytes(output))
+                        } else {
+                            storage_payload(plan.gpu_packet_byte_limit())?
+                        }
+                    }
                     EffectGpuSpatialPass::LensDistortion { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }

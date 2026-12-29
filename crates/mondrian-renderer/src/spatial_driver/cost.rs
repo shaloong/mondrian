@@ -387,6 +387,15 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } = pass {
+        // The two axial cases use a single window pass. An oblique
+        // exposure touches approximately 2–3 texels per unit length.
+        return if *direction_degrees % 90. == 0. {
+            2.5
+        } else {
+            1. + 0.14 * f64::from(*length)
+        };
+    }
     if let EffectGpuSpatialPass::BoxBlur { radius, .. } = pass {
         // Price one axis. A wide window shares its interior across 128
         // outputs rather than sampling the full width for every pixel.
@@ -593,6 +602,13 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } = pass {
+        return if *direction_degrees % 90. == 0. {
+            7.5
+        } else {
+            6. + 0.27 * f64::from(*length)
+        };
+    }
     if let EffectGpuSpatialPass::LensDistortion { grade } = pass {
         return 2. + 6. * f64::from(grade.samples_per_axis()).powi(2);
     }
@@ -625,7 +641,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "box_blur" => 4.5,
         "offset" | "mirror" | "split" => 1.0,
         "channel_blur" => 3.0,
-        "directional_blur" | "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
+        "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "twirl" | "spherize" | "dent" | "polar_coordinates" | "lens_distortion" => 2.0,
         "crop_zoom" => 2.0,
         "chromatic_aberration_removal" => 2.6,

@@ -49,6 +49,24 @@ impl BoxBlurPlan {
             draws,
         })
     }
+    pub(crate) fn axial(plan: mondrian_effects::DirectionalBlurPlan) -> Option<Self> {
+        let (direction, kernel) = plan.axial_kernel()?;
+        Some(Self { kernel, direction, repeat: true, draws: 1 })
+    }
+
+    pub(crate) fn for_pass(
+        pass: &EffectGpuSpatialPass,
+    ) -> Result<Option<Self>, EffectSpatialGpuError> {
+        match *pass {
+            EffectGpuSpatialPass::BoxBlur { .. } => Self::new(pass).map(Some),
+            EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } => {
+                let plan = mondrian_effects::DirectionalBlurPlan::new(length, direction_degrees)
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("directional_blur"))?;
+                Ok(Self::axial(plan))
+            }
+            _ => Ok(None),
+        }
+    }
 
     pub(crate) fn draws(self) -> u32 {
         self.draws
@@ -61,7 +79,7 @@ impl BoxBlurPlan {
         radius >= MIN_WIDE_RADIUS as f32
     }
     fn compute(self) -> bool {
-        self.kernel.whole_radius >= MIN_WIDE_RADIUS
+        self.kernel.whole_radius() >= MIN_WIDE_RADIUS
     }
 
     pub(crate) fn additional_usage(self) -> wgpu::TextureUsages {
@@ -104,8 +122,8 @@ struct AxisUniform {
     repeat_edge: u32,
     fraction: f32,
     normalization: f32,
-    first: u32,
-    last: u32,
+    coverage: u32,
+    outer: f32,
 }
 
 pub(super) struct WideBox {
@@ -241,12 +259,12 @@ impl EffectSpatialGpu {
                     let buffer = uniform(bytemuck::bytes_of(&AxisUniform {
                         length,
                         vertical: vertical.into(),
-                        radius: kernel.whole_radius,
+                        radius: kernel.whole_radius(),
                         repeat_edge: plan.repeat.into(),
-                        fraction: kernel.fraction,
+                        fraction: kernel.fraction(),
                         normalization: kernel.normalization(),
-                        first: first.into(),
-                        last: last.into(),
+                        coverage: u32::from(first) | (u32::from(last) << 1),
+                        outer: kernel.outer(),
                     }));
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: LABEL,
@@ -269,8 +287,8 @@ impl EffectSpatialGpu {
                         params: [
                             0.,
                             f32::from(vertical),
-                            kernel.whole_radius as f32,
-                            kernel.fraction,
+                            kernel.whole_radius() as f32,
+                            kernel.fraction(),
                         ],
                         extra: [
                             kernel.normalization(),
@@ -279,7 +297,7 @@ impl EffectSpatialGpu {
                             f32::from(last),
                         ],
                         aces: [0.; 4],
-                        extra1: [0.; 4],
+                        extra1: [kernel.outer(), 0., 0., 0.],
                     }));
                     self.pipelines.bind(
                         Kernel::BoxBlur,
@@ -300,7 +318,7 @@ impl EffectSpatialGpu {
                 });
                 pass.set_pipeline(&wide.pipeline);
                 pass.set_bind_group(0, &*group, &[]);
-                let blocks = if kernel.whole_radius >= length - 1 {
+                let blocks = if kernel.whole_radius() >= length - 1 {
                     1
                 } else {
                     length.div_ceil(GROUP)

@@ -1706,16 +1706,12 @@ impl GpuFrameCompositor {
                     working_descriptor.width = width;
                     working_descriptor.height = height;
                     let box_plan =
-                        if matches!(pass, EffectGpuSpatialPass::BoxBlur { .. }) {
-                            Some(crate::spatial_pass_gpu::BoxBlurPlan::new(pass).map_err(
-                                |error| GpuCompositeError::SpatialChainFailed {
-                                    pass: pass.name(),
-                                    detail: error.to_string(),
-                                },
-                            )?)
-                        } else {
-                            None
-                        };
+                        crate::spatial_pass_gpu::BoxBlurPlan::for_pass(pass).map_err(|error| {
+                            GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            }
+                        })?;
                     // Only the wide-window compute path needs writable storage.
                     // The resource pool keys allocations by usage as well as size.
                     let usage =
@@ -1764,6 +1760,7 @@ impl GpuFrameCompositor {
                             | EffectGpuSpatialPass::Plasma { .. }
                             | EffectGpuSpatialPass::WaveWarp { .. }
                             | EffectGpuSpatialPass::LensDistortion { .. }
+                            | EffectGpuSpatialPass::DirectionalBlur { .. }
                             | EffectGpuSpatialPass::Flip { .. }
                             | EffectGpuSpatialPass::Bevel { .. }
                             | EffectGpuSpatialPass::CropZoom { .. }
@@ -6050,6 +6047,7 @@ mod tests {
     mod brush_strokes;
     mod bulge;
     mod crop_zoom;
+    mod directional_blur;
     mod drop_shadow;
     mod flip;
     mod kaleidoscope;
@@ -28121,17 +28119,17 @@ colorspaces:
     }
 
     #[tokio::test]
-    async fn spatial_chain_reports_a_directional_blur_unsupported_pass() {
+    async fn spatial_chain_rejects_an_invalid_directional_blur_before_recording() {
         use mondrian_effects::EffectRenderOp;
 
         let width = 9;
         let height = 7;
         let pipeline = spatial_test_pipeline(EffectRenderOp::DirectionalBlur {
             length: 4.0,
-            direction_degrees: 30.0,
+            direction_degrees: f32::INFINITY,
         });
         let blocker = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, height)
-            .expect_err("directional blur has no GPU spatial math");
+            .expect_err("nonfinite directional blur angle must fail admission");
         assert!(
             matches!(
                 &blocker,
@@ -28142,10 +28140,9 @@ colorspaces:
         );
         assert_eq!(blocker.code(), "spatial_pass_unsupported");
 
-        let Ok(context) = crate::GpuContext::new().await else {
-            eprintln!("skipping directional blur admission test: no GPU adapter available");
-            return;
-        };
+        let context = crate::GpuContext::new()
+            .await
+            .expect("GPU required for directional blur admission");
         let pixels = spatial_test_pixels(width, height);
         let frame = spatial_test_frame(&pixels, width, height);
         let layer = spatial_test_layer(&frame);
