@@ -4825,6 +4825,50 @@ fn bevel_defaults_compile_to_the_listed_light() {
 }
 
 #[test]
+fn bevel_lowers_with_a_one_pixel_halo_and_shades_only_covered_edges() {
+    let effect = instantiate_effect_node(EffectType::Bevel).unwrap();
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::Expand { horizontal_pixels: 1, vertical_pixels: 1 }
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+        panic!("expected a single bevel pass")
+    };
+    let crate::EffectGpuSpatialPass::Bevel { grade } = pass else {
+        panic!("unexpected pass {pass:?}")
+    };
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (1, 1));
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Bevel { grade: *grade }),
+        0
+    );
+    let input = [[1., 2., 3., 0.], [2., -0.2, 0., 1.], [2., -0.2, 0., 1.]];
+    let output =
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &graph, 0).unwrap();
+    assert_eq!(output.pixels()[0], [0.; 4]);
+    assert!(output.pixels()[1][0] > 2.);
+    assert_eq!(output.pixels()[1][3], 1.);
+    assert_eq!(output.pixels()[2], input[2]);
+}
+
+#[test]
+fn bevel_zero_strength_or_thickness_bypasses_the_coverage_cleanup() {
+    for parameter in ["thickness", "intensity"] {
+        let mut effect = instantiate_effect_node(EffectType::Bevel).unwrap();
+        effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::Bevel.property_path(parameter),
+                value: PropertyValue::Float(0.),
+            })
+            .unwrap();
+        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE).unwrap();
+        assert!(bevel_op(&graph).is_none());
+    }
+}
+
+#[test]
 fn bevel_authored_state_reaches_the_operation() {
     let mut effect =
         instantiate_effect_node(EffectType::Bevel).expect("registered bevel definition");

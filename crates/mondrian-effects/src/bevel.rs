@@ -113,48 +113,92 @@ impl BevelGrade {
         self.thickness / (self.thickness + 1.0)
     }
 
-    /// Signed lambert term for a unit coverage gradient.
+    /// Signed Lambert term for a coverage gradient.
     pub fn lambert(&self, gradient: [f32; 2]) -> f32 {
-        let tilt = self.tilt();
-        let nx = -gradient[0] * tilt;
-        let ny = -gradient[1] * tilt;
-        let inverse = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
-        let light = self.light();
-        ((nx * inverse) * light[0] + (ny * inverse) * light[1] + inverse * light[2])
-            .clamp(-1.0, 1.0)
+        self.lighting().lambert(gradient)
     }
 
     /// Applies the bevel to one straight-alpha pixel.
-    ///
-    /// `gradient` is the unit coverage gradient and `edge` is its magnitude in
-    /// `[0, 1]`; the shading only acts where the coverage actually changes.
     pub fn apply(&self, pixel: [f32; 4], gradient: [f32; 2], edge: f32) -> [f32; 4] {
         if edge <= 0.0 || self.is_identity() {
             return pixel;
         }
-        let shade = (self.lambert(gradient) - 0.5) * edge * self.intensity;
-        [
-            pixel[0] + self.light_color[0] * shade,
-            pixel[1] + self.light_color[1] * shade,
-            pixel[2] + self.light_color[2] * shade,
-            pixel[3],
-        ]
+        self.lighting().shade(pixel, gradient, edge)
     }
 
-    /// Packed values the GPU pass needs: tilt, light x, light y, intensity.
+    fn lighting(&self) -> Lighting {
+        Lighting {
+            tilt: self.tilt(),
+            direction: self.light(),
+            color: self.light_color,
+            intensity: self.intensity,
+        }
+    }
+
+    /// Tilt, light x, light y and authored intensity.
     pub fn gpu_controls(&self) -> [f32; 4] {
-        let light = self.light();
-        [self.tilt(), light[0], light[1], self.intensity]
+        self.lighting().controls()
+    }
+
+    /// Two uniform cells, including the exact light z and an identity bypass.
+    pub fn gpu_lighting(&self) -> [[f32; 4]; 2] {
+        let light = self.lighting();
+        let mut controls = light.controls();
+        if self.is_identity() {
+            controls[3] = 0.;
+        }
+        let [r, g, b] = light.color;
+        [controls, [r, g, b, light.direction[2]]]
     }
 }
 
+struct Lighting {
+    tilt: f32,
+    direction: [f32; 3],
+    color: [f32; 3],
+    intensity: f32,
+}
+
+impl Lighting {
+    fn controls(&self) -> [f32; 4] {
+        [
+            self.tilt,
+            self.direction[0],
+            self.direction[1],
+            self.intensity,
+        ]
+    }
+
+    fn lambert(&self, gradient: [f32; 2]) -> f32 {
+        let nx = -gradient[0] * self.tilt;
+        let ny = -gradient[1] * self.tilt;
+        let inverse = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+        let light = self.direction;
+        ((nx * inverse) * light[0] + (ny * inverse) * light[1] + inverse * light[2])
+            .clamp(-1.0, 1.0)
+    }
+
+    fn shade(&self, pixel: [f32; 4], gradient: [f32; 2], edge: f32) -> [f32; 4] {
+        let shade = (self.lambert(gradient) - 0.5) * edge * self.intensity;
+        [
+            pixel[0] + self.color[0] * shade,
+            pixel[1] + self.color[1] * shade,
+            pixel[2] + self.color[2] * shade,
+            pixel[3],
+        ]
+    }
+}
+
+#[cfg(test)]
 fn alpha_at(source: &[[f32; 4]], width: usize, height: usize, x: i32, y: i32) -> f32 {
     let x = x.clamp(0, width as i32 - 1) as usize;
     let y = y.clamp(0, height as i32 - 1) as usize;
     source[y * width + x][3].clamp(0.0, 1.0)
 }
 
-/// Applies the bevel in place from a snapshot of the source frame.
+/// Only clamped coverage crosses pixel boundaries. Positive alpha is never
+/// changed and clearing a nonpositive pixel preserves its clamped coverage.
+/// A rolling Sobel window can therefore read directly from the output.
 pub(crate) fn apply_bevel_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
@@ -162,46 +206,47 @@ pub(crate) fn apply_bevel_f32_controlled<E>(
     grade: &BevelGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 || pixels.len() != width.saturating_mul(height) {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Ok(false);
     }
+    checkpoint()?;
     if grade.is_identity() {
         return Ok(true);
     }
-    let source = pixels.to_vec();
-    checkpoint()?;
-    for y in 0..height as i32 {
-        for x in 0..width as i32 {
-            let index = y as usize * width + x as usize;
-            let centre = source[index][3].clamp(0.0, 1.0);
+    let lighting = grade.lighting();
+    for y in 0..height {
+        let rows = [y.saturating_sub(1), y, (y + 1).min(height - 1)].map(|row| row * width);
+        let column = |image: &[[f32; 4]], x: usize| rows.map(|row| image[row + x][3].clamp(0., 1.));
+        let mut middle = column(pixels, 0);
+        let mut left = middle;
+        for x in 0..width {
+            let index = rows[1] + x;
+            if index != 0 && index.is_multiple_of(65_536) {
+                checkpoint()?;
+            }
+            let right = column(pixels, (x + 1).min(width - 1));
+            let [top_left, west, bottom_left] = left;
+            let [top, centre, bottom] = middle;
+            let [top_right, east, bottom_right] = right;
+            left = middle;
+            middle = right;
             if centre <= 0.0 {
-                pixels[index] = [0.0; 4];
+                pixels[index] = [0.; 4];
                 continue;
             }
-            let top_left = alpha_at(&source, width, height, x - 1, y - 1);
-            let top = alpha_at(&source, width, height, x, y - 1);
-            let top_right = alpha_at(&source, width, height, x + 1, y - 1);
-            let left = alpha_at(&source, width, height, x - 1, y);
-            let right = alpha_at(&source, width, height, x + 1, y);
-            let bottom_left = alpha_at(&source, width, height, x - 1, y + 1);
-            let bottom = alpha_at(&source, width, height, x, y + 1);
-            let bottom_right = alpha_at(&source, width, height, x + 1, y + 1);
             let horizontal =
-                (top_right + 2.0 * right + bottom_right) - (top_left + 2.0 * left + bottom_left);
+                (top_right + 2.0 * east + bottom_right) - (top_left + 2.0 * west + bottom_left);
             let vertical =
                 (bottom_left + 2.0 * bottom + bottom_right) - (top_left + 2.0 * top + top_right);
+            if horizontal == 0. && vertical == 0. {
+                continue;
+            }
             let gradient = [
                 horizontal / GRADIENT_NORMALISATION,
                 vertical / GRADIENT_NORMALISATION,
             ];
-            let edge = horizontal
-                .hypot(vertical)
-                .mul_add(1.0 / GRADIENT_NORMALISATION, 0.0)
-                .clamp(0.0, 1.0);
-            pixels[index] = grade.apply(source[index], gradient, edge);
-        }
-        if y % 512 == 0 {
-            checkpoint()?;
+            let edge = (horizontal.hypot(vertical) / GRADIENT_NORMALISATION).min(1.);
+            pixels[index] = lighting.shade(pixels[index], gradient, edge);
         }
     }
     checkpoint()?;
@@ -338,6 +383,72 @@ mod tests {
         let light = grade.light();
         assert!((controls[1] - light[0]).abs() < 1.0e-6);
         assert!((controls[2] - light[1]).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn rolling_window_matches_snapshot_on_borders_and_fractional_coverage() {
+        for (width, height) in [(1, 1), (1, 67), (83, 1), (113, 71)] {
+            let mut state = 0x1b42_ae17_u32;
+            let source: Vec<_> = (0..width * height)
+                .map(|i| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let t = (state >> 8) as f32 / 16777216.;
+                    let alpha = match i % 7 {
+                        0 => -0.25,
+                        1 => 0.,
+                        2 => 1.25,
+                        3 => 1. / 65535.,
+                        _ => t,
+                    };
+                    [t + 1., -t, 0.75, alpha]
+                })
+                .collect();
+            for angle in [-60., 0., 90., 270., 439.25] {
+                let grade = BevelGrade::new(200., angle, [1.25, -0.2, 0.7], 0.95).unwrap();
+                let mut actual = source.clone();
+                assert!(bevel_frame_f32(&mut actual, width, height, &grade));
+                for (i, pixel) in actual.iter().enumerate() {
+                    let x = (i % width) as i32;
+                    let y = (i / width) as i32;
+                    let a = |dx, dy| alpha_at(&source, width, height, x + dx, y + dy);
+                    let gx = (a(1, -1) + 2. * a(1, 0) + a(1, 1))
+                        - (a(-1, -1) + 2. * a(-1, 0) + a(-1, 1));
+                    let gy = (a(-1, 1) + 2. * a(0, 1) + a(1, 1))
+                        - (a(-1, -1) + 2. * a(0, -1) + a(1, -1));
+                    let expected = if source[i][3] <= 0. {
+                        [0.; 4]
+                    } else {
+                        grade.apply(source[i], [gx / 4., gy / 4.], (gx.hypot(gy) / 4.).min(1.))
+                    };
+                    assert_eq!(*pixel, expected, "{width}x{height} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_scan_can_stop_inside_a_wide_transparent_row() {
+        let hidden = [1., 2., 3., 0.];
+        let mut frame = vec![hidden; 131072];
+        let mut calls = 0;
+        let result =
+            apply_bevel_f32_controlled(&mut frame, 131072, 1, &grade(2., 0., 1.), &mut || {
+                calls += 1;
+                if calls == 2 {
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            });
+        assert_eq!(result, Err("stop"));
+        assert_eq!(frame[0], [0.; 4]);
+        assert_eq!(frame[131071], hidden);
+        assert!(!bevel_frame_f32(
+            &mut frame,
+            usize::MAX,
+            2,
+            &grade(2., 0., 1.)
+        ));
     }
 
     #[test]
