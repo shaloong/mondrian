@@ -1,4 +1,5 @@
-// Minimal matrix-shaper ICC fixture with D50-adapted sRGB colorants.
+/// Build a matrix-shaper ICC fixture with D50-adapted sRGB colorants.
+/// Supply the gamma exponent as the raw unsigned 8.8 curve value.
 pub fn matrix_profile(gamma: u16, media_white: [f64; 3], image_state: Option<[u8; 4]>) -> Vec<u8> {
     let mut curve = b"curv\0\0\0\0\0\0\0\x01".to_vec();
     curve.extend(gamma.to_be_bytes());
@@ -6,6 +7,7 @@ pub fn matrix_profile(gamma: u16, media_white: [f64; 3], image_state: Option<[u8
     profile_with_curve(curve, media_white, image_state)
 }
 
+/// Build the D50 fixture with the piecewise sRGB transfer curve.
 pub fn srgb_profile() -> Vec<u8> {
     let mut curve = b"para\0\0\0\0\0\x03\0\0".to_vec();
     curve.extend(
