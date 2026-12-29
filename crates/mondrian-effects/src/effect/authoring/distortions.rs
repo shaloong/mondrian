@@ -874,9 +874,7 @@ pub(super) static WAVE_WARP: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
-            // The wave speed is measured in turns per second, so the frame
-            // time is folded into the phase here instead of in the kernel.
-            let phase = crate::wave_warp_phase_turns(
+            let phase = crate::wave_warp::travelling_phase(
                 effect.evaluate_f32_parameter(&phase_id, context.time, 0.0),
                 wave_speed,
                 context.time.to_f64(),
@@ -886,7 +884,7 @@ pub(super) static WAVE_WARP: Builtin = Builtin {
                 effect.evaluate_f32_parameter(&wave_height_id, context.time, 10.0),
                 effect.evaluate_f32_parameter(&wave_width_id, context.time, 40.0),
                 effect.evaluate_f32_parameter(&direction_id, context.time, 90.0),
-                phase as f32,
+                phase,
                 pin,
                 quality,
             )

@@ -18,9 +18,9 @@
 //!
 //! * `wave_height` is the crest displacement in pixels. Zero means identity.
 //! * `wave_width` is the wavelength in pixels (one full period).
-//! * `phase_turns` is the phase in turns, folded into `[0, 1)`.
-//! * `wave_speed` authored in the UI is folded by the graph builder as
-//!   `phase_turns + wave_speed * seconds`, so it never enters the kernel.
+//! * Cyclic shapes use the fractional phase. Noise also needs the signed
+//!   whole-cell displacement so an animated field travels continuously
+//!   through each turn of the timeline.
 //! * `pin` damps the displacement near the chosen frame edges (or, for
 //!   [`WavePin::Center`], near the frame centre) so those pixels stay put.
 //! * `quality` supersamples the *source lookup* by an `n × n` grid; it changes
@@ -28,15 +28,15 @@
 //!
 //! # Wave shapes
 //!
-//! The list declares nine wave types without labels, so the nine documented
-//! After Effects shapes are implemented and each one is defined explicitly:
+//! Nine shapes share the same phase and pin convention:
 //! sine, square, triangle, sawtooth, circle (full arc), semicircle (half arc),
 //! "non-circle" (inverted arc), noise (piecewise constant hash) and smooth
 //! noise (cubic-interpolated hash). Noise uses an integer hash so the CPU and
 //! the GPU compute bit-identical cells.
 
+mod field;
+#[cfg(test)]
 use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
 
 /// Largest accepted crest displacement in pixels.
 pub const WAVE_WARP_MAX_HEIGHT: f32 = 32_000.0;
@@ -60,6 +60,7 @@ pub const WAVE_WARP_QUALITY_COUNT: usize = 3;
 pub const WAVE_WARP_PIN_MARGIN: f64 = 0.2;
 /// Radius of the centre pin, as a fraction of the shorter frame side.
 pub const WAVE_WARP_CENTRE_PIN_FRACTION: f64 = 0.25;
+#[cfg(test)]
 const TAU: f64 = std::f64::consts::TAU;
 
 /// The nine wave shapes.
@@ -299,13 +300,15 @@ impl std::fmt::Display for WaveWarpError {
     }
 }
 
-/// Folds the authored phase, the wave speed and the frame time into one phase.
-///
-/// The result is in `[0, 1)` turns so the `sin` argument stays precise in f32
-/// on the GPU.
+/// Fractional phase for a periodic waveform.
 pub fn wave_warp_phase_turns(authored_phase_degrees: f32, wave_speed: f32, seconds: f64) -> f64 {
-    let authored = f64::from(authored_phase_degrees) / 360.0;
-    (authored + f64::from(wave_speed) * seconds).rem_euclid(1.0)
+    travelling_phase(authored_phase_degrees, wave_speed, seconds).rem_euclid(1.)
+}
+
+/// Noise is indexed by wavelength. Do not discard whole turns before
+/// choosing the waveform.
+pub(crate) fn travelling_phase(degrees: f32, speed: f32, seconds: f64) -> f64 {
+    f64::from(degrees) / 360. + f64::from(speed) * seconds
 }
 
 /// Validates the authored wave speed.
@@ -323,20 +326,19 @@ pub struct WaveWarpGrade {
     wave_height: f32,
     wave_width: f32,
     direction_degrees: f32,
-    phase_turns: f32,
+    phase: field::Phase,
     pin: WavePin,
     quality: WaveQuality,
 }
 
 impl WaveWarpGrade {
     /// Builds a grade, rejecting values outside the documented ranges.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         wave_type: WaveType,
         wave_height: f32,
         wave_width: f32,
         direction_degrees: f32,
-        phase_turns: f32,
+        phase_turns: impl Into<f64>,
         pin: WavePin,
         quality: WaveQuality,
     ) -> Result<Self, WaveWarpError> {
@@ -353,6 +355,7 @@ impl WaveWarpGrade {
         if !direction_degrees.is_finite() {
             return Err(WaveWarpError::Direction);
         }
+        let phase_turns = phase_turns.into();
         if !phase_turns.is_finite() {
             return Err(WaveWarpError::PhaseTurns);
         }
@@ -361,7 +364,7 @@ impl WaveWarpGrade {
             wave_height,
             wave_width,
             direction_degrees,
-            phase_turns,
+            phase: field::Phase::new(wave_type, phase_turns),
             pin,
             quality,
         })
@@ -387,9 +390,22 @@ impl WaveWarpGrade {
         self.direction_degrees
     }
 
-    /// Phase in turns, in `[0, 1)`.
+    /// Fractional phase in turns, rounded for display.
     pub const fn phase_turns(&self) -> f32 {
-        self.phase_turns
+        self.phase.fraction()
+    }
+
+    /// Preserve the exact projected phase and the authored angle. Adjacent
+    /// degree values can collapse to one f32 radian in the display controls.
+    pub(crate) fn hash_signature(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.wave_type.as_u32().hash(state);
+        self.wave_height.to_bits().hash(state);
+        self.wave_width.to_bits().hash(state);
+        self.direction_degrees.to_bits().hash(state);
+        self.phase.hash(state);
+        self.pin.as_u32().hash(state);
+        self.quality.as_u32().hash(state);
     }
 
     /// The pinned edge.
@@ -409,11 +425,25 @@ impl WaveWarpGrade {
 
     /// The wave travel direction as a unit vector in frame coordinates.
     pub fn axis(&self) -> (f64, f64) {
-        let radians = f64::from(self.direction_degrees).to_radians();
-        (radians.sin(), -radians.cos())
+        use std::f64::consts::FRAC_1_SQRT_2 as D;
+        match f64::from(self.direction_degrees).rem_euclid(360.) {
+            0. => (0., -1.),
+            45. => (D, -D),
+            90. => (1., 0.),
+            135. => (D, D),
+            180. => (0., 1.),
+            225. => (-D, D),
+            270. => (-1., 0.),
+            315. => (-D, -D),
+            degrees => {
+                let (s, c) = degrees.to_radians().sin_cos();
+                (s, -c)
+            }
+        }
     }
 
-    /// Uniform packing for the GPU pass:
+    /// Resolution-independent controls for callers inspecting the grade.
+    /// Rendering uses [Self::gpu_words] to preserve period boundaries.
     /// `([wave_height, wave_width, direction_radians, phase_turns],
     ///   [wave_type, pin, samples_per_axis, 0])`.
     pub fn gpu_controls(&self) -> ([f32; 4], [f32; 4]) {
@@ -422,7 +452,7 @@ impl WaveWarpGrade {
                 self.wave_height,
                 self.wave_width,
                 f64::to_radians(f64::from(self.direction_degrees)) as f32,
-                self.phase_turns,
+                self.phase_turns(),
             ],
             [
                 self.wave_type.as_u32() as f32,
@@ -434,9 +464,8 @@ impl WaveWarpGrade {
     }
 }
 
-/// One deterministic hash in `[0, 1)` for a wave cell index.
-///
-/// Integer-only so the CPU and the GPU agree bit for bit.
+#[cfg(test)]
+/// Independent double-precision noise reference.
 fn noise_unit(cell: i64) -> f64 {
     let mut mixed = (cell as i32 as u32).wrapping_mul(2_654_435_761);
     mixed = mixed.rotate_left(13) ^ 0x9e37_79b9;
@@ -448,6 +477,7 @@ fn smoothstep01(value: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[cfg(test)]
 /// The wave shape evaluated at `u` (in wavelengths).
 fn wave_value(wave_type: WaveType, u: f64) -> f64 {
     let cell = u.floor();
@@ -484,39 +514,6 @@ fn wave_value(wave_type: WaveType, u: f64) -> f64 {
     }
 }
 
-/// Damping applied to the displacement at one frame position.
-fn pin_damping(pin: WavePin, column: f64, row: f64, width: usize, height: usize) -> f64 {
-    let width_f = width as f64;
-    let height_f = height as f64;
-    let x = (column + 0.5) / width_f;
-    let y = (row + 0.5) / height_f;
-    let horizontal = WAVE_WARP_PIN_MARGIN;
-    let vertical = WAVE_WARP_PIN_MARGIN;
-    let left = smoothstep01(x / horizontal);
-    let right = smoothstep01((1.0 - x) / horizontal);
-    let top = smoothstep01(y / vertical);
-    let bottom = smoothstep01((1.0 - y) / vertical);
-    match pin {
-        WavePin::None => 1.0,
-        WavePin::AllEdges => left.min(right).min(top).min(bottom),
-        WavePin::Center => {
-            // Pixel coordinates are texel indices, so the frame centre sits at
-            // half of the *index* extent rather than half of the pixel count.
-            let centre_x = 0.5 * (width_f - 1.0);
-            let centre_y = 0.5 * (height_f - 1.0);
-            let radius = WAVE_WARP_CENTRE_PIN_FRACTION * width_f.min(height_f);
-            let distance = ((column - centre_x).powi(2) + (row - centre_y).powi(2)).sqrt();
-            smoothstep01(distance / radius)
-        }
-        WavePin::LeftEdge => left,
-        WavePin::TopEdge => top,
-        WavePin::RightEdge => right,
-        WavePin::BottomEdge => bottom,
-        WavePin::HorizontalEdges => top.min(bottom),
-        WavePin::VerticalEdges => left.min(right),
-    }
-}
-
 /// Applies the wave warp to a whole frame, returning `false` when the frame
 /// cannot be processed.
 pub fn wave_warp_frame_f32(
@@ -547,58 +544,126 @@ pub(crate) fn apply_wave_warp_f32_controlled<E>(
         return Ok(true);
     }
 
-    let frame = &mut working[..pixel_count];
-    premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
-    let (axis_x, axis_y) = grade.axis();
-    let height_px = f64::from(grade.wave_height);
-    let wavelength = f64::from(grade.wave_width);
-    let phase = f64::from(grade.phase_turns);
-    let samples = grade.quality.samples_per_axis().max(1);
-    let step = 1.0 / f64::from(samples);
-
     checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let mut accumulated = [0.0f64; 4];
-                for sample_row in 0..samples {
-                    let offset_y = (f64::from(sample_row) + 0.5) * step - 0.5;
-                    for sample_column in 0..samples {
-                        let offset_x = (f64::from(sample_column) + 0.5) * step - 0.5;
-                        let position_x = column as f64 + offset_x;
-                        let position_y = row as f64 + offset_y;
-                        let along = position_x * axis_x + position_y * axis_y;
-                        let damping = pin_damping(grade.pin, position_x, position_y, width, height);
-                        let displacement = height_px
-                            * wave_value(grade.wave_type, along / wavelength - phase)
-                            * damping;
-                        let sample_x = position_x + axis_x * displacement;
-                        let sample_y = position_y + axis_y * displacement;
-                        let texel =
-                            sample_bilinear_clamped(&source, width, height, sample_x, sample_y);
-                        for channel in 0..4 {
-                            accumulated[channel] += f64::from(texel[channel]);
-                        }
-                    }
-                }
-                let scale = 1.0 / f64::from(samples * samples);
-                *pixel = [
-                    (accumulated[0] * scale) as f32,
-                    (accumulated[1] * scale) as f32,
-                    (accumulated[2] * scale) as f32,
-                    (accumulated[3] * scale) as f32,
-                ];
-            }
-        }
-    });
-
-    unpremultiply_rgba_controlled(frame, checkpoint)?;
+    let field = field::Field::new(grade, width, height);
+    let mut output = Vec::new();
+    if output.try_reserve_exact(pixel_count).is_err() {
+        return Ok(false);
+    }
+    output.resize(pixel_count, [0.; 4]);
+    let image = Image {
+        data: &working[..pixel_count],
+        width,
+        height,
+        field,
+    };
+    let rendered = match grade.quality.samples_per_axis() {
+        1 => image.render::<1, 4096, _>(&mut output, checkpoint)?,
+        2 => image.render::<2, 2048, _>(&mut output, checkpoint)?,
+        4 => image.render::<4, 1024, _>(&mut output, checkpoint)?,
+        _ => unreachable!("validated wave sample grid"),
+    };
+    if !rendered {
+        return Ok(false);
+    }
     checkpoint()?;
+    working[..pixel_count].copy_from_slice(&output);
     Ok(true)
+}
+
+struct Image<'a> {
+    data: &'a [[f32; 4]],
+    width: usize,
+    height: usize,
+    field: field::Field,
+}
+
+impl Image<'_> {
+    // Positive bilinear weights avoid losing tiny coverage by cancellation
+    // at the right/bottom edge of a transparent texel.
+    fn sample(&self, column: usize, row: usize, offset: [i64; 2]) -> [f32; 4] {
+        let coord = |p: usize, d: i64, n: usize| {
+            let j = p as i64 + (d >> 24);
+            if j < 0 {
+                return (0, 0, 0.);
+            }
+            if j as usize >= n - 1 {
+                return (n - 1, n - 1, 0.);
+            }
+            (
+                j as usize,
+                j as usize + 1,
+                (d & 0xffffff) as f32 / 16777216.,
+            )
+        };
+        let (x, x1, fx) = coord(column, offset[0], self.width);
+        let (y, y1, fy) = coord(row, offset[1], self.height);
+        let load = |i| {
+            let [r, g, b, a]: [f32; 4] = self.data[i];
+            let a = a.clamp(0., 1.);
+            [r * a, g * a, b * a, a]
+        };
+        let blend =
+            |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
+        let line = |r: usize| blend(load(r * self.width + x), load(r * self.width + x1), fx);
+        blend(line(y), line(y1), fy)
+    }
+
+    fn render<const N: usize, const STRIDE: usize, E>(
+        &self,
+        output: &mut [[f32; 4]],
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        // Reuse horizontal projections across every row and worker.
+        let mut projected: Vec<[field::Axis; N]> = Vec::new();
+        if projected.try_reserve_exact(self.width).is_err() {
+            return Ok(false);
+        }
+        for col in 0..self.width {
+            if col % 4096 == 0 {
+                checkpoint()?;
+            }
+            projected.push(std::array::from_fn(|i| {
+                self.field.axis_sample(0, col * N + i)
+            }));
+        }
+        let delta = |i: usize| ((2 * i + 1) * (1 << 23) / N) as i64 - (1 << 23);
+        crate::parallel::render_controlled::<STRIDE, _, _, _>(
+            output,
+            |start, mut block| {
+                let (mut row, mut base) = (start / self.width, start % self.width);
+                while !block.is_empty() {
+                    let (line, rest) = block.split_at_mut(block.len().min(self.width - base));
+                    let rows: [_; N] =
+                        std::array::from_fn(|j| self.field.axis_sample(1, row * N + j));
+                    for (col, p) in line.iter_mut().enumerate() {
+                        let col = base + col;
+                        let columns = &projected[col];
+                        let mut sum = [0f64; 4];
+                        for (j, &y) in rows.iter().enumerate() {
+                            for (i, &x) in columns.iter().enumerate() {
+                                let [dx, dy] = self.field.offset(x, y);
+                                let tap = self.sample(col, row, [dx + delta(i), dy + delta(j)]);
+                                for c in 0..4 {
+                                    sum[c] += f64::from(tap[c]);
+                                }
+                            }
+                        }
+                        *p = crate::coverage::straight_rgba_from_premultiplied(
+                            sum.map(|v| (v / (N * N) as f64) as f32),
+                        );
+                    }
+                    row += 1;
+                    base = 0;
+                    block = rest;
+                }
+                Ok(())
+            },
+            |never: std::convert::Infallible| match never {},
+            checkpoint,
+        )?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -947,6 +1012,33 @@ mod tests {
         );
         let mut frame = vec![[0.0f32; 4]; 10];
         assert!(!wave_warp_frame_f32(&mut frame, 4, 4, value));
+    }
+
+    #[test]
+    fn cancellation_during_supersampling_keeps_the_input_unchanged() {
+        let grade = grade(
+            WaveType::Noise,
+            16.,
+            1.,
+            37.,
+            0.,
+            WavePin::AllEdges,
+            WaveQuality::High,
+        );
+        let mut frame = gradient(257, 257);
+        let original = frame.clone();
+        let mut calls = 0;
+        let result = apply_wave_warp_f32_controlled(&mut frame, 257, 257, grade, &mut || {
+            calls += 1;
+            if calls == 4 {
+                Err("stop")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("stop"));
+        assert_eq!(calls, 4);
+        assert_eq!(frame, original);
     }
 
     #[test]

@@ -1718,6 +1718,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         // reserved two-plane Stage B budget is charged as one scratch frame in
         // `render_op_f32_scratch_frame_upper_bound`; no tile bytes are added.
         EffectRenderOp::ThreeWayColor { .. } => 0,
+        EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
@@ -1760,6 +1761,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::WaveWarp { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::Qualifier { qualifier } = op {
         return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);
     }
@@ -1819,7 +1823,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
             (!grade.is_identity() && !grade.is_frame_permutation()) as usize
         }
         EffectRenderOp::Ripple { .. } => 0,
-        EffectRenderOp::WaveWarp { .. } => 0,
+        EffectRenderOp::WaveWarp { .. } => 1,
         EffectRenderOp::Transform { .. } => 1,
         EffectRenderOp::CornerPin { .. } | EffectRenderOp::StabilizationWarp { .. } => 1,
         EffectRenderOp::TurbulentDisplace { .. } => 1,

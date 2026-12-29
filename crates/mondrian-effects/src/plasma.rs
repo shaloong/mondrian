@@ -882,43 +882,12 @@ fn render_plasma_into<E>(
         Ok(())
     };
 
-    // The cancellation hook belongs to the caller and need not be Send.
-    // Report exactly one completion per full stride. Dropping the receiver
-    // on failure stops the workers at their next completion boundary.
-    const STRIDE: usize = PLASMA_CHECKPOINT_STRIDE;
-    let chunks = total / STRIDE;
-    let (full, tail) = output.split_at_mut(chunks * STRIDE);
-    let workers = crate::parallel::worker_count(chunks);
-    if workers == 1 {
-        for (i, block) in full.chunks_exact_mut(STRIDE).enumerate() {
-            render(i * STRIDE, block)?;
-            checkpoint().map_err(PlasmaControlledError::Checkpoint)?;
-        }
-    } else {
-        std::thread::scope(|scope| -> Result<(), PlasmaControlledError<E>> {
-            let (tx, rx) = std::sync::mpsc::sync_channel(workers);
-            let span = chunks.div_ceil(workers) * STRIDE;
-            for (i, band) in full.chunks_mut(span).enumerate() {
-                let tx = tx.clone();
-                scope.spawn(move || {
-                    for (j, block) in band.chunks_exact_mut(STRIDE).enumerate() {
-                        let result = render(i * span + j * STRIDE, block);
-                        let failed = result.is_err();
-                        if tx.send(result).is_err() || failed {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(tx);
-            for result in rx {
-                result?;
-                checkpoint().map_err(PlasmaControlledError::Checkpoint)?;
-            }
-            Ok(())
-        })?;
-    }
-    render(chunks * STRIDE, tail)?;
+    crate::parallel::render_controlled::<PLASMA_CHECKPOINT_STRIDE, _, _, _>(
+        output,
+        render,
+        PlasmaControlledError::Plasma,
+        || checkpoint().map_err(PlasmaControlledError::Checkpoint),
+    )?;
     Ok(true)
 }
 

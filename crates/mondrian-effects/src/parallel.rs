@@ -62,6 +62,54 @@ pub(crate) fn for_each_row_band<F>(
     });
 }
 
+/// Partition disjoint output into fixed strides. The caller owns the
+/// cancellation hook (it need not be Send). Dropping the bounded receiver
+/// stops workers at their next completion, including on a worker error.
+/// An incomplete final stride is rendered on the calling thread.
+pub(crate) fn render_controlled<const STRIDE: usize, T: Send, F: Send, E>(
+    output: &mut [T],
+    render: impl Fn(usize, &mut [T]) -> Result<(), F> + Sync,
+    error: impl Fn(F) -> E,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let total = output.len();
+    let render = &render;
+    let chunks = total / STRIDE;
+    let (full, tail) = output.split_at_mut(chunks * STRIDE);
+    let workers = worker_count(chunks);
+    if workers == 1 {
+        for (i, block) in full.chunks_exact_mut(STRIDE).enumerate() {
+            render(i * STRIDE, block).map_err(&error)?;
+            checkpoint()?;
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<(), E> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(workers);
+            let span = chunks.div_ceil(workers) * STRIDE;
+            for (i, band) in full.chunks_mut(span).enumerate() {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    for (j, block) in band.chunks_exact_mut(STRIDE).enumerate() {
+                        let result = render(i * span + j * STRIDE, block);
+                        let failed = result.is_err();
+                        if tx.send(result).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for result in rx {
+                result.map_err(&error)?;
+                checkpoint()?;
+            }
+            Ok(())
+        })?;
+    }
+    render(chunks * STRIDE, tail).map_err(error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

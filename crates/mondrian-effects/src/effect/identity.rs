@@ -620,11 +620,7 @@ impl EffectRenderOp {
                 params.map(f32::to_bits).hash(state);
                 extra.map(f32::to_bits).hash(state);
             }
-            EffectRenderOp::WaveWarp { grade } => {
-                let (params, extra) = grade.gpu_controls();
-                params.map(f32::to_bits).hash(state);
-                extra.map(f32::to_bits).hash(state);
-            }
+            EffectRenderOp::WaveWarp { grade } => grade.hash_signature(state),
             EffectRenderOp::BrightnessContrast { grade } => {
                 let (params, extra) = grade.gpu_controls();
                 params.map(f32::to_bits).hash(state);

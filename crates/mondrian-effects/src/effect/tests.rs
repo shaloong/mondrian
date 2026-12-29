@@ -7925,6 +7925,90 @@ fn author_wave_warp(parameters: &[(&str, PropertyValue)]) -> EffectNode {
 }
 
 #[test]
+fn wave_warp_noise_advances_over_whole_turns_and_hashes_the_exact_projection() {
+    let signature = |grade| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        EffectRenderOp::WaveWarp { grade }.hash_signature(&mut h);
+        std::hash::Hasher::finish(&h)
+    };
+    let at = |kind: &str, speed: f32, frame| {
+        let node = author_wave_warp(&[
+            ("wave_type", PropertyValue::Enum(kind.into())),
+            ("wave_speed", PropertyValue::Float(speed)),
+            ("wave_width", PropertyValue::Float(4.)),
+        ]);
+        let graph = build_effect_render_graph(&[node], tt(frame), TEST_WORKING_SPACE).unwrap();
+        wave_warp_op(&graph).unwrap()
+    };
+    for kind in ["noise", "smooth_noise"] {
+        let start = at(kind, 1., 0);
+        let original: Vec<_> = (0..128).map(|i| [i as f32, 0., 0., 1.]).collect();
+        let mut base = original.clone();
+        assert!(crate::wave_warp_frame_f32(&mut base, 128, 1, start));
+        for speed in [-1., 1.] {
+            let next = at(kind, speed, 25);
+            assert_ne!(signature(start), signature(next));
+            let mut frame = original.clone();
+            assert!(crate::wave_warp_frame_f32(&mut frame, 128, 1, next));
+            for (i, pixel) in frame.iter().enumerate().take(112).skip(16) {
+                let prev = (i as i32 - 4 * speed as i32) as usize;
+                assert!((pixel[0] - base[prev][0] - 4. * speed).abs() < 2e-5);
+            }
+        }
+    }
+    assert_eq!(signature(at("sine", 1., 0)), signature(at("sine", 1., 25)));
+    let make = |degrees| {
+        crate::WaveWarpGrade::new(
+            crate::WaveType::Sine,
+            10.,
+            1.,
+            degrees,
+            0.,
+            crate::WavePin::None,
+            crate::WaveQuality::Low,
+        )
+        .unwrap()
+    };
+    let a = make(230.);
+    let b = make(f32::from_bits(230f32.to_bits() + 1));
+    assert_eq!(a.gpu_controls(), b.gpu_controls());
+    assert_ne!(signature(a), signature(b));
+}
+
+#[test]
+fn wave_warp_compiles_to_one_full_frame_pass_with_private_cpu_output() {
+    let effect = author_wave_warp(&[("wave_speed", PropertyValue::Float(-1.0))]);
+    let compiled =
+        crate::compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+        panic!("expected one wave warp draw")
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    let grade = wave_warp_op(compiled.graph()).unwrap();
+    assert_eq!(pass, &crate::EffectGpuSpatialPass::WaveWarp { grade });
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        (u32::MAX, u32::MAX)
+    );
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(
+            &EffectRenderOp::WaveWarp { grade },
+            4096,
+            2160
+        ),
+        65536
+    );
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::WaveWarp { grade }),
+        1
+    );
+}
+
+#[test]
 fn wave_warp_defaults_reach_the_operation() {
     let effect = instantiate_effect_node(EffectType::WaveWarp)
         .expect("the wave warp effect should instantiate");
