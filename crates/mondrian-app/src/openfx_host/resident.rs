@@ -1372,6 +1372,115 @@ impl ConnectedResidentEndpoint {
     }
 }
 
+/// A selected plugin and its immutable input contract, before any worker,
+/// owner identity or shared transport exists.
+pub(crate) struct OpenFxSessionRequest<'a> {
+    pub(crate) helper: &'a Path,
+    pub(crate) inspection: &'a OpenFxBinaryInspection,
+    pub(crate) plugin: &'a OpenFxPluginDescriptor,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) input_format: mondrian_effects::EffectValueFormat,
+    pub(crate) project_geometry: EffectProjectGeometry,
+    pub(crate) context: OpenFxContext,
+    pub(crate) input_layout: OpenFxInputLayout,
+}
+
+/// Execution policy stays separate from selection and from the serialized
+/// Prepare packet. The latter needs an owner and nonce issued at spawn.
+pub(crate) struct OpenFxExecutionProfile {
+    pub(crate) render_mode: OpenFxRenderMode,
+    pub(crate) transport: OpenFxFrameTransport,
+    pub(crate) backend: OpenFxRenderBackend,
+    pub(crate) viewer_overlay: OpenFxOverlayMode,
+    pub(crate) callback_workers: u32,
+    pub(crate) parameter_bytes_support: OpenFxBytesSupport,
+    pub(crate) opencl_device: Option<OpenFxOpenClDevice>,
+}
+
+impl OpenFxExecutionProfile {
+    pub(crate) fn standard(
+        render_mode: OpenFxRenderMode,
+        transport: OpenFxFrameTransport,
+        backend: OpenFxRenderBackend,
+        viewer_overlay: OpenFxOverlayMode,
+    ) -> Self {
+        Self {
+            render_mode,
+            transport,
+            backend,
+            viewer_overlay,
+            callback_workers: 1,
+            parameter_bytes_support: OpenFxBytesSupport::Disabled,
+            opencl_device: None,
+        }
+    }
+}
+
+struct SessionAdmission {
+    bundle: PathBuf,
+    frame_bytes: usize,
+}
+
+impl OpenFxSessionRequest<'_> {
+    fn admit(&self, profile: &OpenFxExecutionProfile) -> Result<SessionAdmission, OpenFxHostError> {
+        let Self {
+            helper,
+            inspection,
+            plugin,
+            width,
+            height,
+            input_format,
+            context,
+            ref input_layout,
+            ..
+        } = *self;
+        let OpenFxExecutionProfile {
+            render_mode,
+            viewer_overlay,
+            backend,
+            opencl_device,
+            callback_workers,
+            ..
+        } = *profile;
+        native_thread_resident_bytes(callback_workers)?;
+        input_layout.validate(context)?;
+        validate_session_mode(render_mode, viewer_overlay)?;
+        validate_backend(backend, context, render_mode)?;
+        validate_opencl_device(backend, opencl_device)?;
+        if input_format.precision() != mondrian_effects::EffectWorkingPrecision::Float32 {
+            return Err(invalid("native input format is not Float32"));
+        }
+        if !helper.is_absolute() || !helper.is_file() {
+            return Err(invalid("helper must be an absolute regular file"));
+        }
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| invalid("frame dimensions overflow"))?;
+        let frame_bytes = validate_frame(width, height, count)?;
+        let bundle = selected_plugin_bundle(inspection, plugin)?;
+        if context == OpenFxContext::Generator
+            && (input_format.domain() != mondrian_effects::EffectColorDomain::SceneLinearRgb
+                || !mondrian_effects::EffectAlphaContract::SOURCE_FLOAT
+                    .admits_source_output(input_format.alpha()))
+        {
+            return Err(invalid(
+                "Generator output-staging association is not admitted",
+            ));
+        }
+        if matches!(context, OpenFxContext::Transition | OpenFxContext::General)
+            && (input_format.domain() != mondrian_effects::EffectColorDomain::SceneLinearRgb
+                || !mondrian_effects::EffectAlphaContract::NATIVE_FLOAT
+                    .admits_named_output(input_format.alpha()))
+        {
+            return Err(invalid(
+                "named output staging is outside the native scene-linear Float contract",
+            ));
+        }
+        Ok(SessionAdmission { bundle, frame_bytes })
+    }
+}
+
 /// One exclusive child and immutable pair of shared Float32 frame ranges.
 ///
 /// Calls are serialized through mutable ownership. Only this owner writes input
@@ -1666,6 +1775,14 @@ struct ActiveQuestion {
     identity: question::QuestionIdentity,
     presented: bool,
     question: mondrian_effects::EffectProcessorLiveQuestion,
+}
+
+/// Current-source staging is admitted before advancing the session serial.
+/// A deferred frame always has a reserved packet and its associated ports.
+struct StagedCurrentInputs<'a> {
+    inputs: Vec<named_inputs::InitialDelivery>,
+    packet: Vec<named_inputs::DeliveredInput>,
+    deferred: Option<source_frames::SourceFrame<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2930,126 +3047,72 @@ impl OpenFxFilterSession {
         owner_checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
     ) -> Result<Self, OpenFxHostError> {
         Self::prepare_selected_for_render(
-            helper,
-            inspection,
-            plugin,
-            width,
-            height,
-            input_format,
-            project_geometry,
-            context,
-            input_layout,
-            OpenFxRenderMode::Independent,
-            OpenFxFrameTransport::Viewport,
-            OpenFxRenderBackend::Cpu,
-            OpenFxOverlayMode::EFFECT_SCHEMA,
+            crate::openfx_host::OpenFxSessionRequest {
+                helper,
+                inspection,
+                plugin,
+                width,
+                height,
+                input_format,
+                project_geometry,
+                context,
+                input_layout,
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                OpenFxRenderMode::Independent,
+                OpenFxFrameTransport::Viewport,
+                OpenFxRenderBackend::Cpu,
+                OpenFxOverlayMode::EFFECT_SCHEMA,
+            ),
             None,
             owner_checkpoint,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_selected_for_render(
-        helper: &Path,
-        inspection: &OpenFxBinaryInspection,
-        plugin: &OpenFxPluginDescriptor,
-        width: u32,
-        height: u32,
-        input_format: mondrian_effects::EffectValueFormat,
-        project_geometry: EffectProjectGeometry,
-        context: OpenFxContext,
-        input_layout: OpenFxInputLayout,
-        render_mode: OpenFxRenderMode,
-        transport: OpenFxFrameTransport,
-        backend: OpenFxRenderBackend,
-        viewer_overlay: OpenFxOverlayMode,
+        request: OpenFxSessionRequest<'_>,
+        profile: OpenFxExecutionProfile,
         owner_deadline: Option<Instant>,
         owner_checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
     ) -> Result<Self, OpenFxHostError> {
-        let startup = Self::launch_selected_for_render(
-            helper,
-            inspection,
-            plugin,
-            width,
-            height,
-            input_format,
-            project_geometry,
-            context,
-            input_layout,
-            render_mode,
-            transport,
-            backend,
-            viewer_overlay,
-            1,
-            OpenFxBytesSupport::Disabled,
-            None,
-            owner_deadline,
-            owner_checkpoint,
-        )?;
+        let startup =
+            Self::launch_selected_for_render(request, profile, owner_deadline, owner_checkpoint)?;
         match startup.advance(owner_deadline, owner_checkpoint)? {
             OpenFxStartup::Waiting(_) => Err(OpenFxHostError::DeadlineExceeded),
             OpenFxStartup::Ready(session) => Ok(session),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_selected_for_render(
-        helper: &Path,
-        inspection: &OpenFxBinaryInspection,
-        plugin: &OpenFxPluginDescriptor,
-        width: u32,
-        height: u32,
-        input_format: mondrian_effects::EffectValueFormat,
-        project_geometry: EffectProjectGeometry,
-        context: OpenFxContext,
-        input_layout: OpenFxInputLayout,
-        render_mode: OpenFxRenderMode,
-        transport: OpenFxFrameTransport,
-        backend: OpenFxRenderBackend,
-        viewer_overlay: OpenFxOverlayMode,
-        callback_workers: u32,
-        parameter_bytes_support: OpenFxBytesSupport,
-        opencl_device: Option<OpenFxOpenClDevice>,
+        request: OpenFxSessionRequest<'_>,
+        profile: OpenFxExecutionProfile,
         owner_deadline: Option<Instant>,
         owner_checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
     ) -> Result<PendingOpenFxSession, OpenFxHostError> {
         let host_deadline = Instant::now() + DEADLINE;
         let deadline = owner_deadline.map_or(host_deadline, |owner| owner.min(host_deadline));
         check_owner(owner_checkpoint, deadline)?;
-        native_thread_resident_bytes(callback_workers)?;
-        input_layout.validate(context)?;
-        validate_session_mode(render_mode, viewer_overlay)?;
-        validate_backend(backend, context, render_mode)?;
-        validate_opencl_device(backend, opencl_device)?;
-        if input_format.precision() != mondrian_effects::EffectWorkingPrecision::Float32 {
-            return Err(invalid("native input format is not Float32"));
-        }
-        if !helper.is_absolute() || !helper.is_file() {
-            return Err(invalid("helper must be an absolute regular file"));
-        }
-        let count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| invalid("frame dimensions overflow"))?;
-        let frame_bytes = validate_frame(width, height, count)?;
-        let bundle = selected_plugin_bundle(inspection, plugin)?;
-        if context == OpenFxContext::Generator
-            && (input_format.domain() != mondrian_effects::EffectColorDomain::SceneLinearRgb
-                || !mondrian_effects::EffectAlphaContract::SOURCE_FLOAT
-                    .admits_source_output(input_format.alpha()))
-        {
-            return Err(invalid(
-                "Generator output-staging association is not admitted",
-            ));
-        }
-        if matches!(context, OpenFxContext::Transition | OpenFxContext::General)
-            && (input_format.domain() != mondrian_effects::EffectColorDomain::SceneLinearRgb
-                || !mondrian_effects::EffectAlphaContract::NATIVE_FLOAT
-                    .admits_named_output(input_format.alpha()))
-        {
-            return Err(invalid(
-                "named output staging is outside the native scene-linear Float contract",
-            ));
-        }
+        let SessionAdmission { bundle, frame_bytes } = request.admit(&profile)?;
+        let OpenFxSessionRequest {
+            helper,
+            inspection,
+            plugin,
+            width,
+            height,
+            input_format,
+            project_geometry,
+            context,
+            input_layout,
+        } = request;
+        let OpenFxExecutionProfile {
+            render_mode,
+            transport,
+            backend,
+            viewer_overlay,
+            callback_workers,
+            parameter_bytes_support,
+            opencl_device,
+        } = profile;
         // Drop the worker before releasing its parent's viewport backing.
         let viewport;
         let worker = PendingResidentWorker::spawn(helper, deadline, owner_checkpoint)?;
@@ -4007,10 +4070,10 @@ impl OpenFxFilterSession {
                     probe.event(ProbeEvent::CurrentSourceBackingReused);
                 }
                 inputs.push(prepared);
-                return Ok((Some((inputs, packet)), deferred));
+                return Ok(Some(StagedCurrentInputs { inputs, packet, deferred }));
             }
             let Some(ranges) = frame.named_ranges else {
-                return Ok((None, None));
+                return Ok(None);
             };
             if !ranges.is_empty() && !services.resolves_input() {
                 return Err(source_input::delivery_error(
@@ -4036,13 +4099,13 @@ impl OpenFxFilterSession {
                 #[cfg(target_os = "macos")]
                 self.source_transfer.as_mut(),
             )
-            .map(|inputs| (Some((inputs, packet)), None))
+            .map(|inputs| Some(StagedCurrentInputs { inputs, packet, deferred: None }))
         })();
         #[cfg(test)]
         if let Some(start) = current_source_staging {
             probe.finish(OpenFxRenderPhase::SourceStaging, start);
         }
-        let (named_sources, deferred_current) = match named_sources {
+        let named_sources = match named_sources {
             Ok(inputs) => inputs,
             Err(error) => {
                 self.pending_inputs = Vec::new();
@@ -4072,7 +4135,6 @@ impl OpenFxFilterSession {
             named_sources,
             input_metadata_bytes,
             action,
-            deferred_current,
             parameter_bytes,
             parametric_curve_bytes,
         );
@@ -4111,13 +4173,9 @@ impl OpenFxFilterSession {
         budget: &mut question_budget::QuestionExecutionBudget,
         mut output_owner: Option<NativeOutputAllocation>,
         sources: Option<source_frames::Delivery>,
-        named_sources: Option<(
-            Vec<named_inputs::InitialDelivery>,
-            Vec<named_inputs::DeliveredInput>,
-        )>,
+        named_sources: Option<StagedCurrentInputs<'_>>,
         input_metadata_bytes: usize,
         action: FrameAction,
-        deferred_current: Option<source_frames::SourceFrame<'_>>,
         parameter_bytes: Option<parameter_bytes::Delivery>,
         parametric_curve_bytes: usize,
     ) -> Result<FrameOutcome, OpenFxHostError> {
@@ -4209,8 +4267,10 @@ impl OpenFxFilterSession {
                 )
             })
             .transpose()?;
-        let named_inputs = named_sources
-            .map(|(inputs, mut values)| {
+        let (named_inputs, deferred_current) =
+            if let Some(StagedCurrentInputs { inputs, packet: mut values, deferred }) =
+                named_sources
+            {
                 for input in inputs {
                     let images = input
                         .delivery
@@ -4243,9 +4303,10 @@ impl OpenFxFilterSession {
                         images,
                     });
                 }
-                Ok::<_, OpenFxHostError>(values.into_boxed_slice())
-            })
-            .transpose()?;
+                (Some(values.into_boxed_slice()), deferred)
+            } else {
+                (None, None)
+            };
         let borrowed_current = match (deferred_current, frame.input) {
             (Some(source), _) => Some(source),
             (None, Some(input)) if input.frame().is_some() => {
@@ -6960,54 +7021,36 @@ fn render_worker_request(
         )
     } else {
         let phase = probe.start();
-        let created = if let Some(inputs) = native_inputs {
-            NativeSession::create_named(
-                prepare.owner,
-                prepare.context,
-                binary,
-                bundle,
-                identifier,
-                (prepare.plugin.version_major, prepare.plugin.version_minor),
-                nominal_bytes,
-                &info,
-                inputs,
-                &native,
-                &shared.native_control(),
-                prepare.render_mode,
-                prepare.backend,
-                prepare.viewer_overlay,
-                prepare.callback_workers,
-                if prepare.parameter_bytes_support != OpenFxBytesSupport::Disabled {
-                    parameter_bytes::NATIVE_PEAK_BYTES
-                } else {
-                    0
-                },
-                prepare.opencl_device,
-            )
-        } else {
-            NativeSession::create_in_context(
-                prepare.owner,
-                prepare.context,
-                binary,
-                bundle,
-                identifier,
-                (prepare.plugin.version_major, prepare.plugin.version_minor),
-                input,
-                &info,
-                &native,
-                prepare.render_mode,
-                prepare.backend,
-                prepare.viewer_overlay,
-                prepare.callback_workers,
-                if prepare.parameter_bytes_support != OpenFxBytesSupport::Disabled {
-                    parameter_bytes::NATIVE_PEAK_BYTES
-                } else {
-                    0
-                },
-                prepare.opencl_device,
-                Some(&shared.native_control()),
-            )
+        let definition = NativeSessionDefinition {
+            owner: prepare.owner,
+            context: prepare.context,
+            binary,
+            bundle,
+            identifier,
+            version: (prepare.plugin.version_major, prepare.plugin.version_minor),
+            render_mode: prepare.render_mode,
+            backend: prepare.backend,
+            viewer_overlay: prepare.viewer_overlay,
+            callback_workers: prepare.callback_workers,
+            parameter_bytes_budget: if prepare.parameter_bytes_support
+                != OpenFxBytesSupport::Disabled
+            {
+                parameter_bytes::NATIVE_PEAK_BYTES
+            } else {
+                0
+            },
+            opencl_device: prepare.opencl_device,
         };
+        let control = shared.native_control();
+        let sources = match native_inputs {
+            Some(inputs) => NativeInitialInputs::Named {
+                output_bytes: nominal_bytes,
+                inputs,
+                control: &control,
+            },
+            None => NativeInitialInputs::Linear { input, control: Some(&control) },
+        };
+        let created = NativeSession::open(definition, sources, &info, &native);
         probe.finish(OpenFxChildRenderPhase::NativeCreate, phase);
         match created {
             Ok(mut instance) => {

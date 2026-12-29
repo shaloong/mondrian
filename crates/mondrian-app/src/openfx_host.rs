@@ -62,8 +62,8 @@ pub use resident::{
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use resident::{OpenClOutputOffer, OpenClRendererOutput};
 pub(crate) use resident::{
-    OpenFxFrameTransport, OpenFxImageDelivery, OpenFxOverlayRaster, OpenFxStartup,
-    TransitionInputRanges as OpenFxTransitionInputRanges,
+    OpenFxExecutionProfile, OpenFxFrameTransport, OpenFxImageDelivery, OpenFxOverlayRaster,
+    OpenFxSessionRequest, OpenFxStartup, TransitionInputRanges as OpenFxTransitionInputRanges,
 };
 pub use resident::{
     OpenFxImageLayout, OpenFxInputLayout, OpenFxInputPort, OpenFxInputRange, OpenFxOutputDomain,
@@ -1336,6 +1336,7 @@ struct NativeNotice {
 }
 // These callbacks lend only bounded POD. No borrowed scheduler closure or
 // SDK/session handle runs on the control thread or a plugin callback thread.
+#[cfg_attr(test, derive(Default))]
 #[repr(C)]
 struct NativeInvocationControl {
     context: *const c_void,
@@ -1764,137 +1765,117 @@ struct NativeSession {
     feedback: Option<mondrian_effects::EffectProcessorFeedbackSnapshot>,
 }
 
-impl NativeSession {
-    #[allow(clippy::too_many_arguments)]
-    fn create_named(
-        owner: mondrian_core::EffectProcessorOwnerId,
-        context: OpenFxContext,
-        binary: &CString,
-        bundle: &CString,
-        identifier: &CString,
-        version: (u32, u32),
-        output_bytes: usize,
-        info: &NativeFrameInfo,
-        inputs: &[NativeNamedInput],
-        parameters: &[NativeParameter],
-        control: &NativeInvocationControl,
-        render_mode: OpenFxRenderMode,
-        backend: OpenFxRenderBackend,
-        viewer_overlay: OpenFxOverlayMode,
-        callback_workers: u32,
-        parameter_bytes_budget: usize,
-        opencl_device: Option<OpenFxOpenClDevice>,
-    ) -> Result<Self, NativeCreationError> {
-        if owner.0.is_nil()
-            || !matches!(
-                context,
-                OpenFxContext::Filter
-                    | OpenFxContext::Retimer
-                    | OpenFxContext::Transition
-                    | OpenFxContext::General
-            )
-        {
-            return Err(2.into());
-        }
-        // SAFETY: identical bounded POD/all-zero report policy to legacy
-        // creation. Allocate off the stack, before any native owner is created.
-        let report = unsafe { Box::<NativeRenderReport>::new_zeroed().assume_init() };
-        let mut pointer = std::ptr::null_mut();
-        let mut retired = std::ptr::null_mut();
-        let render_mode = render_mode.native(
-            viewer_overlay,
-            backend,
-            callback_workers,
-            parameter_bytes_budget,
-            opencl_device,
-        );
-        // SAFETY: all C strings, metadata/spans/providers and their contexts
-        // remain live and stationary through this call and joined callbacks.
-        // Native creation copies metadata and mode and retains no image/provider pointer.
-        let status = unsafe {
-            mondrian_openfx_session_create_named(
-                binary.as_ptr(),
-                bundle.as_ptr(),
-                identifier.as_ptr(),
-                version.0,
-                version.1,
-                context.native(),
-                owner.0.as_bytes().as_ptr(),
-                output_bytes,
-                info,
-                inputs.as_ptr(),
-                inputs.len(),
-                parameters.as_ptr(),
-                parameters.len() as c_int,
-                control,
-                render_mode.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-                &mut pointer,
-                &mut retired,
-            )
-        };
-        Self::from_creation(
-            status,
-            pointer,
-            retired,
-            backend,
-            report,
-            parameter_bytes_budget,
-        )
-    }
+/// Stable for one instance. No per-frame source/provider can be retained here.
+struct NativeSessionDefinition<'a> {
+    owner: mondrian_core::EffectProcessorOwnerId,
+    context: OpenFxContext,
+    binary: &'a CString,
+    bundle: &'a CString,
+    identifier: &'a CString,
+    version: (u32, u32),
+    render_mode: OpenFxRenderMode,
+    backend: OpenFxRenderBackend,
+    viewer_overlay: OpenFxOverlayMode,
+    callback_workers: u32,
+    parameter_bytes_budget: usize,
+    opencl_device: Option<OpenFxOpenClDevice>,
+}
+
+impl<'a> NativeSessionDefinition<'a> {
     #[cfg(test)]
-    fn create(
+    fn filter_fixture(
         owner: mondrian_core::EffectProcessorOwnerId,
-        binary: &CString,
-        bundle: &CString,
-        identifier: &CString,
-        input: &[u8],
-        info: &NativeFrameInfo,
-        parameters: &[NativeParameter],
-    ) -> Result<Self, c_int> {
-        Self::create_in_context(
+        binary: &'a CString,
+        bundle: &'a CString,
+        identifier: &'a CString,
+    ) -> Self {
+        Self {
             owner,
-            OpenFxContext::Filter,
+            context: OpenFxContext::Filter,
             binary,
             bundle,
             identifier,
-            (1, 0), // This test helper serves the pinned v1.0 BasicGain/geometry fixtures.
-            input,
-            info,
-            parameters,
-            OpenFxRenderMode::Independent,
-            OpenFxRenderBackend::Cpu,
-            OpenFxOverlayMode::Disabled,
-            1,
-            0,
-            None,
-            None,
-        )
-        .map_err(|error| error.status)
+            version: (1, 0), // Pinned BasicGain and geometry fixtures.
+            render_mode: OpenFxRenderMode::Independent,
+            backend: OpenFxRenderBackend::Cpu,
+            viewer_overlay: OpenFxOverlayMode::Disabled,
+            callback_workers: 1,
+            parameter_bytes_budget: 0,
+            opencl_device: None,
+        }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn create_in_context(
-        owner: mondrian_core::EffectProcessorOwnerId,
-        context: OpenFxContext,
-        binary: &CString,
-        bundle: &CString,
-        identifier: &CString,
-        version: (u32, u32),
-        input: &[u8],
+/// Named ports always have a provider control. Only the linear ABI accepts
+/// an empty Generator input in place of a source frame.
+enum NativeInitialInputs<'a> {
+    Linear {
+        input: &'a [u8],
+        control: Option<&'a NativeInvocationControl>,
+    },
+    Named {
+        output_bytes: usize,
+        inputs: &'a [NativeNamedInput],
+        control: &'a NativeInvocationControl,
+    },
+}
+
+impl NativeInitialInputs<'_> {
+    fn admits(&self, context: OpenFxContext) -> bool {
+        match context {
+            OpenFxContext::Filter | OpenFxContext::Retimer => true,
+            OpenFxContext::Generator => {
+                matches!(self, Self::Linear { input, .. } if input.is_empty())
+            }
+            OpenFxContext::Transition | OpenFxContext::General => {
+                matches!(self, Self::Named { .. })
+            }
+        }
+    }
+}
+
+#[test]
+fn initial_inputs_select_the_native_abi_before_plugin_loading() {
+    let control = NativeInvocationControl::default();
+    let named = NativeInitialInputs::Named { inputs: &[], output_bytes: 16, control: &control };
+    let source = NativeInitialInputs::Linear { input: &[0; 16], control: Some(&control) };
+    let empty = NativeInitialInputs::Linear { input: &[], control: None };
+    for context in [OpenFxContext::Filter, OpenFxContext::Retimer] {
+        assert!(named.admits(context));
+        assert!(source.admits(context));
+    }
+    for context in [OpenFxContext::Transition, OpenFxContext::General] {
+        assert!(named.admits(context));
+        assert!(!source.admits(context));
+        assert!(!empty.admits(context));
+    }
+    assert!(empty.admits(OpenFxContext::Generator));
+    assert!(!source.admits(OpenFxContext::Generator));
+    assert!(!named.admits(OpenFxContext::Generator));
+}
+
+impl NativeSession {
+    fn open(
+        definition: NativeSessionDefinition<'_>,
+        sources: NativeInitialInputs<'_>,
         info: &NativeFrameInfo,
         parameters: &[NativeParameter],
-        render_mode: OpenFxRenderMode,
-        backend: OpenFxRenderBackend,
-        viewer_overlay: OpenFxOverlayMode,
-        callback_workers: u32,
-        parameter_bytes_budget: usize,
-        opencl_device: Option<OpenFxOpenClDevice>,
-        control: Option<&NativeInvocationControl>,
     ) -> Result<Self, NativeCreationError> {
-        if owner.0.is_nil()
-            || matches!(context, OpenFxContext::Transition | OpenFxContext::General)
-            || (context == OpenFxContext::Generator && !input.is_empty())
-        {
+        let NativeSessionDefinition {
+            owner,
+            context,
+            binary,
+            bundle,
+            identifier,
+            version,
+            render_mode,
+            backend,
+            viewer_overlay,
+            callback_workers,
+            parameter_bytes_budget,
+            opencl_device,
+        } = definition;
+        if owner.0.is_nil() || !sources.admits(context) {
             return Err(2.into());
         }
         // SAFETY: every field is an integer, float or fixed integer array;
@@ -1910,35 +1891,61 @@ impl NativeSession {
             parameter_bytes_budget,
             opencl_device,
         );
-        // SAFETY: C strings, frame bytes and parameter names stay live throughout
-        // this call. The native host copies frame data, parameters and mode.
+        // SAFETY: all C strings, metadata/spans/providers and their contexts
+        // remain live and stationary through this call and joined callbacks.
+        // Native creation copies metadata and mode and retains no image/provider pointer.
         let status = unsafe {
-            mondrian_openfx_session_create(
-                binary.as_ptr(),
-                bundle.as_ptr(),
-                identifier.as_ptr(),
-                version.0,
-                version.1,
-                context.native(),
-                owner.0.as_bytes().as_ptr(),
-                if context == OpenFxContext::Generator {
-                    std::ptr::null()
-                } else {
-                    input.as_ptr().cast()
-                },
-                if context.has_source() {
-                    input.len()
-                } else {
-                    (info.width as usize).saturating_mul(info.height as usize).saturating_mul(16)
-                },
-                info,
-                parameters.as_ptr(),
-                parameters.len() as c_int,
-                render_mode.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-                &mut pointer,
-                control.map_or(std::ptr::null(), std::ptr::from_ref),
-                &mut retired,
-            )
+            match sources {
+                NativeInitialInputs::Named { output_bytes, inputs, control } => {
+                    mondrian_openfx_session_create_named(
+                        binary.as_ptr(),
+                        bundle.as_ptr(),
+                        identifier.as_ptr(),
+                        version.0,
+                        version.1,
+                        context.native(),
+                        owner.0.as_bytes().as_ptr(),
+                        output_bytes,
+                        info,
+                        inputs.as_ptr(),
+                        inputs.len(),
+                        parameters.as_ptr(),
+                        parameters.len() as c_int,
+                        control,
+                        render_mode.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                        &mut pointer,
+                        &mut retired,
+                    )
+                }
+                NativeInitialInputs::Linear { input, control } => mondrian_openfx_session_create(
+                    binary.as_ptr(),
+                    bundle.as_ptr(),
+                    identifier.as_ptr(),
+                    version.0,
+                    version.1,
+                    context.native(),
+                    owner.0.as_bytes().as_ptr(),
+                    if context == OpenFxContext::Generator {
+                        std::ptr::null()
+                    } else {
+                        input.as_ptr().cast()
+                    },
+                    if context.has_source() {
+                        input.len()
+                    } else {
+                        (info.width as usize)
+                            .saturating_mul(info.height as usize)
+                            .saturating_mul(16)
+                    },
+                    info,
+                    parameters.as_ptr(),
+                    parameters.len() as c_int,
+                    render_mode.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                    &mut pointer,
+                    control.map_or(std::ptr::null(), std::ptr::from_ref),
+                    &mut retired,
+                ),
+            }
         };
         Self::from_creation(
             status,
@@ -1948,6 +1955,25 @@ impl NativeSession {
             report,
             parameter_bytes_budget,
         )
+    }
+
+    #[cfg(test)]
+    fn create(
+        owner: mondrian_core::EffectProcessorOwnerId,
+        binary: &CString,
+        bundle: &CString,
+        identifier: &CString,
+        input: &[u8],
+        info: &NativeFrameInfo,
+        parameters: &[NativeParameter],
+    ) -> Result<Self, c_int> {
+        Self::open(
+            NativeSessionDefinition::filter_fixture(owner, binary, bundle, identifier),
+            NativeInitialInputs::Linear { input, control: None },
+            info,
+            parameters,
+        )
+        .map_err(|error| error.status)
     }
 
     fn from_creation(
@@ -5916,23 +5942,16 @@ pub(crate) mod shared_frame_tests {
                 render_access: None,
             };
             let control = (selected == "render_purge_recover").then_some(&control);
-            let mut session = NativeSession::create_in_context(
-                mondrian_core::EffectProcessorOwnerId::new(),
-                OpenFxContext::Filter,
-                &binary,
-                &bundle,
-                &identifier,
-                (1, 0),
-                &input,
+            let mut session = NativeSession::open(
+                NativeSessionDefinition::filter_fixture(
+                    mondrian_core::EffectProcessorOwnerId::new(),
+                    &binary,
+                    &bundle,
+                    &identifier,
+                ),
+                NativeInitialInputs::Linear { input: &input, control },
                 &info,
                 &parameters,
-                OpenFxRenderMode::Independent,
-                OpenFxRenderBackend::Cpu,
-                OpenFxOverlayMode::Disabled,
-                1,
-                0,
-                None,
-                control,
             )
             .expect("native memory recovery owner");
             let creation_peak = peak.load(Ordering::Relaxed);

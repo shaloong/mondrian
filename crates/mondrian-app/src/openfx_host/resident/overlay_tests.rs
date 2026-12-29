@@ -116,19 +116,24 @@ fn qualify_viewer_overlay(retries_memory: bool) {
     assert!(validate_session_mode(ordered, OpenFxOverlayMode::DrawV2).is_err());
 
     let mut session = OpenFxFilterSession::prepare_selected_for_render(
-        &helper,
-        &inspection,
-        plugin,
-        size,
-        size,
-        format,
-        EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE).unwrap(),
-        context,
-        OpenFxInputLayout::for_context(context).unwrap(),
-        OpenFxRenderMode::Independent,
-        OpenFxFrameTransport::CompleteImage,
-        OpenFxRenderBackend::Cpu,
-        crate::openfx_host::OpenFxOverlayMode::DrawV2,
+        crate::openfx_host::OpenFxSessionRequest {
+            helper: &helper,
+            inspection: &inspection,
+            plugin,
+            width: size,
+            height: size,
+            input_format: format,
+            project_geometry: EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE)
+                .unwrap(),
+            context,
+            input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+        },
+        crate::openfx_host::OpenFxExecutionProfile::standard(
+            OpenFxRenderMode::Independent,
+            OpenFxFrameTransport::CompleteImage,
+            OpenFxRenderBackend::Cpu,
+            crate::openfx_host::OpenFxOverlayMode::DrawV2,
+        ),
         None,
         &mut || Ok(()),
     )
@@ -582,19 +587,24 @@ fn qualify_viewer_overlay(retries_memory: bool) {
     // This process sees the same OFX 1.5 suites as the Viewer and can render
     // the same pixels. Without a Viewer owner it cannot dispatch Interact.
     let mut passive = OpenFxFilterSession::prepare_selected_for_render(
-        &helper,
-        &inspection,
-        plugin,
-        size,
-        size,
-        format,
-        EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE).unwrap(),
-        context,
-        OpenFxInputLayout::for_context(context).unwrap(),
-        OpenFxRenderMode::Independent,
-        OpenFxFrameTransport::CompleteImage,
-        OpenFxRenderBackend::Cpu,
-        OpenFxOverlayMode::AdvertiseV2,
+        crate::openfx_host::OpenFxSessionRequest {
+            helper: &helper,
+            inspection: &inspection,
+            plugin,
+            width: size,
+            height: size,
+            input_format: format,
+            project_geometry: EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE)
+                .unwrap(),
+            context,
+            input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+        },
+        crate::openfx_host::OpenFxExecutionProfile::standard(
+            OpenFxRenderMode::Independent,
+            OpenFxFrameTransport::CompleteImage,
+            OpenFxRenderBackend::Cpu,
+            OpenFxOverlayMode::AdvertiseV2,
+        ),
         None,
         &mut || Ok(()),
     )
@@ -1172,23 +1182,28 @@ fn native_parametric_background_uses_the_exact_published_effect_frame() {
     let context = OpenFxContext::Generator;
     let size = 16;
     let mut session = OpenFxFilterSession::prepare_selected_for_render(
-        &helper,
-        &inspection,
-        plugin,
-        size,
-        size,
-        EffectValueFormat::new(
-            EffectWorkingPrecision::Float32,
-            EffectColorDomain::SceneLinearRgb,
-            ColorFrameAlpha::StraightFloat,
+        crate::openfx_host::OpenFxSessionRequest {
+            helper: &helper,
+            inspection: &inspection,
+            plugin,
+            width: size,
+            height: size,
+            input_format: EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightFloat,
+            ),
+            project_geometry: EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE)
+                .unwrap(),
+            context,
+            input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+        },
+        crate::openfx_host::OpenFxExecutionProfile::standard(
+            OpenFxRenderMode::Independent,
+            OpenFxFrameTransport::CompleteImage,
+            OpenFxRenderBackend::Cpu,
+            OpenFxOverlayMode::DrawV2,
         ),
-        EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE).unwrap(),
-        context,
-        OpenFxInputLayout::for_context(context).unwrap(),
-        OpenFxRenderMode::Independent,
-        OpenFxFrameTransport::CompleteImage,
-        OpenFxRenderBackend::Cpu,
-        OpenFxOverlayMode::DrawV2,
         None,
         &mut || Ok(()),
     )
@@ -1346,19 +1361,24 @@ fn viewer_private_sync_is_committed_or_retires_the_original_instance() {
     };
     let prepare = || {
         OpenFxFilterSession::prepare_selected_for_render(
-            &helper,
-            &inspection,
-            plugin,
-            size,
-            size,
-            format,
-            EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE).unwrap(),
-            context,
-            OpenFxInputLayout::for_context(context).unwrap(),
-            OpenFxRenderMode::Independent,
-            OpenFxFrameTransport::CompleteImage,
-            OpenFxRenderBackend::Cpu,
-            OpenFxOverlayMode::DrawV2,
+            crate::openfx_host::OpenFxSessionRequest {
+                helper: &helper,
+                inspection: &inspection,
+                plugin,
+                width: size,
+                height: size,
+                input_format: format,
+                project_geometry: EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE)
+                    .unwrap(),
+                context,
+                input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                OpenFxRenderMode::Independent,
+                OpenFxFrameTransport::CompleteImage,
+                OpenFxRenderBackend::Cpu,
+                OpenFxOverlayMode::DrawV2,
+            ),
             None,
             &mut || Ok(()),
         )
@@ -1530,19 +1550,24 @@ fn explicit_private_sync_uses_the_published_owner_without_overlay() {
     let prepare = || {
         let context = OpenFxContext::Generator;
         OpenFxFilterSession::prepare_selected_for_render(
-            &helper,
-            &inspection,
-            plugin,
-            size,
-            size,
-            format,
-            EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE).unwrap(),
-            context,
-            OpenFxInputLayout::for_context(context).unwrap(),
-            OpenFxRenderMode::Independent,
-            OpenFxFrameTransport::CompleteImage,
-            OpenFxRenderBackend::Cpu,
-            OpenFxOverlayMode::Disabled,
+            crate::openfx_host::OpenFxSessionRequest {
+                helper: &helper,
+                inspection: &inspection,
+                plugin,
+                width: size,
+                height: size,
+                input_format: format,
+                project_geometry: EffectProjectGeometry::new(size, size, SampleAspectRatio::SQUARE)
+                    .unwrap(),
+                context,
+                input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                OpenFxRenderMode::Independent,
+                OpenFxFrameTransport::CompleteImage,
+                OpenFxRenderBackend::Cpu,
+                OpenFxOverlayMode::Disabled,
+            ),
             None,
             &mut || Ok(()),
         )
