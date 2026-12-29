@@ -1716,6 +1716,7 @@ impl GpuFrameCompositor {
                         pass,
                         EffectGpuSpatialPass::MotionTile { .. }
                             | EffectGpuSpatialPass::Kaleidoscope { .. }
+                            | EffectGpuSpatialPass::Scatter { .. }
                     ) {
                         self.spatial
                             .record(
@@ -5989,6 +5990,7 @@ mod tests {
     mod mosaic;
     mod motion_tile;
     mod point_color;
+    mod scatter;
     mod spatial_parity;
     mod surface_map;
 

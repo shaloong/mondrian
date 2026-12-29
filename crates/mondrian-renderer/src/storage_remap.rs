@@ -8,6 +8,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 /// Liquify validates its variable-size sparse data when building the packet.
 enum Payload {
     Sparse,
+    Fixed(u64),
     ColumnsAndRows,
     AffineRows,
 }
@@ -16,6 +17,7 @@ impl Payload {
     fn bytes(&self, width: u32, height: u32) -> Option<u64> {
         match self {
             Self::Sparse => None,
+            Self::Fixed(size) => Some(*size),
             Self::ColumnsAndRows => Some(motion_tile_bytes(width, height)),
             Self::AffineRows => Some(mondrian_effects::KaleidoscopeGrade::gpu_upload_bytes(
                 height,
@@ -47,6 +49,17 @@ impl StorageRemap {
             payload: Payload::Sparse,
             format_error: "liquify_texture_format",
             budget_error: "liquify_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn scatter() -> Self {
+        Self {
+            label: "mondrian.scatter",
+            shader: include_str!("scatter.wgsl"),
+            payload: Payload::Fixed(mondrian_effects::ScatterGrade::GPU_BYTES),
+            format_error: "scatter_texture_format",
+            budget_error: "scatter_device_budget",
             pipeline: OnceLock::new(),
         }
     }

@@ -292,12 +292,15 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     if !crate::storage_remap::StorageRemap::fits(bytes, &wgpu::Limits::default()) {
                         return Err(GpuSpatialChainBlocker::UnsupportedPass {
                             pass: pass.name(),
-                            detail: "Index map exceeds device storage limits".into(),
+                            detail: "Spatial payload exceeds device storage limits".into(),
                         });
                     }
                     Ok(Some(bytes))
                 };
                 let direct_controls = match pass {
+                    EffectGpuSpatialPass::Scatter { .. } => {
+                        storage_payload(mondrian_effects::ScatterGrade::GPU_BYTES)?
+                    }
                     EffectGpuSpatialPass::MotionTile { .. } => storage_payload(
                         crate::storage_remap::motion_tile_bytes(output.width(), output.height()),
                     )?,

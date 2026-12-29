@@ -386,6 +386,11 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Scatter { grade } = pass {
+        // A centre read, then a pair of direction lookups and one
+        // independently addressed source sample per copy.
+        return 1.0 + 2.0 * f64::from(grade.copies());
+    }
     if let EffectGpuSpatialPass::UnsharpMask { gain, radius, .. } = pass {
         if *gain == 0.0 {
             return GPU_DEFAULT_NS_PER_PX;
@@ -554,6 +559,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Scatter { grade } = pass {
+        return 2.0 + 6.0 * f64::from(grade.copies());
+    }
     if let EffectGpuSpatialPass::OcioColorSpaceTransform { route } = pass {
         return 30.0 * route.pass_count() as f64;
     }
