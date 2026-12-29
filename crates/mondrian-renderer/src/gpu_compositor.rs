@@ -5052,6 +5052,18 @@ fn effect_uniforms_for_ops(
                     extra3: [0.0; 4],
                 }
             }
+            EffectGpuPointOp::GamutMapping { grade } => {
+                let [params, color, extra0, extra1, extra2] = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [65, 0, 0, 0],
+                    params,
+                    color,
+                    extra0,
+                    extra1,
+                    extra2,
+                    extra3: [0.0; 4],
+                }
+            }
             EffectGpuPointOp::ColorSpaceTransform { grade } => {
                 let (params, color, extra0, extra1, extra2, extra3) = grade.gpu_controls();
                 GpuEffectUniform {
@@ -5892,6 +5904,8 @@ fn clear_working_texture(
 
 #[cfg(test)]
 mod tests {
+    mod point_color;
+
     use super::*;
     use mondrian_core::{
         NormalizedCurve, NormalizedCurvePoint, WorkingColorSpace, WorkingRgbaF32Frame,
@@ -7222,8 +7236,14 @@ mod tests {
 
     #[test]
     fn gpu_compositor_and_matte_mix_shaders_parse_as_wgsl() {
-        naga::front::wgsl::parse_str(GPU_COMPOSITOR_SHADER)
+        let fused = naga::front::wgsl::parse_str(GPU_COMPOSITOR_SHADER)
             .expect("GPU compositor WGSL should parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&fused)
+        .expect("fused compositor validates with point kernels");
         let plain = naga::front::wgsl::parse_str(GPU_PLAIN_SHADER).expect("plain compositor WGSL");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),

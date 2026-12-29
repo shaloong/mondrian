@@ -1,0 +1,160 @@
+//! Full graph and compositor parity for working-space color grades.
+use super::*;
+use mondrian_effects::{
+    apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
+    lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectFloatFrameView, EffectFrameExtent,
+    EffectGraphBuilderState, EffectRenderOp, EffectValueFormat, EffectWorkingPrecision,
+    GamutMappingDynamicRange, GamutMappingGamma, GamutMappingGrade, GamutMappingMethod,
+    GamutMappingParameters, GamutMappingToneMapping,
+};
+
+const SPACES: [WorkingColorSpace; 4] = [
+    WorkingColorSpace::LinearRec709,
+    WorkingColorSpace::LinearRec2020,
+    WorkingColorSpace::LinearP3D65,
+    WorkingColorSpace::AcesCg,
+];
+
+fn compare_grade(
+    context: &PointParityContext,
+    space: WorkingColorSpace,
+    op: EffectRenderOp,
+) -> f32 {
+    let mut data = color_space_transform_test_pixels(12, 8);
+    data.extend([
+        [0.0; 4],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.18, 0.18, 0.18, 0.5],
+        [0.002, 0.001, 0.0, 0.75],
+        [-0.2, -0.3, -0.1, 1.0],
+        [1.6, 0.7, -0.1, 0.25],
+        [0.0, 0.95, 0.1, 0.5],
+        [0.6, 0.0, 1.2, 1.0],
+        [0.01, 0.7, 0.9, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [2.5, 1.5, 0.5, 0.8],
+        [0.7, 0.2, 0.04, 1.0],
+    ]);
+    let (width, height) = (12, 9);
+    let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+    let alpha = mondrian_core::ColorFrameAlpha::StraightCoverage;
+    let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+        sampling,
+        alpha,
+        width,
+        height,
+        color_space: space,
+        data,
+    });
+    let mut builder = EffectGraphBuilderState::new();
+    builder.append_unary(op.clone());
+    let graph = compile_reference_render_graph(builder.finish()).expect("valid point graph");
+    let plan = lower_effect_graph_to_gpu_plan(&graph).expect("GPU point plan");
+    assert_eq!(plan.operations().len(), 1);
+    let input = &frame.rgba_f32().data;
+    let expected = apply_compiled_effect_graph_rgba_f32(
+        EffectFloatFrameView::new(
+            EffectFrameExtent::new(width, height),
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                alpha,
+            ),
+            sampling,
+            input,
+        ),
+        &graph,
+        0,
+    )
+    .expect("CPU float reference");
+    let layer = GpuCompositeLayer {
+        source: GpuCompositeLayerSource::CpuFrame(&frame),
+        opacity: 1.0,
+        blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        effect_plan: Some(&plan),
+        frame_seed: 0,
+    };
+    let (actual, diagnostics) =
+        readback_test_composite_with_diagnostics(context, &[layer], width, height, space);
+    assert_eq!(diagnostics.execution.fused_point_operations, 1);
+    assert_eq!(expected.pixels().len(), input.len());
+    assert_eq!(actual.len(), input.len());
+    let mut peak = 0.0_f32;
+    let mut change = 0.0_f32;
+    for (i, (cpu, gpu)) in expected.pixels().iter().zip(&actual).enumerate() {
+        for c in 0..4 {
+            let error = (gpu[c] - cpu[c]).abs();
+            let tolerance = if c == 3 { 1e-6 } else { 1e-4 };
+            assert!(
+                error <= tolerance,
+                "{op:?} in {space:?} pixel {i} channel {c}: {:?} -> CPU {cpu:?}, GPU {gpu:?}",
+                input[i]
+            );
+            peak = peak.max(error);
+            change = change.max((cpu[c] - input[i][c]).abs());
+        }
+    }
+    assert!(change > 1e-3, "inert fixture for {op:?}");
+    peak
+}
+
+#[tokio::test]
+async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
+    let gpu = crate::GpuContext::new().await.expect("GPU required for fused point parity");
+    let context = PointParityContext::new(gpu);
+    let space = WorkingColorSpace::LinearRec709;
+    let grade =
+        GamutMappingGrade::new(GamutMappingParameters::default(), space).expect("default grade");
+    let mut peak = compare_grade(&context, space, EffectRenderOp::GamutMapping { grade });
+    // Cycle independently of the four working spaces. Exercise cancellation
+    // and a masked single flag as well as both active directions.
+    let ootf = [
+        (1.0, 1.0, 0.0),
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (0.0, 1.0, 0.0),
+        (1.0, 0.0, 0.0),
+    ];
+    for tone in GamutMappingToneMapping::ALL {
+        for gamut in GamutMappingMethod::ALL {
+            let i = usize::from(tone.as_u8()) * GamutMappingMethod::ALL.len()
+                + usize::from(gamut.as_u8());
+            let (advanced, apply_forward_ootf, apply_inverse_ootf) = ootf[i % ootf.len()];
+            let space = SPACES[i % SPACES.len()];
+            let expand =
+                tone == GamutMappingToneMapping::Simple && gamut != GamutMappingMethod::None;
+            let params = GamutMappingParameters {
+                gamma: GamutMappingGamma::ALL[i % GamutMappingGamma::ALL.len()],
+                tone_mapping_method: tone,
+                gamut_mapping_method: gamut,
+                dynamic_range: if expand {
+                    GamutMappingDynamicRange::Expand
+                } else {
+                    GamutMappingDynamicRange::Compress
+                },
+                max_input_luminance: if expand && gamut == GamutMappingMethod::Clip {
+                    100.0
+                } else {
+                    800.0
+                },
+                max_output_luminance: 200.0,
+                average_input_luminance: 6.0,
+                saturation_knee: 0.3,
+                saturation_max: 0.65,
+                saturation_rolloff_start: 80.0,
+                saturation_rolloff_limit: [165.0, 80.0, 65.0][usize::from(gamut.as_u8())],
+                advanced,
+                apply_forward_ootf,
+                apply_inverse_ootf,
+            };
+            let grade = GamutMappingGrade::new(params, space).expect("valid grade");
+            peak = peak.max(compare_grade(
+                &context,
+                space,
+                EffectRenderOp::GamutMapping { grade },
+            ));
+        }
+    }
+    eprintln!("Gamut mapping peak absolute RGBA error: {peak:e}");
+}

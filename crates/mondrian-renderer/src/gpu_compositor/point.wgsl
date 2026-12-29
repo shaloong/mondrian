@@ -2218,6 +2218,121 @@ fn color_space_transform_encode(value: f32, tag: u32) -> f32 {
     return value;
 }
 
+// GamutMappingGrade::gpu_controls supplies the resolved transfer, luma
+// weights, shoulder, saturation limits and OOTF direction for this frame.
+fn gamut_mapping_valid_luma(y: f32) -> bool {
+    return y > 0.0 && bitcast<u32>(y) < 0x7f800000u;
+}
+
+fn gamut_mapping_tone(rgb: vec3<f32>, effect: EffectUniform) -> vec3<f32> {
+    let method = u32(effect.params.y);
+    if (method == 0u) {
+        return rgb;
+    }
+    let peaks = effect.extra0;
+    if (method == 1u) {
+        return clamp((rgb * peaks.x) / peaks.y, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let y = dot(rgb, effect.color.xyz);
+    if (!gamut_mapping_valid_luma(y)) {
+        return rgb;
+    }
+    let ratio = peaks.z;
+    let knee = peaks.w;
+    let x = y * ratio;
+    var mapped_y = min(x, 1.0);
+    if (method == 2u && effect.params.w == 1.0) {
+        if (ratio < 1.0) {
+            mapped_y = clamp(x / ratio, 0.0, 1.0);
+        }
+    } else if (ratio > effect.extra2.y && x > knee) {
+        mapped_y = knee + (1.0 - knee) * smoothstep(knee, ratio, x);
+    }
+    var fade = 0.0;
+    if (method == 4u) {
+        let span = max(ratio - 1.0, effect.extra2.y);
+        fade = smoothstep(0.0, span, x - 1.0);
+        if (ratio > 1.0) {
+            let shadow = 1.0 - smoothstep(0.0, effect.extra2.x, x);
+            fade = max(fade, shadow * (ratio - 1.0) / ratio);
+        }
+    } else if (method == 5u) {
+        let nits = mapped_y * peaks.y;
+        let start = effect.extra1.x;
+        let limit = effect.extra1.y;
+        if (limit > start) {
+            fade = smoothstep(start, limit, nits);
+        } else {
+            fade = step(start, nits);
+        }
+    }
+    let gray = vec3<f32>(mapped_y);
+    if (fade >= 1.0) {
+        return gray;
+    }
+    let mapped = rgb * (mapped_y / y);
+    if (fade > 0.0) {
+        return gray + (mapped - gray) * (1.0 - fade);
+    }
+    return mapped;
+}
+
+fn gamut_mapping_limit(rgb: vec3<f32>, effect: EffectUniform) -> vec3<f32> {
+    if (effect.params.z == 0.0) {
+        return rgb;
+    }
+    let bounded = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let knee = effect.extra1.z;
+    let limit = effect.extra1.w;
+    if (effect.params.z == 2.0 || knee >= 1.0 || limit >= 1.0) {
+        return bounded;
+    }
+    let hi = max(max(bounded.r, bounded.g), bounded.b);
+    let lo = min(min(bounded.r, bounded.g), bounded.b);
+    if (hi == lo) {
+        return bounded;
+    }
+    let saturation = (hi - lo) / hi;
+    if (saturation <= knee) {
+        return bounded;
+    }
+    let remapped = knee + (saturation - knee) * (limit - knee) / (1.0 - knee);
+    let chroma = hi * clamp(remapped, 0.0, 1.0);
+    return vec3<f32>(hi - chroma) + (bounded - vec3<f32>(lo)) * (chroma / (hi - lo));
+}
+
+fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
+    let exponent = vec3<u32>(0x7f800000u);
+    if (!(pixel.a > 0.0) || any((bitcast<vec3<u32>>(pixel.rgb) & exponent) == exponent)) {
+        return pixel;
+    }
+    let gamma = u32(effect.params.x);
+    let decoded = vec3<f32>(
+        color_space_transform_decode(pixel.r, gamma),
+        color_space_transform_decode(pixel.g, gamma),
+        color_space_transform_decode(pixel.b, gamma),
+    );
+    var rgb = gamut_mapping_limit(gamut_mapping_tone(decoded, effect), effect);
+    let direction = effect.color.w;
+    if (direction != 0.0) {
+        let y = dot(rgb, effect.color.xyz);
+        if (gamut_mapping_valid_luma(y)) {
+            let gain = pow(y, effect.extra2.z);
+            if (direction > 0.0) {
+                rgb *= gain;
+            } else {
+                rgb /= gain;
+            }
+        }
+    }
+    return vec4<f32>(
+        color_space_transform_encode(rgb.r, gamma),
+        color_space_transform_encode(rgb.g, gamma),
+        color_space_transform_encode(rgb.b, gamma),
+        pixel.a,
+    );
+}
+
 fn color_space_transform_hable(value: f32) -> f32 {
     let numerator = value * (0.15 * value + 0.10) + 0.20 * 0.02;
     let denominator = value * (0.15 * value + 0.50) + 0.20 * 0.30 - 0.02 / 0.30;
@@ -3964,6 +4079,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
+        } else if (effect.header.x == 65u) {
+            pixel = gamut_mapping_apply(pixel, effect);
         } else if (effect.header.x == 64u) {
             // `CircleEllipseV2Grade`: params is [centre.x, centre.y, radius,
             // radius_y], colour is [rgb, opacity] and extra0 is [context_slider,
