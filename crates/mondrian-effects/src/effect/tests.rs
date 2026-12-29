@@ -4695,6 +4695,42 @@ fn kaleidoscope_defaults_compile_to_the_listed_wedges() {
 }
 
 #[test]
+fn kaleidoscope_compiles_to_one_full_frame_pass_with_snapshot_budget() {
+    let mut node = instantiate_effect_node(EffectType::Kaleidoscope).unwrap();
+    for (key, value) in [
+        ("center_x", PropertyValue::Float(1.)),
+        ("center_y", PropertyValue::Float(0.5)),
+        ("size", PropertyValue::Float(100.)),
+        ("mirroring", PropertyValue::Int(4)),
+    ] {
+        node.apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: EffectType::Kaleidoscope.property_path(key),
+            value,
+        })
+        .unwrap();
+    }
+    let graph = compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Kaleidoscope { grade },
+        ..
+    }] = pipeline.stages()
+    else {
+        panic!("expected a kaleidoscope pass")
+    };
+    let op = EffectRenderOp::Kaleidoscope { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    let input = [[0., 0., 0., 1.], [2., -0.5, 1., 0.25]];
+    let output =
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), &graph, 0).unwrap();
+    assert_eq!(output.pixels(), &[input[1]; 2]);
+}
+
+#[test]
 fn kaleidoscope_authored_state_reaches_the_operation() {
     let mut effect = instantiate_effect_node(EffectType::Kaleidoscope)
         .expect("registered kaleidoscope definition");

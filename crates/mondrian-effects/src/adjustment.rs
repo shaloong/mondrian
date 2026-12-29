@@ -2002,7 +2002,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Scatter { .. } => 0,
         EffectRenderOp::BrushStrokes { .. } => 0,
         EffectRenderOp::Bevel { .. } => 0,
-        EffectRenderOp::Kaleidoscope { .. } => 0,
+        EffectRenderOp::Kaleidoscope { grade } => !grade.is_identity() as usize,
         EffectRenderOp::MotionTile { .. } => 1,
         EffectRenderOp::Posterize { .. } => 0,
         EffectRenderOp::ColorEmboss { .. } => 1,
@@ -3706,6 +3706,9 @@ fn apply_render_op_f32_region_impl<E>(
             checkpoint,
         ),
         EffectRenderOp::Kaleidoscope { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
             crate::kaleidoscope::apply_kaleidoscope_f32_controlled(
                 working,
                 region.width as usize,

@@ -107,46 +107,178 @@ impl KaleidoscopeGrade {
     /// One wedge spans `2π / mirroring`; a single wedge with no rotation and
     /// a full-size window is the only configuration that leaves the frame
     /// alone, and even then only around the centre.
-    pub fn is_identity(&self) -> bool {
+    pub const fn is_identity(&self) -> bool {
         self.mirroring == 1
             && self.rotation_degrees == 0.0
             && (self.size_percent - 100.0).abs() <= f32::EPSILON
-            && self.center == [0.0, 0.0]
+            && self.center[0] == 0.0
+            && self.center[1] == 0.0
             && !self.floating_center
     }
 
-    fn resolved_center(&self, width: u32, height: u32) -> [f32; 2] {
+    fn projection(self, width: u32, height: u32) -> Projection {
+        let mut center = self.center.map(f64::from);
         if self.floating_center {
-            [
-                self.center[0] * width as f32,
-                self.center[1] * height as f32,
-            ]
-        } else {
-            self.center
+            center[0] *= f64::from(width);
+            center[1] *= f64::from(height);
+        }
+        Projection {
+            center,
+            scale: f64::from(self.size_percent) / 100.,
+            rotation: f64::from(self.rotation_degrees).rem_euclid(360.).to_radians(),
+            wedge: std::f64::consts::TAU / f64::from(self.mirroring),
         }
     }
 
-    /// Resolves the source pixel for one destination pixel.
+    /// Resolve one nearest texel, including edge replication.
     pub fn source_pixel(&self, x: u32, y: u32, width: u32, height: u32) -> (usize, usize) {
-        let center = self.resolved_center(width, height);
-        let dx = x as f32 + 0.5 - center[0];
-        let dy = y as f32 + 0.5 - center[1];
-        let mut angle =
-            dy.atan2(dx) - self.rotation_degrees.to_radians().rem_euclid(std::f32::consts::TAU);
-        let wedge = std::f32::consts::TAU / self.mirroring.max(1) as f32;
-        let index = (angle / wedge).floor();
-        let mut local = angle - index * wedge;
-        if (index as i64).rem_euclid(2) == 1 {
-            local = wedge - local;
+        let (w, h) = (width.max(1), height.max(1));
+        let x = x.min(w - 1);
+        let projection = self.projection(w, h);
+        let mut start = 0;
+        for span in projection.row(y.min(h - 1), w) {
+            if x < span.end {
+                return span.texel(x - start, w, h);
+            }
+            start = span.end;
         }
-        angle = local;
-        let radius = dx.hypot(dy) * (self.size_percent / 100.0);
-        let source_x = center[0] + radius * angle.cos();
-        let source_y = center[1] + radius * angle.sin();
-        (
-            source_x.floor().max(0.0) as usize,
-            source_y.floor().max(0.0) as usize,
-        )
+        unreachable!("a nonempty row always ends at its width")
+    }
+
+    /// Storage payload for six fixed-stride affine spans per row.
+    pub const fn gpu_upload_bytes(height: u32) -> u64 {
+        height as u64 * ROW_WORDS as u64 * 4
+    }
+
+    /// Pack exclusive span ends and two Q24.40 ramps per span. The shader
+    /// multiplies fractional steps by a 16-bit offset using two 16-bit limbs.
+    pub fn gpu_words(self, width: u32, height: u32) -> Option<Vec<u32>> {
+        if width == 0 || height == 0 || width > u16::MAX.into() || height > u16::MAX.into() {
+            return None;
+        }
+        let projection = self.projection(width, height);
+        let mut words = vec![0; height as usize * ROW_WORDS];
+        for (y, row) in words.chunks_exact_mut(ROW_WORDS).enumerate() {
+            let mut slots = row.chunks_exact_mut(SPAN_WORDS);
+            for span in projection.row(y as u32, width) {
+                let slot = slots.next()?;
+                slot[0] = span.end;
+                span.x.pack(&mut slot[1..5]);
+                span.y.pack(&mut slot[5..9]);
+            }
+        }
+        Some(words)
+    }
+}
+
+// A horizontal line sweeps at most half a turn, crossing at most five of
+// the nine possible rays. Even the centre row has a monotone angle.
+const SPAN_WORDS: usize = 9;
+const ROW_WORDS: usize = 6 * SPAN_WORDS;
+const UNIT: f64 = (1_u64 << 40) as f64;
+// Half a quantisation unit per step across the largest admitted 8192px row.
+// This keeps exact integer boundaries from rounding into the preceding texel.
+const SEAM_BIAS: i128 = 4096;
+
+struct Ramp {
+    origin: i128,
+    step: i64,
+}
+
+impl Ramp {
+    fn new(origin: f64, step: f64) -> Self {
+        // Leave headroom even for finite centres far outside the canvas.
+        // No legal step (<= 10 px) can bring a clamped origin back into view.
+        Self {
+            origin: (origin.clamp(-1e12, 1e12) * UNIT).round() as i128 + SEAM_BIAS,
+            step: (step * UNIT).round() as i64,
+        }
+    }
+
+    fn texel(&self, offset: u32, length: u32) -> usize {
+        let value = self.origin + i128::from(self.step) * i128::from(offset);
+        (value >> 40).clamp(0, i128::from(length - 1)) as usize
+    }
+
+    fn pack(&self, words: &mut [u32]) {
+        // Keep at least 2^21 pixels of headroom for signed GPU arithmetic.
+        let bound = 1_i128 << 61;
+        let base = self.origin.clamp(-bound, bound) as i64;
+        words.copy_from_slice(&[
+            base as u32,
+            (base >> 32) as u32,
+            self.step as u32,
+            (self.step >> 32) as u32,
+        ]);
+    }
+}
+
+struct Span {
+    end: u32,
+    x: Ramp,
+    y: Ramp,
+}
+
+impl Span {
+    fn texel(&self, offset: u32, width: u32, height: u32) -> (usize, usize) {
+        (self.x.texel(offset, width), self.y.texel(offset, height))
+    }
+}
+
+struct Projection {
+    center: [f64; 2],
+    scale: f64,
+    rotation: f64,
+    wedge: f64,
+}
+
+impl Projection {
+    fn row(&self, y: u32, width: u32) -> impl Iterator<Item = Span> + '_ {
+        let [cx, cy] = self.center;
+        let py = f64::from(y) + 0.5;
+        let dy = py - cy;
+        let sector = move |x: u32| {
+            ((dy.atan2(f64::from(x) + 0.5 - cx) - self.rotation) / self.wedge).floor() as i32
+        };
+        let last = sector(width - 1);
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            if start == width {
+                return None;
+            }
+            let index = sector(start);
+            let mut end = width;
+            if index != last {
+                let mut low = start + 1;
+                while low < end {
+                    let mid = low + (end - low) / 2;
+                    if sector(mid) == index {
+                        low = mid + 1;
+                    } else {
+                        end = mid;
+                    }
+                }
+            }
+            // Preserve signed sector parity across the atan2 branch cut,
+            // including odd wedge counts. Reflection reverses the local Y axis.
+            let odd = index.rem_euclid(2);
+            let angle = self.rotation + f64::from(index + odd) * self.wedge;
+            let (sin, cos) = angle.sin_cos();
+            let a = self.scale * cos;
+            let b = self.scale * sin;
+            let sign = if odd == 0 { 1. } else { -1. };
+            let px = f64::from(start) + 0.5;
+            // Group centre terms so a unit transform retains the subpixel
+            // position even if the centre is far beyond the raster.
+            let sx = (1. - a) * cx - b * cy + a * px + b * py;
+            let sy = (1. - sign * a) * cy + sign * b * cx + sign * (a * py - b * px);
+            start = end;
+            Some(Span {
+                end,
+                x: Ramp::new(sx, a),
+                y: Ramp::new(sy, -sign * b),
+            })
+        })
     }
 }
 
@@ -158,22 +290,37 @@ pub(crate) fn apply_kaleidoscope_f32_controlled<E>(
     grade: &KaleidoscopeGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 || pixels.len() != width.saturating_mul(height) {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Ok(false);
     }
-    let width = width as u32;
-    let height = height as u32;
-    let source = pixels.to_vec();
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Ok(false);
+    };
     checkpoint()?;
-    for y in 0..height {
-        for x in 0..width {
-            let (source_x, source_y) = grade.source_pixel(x, y, width, height);
-            let index = (source_y.min(height as usize - 1)) * width as usize
-                + source_x.min(width as usize - 1);
-            pixels[y as usize * width as usize + x as usize] = source[index];
-        }
-        if y % 512 == 0 {
-            checkpoint()?;
+    if grade.is_identity() {
+        return Ok(true);
+    }
+    const INTERVAL: usize = 65_536;
+    let mut source = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(INTERVAL) {
+        source.extend_from_slice(chunk);
+        checkpoint()?;
+    }
+    let projection = grade.projection(w, h);
+    let mut written = 0;
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+        let mut start = 0;
+        for span in projection.row(y as u32, w) {
+            for (offset, pixel) in row[start..span.end as usize].iter_mut().enumerate() {
+                let (sx, sy) = span.texel(offset as u32, w, h);
+                *pixel = source[sy * width + sx];
+                written += 1;
+                if written == INTERVAL {
+                    checkpoint()?;
+                    written = 0;
+                }
+            }
+            start = span.end as usize;
         }
     }
     checkpoint()?;
@@ -282,6 +429,79 @@ mod tests {
         let grade = grade(4, 100.0, 0.0);
         let mut frame = ramp(2, 2);
         assert!(!kaleidoscope_frame_f32(&mut frame, 3, 2, &grade));
+    }
+
+    #[test]
+    fn spans_match_an_independent_polar_reference_on_both_sides_of_the_cut() {
+        let (w, h) = (123, 31);
+        let original = ramp(w, h);
+        for count in 1..=9 {
+            for rotation in [0., 90., -12.5, 207.75, -450., 35., 180., 359.9] {
+                for size in [1., 20., 100., 1000.] {
+                    let grade =
+                        KaleidoscopeGrade::new([62., 15.5], size, count, rotation, false).unwrap();
+                    let mut result = original.clone();
+                    assert!(kaleidoscope_frame_f32(&mut result, w, h, &grade));
+                    let packet = grade.gpu_words(w as u32, h as u32).unwrap();
+                    assert_eq!(
+                        packet.len() * 4,
+                        KaleidoscopeGrade::gpu_upload_bytes(h as u32) as usize
+                    );
+                    let wedge = std::f64::consts::TAU / f64::from(count);
+                    let r = f64::from(rotation).rem_euclid(360.).to_radians();
+                    for (i, out) in result.iter().enumerate() {
+                        let dx = (i % w) as f64 + 0.5 - 62.;
+                        let dy = (i / w) as f64 + 0.5 - 15.5;
+                        let angle = dy.atan2(dx) - r;
+                        let segment = (angle / wedge).floor();
+                        let mut local = angle - segment * wedge;
+                        if (segment as i32).rem_euclid(2) == 1 {
+                            local = wedge - local;
+                        }
+                        let radius = dx.hypot(dy) * f64::from(size) / 100.;
+                        let texel = |value: f64, length: usize| {
+                            let snapped = if (value.round() - value).abs() < 1e-9 {
+                                value.round()
+                            } else {
+                                value
+                            };
+                            (snapped.floor() as usize).min(length - 1)
+                        };
+                        let sx = texel(62. + radius * local.cos(), w);
+                        let sy = texel(15.5 + radius * local.sin(), h);
+                        assert_eq!(*out, original[sy * w + sx], "{grade:?}, pixel {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_centres_and_wide_rows_are_bounded_and_cancellable() {
+        let remote = KaleidoscopeGrade::new([f32::MAX, -f32::MAX], 1000., 9, -270., true).unwrap();
+        assert!(remote.gpu_words(0, 1).is_none());
+        assert!(remote.gpu_words(65536, 1).is_none());
+        assert!(remote.gpu_words(8192, 1).is_some());
+        let mut row = ramp(131_072, 1);
+        let mut calls = 0;
+        let result = apply_kaleidoscope_f32_controlled(&mut row, 131_072, 1, &remote, &mut || {
+            calls += 1;
+            if calls == 4 {
+                Err("cancel")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("cancel"));
+        let (x, y) = remote.source_pixel(131_071, 0, 131_072, 1);
+        assert!(x < 131_072 && y == 0);
+        let identity = KaleidoscopeGrade::new([0., 0.], 100., 1, 0., false).unwrap();
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(&crate::EffectRenderOp::Kaleidoscope {
+                grade: identity
+            }),
+            0
+        );
     }
 
     #[test]
