@@ -322,6 +322,8 @@ pub enum EffectGpuSpatialPass {
         /// Authored amounts, edge scale, and normalized centre.
         grade: crate::ChromaticAberrationRemovalGrade,
     },
+    /// An offset coverage mask softened by three pairs of box filters.
+    DropShadow { grade: crate::DropShadowGrade },
     /// Offset shadow cast from the layer along rays from a light source.
     RadialShadow {
         /// Authored light, distance, softness, and render controls.
@@ -706,6 +708,7 @@ impl EffectGpuSpatialPass {
             Self::Watercolor { .. } => "watercolor",
             Self::Abstraction { .. } => "abstraction",
             Self::Cartoon { .. } => "cartoon",
+            Self::DropShadow { .. } => "drop_shadow",
             Self::RadialShadow { .. } => "radial_shadow",
             Self::FilmLook { .. } => "film_look",
             Self::ZoomBlur { .. } => "zoom_blur",
@@ -850,6 +853,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().0,
             // The softness radius is a fraction of the frame, so the ring taps
             // can reach any distance and the plane is never tiled.
+            Self::DropShadow { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.0),
             Self::RadialShadow { .. } => u32::MAX,
             Self::FilmLook { .. } => crate::FILM_LOOK_HALO,
             // The sweep can reach the frame diagonal, so the plane is never tiled.
@@ -988,6 +992,7 @@ impl EffectGpuSpatialPass {
             // Same reach as the horizontal halo.
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
+            Self::DropShadow { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.1),
             Self::RadialShadow { .. } => u32::MAX,
             Self::FilmLook { .. } => crate::FILM_LOOK_HALO,
             // The sweep can reach the frame diagonal, so the plane is never tiled.
@@ -1795,6 +1800,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::Cartoon { grade } => Some(EffectGpuSpatialPass::Cartoon { grade: *grade }),
         EffectRenderOp::FilmLook { grade } => {
             Some(EffectGpuSpatialPass::FilmLook { grade: *grade })
+        }
+        EffectRenderOp::DropShadow { grade } => {
+            Some(EffectGpuSpatialPass::DropShadow { grade: *grade })
         }
         EffectRenderOp::RadialShadow { grade } => {
             Some(EffectGpuSpatialPass::RadialShadow { grade: *grade })

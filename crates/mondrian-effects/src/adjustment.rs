@@ -1796,6 +1796,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // sharpen). Point-only grades allocate none; the spatial path peaks at
         // eight f32 planes = two RGBA-f32 equivalents, this declared ceiling.
         EffectRenderOp::LumetriColor { .. } => 2,
+        // Two f32 coverage grids and an inclusive f64 scanline fit in one
+        // RGBA32F frame, even at the more expensive single-row aspect ratio.
+        EffectRenderOp::DropShadow { grade } => (!grade.is_identity()) as usize,
         // Controlled Crop builds one output plane before copying it back.
         EffectRenderOp::CropControlled { .. } => 1,
         // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
@@ -2033,7 +2036,6 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::ShiftChannels { .. }
         | EffectRenderOp::DirectionalBlur { .. }
         | EffectRenderOp::ChannelMixer { .. }
-        | EffectRenderOp::DropShadow { .. }
         | EffectRenderOp::FindEdges { .. }
         | EffectRenderOp::ChromaKey { .. }
         | EffectRenderOp::ChromaKeyWorkbook { .. }

@@ -19,7 +19,7 @@ pub const DROP_SHADOW_AUTHOR_MAX_SOFTNESS_PIXELS: f32 = 30_000.0;
 /// The largest opacity accepted from authoring, in 0..=255 units.
 pub const DROP_SHADOW_AUTHOR_MAX_OPACITY: f32 = 255.0;
 /// Number of box blur passes used to approximate the shadow gaussian.
-const DROP_SHADOW_BLUR_PASSES: u32 = 3;
+pub const DROP_SHADOW_BLUR_PASSES: u32 = 3;
 /// Radius below this value skips the blur entirely.
 const SOFTNESS_EPSILON: f32 = 0.5;
 /// Halo beyond this many pixels degrades to a full-frame read.
@@ -129,8 +129,31 @@ impl DropShadowGrade {
         }
     }
 
+    /// Shared displacement, tint and fractional box weights. The last cell
+    /// leaves a component for the axis selected by the renderer.
+    pub fn gpu_controls(self) -> [[f32; 4]; 3] {
+        let (dx, dy) = self.offset_pixels();
+        let [r, g, b] = self.color();
+        let radius = self.blur_radius();
+        let fraction = radius.fract();
+        [
+            [dx, dy, self.opacity(), f32::from(self.shadow_only())],
+            [r, g, b, f32::from(self.is_identity())],
+            [
+                radius.floor(),
+                if fraction > f32::EPSILON {
+                    fraction
+                } else {
+                    0.
+                },
+                (2. * radius + 1.).recip(),
+                0.,
+            ],
+        ]
+    }
+
     /// Whether the grade leaves the frame untouched.
-    pub fn is_identity(self) -> bool {
+    pub const fn is_identity(self) -> bool {
         !self.shadow_only && self.opacity <= f32::EPSILON
     }
 
@@ -183,7 +206,10 @@ pub(crate) fn apply_drop_shadow_f32_controlled<E>(
     grade: DropShadowGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 || working.len() < width * height {
+    let Some(count) = width.checked_mul(height) else {
+        return Ok(false);
+    };
+    if count == 0 || working.len() < count {
         return Ok(false);
     }
     if grade.is_identity() {
@@ -191,49 +217,47 @@ pub(crate) fn apply_drop_shadow_f32_controlled<E>(
     }
 
     let (dx, dy) = grade.offset_pixels();
-    let mut shadow = vec![[0.0_f32; 4]; width * height];
-    for y in 0..height {
+    let mut mask = vec![0.0_f32; count];
+    for (y, row) in mask.chunks_exact_mut(width).enumerate() {
         checkpoint()?;
-        for x in 0..width {
-            let coverage = sample_coverage(working, width, height, x as f32 - dx, y as f32 - dy);
-            let alpha = coverage * grade.opacity();
-            shadow[y * width + x] = [grade.color()[0], grade.color()[1], grade.color()[2], alpha];
+        for (x, a) in row.iter_mut().enumerate() {
+            *a = sample_coverage(working, width, height, x as f32 - dx, y as f32 - dy)
+                * grade.opacity();
         }
     }
-
-    let radius = grade.blur_radius();
-    if radius > 0.0 {
-        crate::box_blur::apply_box_blur_f32_controlled(
-            &mut shadow,
-            width,
-            height,
-            radius,
-            DROP_SHADOW_BLUR_PASSES,
-            crate::BoxBlurDirection::HorizontalAndVertical,
-            false,
-            checkpoint,
-        )?;
-    }
-
-    for (pixel, shade) in working.iter_mut().zip(shadow.iter()).take(width * height) {
-        let source_alpha = pixel[3].clamp(0.0, 1.0);
-        let shadow_alpha = shade[3].clamp(0.0, 1.0);
-        if grade.shadow_only() {
-            *pixel = if shade[3] > 0.0 { *shade } else { [0.0; 4] };
-            continue;
+    crate::box_blur::blur_coverage(
+        &mut mask,
+        width,
+        height,
+        grade.blur_radius(),
+        DROP_SHADOW_BLUR_PASSES,
+        checkpoint,
+    )?;
+    let [r, g, b] = grade.color();
+    for (row, shadows) in working.chunks_exact_mut(width).zip(mask.chunks_exact(width)) {
+        checkpoint()?;
+        for (pixel, &coverage) in row.iter_mut().zip(shadows) {
+            let shadow_alpha = coverage.clamp(0., 1.);
+            if grade.shadow_only() {
+                *pixel = if shadow_alpha > 0. {
+                    [r, g, b, shadow_alpha]
+                } else {
+                    [0.; 4]
+                };
+                continue;
+            }
+            let source_alpha = pixel[3].clamp(0., 1.);
+            let under = shadow_alpha * (1. - source_alpha);
+            let out_alpha = source_alpha + under;
+            if out_alpha <= f32::EPSILON {
+                *pixel = [0.; 4];
+                continue;
+            }
+            for (channel, tint) in pixel[..3].iter_mut().zip(grade.color()) {
+                *channel = (*channel * source_alpha + tint * under) / out_alpha;
+            }
+            pixel[3] = out_alpha;
         }
-        // `over`: the source sits on top of the shadow.
-        let out_alpha = source_alpha + shadow_alpha * (1.0 - source_alpha);
-        if out_alpha <= f32::EPSILON {
-            *pixel = [0.0, 0.0, 0.0, 0.0];
-            continue;
-        }
-        for channel in 0..3 {
-            let source = pixel[channel] * source_alpha;
-            let shade_value = shade[channel] * shadow_alpha * (1.0 - source_alpha);
-            pixel[channel] = (source + shade_value) / out_alpha;
-        }
-        pixel[3] = out_alpha;
     }
     checkpoint()?;
     Ok(true)

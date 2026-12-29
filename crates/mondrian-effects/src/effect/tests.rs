@@ -765,6 +765,24 @@ fn drop_shadow_composites_the_offset_shadow_under_the_source() {
 
     let compiled = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
         .expect("compile Drop Shadow");
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: pass @ crate::EffectGpuSpatialPass::DropShadow { grade },
+        ..
+    }] = pipeline.stages()
+    else {
+        panic!("expected a single drop shadow stage");
+    };
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        grade.input_halo().unwrap()
+    );
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::DropShadow {
+            grade: *grade
+        }),
+        1
+    );
     let output =
         crate::apply_compiled_effect_graph_rgba_f32(view(), &compiled, 0).expect("execute");
 

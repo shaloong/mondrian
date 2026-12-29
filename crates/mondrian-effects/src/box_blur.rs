@@ -495,9 +495,88 @@ fn sample_box(
     ]
 }
 
+/// A constant-color shadow only needs the coverage component. Each pass
+/// writes a transpose, so both orientations read contiguous rows. Inclusive
+/// prefixes avoid an extra element even on a one-pixel-wide frame.
+pub(crate) fn blur_coverage<E>(
+    coverage: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: f32,
+    iterations: u32,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let kernel = BoxKernel::new(radius);
+    if kernel.is_identity() || coverage.is_empty() {
+        return Ok(());
+    }
+    let mut scratch = vec![0.; coverage.len()];
+    let mut prefix = vec![0.0_f64; width.max(height)];
+    let whole = kernel.whole_radius as usize;
+    let weight = f64::from(kernel.fraction);
+    let scale = kernel.normalization();
+    let mut axis = |input: &[f32], output: &mut [f32], columns: usize| -> Result<(), E> {
+        let rows = input.len() / columns;
+        for (y, line) in input.chunks_exact(columns).enumerate() {
+            checkpoint()?;
+            let mut total = 0.;
+            for (sum, &value) in prefix.iter_mut().zip(line) {
+                total += f64::from(value);
+                *sum = total;
+            }
+            for x in 0..columns {
+                let left = x.saturating_sub(whole);
+                let right = (x + whole).min(columns - 1);
+                let mut sum = prefix[right] - if left == 0 { 0. } else { prefix[left - 1] };
+                if kernel.fraction > f32::EPSILON {
+                    if left > 0 {
+                        sum += weight * f64::from(line[left - 1]);
+                    }
+                    if right + 1 < columns {
+                        sum += weight * f64::from(line[right + 1]);
+                    }
+                }
+                output[x * rows + y] = (sum / scale) as f32;
+            }
+        }
+        Ok(())
+    };
+    for _ in 0..iterations {
+        axis(coverage, &mut scratch, width)?;
+        axis(&scratch, coverage, height)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_coverage_matches_the_rgba_filter_on_both_axes() {
+        for (w, h) in [(1, 17), (41, 1), (67, 35)] {
+            for radius in [0.0, 0.375, 1., 4.25, 37.5, 15000.] {
+                let mut scalar: Vec<_> = (0..w * h).map(|i| ((i * 17) % 23) as f32 / 22.).collect();
+                let mut rgba: Vec<_> = scalar.iter().map(|a| [1., 0.25, 4., *a]).collect();
+                let mut checkpoint = || Ok::<_, ()>(());
+                blur_coverage(&mut scalar, w, h, radius, 3, &mut checkpoint).unwrap();
+                apply_box_blur_f32_controlled(
+                    &mut rgba,
+                    w,
+                    h,
+                    radius,
+                    3,
+                    BoxBlurDirection::HorizontalAndVertical,
+                    false,
+                    &mut checkpoint,
+                )
+                .unwrap();
+                for (value, reference) in scalar.iter().zip(&rgba) {
+                    assert_eq!(*value, reference[3], "{w}x{h} radius {radius}");
+                }
+            }
+        }
+    }
 
     fn blur(
         pixels: Vec<[f32; 4]>,
