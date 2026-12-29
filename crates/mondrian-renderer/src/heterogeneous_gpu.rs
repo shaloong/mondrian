@@ -1554,6 +1554,13 @@ fn record_gpu_suffix(
                         pass,
                         ..
                     }
+                    | PreparedHeterogeneousGpuDispatch::SurfaceProjection {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
                     | PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
                         input,
                         auxiliary: mask,
@@ -2484,6 +2491,7 @@ fn gpu_recording_device_demand(
             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
             | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+            | PreparedHeterogeneousGpuDispatch::SurfaceProjection { .. }
             | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
             | PreparedHeterogeneousGpuDispatch::MaskCombine { .. }
             | PreparedHeterogeneousGpuDispatch::MatteMix { .. }
@@ -3017,6 +3025,15 @@ fn validate_gpu_suffix_schedule(
                     signal,
                     ..
                 }
+                | PreparedHeterogeneousGpuDispatch::SurfaceProjection {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
                 | PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
                     node,
                     input,
@@ -3064,6 +3081,7 @@ fn validate_gpu_suffix_schedule(
                             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
                             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
                             | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::SurfaceProjection { .. }
                             | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
                     )
                 ) {
@@ -4862,6 +4880,23 @@ mod tests {
             GpuContext::new().await.expect("real GPU adapter for Camera Lens Blur parity"),
             EffectRenderOp::CameraLensBlur { grade: Arc::new(grade) },
             AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_surface_map_joins_two_graph_values() {
+        use mondrian_effects::surface_map::{SurfaceMapGrade, SurfaceParameters};
+        let grade = SurfaceMapGrade::new(SurfaceParameters {
+            offset: [EXTENT.width() as f32 * 0.5, EXTENT.height() as f32 * 0.5],
+            radius: EXTENT.height() as f32 * 0.45,
+            reflective: 65.,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Surface Map parity"),
+            EffectRenderOp::SurfaceMap { grade: Arc::new(grade) },
+            mondrian_effects::AuxiliaryRole::Map,
         );
     }
 

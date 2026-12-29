@@ -69,7 +69,7 @@ pub(crate) struct EffectSpatialGpu {
     glass: std::sync::OnceLock<crate::glass_gpu::GlassGpu>,
     light_rays: std::sync::OnceLock<crate::light_rays_gpu::LightRaysGpu>,
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
-    lighting_effects: std::sync::OnceLock<crate::lighting_effects_gpu::LightingEffectsGpu>,
+    surfaces: crate::mapped_surface_gpu::SurfacePipelines,
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
     dead_pixel_fixer: std::sync::OnceLock<crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu>,
     liquify: std::sync::OnceLock<crate::liquify_gpu::LiquifyGpu>,
@@ -93,7 +93,7 @@ impl EffectSpatialGpu {
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
-            lighting_effects: std::sync::OnceLock::new(),
+            surfaces: Default::default(),
             paint: std::sync::OnceLock::new(),
             dead_pixel_fixer: std::sync::OnceLock::new(),
             liquify: std::sync::OnceLock::new(),
@@ -2153,7 +2153,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
-            EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
+            EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
             EffectGpuSpatialPass::Liquify { .. } => Ok(0),
@@ -2375,20 +2375,21 @@ impl EffectSpatialGpu {
                 )?;
                 return Ok(output.clone());
             }
-            EffectGpuSpatialPass::LightingEffects { auxiliary: None, .. } => {
+            EffectGpuSpatialPass::SurfaceMap { auxiliary: None, .. }
+            | EffectGpuSpatialPass::LightingEffects { auxiliary: None, .. } => {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                self.record_lighting_effects(
+                self.record_mapped_surface(
                     device,
                     encoder,
                     pass,
-                    crate::lighting_effects_gpu::LightingInputs {
+                    crate::mapped_surface_gpu::SurfaceInputs {
                         source,
                         destination: output,
                         primary_extent: mondrian_effects::EffectFrameExtent::new(
                             source.width(),
                             source.height(),
                         ),
-                        bump: None,
+                        map: None,
                     },
                 )?;
                 return Ok(output.clone());
@@ -2481,6 +2482,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
+            | EffectGpuSpatialPass::SurfaceMap { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::LightingEffects { auxiliary: Some(_), .. } => {
                 return Err(EffectSpatialGpuError::MissingAuxiliaryInput);
             }
@@ -3760,16 +3762,14 @@ impl EffectSpatialGpu {
             .record(device, encoder, source, output, packet)
     }
 
-    pub(crate) fn record_lighting_effects(
+    pub(crate) fn record_mapped_surface(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         pass: &EffectGpuSpatialPass,
-        inputs: crate::lighting_effects_gpu::LightingInputs<'_>,
+        inputs: crate::mapped_surface_gpu::SurfaceInputs<'_>,
     ) -> Result<(), EffectSpatialGpuError> {
-        self.lighting_effects
-            .get_or_init(|| crate::lighting_effects_gpu::LightingEffectsGpu::new(device))
-            .record(device, encoder, pass, inputs)
+        self.surfaces.record(device, encoder, pass, inputs)
     }
 
     pub(crate) fn record_film_damage(

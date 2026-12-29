@@ -1914,19 +1914,24 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
-                    } else if let EffectGpuSpatialPass::LightingEffects {
+                    } else if let EffectGpuSpatialPass::SurfaceMap {
+                        auxiliary,
+                        external_slot,
+                        ..
+                    }
+                    | EffectGpuSpatialPass::LightingEffects {
                         auxiliary,
                         external_slot,
                         ..
                     } = pass
                     {
-                        let bump = if auxiliary.is_some() {
+                        let map = if auxiliary.is_some() {
                             let binding = auxiliary_rasters
                                 .iter()
                                 .find(|binding| Some(binding.slot) == *external_slot)
                                 .ok_or_else(|| GpuCompositeError::SpatialChainFailed {
                                     pass: pass.name(),
-                                    detail: format!("Missing bump map slot {external_slot:?}"),
+                                    detail: format!("Missing surface map slot {external_slot:?}"),
                                 })?;
                             let resource = table
                                 .get(binding.frame)
@@ -1936,15 +1941,15 @@ impl GpuFrameCompositor {
                             None
                         };
                         self.spatial
-                            .record_lighting_effects(
+                            .record_mapped_surface(
                                 device,
                                 encoder,
                                 pass,
-                                crate::lighting_effects_gpu::LightingInputs {
+                                crate::mapped_surface_gpu::SurfaceInputs {
                                     source: &current_texture,
                                     destination: &output.resource().texture,
                                     primary_extent,
-                                    bump,
+                                    map,
                                 },
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
@@ -2616,6 +2621,7 @@ impl GpuFrameCompositor {
                 pass,
                 EffectGpuSpatialPass::VectorBlur { .. }
                     | EffectGpuSpatialPass::CameraLensBlur { .. }
+                    | EffectGpuSpatialPass::SurfaceMap { .. }
                     | EffectGpuSpatialPass::LightingEffects { .. }
             );
             for (frame, may_differ_in_extent) in
@@ -2717,22 +2723,25 @@ impl GpuFrameCompositor {
                     auxiliary: Some((map, auxiliary_sampling, mondrian_effects::IDENTITY_AFFINE)),
                 },
             )
-        } else if let EffectGpuSpatialPass::LightingEffects { grade, auxiliary, .. } = pass {
-            let bound = EffectGpuSpatialPass::LightingEffects {
-                grade: std::sync::Arc::clone(grade),
-                sampling: Some(sampling),
-                auxiliary: *auxiliary,
-                external_slot: None,
-            };
-            self.spatial.record_lighting_effects(
+        } else if matches!(
+            pass,
+            EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. }
+        ) {
+            let mut bound = pass.clone();
+            if let EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
+            | EffectGpuSpatialPass::SurfaceMap { sampling: value, .. } = &mut bound
+            {
+                *value = Some(sampling);
+            }
+            self.spatial.record_mapped_surface(
                 device,
                 encoder,
                 &bound,
-                crate::lighting_effects_gpu::LightingInputs {
+                crate::mapped_surface_gpu::SurfaceInputs {
                     source,
                     destination,
                     primary_extent: EffectFrameExtent::new(source.width(), source.height()),
-                    bump: Some((map, mondrian_effects::IDENTITY_AFFINE)),
+                    map: Some((map, mondrian_effects::IDENTITY_AFFINE)),
                 },
             )
         } else if let EffectGpuSpatialPass::Glass { auxiliary: Some(policy), .. }
@@ -5917,6 +5926,7 @@ fn clear_working_texture(
 #[cfg(test)]
 mod tests {
     mod point_color;
+    mod surface_map;
 
     use super::*;
     use mondrian_core::{
@@ -19929,7 +19939,7 @@ colorspaces:
         assert_eq!(dci.scratch_texture_request(), 0);
         assert_eq!(
             dci.scratch_bytes,
-            crate::lighting_effects_gpu::LIGHTING_CONTROL_BYTES
+            crate::mapped_surface_gpu::LIGHTING_CONTROL_BYTES
         );
         let format = EffectValueFormat::new(
             EffectWorkingPrecision::Float32,
@@ -20606,6 +20616,7 @@ colorspaces:
                 mondrian_effects::EffectRenderOp::Glass { .. }
                     | mondrian_effects::EffectRenderOp::VectorBlur { .. }
                     | mondrian_effects::EffectRenderOp::CameraLensBlur { .. }
+                    | mondrian_effects::EffectRenderOp::SurfaceMap { .. }
                     | mondrian_effects::EffectRenderOp::LightingEffects { .. }
             );
             let output = builder.add_auxiliary_effect(builder.source(), aux, op, role, sampling);
