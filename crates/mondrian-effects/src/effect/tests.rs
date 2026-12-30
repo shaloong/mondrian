@@ -15365,6 +15365,107 @@ fn author_lens_flare(parameter: &str, value: PropertyValue) -> EffectNode {
 }
 
 #[test]
+fn lens_flare_project_reference_and_legacy_curves_compile_to_one_spatial_pass() {
+    let kind = EffectType::LensFlare;
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node = instantiate_effect_node_with_project_geometry(kind.clone(), geometry).unwrap();
+    let mut legacy = instantiate_effect_node(kind.clone()).unwrap();
+    // Restore the original complete unitless descriptor set, preserving the
+    // numeric ranges, enum options and the animation track identities.
+    let mut old = PropertyBag::default();
+    for (_, property) in legacy.properties.iter() {
+        let mut property = property.clone();
+        property.descriptor.schema.unit = ParameterUnit::Unitless;
+        old.upsert(property);
+    }
+    legacy.properties = old;
+    for (parameter, unit) in [
+        ("centre_x", ParameterUnit::Pixels),
+        ("centre_y", ParameterUnit::Pixels),
+        ("brightness", ParameterUnit::Percent),
+        ("blend_with_original", ParameterUnit::Percent),
+    ] {
+        let prop = node.properties.property(&kind.property_path(parameter)).unwrap();
+        assert_eq!(prop.descriptor.schema.unit, unit);
+    }
+    for effect in [&mut node, &mut legacy] {
+        for (frame, value) in [(0, 100.), (10, 300.)] {
+            effect
+                .properties
+                .set_keyframe(
+                    &kind.property_path("brightness"),
+                    Keyframe::linear(tt(frame), PropertyValue::Float(value)),
+                )
+                .unwrap();
+        }
+    }
+    let compile = |effect: &EffectNode| {
+        let restored: EffectNode =
+            serde_json::from_str(&serde_json::to_string(effect).unwrap()).unwrap();
+        assert_eq!(effect, &restored);
+        compile_clip_effect_graph(&[restored], &[], tt(5), TEST_WORKING_SPACE)
+    };
+    for (effect, centre, grid) in [
+        (&node, [768., 432.], Some([1920, 1080])),
+        (&legacy, [102.4, 102.4], None),
+    ] {
+        let graph = compile(effect).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::LensFlare { grade },
+            node_id,
+        }] = pipeline.stages()
+        else {
+            panic!("one lens flare pass required")
+        };
+        assert_eq!(grade.centre(), centre);
+        assert_eq!(grade.reference_grid(), grid);
+        assert_eq!(grade.brightness(), 2.);
+        assert_eq!(
+            graph.node_execution_modes(*node_id),
+            Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+        );
+        assert_eq!(
+            graph.execution_envelope().aggregate().roi_propagation,
+            crate::EffectRoiPropagation::FullFrame
+        );
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::LensFlare {
+                grade: *grade
+            }),
+            0
+        );
+    }
+    let mut literal = node.clone();
+    literal.params = serde_json::json!({});
+    assert_ne!(
+        compile(&literal).unwrap().semantic_fingerprint(),
+        compile(&node).unwrap().semantic_fingerprint()
+    );
+    node.params["lens_flare_reference_grid_v1"] = serde_json::json!([0, 1080]);
+    assert!(matches!(
+        compile(&node),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+    let mut mixed = legacy.clone();
+    let mut property =
+        mixed.properties.property(&kind.property_path("brightness")).unwrap().clone();
+    property.descriptor.schema.unit = ParameterUnit::Percent;
+    mixed.properties.upsert(property);
+    assert!(matches!(
+        compile(&mixed),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+    let mut bad = legacy.properties.property(&kind.property_path("centre_x")).unwrap().clone();
+    bad.descriptor.schema.default_value = PropertyValue::Float(25.);
+    legacy.properties.upsert(bad);
+    assert!(matches!(
+        compile(&legacy),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
 fn lens_flare_defaults_reach_the_operation() {
     let effect = instantiate_effect_node(EffectType::LensFlare)
         .expect("lens flare effect should instantiate");

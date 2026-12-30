@@ -10,8 +10,8 @@
 //! * ghost discs are placed on the line through the light and the frame centre,
 //!   at the signed fractions listed by the lens type, which is how real
 //!   multi-element lenses draw internal reflections;
-//! * every contribution is additive light in the premultiplied domain, so
-//!   transparent pixels stay transparent and coverage never changes.
+//! * light is additive in straight colour. Coverage scales the resulting
+//!   radiance once at composition, including across a faint matte edge.
 //!
 //! The lens types differ only in ghost layout and tint: `zoom_50_300` draws the
 //! widest set of ghosts (a zoom lens has the most elements), `prime_35` draws a
@@ -19,7 +19,7 @@
 //! anamorphic streaks. All numbers are relative to `min(width, height)`, so the
 //! flare keeps its proportions on any frame size.
 
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+mod projection;
 
 /// Largest accepted brightness, in percent, mirroring the effect list.
 pub const LENS_FLARE_MAX_BRIGHTNESS_PERCENT: f32 = 300.0;
@@ -27,8 +27,8 @@ pub const LENS_FLARE_MAX_BRIGHTNESS_PERCENT: f32 = 300.0;
 /// A ghost disc of a lens type.
 #[derive(Clone, Copy, Debug)]
 struct Ghost {
-    /// Position along the light-centre axis: `0` is the light, `1` the frame
-    /// centre, values beyond `1` continue on the opposite side.
+    /// Signed offset from the optical centre along the vector to the
+    /// light, plus one. Values below one lie opposite the source.
     position: f32,
     /// Radius as a fraction of the frame's smaller dimension.
     radius: f32,
@@ -98,6 +98,11 @@ impl LensFlareType {
             Self::Prime35 => 2,
             Self::Prime105 => 3,
         }
+    }
+
+    /// Number of reflections to price for this optical layout.
+    pub fn ghost_count(self) -> u32 {
+        self.ghosts().len() as u32
     }
 
     fn ghosts(self) -> &'static [Ghost] {
@@ -233,6 +238,7 @@ pub struct LensFlareGrade {
     blend_with_original: f32,
     centre: [f32; 2],
     lens: LensFlareType,
+    reference_grid: Option<[u32; 2]>,
 }
 
 impl LensFlareGrade {
@@ -259,7 +265,20 @@ impl LensFlareGrade {
             blend_with_original,
             centre,
             lens,
+            reference_grid: None,
         })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, LensFlareError> {
+        if grid.contains(&0) {
+            return Err(LensFlareError::Centre);
+        }
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    pub(crate) fn reference_grid(self) -> Option<[u32; 2]> {
+        self.reference_grid
     }
 
     /// Light level as a multiplier where `1.0` is the list's 100 percent.
@@ -292,7 +311,7 @@ impl LensFlareGrade {
         self.brightness <= 1.0e-6 || self.blend_with_original >= 1.0 - 1.0e-6
     }
 
-    /// Packs the uniform block: `[centre_x, centre_y, brightness, blend]` and
+    /// Authored controls: `[centre_x, centre_y, brightness, blend]` and
     /// `[lens, 0, 0, 0]`.
     #[must_use]
     pub fn gpu_controls(&self) -> ([f32; 4], [f32; 4]) {
@@ -315,53 +334,10 @@ impl LensFlareGrade {
         if width <= 0.0 || height <= 0.0 || self.brightness <= 0.0 {
             return [0.0; 3];
         }
-        let scale = width.min(height);
-        let centre_x = width * 0.5;
-        let centre_y = height * 0.5;
-        let light_x = self.centre[0];
-        let light_y = self.centre[1];
-
-        let mut emission = [0.0_f32; 3];
-
-        // The bright core: a gaussian blob around the source.
-        let core_radius = self.lens.core_radius() * scale;
-        let distance = ((column - light_x).powi(2) + (row - light_y).powi(2)).sqrt();
-        let core = (-0.5 * (distance / core_radius.max(1.0e-6)).powi(2)).exp();
-        add_tinted(&mut emission, self.lens.core_tint(), core);
-
-        // The anamorphic streak: a thin horizontal gaussian bar through the
-        // light, which is what lens iris diffraction produces.
-        let streak_thickness = self.lens.streak_thickness() * scale;
-        let streak_half = self.lens.streak_length() * width;
-        let across = (row - light_y).abs() / streak_thickness.max(1.0e-6);
-        let along = (column - light_x).abs() / streak_half.max(1.0e-6);
-        if across < 4.0 && along < 1.0 {
-            let streak = (-0.5 * across * across).exp() * (1.0 - along).powi(2);
-            add_tinted(&mut emission, self.lens.core_tint(), streak * 0.85);
-        }
-
-        // The ghost train: soft discs on the light-centre axis.
-        let axis_x = light_x - centre_x;
-        let axis_y = light_y - centre_y;
-        for ghost in self.lens.ghosts() {
-            let ghost_x = centre_x + axis_x * (ghost.position - 1.0);
-            let ghost_y = centre_y + axis_y * (ghost.position - 1.0);
-            let radius = ghost.radius * scale;
-            let separation = ((column - ghost_x).powi(2) + (row - ghost_y).powi(2)).sqrt();
-            if separation >= radius {
-                continue;
-            }
-            // A soft disc: flat inside 60 percent of the radius, fading out.
-            let normalized = separation / radius.max(1.0e-6);
-            let disc = 1.0 - smoothstep(0.6, 1.0, normalized);
-            add_tinted(&mut emission, ghost.tint, disc * 0.35);
-        }
-
-        [
-            emission[0] * self.brightness,
-            emission[1] * self.brightness,
-            emission[2] * self.brightness,
-        ]
+        self.project(width, height)
+            .line(row)
+            .emission(column)
+            .map(|light| light * self.brightness)
     }
 
     /// Applies the flare to one straight-alpha pixel.
@@ -374,66 +350,15 @@ impl LensFlareGrade {
         width: usize,
         height: usize,
     ) -> [f32; 4] {
-        if self.is_identity() {
+        if width == 0 || height == 0 || self.is_identity() {
             return pixel;
         }
-        let emission = self.emission_at(
-            column as f32 + 0.5,
-            row as f32 + 0.5,
-            width as f32,
-            height as f32,
-        );
-        if emission == [0.0; 3] {
-            return pixel;
-        }
-        // Light is added in the premultiplied domain so transparent pixels do
-        // not glow and coverage is never invented.
-        let premultiplied = [
-            pixel[0] * pixel[3] + emission[0],
-            pixel[1] * pixel[3] + emission[1],
-            pixel[2] * pixel[3] + emission[2],
-            pixel[3],
-        ];
-        let flared = unpremultiplied(premultiplied);
-        let keep = self.blend_with_original;
-        [
-            flared[0] * (1.0 - keep) + pixel[0] * keep,
-            flared[1] * (1.0 - keep) + pixel[1] * keep,
-            flared[2] * (1.0 - keep) + pixel[2] * keep,
-            flared[3] * (1.0 - keep) + pixel[3] * keep,
-        ]
+        let mut result = pixel;
+        self.project(width as f32, height as f32)
+            .line(row as f32 + 0.5)
+            .apply(&mut result, column as f32 + 0.5);
+        result
     }
-}
-
-fn add_tinted(emission: &mut [f32; 3], tint: [f32; 3], weight: f32) {
-    if weight <= 0.0 {
-        return;
-    }
-    for (target, channel) in emission.iter_mut().zip(tint.iter()) {
-        *target += channel * weight;
-    }
-}
-
-fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
-    let span = edge1 - edge0;
-    if span.abs() <= 1.0e-9 {
-        return if value < edge0 { 0.0 } else { 1.0 };
-    }
-    let t = ((value - edge0) / span).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn unpremultiplied(sample: [f32; 4]) -> [f32; 4] {
-    let alpha = sample[3].clamp(0.0, 1.0);
-    if alpha <= 0.0 {
-        return [0.0; 4];
-    }
-    [
-        sample[0] / alpha,
-        sample[1] / alpha,
-        sample[2] / alpha,
-        alpha,
-    ]
 }
 
 /// Applies the flare to a whole frame, returning whether anything changed.
@@ -444,11 +369,14 @@ pub fn lens_flare_frame_f32(
     height: usize,
     grade: LensFlareGrade,
 ) -> bool {
+    if grade.is_identity() {
+        return false;
+    }
     let mut checkpoint = || Ok::<(), std::convert::Infallible>(());
     apply_lens_flare_f32_controlled(pixels, width, height, grade, &mut checkpoint).unwrap_or(false)
 }
 
-/// Applies the flare to a frame, premultiplying exactly like the effect graph.
+/// Applies one projected light field in place on straight working pixels.
 ///
 /// # Errors
 ///
@@ -465,30 +393,115 @@ pub(crate) fn apply_lens_flare_f32_controlled<E>(
         return Ok(false);
     }
     if grade.is_identity() {
-        return Ok(false);
+        return Ok(true);
     }
-    premultiply_rgba_controlled(working, checkpoint)?;
-    for row in 0..height {
-        checkpoint()?;
-        for column in 0..width {
-            let index = row * width + column;
-            let pixel = unpremultiplied(working[index]);
-            let flared = grade.apply(pixel, column, row, width, height);
-            working[index] = [
-                flared[0] * flared[3],
-                flared[1] * flared[3],
-                flared[2] * flared[3],
-                flared[3],
-            ];
-        }
-    }
-    unpremultiply_rgba_controlled(working, checkpoint)?;
+    checkpoint()?;
+    let projection = grade.project(width as f32, height as f32);
+    let rows = (16384 / width).max(1).min(height);
+    crate::parallel::render_strides_controlled(
+        working,
+        width * rows,
+        crate::parallel::worker_count(height),
+        |first, band| {
+            for (i, row) in band.chunks_exact_mut(width).enumerate() {
+                let line = projection.line((first / width + i) as f32 + 0.5);
+                if line.is_empty() {
+                    continue;
+                }
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    line.apply(pixel, x as f32 + 0.5);
+                }
+            }
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
+    checkpoint()?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lens_flare_uses_coverage_once_and_keeps_invisible_colour() {
+        let grade = LensFlareGrade::new(300., 0.25, [16.5, 10.5], LensFlareType::Prime35).unwrap();
+        let intensity = [
+            1.85 + 0.35 * (1. + 1. + 0.95),
+            1.85 * 0.92 + 0.35 * (0.75 + 0.60 + 0.55),
+            1.85 * 0.78 + 0.35 * (0.35 + 0.25 + 0.30),
+        ];
+        for alpha in [0., 1e-22, 1. / 65535., 0.25, 1.] {
+            let src = [2., -0.5, 3., alpha];
+            let mut pixels = vec![src; 33 * 21];
+            assert!(lens_flare_frame_f32(&mut pixels, 33, 21, grade));
+            let out = pixels[10 * 33 + 16];
+            assert_eq!(out, grade.apply(src, 16, 10, 33, 21));
+            assert_eq!(out[3], src[3]);
+            if alpha == 0. {
+                assert_eq!(out, src);
+            } else {
+                for i in 0..3 {
+                    assert!((out[i] - src[i] - intensity[i] * 2.25).abs() < 2e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lens_flare_reference_grid_projects_the_core_streak_and_ghost_train() {
+        for lens in [
+            LensFlareType::Zoom50To300,
+            LensFlareType::Prime35,
+            LensFlareType::Prime105,
+        ] {
+            let grade = LensFlareGrade::new(250., 0., [330., 252.], lens)
+                .unwrap()
+                .with_reference_grid([1024, 512])
+                .unwrap();
+            for y in 0..64 {
+                for x in 0..256 {
+                    let u = x as f32 + 0.5;
+                    let v = y as f32 + 0.5;
+                    let preview = grade.emission_at(u, v, 256., 64.);
+                    let reference = grade.emission_at(u * 4., v * 8., 1024., 512.);
+                    for (a, b) in preview.into_iter().zip(reference) {
+                        assert!((a - b).abs() < 2e-6);
+                    }
+                }
+            }
+            let packet = grade.gpu_words(256, 64);
+            assert_eq!(packet.len() * 4, 208);
+            assert_eq!(f32::from_bits(packet[4]), 82.5);
+            assert_eq!(f32::from_bits(packet[5]), 31.5);
+        }
+    }
+
+    #[test]
+    fn lens_flare_distant_coordinates_do_not_overflow_or_change_coverage() {
+        let grade =
+            LensFlareGrade::new(300., 0., [f32::MAX, -f32::MAX], LensFlareType::Zoom50To300)
+                .unwrap()
+                .with_reference_grid([1, 1])
+                .unwrap();
+        assert!(grade.gpu_words(8192, 8192).iter().all(|&w| f32::from_bits(w).is_finite()));
+        let mut pixels = floor_frame(16, 8);
+        let original = pixels.clone();
+        assert!(lens_flare_frame_f32(&mut pixels, 16, 8, grade));
+        assert_eq!(pixels, original);
+    }
+
+    #[test]
+    fn lens_flare_cancellation_does_not_leave_premultiplied_pixels() {
+        let original = vec![[3., -0.25, 1., 1e-6]; 128 * 192];
+        let mut pixels = original.clone();
+        let result =
+            apply_lens_flare_f32_controlled(&mut pixels, 128, 192, grade(), &mut || Err(()));
+        assert_eq!(result, Err(()));
+        assert_eq!(pixels, original);
+    }
 
     fn grade() -> LensFlareGrade {
         LensFlareGrade::new(100.0, 0.0, [16.0, 9.0], LensFlareType::Prime35).expect("valid grade")

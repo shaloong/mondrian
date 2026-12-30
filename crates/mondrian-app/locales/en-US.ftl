@@ -2840,9 +2840,9 @@ parameter-mondrian-effect-builtin-lens-flare-brightness-label = Flare Brightness
 parameter-mondrian-effect-builtin-lens-flare-centre-x-label = Flare Center X
 parameter-mondrian-effect-builtin-lens-flare-centre-y-label = Flare Center Y
 parameter-mondrian-effect-builtin-lens-flare-lens-type-label = Lens Type
-parameter-mondrian-effect-lens-flare-lens-type-zoom-50-300 = 50-300mm Zoom
-parameter-mondrian-effect-lens-flare-lens-type-prime-35 = 35mm Prime
-parameter-mondrian-effect-lens-flare-lens-type-prime-105 = 105mm Prime
+parameter-mondrian-effect-lens-flare-lens-type-zoom-50-300 = 50–300 mm Zoom
+parameter-mondrian-effect-lens-flare-lens-type-prime-35 = 35 mm Prime
+parameter-mondrian-effect-lens-flare-lens-type-prime-105 = 105 mm Prime
 
 ## Lens Distortion 镜头畸变
 effect-lens-distortion = Lens Distortion

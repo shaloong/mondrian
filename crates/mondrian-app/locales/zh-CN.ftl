@@ -2765,12 +2765,12 @@ effect-lens-flare = 镜头光晕
 parameter-group-lens-flare = 镜头光晕
 parameter-mondrian-effect-builtin-lens-flare-blend-with-original-label = 与原始图像混合
 parameter-mondrian-effect-builtin-lens-flare-brightness-label = 光晕亮度
-parameter-mondrian-effect-builtin-lens-flare-centre-x-label = 中心 X
-parameter-mondrian-effect-builtin-lens-flare-centre-y-label = 中心 Y
+parameter-mondrian-effect-builtin-lens-flare-centre-x-label = 光晕中心 X
+parameter-mondrian-effect-builtin-lens-flare-centre-y-label = 光晕中心 Y
 parameter-mondrian-effect-builtin-lens-flare-lens-type-label = 镜头类型
-parameter-mondrian-effect-lens-flare-lens-type-zoom-50-300 = 50-300mm 变焦
-parameter-mondrian-effect-lens-flare-lens-type-prime-35 = 35mm 定焦
-parameter-mondrian-effect-lens-flare-lens-type-prime-105 = 105mm 定焦
+parameter-mondrian-effect-lens-flare-lens-type-zoom-50-300 = 50–300 mm 变焦
+parameter-mondrian-effect-lens-flare-lens-type-prime-35 = 35 mm 定焦
+parameter-mondrian-effect-lens-flare-lens-type-prime-105 = 105 mm 定焦
 
 ## Lens Distortion 镜头畸变
 effect-lens-distortion = 镜头畸变

@@ -220,7 +220,7 @@ pub(super) static LENS_FLARE: Builtin = Builtin {
                     }
                     None => crate::LensFlareType::Zoom50To300,
                 };
-            let grade = crate::LensFlareGrade::new(
+            let mut grade = crate::LensFlareGrade::new(
                 effect.evaluate_f32_parameter(&brightness_id, context.time, 100.0),
                 effect.evaluate_f32_parameter(&blend_id, context.time, 0.0) / 100.0,
                 [
@@ -234,6 +234,15 @@ pub(super) static LENS_FLARE: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
+            if let Some(grid) = reference_grid(effect, FLARE_GRID)? {
+                grade = grade.with_reference_grid(grid).map_err(|_| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "lens flare reference grid requires positive dimensions".to_owned(),
+                    }
+                })?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::LensFlare { grade });
             }

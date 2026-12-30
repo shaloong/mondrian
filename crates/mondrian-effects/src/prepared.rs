@@ -649,6 +649,8 @@ pub(crate) fn validate_effect_schema_in_project(
         })?;
     let resolved = if crate::effect::uses_legacy_sharpen_gain(effect) {
         std::borrow::Cow::Owned(crate::effect::legacy_sharpen_properties())
+    } else if let Some(properties) = crate::effect::legacy_lens_flare_properties(effect) {
+        std::borrow::Cow::Owned(properties)
     } else {
         definition.resolved_properties(geometry).map_err(|error| {
             EffectGraphBuildError::InvalidAuthorState {

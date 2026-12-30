@@ -915,6 +915,7 @@ impl EffectRenderOp {
                 let (params, extra) = grade.gpu_controls();
                 params.map(f32::to_bits).hash(state);
                 extra.map(f32::to_bits).hash(state);
+                grade.reference_grid().hash(state);
             }
             EffectRenderOp::PolarCoordinates { grade } => {
                 for value in grade.gpu_controls() {

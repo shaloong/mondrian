@@ -35,7 +35,7 @@ use crate::{
     EffectExecutionContract, EffectExecutionContractViolation, EffectGraphTopology,
     EffectResourceLifetime, EffectRoiPropagation,
 };
-pub(crate) use authoring::accept_legacy_twirl_angle;
+pub(crate) use authoring::{accept_legacy_twirl_angle, legacy_lens_flare_properties};
 #[cfg(test)]
 use mondrian_core::NormalizedCurvePoint;
 use mondrian_core::{
@@ -6005,6 +6005,8 @@ pub fn legacy_color_wheel_properties() -> PropertyBag {
 
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
+        (EffectType::LensFlare, "centre_x" | "centre_y") => ParameterUnit::Pixels,
+        (EffectType::LensFlare, "brightness" | "blend_with_original") => ParameterUnit::Percent,
         // COL-09 Stage A three-way wheel blocks: the two angle rows of each
         // block are Degrees, the saturation row is Percent. Everything else
         // (tonal thresholds/softness, levels and pickers) is Unitless.
@@ -7825,7 +7827,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::LensFlare => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },

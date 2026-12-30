@@ -272,6 +272,7 @@ pub(super) fn properties(kind: &EffectType) -> PropertyBag {
 
 const FLIP_GRID: &str = "flip_reference_grid_v1";
 const LENS_GRID: &str = "lens_reference_grid_v1";
+const FLARE_GRID: &str = "lens_flare_reference_grid_v1";
 const RADIAL_GRID: &str = "radial_reference_grid_v1";
 const RIPPLE_GRID: &str = "ripple_reference_grid_v1";
 const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
@@ -316,6 +317,28 @@ pub(crate) fn accept_legacy_twirl_angle(
     Ok(true)
 }
 
+/// The original flare used the same pixel and percentage values, but
+/// declared all five fields unitless. Select one whole schema, so a mix
+/// of old and new descriptors cannot bypass the regular binding check.
+pub(crate) fn legacy_lens_flare_properties(effect: &EffectNode) -> Option<PropertyBag> {
+    if effect.effect_type != EffectType::LensFlare
+        || effect.params.get(FLARE_GRID).is_some()
+        || !effect
+            .properties
+            .iter()
+            .all(|(_, p)| p.descriptor.schema.unit == ParameterUnit::Unitless)
+    {
+        return None;
+    }
+    let mut legacy = PropertyBag::default();
+    for (_, p) in properties(&EffectType::LensFlare).iter() {
+        let mut descriptor = p.descriptor.clone();
+        descriptor.schema.unit = ParameterUnit::Unitless;
+        legacy.define(descriptor);
+    }
+    Some(legacy)
+}
+
 /// Bind the sampling convention at authoring time. Unversioned projects
 /// keep their literal coordinates and interpolation rules.
 pub(super) fn initialize_instance(
@@ -337,6 +360,25 @@ pub(super) fn initialize_instance(
     let Some(geometry) = geometry else {
         return Ok(());
     };
+    if effect.effect_type == EffectType::LensFlare {
+        // Edge coordinates: the 102.4-pixel light on the 256-square
+        // template stays at 40% on both axes, without a half-pixel shift.
+        let grid = [geometry.width(), geometry.height()];
+        for (key, n) in ["centre_x", "centre_y"].into_iter().zip(grid) {
+            effect
+                .properties
+                .set_static_value(
+                    &effect.effect_type.property_path(key),
+                    PropertyValue::Float(n as f32 * 0.4),
+                )
+                .map_err(|error| EffectDefinitionError::InvalidProjectProperties {
+                    effect_key: effect.effect_type.key(),
+                    reason: error.to_string(),
+                })?;
+        }
+        effect.params[FLARE_GRID] = serde_json::json!(grid);
+        return Ok(());
+    }
     // A relative centre displacement scales with the project grid but
     // does not require the half-pixel bias of an absolute point.
     if effect.effect_type == EffectType::Offset {
