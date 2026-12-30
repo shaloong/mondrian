@@ -2802,13 +2802,13 @@ parameter-mondrian-effect-builtin-threshold-level-label = 阈值
 ## Color Offset 颜色偏移
 effect-color-offset = 颜色偏移
 parameter-group-color-offset = 颜色偏移
-parameter-mondrian-effect-builtin-color-offset-blue-phase-label = 蓝色相位
-parameter-mondrian-effect-builtin-color-offset-green-phase-label = 绿色相位
-parameter-mondrian-effect-builtin-color-offset-overflow-label = 溢出
+parameter-mondrian-effect-builtin-color-offset-blue-phase-label = 蓝通道水平相位
+parameter-mondrian-effect-builtin-color-offset-green-phase-label = 绿通道水平相位
+parameter-mondrian-effect-builtin-color-offset-overflow-label = 边界处理
 parameter-mondrian-effect-color-offset-overflow-wrap = 环绕
-parameter-mondrian-effect-color-offset-overflow-clamp = 截取
+parameter-mondrian-effect-color-offset-overflow-clamp = 延伸边缘
 parameter-mondrian-effect-color-offset-overflow-mirror = 镜像
-parameter-mondrian-effect-builtin-color-offset-red-phase-label = 红色相位
+parameter-mondrian-effect-builtin-color-offset-red-phase-label = 红通道水平相位
 
 ## Mosaic 马赛克
 effect-mosaic = 马赛克

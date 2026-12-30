@@ -3261,7 +3261,7 @@ impl EffectRenderOp {
             EffectRenderOp::Extract { .. } => 1,
             EffectRenderOp::BrightnessContrast { .. } => 1,
             EffectRenderOp::Levels { .. } => 1,
-            EffectRenderOp::ColorOffset { .. } => 2,
+            EffectRenderOp::ColorOffset { grade } => 1 + grade.source_taps(),
             EffectRenderOp::Offset { grade } => {
                 if grade.may_require_filtering() {
                     4
@@ -4265,9 +4265,7 @@ fn instantiate_effect_node_in_project(
         params,
         is_enabled: true,
     };
-    if let Some(geometry) = project_geometry {
-        authoring::initialize_instance(&mut node, geometry)?;
-    }
+    authoring::initialize_instance(&mut node, project_geometry)?;
     Ok(node)
 }
 
@@ -7757,7 +7755,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::ColorOffset => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },

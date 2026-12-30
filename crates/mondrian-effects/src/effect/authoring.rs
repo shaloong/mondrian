@@ -278,6 +278,8 @@ const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
 const OFFSET_GRID: &str = "offset_reference_grid_v1";
 const MIRROR_GRID: &str = "mirror_reference_grid_v1";
+const COLOR_OFFSET_SAMPLING: &str = "color_offset_sampling_v1";
+const COLOR_OFFSET_ACTUAL: &str = "actual";
 
 /// The first Twirl descriptor represented degrees as an unbounded unitless
 /// float. This is a read-only admission rule, not a schema rewrite. Validate
@@ -313,12 +315,24 @@ pub(crate) fn accept_legacy_twirl_angle(
     Ok(true)
 }
 
-/// Bind authored pixel centres once. Templates and legacy effects without
-/// a reference retain their literal coordinates, including (128,128).
+/// Bind the sampling convention at authoring time. Unversioned projects
+/// keep their literal coordinates and interpolation rules.
 pub(super) fn initialize_instance(
     effect: &mut EffectNode,
-    geometry: EffectProjectGeometry,
+    geometry: Option<EffectProjectGeometry>,
 ) -> Result<(), EffectDefinitionError> {
+    // Legacy colour offsets have no version field. New literal instances
+    // must opt into coverage-aware sampling even without a project grid.
+    if effect.effect_type == EffectType::ColorOffset {
+        effect.params[COLOR_OFFSET_SAMPLING] = match geometry {
+            Some(grid) => serde_json::json!([grid.width(), grid.height()]),
+            None => serde_json::json!(COLOR_OFFSET_ACTUAL),
+        };
+        return Ok(());
+    }
+    let Some(geometry) = geometry else {
+        return Ok(());
+    };
     // A relative centre displacement scales with the project grid but
     // does not require the half-pixel bias of an absolute point.
     if effect.effect_type == EffectType::Offset {

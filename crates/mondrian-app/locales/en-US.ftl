@@ -2874,13 +2874,13 @@ parameter-mondrian-effect-builtin-threshold-level-label = Level
 ## Color Offset 颜色偏移
 effect-color-offset = Color Offset
 parameter-group-color-offset = Color Offset
-parameter-mondrian-effect-builtin-color-offset-blue-phase-label = Blue Phase
-parameter-mondrian-effect-builtin-color-offset-green-phase-label = Green Phase
-parameter-mondrian-effect-builtin-color-offset-overflow-label = Overflow
+parameter-mondrian-effect-builtin-color-offset-blue-phase-label = Blue Horizontal Phase
+parameter-mondrian-effect-builtin-color-offset-green-phase-label = Green Horizontal Phase
+parameter-mondrian-effect-builtin-color-offset-overflow-label = Edge Handling
 parameter-mondrian-effect-color-offset-overflow-wrap = Wrap
-parameter-mondrian-effect-color-offset-overflow-clamp = Clamp
+parameter-mondrian-effect-color-offset-overflow-clamp = Repeat Edge
 parameter-mondrian-effect-color-offset-overflow-mirror = Mirror
-parameter-mondrian-effect-builtin-color-offset-red-phase-label = Red Phase
+parameter-mondrian-effect-builtin-color-offset-red-phase-label = Red Horizontal Phase
 
 ## Mosaic 马赛克
 effect-mosaic = Mosaic

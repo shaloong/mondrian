@@ -1735,6 +1735,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
             usize::try_from(crate::MagnifyGrade::gpu_upload_bytes(width, height))
                 .unwrap_or(usize::MAX)
         }
+        EffectRenderOp::ColorOffset { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
         EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
         EffectRenderOp::RadialBlur { grade } => grade.projection_bytes(width, height),

@@ -1010,7 +1010,7 @@ impl EffectGpuSpatialPass {
             Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
             Self::LinearColorKey { .. } => 0,
-            Self::ColorOffset { grade } => grade.halo_pixels(),
+            Self::ColorOffset { .. } => 0,
             // Same reach as the horizontal halo.
             Self::RoughenEdges { grade } => grade.halo_pixels(),
             // The blur window can be as wide as the frame.

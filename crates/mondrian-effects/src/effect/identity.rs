@@ -595,6 +595,9 @@ impl EffectRenderOp {
                     phase.to_bits().hash(state);
                 }
                 grade.overflow().as_u32().hash(state);
+                if grade.sampling() != crate::color_offset::Sampling::Legacy {
+                    grade.sampling().hash(state);
+                }
             }
             EffectRenderOp::Extract { grade } => {
                 let (params, color, extra) = grade.gpu_controls();

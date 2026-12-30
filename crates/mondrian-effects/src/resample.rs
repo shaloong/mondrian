@@ -18,6 +18,33 @@ pub(crate) fn reference_midpoint(grid: [u32; 2], limit: f32) -> Option<[f32; 2]>
     Some(grid.map(|n| (n - 1) as f32 * 0.5))
 }
 
+/// Resolve the inverse translation x−shift·actual/reference once per axis.
+/// The signed integer origin is left unbounded until the caller applies
+/// its wrap, mirror or clamp convention to each tap.
+pub(crate) fn translation_phase(
+    shift: f32,
+    actual: usize,
+    reference: Option<u32>,
+) -> (i64, [f32; 2]) {
+    if actual <= 1 || shift == 0. {
+        return (0, [1., 0.]);
+    }
+    let period = reference.map_or(actual as f64, f64::from);
+    let scaled = f64::from(shift.abs()) * actual as f64;
+    let whole = (scaled / period).floor() as i64;
+    let remainder = scaled % period;
+    // Derive each weight directly so tiny coverage survives at either end.
+    let fraction = (remainder / period) as f32;
+    let complement = ((period - remainder) / period) as f32;
+    if shift < 0. {
+        (whole, [complement, fraction])
+    } else if remainder == 0. {
+        (-whole, [1., 0.])
+    } else {
+        (-whole - 1, [fraction, complement])
+    }
+}
+
 /// Positive bilinear weights avoid losing tiny coverage by cancellation
 /// at the right/bottom edge of a transparent texel.
 pub(crate) fn sample_q24<const STRAIGHT: bool>(

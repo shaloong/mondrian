@@ -158,25 +158,12 @@ impl OffsetGrade {
             };
         }
         let axis = |index: usize, len: usize| {
-            if len == 1 {
-                return (0, [1., 0.]);
-            }
-            let period = self.reference_grid.map_or(len as f64, |g| f64::from(g[index]));
-            let shift = f64::from(self.shift[index]);
-            let scaled = (shift.abs() % period) * len as f64;
-            let whole = (scaled / period).floor() as usize;
-            let remainder = scaled % period;
-            // Compute both weights directly. Forming 1-f32(1-e) loses
-            // narrow seams next to an uncovered pixel even at modest sizes.
-            let fraction = (remainder / period) as f32;
-            let complement = ((period - remainder) / period) as f32;
-            if shift <= 0. {
-                (whole, [complement, fraction])
-            } else if remainder == 0. {
-                ((len - whole) % len, [1., 0.])
-            } else {
-                (len - whole - 1, [fraction, complement])
-            }
+            let (origin, weights) = crate::resample::translation_phase(
+                self.shift[index],
+                len,
+                self.reference_grid.map(|grid| grid[index]),
+            );
+            (crate::resample::wrap_index(origin, len), weights)
         };
         let (x, [l, r]) = axis(0, width);
         let (y, [t, b]) = axis(1, height);

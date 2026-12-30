@@ -7744,6 +7744,82 @@ fn author_color_offset(parameters: &[(&str, PropertyValue)]) -> EffectNode {
 }
 
 #[test]
+fn color_offset_distinguishes_legacy_and_new_literal_instances_on_transparent_sources() {
+    let node = author_color_offset(&[
+        ("red_phase", PropertyValue::Float(0.5)),
+        ("green_phase", PropertyValue::Float(1.)),
+    ]);
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |effect| compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let current = compile(saved);
+    let mut legacy = node;
+    legacy.params = serde_json::json!({});
+    let old = compile(legacy);
+    assert_ne!(old.semantic_fingerprint(), current.semantic_fingerprint());
+    for (graph, expected) in [(old, [6., -5., 0.3, 0.5]), (current, [2., 0., 0.3, 0.5])] {
+        let grade = color_offset_op(graph.graph()).unwrap();
+        let mut pair = [[10., -5., 8., 0.], [2., 1., 0.3, 0.5]];
+        assert!(grade.apply(&mut pair, 2, 1));
+        assert_eq!(pair, [[10., -5., 8., 0.], expected]);
+    }
+}
+
+#[test]
+fn color_offset_compiles_project_grid_phases_and_charges_only_row_snapshots() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let kind = EffectType::ColorOffset;
+    let mut node = instantiate_effect_node_with_project_geometry(kind.clone(), geometry).unwrap();
+    node.apply_property_mutation(PropertyMutation::SetStaticValue {
+        path: kind.property_path("red_phase"),
+        value: PropertyValue::Float(480.),
+    })
+    .unwrap();
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compiled = compile_clip_effect_graph(&[saved], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+        panic!("expected one spatial pass");
+    };
+    let crate::EffectGpuSpatialPass::ColorOffset { grade } = pass else {
+        panic!("expected colour offset");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        (u32::MAX, 0)
+    );
+    assert_eq!(
+        grade.gpu_controls_for_width(13),
+        [[-4., 0., 0., 2.], [0.25, 1., 1., 1.], [0.75, 0., 0., 0.]]
+    );
+    let op = EffectRenderOp::ColorOffset { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        1_048_576
+    );
+    for bad in [
+        serde_json::json!([0, 5]),
+        serde_json::json!("invalid"),
+        serde_json::Value::Null,
+    ] {
+        node.params["color_offset_sampling_v1"] = bad;
+        assert!(matches!(
+            build_effect_render_graph(std::slice::from_ref(&node), tt(0), TEST_WORKING_SPACE),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
+    }
+}
+
+#[test]
 fn color_offset_defaults_compile_to_identity() {
     let effect = instantiate_effect_node(EffectType::ColorOffset)
         .expect("colour offset effect should instantiate");

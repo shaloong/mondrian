@@ -493,6 +493,22 @@ pub(super) static COLOR_OFFSET: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
+            use crate::color_offset::Sampling;
+            let sampling = match effect.params.get(COLOR_OFFSET_SAMPLING) {
+                None => Sampling::Legacy,
+                Some(value) if value.as_str() == Some(COLOR_OFFSET_ACTUAL) => Sampling::Actual,
+                Some(_) => {
+                    let [width, _] = reference_grid(effect, COLOR_OFFSET_SAMPLING)?
+                        .filter(|grid| !grid.contains(&0))
+                        .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "colour offset requires a positive reference grid".to_owned(),
+                        })?;
+                    Sampling::Project(width)
+                }
+            };
+            let grade = grade.with_sampling(sampling);
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::ColorOffset { grade });
             }
