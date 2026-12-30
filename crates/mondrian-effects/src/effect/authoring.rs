@@ -278,6 +278,7 @@ const RIPPLE_GRID: &str = "ripple_reference_grid_v1";
 const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
 const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
+const EYEDROPPER_GRID: &str = "eyedropper_reference_grid_v1";
 const OFFSET_GRID: &str = "offset_reference_grid_v1";
 const MIRROR_GRID: &str = "mirror_reference_grid_v1";
 const COLOR_OFFSET_SAMPLING: &str = "color_offset_sampling_v1";
@@ -393,6 +394,7 @@ pub(super) fn initialize_instance(
         EffectType::Mirror => (MIRROR_GRID, crate::MIRROR_MAX_CENTRE_PIXELS),
         EffectType::Twirl => (TWIRL_GRID, f32::MAX),
         EffectType::Magnify => (MAGNIFY_GRID, f32::MAX),
+        EffectType::EyedropperFill => (EYEDROPPER_GRID, crate::EYEDROPPER_MAX_COORDINATE),
         EffectType::LensDistortion => (
             LENS_GRID,
             crate::lens_distortion::LENS_DISTORTION_MAX_CENTRE_PIXELS,
@@ -406,7 +408,12 @@ pub(super) fn initialize_instance(
     };
     let midpoint = crate::resample::reference_midpoint(grid, limit)
         .ok_or_else(|| invalid("invalid reference grid for view centre".to_owned()))?;
-    for (key, centre) in ["centre_x", "centre_y"].into_iter().zip(midpoint) {
+    let keys = if effect.effect_type == EffectType::EyedropperFill {
+        ["sample_x", "sample_y"]
+    } else {
+        ["centre_x", "centre_y"]
+    };
+    for (key, centre) in keys.into_iter().zip(midpoint) {
         effect
             .properties
             .set_static_value(

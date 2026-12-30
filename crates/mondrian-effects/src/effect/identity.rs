@@ -775,6 +775,9 @@ impl EffectRenderOp {
                 grade.preserve_alpha().hash(state);
                 grade.blend_with_original().to_bits().hash(state);
                 grade.luminance_coefficients().map(f32::to_bits).hash(state);
+                if let Some(grid) = grade.reference_grid() {
+                    grid.hash(state);
+                }
             }
             EffectRenderOp::Checkerboard { grade } => {
                 let (params, color, extra0) = grade.gpu_controls();

@@ -3330,12 +3330,12 @@ parameter-group-eyedropper-fill = Eyedropper Fill
 parameter-mondrian-effect-builtin-eyedropper-fill-sample-x-label = Sample Point X
 parameter-mondrian-effect-builtin-eyedropper-fill-sample-y-label = Sample Point Y
 parameter-mondrian-effect-builtin-eyedropper-fill-sample-radius-label = Sample Radius
-parameter-mondrian-effect-builtin-eyedropper-fill-average-mode-label = Average Pixel Colour
+parameter-mondrian-effect-builtin-eyedropper-fill-average-mode-label = Sampling Method
 parameter-mondrian-effect-builtin-eyedropper-fill-preserve-alpha-label = Preserve Original Alpha
 parameter-mondrian-effect-builtin-eyedropper-fill-blend-with-original-label = Blend with Original
-parameter-mondrian-effect-eyedropper-fill-average-mode-mean = Mean
-parameter-mondrian-effect-eyedropper-fill-average-mode-median = Median
-parameter-mondrian-effect-eyedropper-fill-average-mode-mode = Mode
+parameter-mondrian-effect-eyedropper-fill-average-mode-mean = Coverage-Weighted Mean
+parameter-mondrian-effect-eyedropper-fill-average-mode-median = Lower Median
+parameter-mondrian-effect-eyedropper-fill-average-mode-mode = Most Frequent Color
 parameter-mondrian-effect-eyedropper-fill-average-mode-luminance = Luminance
 
 effect-checkerboard = Checkerboard

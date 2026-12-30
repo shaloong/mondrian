@@ -13993,7 +13993,7 @@ fn author_eyedropper_fill(parameter: &str, value: PropertyValue) -> EffectNode {
 }
 
 #[test]
-fn eyedropper_fill_defaults_build_one_cpu_stage() {
+fn eyedropper_fill_defaults_build_one_spatial_stage() {
     let definition =
         effect_definition(&EffectType::EyedropperFill).expect("eyedropper fill definition");
     assert_eq!(
@@ -14048,7 +14048,71 @@ fn eyedropper_fill_defaults_build_one_cpu_stage() {
             _ => None,
         })
         .expect("the graph keeps the authored operation");
-    assert!(crate::gpu_pipeline::spatial_pass_for(op).is_none());
+    assert!(matches!(
+        crate::gpu_pipeline::spatial_pass_for(op),
+        Some(crate::EffectGpuSpatialPass::EyedropperFill { grade: actual }) if grade == actual
+    ));
+}
+
+#[test]
+fn eyedropper_fill_resolves_project_coordinates_and_budgets_the_actual_grid() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::EyedropperFill, geometry)
+            .unwrap();
+    node.properties
+        .set_static_value(
+            &EffectType::EyedropperFill.property_path("sample_radius"),
+            PropertyValue::Float(0.5),
+        )
+        .unwrap();
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let compiled = compile(saved);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::EyedropperFill { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected one eyedropper_fill pass");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.sample(), [959.5, 539.5]);
+    assert_eq!(grade.sample_window(9, 5), Some([4, 2, 1, 1]));
+    let op = EffectRenderOp::EyedropperFill { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        0
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let old = compile(legacy);
+    assert_ne!(compiled.semantic_fingerprint(), old.semantic_fingerprint());
+    assert_eq!(
+        eyedropper_fill_op(old.graph()).unwrap().sample_window(9, 5),
+        Some([8, 4, 1, 1])
+    );
+    let input = std::array::from_fn::<_, 9, _>(|i| [i as f32, -1., 3., 1.]);
+    let execute = |graph: &crate::CompiledEffectGraph| {
+        crate::apply_compiled_effect_graph_rgba_f32(emboss_view(&input), graph, 0).unwrap()
+    };
+    assert_eq!(execute(&compiled).pixels(), &[input[4]; 9]);
+    assert_eq!(execute(&old).pixels(), &[input[8]; 9]);
+    node.params["eyedropper_reference_grid_v1"] = serde_json::json!([0, 1]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
 }
 
 #[test]

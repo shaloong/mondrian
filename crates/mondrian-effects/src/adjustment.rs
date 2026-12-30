@@ -1721,6 +1721,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
     match op {
         EffectRenderOp::Emboss { grade } => grade.plan().scratch_bytes(width, height),
         EffectRenderOp::ColorEmboss { grade } => grade.plan().scratch_bytes(width, height),
+        EffectRenderOp::EyedropperFill { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::LumaKeyMatte { prepared } if prepared.thin_pixels() != 0.0 => {
             (width as usize).saturating_mul(height as usize)
         }

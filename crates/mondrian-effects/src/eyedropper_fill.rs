@@ -31,10 +31,8 @@
 //!
 //! # Dimensions
 //!
-//! `sample_radius` only ever enters the window bounds as `±radius`; it is never
-//! multiplied by a frame dimension. The only product with the frame size is the
-//! pixel index `row * width + column`. Both window bounds are asserted inside the
-//! frame while debug assertions are enabled.
+//! The project grid, when present, projects the sample point by pixel centres.
+//! The radius stays in actual pixels, bounding the window at 401 × 401.
 //!
 //! # Alpha
 //!
@@ -43,15 +41,10 @@
 //! `fill = (colour * fill_alpha, fill_alpha)`. `fill_alpha` is one, or the
 //! pixel's own coverage when `preserve_alpha` is on, so the kernel may turn a
 //! transparent pixel opaque: that is why the effect declares a coverage-operation
-//! alpha contract. The frame is premultiplied and unpremultiplied exactly once.
-//!
-//! Every output pixel reads the same window, so there is no row-band parallelism
-//! to exploit here: the kernel is a plain serial loop that checkpoints every
-//! [`CHECKPOINT_STRIDE`] output pixels.
+//! alpha contract. Reduce once, then write straight output in parallel bands.
+//! Only the order statistics require a temporary window buffer.
 
 use mondrian_core::WorkingColorSpace;
-
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
 
 /// Smallest sample radius the author surface can express, in pixels.
 pub const EYEDROPPER_MIN_RADIUS: f32 = 0.5;
@@ -164,9 +157,9 @@ impl AverageMode {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Mean => "均值",
-            Self::Median => "中位数",
-            Self::Mode => "众数",
+            Self::Mean => "覆盖率加权均值",
+            Self::Median => "下中位数",
+            Self::Mode => "最常见颜色",
             Self::Luminance => "亮度均值",
         }
     }
@@ -176,6 +169,7 @@ impl AverageMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EyedropperFillGrade {
     sample: [f32; 2],
+    reference_grid: Option<[u32; 2]>,
     radius: f32,
     mode: AverageMode,
     preserve_alpha: bool,
@@ -214,6 +208,7 @@ impl EyedropperFillGrade {
         validate_numbers(sample, radius, blend_with_original)?;
         Ok(Self {
             sample,
+            reference_grid: None,
             radius,
             mode,
             preserve_alpha,
@@ -238,12 +233,23 @@ impl EyedropperFillGrade {
         let mode = AverageMode::from_key(mode_key).ok_or(EyedropperFillError::Mode)?;
         Ok(Self {
             sample,
+            reference_grid: None,
             radius,
             mode,
             preserve_alpha,
             blend_with_original,
             luminance_coefficients: space.luminance_coefficients(),
         })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Option<Self> {
+        crate::resample::reference_midpoint(grid, EYEDROPPER_MAX_COORDINATE)?;
+        self.reference_grid = Some(grid);
+        Some(self)
+    }
+
+    pub(crate) fn reference_grid(self) -> Option<[u32; 2]> {
+        self.reference_grid
     }
 
     /// Sample point in pixel coordinates.
@@ -288,6 +294,31 @@ impl EyedropperFillGrade {
         self.blend_with_original >= 1.0 - BLEND_EPSILON
     }
 
+    /// Shared CPU and device window as [left, top, width, height].
+    #[must_use]
+    pub fn sample_window(&self, width: u32, height: u32) -> Option<[u32; 4]> {
+        let w = self.window(width as usize, height as usize)?;
+        Some([
+            w.x0 as u32,
+            w.y0 as u32,
+            (w.x1 - w.x0 + 1) as u32,
+            (w.y1 - w.y0 + 1) as u32,
+        ])
+    }
+
+    pub(crate) fn scratch_bytes(&self, width: u32, height: u32) -> usize {
+        if self.is_identity() {
+            return 0;
+        }
+        let per_sample = match self.mode {
+            AverageMode::Mean | AverageMode::Luminance => 0,
+            AverageMode::Median => size_of::<[f32; 3]>(),
+            AverageMode::Mode => size_of::<u64>(),
+        };
+        self.window(width as usize, height as usize)
+            .map_or(0, |window| window.area() * per_sample)
+    }
+
     /// The sample window cropped to the frame.
     #[must_use]
     fn window(&self, width: usize, height: usize) -> Option<Window> {
@@ -298,8 +329,14 @@ impl EyedropperFillGrade {
         let max_y = (height - 1) as f64;
         // Clamp the sample point into the frame first, then crop the square
         // window: no wrap and no invented coverage outside the source.
-        let centre_x = f64::from(self.sample[0]).clamp(0.0, max_x);
-        let centre_y = f64::from(self.sample[1]).clamp(0.0, max_y);
+        let project = |axis: usize, actual: usize| {
+            let coordinate = f64::from(self.sample[axis]);
+            self.reference_grid.map_or(coordinate, |grid| {
+                (coordinate + 0.5) * actual as f64 / f64::from(grid[axis]) - 0.5
+            })
+        };
+        let centre_x = project(0, width).clamp(0.0, max_x);
+        let centre_y = project(1, height).clamp(0.0, max_y);
         let radius = f64::from(self.radius);
         let x0 = (centre_x - radius).ceil().clamp(0.0, max_x) as usize;
         let x1 = (centre_x + radius).floor().clamp(0.0, max_x) as usize;
@@ -309,72 +346,134 @@ impl EyedropperFillGrade {
         Some(Window { x0, x1, y0, y1 })
     }
 
-    /// Reduces the sample window to one fill colour.
-    ///
-    /// The returned coverage is the window statistic `A / N`; the fill alpha is
-    /// derived per output pixel from `preserve_alpha` instead.
-    #[must_use]
-    fn fill_colour(
+    fn fill_colour<E>(
         &self,
         source: &[[f32; 4]],
         width: usize,
-        height: usize,
-    ) -> Option<([f32; 3], f32)> {
-        let window = self.window(width, height)?;
-        let mut samples = Vec::with_capacity(window.area());
-        let mut coverage = 0.0_f64;
-        for row in window.y0..=window.y1 {
-            let start = row * width;
-            for column in window.x0..=window.x1 {
-                let pixel = source[start + column];
-                let alpha = pixel[3].clamp(0.0, 1.0);
-                if alpha > 0.0 {
-                    samples.push(([pixel[0], pixel[1], pixel[2]], alpha));
-                    coverage += f64::from(alpha);
+        window: Window,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<[f32; 3]>, E> {
+        let n = window.area();
+        let sample = |i: usize| {
+            let pitch = window.x1 - window.x0 + 1;
+            source[(window.y0 + i / pitch) * width + window.x0 + i % pitch]
+        };
+        checkpoint()?;
+        let mut colours = Vec::new();
+        let mut keys = Vec::new();
+        match self.mode {
+            AverageMode::Median => colours.reserve_exact(n),
+            AverageMode::Mode => keys.reserve_exact(n),
+            AverageMode::Mean | AverageMode::Luminance => {}
+        }
+        let mut sum = [0.0_f64; 3];
+        let mut coverage = 0.0;
+        for i in 0..n {
+            if i != 0 && i % CHECKPOINT_STRIDE == 0 {
+                checkpoint()?;
+            }
+            let [r, g, b, a] = sample(i);
+            let alpha = f64::from(a.clamp(0., 1.));
+            if alpha <= 0. {
+                continue;
+            }
+            let rgb = [r, g, b];
+            coverage += alpha;
+            match self.mode {
+                AverageMode::Median => colours.push(rgb),
+                // Sort by bucket, then by the original row-major offset.
+                AverageMode::Mode => keys.push((u64::from(bucket_key(rgb)) << 32) | i as u64),
+                AverageMode::Mean | AverageMode::Luminance => {
+                    for channel in 0..3 {
+                        sum[channel] += f64::from(rgb[channel]) * alpha;
+                    }
                 }
             }
         }
-        let count = window.area();
-        if samples.is_empty() || coverage <= 0.0 {
-            return None;
+        if coverage == 0. {
+            return Ok(None);
         }
-        let colour = match self.mode {
-            AverageMode::Mean => mean_colour(&samples, coverage),
-            AverageMode::Median => median_colour(&samples),
-            AverageMode::Mode => mode_colour(&samples),
+        let fill = match self.mode {
+            AverageMode::Mean => sum.map(|c| (c / coverage) as f32),
             AverageMode::Luminance => {
-                luminance_colour(&samples, coverage, self.luminance_coefficients)
+                let luma: f64 = sum
+                    .into_iter()
+                    .zip(self.luminance_coefficients)
+                    .map(|(s, k)| s * f64::from(k))
+                    .sum();
+                [(luma / coverage) as f32; 3]
+            }
+            AverageMode::Median => {
+                let rank = (colours.len() - 1) / 2;
+                let mut result = [0.; 3];
+                for (channel, value) in result.iter_mut().enumerate() {
+                    checkpoint()?;
+                    *value = colours
+                        .select_nth_unstable_by(rank, |a, b| a[channel].total_cmp(&b[channel]))
+                        .1[channel];
+                }
+                result
+            }
+            AverageMode::Mode => {
+                checkpoint()?;
+                keys.sort_unstable();
+                checkpoint()?;
+                let winner = keys
+                    .chunk_by(|a, b| a >> 32 == b >> 32)
+                    .max_by_key(|run| (run.len(), std::cmp::Reverse(run[0] as u32)))
+                    .expect("positive coverage guarantees a colour");
+                for chunk in winner.chunks(CHECKPOINT_STRIDE) {
+                    checkpoint()?;
+                    for key in chunk {
+                        let pixel = sample(*key as u32 as usize);
+                        for channel in 0..3 {
+                            sum[channel] += f64::from(pixel[channel]);
+                        }
+                    }
+                }
+                sum.map(|s| (s / winner.len() as f64) as f32)
             }
         };
-        Some((colour, (coverage / count as f64) as f32))
+        Ok(Some(fill))
     }
 
-    /// Writes the fill over a premultiplied frame.
     fn apply<E>(
         &self,
         frame: &mut [[f32; 4]],
+        height: usize,
         fill: [f32; 3],
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
-        let weight = self.blend_with_original;
-        let keep = 1.0 - weight;
-        for (index, pixel) in frame.iter_mut().enumerate() {
-            if index % CHECKPOINT_STRIDE == 0 {
-                checkpoint()?;
-            }
-            // Premultiplied alpha is the pixel's clamped straight coverage.
-            let fill_alpha = if self.preserve_alpha { pixel[3] } else { 1.0 };
-            let fill_red = fill[0] * fill_alpha;
-            let fill_green = fill[1] * fill_alpha;
-            let fill_blue = fill[2] * fill_alpha;
-            *pixel = [
-                fill_red * keep + pixel[0] * weight,
-                fill_green * keep + pixel[1] * weight,
-                fill_blue * keep + pixel[2] * weight,
-                fill_alpha * keep + pixel[3] * weight,
-            ];
-        }
-        checkpoint()
+        let blend = self.blend_with_original;
+        let keep = 1. - blend;
+        checkpoint()?;
+        crate::parallel::render_strides_controlled(
+            frame,
+            CHECKPOINT_STRIDE,
+            crate::parallel::worker_count(height),
+            |_, band| {
+                for pixel in band {
+                    let a = pixel[3].clamp(0., 1.);
+                    if self.preserve_alpha && a <= 0. {
+                        *pixel = [0.; 4];
+                        continue;
+                    }
+                    let old = if self.preserve_alpha {
+                        blend
+                    } else {
+                        blend * a
+                    };
+                    let weight = if self.preserve_alpha { 1. } else { old + keep };
+                    for channel in 0..3 {
+                        pixel[channel] = (pixel[channel] * old + fill[channel] * keep) / weight;
+                    }
+                    pixel[3] = if self.preserve_alpha { a } else { weight };
+                }
+                Ok::<(), std::convert::Infallible>(())
+            },
+            |never| match never {},
+            checkpoint,
+        )
     }
 }
 
@@ -414,93 +513,6 @@ fn validate_numbers(
     Ok(())
 }
 
-/// Coverage-weighted arithmetic mean.
-fn mean_colour(samples: &[([f32; 3], f32)], coverage: f64) -> [f32; 3] {
-    let mut sum = [0.0_f64; 3];
-    for (rgb, alpha) in samples {
-        let weight = f64::from(*alpha);
-        for channel in 0..3 {
-            sum[channel] += weight * f64::from(rgb[channel]);
-        }
-    }
-    [
-        (sum[0] / coverage) as f32,
-        (sum[1] / coverage) as f32,
-        (sum[2] / coverage) as f32,
-    ]
-}
-
-/// Per-channel lower median of the samples with positive coverage.
-fn median_colour(samples: &[([f32; 3], f32)]) -> [f32; 3] {
-    let mut channels = [
-        Vec::with_capacity(samples.len()),
-        Vec::with_capacity(samples.len()),
-        Vec::with_capacity(samples.len()),
-    ];
-    for (rgb, _) in samples {
-        for channel in 0..3 {
-            channels[channel].push(rgb[channel]);
-        }
-    }
-    [
-        lower_median(&mut channels[0]),
-        lower_median(&mut channels[1]),
-        lower_median(&mut channels[2]),
-    ]
-}
-
-/// Lower median of a non-empty sample list.
-fn lower_median(values: &mut [f32]) -> f32 {
-    debug_assert!(!values.is_empty());
-    let index = (values.len() - 1) / 2;
-    let (_, median, _) = values.select_nth_unstable_by(index, f32::total_cmp);
-    *median
-}
-
-/// Straight mean colour of the most frequent eight-bit bucket.
-///
-/// Ties keep the bucket whose first sample appears earliest in the window.
-fn mode_colour(samples: &[([f32; 3], f32)]) -> [f32; 3] {
-    let mut buckets: std::collections::HashMap<u32, ModeBucket> = std::collections::HashMap::new();
-    for (index, (rgb, _)) in samples.iter().enumerate() {
-        let key = bucket_key(*rgb);
-        let bucket =
-            buckets
-                .entry(key)
-                .or_insert(ModeBucket { count: 0, first: index, sum: [0.0; 3] });
-        bucket.count += 1;
-        bucket.sum[0] += f64::from(rgb[0]);
-        bucket.sum[1] += f64::from(rgb[1]);
-        bucket.sum[2] += f64::from(rgb[2]);
-    }
-    let mut best: Option<&ModeBucket> = None;
-    for bucket in buckets.values() {
-        best = match best {
-            None => Some(bucket),
-            Some(current)
-                if bucket.count > current.count
-                    || (bucket.count == current.count && bucket.first < current.first) =>
-            {
-                Some(bucket)
-            }
-            Some(current) => Some(current),
-        };
-    }
-    let best = best.expect("a positive sample always fills one bucket");
-    [
-        (best.sum[0] / best.count as f64) as f32,
-        (best.sum[1] / best.count as f64) as f32,
-        (best.sum[2] / best.count as f64) as f32,
-    ]
-}
-
-/// Streaming bucket state for [`mode_colour`].
-struct ModeBucket {
-    count: usize,
-    first: usize,
-    sum: [f64; 3],
-}
-
 /// Eight-bit quantised bucket key of one straight colour.
 fn bucket_key(rgb: [f32; 3]) -> u32 {
     let mut key = 0_u32;
@@ -509,24 +521,6 @@ fn bucket_key(rgb: [f32; 3]) -> u32 {
         key = (key << 8) | quantised;
     }
     key
-}
-
-/// Coverage-weighted luma of the working colour space, replicated to rgb.
-fn luminance_colour(
-    samples: &[([f32; 3], f32)],
-    coverage: f64,
-    coefficients: [f32; 3],
-) -> [f32; 3] {
-    let mut luma = 0.0_f64;
-    for (rgb, alpha) in samples {
-        let weighted = f64::from(*alpha)
-            * (f64::from(rgb[0]) * f64::from(coefficients[0])
-                + f64::from(rgb[1]) * f64::from(coefficients[1])
-                + f64::from(rgb[2]) * f64::from(coefficients[2]));
-        luma += weighted;
-    }
-    let luma = (luma / coverage) as f32;
-    [luma, luma, luma]
 }
 
 /// Applies an eyedropper fill grade to a whole straight-alpha frame.
@@ -555,14 +549,12 @@ pub(crate) fn apply_eyedropper_fill_f32_controlled<E>(
     if width == 0 || height == 0 || expected != pixels.len() || grade.is_identity() {
         return Ok(false);
     }
-    // Reduce on the straight-alpha input before the frame is premultiplied.
-    let Some((fill, _window_coverage)) = grade.fill_colour(pixels, width, height) else {
-        // A transparent window has no colour to invent: leave every pixel alone.
-        return Ok(true);
+    let Some(window) = grade.window(width, height) else {
+        return Ok(false);
     };
-    premultiply_rgba_controlled(pixels, checkpoint)?;
-    grade.apply(pixels, fill, checkpoint)?;
-    unpremultiply_rgba_controlled(pixels, checkpoint)?;
+    if let Some(fill) = grade.fill_colour(pixels, width, window, checkpoint)? {
+        grade.apply(pixels, height, fill, checkpoint)?;
+    }
     Ok(true)
 }
 
@@ -580,6 +572,51 @@ mod tests {
                 (actual[channel] - expected[channel]).abs() <= tolerance,
                 "channel {channel}: {actual:?} vs {expected:?}",
             );
+        }
+    }
+
+    #[test]
+    fn window_projection_and_memory_are_independent_of_frame_area() {
+        for (mode, bytes) in [
+            (AverageMode::Mean, 0),
+            (AverageMode::Luminance, 0),
+            (AverageMode::Median, 12),
+            (AverageMode::Mode, 8),
+        ] {
+            let legacy = grade([999.5, 499.5], 0.5, mode);
+            let projected = legacy.with_reference_grid([2000, 1000]).unwrap();
+            assert_eq!(legacy.sample_window(400, 200), Some([399, 199, 1, 1]));
+            assert_eq!(projected.sample_window(400, 200), Some([199, 99, 2, 2]));
+            assert_eq!(projected.scratch_bytes(400, 200), 4 * bytes);
+            assert_eq!(
+                grade([400., 400.], 200., mode).scratch_bytes(8192, 4320),
+                401 * 401 * bytes
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_during_statistics_keeps_source_intact() {
+        for mode in AverageMode::ALL {
+            let input = frame(100, 100, [0.125, 0.5, 0.75, 0.25]);
+            let mut pixels = input.clone();
+            let mut calls = 0;
+            let result = apply_eyedropper_fill_f32_controlled(
+                &mut pixels,
+                100,
+                100,
+                grade([50.; 2], 200., mode),
+                &mut || {
+                    calls += 1;
+                    if calls == 2 {
+                        Err("cancel")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result, Err("cancel"));
+            assert_eq!(pixels, input);
         }
     }
 

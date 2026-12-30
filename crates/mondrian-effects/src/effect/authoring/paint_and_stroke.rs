@@ -42,7 +42,7 @@ pub(super) static EYEDROPPER_FILL: Builtin = Builtin {
             effect_type,
             "average_mode",
             "吸管填充",
-            "平均像素颜色",
+            "取色方式",
             crate::AverageMode::Mean.as_key(),
             crate::AverageMode::ALL
                 .iter()
@@ -122,6 +122,12 @@ pub(super) static EYEDROPPER_FILL: Builtin = Builtin {
                 context.working_color_space,
             )
             .map_err(|error| invalid(error.to_string()))?;
+            let grade = match reference_grid(effect, EYEDROPPER_GRID)? {
+                Some(grid) => grade
+                    .with_reference_grid(grid)
+                    .ok_or_else(|| invalid("invalid eyedropper reference grid".to_owned()))?,
+                None => grade,
+            };
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::EyedropperFill { grade });
             }

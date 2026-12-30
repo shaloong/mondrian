@@ -187,6 +187,11 @@ pub enum EffectGpuSpatialPass {
         /// The authored split controls.
         grade: crate::SplitGrade,
     },
+    /// Reduce the sample window once, then fill the output.
+    EyedropperFill {
+        /// The authored point, window, statistic and coverage controls.
+        grade: crate::EyedropperFillGrade,
+    },
     LinearColorKey {
         /// The authored key controls.
         grade: crate::LinearColorKeyGrade,
@@ -726,6 +731,7 @@ impl EffectGpuSpatialPass {
             Self::Bulge { .. } => "bulge",
             Self::Plasma { .. } => "plasma",
             Self::Split { .. } => "split",
+            Self::EyedropperFill { .. } => "eyedropper_fill",
             Self::LinearColorKey { .. } => "linear_color_key",
             Self::ColorOffset { .. } => "color_offset",
             Self::ChannelBlur { .. } => "channel_blur",
@@ -859,6 +865,7 @@ impl EffectGpuSpatialPass {
             Self::Bulge { .. } => u32::MAX,
             Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
+            Self::EyedropperFill { .. } => u32::MAX,
             Self::LinearColorKey { .. } => 0,
             Self::ColorOffset { grade } => grade.halo_pixels(),
             // The sample can move at most the border away from the pixel.
@@ -1015,6 +1022,7 @@ impl EffectGpuSpatialPass {
             Self::Bulge { .. } => u32::MAX,
             Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
+            Self::EyedropperFill { .. } => u32::MAX,
             Self::LinearColorKey { .. } => 0,
             Self::ColorOffset { .. } => 0,
             // Same reach as the horizontal halo.
@@ -1822,6 +1830,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::LensFlare { grade: *grade })
         }
         EffectRenderOp::Split { grade } => Some(EffectGpuSpatialPass::Split { grade: *grade }),
+        EffectRenderOp::EyedropperFill { grade } => {
+            Some(EffectGpuSpatialPass::EyedropperFill { grade: *grade })
+        }
         EffectRenderOp::LinearColorKey { grade } => {
             Some(EffectGpuSpatialPass::LinearColorKey { grade: *grade })
         }
@@ -2464,33 +2475,27 @@ mod tests {
     }
 
     #[test]
-    fn eyedropper_fill_stays_cpu_only_and_has_no_spatial_pass() {
-        let grade = crate::EyedropperFillGrade::new(
-            [128.0, 128.0],
-            10.0,
-            crate::AverageMode::Mean,
-            false,
-            0.5,
-        )
-        .expect("valid eyedropper fill");
-        let op = EffectRenderOp::EyedropperFill { grade };
-        assert!(spatial_pass_for(&op).is_none());
-
-        let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(op);
-        let error = lower_effect_graph_to_gpu_pipeline(&compile(builder))
-            .expect_err("eyedropper fill has no GPU math");
-
-        // Eyedropper fill is CPU-only by design (`.work/gen13-design.md`), so
-        // the pipeline rejects it at admission.
-        assert!(
-            matches!(
-                error,
-                EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { .. }
-                    | EffectGpuPlanBlocker::UnsupportedOperation { op: "eyedropper_fill", .. }
-            ),
-            "unexpected blocker: {error:?}"
-        );
+    fn eyedropper_fill_reduces_each_window_between_point_stages() {
+        for mode in crate::AverageMode::ALL {
+            let grade = crate::EyedropperFillGrade::new([128.; 2], 10., mode, false, 0.5).unwrap();
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(invert());
+            builder.append_unary(EffectRenderOp::EyedropperFill { grade });
+            builder.append_unary(invert());
+            let plan = lower_effect_graph_to_gpu_pipeline(&compile(builder)).unwrap();
+            let [EffectGpuStage::PointOps { .. }, EffectGpuStage::Spatial { pass, .. }, EffectGpuStage::PointOps { .. }] =
+                plan.stages()
+            else {
+                panic!("expected one reduction between point stages");
+            };
+            assert!(matches!(
+                pass,
+                EffectGpuSpatialPass::EyedropperFill { grade: actual } if *actual == grade
+            ));
+            assert_eq!(pass.name(), "eyedropper_fill");
+            assert_eq!(pass.horizontal_halo(), u32::MAX);
+            assert_eq!(pass.vertical_halo(), u32::MAX);
+        }
     }
 
     #[test]

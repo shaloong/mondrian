@@ -3258,12 +3258,12 @@ parameter-group-eyedropper-fill = 吸管填充
 parameter-mondrian-effect-builtin-eyedropper-fill-sample-x-label = 采样点 X
 parameter-mondrian-effect-builtin-eyedropper-fill-sample-y-label = 采样点 Y
 parameter-mondrian-effect-builtin-eyedropper-fill-sample-radius-label = 采样半径
-parameter-mondrian-effect-builtin-eyedropper-fill-average-mode-label = 平均像素颜色
+parameter-mondrian-effect-builtin-eyedropper-fill-average-mode-label = 取色方式
 parameter-mondrian-effect-builtin-eyedropper-fill-preserve-alpha-label = 保持原始 Alpha
 parameter-mondrian-effect-builtin-eyedropper-fill-blend-with-original-label = 与原始图像混合
-parameter-mondrian-effect-eyedropper-fill-average-mode-mean = 均值
-parameter-mondrian-effect-eyedropper-fill-average-mode-median = 中位数
-parameter-mondrian-effect-eyedropper-fill-average-mode-mode = 众数
+parameter-mondrian-effect-eyedropper-fill-average-mode-mean = 覆盖率加权均值
+parameter-mondrian-effect-eyedropper-fill-average-mode-median = 下中位数
+parameter-mondrian-effect-eyedropper-fill-average-mode-mode = 最常见颜色
 parameter-mondrian-effect-eyedropper-fill-average-mode-luminance = 亮度均值
 
 effect-checkerboard = 棋盘
