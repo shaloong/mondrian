@@ -6397,6 +6397,7 @@ mod tests {
     mod prism;
     mod qualifier_keyer;
     mod radial_blur;
+    mod radio_waves;
     mod ripple;
     mod scatter;
     mod shadow_highlight;

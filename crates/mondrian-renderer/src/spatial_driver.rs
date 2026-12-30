@@ -986,7 +986,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         .tile_index(index_limit, || Ok::<_, std::convert::Infallible>(()))
                         .map_err(|error| reject(error.to_string()))?;
                     let layout =
-                        crate::particle_system_gpu::ParticleGpuLayout::new(&raster, index, *blend);
+                        crate::particle_system_gpu::ParticleGpuLayout::new(&raster, index, *blend)
+                            .map_err(|error| reject(error.to_string()))?;
                     layout.check_limits(&limits).map_err(|error| reject(error.to_string()))?;
                     if layout.is_empty() {
                         minimum_draw_passes = 0;

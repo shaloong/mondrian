@@ -1,20 +1,16 @@
 //! Float32 particle compositing on a birth-ordered, actual-grid tile index.
 
 use crate::{gpu_command::GpuCommandEncoder, spatial_pass_gpu::EffectSpatialGpuError};
-use bytemuck::Zeroable as _;
 use mondrian_effects::{
     particle_system::{ParticleBlend, ParticleRaster, ParticleTileIndex, PARTICLE_TILE_SIZE},
     EffectFrameExtent,
 };
 use wgpu::util::DeviceExt as _;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-struct ParticleRecord {
-    center_radius: [f32; 4],
-    orientation: [f32; 4],
-    color: [f32; 4],
-}
+// The ordinary emitter and brush retain their 3-cell/48-byte records.
+// A wave adds one cell for its folded edge, width and profile. A shared
+// table of physical subpixel samples follows the wave records.
+type Cell = [f32; 4];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -33,7 +29,9 @@ pub(crate) struct ParticleGpuLayout {
     extent: EffectFrameExtent,
     physical_per_sample: [f32; 2],
     antialias_radius: f32,
-    records: Vec<ParticleRecord>,
+    records: Vec<Cell>,
+    count: u32,
+    quality: u32,
     index: ParticleTileIndex,
     blend: ParticleBlend,
     cpu_coverage_pixels: u64,
@@ -44,43 +42,74 @@ impl ParticleGpuLayout {
         raster: &ParticleRaster,
         index: ParticleTileIndex,
         blend: ParticleBlend,
-    ) -> Self {
-        let records = raster
-            .particles()
-            .iter()
-            .map(|p| ParticleRecord {
-                center_radius: [
-                    p.center[0],
-                    p.center[1],
-                    p.radius,
-                    p.wave.map_or_else(
-                        || p.brush_hardness.unwrap_or(-1.0),
-                        |wave| -2.0 - wave.half_width,
-                    ),
-                ],
-                orientation: [
-                    p.orientation[0],
-                    p.orientation[1],
-                    p.wave.map_or(0.0, |wave| wave.half_angle),
-                    p.wave.map_or(0.0, |wave| wave.edge_ratio),
-                ],
-                color: p.color,
-            })
-            .collect();
+    ) -> Result<Self, EffectSpatialGpuError> {
+        let wave = blend == ParticleBlend::WaveIsolate;
+        let samples = raster.wave_samples();
+        let stride = if wave { 4 } else { 3 };
+        let count = u32::try_from(raster.particles().len())
+            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("particle_record_count"))?;
+        let quality = samples.len().max(1) as u32;
+        let mut records = Vec::new();
+        if count > 0 {
+            let len = raster
+                .particles()
+                .len()
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(samples.len()))
+                .ok_or(EffectSpatialGpuError::UnsupportedPass(
+                    "particle_record_count",
+                ))?;
+            records.try_reserve_exact(len).map_err(|_| {
+                EffectSpatialGpuError::UnsupportedPass("particle_record_allocation")
+            })?;
+            for p in raster.particles() {
+                if wave != p.wave.is_some() {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "particle_wave_layout",
+                    ));
+                }
+                let brush_or_quality = if wave {
+                    quality as f32
+                } else {
+                    p.brush_hardness.unwrap_or(-1.0)
+                };
+                records.extend([
+                    [p.center[0], p.center[1], p.radius, brush_or_quality],
+                    [
+                        p.orientation[0],
+                        p.orientation[1],
+                        p.wave.map_or(0., |w| w.half_angle),
+                        0.,
+                    ],
+                    p.color,
+                ]);
+                if let Some(w) = p.wave {
+                    records.push([
+                        p.wave_edge[0],
+                        p.wave_edge[1],
+                        w.half_width,
+                        f32::from(w.profile as u8),
+                    ]);
+                }
+            }
+            records.extend_from_slice(samples);
+        }
         let cpu_coverage_pixels = raster
             .particles()
             .iter()
             .map(|p| u64::from(p.bounds.width()) * u64::from(p.bounds.height()))
             .sum();
-        Self {
+        Ok(Self {
             extent: raster.extent(),
             physical_per_sample: raster.physical_per_sample(),
             antialias_radius: raster.antialias_radius(),
             records,
+            count,
+            quality,
             index,
             blend,
             cpu_coverage_pixels,
-        }
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -89,7 +118,7 @@ impl ParticleGpuLayout {
 
     fn storage_bytes(&self) -> [u64; 2] {
         [
-            (self.records.len().max(1) * std::mem::size_of::<ParticleRecord>()) as u64,
+            (self.records.len().max(3) * std::mem::size_of::<Cell>()) as u64,
             (self.index.words().len().max(1) * std::mem::size_of::<u32>()) as u64,
         ]
     }
@@ -106,7 +135,7 @@ impl ParticleGpuLayout {
     pub(crate) fn coverage_work(&self) -> (u64, u64) {
         let offsets = self.index.words().first().copied().unwrap_or(0);
         let entries = self.index.words().len() as u64 - u64::from(offsets);
-        let device_tests = entries * u64::from(PARTICLE_TILE_SIZE).pow(2);
+        let device_tests = entries * u64::from(self.quality) * u64::from(PARTICLE_TILE_SIZE).pow(2);
         let cpu_tests = if self.blend == ParticleBlend::WaveIsolate {
             device_tests
         } else {
@@ -239,7 +268,7 @@ impl ParticleGpu {
             tile_cols: layout.index.columns(),
             tile_size: PARTICLE_TILE_SIZE,
             blend: layout.blend.gpu_code(),
-            particle_count: layout.records.len() as u32,
+            particle_count: layout.count,
         };
         let upload = |label, contents, usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -253,7 +282,7 @@ impl ParticleGpu {
             bytemuck::bytes_of(&uniforms),
             wgpu::BufferUsages::UNIFORM,
         );
-        let placeholder = [ParticleRecord::zeroed()];
+        let placeholder = [[0.0; 4]; 3];
         let records = upload(
             "mondrian.particle-system.live",
             bytemuck::cast_slice(if layout.records.is_empty() {

@@ -16,7 +16,7 @@ struct Particle {
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> controls: Controls;
-@group(0) @binding(2) var<storage, read> particles: array<Particle>;
+@group(0) @binding(2) var<storage, read> particles: array<vec4f>;
 @group(0) @binding(3) var<storage, read> index: array<u32>;
 
 @vertex
@@ -25,9 +25,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
     return vec4(points[vertex], 0.0, 1.0);
 }
 
-fn wave_distance(point: vec2<f32>, radius: f32, half_angle: f32, edge_ratio: f32) -> f32 {
+fn wave_distance(point: vec2<f32>, radius: f32, half_angle: f32, endpoint: vec2f) -> f32 {
     if half_angle == 0.0 || radius == 0.0 {
-        return abs(length(point) - radius);
+        return length(point) - radius;
     }
     let period = 2.0 * half_angle;
     var sector = 0.0;
@@ -37,10 +37,59 @@ fn wave_distance(point: vec2<f32>, radius: f32, half_angle: f32, edge_ratio: f32
     let axis = vec2(cos(sector), sin(sector));
     let folded = vec2(dot(axis, point), abs(axis.x * point.y - axis.y * point.x));
     let start = vec2(radius, 0.0);
-    let edge = (radius * edge_ratio) * vec2(cos(half_angle), sin(half_angle)) - start;
+    let edge = endpoint - start;
     let delta = folded - start;
     let ratio = clamp(dot(delta, edge) / max(dot(edge, edge), 1.17549435e-38), 0.0, 1.0);
-    return length(delta - ratio * edge);
+    let d = length(delta - ratio * edge);
+    return select(d, -d, edge.x * delta.y > edge.y * delta.x);
+}
+
+fn load_particle(base: u32) -> Particle {
+    return Particle(particles[base], particles[base + 1u], particles[base + 2u]);
+}
+
+fn stroke_opacity(profile: u32, z: f32) -> f32 {
+    switch profile {
+        case 2u: { return 1.0 - abs(z); }
+        case 3u: { return 0.5 + 0.5 * z; }
+        case 4u: { return 0.5 - 0.5 * z; }
+        case 5u: {
+            let tail = 0.011108996;
+            return (exp(-4.5 * z * z) - tail) / (1.0 - tail);
+        }
+        case 6u: { return cos(1.57079632679 * z); }
+        case 7u: {
+            let t = 1.0 - z * z;
+            return t * t;
+        }
+        default: { return 1.0; }
+    }
+}
+
+fn stroke_sample(profile: u32, d: f32, h: f32, aa: f32) -> f32 {
+    if profile == 1u {
+        return clamp((h + aa - abs(d)) / (2.0 * aa), 0.0, 1.0);
+    }
+    let lo = max(-h, d - aa);
+    let hi = min(h, d + aa);
+    if lo >= hi { return 0.0; }
+    let z = clamp((lo + hi) / (2.0 * h), -1.0, 1.0);
+    return min(1.0, (hi - lo) / (2.0 * aa)) * clamp(stroke_opacity(profile, z), 0.0, 1.0);
+}
+
+fn wave_coverage(p: Particle, stroke: vec4f, center: vec2f) -> f32 {
+    let delta = (center - p.center_radius.xy) * controls.physical_per_sample;
+    let quality = u32(p.center_radius.w);
+    var coverage = 0.0;
+    for (var j = 0u; j < quality; j++) {
+        let cell = particles[4u * controls.particle_count + j];
+        let pos = delta + cell.xy;
+        let rotated = vec2f(dot(p.orientation.xy, pos),
+                            p.orientation.x * pos.y - p.orientation.y * pos.x);
+        let distance = wave_distance(rotated, p.center_radius.z, p.orientation.z, stroke.xy);
+        coverage += stroke_sample(u32(stroke.w), distance, stroke.z, cell.z);
+    }
+    return coverage / f32(quality);
 }
 
 fn particle_coverage(p: Particle, center: vec2<f32>) -> f32 {
@@ -55,11 +104,6 @@ fn particle_coverage(p: Particle, center: vec2<f32>) -> f32 {
     }
     let x = p.orientation.x * delta.x + p.orientation.y * delta.y;
     let y = p.orientation.x * delta.y - p.orientation.y * delta.x;
-    if p.center_radius.w < -1.0 {
-        let width = -2.0 - p.center_radius.w;
-        let distance = wave_distance(vec2(x, y), radius, p.orientation.z, p.orientation.w);
-        return clamp((width + aa - distance) / (2.0 * aa), 0.0, 1.0);
-    }
     let sx = x * controls.ellipse_aspect;
     let distance = sqrt(sx * sx + y * y) - radius * controls.ellipse_aspect;
     let weight = min(radius * radius * controls.ellipse_aspect / (aa * aa), 1.0);
@@ -102,19 +146,29 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let slot = tile.y * controls.tile_cols + tile.x;
     var result = textureLoad(source, vec2<i32>(pixel), 0);
     let end = index[slot + 1u];
+    if controls.blend == 7u {
+        var ink = vec4f(0.0);
+        for (var i = index[slot]; i < end; i += 1u) {
+            let base = 4u * index[i];
+            let p = load_particle(base);
+            let alpha = wave_coverage(p, particles[base + 3u], center) * p.color.a;
+            ink = paint(ink, p.color.rgb, alpha);
+        }
+        return ink;
+    }
     if controls.blend == 6u {
         var coverage = 0.0;
         for (var i = index[slot]; i < end; i += 1u) {
-            let p = particles[index[i]];
+            let p = load_particle(3u * index[i]);
             let alpha = particle_coverage(p, center) * p.color.a;
             coverage = alpha + coverage * (1.0 - alpha);
         }
         if coverage <= 0.0 { return vec4(0.0); }
         return vec4(result.rgb, result.a * coverage);
     }
-    if controls.blend == 5u || controls.blend == 7u { result = vec4(0.0); }
+    if controls.blend == 5u { result = vec4(0.0); }
     for (var i = index[slot]; i < end; i += 1u) {
-        let p = particles[index[i]];
+        let p = load_particle(3u * index[i]);
         result = paint(result, p.color.rgb, particle_coverage(p, center) * p.color.a);
     }
     return result;
