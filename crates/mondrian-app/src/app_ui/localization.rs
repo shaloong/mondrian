@@ -570,10 +570,10 @@ fn res07_simple_wire_removal_localization_covers_controls_and_options() {
     assert_eq!(zh.text("effect-simple-wire-removal"), "简易祛线");
     assert_eq!(en.text("effect-simple-wire-removal"), "Simple Wire Removal");
     for (key, zh_value, en_value) in [
-        ("point-a-x", "起点 A X", "Point A X"),
-        ("point-a-y", "起点 A Y", "Point A Y"),
-        ("point-b-x", "终点 B X", "Point B X"),
-        ("point-b-y", "终点 B Y", "Point B Y"),
+        ("point-a-x", "点 A 的 X 坐标（像素）", "Point A · X (px)"),
+        ("point-a-y", "点 A 的 Y 坐标（像素）", "Point A · Y (px)"),
+        ("point-b-x", "点 B 的 X 坐标（像素）", "Point B · X (px)"),
+        ("point-b-y", "点 B 的 Y 坐标（像素）", "Point B · Y (px)"),
         ("removal-style", "移除样式", "Removal Style"),
         ("thickness", "修补宽度（像素）", "Band Width (px)"),
         ("slope", "边缘柔和度", "Edge Softness"),

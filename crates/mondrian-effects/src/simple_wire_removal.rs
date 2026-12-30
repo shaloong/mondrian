@@ -10,7 +10,10 @@
 //!
 //! Coordinates are pixel indices at pixel centres: `p = (col, row)`,
 //! `A = (point_a_x, point_a_y)`, `B = (point_b_x, point_b_y)`. Geometry is
-//! evaluated in `f64` and the colour kernel in `f32`.
+//! evaluated in `f64` and the colour kernel in `f32`. When a project grid R
+//! is present, actual raster A is evaluated at `(p + 0.5) * R / A - 0.5`.
+//! The two displaced taps are projected back component-wise. Without that
+//! binding all controls refer directly to the incoming raster.
 //!
 //! ```text
 //! L     = |B - A|
@@ -312,6 +315,7 @@ pub enum SimpleWireRemovalTimingError {
 /// grid rather than authored directly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimpleWireRemovalGrade {
+    reference_grid: Option<[u32; 2]>,
     point_a: [f32; 2],
     point_b: [f32; 2],
     style: SimpleWireRemovalStyle,
@@ -361,6 +365,7 @@ impl SimpleWireRemovalGrade {
             return Err(SimpleWireRemovalError::FrameOffset);
         }
         Ok(Self {
+            reference_grid: None,
             point_a,
             point_b,
             style,
@@ -369,6 +374,14 @@ impl SimpleWireRemovalGrade {
             mirror_blend,
             frame_offset,
         })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Option<Self> {
+        if grid.contains(&0) {
+            return None;
+        }
+        self.reference_grid = Some(grid);
+        Some(self)
     }
 
     /// First point of the authored line.
@@ -435,15 +448,14 @@ impl SimpleWireRemovalGrade {
         Some((tangent, normal))
     }
 
-    fn signed_distance(&self, column: usize, row: usize, normal: [f64; 2]) -> f64 {
-        (column as f64 - f64::from(self.point_a[0])) * normal[0]
-            + (row as f64 - f64::from(self.point_a[1])) * normal[1]
+    fn signed_distance(&self, [x, y]: [f64; 2], normal: [f64; 2]) -> f64 {
+        (x - f64::from(self.point_a[0])) * normal[0] + (y - f64::from(self.point_a[1])) * normal[1]
     }
 
     /// Signed band coordinate and edge weight of one pixel, or `None` outside
     /// the closed slab (and for an identity grade).
-    fn band_geometry(&self, column: usize, row: usize, normal: [f64; 2]) -> Option<(f64, f32)> {
-        let signed = self.signed_distance(column, row, normal);
+    fn band_geometry(&self, point: [f64; 2], normal: [f64; 2]) -> Option<(f64, f32)> {
+        let signed = self.signed_distance(point, normal);
         let thickness = f64::from(self.thickness);
         let half = thickness * 0.5;
         if half <= 0.0 || signed.is_nan() || signed.abs() > half {
@@ -455,7 +467,7 @@ impl SimpleWireRemovalGrade {
         Some((signed, weight))
     }
 
-    /// Band-edge weight of one pixel, or `None` when the pixel is outside the
+    /// Band-edge weight at an authored pixel, or `None` when the pixel is outside the
     /// slab (or the grade is the identity).
     ///
     /// Inside the slab the value lies in `[0, 1]`; the exact closed boundary
@@ -464,7 +476,8 @@ impl SimpleWireRemovalGrade {
     #[must_use]
     pub fn band_weight(&self, column: usize, row: usize) -> Option<f32> {
         let (_, normal) = self.unit_frame()?;
-        self.band_geometry(column, row, normal).map(|(_, weight)| weight)
+        self.band_geometry([column as f64, row as f64], normal)
+            .map(|(_, weight)| weight)
     }
 
     /// Check the op-level `frame_shift` invariant: it must be present exactly
@@ -516,6 +529,13 @@ impl SimpleWireRemovalGrade {
             // prevents a malformed op from colliding with its valid twin.
             fnv1a_write(&mut hash, &[1]);
             write_time(&mut hash, shift);
+        }
+        // Append only for bound grades to preserve unversioned cache keys.
+        if let Some(grid) = self.reference_grid {
+            fnv1a_write(&mut hash, b"wire-grid-v1\0");
+            for n in grid {
+                fnv1a_write(&mut hash, &n.to_le_bytes());
+            }
         }
         hash
     }
@@ -2206,7 +2226,8 @@ mod tests {
         let mut serial = original.clone();
         for row in 0..height {
             for column in 0..width {
-                let Some((signed, weight)) = g.band_geometry(column, row, normal) else {
+                let Some((signed, weight)) = g.band_geometry([column as f64, row as f64], normal)
+                else {
                     continue;
                 };
                 if weight > 0. {
@@ -2249,7 +2270,8 @@ mod tests {
         let mut serial = original.clone();
         for row in 0..height {
             for column in 0..width {
-                let Some((_, weight)) = fade.band_geometry(column, row, normal) else {
+                let Some((_, weight)) = fade.band_geometry([column as f64, row as f64], normal)
+                else {
                     continue;
                 };
                 if let Some(replacement) = fade_pixel(serial[row * width + column], weight) {

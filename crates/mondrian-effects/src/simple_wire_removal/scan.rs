@@ -6,6 +6,8 @@ use super::{SimpleWireRemovalGrade, SimpleWireRemovalStyle, SLOPE_EPSILON};
 pub(super) struct Scan {
     grade: SimpleWireRemovalGrade,
     normal: [f64; 2],
+    // The signed-distance gradient and tap displacement scale in opposite ways.
+    gradient: [f64; 2],
     axis: usize,
     pub(super) lines: usize,
     cross: usize,
@@ -14,15 +16,20 @@ pub(super) struct Scan {
 impl Scan {
     pub(super) fn new(grade: SimpleWireRemovalGrade, width: usize, height: usize) -> Option<Self> {
         let (_, normal) = grade.unit_frame()?;
-        if grade.thickness <= 0. {
+        if grade.thickness <= 0. || width == 0 || height == 0 {
             return None;
         }
+        let step = grade.reference_grid.map_or([1.; 2], |[w, h]| {
+            [f64::from(w) / width as f64, f64::from(h) / height as f64]
+        });
+        let gradient = [normal[0] * step[0], normal[1] * step[1]];
         // Traverse along the steeper component of the distance function, so
         // even nearly horizontal wires never need a frame-wide work strip.
-        let axis = usize::from(normal[1].abs() > normal[0].abs());
+        let axis = usize::from(gradient[1].abs() > gradient[0].abs());
         Some(Self {
             grade,
             normal,
+            gradient,
             axis,
             lines: [height, width][axis],
             cross: [width, height][axis],
@@ -39,28 +46,44 @@ impl Scan {
 
     pub(super) fn displacement(self) -> [f64; 2] {
         let distance = f64::from(self.grade.thickness) + 1.;
-        if self.grade.style == SimpleWireRemovalStyle::DisplaceHorizontal {
-            [distance, 0.]
+        let direction = if self.grade.style == SimpleWireRemovalStyle::DisplaceHorizontal {
+            [1., 0.]
         } else {
-            self.normal.map(|n| n * distance)
-        }
+            self.normal
+        };
+        let taps = direction.map(|n| n * distance);
+        let Some(grid) = self.grade.reference_grid else {
+            return taps;
+        };
+        let actual = self.xy(self.lines, self.cross);
+        std::array::from_fn(|i| taps[i] * actual[i] as f64 / f64::from(grid[i]))
     }
 
     pub(super) fn stride(self) -> usize {
         // Include both closed boundaries and one guard sample per side.
-        ((f64::from(self.grade.thickness) / self.normal[self.axis].abs()).ceil() as usize + 3)
+        ((f64::from(self.grade.thickness) / self.gradient[self.axis].abs()).ceil() as usize)
+            .saturating_add(3)
             .min(self.cross)
     }
 
+    fn reference_point(self, line: usize, x: usize) -> [f64; 2] {
+        let p = self.xy(line, x).map(|v| v as f64);
+        let Some(grid) = self.grade.reference_grid else {
+            return p;
+        };
+        // Divide last: multiplying by a pre-rounded ratio can move a pixel
+        // lying exactly on the wire to the other side of the mirror tie.
+        let actual = self.xy(self.lines, self.cross);
+        std::array::from_fn(|i| (p[i] + 0.5) * f64::from(grid[i]) / actual[i] as f64 - 0.5)
+    }
+
     fn centre(self, line: usize) -> f64 {
-        let i = self.axis;
-        f64::from(self.grade.point_a[i])
-            - (line as f64 - f64::from(self.grade.point_a[1 - i])) * self.normal[1 - i]
-                / self.normal[i]
+        let s0 = self.grade.signed_distance(self.reference_point(line, 0), self.normal);
+        -s0 / self.gradient[self.axis]
     }
 
     pub(super) fn range(self, line: usize) -> std::ops::Range<usize> {
-        let half = f64::from(self.grade.thickness) * 0.5 / self.normal[self.axis].abs();
+        let half = f64::from(self.grade.thickness) * 0.5 / self.gradient[self.axis].abs();
         let centre = self.centre(line);
         let start = ((centre - half).floor() as usize).min(self.cross);
         let end = (((centre + half).ceil() + 1.) as usize).min(self.cross);
@@ -68,8 +91,9 @@ impl Scan {
     }
 
     pub(super) fn weight(self, line: usize, x: usize) -> Option<(f64, f32)> {
-        let [column, row] = self.xy(line, x);
-        self.grade.band_geometry(column, row, self.normal).filter(|(_, w)| *w > 0.)
+        self.grade
+            .band_geometry(self.reference_point(line, x), self.normal)
+            .filter(|(_, w)| *w > 0.)
     }
 
     /// Find the sign change using the same f64 dot product as CPU. The
@@ -77,8 +101,7 @@ impl Scan {
     fn split(self, line: usize) -> usize {
         let mut x = (self.centre(line).ceil() as usize).min(self.cross);
         let right = |x| {
-            let [column, row] = self.xy(line, x);
-            let s = self.grade.signed_distance(column, row, self.normal);
+            let s = self.grade.signed_distance(self.reference_point(line, x), self.normal);
             (s >= 0.) == (self.normal[self.axis] > 0.)
         };
         while x > 0 && right(x - 1) {
@@ -92,7 +115,7 @@ impl Scan {
 
     /// One clipped, monotonically increasing half-profile. The nearest
     /// samples to both ramp ends use exact CPU weights. Only interior samples
-    /// use a relative distance, bounded by the maximum wire width.
+    /// use a relative distance, bounded by the projected wire width.
     fn edge(self, line: usize, mut range: std::ops::Range<usize>, reverse: bool) -> [u32; 5] {
         let value = |x| self.weight(line, x).map_or(0., |(_, w)| w);
         while !range.is_empty() && value(range.start) == 0. {
@@ -140,7 +163,14 @@ impl SimpleWireRemovalGrade {
             return [0; 2];
         }
         Scan::new(self, 1, 1).map_or([0; 2], |scan| {
-            scan.displacement().map(|v| v.abs().ceil() as u32)
+            scan.displacement().map(|v| {
+                if self.reference_grid.is_some() && v != 0. {
+                    // The graph does not yet have the actual raster scale.
+                    u32::MAX
+                } else {
+                    v.abs().ceil() as u32
+                }
+            })
         })
     }
     /// Size of the device header and oriented line profiles. No frame-sized map.
@@ -157,7 +187,7 @@ impl SimpleWireRemovalGrade {
         let Some(scan) = Scan::new(self, width as usize, height as usize) else {
             return vec![0; HEADER];
         };
-        let increment = (scan.normal[scan.axis].abs() * 2.
+        let increment = (scan.gradient[scan.axis].abs() * 2.
             / f64::from(self.thickness)
             / f64::from(self.slope).max(SLOPE_EPSILON))
         .min(1.) as f32;
@@ -188,7 +218,137 @@ impl SimpleWireRemovalGrade {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{simple_wire_removal_frame_f32, simple_wire_removal_frame_offset_f32};
     use super::*;
+
+    fn diagonal(style: SimpleWireRemovalStyle) -> SimpleWireRemovalGrade {
+        SimpleWireRemovalGrade::new([960.5, 541.5], [957.5, 537.5], style, 9., 0.5, 1., -1)
+            .unwrap()
+            .with_reference_grid([1920, 1080])
+            .unwrap()
+    }
+
+    #[test]
+    fn wire_grid_projects_the_authored_normal_independently_of_the_distance_gradient() {
+        // At (480,135), the project coordinate is exactly point A. The
+        // normal is (0.8,-0.6), the projected sampling vector (4,-1.5)
+        // but the gradient is (1.6,-2.4). The mirror tie takes the minus tap.
+        let (width, height) = (960, 270);
+        let centre = 135 * width + 480;
+        let input: Vec<_> = (0..width * height)
+            .map(|i| [(i % width) as f32, (i / width) as f32, -1., 1.])
+            .collect();
+        for (style, expected, halo) in [
+            (
+                SimpleWireRemovalStyle::Displace,
+                [476., 136.5, -1., 1.],
+                [u32::MAX; 2],
+            ),
+            (
+                SimpleWireRemovalStyle::DisplaceHorizontal,
+                [475., 135., -1., 1.],
+                [u32::MAX, 0],
+            ),
+        ] {
+            let grade = diagonal(style);
+            let mut pixels = input.clone();
+            assert!(simple_wire_removal_frame_f32(
+                &mut pixels,
+                width,
+                height,
+                grade
+            ));
+            assert_eq!(pixels[centre], expected);
+            assert_eq!(pixels[centre + 2 * width], input[centre + 2 * width]);
+            assert_eq!(grade.axis_halo(), halo);
+            assert_eq!(grade.gpu_upload_bytes(960, 540), 64 + 540 * 40);
+            assert_eq!(grade.gpu_upload_bytes(960, 270), 64 + 960 * 40);
+            assert_eq!(grade.gpu_words(960, 270).len() * 4, 64 + 960 * 40);
+        }
+    }
+
+    #[test]
+    fn wire_grid_fade_and_frame_offset_share_bounds_and_keep_the_neighbour_at_the_same_texel() {
+        let (width, height) = (960, 270);
+        let centre = 135 * width + 480;
+        let input = [2., -1., 4., 1.];
+        let mut faded = vec![input; width * height];
+        let mut repaired = faded.clone();
+        let mut neighbor = vec![[0., 2., 0., 1.]; width * height];
+        neighbor[centre] = [3., -2., 1., 0.];
+        let fade = diagonal(SimpleWireRemovalStyle::Fade);
+        let offset = diagonal(SimpleWireRemovalStyle::FrameOffset);
+        assert!(simple_wire_removal_frame_f32(
+            &mut faded, width, height, fade
+        ));
+        assert!(simple_wire_removal_frame_offset_f32(
+            &mut repaired,
+            &neighbor,
+            width,
+            height,
+            &offset
+        ));
+        assert_eq!(faded[centre], [0.; 4]);
+        assert_eq!(repaired[centre], neighbor[centre]);
+        for i in [centre - width, centre + width] {
+            let weight = 14. / 15.;
+            assert!((faded[i][3] - (1. - weight)).abs() < 1e-6);
+            assert!((repaired[i][0] - 2. * (1. - weight)).abs() < 1e-6);
+        }
+        for i in [centre - 2 * width, centre + 2 * width] {
+            assert_eq!(faded[i], input);
+            assert_eq!(repaired[i], input);
+        }
+        assert_eq!(offset.axis_halo(), [0, 0]);
+    }
+
+    #[test]
+    fn wire_grid_keeps_a_vertical_strip_at_half_resolution_and_caps_zoomed_storage() {
+        let grade = SimpleWireRemovalGrade::new(
+            [960., 810.],
+            [960., 270.],
+            SimpleWireRemovalStyle::Displace,
+            2.,
+            0.5,
+            0.25,
+            0,
+        )
+        .unwrap();
+        assert!(grade.with_reference_grid([0, 1080]).is_none());
+        let bound = grade.with_reference_grid([1920, 1080]).unwrap();
+        let scan = Scan::new(bound, 960, 540).unwrap();
+        assert_eq!(scan.weight(539, 480), Some((0.5, 1.)));
+        assert_eq!(scan.weight(539, 479), None);
+        assert_eq!(scan.displacement(), [1.5, 0.]);
+        assert_eq!(Scan::new(grade, 960, 540).unwrap().weight(539, 480), None);
+        let zoom = grade.with_reference_grid([1, 1]).unwrap();
+        for (w, h) in [(1, 8192), (8192, 1), (8192, 8192)] {
+            let scan = Scan::new(zoom, w, h).unwrap();
+            assert!(scan.stride() * scan.lines <= w * h);
+            assert_eq!(scan.stride(), w);
+        }
+    }
+
+    #[test]
+    fn wire_grid_preserves_exact_ties_at_non_integer_ratios() {
+        let grade = SimpleWireRemovalGrade::new(
+            [29.5, 6.],
+            [29.5, 0.],
+            SimpleWireRemovalStyle::Displace,
+            3.,
+            0.,
+            1.,
+            0,
+        )
+        .unwrap()
+        .with_reference_grid([640, 7])
+        .unwrap();
+        let scan = Scan::new(grade, 1248, 7).unwrap();
+        assert_eq!(scan.weight(5, 58), Some((0., 1.)));
+        assert_eq!(scan.split(5), 58);
+        let words = grade.gpu_words(1248, 7);
+        assert_eq!(words[HEADER + 5 * LINE + 5], 58);
+    }
 
     #[test]
     fn wire_scan_reproduces_boundaries_ties_and_fractional_softness() {
@@ -235,7 +395,7 @@ mod tests {
                             assert_eq!(expected, 0.);
                             continue;
                         }
-                        let s = g.signed_distance(column, row, scan.normal);
+                        let s = g.signed_distance([column as f64, row as f64], scan.normal);
                         assert_eq!(s >= 0., right == (data[3] != 0));
                         let i = if right {
                             end - 1 - x as u32

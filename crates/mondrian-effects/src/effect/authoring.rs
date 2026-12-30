@@ -278,6 +278,7 @@ const RIPPLE_GRID: &str = "ripple_reference_grid_v1";
 const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
 const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
+const SIMPLE_WIRE_GRID: &str = "simple_wire_removal_reference_grid_v1";
 const EYEDROPPER_GRID: &str = "eyedropper_reference_grid_v1";
 const OFFSET_GRID: &str = "offset_reference_grid_v1";
 const MIRROR_GRID: &str = "mirror_reference_grid_v1";
@@ -361,6 +362,37 @@ pub(super) fn initialize_instance(
     let Some(geometry) = geometry else {
         return Ok(());
     };
+    if effect.effect_type == EffectType::SimpleWireRemoval {
+        // Map the template's (128,192) / (128,64) controls to project pixels.
+        // Keep thickness in project pixels, independent of template size.
+        let grid = [geometry.width(), geometry.height()];
+        let [w, h] = grid.map(|n| n as f32);
+        for (key, value) in [
+            ("point_a_x", w * 0.5),
+            ("point_a_y", h * 0.75),
+            ("point_b_x", w * 0.5),
+            ("point_b_y", h * 0.25),
+        ] {
+            if value > crate::SIMPLE_WIRE_REMOVAL_MAX_COORDINATE {
+                return Err(EffectDefinitionError::InvalidProjectProperties {
+                    effect_key: effect.effect_type.key(),
+                    reason: "wire endpoint exceeds the authoring range".into(),
+                });
+            }
+            effect
+                .properties
+                .set_static_value(
+                    &effect.effect_type.property_path(key),
+                    PropertyValue::Float(value),
+                )
+                .map_err(|error| EffectDefinitionError::InvalidProjectProperties {
+                    effect_key: effect.effect_type.key(),
+                    reason: error.to_string(),
+                })?;
+        }
+        effect.params[SIMPLE_WIRE_GRID] = serde_json::json!(grid);
+        return Ok(());
+    }
     if effect.effect_type == EffectType::LensFlare {
         // Edge coordinates: the 102.4-pixel light on the 256-square
         // template stays at 40% on both axes, without a half-pixel shift.

@@ -5723,10 +5723,10 @@ parameter-builtin-deflicker-stabilize-curves = 曲线
 
 effect-simple-wire-removal = 简易祛线
 parameter-group-simple-wire-removal = 简易祛线
-parameter-mondrian-effect-builtin-simple-wire-removal-point-a-x-label = 起点 A X
-parameter-mondrian-effect-builtin-simple-wire-removal-point-a-y-label = 起点 A Y
-parameter-mondrian-effect-builtin-simple-wire-removal-point-b-x-label = 终点 B X
-parameter-mondrian-effect-builtin-simple-wire-removal-point-b-y-label = 终点 B Y
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-x-label = 点 A 的 X 坐标（像素）
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-y-label = 点 A 的 Y 坐标（像素）
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-x-label = 点 B 的 X 坐标（像素）
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-y-label = 点 B 的 Y 坐标（像素）
 parameter-mondrian-effect-builtin-simple-wire-removal-removal-style-label = 移除样式
 parameter-mondrian-effect-builtin-simple-wire-removal-thickness-label = 修补宽度（像素）
 parameter-mondrian-effect-builtin-simple-wire-removal-slope-label = 边缘柔和度

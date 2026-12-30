@@ -5795,10 +5795,10 @@ parameter-builtin-deflicker-stabilize-curves = Curves
 
 effect-simple-wire-removal = Simple Wire Removal
 parameter-group-simple-wire-removal = Simple Wire Removal
-parameter-mondrian-effect-builtin-simple-wire-removal-point-a-x-label = Point A X
-parameter-mondrian-effect-builtin-simple-wire-removal-point-a-y-label = Point A Y
-parameter-mondrian-effect-builtin-simple-wire-removal-point-b-x-label = Point B X
-parameter-mondrian-effect-builtin-simple-wire-removal-point-b-y-label = Point B Y
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-x-label = Point A · X (px)
+parameter-mondrian-effect-builtin-simple-wire-removal-point-a-y-label = Point A · Y (px)
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-x-label = Point B · X (px)
+parameter-mondrian-effect-builtin-simple-wire-removal-point-b-y-label = Point B · Y (px)
 parameter-mondrian-effect-builtin-simple-wire-removal-removal-style-label = Removal Style
 parameter-mondrian-effect-builtin-simple-wire-removal-thickness-label = Band Width (px)
 parameter-mondrian-effect-builtin-simple-wire-removal-slope-label = Edge Softness

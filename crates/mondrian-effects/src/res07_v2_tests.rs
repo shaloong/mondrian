@@ -560,6 +560,89 @@ fn res07_v2_schema_defaults_ranges_units_animation_and_serialization() {
 }
 
 #[test]
+fn res07_v2_grid_is_persistent_and_literal_projects_keep_their_coordinates_and_fingerprint() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let kind = EffectType::SimpleWireRemoval;
+    let mut node =
+        crate::instantiate_effect_node_with_project_geometry(kind.clone(), geometry).unwrap();
+    let compile = |node: &EffectNode, time| {
+        PreparedEffectProgram::prepare(std::slice::from_ref(node), &[], WS)
+            .unwrap()
+            .evaluate(time)
+            .unwrap()
+    };
+    let at_zero = compile(&node, TimelineTime::ZERO);
+    let (_, initial, _) = wire_nodes(&at_zero)[0];
+    assert_eq!(initial.point_a(), [960., 810.]);
+    assert_eq!(initial.point_b(), [960., 270.]);
+    assert_eq!(initial.thickness(), 2.);
+    for endpoint in ["point_a_x", "point_b_x"] {
+        let path = kind.property_path(endpoint);
+        for (time, value) in [(TimelineTime::ZERO, 960.), (TimelineTime::ONE, 980.)] {
+            node.properties
+                .set_keyframe(&path, Keyframe::linear(time, float(value)))
+                .unwrap();
+        }
+    }
+    let round_trip = |n: &EffectNode| {
+        serde_json::from_str::<EffectNode>(&serde_json::to_string(n).unwrap()).unwrap()
+    };
+    let authored = round_trip(&node);
+    let bound = compile(&authored, tt(1, 2));
+    let (_, grade, _) = wire_nodes(&bound)[0];
+    assert_eq!(grade.point_a(), [970., 810.]);
+    let mut literal = node;
+    literal.params = serde_json::json!({});
+    let old = compile(&round_trip(&literal), tt(1, 2));
+    let (_, legacy, _) = wire_nodes(&old)[0];
+    let reference = SimpleWireRemovalGrade::new(
+        [970., 810.],
+        [970., 270.],
+        SimpleWireRemovalStyle::Displace,
+        2.,
+        0.5,
+        0.25,
+        5,
+    )
+    .unwrap();
+    assert_eq!(legacy, reference);
+    assert_eq!(
+        legacy.semantic_fingerprint(None),
+        reference.semantic_fingerprint(None)
+    );
+    assert_ne!(
+        grade.semantic_fingerprint(None),
+        legacy.semantic_fingerprint(None)
+    );
+    assert_ne!(bound.semantic_fingerprint(), old.semantic_fingerprint());
+    assert_eq!(grade.gpu_words(1920, 1080), legacy.gpu_words(1920, 1080));
+    assert_ne!(grade.gpu_words(960, 540), legacy.gpu_words(960, 540));
+    let mut changed = authored;
+    changed.params["simple_wire_removal_reference_grid_v1"] = serde_json::json!([3840, 2160]);
+    assert_ne!(
+        compile(&changed, tt(1, 2)).semantic_fingerprint(),
+        bound.semantic_fingerprint()
+    );
+}
+
+#[test]
+fn res07_v2_grid_invalid_dimensions_fail_even_when_geometry_is_inert() {
+    for (grid, reason) in [
+        (serde_json::json!([0, 1080]), "non-empty reference grid"),
+        (serde_json::json!([1920, 0]), "non-empty reference grid"),
+        (serde_json::json!([-1, 1]), "invalid reference grid"),
+        (serde_json::json!([1920]), "invalid reference grid"),
+        (serde_json::Value::Null, "invalid reference grid"),
+    ] {
+        let mut node = wire_effect(&[("thickness", float(0.))]);
+        node.params["simple_wire_removal_reference_grid_v1"] = grid;
+        let error = PreparedEffectProgram::prepare(&[node], &[], WS)
+            .expect_err("a static grid must be validated before evaluating frames");
+        assert_invalid_author(&error, reason);
+    }
+}
+
+#[test]
 fn res07_v2_registration_counts_category_and_legacy_are_consistent() {
     assert_eq!(
         EffectType::SimpleWireRemoval.key(),

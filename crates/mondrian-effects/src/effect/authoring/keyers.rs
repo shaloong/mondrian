@@ -1573,6 +1573,12 @@ pub(super) static SIMPLE_WIRE_REMOVAL: Builtin = Builtin {
                 frame_offset,
             )
             .map_err(|error| invalid(error.to_string()))?;
+            let grade = match reference_grid(effect, SIMPLE_WIRE_GRID)? {
+                Some(grid) => grade.with_reference_grid(grid).ok_or_else(|| {
+                    invalid("simple wire removal requires a non-empty reference grid".into())
+                })?,
+                None => grade,
+            };
             if style.uses_frame_offset() {
                 // Frame Offset always owns a frame grid, even for a static
                 // zero offset that will compile to a pass-through.
