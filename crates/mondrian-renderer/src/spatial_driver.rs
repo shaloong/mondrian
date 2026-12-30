@@ -372,6 +372,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         Some(plan.scratch_bytes())
                     }
                     EffectGpuSpatialPass::CropZoom { .. }
+                    | EffectGpuSpatialPass::Convolution { .. }
                     | EffectGpuSpatialPass::Bevel { .. }
                     | EffectGpuSpatialPass::Flip { .. } => {
                         Some(EffectSpatialGpu::SPATIAL_UNIFORM_BYTES)

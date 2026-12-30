@@ -6045,6 +6045,7 @@ mod tests {
     mod box_blur;
     mod brush_strokes;
     mod bulge;
+    mod convolution;
     mod crop_zoom;
     mod directional_blur;
     mod drop_shadow;

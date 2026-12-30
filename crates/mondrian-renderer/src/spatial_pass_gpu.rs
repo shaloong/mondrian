@@ -1903,10 +1903,9 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::GridWarp { .. }
             | EffectGpuSpatialPass::WireRemoval { .. }
             | EffectGpuSpatialPass::RoughenEdges { .. }
-            | EffectGpuSpatialPass::Convolution { .. }
             | EffectGpuSpatialPass::Mirror { .. }
             | EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(1),
-            EffectGpuSpatialPass::Flip { .. } => Ok(0),
+            EffectGpuSpatialPass::Convolution { .. } | EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(1),
             EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
             EffectGpuSpatialPass::Transform { .. } => Ok(1),
@@ -2683,17 +2682,15 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Convolution { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 let (params, extra, aces) = grade.gpu_controls();
-                return self.record_convolution(
+                self.record_uniform_pass(
                     device,
                     encoder,
-                    params,
-                    extra,
-                    aces,
+                    Kernel::Convolution,
+                    [params, extra, aces],
                     source,
                     destination,
-                    width,
-                    height,
                 );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::CropZoom { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -4066,66 +4063,25 @@ impl EffectSpatialGpu {
         Ok(destination.clone())
     }
 
-    /// Records the general 3×3 convolution.
-    ///
-    /// `params` and `extra` carry the first eight kernel cells, `aces` carries
-    /// the ninth cell, the absolute flag and the blend. The pass samples the
-    /// same clamped neighbourhood as the CPU kernel, filters premultiplied
-    /// colour, and returns to straight alpha.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_convolution(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        aces: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces,
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Convolution,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-
     pub(crate) const SPATIAL_UNIFORM_BYTES: u64 = std::mem::size_of::<SpatialPassUniform>() as u64;
 
-    fn record_uniform_pass(
+    fn record_uniform_pass<const N: usize>(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         kernel: Kernel,
-        [params, extra]: [[f32; 4]; 2],
+        controls: [[f32; 4]; N],
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
     ) {
+        const { assert!(N >= 2 && N <= 4) }
         let (width, height) = (source.width(), source.height());
         let uniforms = SpatialPassUniform {
             size: [width as f32, height as f32, 0., 0.],
-            params,
-            extra,
-            aces: [0.; 4],
-            extra1: [0.; 4],
+            params: controls[0],
+            extra: controls[1],
+            aces: controls.get(2).copied().unwrap_or_default(),
+            extra1: controls.get(3).copied().unwrap_or_default(),
         };
         self.record_pass(
             device,
@@ -12807,10 +12763,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     #[test]
     fn gpu_convolution_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU convolution parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for convolution");
+        let executor = EffectSpatialGpu::new(&context.device);
         let width = 8_u32;
         let height = 6_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -12822,6 +12777,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         pixels[17] = [0.0, 0.0, 0.0, 0.0];
         pixels[30] = [2.5, -0.75, 1.25, 0.5];
+        pixels[19] = [2.5, -4., 9., 0.];
+        pixels[20] = [-1., 0.125, 2., 1e-12];
         for (kernel, absolute_values, blend) in [
             (
                 [0.0_f32, -1.0, 0.0, -1.0, 5.0, -1.0, 0.0, -1.0, 0.0],
@@ -12834,6 +12791,10 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 true,
                 0.75,
             ),
+            ([0., 0., 0., 0., 1., 0., 0., 0., 0.], false, 0.),
+            ([100.; 9], true, 1.),
+            ([0., 0., 0., 100., -100., 0., 0., 0., 0.], false, 0.),
+            ([0., 0., 0., 0.64, -0.64, 0., 0., 0., 0.], true, 0.125),
         ] {
             let grade = mondrian_effects::ConvolutionGrade::new(kernel, absolute_values, blend)
                 .expect("convolution grade");
@@ -12844,38 +12805,41 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 height as usize,
                 grade,
             ));
-            let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
             let destination = scratch(&context, width, height, 1);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.convolution-encoder"),
                 });
-            let (params, extra, aces) = grade.gpu_controls();
+            let pass = EffectGpuSpatialPass::Convolution { grade };
+            assert_eq!(EffectSpatialGpu::texture_pass_count(&pass).unwrap(), 0);
             let output = executor
-                .record_convolution(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
-                    aces,
+                    &pass,
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
                 .expect("recorded convolution");
+            assert_eq!(output, destination[0]);
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
+            assert_eq!(gpu.len(), cpu.len());
+            let mut peak = 0.0_f32;
             for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 for channel in 0..4 {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
+                    peak = peak.max(difference);
                     assert!(
                         difference <= 1.0e-4,
                         "kernel {kernel:?} pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
                     );
                 }
             }
+            eprintln!("convolution raw {grade:?}: {peak:e}");
         }
     }
 

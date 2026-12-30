@@ -706,10 +706,20 @@ fn sample_bilinear_premultiplied(x: f32, y: f32) -> vec4<f32> {
     return top + (bottom - top) * frac.y;
 }
 
+// A tiny residual in a signed sum can change zero coverage into an
+// opaque-colour spike after unassociation. Canonicalize negative zero in
+// the rounded product so the multiply cannot contract with the next add.
+fn convolution_product(pixel: vec4f, weight: f32) -> vec4f {
+    let bits = bitcast<vec4u>(pixel * weight);
+    return bitcast<vec4f>(select(bits, vec4u(0u), bits == vec4u(0x80000000u)));
+}
+
 @fragment
 fn fs_convolution(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(position.xy));
-    let centre = premultiply(load_clamped(pixel));
+    let original = load_clamped(pixel);
+    if uniforms.aces.w > 0.5 { return original; }
+    let centre = premultiply(original);
     let kernel = array<f32, 9>(
         uniforms.params.x,
         uniforms.params.y,
@@ -722,15 +732,21 @@ fn fs_convolution(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
         uniforms.aces.x,
     );
     var filtered = vec4<f32>(0.0);
-    for (var index = 0; index < 9; index = index + 1) {
-        let offset = vec2<i32>(index % 3 - 1, index / 3 - 1);
-        filtered = filtered + kernel[index] * premultiply(load_clamped(pixel + offset));
+    for (var index = 0; index < 9; index++) {
+        let weight = kernel[index];
+        if weight == 0. { continue; }
+        var sample = centre;
+        if index != 4 {
+            let offset = vec2i(index % 3 - 1, index / 3 - 1);
+            sample = premultiply(load_clamped(pixel + offset));
+        }
+        filtered += convolution_product(sample, weight);
     }
     if (uniforms.aces.y > 0.5) {
         filtered = abs(filtered);
     }
-    let blend = clamp(uniforms.aces.z, 0.0, 1.0);
-    let mixed = filtered * (1.0 - blend) + centre * blend;
+    let blend = uniforms.aces.z;
+    let mixed = convolution_product(filtered, 1. - blend) + convolution_product(centre, blend);
     return unpremultiply(mixed);
 }
 fn wrap_index(value: i32, extent: i32) -> i32 {
