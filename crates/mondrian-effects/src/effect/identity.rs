@@ -237,6 +237,7 @@ operation_tags! {
     SurfaceMap => (207, 205),
     DepthBlur => (208, 206),
     Caustics => (209, 207),
+    CardDance => (210, 208),
 }
 
 impl SignatureTag {
@@ -1404,6 +1405,7 @@ impl EffectRenderOp {
                 }
             }
             EffectRenderOp::Caustics { grade } => grade.hash_state(state),
+            EffectRenderOp::CardDance { grade } => grade.hash_state(state),
             EffectRenderOp::VideoCollage { grade } => {
                 grade.hash_signature(state);
             }

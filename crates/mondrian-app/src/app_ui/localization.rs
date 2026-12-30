@@ -975,6 +975,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "散景高光" => Some("parameter-group-camera-lens-blur-highlights"),
         "景深模糊" => Some("parameter-group-camera-lens-blur-boundary"),
         "焦散" => Some("parameter-group-caustics"),
+        "卡片动画" => Some("parameter-group-card-dance"),
         "深度模糊" => Some("parameter-group-depth-blur"),
         "高级闪电" => Some("parameter-group-advanced-lightning"),
         "光照环境" => Some("parameter-group-lighting-effects-surface"),
@@ -1323,7 +1324,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6066;
+    const EXPECTED_MESSAGE_COUNT: usize = 6243;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2504,7 +2505,8 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 194);
+        assert_eq!(universe.len(), 195);
+        assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
         assert!(universe.contains("builtin.surface_map"));
@@ -2568,6 +2570,36 @@ mod tests {
             assert_eq!(
                 en.parameter_group_text(&schema.message_id, "焦散"),
                 "Caustics"
+            );
+        }
+    }
+
+    #[test]
+    fn card_dance_visual_ports_expose_distinct_localized_sources() {
+        let kind = mondrian_effects::EffectType::CardDance;
+        let effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        assert_eq!(effect.properties.iter().count(), 55);
+        for (key, chinese, english) in [
+            ("back_layer", "背面图层", "Back Layer"),
+            ("gradient_1", "渐变图层 1", "Gradient Layer 1"),
+            ("gradient_2", "渐变图层 2", "Gradient Layer 2"),
+        ] {
+            let row = effect.properties.property(&kind.property_path(key)).unwrap();
+            let schema = &row.descriptor.schema;
+            assert_eq!(
+                schema.default_value,
+                mondrian_core::PropertyValue::VisualSource(
+                    mondrian_core::VisualSourceReference::Unbound
+                )
+            );
+            assert!(!schema.is_animatable);
+            assert_eq!(zh.parameter_text(&schema.message_id, "missing"), chinese);
+            assert_eq!(en.parameter_text(&schema.message_id, "missing"), english);
+            assert_eq!(
+                en.parameter_group_text(&schema.message_id, "卡片动画"),
+                "Card Dance"
             );
         }
     }

@@ -1550,6 +1550,9 @@ pub enum EffectTemporalExecutionError {
     /// Invalid water projection, source geometry or accumulation workspace.
     #[error(transparent)]
     Caustics(#[from] crate::CausticsError),
+    /// Invalid card grid, projection or index workspace.
+    #[error(transparent)]
+    CardDance(#[from] crate::CardDanceError),
     /// One definition stage does not admit CPU Float32.
     #[error("effect stage {stage_index} does not admit CPU Float32 temporal execution")]
     ExecutionModeNotAdmitted {
@@ -5305,6 +5308,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::Caustics { .. } => "caustics",
+        crate::EffectRenderOp::CardDance { .. } => "card_dance",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         crate::EffectRenderOp::LensFlare { .. } => "lens_flare",
         crate::EffectRenderOp::Bulge { .. } => "bulge",
@@ -5398,6 +5402,20 @@ mod tests {
         ));
         assert_multi_source_peak(&effect, false, 0);
         assert_multi_source_peak(&effect, true, 32 * 16 * 8);
+    }
+
+    #[test]
+    fn multi_source_card_dance_temporal_peak_charges_the_card_index() {
+        let parameters = crate::card_dance::CardDanceParameters {
+            rows: 3,
+            columns: 5,
+            square_cards: false,
+            ..Default::default()
+        };
+        let effect = crate::MultiSourceEffect::CardDance(Arc::new(
+            crate::CardDanceGrade::new(parameters).unwrap(),
+        ));
+        assert_multi_source_peak(&effect, true, 3 * 5 * 96 + (8 + 2 + 1) * 4);
     }
 
     fn assert_multi_source_peak(effect: &crate::MultiSourceEffect, bound: bool, scratch: usize) {

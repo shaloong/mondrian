@@ -372,6 +372,8 @@ pub enum EffectType {
     DepthBlur,
     /// Refract the bottom and reflect the sky through a water height field.
     Caustics,
+    /// Project a two-sided card grid driven by two independent gradient maps.
+    CardDance,
 }
 
 mod catalog;

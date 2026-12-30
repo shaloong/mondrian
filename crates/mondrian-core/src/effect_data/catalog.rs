@@ -252,6 +252,7 @@ builtin_catalog! {
     SurfaceMap => ("surface_map", "曲面贴图", ["变形"]),
     DepthBlur => ("depth_blur", "深度模糊", ["模糊与锐化"]),
     Caustics => ("caustics", "焦散", ["粒子与模拟"]),
+    CardDance => ("card_dance", "卡片动画", ["粒子与模拟"]),
 }
 
 impl EffectType {

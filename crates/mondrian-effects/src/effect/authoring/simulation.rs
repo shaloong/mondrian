@@ -7,6 +7,11 @@ pub(super) static CAUSTICS: Builtin = Builtin {
     factory: Factory::Frame(caustics::graph_builder),
 };
 
+pub(super) static CARD_DANCE: Builtin = Builtin {
+    define: card_dance::define_properties,
+    factory: Factory::Frame(card_dance::graph_builder),
+};
+
 pub(super) static RADIO_WAVES: Builtin = Builtin {
     define: |properties, _| radio_waves::define_properties(properties),
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| radio_waves::prepare(effect))),

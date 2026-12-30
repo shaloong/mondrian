@@ -74,7 +74,7 @@ mod rgba_mips;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 194;
+const EXPECTED_BUILTIN_COUNT: usize = 195;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -103,6 +103,8 @@ mod multi_source;
 pub use multi_source::MultiSourceEffect;
 pub mod caustics;
 pub use caustics::{caustics_frame_f32, CausticsError, CausticsGrade, CausticsSource};
+pub mod card_dance;
+pub use card_dance::{card_dance_frame_f32, CardDanceError, CardDanceGrade, CardDanceSource};
 pub mod video_collage;
 pub use glass::{
     GlassChannel, GlassEffectLight, GlassError, GlassGpuControls, GlassGrade, GlassHeightPlan,

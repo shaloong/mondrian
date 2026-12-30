@@ -1344,6 +1344,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::Caustics { .. } => "caustics",
+        EffectRenderOp::CardDance { .. } => "card_dance",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",
         EffectRenderOp::Bulge { .. } => "bulge",

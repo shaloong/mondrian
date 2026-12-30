@@ -219,6 +219,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::StarBurst => &simulation::STAR_BURST,
         EffectType::PixelPolly => &simulation::PIXEL_POLLY,
         EffectType::Caustics => &simulation::CAUSTICS,
+        EffectType::CardDance => &simulation::CARD_DANCE,
         EffectType::BallAction => &simulation::BALL_ACTION,
         EffectType::Plasma => &simulation::PLASMA,
         EffectType::AdvancedLightning => &simulation::ADVANCED_LIGHTNING,

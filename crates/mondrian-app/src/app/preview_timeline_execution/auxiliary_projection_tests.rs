@@ -285,6 +285,41 @@ fn caustics_preview_samples_three_timed_roles_without_swapping_the_sky_and_surfa
 }
 
 #[test]
+fn card_dance_preview_samples_the_back_and_scales_it_with_a_second_gradient() {
+    use mondrian_core::Color;
+    let output = render_three_sequence_ports(
+        EffectType::CardDance,
+        ["back_layer", "gradient_1", "gradient_2"],
+        [Color::WHITE, Color::BLACK, Color::BLACK],
+        [
+            ("rows", PropertyValue::Int(1)),
+            ("columns", PropertyValue::Int(1)),
+            (
+                "rotation_y_driver",
+                PropertyValue::Enum("gradient_1_alpha".into()),
+            ),
+            ("rotation_y_multiplier", PropertyValue::Float(180.)),
+            (
+                "scale_x_driver",
+                PropertyValue::Enum("gradient_2_alpha".into()),
+            ),
+            ("scale_x_multiplier", PropertyValue::Float(-0.6)),
+            ("light_type", PropertyValue::Enum("unlit".into())),
+        ],
+    );
+    assert_eq!(output.len(), 3);
+    // The first gradient flips the face. The second contracts the single
+    // card to the middle 40%, clear of both outer pixels' subpixel samples.
+    assert!(
+        output[1].iter().all(|c| (*c - 1.).abs() < 1e-4),
+        "{output:?}"
+    );
+    for pixel in [output[0], output[2]] {
+        assert!(pixel.iter().all(|c| c.abs() < 1e-4), "{output:?}");
+    }
+}
+
+#[test]
 fn video_collage_preview_keeps_each_tile_on_its_exact_sequence_sample() {
     use mondrian_core::{Color, SourceSampleTarget, TimelineTime};
     let kind = EffectType::VideoCollage;

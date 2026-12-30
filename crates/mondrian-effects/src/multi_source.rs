@@ -18,6 +18,8 @@ pub enum MultiSourceEffect {
     VideoCollage(crate::VideoCollageGrade),
     /// Bottom image, water height field and sky image.
     Caustics(Arc<crate::CausticsGrade>),
+    /// Back image and two independent gradient fields.
+    CardDance(Arc<crate::CardDanceGrade>),
 }
 
 impl MultiSourceEffect {
@@ -25,6 +27,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(grade) => EffectRenderOp::VideoCollage { grade: *grade },
             Self::Caustics(grade) => EffectRenderOp::Caustics { grade: Arc::clone(grade) },
+            Self::CardDance(grade) => EffectRenderOp::CardDance { grade: Arc::clone(grade) },
         }
     }
 
@@ -32,45 +35,51 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(_) => "video_collage",
             Self::Caustics(_) => "caustics",
+            Self::CardDance(_) => "card_dance",
         }
     }
 
     pub(crate) fn primary_raster_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video_collage_requires_primary_raster",
-            Self::Caustics(_) => "caustics_requires_primary_raster",
+            Self::Caustics(_) | Self::CardDance(_) => "multi_source_requires_primary_raster",
         }
     }
 
     pub(crate) fn full_grid_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video collage requires the full input grid",
-            Self::Caustics(_) => "caustics requires the full input grid",
+            Self::Caustics(_) | Self::CardDance(_) => {
+                "multi-source kernels require the full input grid"
+            }
         }
     }
 
-    pub(crate) fn source_count(&self) -> usize {
-        match self {
+    /// The iterator length is the arity, including ports currently left unbound.
+    /// Keep indices inside the descriptor so a graph cannot query a missing role.
+    pub(crate) fn roles(&self) -> impl ExactSizeIterator<Item = crate::AuxiliaryRole> + '_ {
+        use crate::{card_dance::CardDanceSource, caustics::CausticsSource, AuxiliaryRole};
+        let count = match self {
             Self::VideoCollage(grade) => grade.tile_count(),
-            Self::Caustics(_) => crate::caustics::CausticsSource::ALL.len(),
-        }
-    }
-
-    /// Called after the graph has checked the complete port count.
-    pub(crate) fn role(&self, index: usize) -> crate::AuxiliaryRole {
-        use crate::caustics::CausticsSource;
-        match self {
-            Self::VideoCollage(_) => crate::AuxiliaryRole::Layer,
-            Self::Caustics(_) => match CausticsSource::ALL[index] {
-                CausticsSource::WaterSurface => crate::AuxiliaryRole::Map,
-                CausticsSource::Bottom | CausticsSource::Sky => crate::AuxiliaryRole::Layer,
+            Self::Caustics(_) => CausticsSource::ALL.len(),
+            Self::CardDance(_) => CardDanceSource::ALL.len(),
+        };
+        (0..count).map(move |index| match self {
+            Self::VideoCollage(_) => AuxiliaryRole::Layer,
+            Self::CardDance(_) => match CardDanceSource::ALL[index] {
+                CardDanceSource::Back => AuxiliaryRole::Layer,
+                CardDanceSource::Gradient1 | CardDanceSource::Gradient2 => AuxiliaryRole::Map,
             },
-        }
+            Self::Caustics(_) => match CausticsSource::ALL[index] {
+                CausticsSource::WaterSurface => AuxiliaryRole::Map,
+                CausticsSource::Bottom | CausticsSource::Sky => AuxiliaryRole::Layer,
+            },
+        })
     }
 
     /// Additional CPU workspace while the primary and output rasters are live.
     /// The frame owners separately charge the actual bound source grids.
-    pub(crate) fn scratch_bytes<E: From<crate::CausticsError>>(
+    pub(crate) fn scratch_bytes<E: From<crate::CausticsError> + From<crate::CardDanceError>>(
         &self,
         extent: crate::EffectFrameExtent,
         sources: &[Option<EffectGraphNodeId>],
@@ -84,13 +93,18 @@ impl MultiSourceEffect {
                     sources[crate::caustics::CausticsSource::WaterSurface as usize].is_some();
                 Ok(if grade.has_surface(water) { bytes } else { 0 })
             }
+            Self::CardDance(grade) => {
+                grade.scratch_bytes(extent).ok_or_else(|| crate::CardDanceError::Budget.into())
+            }
         }
     }
 
     pub(crate) fn invalid_sources(&self, node: EffectGraphNodeId) -> EffectGraphError {
         match self {
             Self::VideoCollage(_) => EffectGraphError::InvalidVideoCollageSources { node },
-            Self::Caustics(_) => EffectGraphError::InvalidMultiSourceInputs { node },
+            Self::Caustics(_) | Self::CardDance(_) => {
+                EffectGraphError::InvalidMultiSourceInputs { node }
+            }
         }
     }
 
@@ -103,6 +117,7 @@ impl MultiSourceEffect {
     where
         E: From<crate::VideoCollageError>
             + From<crate::CausticsError>
+            + From<crate::CardDanceError>
             + From<EffectFloatFrameError>,
     {
         match self {
@@ -111,6 +126,9 @@ impl MultiSourceEffect {
             ),
             Self::Caustics(grade) => {
                 crate::caustics::apply_caustics_controlled(primary, sources, grade, checkpoint)
+            }
+            Self::CardDance(grade) => {
+                crate::card_dance::apply_card_dance_controlled(primary, sources, grade, checkpoint)
             }
         }
     }
@@ -129,6 +147,9 @@ impl MultiSourceEffect {
             }
             Self::Caustics(grade) => {
                 EffectGpuSpatialPass::Caustics { grade: Arc::clone(grade), slots, sampling: None }
+            }
+            Self::CardDance(grade) => {
+                EffectGpuSpatialPass::CardDance { grade: Arc::clone(grade), slots, sampling: None }
             }
         })
     }
@@ -202,10 +223,30 @@ mod tests {
 
     #[test]
     fn multi_source_caustics_merges_independent_retimes_and_keeps_source_roles() {
-        let kind = crate::EffectType::Caustics;
+        assert_port_contract(
+            crate::EffectType::Caustics,
+            crate::caustics::CausticsSource::ALL.map(|port| port.key()),
+            [
+                AuxiliaryRole::Layer,
+                AuxiliaryRole::Map,
+                AuxiliaryRole::Layer,
+            ],
+        );
+    }
+
+    #[test]
+    fn multi_source_card_dance_merges_independent_retimes_and_keeps_source_roles() {
+        assert_port_contract(
+            crate::EffectType::CardDance,
+            crate::card_dance::CardDanceSource::ALL.map(|port| port.key()),
+            [AuxiliaryRole::Layer, AuxiliaryRole::Map, AuxiliaryRole::Map],
+        );
+    }
+
+    fn assert_port_contract(kind: crate::EffectType, keys: [&str; 3], roles: [AuxiliaryRole; 3]) {
         let mut effect = crate::instantiate_effect_node(kind.clone()).unwrap();
         let offsets = [-1, -3, 2];
-        for (port, ticks) in crate::caustics::CausticsSource::ALL.into_iter().zip(offsets) {
+        for (key, ticks) in keys.into_iter().zip(offsets) {
             let source = VisualSourceReference::Asset {
                 asset_id: AssetId::new(),
                 retime: VisualSourceRetime {
@@ -215,7 +256,7 @@ mod tests {
             };
             effect
                 .set_static_value_by_parameter(
-                    &kind.parameter_id(port.key()).unwrap(),
+                    &kind.parameter_id(key).unwrap(),
                     PropertyValue::VisualSource(source),
                 )
                 .unwrap();
@@ -240,14 +281,79 @@ mod tests {
         let ports = graph.auxiliary_inputs();
         assert_eq!(
             ports.iter().map(|port| port.role()).collect::<Vec<_>>(),
-            [
-                AuxiliaryRole::Layer,
-                AuxiliaryRole::Map,
-                AuxiliaryRole::Layer
-            ]
+            roles
         );
         for (port, ticks) in ports.iter().zip(offsets) {
             assert_eq!(port.time_offset(), TimelineTime::new(ticks, 24).unwrap());
+        }
+    }
+
+    fn card_dance() -> MultiSourceEffect {
+        let params = crate::card_dance::CardDanceParameters {
+            rows: 3,
+            columns: 5,
+            square_cards: false,
+            ..Default::default()
+        };
+        MultiSourceEffect::CardDance(Arc::new(crate::CardDanceGrade::new(params).unwrap()))
+    }
+
+    #[test]
+    fn multi_source_card_dance_shares_one_map_but_rejects_a_conflicting_layer_role() {
+        let mut builder = EffectGraphBuilderState::new();
+        let map = builder.append_external_input(
+            17,
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightCoverage,
+            ),
+            EffectColorDomainContract::SCENE_LINEAR,
+        );
+        let ports = [None, Some(map), Some(map)];
+        builder.append_multi_source(card_dance(), ports);
+        let mut raw = builder.finish();
+        let graph = crate::compile_reference_render_graph(raw.clone()).unwrap();
+        assert_eq!(graph.auxiliary_inputs().len(), 1);
+        assert_eq!(graph.auxiliary_inputs()[0].role(), AuxiliaryRole::Map);
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+            panic!("expected one card projection");
+        };
+        assert_eq!(
+            pass.multi_source_slots().unwrap(),
+            [None, Some(17), Some(17)]
+        );
+        let estimate = crate::estimate_compiled_float_raster_working_bytes(
+            &graph,
+            EffectFrameExtent::new(32, 16),
+            &[(17, EffectFrameExtent::new(83, 73))],
+        )
+        .unwrap();
+        // The 8-pixel index traverses 4×2, 2×1 and 1×1 cells. The map is borrowed.
+        assert_eq!(estimate, 32 * 16 * 2 * 16 + 3 * 5 * 96 + (8 + 2 + 1) * 4);
+        let crate::EffectGraphNodeKind::MultiSource { sources, .. } =
+            &mut raw.nodes.last_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        Arc::make_mut(sources)[0] = Some(map);
+        assert_eq!(
+            crate::validate_auxiliary_graph(&raw),
+            Err(EffectGraphError::ConflictingAuxiliaryInput { slot: 17 })
+        );
+    }
+
+    #[test]
+    fn multi_source_requires_ports_even_when_every_input_is_unbound() {
+        for effect in [card_dance(), caustics()] {
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(effect.render_op());
+            let graph = builder.finish();
+            assert!(matches!(
+                crate::validate_auxiliary_graph(&graph),
+                Err(EffectGraphError::InvalidMultiSourceInputs { .. })
+            ));
         }
     }
 

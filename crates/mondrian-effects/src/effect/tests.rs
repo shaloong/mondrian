@@ -1466,6 +1466,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::CameraLensBlur,
         EffectType::DepthBlur,
         EffectType::Caustics,
+        EffectType::CardDance,
         EffectType::AdvancedLightning,
         EffectType::SurfaceMap,
         EffectType::LightingEffects,

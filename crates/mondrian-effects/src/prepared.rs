@@ -2336,7 +2336,7 @@ fn specialize_builtin_definition(
                 ..contract
             }
         }
-        crate::EffectType::Caustics => {
+        crate::EffectType::Caustics | crate::EffectType::CardDance => {
             // A fixed bank of independent visual sources is sampled in
             // parallel. Merge offsets, never accumulate one port onto another.
             let temporal_input = effect

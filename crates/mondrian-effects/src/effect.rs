@@ -5,6 +5,7 @@ mod anaglyph_stereo;
 mod authoring;
 mod calculations;
 mod camera_lens_blur;
+mod card_dance;
 mod caustics;
 mod clean_plate;
 mod dead_pixel_fixer;
@@ -1861,6 +1862,10 @@ pub enum EffectRenderOp {
     Caustics {
         grade: Arc<crate::CausticsGrade>,
     },
+    /// Project a two-sided card grid driven by two independent gradient maps.
+    CardDance {
+        grade: Arc<crate::CardDanceGrade>,
+    },
     /// Assemble a grid of independently sampled pictures.
     VideoCollage {
         grade: crate::VideoCollageGrade,
@@ -2552,6 +2557,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .finish(),
             Self::Caustics { grade } => {
                 formatter.debug_struct("Caustics").field("grade", grade).finish()
+            }
+            Self::CardDance { grade } => {
+                formatter.debug_struct("CardDance").field("grade", grade).finish()
             }
             Self::VideoCollage { grade } => {
                 formatter.debug_struct("VideoCollage").field("grade", grade).finish()
@@ -3324,6 +3332,7 @@ impl EffectRenderOp {
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
+            EffectRenderOp::CardDance { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -6576,6 +6585,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             | "fork_variation",
         ) => ParameterUnit::Percent,
         (EffectType::Caustics, key) => caustics::parameter_unit(key),
+        (EffectType::CardDance, key) => card_dance::parameter_unit(key),
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -7500,6 +7510,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::LightingEffects
         | EffectType::Glass
         | EffectType::Caustics
+        | EffectType::CardDance
         | EffectType::VideoCollage => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,

@@ -640,6 +640,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardDance { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
@@ -2048,7 +2049,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::DeadPixelFixer { .. } => 1,
         EffectRenderOp::FilmDamage { .. } => 2,
         // The graph owns the disjoint output raster and charges it directly.
-        EffectRenderOp::VideoCollage { .. } | EffectRenderOp::Caustics { .. } => 0,
+        EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardDance { .. } => 0,
         // One intermediate per pass plus the final destination: the design
         // budgets four same-sized frames for the separable morphology chain.
         EffectRenderOp::Minimax { .. } => 4,
@@ -3339,7 +3342,8 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. }
-        | EffectRenderOp::Caustics { .. } => Ok(false),
+        | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardDance { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {
             if !region.is_complete_image() {

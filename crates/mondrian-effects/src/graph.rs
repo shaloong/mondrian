@@ -826,6 +826,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
             lut.retained_bytes_estimate()
         }
         EffectRenderOp::Caustics { grade } => std::mem::size_of_val(grade.as_ref()),
+        EffectRenderOp::CardDance { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
@@ -4158,6 +4159,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardDance { .. }
         | EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
@@ -5213,11 +5215,15 @@ fn auxiliary_slot_declarations(
     };
     for node in &graph.nodes {
         match &node.kind {
-            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Caustics { .. }, .. }
-            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Caustics { .. }, .. }
-            | EffectGraphNodeKind::AuxiliaryEffect {
-                op: EffectRenderOp::Caustics { .. }, ..
-            } => {
+            EffectGraphNodeKind::UnaryEffect { op, .. }
+            | EffectGraphNodeKind::DomainEffect { op, .. }
+            | EffectGraphNodeKind::CustomSource { op, .. }
+            | EffectGraphNodeKind::AuxiliaryEffect { op, .. }
+                if matches!(
+                    op,
+                    EffectRenderOp::Caustics { .. } | EffectRenderOp::CardDance { .. }
+                ) =>
+            {
                 return Err(EffectGraphError::InvalidMultiSourceInputs { node: node.id });
             }
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::DepthBlur { .. }, .. }
@@ -5282,7 +5288,8 @@ fn auxiliary_slot_declarations(
             }
             EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                 let invalid = effect.invalid_sources(node.id);
-                if sources.len() != effect.source_count()
+                let roles = effect.roles();
+                if sources.len() != roles.len()
                     || matches!(
                         graph.node(*input).map(|node| &node.kind),
                         Some(EffectGraphNodeKind::ExternalInput { .. })
@@ -5290,7 +5297,7 @@ fn auxiliary_slot_declarations(
                 {
                     return Err(invalid);
                 }
-                for (index, source) in sources.iter().enumerate() {
+                for (source, role) in sources.iter().zip(roles) {
                     let Some(source) = source else { continue };
                     let Some(EffectGraphNodeKind::ExternalInput { slot, format, alpha, .. }) =
                         graph.node(*source).map(|node| &node.kind)
@@ -5307,11 +5314,7 @@ fn auxiliary_slot_declarations(
                     }
                     // The host supplies the complete transformed source. Any
                     // authored repetition is applied by the kernel itself.
-                    declare(
-                        *slot,
-                        effect.role(index),
-                        AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
-                    )?;
+                    declare(*slot, role, AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP)?;
                 }
             }
             EffectGraphNodeKind::GrainSampleBoxes { input, .. } => {
