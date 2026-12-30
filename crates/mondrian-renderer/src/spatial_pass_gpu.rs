@@ -1896,7 +1896,6 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::FindEdges { .. } => Ok(0),
             EffectGpuSpatialPass::Emboss { .. }
             | EffectGpuSpatialPass::ColorEmboss { .. }
-            | EffectGpuSpatialPass::Offset { .. }
             | EffectGpuSpatialPass::VrRotateSphere { .. }
             | EffectGpuSpatialPass::VrSphereToPlane { .. }
             | EffectGpuSpatialPass::VrProject2D { .. }
@@ -1907,6 +1906,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::RoughenEdges { .. }
             | EffectGpuSpatialPass::Mirror { .. }
             | EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(1),
+            EffectGpuSpatialPass::Offset { .. } => Ok(0),
             EffectGpuSpatialPass::Convolution { .. } | EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(1),
             EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
@@ -2510,15 +2510,15 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Offset { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                return self.record_offset(
+                self.record_uniform_pass(
                     device,
                     encoder,
-                    grade.gpu_controls(),
+                    Kernel::Offset,
+                    grade.gpu_controls_for_grid(source.width(), source.height()),
                     source,
                     destination,
-                    width,
-                    height,
                 );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Twirl { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3846,40 +3846,6 @@ impl EffectSpatialGpu {
         );
         Ok(destination.clone())
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_offset(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra: [0.0; 4],
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Offset,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-
     pub(crate) const SPATIAL_UNIFORM_BYTES: u64 = std::mem::size_of::<SpatialPassUniform>() as u64;
 
     fn record_uniform_pass<const N: usize>(
@@ -12564,10 +12530,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     #[test]
     fn gpu_offset_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU offset parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for offset");
+        let executor = EffectSpatialGpu::new(&context.device);
         let width = 9_u32;
         let height = 7_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -12579,10 +12544,16 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         pixels[20] = [0.0, 0.0, 0.0, 0.0];
         pixels[41] = [2.5, -0.75, 1.25, 0.5];
+        pixels[48] = [8., -2., 0., 0.];
+        pixels[49] = [2.5, -0.75, 1.25, 1e-12];
         for (shift, blend) in [
             ([3.0_f32, -2.0_f32], 0.0_f32),
             ([0.5, 1.5], 0.35),
             ([-11.25, 4.75], 0.8),
+            ([1_000_000. - 0.0625, -1_000_000. + 0.1875], 0.0625),
+            ([0.00000001, -0.00000001], 0.),
+            ([-9., 7.], 0.375),
+            ([2., -3.], 1.),
         ] {
             let grade = mondrian_effects::OffsetGrade::new(shift, blend).expect("offset grade");
             let mut cpu = pixels.clone();
@@ -12592,21 +12563,21 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 height as usize,
                 grade,
             ));
-            let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
             let destination = scratch(&context, width, height, 1);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.offset-encoder"),
                 });
-            let params = grade.gpu_controls();
+            let pass = EffectGpuSpatialPass::Offset { grade };
+            assert_eq!(EffectSpatialGpu::texture_pass_count(&pass), Ok(0));
             let output = executor
-                .record_offset(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
+                    &pass,
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )

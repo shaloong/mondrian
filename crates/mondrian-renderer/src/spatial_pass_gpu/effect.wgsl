@@ -750,32 +750,6 @@ fn fs_convolution(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
     let mixed = convolution_product(filtered, 1. - blend) + convolution_product(centre, blend);
     return unpremultiply(mixed);
 }
-fn wrap_index(value: i32, extent: i32) -> i32 {
-    if (extent <= 1) {
-        return 0;
-    }
-    let rest = value % extent;
-    if (rest < 0) {
-        return rest + extent;
-    }
-    return rest;
-}
-
-fn sample_bilinear_wrapped(fragment: vec2<f32>) -> vec4<f32> {
-    let dims = frame_dims();
-    let base = floor(fragment);
-    let frac = fragment - base;
-    let x0 = i32(base.x);
-    let y0 = i32(base.y);
-    let top_left = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0, dims.x), wrap_index(y0, dims.y)), 0));
-    let top_right = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0 + 1, dims.x), wrap_index(y0, dims.y)), 0));
-    let bottom_left = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0, dims.x), wrap_index(y0 + 1, dims.y)), 0));
-    let bottom_right = premultiply(textureLoad(src, vec2<i32>(wrap_index(x0 + 1, dims.x), wrap_index(y0 + 1, dims.y)), 0));
-    let top = top_left + (top_right - top_left) * frac.x;
-    let bottom = bottom_left + (bottom_right - bottom_left) * frac.x;
-    return top + (bottom - top) * frac.y;
-}
-
 @fragment
 fn fs_vr_rotate_sphere(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);
@@ -2835,10 +2809,23 @@ fn fs_mirror(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 }
 @fragment
 fn fs_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let centre = premultiply(load_clamped(pixel));
-    let fragment = vec2<f32>(f32(pixel.x), f32(pixel.y)) - uniforms.params.xy;
-    let shifted = sample_bilinear_wrapped(fragment);
-    let blend = clamp(uniforms.params.z, 0.0, 1.0);
-    return unpremultiply(shifted * (1.0 - blend) + centre * blend);
+    // Projection is constant across the frame. Host-side integer reduction
+    // keeps the fractional phase independent of the fragment's magnitude.
+    let p = vec2i(position.xy);
+    let dims = frame_dims();
+    let q = p + vec2i(uniforms.params.xy);
+    let a = select(q, q - dims, q >= dims);
+    let first = textureLoad(src, a, 0);
+    if uniforms.params.w != 0. { return first; }
+
+    let b = select(a + vec2i(1), vec2i(0), a + vec2i(1) == dims);
+    let w = uniforms.extra;
+    var sample = premultiply(first) * w.x;
+    if w.y != 0. { sample += premultiply(textureLoad(src, vec2i(b.x, a.y), 0)) * w.y; }
+    if w.z != 0. { sample += premultiply(textureLoad(src, vec2i(a.x, b.y), 0)) * w.z; }
+    if w.w != 0. { sample += premultiply(textureLoad(src, b, 0)) * w.w; }
+    let blend = uniforms.params.z;
+    if blend == 0. { return unpremultiply(sample); }
+    let original = premultiply(textureLoad(src, p, 0));
+    return unpremultiply(sample * (1. - blend) + original * blend);
 }

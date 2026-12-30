@@ -388,6 +388,13 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Offset { grade } = pass {
+        return if grade.may_require_filtering() {
+            0.6
+        } else {
+            0.3
+        };
+    }
     // Scale the previous four-texel estimate by the contracted footprint.
     if let EffectGpuSpatialPass::Magnify { grade } = pass {
         return 0.2 * f64::from(grade.scaling().texel_bound());
@@ -627,6 +634,13 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Offset { grade } = pass {
+        return if grade.may_require_filtering() {
+            3.0
+        } else {
+            1.0
+        };
+    }
     if let EffectGpuSpatialPass::Magnify { grade } = pass {
         return 0.75 * f64::from(grade.scaling().texel_bound());
     }
@@ -677,7 +691,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     match pass.name() {
         "box_blur" | "gaussian_blur" => 4.5,
-        "offset" | "mirror" | "split" => 1.0,
+        "mirror" | "split" => 1.0,
         "channel_blur" => 3.0,
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "spherize" => 8.,

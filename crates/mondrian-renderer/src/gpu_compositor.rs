@@ -6056,6 +6056,7 @@ mod tests {
     mod magnify;
     mod mosaic;
     mod motion_tile;
+    mod offset;
     mod plasma;
     mod point_color;
     mod radial_blur;
