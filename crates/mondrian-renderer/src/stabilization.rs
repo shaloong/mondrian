@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use mondrian_core::{
-    mask_data::MaskTrackingSettings, ExecutionCancellationToken, FramePosition, FrameRounding,
-    MediaFileFingerprint, Rational, SourceSampleTarget, TimelineTime,
+    mask_data::MaskTrackingSettings, ExecutionCancellationToken, MediaFileFingerprint, Rational,
+    SourceSampleTarget, TimelineTime,
 };
 use mondrian_effects::{
     stabilization::{
@@ -14,8 +14,7 @@ use mondrian_effects::{
     TrackingFrame,
 };
 use mondrian_media::{
-    PreviewDecodeAccessMode, PreviewDecodeOutcome, PreviewDecodeRequest,
-    PreviewDecodeSessionContext, PreviewSourceColorContract,
+    PreviewDecodeOutcome, PreviewDecodeSessionContext, PreviewSourceColorContract,
 };
 use mondrian_timeline::Clip;
 
@@ -44,10 +43,19 @@ pub enum ClipStabilizationError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FrameRequest {
-    time: TimelineTime,
-    source: SourceSampleTarget,
+use crate::media_analysis::{
+    analysis_request, frame_requests, source_sample, FrameRequest, GridError,
+};
+
+impl From<GridError> for ClipStabilizationError {
+    fn from(value: GridError) -> Self {
+        match value {
+            GridError::Clip(err) => Self::Clip(err),
+            GridError::Time(err) => Self::Time(err),
+            GridError::FrameLimit(limit) => Self::FrameLimit(limit),
+            GridError::InvalidInterval => StabilizationError::InvalidTimeRange.into(),
+        }
+    }
 }
 
 /// Immutable capture suitable for dispatch to a media analysis worker.
@@ -75,38 +83,7 @@ impl ClipStabilizationCapture {
             return Err(StabilizationError::StaleSource.into());
         }
         settings.validate()?;
-        let end_position = clip.end_position()?;
-        if end_position <= clip.position {
-            return Err(StabilizationError::InvalidTimeRange.into());
-        }
-        let first = clip.position.to_frame_position(frame_rate, FrameRounding::Ceil)?.frame;
-        let last = end_position.to_frame_position(frame_rate, FrameRounding::Ceil)?.frame;
-        let time_base = Rational::new(frame_rate.den, frame_rate.num);
-        let frame_time =
-            |frame| TimelineTime::from_frame_position(FramePosition::new(frame, time_base));
-        let prepend = frame_time(first)? != clip.position;
-        let count = (i128::from(last) - i128::from(first)) + i128::from(prepend);
-        let count = usize::try_from(count)
-            .ok()
-            .filter(|count| *count <= frame_limit)
-            .ok_or(ClipStabilizationError::FrameLimit(frame_limit))?;
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(count)
-            .map_err(|_| ClipStabilizationError::FrameLimit(frame_limit))?;
-        let mut add = |position| -> Result<(), ClipStabilizationError> {
-            frames.push(FrameRequest {
-                time: clip.timeline_to_clip_time(position)?,
-                source: stabilization_source_sample(clip, position)?,
-            });
-            Ok(())
-        };
-        if prepend {
-            add(clip.position)?;
-        }
-        for frame in first..last {
-            add(frame_time(frame)?)?;
-        }
+        let frames = frame_requests(clip, frame_rate, frame_limit)?;
         Ok(Self {
             source,
             settings,
@@ -142,18 +119,13 @@ impl ClipStabilizationCapture {
         }
         let record = self.analyze(
             |time, source| {
-                let request = PreviewDecodeRequest::new(
+                let request = analysis_request(
                     path,
+                    self.source,
                     source,
-                    PreviewDecodeAccessMode::RandomAccessStillFrame,
                     color,
-                )
-                .with_video_stream_index(self.source.video_stream)
-                .with_max_size(
                     Some(self.settings.analysis_max_dimension),
-                    Some(self.settings.analysis_max_dimension),
-                )
-                .with_fingerprint(self.source.media);
+                );
                 let fail = |reason| ClipStabilizationError::Decode { time, reason };
                 let decode_cancel = cancellation.clone();
                 let frame = match decoder
@@ -239,7 +211,7 @@ pub fn stabilization_analysis_for_clip<'a>(
     }
     let analysis = record.analysis_for_source(source, settings, |time| {
         clip.clip_to_timeline_time(time)
-            .and_then(|position| stabilization_source_sample(clip, position))
+            .and_then(|position| source_sample(clip, position))
             .ok()
     })?;
     let (start, end) = analysis.analysis_interval();
@@ -247,17 +219,6 @@ pub fn stabilization_analysis_for_clip<'a>(
         return Err(StabilizationError::OutsideAnalysis.into());
     }
     Ok(analysis)
-}
-
-fn stabilization_source_sample(
-    clip: &Clip,
-    position: TimelineTime,
-) -> mondrian_core::Result<SourceSampleTarget> {
-    let target = clip.timeline_to_source_sample(position)?;
-    match clip.media_interpretation() {
-        Some(interpretation) => Ok(interpretation.resolve_source_sample(target)?),
-        None => Ok(target),
-    }
 }
 
 #[cfg(test)]
@@ -375,26 +336,7 @@ mod tests {
     #[test]
     fn stabilization_capture_decodes_real_media_and_replays_after_serialization() {
         let dir = tempfile::tempdir().unwrap();
-        let (width, height) = (160u32, 96u32);
-        for index in 0..4 {
-            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-            for y in 0..height {
-                for x in 0..width {
-                    let x = x.wrapping_sub(index * 3);
-                    let hash = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b);
-                    let hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb_352d);
-                    ppm.extend([hash as u8; 3]);
-                }
-            }
-            std::fs::write(dir.path().join(format!("frame{index:02}.ppm")), ppm).unwrap();
-        }
-        let path = dir.path().join("jitter.mkv");
-        let status = mondrian_media::ffmpeg_command().expect("FFmpeg fixture capability")
-            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-framerate", "10", "-i"])
-            .arg(dir.path().join("frame%02d.ppm"))
-            .args(["-c:v", "ffv1", "-vf", "scale=out_range=tv,format=yuv420p,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"])
-            .arg(&path).status().unwrap();
-        assert!(status.success());
+        let (path, [width, height]) = crate::media_analysis::translation_fixture(dir.path());
         let clip = Clip::new(AssetId::new(), TimelineTime::ZERO, time(2, 5)).unwrap();
         let source = StabilizationSource {
             asset: clip.media_asset_id().unwrap(),
