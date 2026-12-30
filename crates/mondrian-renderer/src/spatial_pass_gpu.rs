@@ -86,6 +86,7 @@ pub(crate) struct EffectSpatialGpu {
     scatter: crate::storage_remap::StorageRemap,
     brush_strokes: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
+    ripple: crate::storage_remap::StorageRemap,
     spherize: crate::storage_remap::StorageRemap,
     polar_coordinates: crate::storage_remap::StorageRemap,
     twirl: crate::storage_remap::StorageRemap,
@@ -130,6 +131,7 @@ impl EffectSpatialGpu {
             scatter: crate::storage_remap::StorageRemap::scatter(),
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
+            ripple: crate::storage_remap::StorageRemap::ripple(),
             spherize: crate::storage_remap::StorageRemap::spherize(),
             polar_coordinates: crate::storage_remap::StorageRemap::polar_coordinates(),
             twirl: crate::storage_remap::StorageRemap::twirl(),
@@ -183,41 +185,6 @@ impl EffectSpatialGpu {
         Ok(destination.clone())
     }
 
-    /// Records the ripple pass.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_ripple(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniforms = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Ripple,
-            &input_view,
-            &output_view,
-            &uniforms,
-        );
-        Ok(destination.clone())
-    }
     /// Records the transform pass.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_transform(
@@ -1842,7 +1809,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(0),
             EffectGpuSpatialPass::Offset { .. } => Ok(0),
             EffectGpuSpatialPass::Convolution { .. } | EffectGpuSpatialPass::Flip { .. } => Ok(0),
-            EffectGpuSpatialPass::Ripple { .. } => Ok(1),
+            EffectGpuSpatialPass::Ripple { .. } => Ok(0),
             EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
             EffectGpuSpatialPass::Transform { .. } => Ok(1),
             EffectGpuSpatialPass::StabilizationWarp { .. } | EffectGpuSpatialPass::CornerPin { .. } => Ok(1),
@@ -2708,17 +2675,11 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Ripple { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_ripple(
-                    device,
-                    encoder,
-                    params,
-                    extra,
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade
+                    .gpu_words(source.width(), source.height())
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("ripple_axis_layout"))?;
+                self.ripple.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::WaveWarp { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -7135,10 +7096,17 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
 
     #[test]
     fn gpu_ripple_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU ripple parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for ripple");
+        let adapter = context.adapter.get_info();
+        assert!(
+            matches!(
+                adapter.device_type,
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+            ),
+            "physical GPU required for ripple: {adapter:?}"
+        );
+        let executor = EffectSpatialGpu::new(&context.device);
         let width = 23_u32;
         let height = 19_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -7153,9 +7121,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 ];
             }
         }
-        // Exact zero coverage must canonicalise hidden colour on both paths, and
-        // every pixel outside the ripple passes through the premultiplied
-        // round trip rather than the raw texture value.
+        // Check zero coverage both within the wave and outside the footprint.
         pixels[16] = [0.0, 0.0, 0.0, 0.0];
         pixels[100] = [3.0, 0.5, -1.0, 0.0];
         pixels[240] = [1.75, -0.4, 0.9, 0.35];
@@ -7201,28 +7167,29 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 height as usize,
                 grade,
             ));
-            let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
             let destination = scratch(&context, width, height, 1);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.ripple-encoder"),
                 });
-            let (params, extra) = grade.gpu_controls();
+            let pass = EffectGpuSpatialPass::Ripple { grade };
+            assert_eq!(EffectSpatialGpu::texture_pass_count(&pass).unwrap(), 0);
             let output = executor
-                .record_ripple(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
+                    &pass,
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
                 .expect("recorded ripple");
+            assert_eq!(output, destination[0]);
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
+            assert_eq!(cpu.len(), gpu.len());
             for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 for channel in 0..4 {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
@@ -7233,6 +7200,62 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gpu_ripple_extremes_preserve_low_coverage_on_the_project_grid() {
+        use mondrian_effects::{RippleGrade, RippleType::*};
+        let parity = remap_parity::RemapParity::new();
+        for (w, h, centre, kind, wavelength, amplitude, phase, grid) in [
+            (1, 1, [0., 0.], Symmetric, 2., 400., 0.25, None),
+            (1, 8192, [0., 4089.625], Asymmetric, 2., 400., 0.25, None),
+            (8192, 3, [4089.625, 1.], Symmetric, 2., 400., 0.25, None),
+            (321, 255, [160.125, 126.75], Symmetric, 2., 400., 0.25, None),
+            (
+                257,
+                233,
+                [128., 116.],
+                Asymmetric,
+                2.001,
+                400.,
+                -1_000_000. + 0.125,
+                None,
+            ),
+            (
+                129,
+                115,
+                [64.00001, 57.],
+                Symmetric,
+                2.125,
+                270.,
+                -0.325,
+                None,
+            ),
+            (147, 133, [-13.25, 64.], Asymmetric, 100., 80., 0.75, None),
+            (159, 131, [1e6, -1e6], Symmetric, 10., 0., 0.125, None),
+            (
+                397,
+                239,
+                [2047.5, 1079.5],
+                Symmetric,
+                2.,
+                400.,
+                0.125,
+                Some([4096, 2160]),
+            ),
+        ] {
+            let mut grade =
+                RippleGrade::new(100., centre, kind, wavelength, amplitude, phase).unwrap();
+            if let Some(grid) = grid {
+                grade = grade.with_reference_grid(grid).unwrap();
+            }
+            parity.compare(
+                &EffectGpuSpatialPass::Ripple { grade },
+                w,
+                h,
+                |pixels, w, h| mondrian_effects::ripple_frame_f32(pixels, w, h, grade),
+            );
         }
     }
 

@@ -102,7 +102,6 @@ kernels! {
     Basic3D => (Spatial, Primary, "basic-3d", "fs_basic_3d"),
     CameraView => (Spatial, Primary, "camera-view", "fs_camera_view"),
     Flip => (Spatial, Primary, "flip", "fs_flip"),
-    Ripple => (Spatial, Primary, "ripple", "fs_ripple"),
     Transform => (Spatial, Primary, "transform", "fs_transform"),
     TurbulentDisplace => (Spatial, Primary, "turbulent-displace", "fs_turbulent_displace"),
     LensFlare => (Spatial, Primary, "lens-flare", "fs_lens_flare"),

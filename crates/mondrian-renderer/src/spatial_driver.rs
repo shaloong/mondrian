@@ -356,6 +356,12 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::BrushStrokes { .. } => {
                         storage_payload(mondrian_effects::BrushStrokesGrade::GPU_BYTES)?
                     }
+                    EffectGpuSpatialPass::Ripple { .. } => {
+                        storage_payload(mondrian_effects::RippleGrade::gpu_upload_bytes(
+                            output.width(),
+                            output.height(),
+                        ))?
+                    }
                     EffectGpuSpatialPass::Spherize { .. } => {
                         storage_payload(mondrian_effects::SpherizeGrade::gpu_upload_bytes(
                             output.width(),

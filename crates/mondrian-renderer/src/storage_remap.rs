@@ -212,6 +212,8 @@ impl StorageRemap {
                 "\n",
                 include_str!("radial_remap.wgsl"),
                 "\n",
+                include_str!("periodic.wgsl"),
+                "\n",
                 include_str!("twirl.wgsl")
             ),
             payload: Payload::Raster(mondrian_effects::TwirlGrade::gpu_upload_bytes),
@@ -234,6 +236,25 @@ impl StorageRemap {
             payload: Payload::Raster(mondrian_effects::MirrorGrade::gpu_upload_bytes),
             format_error: "mirror_texture_format",
             budget_error: "mirror_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn ripple() -> Self {
+        Self {
+            label: "mondrian.ripple",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("radial_remap.wgsl"),
+                "\n",
+                include_str!("periodic.wgsl"),
+                "\n",
+                include_str!("ripple.wgsl")
+            ),
+            payload: Payload::Raster(mondrian_effects::RippleGrade::gpu_upload_bytes),
+            format_error: "ripple_texture_format",
+            budget_error: "ripple_device_budget",
             pipeline: OnceLock::new(),
         }
     }

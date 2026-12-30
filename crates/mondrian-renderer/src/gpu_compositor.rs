@@ -6064,6 +6064,7 @@ mod tests {
     mod point_color;
     mod polar_coordinates;
     mod radial_blur;
+    mod ripple;
     mod scatter;
     mod sharpen;
     mod spatial_parity;

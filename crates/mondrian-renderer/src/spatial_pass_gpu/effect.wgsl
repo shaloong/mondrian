@@ -1579,37 +1579,6 @@ fn flare_emission(coordinate: vec2<f32>) -> vec3<f32> {
     return emission;
 }
 
-fn ripple_displacement(distance: f32, radius: f32) -> f32 {
-    let normalized = distance / radius;
-    let envelope = 1.0 - normalized * normalized;
-    let wavelength = max(uniforms.extra.x, 1.0e-6);
-    let angle = 6.283185307179586 * (distance / wavelength - uniforms.extra.z);
-    var wave = sin(angle);
-    if (uniforms.params.w < 1.5) {
-        wave = 0.5 + 0.5 * wave;
-    }
-    return uniforms.extra.y * envelope * envelope * wave;
-}
-
-@fragment
-fn fs_ripple(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z * min(uniforms.size.x, uniforms.size.y);
-    if (uniforms.extra.y <= 1.0e-6 || radius <= 0.0) {
-        return load_clamped(pixel);
-    }
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = length(delta);
-    if (distance <= 0.0 || distance >= radius) {
-        return unpremultiply(premultiply(load_clamped(pixel)));
-    }
-    let displacement = ripple_displacement(distance, radius);
-    let scale = (distance + displacement) / distance;
-    let sample = centre + delta * scale;
-    return unpremultiply(sample_bilinear_premultiplied(sample.x, sample.y));
-}
-
 fn flip_row(p: vec2<i32>, phase: f32) -> vec4<f32> {
     let a = premultiply(load_clamped(p));
     if phase == 0. { return a; }

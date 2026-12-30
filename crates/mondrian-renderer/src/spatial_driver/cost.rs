@@ -465,6 +465,10 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     if let EffectGpuSpatialPass::Mirror { grade } = pass {
         return if grade.is_axis_aligned() { 1. } else { 2. };
     }
+    if matches!(pass, EffectGpuSpatialPass::Ripple { .. }) {
+        // Axis terms, fixed-point root and sine profiles, then one associated sample.
+        return 5.;
+    }
     if matches!(pass, EffectGpuSpatialPass::Twirl { .. }) {
         // Two axis terms, two interpolated trigonometric lookups, one bilinear sample.
         return 4.;
@@ -734,6 +738,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "spherize" => 8.,
         "twirl" => 10.,
+        "ripple" => 12.,
         "dent" | "lens_distortion" => 2.0,
         "crop_zoom" => 2.0,
         "chromatic_aberration_removal" => 2.6,
