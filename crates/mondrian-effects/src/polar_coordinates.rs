@@ -13,10 +13,11 @@
 //! values and converted back to the straight-alpha contract, and extended-range
 //! values pass through without clamping.
 
-use crate::resample::{sample_bilinear_clamped, sample_nearest_clamped};
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+mod projection;
 
-const TAU: f64 = std::f64::consts::TAU;
+#[cfg(test)]
+use crate::resample::sample_bilinear_clamped;
+use projection::UNIT;
 
 /// Which coordinate pair the frame is converted into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +132,7 @@ impl PolarCoordinatesGrade {
         self.interpolation
     }
 
-    /// Uniform packing for the GPU pass: `[conversion, interpolation, 0, 0]`.
+    /// Authored controls. The GPU pass consumes [`Self::gpu_words`].
     pub fn gpu_controls(self) -> [f32; 4] {
         [
             f32::from(self.conversion.as_u8()),
@@ -139,31 +140,6 @@ impl PolarCoordinatesGrade {
             0.0,
             0.0,
         ]
-    }
-
-    /// Computes the source position that an output pixel reads from.
-    ///
-    /// The arithmetic is written in `f64` so the WGSL pass can reproduce it with
-    /// `f32` trig calls and still agree to the parity tolerance.
-    fn source_position(self, width: usize, height: usize, column: f64, row: f64) -> (f64, f64) {
-        let centre_x = width as f64 * 0.5;
-        let centre_y = height as f64 * 0.5;
-        match self.conversion {
-            PolarConversion::RectToPolar => {
-                let angle = column / width as f64 * TAU;
-                (centre_x + row * angle.cos(), centre_y + row * angle.sin())
-            }
-            PolarConversion::PolarToRect => {
-                let delta_x = column - centre_x;
-                let delta_y = row - centre_y;
-                let radius = delta_x.hypot(delta_y);
-                let mut fraction = delta_y.atan2(delta_x) / TAU;
-                if fraction < 0.0 {
-                    fraction += 1.0;
-                }
-                (fraction * width as f64, radius)
-            }
-        }
     }
 }
 
@@ -196,40 +172,234 @@ pub(crate) fn apply_polar_coordinates_f32_controlled<E>(
     }
 
     let frame = &mut working[..pixel_count];
-    premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
+    let mut source = Vec::new();
+    if source.try_reserve_exact(pixel_count).is_err() {
+        return Ok(false);
+    }
+    for chunk in frame.chunks(4096) {
+        checkpoint()?;
+        source.extend_from_slice(chunk);
+    }
     checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let (sample_x, sample_y) =
-                    grade.source_position(width, height, column as f64, row as f64);
-                *pixel = match grade.interpolation {
-                    PolarInterpolation::Bilinear => sample_bilinear_clamped(
-                        source.as_slice(),
-                        width,
-                        height,
-                        sample_x,
-                        sample_y,
-                    ),
-                    PolarInterpolation::Nearest => {
-                        sample_nearest_clamped(source.as_slice(), width, height, sample_x, sample_y)
+    let size = [width, height];
+    let rows = (65536 / width).clamp(1, 32).min(height);
+    crate::parallel::render_strides_controlled(
+        frame,
+        width * rows,
+        crate::parallel::worker_count(height),
+        |first, band| {
+            let first_row = first / width;
+            match grade.conversion {
+                PolarConversion::RectToPolar => {
+                    // Amortize trigonometry over rows, with no heap scratch
+                    // beyond the immutable source snapshot.
+                    const TILE: usize = 64;
+                    for start in (0..width).step_by(TILE) {
+                        let count = (width - start).min(TILE);
+                        let mut rays = [[0; 2]; TILE];
+                        for (i, ray) in rays[..count].iter_mut().enumerate() {
+                            *ray = projection::ray(start + i, width);
+                        }
+                        for (i, row) in band.chunks_exact_mut(width).enumerate() {
+                            for (pixel, &ray) in row[start..start + count].iter_mut().zip(&rays) {
+                                let at = projection::rectangular(size, ray, first_row + i);
+                                *pixel = grade.sample(&source, size, at);
+                            }
+                        }
                     }
-                };
+                }
+                PolarConversion::PolarToRect => {
+                    for (i, row) in band.chunks_exact_mut(width).enumerate() {
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            let at = projection::polar(size, x, first_row + i);
+                            *pixel = grade.sample(&source, size, at);
+                        }
+                    }
+                }
             }
-        }
-    });
-
-    unpremultiply_rgba_controlled(frame, checkpoint)?;
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
     checkpoint()?;
     Ok(true)
 }
 
+impl PolarCoordinatesGrade {
+    #[inline]
+    fn sample(
+        self,
+        source: &[[f32; 4]],
+        [width, height]: [usize; 2],
+        [x, y]: [i64; 2],
+    ) -> [f32; 4] {
+        let cyclic = self.conversion == PolarConversion::PolarToRect && width > 1;
+        let x = if cyclic {
+            x
+        } else {
+            x.clamp(0, (width - 1) as i64 * UNIT)
+        };
+        let y = y.clamp(0, (height - 1) as i64 * UNIT);
+        if self.interpolation == PolarInterpolation::Nearest {
+            let x = if cyclic && x >= width as i64 * UNIT - UNIT / 2 {
+                0
+            } else {
+                x
+            };
+            return crate::resample::sample_nearest_clamped(
+                source,
+                width,
+                height,
+                x as f64 / UNIT as f64,
+                y as f64 / UNIT as f64,
+            );
+        }
+        let (u, v) = ((x >> 24) as usize, (y >> 24) as usize);
+        if (x | y) & (UNIT - 1) == 0 {
+            return source[v * width + u];
+        }
+        let right = if cyclic && u + 1 == width {
+            0
+        } else {
+            (u + 1).min(width - 1)
+        };
+        let fraction = [x, y].map(|t| (t & (UNIT - 1)) as f32 / UNIT as f32);
+        crate::coverage::straight_rgba_from_premultiplied(
+            crate::resample::sample_associated_taps::<true>(
+                source,
+                width,
+                [u, right],
+                [v, (v + 1).min(height - 1)],
+                fraction,
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn polar_coordinates_wraps_the_angle_but_clamps_the_radius() {
+        let (w, h) = (16, 7);
+        let mut source = vec![[0., 0., 0., 1.]; w * h];
+        let first = (h - 1) * w;
+        source[first] = [2., -1., 3., 1.];
+        source[first + w - 1] = [0., 0., 0., 1.];
+        let pixel = 3 * w + 15;
+        let mut nearest = source.clone();
+        assert!(polar_coordinates_frame_f32(
+            &mut nearest,
+            w,
+            h,
+            grade(PolarConversion::PolarToRect, PolarInterpolation::Nearest)
+        ));
+        assert_eq!(nearest[pixel], source[first]);
+        let mut linear = source.clone();
+        assert!(polar_coordinates_frame_f32(
+            &mut linear,
+            w,
+            h,
+            grade(PolarConversion::PolarToRect, PolarInterpolation::Bilinear)
+        ));
+        let weight = 1. - (0.5_f64 / 7.).atan() * 16. / std::f64::consts::TAU;
+        assert!((linear[pixel][0] - 2. * weight as f32).abs() < 1e-6);
+        source[first] = [2., -1., 3., 1e-21];
+        source[first + w - 1] = [100., 10., 1., 0.];
+        assert!(polar_coordinates_frame_f32(
+            &mut source,
+            w,
+            h,
+            grade(PolarConversion::PolarToRect, PolarInterpolation::Bilinear)
+        ));
+        assert!((source[pixel][2] - 3.).abs() < 1e-6 && source[pixel][3] > 0.);
+    }
+
+    #[test]
+    fn polar_coordinates_rounds_half_texels_up_and_copies_exact_hidden_rgb() {
+        let mut source = frame(9, 8);
+        source[3 * 9 + 1] = [4., -2., 3., 0.];
+        // Doubled offset (3,4) is exactly 2.5 texels from the centre.
+        let at = projection::polar([9, 8], 6, 6);
+        assert_eq!(at[1], 5 * UNIT / 2);
+        let expected = source[3 * 9 + 1];
+        assert!(polar_coordinates_frame_f32(
+            &mut source,
+            9,
+            8,
+            grade(PolarConversion::PolarToRect, PolarInterpolation::Nearest)
+        ));
+        assert_eq!(source[6 * 9 + 6], expected);
+        let mut source = frame(8, 6);
+        source[3 * 8 + 4] = expected;
+        assert!(polar_coordinates_frame_f32(
+            &mut source,
+            8,
+            6,
+            grade(PolarConversion::RectToPolar, PolarInterpolation::Bilinear)
+        ));
+        assert_eq!(&source[..8], &[expected; 8]);
+    }
+
+    #[test]
+    fn polar_coordinates_match_analytic_texel_indices_at_eight_k() {
+        use std::f64::consts::TAU;
+        for [w, h] in [[8192, 4320], [4093, 8191], [1, 8192], [8192, 1], [13, 11]] {
+            for x in (0..w).step_by((w / 513).max(1)) {
+                let ray = projection::ray(x, w);
+                let theta = TAU * x as f64 / w as f64;
+                for y in (0..h).step_by((h / 97).max(1)) {
+                    let cx = w as f64 * 0.5;
+                    let cy = h as f64 * 0.5;
+                    let dx = x as f64 - cx;
+                    let dy = y as f64 - cy;
+                    let angle = (dy.atan2(dx) / TAU).rem_euclid(1.);
+                    for (actual, expected) in [
+                        (
+                            projection::rectangular([w, h], ray, y),
+                            [cx + y as f64 * theta.cos(), cy + y as f64 * theta.sin()],
+                        ),
+                        (
+                            projection::polar([w, h], x, y),
+                            [angle * w as f64, dx.hypot(dy)],
+                        ),
+                    ] {
+                        for (fixed, want) in actual.into_iter().zip(expected) {
+                            let got = fixed as f64 / UNIT as f64;
+                            assert!(
+                                (got - want).abs() < 1e-5,
+                                "{w}x{h} ({x},{y}) got {got} vs {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn polar_coordinates_snapshot_is_cancellable_before_writeback() {
+        let original = vec![[2., -1., 3., 0.5]; 97 * 97];
+        let mut frame = original.clone();
+        let mut polls = 0;
+        let result = apply_polar_coordinates_f32_controlled(
+            &mut frame,
+            97,
+            97,
+            grade(PolarConversion::RectToPolar, PolarInterpolation::Bilinear),
+            &mut || {
+                polls += 1;
+                if polls == 2 {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err(()));
+        assert_eq!(frame, original);
+    }
     use super::*;
 
     fn frame(width: usize, height: usize) -> Vec<[f32; 4]> {

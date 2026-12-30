@@ -71,6 +71,18 @@ pub(crate) fn sample_q24<const STRAIGHT: bool>(
     };
     let (x, x1, fx) = coord(column, offset[0], width);
     let (y, y1, fy) = coord(row, offset[1], height);
+    sample_associated_taps::<STRAIGHT>(data, width, [x, x1], [y, y1], [fx, fy])
+}
+
+/// Blend a pre-resolved texel footprint. Keeping edge selection separate
+/// lets a periodic angle cross its seam while the radius stays clamped.
+pub(crate) fn sample_associated_taps<const STRAIGHT: bool>(
+    data: &[[f32; 4]],
+    width: usize,
+    [x, x1]: [usize; 2],
+    [y, y1]: [usize; 2],
+    [fx, fy]: [f32; 2],
+) -> [f32; 4] {
     let load = |i| {
         let [r, g, b, a]: [f32; 4] = data[i];
         if !STRAIGHT {

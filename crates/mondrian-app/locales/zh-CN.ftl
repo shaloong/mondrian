@@ -2473,11 +2473,11 @@ parameter-mondrian-effect-builtin-twirl-radius-label = 旋转扭曲半径
 ## Polar Coordinates 极坐标
 effect-polar-coordinates = 极坐标
 parameter-group-polar-coordinates = 极坐标
-parameter-mondrian-effect-builtin-polar-coordinates-conversion-label = 转换类型
-parameter-mondrian-effect-polar-coordinates-conversion-rect-to-polar = 直角坐标转极坐标
-parameter-mondrian-effect-polar-coordinates-conversion-polar-to-rect = 极坐标转直角坐标
-parameter-mondrian-effect-builtin-polar-coordinates-interpolation-label = 插值
-parameter-mondrian-effect-polar-coordinates-interpolation-nearest = 最近像素
+parameter-mondrian-effect-builtin-polar-coordinates-conversion-label = 转换方向
+parameter-mondrian-effect-polar-coordinates-conversion-rect-to-polar = 直角坐标转极坐标（展开）
+parameter-mondrian-effect-polar-coordinates-conversion-polar-to-rect = 极坐标转直角坐标（卷回）
+parameter-mondrian-effect-builtin-polar-coordinates-interpolation-label = 采样方式
+parameter-mondrian-effect-polar-coordinates-interpolation-nearest = 最近邻
 parameter-mondrian-effect-polar-coordinates-interpolation-bilinear = 双线性
 
 ## Find Edges 查找边缘

@@ -15346,6 +15346,62 @@ fn author_polar_coordinates(parameter: &str, value: PropertyValue) -> EffectNode
 }
 
 #[test]
+fn polar_coordinates_compiles_each_menu_pair_to_one_float_spatial_pass() {
+    use crate::{PolarConversion, PolarInterpolation};
+    for (conversion, bytes) in [
+        (PolarConversion::RectToPolar, 32772),
+        (PolarConversion::PolarToRect, 131084),
+    ] {
+        for interpolation in [PolarInterpolation::Nearest, PolarInterpolation::Bilinear] {
+            let mut effect = author_polar_coordinates(
+                "conversion",
+                PropertyValue::Enum(conversion.as_key().to_owned()),
+            );
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::PolarCoordinates.property_path("interpolation"),
+                    value: PropertyValue::Enum(interpolation.as_key().to_owned()),
+                })
+                .unwrap();
+            let restored: EffectNode =
+                serde_json::from_str(&serde_json::to_string(&effect).unwrap()).unwrap();
+            assert_eq!(restored, effect);
+            let graph =
+                compile_clip_effect_graph(&[restored], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let [crate::EffectGpuStage::Spatial {
+                pass: crate::EffectGpuSpatialPass::PolarCoordinates { grade },
+                node_id,
+            }] = pipeline.stages()
+            else {
+                panic!("expected one polar pass")
+            };
+            assert_eq!(grade.conversion(), conversion);
+            assert_eq!(grade.interpolation(), interpolation);
+            assert_eq!(
+                graph.node_execution_modes(*node_id),
+                Some(
+                    crate::EffectExecutionModes::CPU_F32
+                        .union(crate::EffectExecutionModes::GPU_F32)
+                )
+            );
+            assert_eq!(
+                graph.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::FullFrame
+            );
+            assert_eq!(
+                crate::adjustment::render_op_f32_scratch_frames(
+                    &EffectRenderOp::PolarCoordinates { grade: *grade }
+                ),
+                1
+            );
+            assert_eq!(grade.gpu_upload_bytes(4096), bytes);
+            assert_eq!(grade.gpu_words(4096).len() as u64 * 4, bytes);
+        }
+    }
+}
+
+#[test]
 fn polar_coordinates_defaults_reach_the_operation() {
     let effect = instantiate_effect_node(EffectType::PolarCoordinates)
         .expect("registered polar coordinates definition");

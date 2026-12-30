@@ -2545,11 +2545,11 @@ parameter-mondrian-effect-builtin-twirl-radius-label = Twirl Radius
 ## Polar Coordinates 极坐标
 effect-polar-coordinates = Polar Coordinates
 parameter-group-polar-coordinates = Polar Coordinates
-parameter-mondrian-effect-builtin-polar-coordinates-conversion-label = Conversion Type
-parameter-mondrian-effect-polar-coordinates-conversion-rect-to-polar = Rect to Polar
-parameter-mondrian-effect-polar-coordinates-conversion-polar-to-rect = Polar to Rect
-parameter-mondrian-effect-builtin-polar-coordinates-interpolation-label = Interpolation
-parameter-mondrian-effect-polar-coordinates-interpolation-nearest = Nearest
+parameter-mondrian-effect-builtin-polar-coordinates-conversion-label = Conversion Direction
+parameter-mondrian-effect-polar-coordinates-conversion-rect-to-polar = Rectangular to Polar
+parameter-mondrian-effect-polar-coordinates-conversion-polar-to-rect = Polar to Rectangular
+parameter-mondrian-effect-builtin-polar-coordinates-interpolation-label = Sampling Method
+parameter-mondrian-effect-polar-coordinates-interpolation-nearest = Nearest Neighbor
 parameter-mondrian-effect-polar-coordinates-interpolation-bilinear = Bilinear
 
 ## Find Edges 查找边缘
