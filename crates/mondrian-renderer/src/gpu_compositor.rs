@@ -27334,55 +27334,71 @@ colorspaces:
         );
         second.participation = MaskParticipation::EffectOnly;
 
-        for (kind, style, all_masks, spacing, end) in [
+        // None selects the single path, Some controls progress over all paths.
+        let mut sequential_output = None;
+        for (kind, style, sequence, spacing, end) in [
             (
                 EffectType::MaskPathStroke,
                 StrokePaintStyle::OnOriginal,
-                false,
+                None,
                 0.0,
                 96.0,
             ),
             (
                 EffectType::MaskPathStroke,
                 StrokePaintStyle::OnTransparent,
-                true,
+                Some(true),
                 67.0,
                 89.0,
             ),
             (
                 EffectType::MaskPathStroke,
                 StrokePaintStyle::RevealOriginal,
-                true,
+                Some(true),
                 0.0,
                 73.0,
             ),
             (
                 EffectType::Scribble,
                 StrokePaintStyle::OnOriginal,
-                false,
+                None,
                 7.0,
                 96.0,
             ),
             (
                 EffectType::Scribble,
                 StrokePaintStyle::OnTransparent,
-                false,
+                None,
                 7.0,
                 89.0,
             ),
             (
                 EffectType::Scribble,
                 StrokePaintStyle::RevealOriginal,
-                false,
+                None,
                 7.0,
                 73.0,
             ),
             (
                 EffectType::Scribble,
                 StrokePaintStyle::OnTransparent,
-                false,
+                None,
                 7.0,
                 0.0,
+            ),
+            (
+                EffectType::Scribble,
+                StrokePaintStyle::OnTransparent,
+                Some(true),
+                7.0,
+                52.0,
+            ),
+            (
+                EffectType::Scribble,
+                StrokePaintStyle::OnTransparent,
+                Some(false),
+                7.0,
+                52.0,
             ),
         ] {
             let mut clip =
@@ -27391,7 +27407,25 @@ colorspaces:
             clip.masks.push(second.clone());
             let mut stroke = instantiate_effect_node(kind.clone()).unwrap();
             for (name, value) in [
-                ("path", PropertyValue::MaskReference(Some(first.id))),
+                (
+                    "path",
+                    PropertyValue::MaskReference(
+                        if kind == EffectType::Scribble && sequence.is_some() {
+                            None
+                        } else {
+                            Some(first.id)
+                        },
+                    ),
+                ),
+                ("all_masks", PropertyValue::Bool(sequence.is_some())),
+                (
+                    if kind == EffectType::MaskPathStroke {
+                        "sequential_stroke"
+                    } else {
+                        "sequential_fill"
+                    },
+                    PropertyValue::Bool(sequence.unwrap_or(true)),
+                ),
                 ("opacity", PropertyValue::Float(0.71)),
                 ("start", PropertyValue::Float(8.0)),
                 ("end", PropertyValue::Float(end)),
@@ -27400,14 +27434,12 @@ colorspaces:
             ]
             .into_iter()
             .chain(if kind == EffectType::MaskPathStroke {
-                [
-                    ("all_masks", PropertyValue::Bool(all_masks)),
-                    ("sequential_stroke", PropertyValue::Bool(true)),
+                vec![
                     ("brush_size", PropertyValue::Float(9.5)),
                     ("brush_hardness", PropertyValue::Float(0.62)),
                 ]
             } else {
-                [
+                vec![
                     ("width", PropertyValue::Float(3.5)),
                     ("curvature", PropertyValue::Float(0.72)),
                     ("spacing_variation", PropertyValue::Float(2.0)),
@@ -27465,8 +27497,19 @@ colorspaces:
             } else {
                 assert!(expected.pixels().iter().all(|&pixel| pixel == [0.0; 4]));
             }
+            if kind == EffectType::Scribble && sequence.is_some() {
+                assert!(actual.iter().any(|pixel| pixel[3] > 0.1));
+                if sequence == Some(true) {
+                    sequential_output = Some(actual.clone());
+                } else {
+                    assert!(
+                        max_spatial_float_error(sequential_output.as_deref().unwrap(), &actual)
+                            > 0.1
+                    );
+                }
+            }
             let error = max_spatial_float_error(expected.pixels(), &actual);
-            eprintln!("authored {kind:?} {style:?} end={end}, Float32 absolute error {error:.9e}");
+            eprintln!("authored {kind:?} {style:?} sequence={sequence:?} end={end}, Float32 absolute error {error:.9e}");
             assert!(error <= 1.0e-4);
         }
     }
