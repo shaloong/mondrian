@@ -390,6 +390,61 @@ impl<'a> KeySelectionInput<'a> {
     }
 }
 
+/// A matched pair of straight working rasters with both sampling grids frozen.
+pub(crate) struct DeflickerInput<'a> {
+    frames: [&'a GpuColorFrameHandle; 2],
+    controls: crate::deflicker_gpu::Controls,
+}
+
+impl<'a> DeflickerInput<'a> {
+    pub(crate) fn new(
+        current: &'a GpuColorFrameHandle,
+        reference: &'a GpuColorFrameHandle,
+        grade: mondrian_effects::DeflickerGrade,
+        working_color_space: mondrian_core::WorkingColorSpace,
+    ) -> Result<Self, GpuCompositeError> {
+        let frames = [current, reference];
+        let expected =
+            validate_temporal_inputs(current, &frames, working_color_space, "deflicker")?;
+        let controls = grade.gpu_controls(expected.width, expected.height).ok_or_else(|| {
+            GpuCompositeError::SpatialChainFailed {
+                pass: "deflicker",
+                detail: "invalid sampling grid".into(),
+            }
+        })?;
+        Ok(Self { frames, controls })
+    }
+}
+
+fn validate_temporal_inputs(
+    input: &GpuColorFrameHandle,
+    frames: &[&GpuColorFrameHandle],
+    working_color_space: mondrian_core::WorkingColorSpace,
+    pass: &'static str,
+) -> Result<ColorFrameDescriptor, GpuCompositeError> {
+    let expected = ColorFrameDescriptor {
+        color_space: working_color_space.into(),
+        domain: ColorFrameDomain::Working,
+        encoding: ColorFrameEncoding::LinearFloat,
+        residency: ColorFrameResidency::Gpu,
+        alpha: crate::ColorFrameAlpha::StraightCoverage,
+        ..input.descriptor()
+    };
+    for frame in frames {
+        let actual = frame.descriptor();
+        if actual != expected {
+            return Err(GpuCompositeError::SourceDescriptorMismatch { expected, actual });
+        }
+        if frame.texture_format() != product_gpu_working_texture_format() {
+            return Err(GpuCompositeError::SpatialChainFailed {
+                pass,
+                detail: "expected working Float32 textures".to_owned(),
+            });
+        }
+    }
+    Ok(expected)
+}
+
 /// AlphaMask recording and the private targets retained until submission.
 pub(crate) struct GpuAlphaMaskRecord {
     /// AlphaMask-domain output retained in the shared resource table.
@@ -567,6 +622,7 @@ pub struct GpuFrameCompositor {
     pipeline_layout: wgpu::PipelineLayout,
     adjustment_mix_pipeline: OnceLock<wgpu::RenderPipeline>,
     temporal_grain_pipeline: OnceLock<crate::temporal_grain_gpu::TemporalGrainPipeline>,
+    deflicker_pipeline: OnceLock<crate::deflicker_gpu::DeflickerPipeline>,
     matte_mix_pipeline: wgpu::RenderPipeline,
     matte_mix_texture_layout: wgpu::BindGroupLayout,
     layer_texture_layout: wgpu::BindGroupLayout,
@@ -861,6 +917,7 @@ impl GpuFrameCompositor {
             pipeline_layout: layout,
             adjustment_mix_pipeline: OnceLock::new(),
             temporal_grain_pipeline: OnceLock::new(),
+            deflicker_pipeline: OnceLock::new(),
             matte_mix_pipeline,
             matte_mix_texture_layout,
             layer_texture_layout,
@@ -3148,6 +3205,41 @@ impl GpuFrameCompositor {
         Ok(handle)
     }
 
+    pub(crate) fn record_deflicker(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        ids: &mut GpuColorFrameIdAllocator,
+        table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
+        resource_pool: &GpuColorFrameWgpuResourcePool,
+        input: DeflickerInput<'_>,
+    ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
+        let [current, reference] = input
+            .frames
+            .map(|frame| table.get(frame).map_err(GpuCompositeError::ResourceTable));
+        let sources = [&current?.resource().texture, &reference?.resource().texture];
+        let output = create_working_resource_with_usage(
+            device,
+            ids,
+            input.frames[0].descriptor(),
+            "gpu-deflicker-output",
+            Some(resource_pool),
+            wgpu::TextureUsages::STORAGE_BINDING,
+        )?;
+        self.deflicker_pipeline
+            .get_or_init(|| crate::deflicker_gpu::DeflickerPipeline::new(device))
+            .record(
+                device,
+                encoder,
+                sources,
+                &output.resource().texture,
+                &input.controls,
+            );
+        let handle = output.handle().clone();
+        table.insert(output).map_err(GpuCompositeError::ResourceTable)?;
+        Ok(handle)
+    }
+
     /// Apply one frozen temporal grain step to straight working frames.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_temporal_grain_pass(
@@ -3162,27 +3254,9 @@ impl GpuFrameCompositor {
         grade: mondrian_effects::grain_temporal::GrainTemporalGrade,
         working_color_space: mondrian_core::WorkingColorSpace,
     ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
-        let expected = ColorFrameDescriptor {
-            color_space: working_color_space.into(),
-            domain: ColorFrameDomain::Working,
-            encoding: ColorFrameEncoding::LinearFloat,
-            residency: ColorFrameResidency::Gpu,
-            alpha: crate::ColorFrameAlpha::StraightCoverage,
-            ..input.descriptor()
-        };
         let frames = [input, previous.unwrap_or(input), following.unwrap_or(input)];
-        for frame in frames {
-            let actual = frame.descriptor();
-            if actual != expected {
-                return Err(GpuCompositeError::SourceDescriptorMismatch { expected, actual });
-            }
-            if frame.texture_format() != product_gpu_working_texture_format() {
-                return Err(GpuCompositeError::SpatialChainFailed {
-                    pass: "temporal_grain",
-                    detail: "expected working Float32 textures".to_owned(),
-                });
-            }
-        }
+        let expected =
+            validate_temporal_inputs(input, &frames, working_color_space, "temporal_grain")?;
         let [current, previous, following] =
             frames.map(|frame| table.get(frame).map_err(GpuCompositeError::ResourceTable));
         let inputs = [

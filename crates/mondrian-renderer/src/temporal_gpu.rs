@@ -672,6 +672,17 @@ fn record_temporal_schedule(
                 ));
             }
             per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(bytes);
+        } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
+            if !crate::deflicker_gpu::fits(extent, &device.limits()) {
+                return Err(TemporalGpuExecutionError::Composite(
+                    GpuCompositeError::SpatialChainFailed {
+                        pass: "deflicker",
+                        detail: "reference reduction exceeds device limits".into(),
+                    },
+                ));
+            }
+            per_stage_spatial_scratch =
+                per_stage_spatial_scratch.saturating_add(crate::deflicker_gpu::SCRATCH_BYTES);
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
             if !plan.fits(&device.limits()) {
                 return Err(TemporalGpuExecutionError::Composite(
@@ -905,6 +916,20 @@ fn record_temporal_schedule(
                             *mix,
                             working_color_space,
                         )
+                        .map_err(TemporalGpuExecutionError::Composite)?
+                }
+                TemporalGpuStepOperation::Deflicker { input, reference, grade } => {
+                    let current = input_handle(*input)?;
+                    let reference = input_handle(*reference)?;
+                    let pair = crate::gpu_compositor::DeflickerInput::new(
+                        &current,
+                        &reference,
+                        *grade,
+                        working_color_space,
+                    )
+                    .map_err(TemporalGpuExecutionError::Composite)?;
+                    compositor
+                        .record_deflicker(device, encoder, ids, table, resource_pool.as_ref(), pair)
                         .map_err(TemporalGpuExecutionError::Composite)?
                 }
                 TemporalGpuStepOperation::TemporalGrain { input, neighbors, grade } => {
@@ -1272,6 +1297,8 @@ pub(crate) fn estimate_temporal_demand(
             temporal_lens_blur_budget(extent, step.operation(), &wgpu::Limits::default())?
         {
             (extent, plan.scratch_bytes, 1)
+        } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
+            (extent, crate::deflicker_gpu::SCRATCH_BYTES, 0)
         } else {
             let scratch = match step.operation() {
                 TemporalGpuStepOperation::Qualifier { qualifier, .. } => {
@@ -1407,6 +1434,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const PARITY_TOLERANCE: f32 = 1.0e-4;
+    mod deflicker;
     mod simple_wire_removal;
 
     fn echo_over_set_matte(spatial_prefix: bool) -> PreparedEffectProgram {

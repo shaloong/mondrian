@@ -170,7 +170,11 @@ impl Shader {
             Self::Composite => spatial_composite_shader_source().into(),
             Self::BlankingFill => blanking_fill_shader_source().into(),
             Self::Fractal => SPATIAL_FRACTAL_NOISE_SHADER.into(),
-            Self::GamutLimiter => include_str!("gamut_limiter.wgsl").into(),
+            Self::GamutLimiter => concat!(
+                include_str!("../float_pair.wgsl"),
+                include_str!("gamut_limiter.wgsl"),
+            )
+            .into(),
             Self::SelectiveColor => SPATIAL_SELECTIVE_COLOR_SHADER.into(),
             Self::Stroke => SPATIAL_STROKE_SHADER.into(),
             Self::BezierWarp => SPATIAL_BEZIER_WARP_SHADER.into(),

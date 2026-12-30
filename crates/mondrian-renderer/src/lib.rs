@@ -53,6 +53,7 @@ pub use spatial_driver::{
     GpuSpatialScratchPoolDiagnostics, GpuSpatialStagePlan, SpatialChainChoice,
     SpatialChainChoiceDiagnostics, SpatialChainChoiceReason, SpatialChainPreference,
 };
+mod deflicker_gpu;
 #[cfg(target_os = "windows")]
 pub mod dx12_shared_frame;
 #[cfg(target_os = "windows")]
