@@ -34,6 +34,11 @@ use crate::{BoxBlurDirection, EffectExecutionModes};
 /// and CPU paths evaluate the same math for the same graph.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectGpuSpatialPass {
+    /// Fixed radius, three fractional blur iterations per axis.
+    Sharpen {
+        /// Validated dimensionless gain.
+        grade: crate::SharpenGrade,
+    },
     /// Gaussian difference sharpening with a per-channel dead zone.
     UnsharpMask {
         /// Dimensionless amplification of the difference.
@@ -669,6 +674,7 @@ impl EffectGpuSpatialPass {
     /// Stable name used by diagnostics and renderer dispatch.
     pub const fn name(&self) -> &'static str {
         match self {
+            Self::Sharpen { .. } => "sharpen",
             Self::UnsharpMask { .. } => "unsharp_mask",
             Self::BoxBlur { .. } => "box_blur",
             Self::DirectionalBlur { .. } => "directional_blur",
@@ -786,6 +792,7 @@ impl EffectGpuSpatialPass {
     /// sufficient.
     pub fn horizontal_halo(&self) -> u32 {
         match *self {
+            Self::Sharpen { .. } => crate::sharpen::SHARPEN_HALO,
             Self::UnsharpMask { radius, .. } => {
                 crate::adjustment::gaussian_blur_input_halo(radius).unwrap_or(u32::MAX)
             }
@@ -944,7 +951,7 @@ impl EffectGpuSpatialPass {
     /// Vertical reach of the kernel in source pixels.
     pub fn vertical_halo(&self) -> u32 {
         match *self {
-            Self::UnsharpMask { .. } => self.horizontal_halo(),
+            Self::Sharpen { .. } | Self::UnsharpMask { .. } => self.horizontal_halo(),
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
                     .map(|(_, vertical)| vertical)
@@ -1664,6 +1671,9 @@ fn flush_point_stage(
 /// defined for it. Everything else keeps travelling through the CPU path.
 pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
     match op {
+        EffectRenderOp::Sharpen { amount } => {
+            Some(EffectGpuSpatialPass::Sharpen { grade: crate::SharpenGrade::new(*amount)? })
+        }
         EffectRenderOp::UnsharpMask { gain, radius, threshold } => {
             let radius = crate::unsharp_mask::unsharp_mask_kernel_radius(*radius)?;
             Some(EffectGpuSpatialPass::UnsharpMask {

@@ -2863,6 +2863,135 @@ fn directional_blur_authored_state_survives_project_serialization_round_trip() {
 }
 
 #[test]
+fn sharpen_preserves_legacy_gain_curves_and_authors_percent_on_new_nodes() {
+    let path = EffectType::Sharpen.property_path("amount");
+    for (legacy, maximum, mid, end) in [(true, 4., 1., 2.), (false, 4000., 10., 40.)] {
+        let mut effect = instantiate_effect_node(EffectType::Sharpen).unwrap();
+        if legacy {
+            effect.properties = legacy_sharpen_properties();
+        }
+        let schema = &effect.properties.property(&path).unwrap().descriptor.schema;
+        assert_eq!(
+            schema.unit,
+            if legacy {
+                ParameterUnit::Unitless
+            } else {
+                ParameterUnit::Percent
+            }
+        );
+        assert_eq!(
+            schema.numeric.as_ref().unwrap()[0].hard_range.max,
+            f64::from(maximum)
+        );
+        assert!(effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: path.clone(),
+                value: PropertyValue::Float(maximum + 1.)
+            })
+            .is_err());
+        for (t, amount) in [(0, 0.), (12, maximum)] {
+            effect
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: path.clone(),
+                    keyframe: Keyframe::linear(tt(t), PropertyValue::Float(amount)),
+                })
+                .unwrap();
+        }
+        let restored: EffectNode =
+            serde_json::from_str(&serde_json::to_string(&effect).unwrap()).unwrap();
+        let compile = |time| {
+            compile_clip_effect_graph(
+                std::slice::from_ref(&restored),
+                &[],
+                tt(time),
+                TEST_WORKING_SPACE,
+            )
+            .unwrap()
+        };
+        assert_eq!(compile(0).graph().nodes.len(), 1);
+        for (t, gain) in [(3, mid), (12, end)] {
+            let graph = compile(t);
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+                panic!("expected sharpen pass")
+            };
+            let crate::EffectGpuSpatialPass::Sharpen { grade } = pass else {
+                panic!("wrong sharpening kernel")
+            };
+            assert_eq!(grade.gain(), gain);
+            assert_eq!(
+                graph.node_execution_modes(*node_id),
+                Some(
+                    crate::EffectExecutionModes::CPU_F32
+                        .union(crate::EffectExecutionModes::GPU_F32)
+                )
+            );
+            assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (3, 3));
+            assert_eq!(
+                graph.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::Expand { horizontal_pixels: 3, vertical_pixels: 3 }
+            );
+            assert_eq!(
+                crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Sharpen {
+                    amount: gain
+                }),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn sharpen_byte_adapter_and_float_graph_preserve_coverage_at_maximum_amount() {
+    let mut effect = instantiate_effect_node(EffectType::Sharpen).unwrap();
+    effect
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: EffectType::Sharpen.property_path("amount"),
+            value: PropertyValue::Float(4000.),
+        })
+        .unwrap();
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let mut bytes = vec![
+        0, 0, 255, 0, 35, 44, 81, 255, 113, 88, 20, 255, 35, 44, 81, 255,
+    ];
+    let frame = bytes
+        .chunks_exact(4)
+        .map(|p| [p[0], p[1], p[2], p[3]].map(|c| f32::from(c) / 255.))
+        .collect::<Vec<_>>();
+    let format = crate::EffectValueFormat::new(
+        crate::EffectWorkingPrecision::Float32,
+        crate::EffectColorDomain::SceneLinearRgb,
+        mondrian_core::ColorFrameAlpha::StraightCoverage,
+    );
+    let view = crate::EffectFloatFrameView::new(
+        crate::EffectFrameExtent::new(4, 1),
+        format,
+        mondrian_core::ImageSampling::UNIT_SQUARE,
+        &frame,
+    );
+    let result = crate::apply_compiled_effect_graph_rgba_f32(view, &graph, 0).unwrap();
+    assert!(result[2][0] > 1.);
+    assert_eq!(result[0], frame[0]);
+    crate::adjustment::apply_render_op(
+        &mut bytes,
+        4,
+        1,
+        &EffectRenderOp::Sharpen { amount: 40. },
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        bytes,
+        result
+            .pixels()
+            .iter()
+            .flatten()
+            .map(|c| (c.clamp(0., 1.) * 255.).round() as u8)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn unsharp_mask_defaults_compile_to_the_authored_default_gain() {
     let effect = instantiate_effect_node(EffectType::UnsharpMask)
         .expect("registered Unsharp Mask definition");

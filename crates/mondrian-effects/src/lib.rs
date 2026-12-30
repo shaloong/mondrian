@@ -376,6 +376,7 @@ pub mod scanlines;
 pub mod scatter;
 pub mod selective_color;
 pub mod shape;
+pub mod sharpen;
 pub mod shift_channels;
 pub mod smart_blur;
 pub mod solid_composite;
@@ -1191,6 +1192,7 @@ pub use shape::{
     SHAPE_MIN_CORNER_RADIUS, SHAPE_MIN_INNER_RATIO, SHAPE_MIN_OPACITY, SHAPE_MIN_POSITION,
     SHAPE_MIN_SIZE, SHAPE_MIN_STROKE_WIDTH, SHAPE_MIN_VERTICES,
 };
+pub use sharpen::{sharpen_frame_f32, SharpenGrade, SHARPEN_MAX_PERCENT};
 pub use smart_blur::{
     smart_blur_frame_f32, SmartBlurError, SmartBlurGrade, SmartBlurMode,
     SMART_BLUR_AUTHOR_MAX_RADIUS_PIXELS, SMART_BLUR_AUTHOR_MIN_RADIUS_PIXELS,

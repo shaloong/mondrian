@@ -732,6 +732,11 @@ impl<'a> EffectGraphValuePlanner<'a> {
         environment: &'a EffectExecutionEnvironment,
         request: EffectGraphExecutionRequest,
     ) -> Result<Self, EffectGraphExecutionPlanError> {
+        if compiled.has_raster_growth() {
+            return Err(EffectGraphExecutionPlanError::InvalidDerivedPlan {
+                reason: "heterogeneous_planner_requires_fixed_rasters",
+            });
+        }
         validate_current_frame_graph(compiled)?;
         let source_values = compiled
             .schedule()
@@ -791,9 +796,56 @@ impl<'a> EffectGraphValuePlanner<'a> {
         })
     }
 
-    fn build(mut self) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
+    // The executable partition is contiguous in schedule order. A point op
+    // before a CPU-only dispatch must stay on CPU too: this executor has no
+    // readback step. The general value planner and whole-image GPU pipeline
+    // do not share this constraint.
+    fn build_cpu_to_gpu(
+        self,
+    ) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
         let compiled = self.compiled;
-        for node_id in compiled.schedule().ordered_nodes.iter().copied() {
+        let cpu_prefix_len = compiled
+            .schedule()
+            .ordered_nodes
+            .iter()
+            .rposition(|&id| {
+                if !compiled.node_execution_modes(id).is_some_and(|modes| {
+                    modes.contains(
+                        EffectProcessingBackend::Gpu,
+                        EffectWorkingPrecision::Float32,
+                    )
+                }) {
+                    return true;
+                }
+                // Ordinary spatial passes belong to the image pipeline. The
+                // suffix has a separate dispatch for graph-local matte feather.
+                match compiled.graph().node(id).map(|node| &node.kind) {
+                    Some(EffectGraphNodeKind::DomainEffect { op, domain_contract, .. })
+                        if crate::box_blur::MatteFeatherKernel::for_graph_op(
+                            op,
+                            *domain_contract,
+                        )
+                        .is_some() =>
+                    {
+                        false
+                    }
+                    Some(
+                        EffectGraphNodeKind::UnaryEffect { op, .. }
+                        | EffectGraphNodeKind::DomainEffect { op, .. },
+                    ) => crate::spatial_pass_for(op).is_some(),
+                    _ => false,
+                }
+            })
+            .map_or(0, |last| last + 1);
+        self.build(cpu_prefix_len)
+    }
+
+    fn build(
+        mut self,
+        cpu_prefix_len: usize,
+    ) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
+        let compiled = self.compiled;
+        for (index, node_id) in compiled.schedule().ordered_nodes.iter().copied().enumerate() {
             let node = compiled.graph().node(node_id).ok_or(
                 EffectGraphExecutionPlanError::InvalidDerivedPlan {
                     reason: "scheduled_node_missing",
@@ -803,7 +855,12 @@ impl<'a> EffectGraphValuePlanner<'a> {
                 continue;
             }
             let input_values = node.input_ids();
-            let placement = self.choose_node_placement(node_id, &input_values)?;
+            let allowed = if index < cpu_prefix_len {
+                EffectExecutionModes::CPU_F32
+            } else {
+                EffectExecutionModes::ALL
+            };
+            let placement = self.choose_node_placement(node_id, &input_values, allowed)?;
             let lane = self.environment.lanes()[placement.lane_index];
             let mut routed_by_value = HashMap::new();
             let mut routed_values = HashSet::new();
@@ -947,11 +1004,13 @@ impl<'a> EffectGraphValuePlanner<'a> {
         &mut self,
         node_id: EffectGraphNodeId,
         input_values: &[EffectGraphNodeId],
+        allowed: EffectExecutionModes,
     ) -> Result<NodePlacement, EffectGraphExecutionPlanError> {
         let modes = self
             .compiled
             .node_execution_modes(node_id)
-            .unwrap_or(EffectExecutionModes::NONE);
+            .unwrap_or(EffectExecutionModes::NONE)
+            .intersection(allowed);
         let mut has_lane = false;
         let mut best = None::<NodePlacement>;
         let environment = self.environment;
@@ -1213,12 +1272,7 @@ pub fn plan_effect_graph_value_execution(
     environment: &EffectExecutionEnvironment,
     request: EffectGraphExecutionRequest,
 ) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
-    if compiled.has_raster_growth() {
-        return Err(EffectGraphExecutionPlanError::InvalidDerivedPlan {
-            reason: "heterogeneous_planner_requires_fixed_rasters",
-        });
-    }
-    EffectGraphValuePlanner::new(compiled, environment, request)?.build()
+    EffectGraphValuePlanner::new(compiled, environment, request)?.build(0)
 }
 
 impl CompiledEffectGraph {
@@ -3225,11 +3279,9 @@ impl PreparedHeterogeneousEffectWork {
         environment: &EffectExecutionEnvironment,
         request: EffectGraphExecutionRequest,
     ) -> Result<Self, PreparedHeterogeneousEffectWorkError> {
-        let plan = Arc::new(plan_effect_graph_value_execution(
-            &compiled,
-            environment,
-            request,
-        )?);
+        let plan = Arc::new(
+            EffectGraphValuePlanner::new(&compiled, environment, request)?.build_cpu_to_gpu()?,
+        );
         let input_lane = lane_by_id(environment, request.input_residency.lane).ok_or(
             PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
                 reason: "input_lane_missing_after_planning",
@@ -7012,7 +7064,32 @@ mod tests {
     }
 
     #[test]
-    fn working_budget_keeps_sharpen_original_blur_and_scratch_alive() {
+    fn spatial_dispatch_only_constrains_the_executable_cpu_to_gpu_partition() {
+        let mut builder = EffectGraphBuilderState::new();
+        let first = builder.add_unary_from(
+            builder.source(),
+            EffectRenderOp::Vignette { intensity: 0.25, feather: 0.5 },
+        );
+        let spatial = builder.add_unary_from(first, EffectRenderOp::Sharpen { amount: 0.75 });
+        let last = builder.add_unary_from(spatial, EffectRenderOp::Grain { amount: 0.2 });
+        builder.set_current_output(last);
+        let compiled = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+        assert_eq!(pipeline.spatial_stage_count(), 1);
+        let environment = test_environment();
+        let request = request(EffectFrameExtent::new(8, 8));
+        let full = compiled.plan_heterogeneous_execution(&environment, request).unwrap();
+        assert!(full.steps().iter().any(|step| matches!(step,
+            EffectGraphExecutionStep::Dispatch { node, backend: EffectProcessingBackend::Gpu, .. } if *node == spatial
+        )));
+        let work =
+            PreparedHeterogeneousEffectWork::prepare(compiled, &environment, request).unwrap();
+        assert_eq!(work.cpu_nodes(), [first, spatial]);
+        assert_eq!(work.gpu_suffix().node_ids(), [last]);
+    }
+
+    #[test]
+    fn working_budget_keeps_sharpen_original_and_horizontal_plane_alive() {
         let mut sharpen = EffectNode::with_defaults(EffectType::Sharpen);
         sharpen
             .set_static_value_by_parameter(
@@ -7050,7 +7127,7 @@ mod tests {
         assert_eq!(work.cpu_nodes().len(), 1);
         assert_eq!(
             work.cpu_required_working_bytes(),
-            288 + 2 * crate::EffectProcessorFeedbackBatch::storage_bytes()
+            192 + 2 * crate::EffectProcessorFeedbackBatch::storage_bytes()
         );
     }
 

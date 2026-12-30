@@ -647,13 +647,17 @@ pub(crate) fn validate_effect_schema_in_project(
             effect_id: effect.id,
             reason,
         })?;
-    let resolved = definition.resolved_properties(geometry).map_err(|error| {
-        EffectGraphBuildError::InvalidAuthorState {
-            effect_key: effect.effect_type.key(),
-            effect_id: effect.id,
-            reason: error.to_string(),
-        }
-    })?;
+    let resolved = if crate::effect::uses_legacy_sharpen_gain(effect) {
+        std::borrow::Cow::Owned(crate::effect::legacy_sharpen_properties())
+    } else {
+        definition.resolved_properties(geometry).map_err(|error| {
+            EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            }
+        })?
+    };
     let expected = resolved
         .iter()
         .map(|(_, property)| {

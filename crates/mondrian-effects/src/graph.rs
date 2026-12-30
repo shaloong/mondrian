@@ -4298,6 +4298,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             }
         }
         EffectRenderOp::Sharpen { .. } => EffectImplementationRequirements {
+            execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: finite_radius_roi(crate::effect::SHARPEN_BLUR_RADIUS_PIXELS),
             ..cpu_float
         },

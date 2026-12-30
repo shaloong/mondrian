@@ -1177,9 +1177,23 @@ pub(crate) fn apply_render_op(
             }
         }
         EffectRenderOp::Sharpen { amount } => {
-            if *amount > 1.0e-4 {
-                let blurred = box_blur_rgb(working, width as usize, height as usize, 1);
-                apply_unsharp_mask(working, &blurred, amount.clamp(0.0, 2.0));
+            let grade = crate::SharpenGrade::new(*amount).ok_or(
+                EffectExecutionError::InvalidRenderParameter { op: "sharpen", parameter: "amount" },
+            )?;
+            if grade.gain() > 0. {
+                let mut pixels = working
+                    .chunks_exact(4)
+                    .map(|p| [p[0], p[1], p[2], p[3]].map(|c| f32::from(c) / 255.))
+                    .collect::<Vec<_>>();
+                if !crate::sharpen_frame_f32(&mut pixels, width as usize, height as usize, grade) {
+                    return Err(EffectExecutionError::InvalidRenderParameter {
+                        op: "sharpen",
+                        parameter: "frame",
+                    });
+                }
+                for (dest, p) in working.chunks_exact_mut(4).zip(pixels) {
+                    dest.copy_from_slice(&p.map(unit_to_u8));
+                }
             }
         }
         EffectRenderOp::Vignette { intensity, feather } => {
@@ -1770,6 +1784,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::Sharpen { amount } = op {
+        return usize::from(*amount > 0.);
+    }
     if let EffectRenderOp::RadialBlur { grade } = op {
         return usize::from(!grade.is_identity());
     }
@@ -2034,7 +2051,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Posterize { .. } => 0,
         EffectRenderOp::ColorEmboss { .. } => 1,
         EffectRenderOp::Emboss { .. } => 1,
-        EffectRenderOp::Sharpen { .. } => 2,
+        EffectRenderOp::Sharpen { .. } => 1,
         EffectRenderOp::ChromaticAberration { .. } | EffectRenderOp::Custom { .. } => 1,
         // Gamut Limiter v2 is a pure point kernel with no frame-owned scratch.
         EffectRenderOp::GamutLimiter { .. } => 0,
@@ -3923,18 +3940,16 @@ fn apply_render_op_f32_region_impl<E>(
             Ok(true)
         }
         EffectRenderOp::Sharpen { amount } => {
-            let amount = amount.clamp(0.0, 2.0);
-            if amount > 1.0e-4 {
-                let blurred = gaussian_blur_rgba_f32_controlled(
-                    working,
-                    width as usize,
-                    height as usize,
-                    crate::effect::SHARPEN_BLUR_RADIUS_PIXELS,
-                    checkpoint,
-                )?;
-                apply_unsharp_mask_f32_controlled(working, &blurred, amount, checkpoint)?;
-            }
-            Ok(true)
+            let Some(grade) = crate::SharpenGrade::new(*amount) else {
+                return Ok(false);
+            };
+            crate::sharpen::apply_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )
         }
         EffectRenderOp::Vignette { intensity, feather } => {
             let intensity = intensity.clamp(0.0, 1.0);
@@ -5085,26 +5100,6 @@ fn unpremultiply_rgba_controlled<E>(
         checkpoint()?;
         for pixel in chunk {
             *pixel = straight_rgba_from_premultiplied(*pixel);
-        }
-    }
-    checkpoint()
-}
-
-fn apply_unsharp_mask_f32_controlled<E>(
-    buffer: &mut [[f32; 4]],
-    blurred: &[[f32; 4]],
-    amount: f32,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
-    for (buffer_chunk, blurred_chunk) in buffer.chunks_mut(4_096).zip(blurred.chunks(4_096)) {
-        checkpoint()?;
-        for (pixel, softened) in buffer_chunk.iter_mut().zip(blurred_chunk) {
-            if !has_positive_coverage(pixel[3].clamp(0.0, 1.0)) {
-                continue;
-            }
-            for channel in 0..3 {
-                pixel[channel] += (pixel[channel] - softened[channel]) * amount;
-            }
         }
     }
     checkpoint()

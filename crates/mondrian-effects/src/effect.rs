@@ -970,6 +970,7 @@ pub enum EffectRenderOp {
     GaussianBlurControlled {
         grade: crate::GaussianBlurGrade,
     },
+    /// Fixed-radius sharpening. The operation carries linear gain in 0..=40.
     Sharpen {
         amount: f32,
     },
@@ -5429,6 +5430,41 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
     }
 }
 
+// Resolve by stored units, never by value. Preparation compares the whole
+// schema to the corresponding frozen contract before the evaluator runs.
+pub(crate) fn uses_legacy_sharpen_gain(effect: &EffectNode) -> bool {
+    effect.effect_type == EffectType::Sharpen
+        && effect
+            .properties
+            .iter()
+            .next()
+            .is_some_and(|(_, property)| property.descriptor.schema.unit == ParameterUnit::Unitless)
+}
+
+pub(crate) fn legacy_sharpen_properties() -> PropertyBag {
+    let mut properties = PropertyBag::default();
+    let ty = EffectType::Sharpen;
+    let range = ParameterNumericRange::new(0., 4.).expect("legacy sharpen range");
+    let numeric = ParameterNumericContract::new(
+        range,
+        range,
+        Some(0.01),
+        ParameterInvalidValuePolicy::Reject,
+    )
+    .expect("legacy sharpen contract");
+    let mut descriptor = PropertyDescriptor::new(
+        ty.property_path("amount"),
+        "锐化强度",
+        PropertyValue::Float(0.),
+    )
+    .with_parameter_id(builtin_parameter_id(&ty, "amount"))
+    .with_numeric_contract(ParameterUnit::Unitless, numeric);
+    descriptor.ui_metadata.group_name = Some("锐化".to_owned());
+    descriptor.ui_metadata.display_order = Some(0);
+    properties.define(descriptor);
+    properties
+}
+
 /// Persisted legacy Luma Key contract, kept for schema validation after fresh
 /// nodes moved to the workbook dialect.
 pub(crate) fn legacy_luma_key_properties() -> PropertyBag {
@@ -6191,7 +6227,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Pixels
         }
         (EffectType::LinearColorKey, "tolerance" | "softness") => ParameterUnit::Percent,
-        (EffectType::UnsharpMask, "amount") => ParameterUnit::Percent,
+        (EffectType::Sharpen | EffectType::UnsharpMask, "amount") => ParameterUnit::Percent,
         (EffectType::UnsharpMask, "radius") => ParameterUnit::Pixels,
         (EffectType::HueSaturation, "hue") => ParameterUnit::Degrees,
         (EffectType::HueSaturation, "saturation") => ParameterUnit::Percent,
@@ -7091,6 +7127,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::Sharpen => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: finite_kernel_roi_contract(SHARPEN_BLUR_RADIUS_PIXELS),
             ..cpu_linear
         },
