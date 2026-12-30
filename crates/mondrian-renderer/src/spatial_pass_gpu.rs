@@ -92,6 +92,7 @@ pub(crate) struct EffectSpatialGpu {
     directional_blur: crate::storage_remap::StorageRemap,
     radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
+    magnify: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -131,6 +132,7 @@ impl EffectSpatialGpu {
             directional_blur: crate::storage_remap::StorageRemap::directional_blur(),
             radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
+            magnify: crate::storage_remap::StorageRemap::magnify(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -1898,7 +1900,6 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::VrRotateSphere { .. }
             | EffectGpuSpatialPass::VrSphereToPlane { .. }
             | EffectGpuSpatialPass::VrProject2D { .. }
-            | EffectGpuSpatialPass::Magnify { .. }
             | EffectGpuSpatialPass::Dent { .. }
             | EffectGpuSpatialPass::Warp { .. }
             | EffectGpuSpatialPass::GridWarp { .. }
@@ -1998,6 +1999,7 @@ impl EffectSpatialGpu {
             // The bezier warp inverts the patch per fragment in a single draw.
             EffectGpuSpatialPass::BezierWarp { .. } => Ok(1),
             EffectGpuSpatialPass::LensDistortion { .. } => Ok(0),
+            EffectGpuSpatialPass::Magnify { .. } => Ok(0),
             EffectGpuSpatialPass::ChromaticAberrationRemoval { .. } => Ok(1),
             // The rebuild is one full-screen draw over the same source and
             // destination pair.
@@ -2587,18 +2589,17 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Magnify { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra, aces, _) = grade.gpu_controls();
-                return self.record_magnify(
+                let packet = grade
+                    .projection_packet(source.width(), source.height())
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("magnify_layout"))?;
+                self.magnify.record(
                     device,
                     encoder,
-                    params,
-                    extra,
-                    aces,
                     source,
                     destination,
-                    width,
-                    height,
-                );
+                    bytemuck::cast_slice(&packet),
+                )?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Dent { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3374,49 +3375,6 @@ impl EffectSpatialGpu {
             device,
             encoder,
             Kernel::VrProject2D,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-    /// Records the lens magnification.
-    ///
-    /// `params` carries `[centre_x, centre_y, radius, magnification]`, `extra`
-    /// carries `[feather, opacity, shape_flag, supersample_factor]` and `aces.x`
-    /// carries the engine blend-mode index. The shader accumulates the
-    /// supersampled footprint in premultiplied space, un-premultiplies once and
-    /// composites in the same order as `blend_rgba_f32_pixel`, so the pass
-    /// matches the CPU kernel.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_magnify(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        aces: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces,
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Magnify,
             &input_view,
             &output_view,
             &uniform,
@@ -10269,13 +10227,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     /// GPU coverage for the magnify lens (DST-07).
     mod gpu_magnify {
         use super::*;
-        use crate::spatial_pass_gpu::{EffectSpatialGpu, SPATIAL_EFFECT_SHADER};
+        use crate::storage_remap::MAGNIFY_SHADER;
         use pollster::block_on;
 
         #[test]
         fn spatial_magnify_shader_validates() {
-            let module = naga::front::wgsl::parse_str(SPATIAL_EFFECT_SHADER)
-                .expect("spatial effect shader parses");
+            let module =
+                naga::front::wgsl::parse_str(MAGNIFY_SHADER).expect("spatial effect shader parses");
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
@@ -10283,17 +10241,19 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             .validate(&module)
             .expect("spatial effect shader validates");
             assert!(
-                module.entry_points.iter().any(|entry| entry.name == "fs_magnify"),
+                module
+                    .entry_points
+                    .iter()
+                    .any(|entry| entry.name == "fs_main"
+                        && entry.stage == naga::ShaderStage::Fragment),
                 "the magnify fragment entry point must survive validation"
             );
         }
 
         #[test]
         fn gpu_magnify_matches_the_cpu_kernel() {
-            let Ok(context) = block_on(crate::GpuContext::new()) else {
-                eprintln!("skipping GPU magnify parity test: no GPU adapter available");
-                return;
-            };
+            let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("GPU required for magnify parity");
             let width = 256_u32;
             let height = 256_u32;
             let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -10339,8 +10299,31 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     mondrian_core::BlendMode::Multiply,
                 )
                 .expect("square magnify grade"),
+                mondrian_effects::MagnifyGrade::new(
+                    [52.125, 41.0625],
+                    199.75,
+                    1.015625,
+                    0.125,
+                    0.8,
+                    mondrian_effects::MagnifyShape::Circle,
+                    mondrian_effects::MagnifyScaling::Supersample4,
+                    mondrian_core::BlendMode::Normal,
+                )
+                .expect("fractional rim"),
             ];
-            for grade in cases {
+            for (case, grade) in cases.into_iter().enumerate() {
+                if case == 3 {
+                    // Compare raw straight output, including uncovered RGB, without
+                    // the final compositor masking errors over a black background.
+                    for (i, px) in pixels.iter_mut().enumerate() {
+                        *px = match i % 5 {
+                            0 => [12., -1., 0., 0.],
+                            1 => [1.75, 0.4, -0.2, 1. / 65535.],
+                            2 => [0., 2., 1., 0.125],
+                            _ => *px,
+                        };
+                    }
+                }
                 let mut cpu = pixels.clone();
                 assert!(mondrian_effects::magnify_frame_f32(
                     &mut cpu,
@@ -10351,20 +10334,17 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 let executor = EffectSpatialGpu::new(&context.device);
                 let source = upload(&context, &pixels, width, height);
                 let destination = scratch(&context, width, height, 1);
-                let (params, extra, aces, _) = grade.gpu_controls();
                 let mut encoder =
                     context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("mondrian.effect-spatial.magnify-encoder"),
                     });
                 let output = executor
-                    .record_magnify(
+                    .record(
                         &context.device,
                         &mut encoder,
-                        params,
-                        extra,
-                        aces,
+                        &EffectGpuSpatialPass::Magnify { grade },
                         &source,
-                        &destination[0],
+                        &destination,
                         width,
                         height,
                     )

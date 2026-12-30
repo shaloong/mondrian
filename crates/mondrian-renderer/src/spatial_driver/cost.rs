@@ -388,6 +388,10 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    // Scale the previous four-texel estimate by the contracted footprint.
+    if let EffectGpuSpatialPass::Magnify { grade } = pass {
+        return 0.2 * f64::from(grade.scaling().texel_bound());
+    }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
         return 2.5;
     }
@@ -520,8 +524,6 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "bilateral_blur" => 70.0,
         // The arc remap is a four-tap bilinear read and one write.
         "warp" => 0.6,
-        // Magnify adds the blend-mode branch on top of the same bilinear read.
-        "magnify" => 0.8,
         // Wire removal reads up to two bilinear taps and writes one pixel.
         "wire_removal" => 0.6,
         // Roughen edges folds a two-octave fractal field, one bilinear tap and
@@ -620,6 +622,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::Magnify { grade } = pass {
+        return 0.75 * f64::from(grade.scaling().texel_bound());
+    }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
         return 8.;
     }
@@ -724,7 +729,6 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "warp" => 2.0,
         // Includes the blend-mode branch, roughly fifty percent above a pure
         // remap of the same footprint.
-        "magnify" => 3.0,
         // Up to two bilinear taps averaged behind a per-row band test.
         "wire_removal" => 2.0,
         // Two fractal octaves, a central difference and a bilinear tap.

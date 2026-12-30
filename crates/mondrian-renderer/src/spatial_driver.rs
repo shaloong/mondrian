@@ -326,6 +326,12 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::Sharpen { grade } => {
                         Some(std::mem::size_of_val(&grade.gpu_controls()) as u64)
                     }
+                    EffectGpuSpatialPass::Magnify { .. } => {
+                        storage_payload(mondrian_effects::MagnifyGrade::gpu_upload_bytes(
+                            output.width(),
+                            output.height(),
+                        ))?
+                    }
                     EffectGpuSpatialPass::RadialBlur { grade } => storage_payload(
                         grade.projection_bytes(output.width(), output.height()).max(48) as u64,
                     )?,

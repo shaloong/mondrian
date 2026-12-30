@@ -41,7 +41,24 @@ pub(crate) struct StorageRemap {
     pipeline: OnceLock<wgpu::RenderPipeline>,
 }
 
+pub(crate) const MAGNIFY_SHADER: &str = concat!(
+    include_str!("raster_pattern.wgsl"),
+    "\n",
+    include_str!("magnify.wgsl")
+);
+
 impl StorageRemap {
+    pub(crate) fn magnify() -> Self {
+        Self {
+            label: "mondrian.magnify",
+            shader: MAGNIFY_SHADER,
+            payload: Payload::Raster(mondrian_effects::MagnifyGrade::gpu_upload_bytes),
+            format_error: "magnify_texture_format",
+            budget_error: "magnify_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn liquify() -> Self {
         Self {
             label: "mondrian.liquify",

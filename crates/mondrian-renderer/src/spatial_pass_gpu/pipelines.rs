@@ -80,7 +80,6 @@ kernels! {
     VrRotateSphere => (Spatial, Primary, "vr_rotate_sphere", "fs_vr_rotate_sphere"),
     VrSphereToPlane => (Spatial, Primary, "vr_sphere_to_plane", "fs_vr_sphere_to_plane"),
     VrProject2D => (Spatial, Primary, "vr_project_2d", "fs_vr_project_2d"),
-    Magnify => (Spatial, Primary, "magnify", "fs_magnify"),
     Dent => (Spatial, Primary, "dent", "fs_dent"),
     Warp => (Spatial, Primary, "warp", "fs_warp"),
     GridWarp => (Spatial, Primary, "grid-warp", "fs_grid_warp"),
