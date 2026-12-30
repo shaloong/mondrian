@@ -40,6 +40,10 @@ pub(crate) struct IntegratedColorGpu {
 }
 
 impl IntegratedColorGpu {
+    pub(crate) fn scratch_textures(plan: ColorGradePlan) -> u64 {
+        u64::from(plan.creative || plan.materialize()) + 2 * u64::from(plan.refine())
+    }
+
     /// The driver charges source and destination separately.
     pub(crate) fn scratch_bytes(plan: ColorGradePlan, size: [u32; 2]) -> u64 {
         let planes =

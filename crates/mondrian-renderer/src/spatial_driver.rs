@@ -245,6 +245,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut direct_working_bytes = 0_u64;
     let mut direct_scratch_bytes = 0_u64;
     let mut direct_scratch_textures = 0_u64;
+    let mut retain_planes = |count: u64| {
+        direct_scratch_textures = direct_scratch_textures.saturating_add(count);
+    };
     let mut output_bounds = EffectRasterBounds::from_extent(EffectFrameExtent::new(width, height));
     let primary_extent = output_bounds.extent();
     let mut scratch_extents = std::collections::HashSet::new();
@@ -320,6 +323,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                                 }
                             })?;
                         minimum_draw_passes = plan.draws();
+                        retain_planes(u64::from(plan.planes().saturating_sub(1)));
                         Some(plan.scratch_bytes(output))
                     }
                     EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } => {
@@ -330,6 +334,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                                     detail: "invalid directional blur parameters".into(),
                                 })?;
                         if let Some(axis) = crate::spatial_pass_gpu::BoxBlurPlan::axial(plan) {
+                            retain_planes(u64::from(axis.planes().saturating_sub(1)));
                             Some(axis.scratch_bytes(output))
                         } else {
                             storage_payload(plan.gpu_packet_byte_limit())?
@@ -349,8 +354,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             }
                         })?;
                         minimum_draw_passes = budget.draws;
-                        direct_scratch_textures =
-                            direct_scratch_textures.saturating_add(budget.textures);
+                        retain_planes(budget.textures);
                         // One luma histogram, optional mass scan, two sliding passes
                         // and a single 256-lane reduction of the clip anchors.
                         exact_draw_pixels = Some(
@@ -433,6 +437,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         let mut bytes =
                             producer.scratch_bytes(u64::from(size[0]) * u64::from(size[1]));
                         if feather.is_some() {
+                            retain_planes(1);
                             let blur_draws =
                                 2 * mondrian_effects::box_blur::MatteFeatherKernel::ITERATIONS;
                             minimum_draw_passes += blur_draws + 1;
@@ -474,6 +479,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::IntegratedColor { grade } => {
                         let plan = grade.device_plan();
                         minimum_draw_passes = plan.draws();
+                        retain_planes(
+                            crate::spatial_pass_gpu::IntegratedColorGpu::scratch_textures(plan),
+                        );
                         Some(crate::spatial_pass_gpu::IntegratedColorGpu::scratch_bytes(
                             plan,
                             [output.width(), output.height()],
@@ -530,6 +538,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::ThreeWayColor { grade } => {
                         let plan = crate::spatial_pass_gpu::ThreeWayColorPlan::new(grade);
                         minimum_draw_passes = plan.draws();
+                        retain_planes(plan.scratch_textures());
                         Some(plan.scratch_bytes(output))
                     }
                     EffectGpuSpatialPass::ChromaticAberration { amount } => {
@@ -540,6 +549,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         let plan = crate::spatial_pass_gpu::PrismPlan::Prism(*grade);
                         minimum_draw_passes = plan.draws();
                         let bytes = plan.packet_bytes(output.width(), output.height());
+                        retain_planes(u64::from(plan.scratch_planes() > 1));
                         let intermediate = if plan.scratch_planes() > 1 {
                             u64::from(output.width())
                                 * u64::from(output.height())
@@ -565,12 +575,14 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         let plan = crate::mosaic_gpu::MosaicPlan::new(*grade, output);
                         minimum_draw_passes = plan.draws();
                         exact_draw_pixels = Some(plan.draw_pixels());
+                        retain_planes(u64::from(plan.draws() - 1));
                         Some(plan.scratch_bytes())
                     }
                     EffectGpuSpatialPass::DropShadow { grade } => {
                         let plan = crate::drop_shadow_gpu::ShadowPlan::new(*grade, output);
                         minimum_draw_passes = plan.draws();
                         exact_draw_pixels = Some(plan.draw_pixels());
+                        retain_planes(plan.scratch_textures());
                         Some(plan.scratch_bytes())
                     }
                     EffectGpuSpatialPass::GamutLimiter { .. } => {
@@ -614,6 +626,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "upscale pyramid exceeds the texture or binding limits".into(),
                         }
                     })?;
+                    retain_planes(u64::from(plan.passes.saturating_sub(1)));
                     minimum_draw_passes = plan.passes;
                     exact_draw_pixels = Some(plan.draw_pixels);
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
@@ -642,6 +655,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "Glass exceeds texture or light storage limits".into(),
                         });
                     }
+                    retain_planes(u64::from(plan.draws - 1));
                     minimum_draw_passes = plan.draws;
                     exact_draw_pixels = Some(plan.draw_pixels);
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
@@ -665,6 +679,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "Vector Blur exceeds texture or uniform limits".into(),
                         });
                     }
+                    retain_planes(u64::from(plan.draws - 1));
                     minimum_draw_passes = plan.draws;
                     exact_draw_pixels = Some(plan.draw_pixels);
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
@@ -682,6 +697,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: error.to_string(),
                         }
                     })?;
+                    retain_planes(1);
                     minimum_draw_passes = plan.mips + 1;
                     exact_draw_pixels = Some(plan.draw_pixels);
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
@@ -860,6 +876,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "Light Rays exceeds texture or uniform limits".into(),
                         });
                     }
+                    retain_planes(1);
                     minimum_draw_passes = plan.draws();
                     exact_draw_pixels = Some(plan.draw_pixels);
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
@@ -1276,6 +1293,35 @@ mod tests {
         graph.append_unary(EffectRenderOp::ChromaticAberrationRemoval { grade });
         let graph = compile_reference_render_graph(graph.finish()).unwrap();
         lower_effect_graph_to_gpu_pipeline(&graph).unwrap()
+    }
+
+    #[test]
+    fn spatial_chain_counts_private_planes_independently_from_the_pool() {
+        use mondrian_effects::{LumetriColorGrade, LumetriColorParameters, PrismBlurGrade};
+        let mut graph = EffectGraphBuilderState::new();
+        let grade = LumetriColorGrade::new(
+            LumetriColorParameters {
+                hsl_set_color: [0.8, 0.25, 0.1, 1.],
+                hsl_blur: 12.,
+                hsl_show_mask: true,
+                ..Default::default()
+            },
+            mondrian_core::WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        graph.append_unary(EffectRenderOp::LumetriColor { grade });
+        graph.append_unary(EffectRenderOp::PrismBlur { grade: PrismBlurGrade::default() });
+        graph.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(5.0, -5.0, 10.0, [0.0, 1.0]).unwrap(),
+        });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let plan = gpu_spatial_chain_plan(&pipeline, 1280, 720).unwrap();
+        // Grading uses one colour image and two masks. The optical pass
+        // needs one more colour image. Only the last stage uses the pool.
+        assert_eq!(plan.scratch_texture_request(), 2);
+        assert_eq!(plan.direct_scratch_textures, 4);
+        assert_eq!(plan.scratch_texture_demand(), Some(6));
     }
 
     #[test]

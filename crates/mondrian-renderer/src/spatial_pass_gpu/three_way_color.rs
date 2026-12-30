@@ -42,12 +42,16 @@ impl ThreeWayColorPlan {
             Self::Separable => 4,
         }
     }
-    pub(crate) fn scratch_bytes(self, extent: EffectFrameExtent) -> u64 {
-        let planes = match self {
+    pub(crate) fn scratch_textures(self) -> u64 {
+        match self {
             Self::Direct => 0,
             Self::Edge => 1,
             Self::Separable => 2,
-        };
+        }
+    }
+
+    pub(crate) fn scratch_bytes(self, extent: EffectFrameExtent) -> u64 {
+        let planes = self.scratch_textures();
         mask_bytes([extent.width(), extent.height()])
             .saturating_mul(planes)
             .saturating_add(CONTROL_BYTES * u64::from(self.draws()))

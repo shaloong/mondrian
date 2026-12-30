@@ -56,6 +56,14 @@ impl ShadowPlan {
         (2 + 2 * rounds) * pixels(self.size) + rounds * self.block_pixels()
     }
 
+    pub(crate) fn scratch_textures(self) -> u64 {
+        if self.soft {
+            2 + self.blocks.iter().flatten().count() as u64
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn scratch_bytes(self) -> u64 {
         let masks = if self.soft {
             2 * pixels(self.size) + self.block_pixels()

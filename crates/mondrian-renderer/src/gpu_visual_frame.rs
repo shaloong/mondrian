@@ -1549,6 +1549,33 @@ mod spatial_grant_tests {
         assert_exact_grant(effects);
     }
 
+    #[test]
+    fn mixed_private_resources_exhaust_both_grants_at_the_admitted_limit() {
+        use mondrian_effects::{LumetriColorGrade, LumetriColorParameters, PrismBlurGrade};
+        let mut graph = EffectGraphBuilderState::new();
+        let grade = LumetriColorGrade::new(
+            LumetriColorParameters {
+                hsl_set_color: [0.8, 0.25, 0.1, 1.],
+                hsl_blur: 12.,
+                hsl_show_mask: true,
+                ..Default::default()
+            },
+            mondrian_core::WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        graph.append_unary(EffectRenderOp::LumetriColor { grade });
+        graph.append_unary(EffectRenderOp::PrismBlur { grade: PrismBlurGrade::default() });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let spatial = GpuVisualSpatialPlan {
+            pipeline: Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap()),
+            auxiliary: Vec::new(),
+        };
+        let demand = estimate_visual_spatial_plan(&spatial, 1280, 720).unwrap();
+        // Two stage outputs, one grading image and two masks, one optical intermediate.
+        assert_eq!(demand.textures, 6);
+        assert_exact_grant(demand);
+    }
+
     fn assert_exact_grant(effects: GpuVisualFrameActiveTextureDemand) {
         // Input materialization is admitted by its own stage. Isolate the
         // amount this stage adds to the enclosing visual frame.
