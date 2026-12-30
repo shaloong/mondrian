@@ -3920,23 +3920,17 @@ fn apply_render_op_f32_region_impl<E>(
             }
             Ok(true)
         }
-        EffectRenderOp::ChromaKey { keyer } => {
-            for chunk in working.chunks_mut(256) {
-                checkpoint()?;
-                for pixel in chunk {
-                    *pixel = [0.0, 0.0, 0.0, keyer.matte([pixel[0], pixel[1], pixel[2]])];
-                }
-            }
-            Ok(true)
-        }
+        EffectRenderOp::ChromaKey { keyer } => crate::chroma_key::apply_selection_controlled(
+            working,
+            |rgba| keyer.matte([rgba[0], rgba[1], rgba[2]]),
+            checkpoint,
+        ),
         EffectRenderOp::ChromaKeyWorkbook { keyer } => {
-            for chunk in working.chunks_mut(256) {
-                checkpoint()?;
-                for pixel in chunk {
-                    *pixel = [0.0, 0.0, 0.0, keyer.selection(*pixel)];
-                }
-            }
-            Ok(true)
+            crate::chroma_key::apply_selection_controlled(
+                working,
+                |rgba| keyer.selection(rgba),
+                checkpoint,
+            )
         }
         EffectRenderOp::Qualifier { qualifier } => {
             crate::qualifier::apply_qualifier_rgba_f32_controlled(

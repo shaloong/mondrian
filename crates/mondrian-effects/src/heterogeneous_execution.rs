@@ -2167,6 +2167,21 @@ pub enum PreparedHeterogeneousGpuDispatch {
         /// Immutable shared qualifier semantics.
         qualifier: Arc<crate::PreparedQualifier>,
     },
+    /// Produce a single typed AlphaMask before optional graph feathering.
+    KeyMatte {
+        /// Exact semantic DomainEffect node.
+        node: EffectGraphNodeId,
+        /// Scene-linear input materialization.
+        input: EffectMaterializationId,
+        /// AlphaMask output materialization.
+        output: EffectMaterializationId,
+        /// Producer-completion dependency.
+        waits: Arc<[EffectCompletionToken]>,
+        /// Completion token proved by the selection dispatch.
+        signal: EffectCompletionToken,
+        /// Frozen colour or luminance selection.
+        producer: crate::GpuMatteSelection,
+    },
     /// Separable feather within the AlphaMask domain.
     MatteFeather {
         /// Exact semantic DomainEffect node.
@@ -2426,6 +2441,7 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { output, .. }
             | Self::Qualifier { output, .. }
+            | Self::KeyMatte { output, .. }
             | Self::MatteFeather { output, .. }
             | Self::MattePreview { output, .. }
             | Self::Copy { output, .. }
@@ -2453,6 +2469,7 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { waits, .. }
             | Self::Qualifier { waits, .. }
+            | Self::KeyMatte { waits, .. }
             | Self::MatteFeather { waits, .. }
             | Self::MattePreview { waits, .. }
             | Self::Copy { waits, .. }
@@ -2480,6 +2497,7 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { signal, .. }
             | Self::Qualifier { signal, .. }
+            | Self::KeyMatte { signal, .. }
             | Self::MatteFeather { signal, .. }
             | Self::MattePreview { signal, .. }
             | Self::Copy { signal, .. }
@@ -2506,6 +2524,7 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { nodes, .. } => output.extend(nodes.iter().copied()),
             Self::Qualifier { node, .. }
+            | Self::KeyMatte { node, .. }
             | Self::MatteFeather { node, .. }
             | Self::MattePreview { node, .. }
             | Self::Copy { node, .. }
@@ -2535,6 +2554,7 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { input, .. }
             | Self::Qualifier { input, .. }
+            | Self::KeyMatte { input, .. }
             | Self::MatteFeather { input, .. }
             | Self::MattePreview { input, .. }
             | Self::GrainSampleBoxes { input, .. }
@@ -5367,12 +5387,15 @@ fn prepare_gpu_suffix(
                                 reason: "gpu_partition_node_missing",
                             },
                         )?;
+                        let key_matte = match &node.kind {
+                            EffectGraphNodeKind::DomainEffect { op, domain_contract, .. } =>
+                                crate::GpuMatteSelection::for_graph_op(op, *domain_contract),
+                            _ => None,
+                        };
                         match &node.kind {
-                        EffectGraphNodeKind::DomainEffect {
-                            op: EffectRenderOp::Qualifier { qualifier },
-                            domain_contract,
-                            ..
-                        } => {
+                        EffectGraphNodeKind::DomainEffect { op, domain_contract, .. }
+                            if key_matte.is_some() || matches!(op, EffectRenderOp::Qualifier { .. }) =>
+                        {
                             if inputs.len() != 1 {
                                 return Err(
                                     PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
@@ -5412,6 +5435,21 @@ fn prepare_gpu_suffix(
                                     },
                                 );
                             }
+                            if let Some(producer) = key_matte {
+                                return Ok(PreparedHeterogeneousGpuDispatch::KeyMatte {
+                                    node: *node_id,
+                                    input: inputs[0],
+                                    output: *output,
+                                    waits: Arc::clone(waits),
+                                    signal: *signal,
+                                    producer,
+                                });
+                            }
+                            let EffectRenderOp::Qualifier { qualifier } = op else {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_selection_kernel_unavailable",
+                                });
+                            };
                             Ok(PreparedHeterogeneousGpuDispatch::Qualifier {
                                 node: *node_id,
                                 input: inputs[0],

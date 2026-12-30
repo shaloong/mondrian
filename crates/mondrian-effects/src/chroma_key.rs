@@ -60,6 +60,22 @@ impl PreparedChromaKey {
         selection.clamp(0.0, 1.0)
     }
 
+    /// Straight RGB target, edge controls and output selection. A missing
+    /// inversion flag requests the standalone AlphaMask for downstream nodes.
+    pub fn gpu_controls(self, apply_inverted: Option<bool>) -> [[f32; 4]; 3] {
+        let [r, g, b, similarity, blend] = self.controls();
+        let output = match apply_inverted {
+            None => 0.,
+            Some(false) => 1.,
+            Some(true) => 2.,
+        };
+        [
+            [r, g, b, similarity],
+            [blend, 0., 0., 0.],
+            [output, 0., 0., 0.],
+        ]
+    }
+
     /// Exact controls included in compiled graph and cache identity.
     pub const fn controls(self) -> [f32; 5] {
         [
@@ -70,6 +86,29 @@ impl PreparedChromaKey {
             self.edge_softness,
         ]
     }
+}
+
+/// Write an independent AlphaMask. Work is partitioned by pixels, not rows,
+/// so very wide frames remain interruptible without allocating another image.
+pub(crate) fn apply_selection_controlled<E>(
+    output: &mut [[f32; 4]],
+    select: impl Fn([f32; 4]) -> f32 + Sync,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    checkpoint()?;
+    crate::parallel::render_controlled::<8192, _, std::convert::Infallible, _>(
+        output,
+        |_, chunk| {
+            for pixel in chunk {
+                *pixel = [0., 0., 0., select(*pixel)];
+            }
+            Ok(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
+    checkpoint()?;
+    Ok(true)
 }
 
 /// Edge anti-aliasing amount for the workbook Chroma Key dialect.
@@ -185,6 +224,15 @@ impl PreparedChromaKeyWorkbook {
         self.smoothing.feather_radius()
     }
 
+    /// Shared selection layout. Feather is an independent graph operation.
+    pub fn gpu_controls(self, apply_inverted: Option<bool>) -> [[f32; 4]; 3] {
+        let mut controls = self.base.gpu_controls(apply_inverted);
+        controls[1][1] = self.threshold_level / 255.;
+        controls[1][2] = self.cutoff_level / 255.;
+        controls[1][3] = 1.;
+        controls
+    }
+
     /// Workbook matte selection for one straight RGBA sample: 1 means fully
     /// selected (the following graph Mask inverts it and removes coverage).
     ///
@@ -292,6 +340,35 @@ mod tests {
         assert_eq!(key.matte([0.0, 2.0, 0.0]), 1.0);
         assert_eq!(key.matte([2.0, 0.0, 0.0]), 0.0);
         assert_eq!(key.matte([0.0, 0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn chroma_key_selection_is_interruptible_and_preserves_tiny_coverage() {
+        let key = workbook(Color::from_hex(0x00ff00), 0., 0., 127.5, 0., "high");
+        assert_eq!(
+            key.gpu_controls(None),
+            [[0., 1., 0., 0.], [0., 0.5, 0., 1.], [0.; 4],]
+        );
+        assert_eq!(key.gpu_controls(Some(false))[2][0], 1.);
+        assert_eq!(key.gpu_controls(Some(true))[2][0], 2.);
+        let original = [0., 1., 0., 1e-20];
+        let mut frame = vec![original; 8192 * 17 + 1];
+        assert_eq!(
+            apply_selection_controlled(&mut frame, |p| key.selection(p), &mut || Err("cancelled")),
+            Err("cancelled")
+        );
+        assert!(frame.iter().all(|p| *p == original));
+        frame[3][3] = 0.;
+        let mut polls = 0;
+        apply_selection_controlled(&mut frame, |p| key.selection(p), &mut || {
+            polls += 1;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(polls >= 17);
+        assert_eq!(frame[3], [0.; 4]);
+        assert_eq!(frame.last(), Some(&[0., 0., 0., 0.5]));
+        assert!(frame.iter().enumerate().all(|(i, p)| i == 3 || *p == [0., 0., 0., 0.5]));
     }
 
     #[test]

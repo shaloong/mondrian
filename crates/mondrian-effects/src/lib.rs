@@ -279,6 +279,7 @@ pub mod fill;
 pub mod gamut_limiter;
 pub mod gamut_mapping;
 pub mod glow;
+mod gpu_matte;
 pub mod gpu_pipeline;
 pub mod gpu_plan;
 pub mod graph;
@@ -891,6 +892,7 @@ pub use glow::{
     GLOW_DEFAULT_COLOR_PHASE, GLOW_DEFAULT_MIDPOINT, GLOW_DEFAULT_RADIUS_PIXELS,
     GLOW_DEFAULT_STRENGTH, GLOW_DEFAULT_THRESHOLD, GLOW_INTENSITY_SCALE,
 };
+pub use gpu_matte::GpuMatteSelection;
 pub use gpu_pipeline::{
     lower_effect_graph_to_gpu_pipeline, spatial_pass_for, CompiledEffectGpuPipeline,
     EffectGpuSpatialPass, EffectGpuStage,

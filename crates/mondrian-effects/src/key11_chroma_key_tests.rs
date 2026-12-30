@@ -286,7 +286,7 @@ fn workbook_schema_has_six_ordered_properties_defaults_ranges_units_and_menu() {
 }
 
 #[test]
-fn default_workbook_uses_new_cpu_only_op_and_matches_legacy_default_pixels() {
+fn default_workbook_admits_gpu_and_matches_legacy_default_pixels() {
     let effect = workbook(&[]);
     let graph = built_graph(&effect);
     assert_eq!(workbook_keyers(&graph).len(), 1);
@@ -311,16 +311,13 @@ fn default_workbook_uses_new_cpu_only_op_and_matches_legacy_default_pixels() {
     )
     .expect("compile default workbook");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    assert!(
-        compiled
-            .execution_envelope()
-            .admit_single_frame_backend(
-                EffectProcessingBackend::Gpu,
-                EffectWorkingPrecision::Float32,
-            )
-            .is_err(),
-        "Chroma Key remains CPU-only, including the workbook op"
-    );
+    compiled
+        .execution_envelope()
+        .admit_single_frame_backend(
+            EffectProcessingBackend::Gpu,
+            EffectWorkingPrecision::Float32,
+        )
+        .expect("compiled chroma key supports GPU f32");
 
     let input = [
         [0.0, 1.0, 0.0, 1.0],
@@ -349,6 +346,77 @@ fn default_workbook_uses_new_cpu_only_op_and_matches_legacy_default_pixels() {
         "explicit legacy bag keeps the old op"
     );
     assert!(workbook_keyers(&legacy_graph).is_empty());
+}
+
+#[test]
+fn chroma_key_graph_lowers_only_complete_selection_mask_pairs() {
+    use crate::{EffectGpuSpatialPass, EffectGpuStage, GpuMatteSelection};
+    for (mode, legacy, invert, halo) in [
+        ("none", false, true, 0),
+        ("low", false, true, 3),
+        ("high", false, true, 3),
+        ("none", true, true, 0),
+        ("none", true, false, 0),
+    ] {
+        let effect = if legacy {
+            let mut effect = legacy_node();
+            effect
+                .set_static_value_by_parameter(&property_id("invert"), PropertyValue::Bool(!invert))
+                .unwrap();
+            effect
+        } else {
+            workbook(&[("smoothing", PropertyValue::Enum(mode.into()))])
+        };
+        let compiled =
+            compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+        let [EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+            panic!("a closed key must consume its own mask")
+        };
+        let EffectGpuSpatialPass::KeyMatte { producer, feather, invert: actual } = pass else {
+            panic!("expected key selection")
+        };
+        assert_eq!(*actual, invert);
+        assert_eq!(matches!(producer, GpuMatteSelection::ChromaKey(_)), legacy);
+        assert_eq!(producer.gpu_controls_size(), 48);
+        assert_eq!(producer.gpu_pass_count(), 1);
+        assert_eq!(feather.is_some(), halo > 0);
+        assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
+        assert_eq!(Some(*node_id), compiled.graph().output);
+        assert_eq!(*node_id, pipeline.output_value());
+        assert_eq!(
+            pipeline.graph_fingerprint(),
+            compiled.semantic_fingerprint()
+        );
+        assert!(matches!(
+            compiled.graph().node(pipeline.source_value()).map(|n| &n.kind),
+            Some(EffectGraphNodeKind::Source)
+        ));
+    }
+
+    let op = EffectRenderOp::ChromaKeyWorkbook {
+        keyer: workbook_keyers(&built_graph(&workbook(&[])))[0],
+    };
+    assert!(
+        GpuMatteSelection::for_graph_op(&op, crate::EffectColorDomainContract::SCENE_LINEAR)
+            .is_none()
+    );
+    let mut graph = crate::EffectGraphBuilderState::new();
+    let source = graph.current_output();
+    let mask = graph.append_unary_in_domain(
+        op,
+        crate::EffectColorDomainContract {
+            input: crate::EffectColorDomain::SceneLinearRgb,
+            output: crate::EffectColorDomain::AlphaMask,
+        },
+    );
+    let output = graph.add_mask(source, mask, true, crate::MaskOp::Difference);
+    graph.set_current_output(output);
+    let graph = crate::compile_reference_render_graph(graph.finish()).unwrap();
+    assert!(matches!(
+        crate::lower_effect_graph_to_gpu_pipeline(&graph),
+        Err(crate::EffectGpuPlanBlocker::UnsupportedTopology { .. })
+    ));
 }
 
 #[test]

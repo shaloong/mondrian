@@ -3636,17 +3636,15 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
-        EffectRenderOp::ChromaKey { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
-            ..cpu_float
-        },
-        EffectRenderOp::ChromaKeyWorkbook { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
-            ..cpu_float
-        },
-        // Workbook Luma Key is CPU Float32 only. The scalar implementation
-        // materializes the frame eligibility field before rewriting the matte;
-        // legacy Luma Key remains on its GPU-admitted Qualifier lane.
+        // These operations produce a matte. Only the exact scene-linear to
+        // AlphaMask contract admits the device kernels below. Ordinary unary
+        // use must not advertise a colour-preserving GPU point operation.
+        EffectRenderOp::ChromaKey { .. } | EffectRenderOp::ChromaKeyWorkbook { .. } => {
+            EffectImplementationRequirements {
+                execution_modes: EffectExecutionModes::CPU_F32,
+                ..cpu_float
+            }
+        }
         EffectRenderOp::LumaKeyMatte { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32,
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
@@ -4592,7 +4590,9 @@ fn domain_render_op_requirements(
     domain: EffectColorDomainContract,
 ) -> EffectImplementationRequirements {
     let mut requirements = render_op_requirements(op);
-    if crate::box_blur::MatteFeatherKernel::for_graph_op(op, domain).is_some() {
+    if crate::box_blur::MatteFeatherKernel::for_graph_op(op, domain).is_some()
+        || crate::GpuMatteSelection::for_graph_op(op, domain).is_some()
+    {
         requirements.execution_modes =
             requirements.execution_modes.union(EffectExecutionModes::GPU_F32);
     }

@@ -437,10 +437,13 @@ fn key11_chroma_key_localization_covers_workbook_labels_options_and_groups() {
     }
     for (key, zh_value, en_value) in [
         ("none", "无", "None"),
-        ("low", "弱", "Low"),
-        ("high", "强", "High"),
+        ("low", "弱（1 像素）", "Low (1 px)"),
+        ("high", "强（2 像素）", "High (2 px)"),
     ] {
         let id = format!("parameter-builtin-chroma-key-smoothing-{key}");
+        let address = format!("builtin.chroma_key.smoothing.{key}");
+        assert_eq!(zh.parameter_text(&address, "missing"), zh_value);
+        assert_eq!(en.parameter_text(&address, "missing"), en_value);
         assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
         assert_eq!(en.text(&id), en_value, "en-US {id}");
         assert!(
@@ -736,6 +739,37 @@ impl Localizer {
             .unwrap_or_else(|| message_id.to_owned())
     }
 
+    // Resolve only owned namespaces. Keep the persisted address distinct from
+    // the catalog id so old documents and extension-defined labels stay intact.
+    fn parameter_message_id(address: &str, suffix: &str) -> Option<String> {
+        if ![
+            "mondrian.title.",
+            "mondrian.mask.",
+            "mondrian.effect.",
+            "builtin.",
+        ]
+        .iter()
+        .any(|prefix| address.starts_with(prefix))
+        {
+            return None;
+        }
+        let address = if address.strip_prefix("mondrian.effect.equalize.mode.")
+            == Some(mondrian_effects::EqualizeMode::POOLED_RGB.as_key())
+        {
+            "mondrian.effect.equalize.mode.pooled_rgb"
+        } else {
+            address
+        };
+        let mut id = String::with_capacity("parameter-".len() + address.len() + suffix.len());
+        id.push_str("parameter-");
+        id.extend(address.chars().map(|ch| match ch {
+            '.' | '_' => '-',
+            other => other,
+        }));
+        id.push_str(suffix);
+        Some(id)
+    }
+
     /// Resolve a parameter presentation address without changing its author key.
     /// Unknown vendor addresses retain their declared display fallback.
     pub(crate) fn parameter_text(&self, address: &str, fallback: &str) -> String {
@@ -744,56 +778,18 @@ impl Localizer {
         if let Some(text) = direct {
             return text;
         }
-        // Existing projects persist the original option message address.
-        // Resolve it to the same neutral caption as a freshly authored mode.
-        let address = if address.strip_prefix("mondrian.effect.equalize.mode.")
-            == Some(mondrian_effects::EqualizeMode::POOLED_RGB.as_key())
-        {
-            "mondrian.effect.equalize.mode.pooled_rgb"
-        } else {
-            address
+        let Some(message_id) = Self::parameter_message_id(address, "") else {
+            return fallback.to_owned();
         };
-        if address.starts_with("mondrian.title.")
-            || address.starts_with("mondrian.effect.equalize.mode.")
-            || address.starts_with("mondrian.mask.")
-            || address.starts_with("mondrian.effect.builtin.")
-            || address.starts_with("mondrian.effect.curves.")
-            || address.starts_with("mondrian.effect.qualifier.")
-            || address.starts_with("mondrian.effect.stroke.paint_style.")
-            || address.starts_with("builtin.lut_3d.")
-            || address.starts_with("builtin.basic_correction.")
-            || address.starts_with("builtin.deflicker.")
-            || address.starts_with("builtin.gamut_compression.")
-            || address.starts_with("builtin.gamut_mapping.")
-            || address.starts_with("builtin.grain.")
-            || address.starts_with("builtin.qualifier.")
-            || address.starts_with("builtin.color_wheel.")
-            || address.starts_with("builtin.lumetri_color.")
-            || address.starts_with("mondrian.effect.circle_ellipse.")
-            || address.starts_with("mondrian.effect.simple_wire_removal.")
-            || address.starts_with("mondrian.effect.vegas.")
-        {
-            let message_id = format!("parameter-{}", address.replace(['.', '_'], "-"));
-            return format_from(&self.requested, &message_id, None)
-                .or_else(|| format_from(&self.fallback, &message_id, None))
-                .unwrap_or_else(|| fallback.to_owned());
-        }
-        fallback.to_owned()
+        format_from(&self.requested, &message_id, None)
+            .or_else(|| format_from(&self.fallback, &message_id, None))
+            .unwrap_or_else(|| fallback.to_owned())
     }
 
     /// Resolve an optional parameter hover description using the same
     /// presentation-address normalization as parameter labels.
     pub(crate) fn parameter_description(&self, address: &str) -> Option<String> {
-        if !(address.starts_with("mondrian.effect.builtin.")
-            || address.starts_with("mondrian.effect.curves.")
-            || address.starts_with("mondrian.effect.qualifier.")
-            || address.starts_with("builtin.lut_3d.")
-            || address.starts_with("builtin.basic_correction.")
-            || address.starts_with("builtin.color_wheel."))
-        {
-            return None;
-        }
-        let message_id = format!("parameter-{}-description", address.replace(['.', '_'], "-"));
+        let message_id = Self::parameter_message_id(address, "-description")?;
         format_from(&self.requested, &message_id, None)
             .or_else(|| format_from(&self.fallback, &message_id, None))
     }
@@ -1384,6 +1380,29 @@ mod tests {
             assert_eq!(
                 localizer.parameter_text("vendor.custom.mode", "Vendor mode"),
                 "Vendor mode"
+            );
+            for address in [
+                "builtin.unknown.mode",
+                "mondrian.effect.custom.missing",
+                "external.label",
+            ] {
+                assert_eq!(
+                    localizer.parameter_text(address, "Own caption"),
+                    "Own caption"
+                );
+                assert_eq!(localizer.parameter_description(address), None);
+            }
+            let unresolved = declared
+                .keys()
+                .filter(|address| {
+                    let id = format!("parameter-{}", address.replace(['.', '_'], "-"));
+                    let actual = localizer.parameter_text(address, "<missing>");
+                    actual == "<missing>" || actual != localizer.text(&id)
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                unresolved.is_empty(),
+                "{locale:?} Inspector cannot resolve {unresolved:?}"
             );
             let missing = declared
                 .iter()

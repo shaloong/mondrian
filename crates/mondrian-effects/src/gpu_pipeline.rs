@@ -34,6 +34,15 @@ use crate::{BoxBlurDirection, EffectExecutionModes};
 /// and CPU paths evaluate the same math for the same graph.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectGpuSpatialPass {
+    /// A scene-linear selection, optional AlphaMask feather and same-source Add.
+    KeyMatte {
+        /// Predicate with the original validated key parameters.
+        producer: crate::GpuMatteSelection,
+        /// The exact matte blur from the graph, if any.
+        feather: Option<crate::box_blur::MatteFeatherKernel>,
+        /// Invert the matte immediately before applying it.
+        invert: bool,
+    },
     /// Fixed radius, three fractional blur iterations per axis.
     Sharpen {
         /// Validated dimensionless gain.
@@ -686,6 +695,7 @@ impl EffectGpuSpatialPass {
     /// Stable name used by diagnostics and renderer dispatch.
     pub const fn name(&self) -> &'static str {
         match self {
+            Self::KeyMatte { .. } => "key_matte",
             Self::Sharpen { .. } => "sharpen",
             Self::UnsharpMask { .. } => "unsharp_mask",
             Self::GaussianBlur { .. } => "gaussian_blur",
@@ -807,6 +817,14 @@ impl EffectGpuSpatialPass {
     /// sufficient.
     pub fn horizontal_halo(&self) -> u32 {
         match *self {
+            Self::KeyMatte { ref producer, feather, .. } => {
+                let selection = producer.required_input_halo_pixels();
+                selection
+                    + feather.map_or(0, |kernel| {
+                        kernel.box_radius().ceil() as u32
+                            * crate::box_blur::MatteFeatherKernel::ITERATIONS
+                    })
+            }
             Self::Sharpen { .. } => crate::sharpen::SHARPEN_HALO,
             Self::UnsharpMask { radius, .. } => {
                 crate::adjustment::gaussian_blur_input_halo(radius).unwrap_or(u32::MAX)
@@ -971,7 +989,9 @@ impl EffectGpuSpatialPass {
     /// Vertical reach of the kernel in source pixels.
     pub fn vertical_halo(&self) -> u32 {
         match *self {
-            Self::Sharpen { .. } | Self::UnsharpMask { .. } => self.horizontal_halo(),
+            Self::KeyMatte { .. } | Self::Sharpen { .. } | Self::UnsharpMask { .. } => {
+                self.horizontal_halo()
+            }
             Self::GaussianBlur { grade } => grade.axis_halo().1,
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
@@ -1476,11 +1496,67 @@ impl CompiledEffectGpuPipeline {
     }
 }
 
+/// The image chain may consume a short, closed branch whose only observable
+/// value is a Mask Add on the same input. All other DAGs keep the ordinary
+/// topology checks, including any later consumer of an intermediate matte.
+struct InlineKeyMatte {
+    output: EffectGraphNodeId,
+    consumed: usize,
+    pass: EffectGpuSpatialPass,
+}
+
+fn inline_key_matte(
+    compiled: &CompiledEffectGraph,
+    nodes: &[EffectGraphNodeId],
+    source: EffectGraphNodeId,
+    producer: crate::GpuMatteSelection,
+) -> Result<InlineKeyMatte, EffectGpuPlanBlocker> {
+    let selection = nodes[0];
+    let unsupported = || EffectGpuPlanBlocker::UnsupportedTopology {
+        node_id: selection,
+        kind: "key_matte_branch",
+    };
+    let kind = |index: usize| {
+        let id = *nodes.get(index)?;
+        compiled.graph().node(id).map(|node| &node.kind)
+    };
+    let feather = match kind(1) {
+        Some(EffectGraphNodeKind::DomainEffect { input, op, domain_contract })
+            if *input == selection =>
+        {
+            crate::box_blur::MatteFeatherKernel::for_graph_op(op, *domain_contract)
+        }
+        _ => None,
+    };
+    let mask_index = 1 + usize::from(feather.is_some());
+    let Some(EffectGraphNodeKind::Mask { input, mask, invert, mask_op: crate::MaskOp::Add }) =
+        kind(mask_index)
+    else {
+        return Err(unsupported());
+    };
+    if *input != source || *mask != nodes[mask_index - 1] {
+        return Err(unsupported());
+    }
+    for &node_id in &nodes[..=mask_index] {
+        let admitted = compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
+        if !admitted.contains(
+            EffectProcessingBackend::Gpu,
+            EffectWorkingPrecision::Float32,
+        ) {
+            return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id, admitted });
+        }
+    }
+    Ok(InlineKeyMatte {
+        output: nodes[mask_index],
+        consumed: mask_index + 1,
+        pass: EffectGpuSpatialPass::KeyMatte { producer, feather, invert: *invert },
+    })
+}
+
 /// Lower one compiled graph into ordered GPU stages.
 ///
-/// Fails closed with the same blockers as the fused point path: a graph that
-/// cannot be represented as one linear primary chain with direct auxiliary
-/// bindings is rejected. Graph-local masks use the heterogeneous dispatcher.
+/// A linear primary chain may include direct auxiliary bindings or a local
+/// key branch reduced to a single stage. Arbitrary masks need the DAG driver.
 pub fn lower_effect_graph_to_gpu_pipeline(
     compiled: &CompiledEffectGraph,
 ) -> Result<CompiledEffectGpuPipeline, EffectGpuPlanBlocker> {
@@ -1516,7 +1592,11 @@ pub fn lower_effect_graph_to_gpu_pipeline(
     let mut previous = None;
     let mut processing_domain = None;
 
-    for (index, node_id) in scheduled.iter().copied().enumerate() {
+    let mut next = 0;
+    while let Some(&head) = scheduled.get(next) {
+        let index = next;
+        let mut node_id = head;
+        next += 1;
         let Some(node) = compiled.graph().node(node_id) else {
             return Err(EffectGpuPlanBlocker::DisconnectedChain { node_id });
         };
@@ -1528,19 +1608,31 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                 spatial_pass_for(op),
             ),
             EffectGraphNodeKind::DomainEffect { input, op, domain_contract } => {
-                if domain_contract.input != domain_contract.output {
+                if let Some(producer) = crate::GpuMatteSelection::for_graph_op(op, *domain_contract)
+                {
+                    let branch = inline_key_matte(compiled, &scheduled[index..], *input, producer)?;
+                    node_id = branch.output;
+                    next = index + branch.consumed;
+                    (
+                        *input,
+                        None,
+                        EffectColorDomain::SceneLinearRgb,
+                        Some(branch.pass),
+                    )
+                } else if domain_contract.input == domain_contract.output {
+                    (
+                        *input,
+                        Some(op),
+                        domain_contract.input,
+                        spatial_pass_for(op),
+                    )
+                } else {
                     return Err(EffectGpuPlanBlocker::NonPreservingColorDomain {
                         node_id,
                         input: domain_contract.input,
                         output: domain_contract.output,
                     });
                 }
-                (
-                    *input,
-                    Some(op),
-                    domain_contract.input,
-                    spatial_pass_for(op),
-                )
             }
             EffectGraphNodeKind::AuxiliaryEffect {
                 input,

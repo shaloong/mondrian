@@ -151,6 +151,24 @@ pub enum TemporalGpuStepOperation {
         /// Frozen selection and feather controls.
         qualifier: Arc<crate::PreparedQualifier>,
     },
+    /// Select an AlphaMask without applying the source coverage.
+    KeyMatte {
+        /// Straight scene-linear input.
+        input: TemporalGpuValue,
+        /// Frozen device selection.
+        producer: crate::GpuMatteSelection,
+    },
+    /// Apply an AlphaMask to scene-linear coverage.
+    Mask {
+        /// Input retaining straight RGB.
+        input: TemporalGpuValue,
+        /// Independently materialized AlphaMask.
+        mask: TemporalGpuValue,
+        /// Apply the complement of the selection.
+        invert: bool,
+        /// Coverage combination rule.
+        mask_op: crate::MaskOp,
+    },
     /// Soften the final combined AlphaMask without leaving the alpha domain.
     MatteFeather {
         /// Mask value to soften.
@@ -606,6 +624,13 @@ impl PreparedEffectTemporalExecution {
                                     )
                             {
                                 TemporalGpuStepOperation::MatteFeather { input, kernel }
+                            } else if let EffectGraphNodeKind::DomainEffect {
+                                domain_contract, ..
+                            } = &node.kind
+                                && let Some(producer) =
+                                    crate::GpuMatteSelection::for_graph_op(op, *domain_contract)
+                            {
+                                TemporalGpuStepOperation::KeyMatte { input, producer }
                             } else if let crate::EffectRenderOp::TemporalFrameBlend {
                                 mix, ..
                             } = op
@@ -697,6 +722,14 @@ impl PreparedEffectTemporalExecution {
                                 )?,
                                 opacity: *opacity,
                                 blend_mode: *blend_mode,
+                            }
+                        }
+                        EffectGraphNodeKind::Mask { input, mask, invert, mask_op } => {
+                            TemporalGpuStepOperation::Mask {
+                                input: gpu_value(program, node_input(program, context, *input)?)?,
+                                mask: gpu_value(program, node_input(program, context, *mask)?)?,
+                                invert: *invert,
+                                mask_op: *mask_op,
                             }
                         }
                         EffectGraphNodeKind::MaskCombine { left, right, mask_op } => {
@@ -945,6 +978,7 @@ mod tests {
             | TemporalGpuStepOperation::Spatial { input, .. }
             | TemporalGpuStepOperation::TemporalHold { input }
             | TemporalGpuStepOperation::Qualifier { input, .. }
+            | TemporalGpuStepOperation::KeyMatte { input, .. }
             | TemporalGpuStepOperation::GrainSampleBoxes { input, .. }
             | TemporalGpuStepOperation::MatteFeather { input, .. }
             | TemporalGpuStepOperation::MattePreview { input, .. } => vec![*input],
@@ -960,6 +994,7 @@ mod tests {
                 std::iter::once(*input).chain(neighbors.iter().flatten().copied()).collect()
             }
             TemporalGpuStepOperation::Blend { base, overlay, .. } => vec![*base, *overlay],
+            TemporalGpuStepOperation::Mask { input, mask, .. } => vec![*input, *mask],
             TemporalGpuStepOperation::MaskCombine { left, right, .. } => vec![*left, *right],
             TemporalGpuStepOperation::MatteMix { base, graded, matte, .. } => {
                 vec![*base, *graded, *matte]
@@ -971,6 +1006,53 @@ mod tests {
                 vec![*input, *auxiliary]
             }
         }
+    }
+
+    #[test]
+    fn chroma_key_keeps_the_selection_feather_and_mask_in_each_temporal_context() {
+        let mut effect = crate::instantiate_effect_node(EffectType::ChromaKey).unwrap();
+        effect
+            .set_static_value_by_parameter(
+                &EffectType::ChromaKey.parameter_id("smoothing").unwrap(),
+                PropertyValue::Enum("high".into()),
+            )
+            .unwrap();
+        let program = PreparedEffectProgram::prepare(
+            &[effect, authored_echo()],
+            &[],
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        let plan = frozen(
+            &program,
+            TimelineTime::new(1, 2).unwrap(),
+            extent().full_frame_roi(),
+        )
+        .plan_gpu_execution()
+        .unwrap();
+        assert_eq!(plan.contexts().len(), 2);
+        let mut masks = 0;
+        for step in plan.steps() {
+            let TemporalGpuStepOperation::Mask {
+                input,
+                mask,
+                invert: true,
+                mask_op: crate::MaskOp::Add,
+            } = step.operation()
+            else {
+                continue;
+            };
+            let operation =
+                |value| plan.steps().iter().find(|s| s.value() == value).unwrap().operation();
+            let TemporalGpuStepOperation::MatteFeather { input: raw, .. } = operation(*mask) else {
+                panic!("missing feather before mask")
+            };
+            assert!(matches!(operation(*raw),TemporalGpuStepOperation::KeyMatte{
+                input:source,producer:crate::GpuMatteSelection::ChromaKeyWorkbook(_)
+            } if source==input));
+            masks += 1;
+        }
+        assert_eq!(masks, 2);
     }
 
     #[test]

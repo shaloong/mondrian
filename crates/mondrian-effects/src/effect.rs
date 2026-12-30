@@ -7157,7 +7157,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::ChromaKey => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // The six-control workbook dialect may append the existing matte
             // feather box blur, whose halo is wider than legacy PixelLocal.
             // Per-instance dialect narrowing preserves the old contract for

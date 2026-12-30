@@ -1574,13 +1574,17 @@ fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
     let compiled = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
         .expect("compile Chroma Key");
     assert!(crate::compiled_effect_graph_supports_rgba_f32(&compiled));
-    assert!(compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            crate::EffectProcessingBackend::Gpu,
-            crate::EffectWorkingPrecision::Float32,
-        )
-        .is_err());
+    let envelope = compiled.execution_envelope();
+    let gpu = crate::EffectProcessingBackend::Gpu;
+    envelope
+        .admit_single_frame_backend(gpu, crate::EffectWorkingPrecision::Float32)
+        .expect("legacy chroma key has a Float32 device implementation");
+    for precision in [
+        crate::EffectWorkingPrecision::Float16,
+        crate::EffectWorkingPrecision::NormalizedU8,
+    ] {
+        assert!(envelope.admit_single_frame_backend(gpu, precision).is_err());
+    }
     let output = crate::apply_compiled_effect_graph_rgba_f32(
         crate::EffectFloatFrameView::new(
             crate::EffectFrameExtent::new(4, 1),
@@ -1605,6 +1609,10 @@ fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
     let reopened: EffectNode = serde_json::from_slice(&saved).expect("reopen Chroma Key");
     let reopened_graph = compile_clip_effect_graph(&[reopened], &[], tt(0), TEST_WORKING_SPACE)
         .expect("compile reopened Chroma Key");
+    assert_eq!(
+        crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap().stages(),
+        crate::lower_effect_graph_to_gpu_pipeline(&reopened_graph).unwrap().stages()
+    );
     assert_eq!(
         crate::apply_compiled_effect_graph_rgba_f32(
             crate::EffectFloatFrameView::new(
