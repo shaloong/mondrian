@@ -1803,6 +1803,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::GaussianBlurControlled { grade } = op {
         return usize::from(!grade.kernel().is_identity());
     }
+    if let EffectRenderOp::Convolution { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::Sharpen { amount } = op {
         return usize::from(*amount > 0.);
     }
@@ -2031,7 +2034,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::BrightnessContrast { .. } => 0,
         EffectRenderOp::Levels { .. } => 0,
         EffectRenderOp::LinearColorKey { .. } => 0,
-        EffectRenderOp::Convolution { .. } => 0,
+        EffectRenderOp::Convolution { .. } => 1,
         EffectRenderOp::Offset { .. } => 0,
         EffectRenderOp::Twirl { .. } => 0,
         EffectRenderOp::Spherize { .. } => 0,

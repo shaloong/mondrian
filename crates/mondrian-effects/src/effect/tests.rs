@@ -7168,6 +7168,38 @@ fn convolution_authored_state_survives_project_serialization_round_trip() {
     assert_eq!(grade.kernel()[8], -2.0);
     assert!(grade.absolute_values());
 }
+
+#[test]
+fn convolution_compiled_graph_binds_the_real_kernel_and_charges_its_snapshot() {
+    let node = author_convolution("cell_9", PropertyValue::Float(-100.));
+    let graph = compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+        panic!("expected a single spatial stage")
+    };
+    let crate::EffectGpuSpatialPass::Convolution { grade } = pass else {
+        panic!("wrong convolution kernel")
+    };
+    assert_eq!(grade.kernel(), [0., 0., 0., 0., 1., 0., 0., 0., -100.]);
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (1, 1));
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::Expand { horizontal_pixels: 1, vertical_pixels: 1 }
+    );
+    assert_eq!(
+        graph.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    let scratch = |grade| {
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Convolution { grade })
+    };
+    assert_eq!(scratch(*grade), 1);
+    assert_eq!(
+        scratch(crate::ConvolutionGrade::new(grade.kernel(), true, 1.).unwrap()),
+        0
+    );
+}
+
 fn mirror_op(graph: &EffectRenderGraph) -> Option<crate::MirrorGrade> {
     graph.nodes.iter().find_map(|node| match &node.kind {
         EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Mirror { grade }, .. }

@@ -2341,15 +2341,15 @@ effect-convolution = 卷积核
 parameter-group-convolution = 卷积核
 parameter-mondrian-effect-builtin-convolution-absolute-values-label = 绝对值
 parameter-mondrian-effect-builtin-convolution-blend-with-original-label = 与原始图像混合
-parameter-mondrian-effect-builtin-convolution-cell-1-label = 1 - L1
-parameter-mondrian-effect-builtin-convolution-cell-2-label = 2 - L1
-parameter-mondrian-effect-builtin-convolution-cell-3-label = 3 - L1
-parameter-mondrian-effect-builtin-convolution-cell-4-label = 1 - L2
-parameter-mondrian-effect-builtin-convolution-cell-5-label = 2 - L2
-parameter-mondrian-effect-builtin-convolution-cell-6-label = 3 - L2
-parameter-mondrian-effect-builtin-convolution-cell-7-label = 1 - L3
-parameter-mondrian-effect-builtin-convolution-cell-8-label = 2 - L3
-parameter-mondrian-effect-builtin-convolution-cell-9-label = 3 - L3
+parameter-mondrian-effect-builtin-convolution-cell-1-label = 第 1 行，第 1 列
+parameter-mondrian-effect-builtin-convolution-cell-2-label = 第 1 行，第 2 列
+parameter-mondrian-effect-builtin-convolution-cell-3-label = 第 1 行，第 3 列
+parameter-mondrian-effect-builtin-convolution-cell-4-label = 第 2 行，第 1 列
+parameter-mondrian-effect-builtin-convolution-cell-5-label = 第 2 行，第 2 列
+parameter-mondrian-effect-builtin-convolution-cell-6-label = 第 2 行，第 3 列
+parameter-mondrian-effect-builtin-convolution-cell-7-label = 第 3 行，第 1 列
+parameter-mondrian-effect-builtin-convolution-cell-8-label = 第 3 行，第 2 列
+parameter-mondrian-effect-builtin-convolution-cell-9-label = 第 3 行，第 3 列
 
 ## Invert 反转
 effect-invert = 反转

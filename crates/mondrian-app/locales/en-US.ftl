@@ -2413,15 +2413,15 @@ effect-convolution = Convolution Kernel
 parameter-group-convolution = Convolution Kernel
 parameter-mondrian-effect-builtin-convolution-absolute-values-label = Absolute Values
 parameter-mondrian-effect-builtin-convolution-blend-with-original-label = Blend With Original
-parameter-mondrian-effect-builtin-convolution-cell-1-label = 1 - L1
-parameter-mondrian-effect-builtin-convolution-cell-2-label = 2 - L1
-parameter-mondrian-effect-builtin-convolution-cell-3-label = 3 - L1
-parameter-mondrian-effect-builtin-convolution-cell-4-label = 1 - L2
-parameter-mondrian-effect-builtin-convolution-cell-5-label = 2 - L2
-parameter-mondrian-effect-builtin-convolution-cell-6-label = 3 - L2
-parameter-mondrian-effect-builtin-convolution-cell-7-label = 1 - L3
-parameter-mondrian-effect-builtin-convolution-cell-8-label = 2 - L3
-parameter-mondrian-effect-builtin-convolution-cell-9-label = 3 - L3
+parameter-mondrian-effect-builtin-convolution-cell-1-label = Row 1, Column 1
+parameter-mondrian-effect-builtin-convolution-cell-2-label = Row 1, Column 2
+parameter-mondrian-effect-builtin-convolution-cell-3-label = Row 1, Column 3
+parameter-mondrian-effect-builtin-convolution-cell-4-label = Row 2, Column 1
+parameter-mondrian-effect-builtin-convolution-cell-5-label = Row 2, Column 2
+parameter-mondrian-effect-builtin-convolution-cell-6-label = Row 2, Column 3
+parameter-mondrian-effect-builtin-convolution-cell-7-label = Row 3, Column 1
+parameter-mondrian-effect-builtin-convolution-cell-8-label = Row 3, Column 2
+parameter-mondrian-effect-builtin-convolution-cell-9-label = Row 3, Column 3
 
 ## Invert 反转
 effect-invert = Invert

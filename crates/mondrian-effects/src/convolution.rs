@@ -1,25 +1,10 @@
-//! Convolution kernel: a general 3×3 linear filter.
+//! Row-major 3×3 correlation in scene-linear RGB with repeated edges.
 //!
-//! The catalogue exposes the nine cells as independent numbers, so this is a
-//! plain correlation (not a rotation-flipped convolution): the output at a pixel
-//! is `sum over the 3×3 neighbourhood of kernel_cell * sample`. Every
-//! interesting 3×3 effect in the list is a special case of that matrix —
-//! identity, box blur, sharpen, emboss, edge detect — so one well-tested kernel
-//! covers them.
-//!
-//! Contract:
-//!
-//! - The filter runs on **premultiplied** colour, which is the only form where a
-//!   linear combination of samples is meaningful across coverage changes: a
-//!   fully transparent neighbour contributes nothing instead of dragging a dark
-//!   colour into a visible edge. Alpha is filtered by the same matrix.
-//! - Values are **never clamped**. A kernel with negative lobes can produce
-//!   values outside `0..=1`, and an HDR source keeps its headroom; `Absolute
-//!   Values` takes magnitudes in the authored space, again without clamping.
-//! - `Blend w. Original` mixes the filtered result with the untouched source in
-//!   premultiplied space, so a partial blend of a transparent pixel still
-//!   resolves to the source.
-//! - The neighbourhood reaches exactly one pixel, so the ROI halo is 1.
+//! Each cell weights both associated colour and coverage. Absolute values
+//! apply to the signed sums before blending the associated centre sample
+//! back in. Only final coverage is clamped. Positive coverage restores
+//! straight RGB, so negative colour and highlights survive the operation.
+//! The input halo is one pixel on each axis.
 
 /// Lowest kernel cell the authoring schema can produce.
 pub const CONVOLUTION_MIN_CELL: f32 = -100.0;
@@ -107,6 +92,7 @@ impl ConvolutionGrade {
     ///
     /// `samples` is row-major, matching [`Self::kernel`]. The result is a linear
     /// combination, so it is defined for extended-range values and for alpha.
+    #[inline]
     pub fn apply_premultiplied(self, samples: &[[f32; 4]; 9]) -> [f32; 4] {
         let mut filtered = [0.0_f32; 4];
         for (cell, sample) in self.kernel.iter().zip(samples.iter()) {
@@ -122,8 +108,8 @@ impl ConvolutionGrade {
         filtered
     }
 
-    /// GPU controls: `params` and `extra` carry the first eight cells, `aces`
-    /// carries the ninth cell, the absolute flag and the blend.
+    /// The first two vectors carry eight weights. The third holds the last
+    /// weight, absolute flag, original share and exact bypass flag.
     pub fn gpu_controls(self) -> ([f32; 4], [f32; 4], [f32; 4]) {
         (
             [
@@ -142,7 +128,7 @@ impl ConvolutionGrade {
                 self.kernel[8],
                 f32::from(u8::from(self.absolute_values)),
                 self.blend_with_original,
-                0.0,
+                f32::from(self.is_identity()),
             ],
         )
     }
@@ -177,52 +163,62 @@ pub(crate) fn apply_convolution_f32_controlled<E>(
         return Ok(true);
     }
 
+    // Associate once into an immutable snapshot. Keep the caller's frame
+    // straight throughout, including when cancellation interrupts a band.
+    let mut source = Vec::new();
+    if source.try_reserve_exact(pixel_count).is_err() {
+        return Ok(false);
+    }
     let frame = &mut working[..pixel_count];
-    crate::straight_alpha::premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
-    let rows = frame.len() / width;
+    for chunk in frame.chunks(4096) {
+        checkpoint()?;
+        source.extend(chunk.iter().map(|&[r, g, b, a]| {
+            let a = a.clamp(0., 1.);
+            [r * a, g * a, b * a, a]
+        }));
+    }
     checkpoint()?;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let mut samples = [[0.0_f32; 4]; 9];
-                for (index, sample) in samples.iter_mut().enumerate() {
-                    let dx = index % 3;
-                    let dy = index / 3;
-                    let x = clamp_axis(column as isize + dx as isize - 1, width);
-                    let y = clamp_axis(row as isize + dy as isize - 1, height);
-                    *sample = source[y * width + x];
-                }
-                let filtered = grade.apply_premultiplied(&samples);
-                let original = source[row * width + column];
-                let blend = grade.blend_with_original();
-                *pixel = if blend > 0.0 {
-                    let mut mixed = [0.0_f32; 4];
-                    for channel in 0..4 {
-                        mixed[channel] =
-                            filtered[channel] * (1.0 - blend) + original[channel] * blend;
-                    }
-                    mixed
-                } else {
-                    filtered
-                };
-            }
-        }
-    });
 
-    // The compositor seam is straight alpha; coverage was filtered by the same
-    // matrix, so unpremultiplying restores `colour * coverage` semantics.
-    crate::straight_alpha::unpremultiply_rgba_controlled(frame, checkpoint)?;
+    let blend = grade.blend_with_original();
+    let stride = width * (4096 / width).max(1).min(height);
+    crate::parallel::render_strides_controlled(
+        frame,
+        stride,
+        crate::parallel::worker_count(height),
+        |start, band| {
+            for (offset, row) in band.chunks_exact_mut(width).enumerate() {
+                let y = start / width + offset;
+                let [above, centre, below] = [y.saturating_sub(1), y, (y + 1).min(height - 1)]
+                    .map(|j| &source[j * width..][..width]);
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let left = x.saturating_sub(1);
+                    let right = (x + 1).min(width - 1);
+                    let mut sum = grade.apply_premultiplied(&[
+                        above[left],
+                        above[x],
+                        above[right],
+                        centre[left],
+                        centre[x],
+                        centre[right],
+                        below[left],
+                        below[x],
+                        below[right],
+                    ]);
+                    if blend > 0. {
+                        for (value, original) in sum.iter_mut().zip(centre[x]) {
+                            *value = *value * (1. - blend) + original * blend;
+                        }
+                    }
+                    *pixel = crate::coverage::straight_rgba_from_premultiplied(sum);
+                }
+            }
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
     checkpoint()?;
     Ok(true)
-}
-
-/// Clamps a neighbour coordinate to the frame, repeating edge pixels.
-fn clamp_axis(value: isize, extent: usize) -> usize {
-    let last = extent.saturating_sub(1) as isize;
-    value.clamp(0, last) as usize
 }
 
 #[cfg(test)]
@@ -366,6 +362,41 @@ mod tests {
         let mut working = vec![[0.0_f32; 4]; 2];
         assert!(!convolution_frame_f32(&mut working, 3, 1, grade([1.0; 9])));
         assert!(!convolution_frame_f32(&mut working, 0, 0, grade([1.0; 9])));
+    }
+
+    #[test]
+    fn convolution_keeps_small_positive_coverage_and_canonicalizes_cancelled_coverage() {
+        let kernel = [0., 0., 0., -1., 1., 0., 0., 0., 0.];
+        let mut pixels = [
+            [0.75, 2., -1., 1e-12],
+            [0.75, 2., -1., 2e-12],
+            [0.2, 0.1, 0.9, 2e-12],
+        ];
+        assert!(convolution_frame_f32(&mut pixels, 3, 1, grade(kernel)));
+        assert_eq!(pixels[0], [0.; 4]);
+        assert_eq!(pixels[2], [0.; 4]);
+        assert_eq!(pixels[1][3], 1e-12);
+        for (v, expected) in pixels[1][..3].iter().zip([0.75, 2., -1.]) {
+            assert!((v - expected).abs() <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn convolution_checks_cancellation_in_the_output_bands() {
+        let mut data = vec![[2., -1., 0., 0.125]; 128 * 128];
+        let mut calls = 0;
+        let result =
+            apply_convolution_f32_controlled(&mut data, 128, 128, grade([0.; 9]), &mut || {
+                calls += 1;
+                if calls == 6 {
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            });
+        assert_eq!(result, Err("stop"));
+        assert_eq!(calls, 6);
+        assert!(data.iter().all(|p| *p == [0.; 4] || *p == [2., -1., 0., 0.125]));
     }
 
     #[test]
