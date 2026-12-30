@@ -45,6 +45,28 @@ async fn spatial_chain_motion_warp_rolling_shutter_repair_matches_fractional_fie
     check_maps([("field", 4097, 35, field)]).await;
 }
 
+#[tokio::test]
+async fn spatial_chain_motion_warp_auto_reframe_matches_crop_and_fractional_edge() {
+    let crop = MotionWarpGrade::reframe([0.012, 0.106, 0.837, 0.905], [0.063, 0.08, 0.907, 0.977])
+        .unwrap();
+    assert_eq!(crop.gpu_payload_bytes(), 56);
+    check_maps([
+        ("crop", 4097, 35, crop),
+        // Subpixel crop translated close to a fractional source edge.
+        (
+            "crop-edge",
+            4097,
+            35,
+            MotionWarpGrade::reframe(
+                [0.000125, 0.081875, 0.989125, 0.905],
+                [0.024375, 0.032, 0.9899375, 0.998875],
+            )
+            .unwrap(),
+        ),
+    ])
+    .await;
+}
+
 async fn check_maps(cases: impl IntoIterator<Item = (&'static str, u32, u32, MotionWarpGrade)>) {
     let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
         .await

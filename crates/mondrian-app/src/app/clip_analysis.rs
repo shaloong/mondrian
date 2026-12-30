@@ -16,9 +16,11 @@ use mondrian_core::{
     Result, SequenceId,
 };
 use mondrian_editor_state::AuthoringSessionId;
+use mondrian_effects::tracking::baked_mesh::BakedMesh;
 use mondrian_effects::{stabilization::StabilizationRecord, EffectNode, EffectType};
 use mondrian_media::{PreviewDecodeSessionContext, PreviewSourceColorContract};
 use mondrian_renderer::{
+    clip_motion::{AnalysisMediaInput, ClipAnalysisCapture, ClipAnalysisRecord},
     point_tracking::{PointCapture, PointTrackRecord},
     stabilization::ClipStabilizationCapture,
 };
@@ -26,6 +28,8 @@ use mondrian_timeline::{sequence::MediaInputColorContext, Clip, Sequence};
 
 use super::{endurance_shutdown::join_workers_until, visual_tracking::TrackingMedia, AppState};
 
+mod motion;
+mod planar;
 mod points;
 #[cfg(test)]
 mod tests;
@@ -40,15 +44,13 @@ pub(crate) enum ClipAnalysisStatus {
     Failed(String),
 }
 
-/// Neither analysis has a source on a generated layer or shared grade.
-pub(super) fn requires_media(effect: &EffectType) -> bool {
-    matches!(effect, EffectType::Stabilizer | EffectType::PointTracker)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Stabilization,
     Points,
+    Planar,
+    Rolling,
+    Reframe,
 }
 
 impl Kind {
@@ -56,6 +58,9 @@ impl Kind {
         match self {
             Self::Stabilization => EffectType::Stabilizer,
             Self::Points => EffectType::PointTracker,
+            Self::Planar => EffectType::PlanarTracker,
+            Self::Rolling => EffectType::RollingShutterRepair,
+            Self::Reframe => EffectType::AutoReframe,
         }
     }
 
@@ -63,6 +68,9 @@ impl Kind {
         match self {
             Self::Stabilization => "mondrian-clip-stabilization",
             Self::Points => "mondrian-point-tracking",
+            Self::Planar => "mondrian-planar-tracking",
+            Self::Rolling => "mondrian-rolling-shutter",
+            Self::Reframe => "mondrian-reframe",
         }
     }
 
@@ -70,6 +78,9 @@ impl Kind {
         match self {
             Self::Stabilization => "应用画面稳定分析",
             Self::Points => "保存点跟踪分析",
+            Self::Planar => "保存平面跟踪分析",
+            Self::Rolling => "保存果冻效应修复分析",
+            Self::Reframe => "保存自动改幅分析",
         }
     }
 }
@@ -102,11 +113,13 @@ struct AnalysisJob {
 enum Capture {
     Stabilization(ClipStabilizationCapture),
     Points(Box<PointCapture>),
+    Motion(Box<ClipAnalysisCapture>),
 }
 
 enum AnalysisRecord {
     Stabilization(StabilizationRecord),
     Points(Box<PointTrackRecord>),
+    Motion(Box<ClipAnalysisRecord>),
 }
 
 #[derive(Default)]
@@ -159,6 +172,17 @@ pub(super) struct AnalysisInput<'a> {
 }
 
 impl AnalysisInput<'_> {
+    fn media_input(&self) -> AnalysisMediaInput {
+        AnalysisMediaInput {
+            source: self.media.source,
+            color: self.media.color,
+            alpha: self.media.alpha,
+            engine: self.color.engine.clone(),
+            working_space: self.color.working_color_space,
+            tone_map: self.color.input_tone_map,
+        }
+    }
+
     fn verify_file(&self) -> Result<()> {
         if MediaFileFingerprint::capture(&self.media.path) != self.media.source.media {
             return Err(failure("source file changed since it was admitted"));
@@ -168,7 +192,7 @@ impl AnalysisInput<'_> {
 }
 
 impl AppState {
-    pub(super) fn can_start_clip_analysis(&self) -> bool {
+    pub(crate) fn can_start_clip_analysis(&self) -> bool {
         !self.is_playing() && self.clip_analysis.active.is_none()
     }
 
@@ -226,6 +250,9 @@ impl AppState {
                 effect.id == target.effect && effect.effect_type == target.kind.effect_type()
             })
             .ok_or_else(|| failure("analysis effect no longer belongs to the Clip"))?;
+        if BakedMesh::is_baked(effect) {
+            return Err(failure("A baked mesh cannot be used as an analysis source"));
+        }
         let color = sequence
             .settings
             .root_program_color_context(self.project_color_environment())
@@ -253,10 +280,14 @@ impl AppState {
         let capture = match target.kind {
             Kind::Stabilization => Capture::Stabilization(input.stabilization_capture()?),
             Kind::Points => Capture::Points(Box::new(input.point_capture()?)),
+            Kind::Planar | Kind::Rolling | Kind::Reframe => {
+                Capture::Motion(Box::new(input.motion_capture()?))
+            }
         };
         let total = match &capture {
             Capture::Stabilization(capture) => capture.len(),
             Capture::Points(capture) => capture.frame_count(),
+            Capture::Motion(capture) => capture.frame_count(),
         };
         let cancellation = ExecutionCancellationToken::new();
         let progress = Arc::new(AtomicUsize::new(0));
@@ -277,6 +308,10 @@ impl AppState {
                     Capture::Points(capture) => capture
                         .analyze_media(&path, &mut decoder, &token, report)
                         .map(|record| AnalysisRecord::Points(Box::new(record)))
+                        .map_err(|error| error.to_string()),
+                    Capture::Motion(capture) => capture
+                        .analyze_media(&path, &mut decoder, &token, report)
+                        .map(|record| AnalysisRecord::Motion(Box::new(record)))
                         .map_err(|error| error.to_string()),
                 }
             })
@@ -363,6 +398,9 @@ impl AppState {
             AnalysisRecord::Points(record) => {
                 record.validate_for(&input.point_capture()?).map_err(failure)?;
             }
+            AnalysisRecord::Motion(record) => {
+                record.validate_for(&input.motion_capture()?).map_err(failure)?;
+            }
         }
         let target = owner.target;
         self.commit_sequence_edit(owner.sequence, target.kind.edit_description(), |sequence| {
@@ -384,6 +422,7 @@ impl AppState {
                     record.store_in_effect(effect).map_err(failure)
                 }
                 AnalysisRecord::Points(record) => record.store_in_effect(effect).map_err(failure),
+                AnalysisRecord::Motion(record) => record.store_in_effect(effect).map_err(failure),
             }
         })
     }

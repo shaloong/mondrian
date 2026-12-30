@@ -36,19 +36,25 @@ fn inspector(kind: EffectType) -> InspectorAnalysis {
 #[test]
 fn inspector_analysis_projects_distinct_start_cancel_and_pending_states() {
     use VisualEffectProductAction as Effect;
-    for kind in [EffectType::PointTracker, EffectType::Stabilizer] {
-        let points = kind == EffectType::PointTracker;
-        let mut model = inspector(kind);
+    for kind in [
+        EffectType::PointTracker,
+        EffectType::Stabilizer,
+        EffectType::PlanarTracker,
+        EffectType::RollingShutterRepair,
+        EffectType::AutoReframe,
+    ] {
+        let mut model = inspector(kind.clone());
         let target = model.target;
-        let start = if points {
-            Effect::AnalyzePointTracking(target)
-        } else {
-            Effect::AnalyzeStabilization(target)
-        };
-        let cancel = if points {
-            Effect::CancelPointTracking(target)
-        } else {
-            Effect::CancelStabilization(target)
+        let (start, cancel) = match kind {
+            EffectType::PointTracker => (
+                Effect::AnalyzePointTracking(target),
+                Effect::CancelPointTracking(target),
+            ),
+            EffectType::Stabilizer => (
+                Effect::AnalyzeStabilization(target),
+                Effect::CancelStabilization(target),
+            ),
+            _ => (Effect::AnalyzeMotion(target), Effect::CancelMotion(target)),
         };
         let command = |model: &InspectorAnalysis, editable| {
             model
@@ -149,7 +155,7 @@ fn inspector_analysis_bake_dispatches_only_the_explicit_overlapping_destination(
     assert_eq!(
         ProductAction::decode_external(&actions[0]).unwrap(),
         Some(ProductAction::VisualEffect(
-            VisualEffectProductAction::BakePointTrack(VisualEffectBakePointTrackPayload {
+            VisualEffectProductAction::BakePointTrack(VisualEffectBakeTrackPayload {
                 clip_id: target.clip_id,
                 effect_id: target.effect_id,
                 target_clip_id,
@@ -160,4 +166,24 @@ fn inspector_analysis_bake_dispatches_only_the_explicit_overlapping_destination(
     let empty = model.destination_menu(&localizer).unwrap();
     assert!(!empty.is_enabled());
     assert!(empty.items().is_empty());
+    model.analysis = Analysis::Motion {
+        planar_targets: Some(vec![Destination {
+            id: target_clip_id,
+            label: "Follower".into(),
+        }]),
+        baked: false,
+    };
+    let planar = model.destination_menu(&localizer).unwrap();
+    assert_eq!(
+        ProductAction::decode_external(planar.items()[0].action().unwrap()).unwrap(),
+        Some(ProductAction::VisualEffect(
+            VisualEffectProductAction::BakePlanarTrack(VisualEffectBakeTrackPayload {
+                clip_id: target.clip_id,
+                effect_id: target.effect_id,
+                target_clip_id,
+            })
+        ))
+    );
+    model.analysis = Analysis::Motion { planar_targets: None, baked: true };
+    assert!(model.destination_menu(&localizer).is_none());
 }

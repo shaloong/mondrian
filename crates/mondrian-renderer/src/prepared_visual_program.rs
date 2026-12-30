@@ -207,22 +207,50 @@ fn prepared_clip_grade_segments(
 fn validate_clip_analysis_records(
     clip: &Clip,
     rate: mondrian_core::Rational,
-) -> std::result::Result<(), String> {
-    use crate::point_tracking::PointTrackRecord;
-    use mondrian_effects::tracking::trajectories::TrackRequest;
-    for effect in clip.effects.iter().filter(|effect| {
-        effect.is_enabled && effect.effect_type == mondrian_effects::EffectType::PointTracker
-    }) {
-        if !TrackRequest::show_tracks(effect).map_err(|e| e.to_string())? {
-            continue;
-        }
-        let Some(record) = PointTrackRecord::from_effect(effect).map_err(|e| e.to_string())? else {
-            continue;
+) -> std::result::Result<Option<Arc<crate::clip_motion::AnalysisEvidence>>, String> {
+    use crate::{
+        clip_motion::{AnalysisEvidence, ClipAnalysisRecord},
+        point_tracking::PointTrackRecord,
+    };
+    use mondrian_effects::{
+        tracking::{motion::MotionRequest, trajectories::TrackRequest},
+        EffectType,
+    };
+    let mut proof = None;
+    // A source PlanarTracker never draws. Only transfer needs its current
+    // source schedule. Baked meshes have no source dependency.
+    for effect in clip.effects.iter().filter(|effect| effect.is_enabled) {
+        let evidence = match effect.effect_type {
+            EffectType::RollingShutterRepair | EffectType::AutoReframe => {
+                let Some(record) =
+                    ClipAnalysisRecord::from_effect(effect).map_err(|e| e.to_string())?
+                else {
+                    continue;
+                };
+                let request = MotionRequest::from_effect(effect).map_err(|e| e.to_string())?;
+                record
+                    .validate_clip(clip, rate, &request)
+                    .map_err(|e| format!("motion analysis effect {}: {e}", effect.id))?;
+                record.replay_evidence()
+            }
+            EffectType::PointTracker
+                if TrackRequest::show_tracks(effect).map_err(|e| e.to_string())? =>
+            {
+                let Some(record) =
+                    PointTrackRecord::from_effect(effect).map_err(|e| e.to_string())?
+                else {
+                    continue;
+                };
+                let request = TrackRequest::from_effect(effect).map_err(|e| e.to_string())?;
+                record
+                    .validate_clip(clip, rate, &request)
+                    .map_err(|e| format!("point tracking effect {}: {e}", effect.id))?;
+                record.replay_evidence()
+            }
+            _ => continue,
         };
-        let request = TrackRequest::from_effect(effect).map_err(|e| e.to_string())?;
-        record
-            .validate_clip(clip, rate, &request)
-            .map_err(|e| format!("point tracking effect {}: {e}", effect.id))?;
+        AnalysisEvidence::merge(&mut proof, evidence)
+            .map_err(|e| format!("conflicting clip analysis effect {}: {e}", effect.id))?;
     }
     for effect in clip.effects.iter().filter(|effect| {
         effect.is_enabled && effect.effect_type == mondrian_effects::EffectType::Stabilizer
@@ -240,7 +268,7 @@ fn validate_clip_analysis_records(
         )
         .map_err(|error| format!("stabilization effect {}: {error}", effect.id))?;
     }
-    Ok(())
+    Ok(proof.map(Arc::new))
 }
 
 fn hierarchical_clip_author_fingerprint(
@@ -420,6 +448,7 @@ impl ScopedPreparedVisualProgramKey {
 #[derive(Debug, Clone)]
 enum PreparedClipEffects {
     Ready {
+        analysis: Option<Arc<crate::clip_motion::AnalysisEvidence>>,
         program: PreparedEffectProgram,
         author_fingerprint: [u8; 32],
         grade_assignments: ClipGradeAssignments,
@@ -949,19 +978,21 @@ impl PreparedVisualProgram {
                 } else {
                     None
                 };
-                if let Err(reason) =
-                    validate_clip_analysis_records(clip, sequence.settings.frame_rate)
-                {
-                    blocked_clips += 1;
-                    clip_effects.insert(
-                        clip.id,
-                        PreparedClipEffects::Blocked {
-                            reason: Arc::from(reason),
-                            retry: PreparedVisualBlockerRetry::AuthorOrDefinitionChange,
-                        },
-                    );
-                    continue;
-                }
+                let analysis =
+                    match validate_clip_analysis_records(clip, sequence.settings.frame_rate) {
+                        Ok(analysis) => analysis,
+                        Err(reason) => {
+                            blocked_clips += 1;
+                            clip_effects.insert(
+                                clip.id,
+                                PreparedClipEffects::Blocked {
+                                    reason: Arc::from(reason),
+                                    retry: PreparedVisualBlockerRetry::AuthorOrDefinitionChange,
+                                },
+                            );
+                            continue;
+                        }
+                    };
                 let author_fingerprint = if has_processing {
                     hierarchical_clip_author_fingerprint(sequence, clip, working_color_space)
                         .map_err(|reason| PreparedVisualProgramError::AuthorFingerprint {
@@ -1032,6 +1063,7 @@ impl PreparedVisualProgram {
                         prepared_clips += 1;
                         PreparedClipEffects::Ready {
                             program,
+                            analysis,
                             author_fingerprint,
                             grade_assignments,
                         }
@@ -1787,6 +1819,17 @@ impl PreparedVisualProgram {
     /// estimate cannot silently authorize an unbounded long-program cache.
     pub const fn retained_bytes_estimate(&self) -> usize {
         self.retained_bytes_estimate
+    }
+
+    /// Original input evidence shared by direct, historical and processor reads.
+    pub fn clip_analysis_evidence(
+        &self,
+        clip_id: ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+        match self.clip_effects.get(&clip_id) {
+            Some(PreparedClipEffects::Ready { analysis, .. }) => analysis.clone(),
+            _ => None,
+        }
     }
 
     /// Per-Clip ordered execution envelope when that Clip prepared
@@ -2693,8 +2736,9 @@ fn prepared_visual_program_retained_bytes_estimate(
     ));
     for prepared in clip_effects.values() {
         retained = retained.saturating_add(match prepared {
-            PreparedClipEffects::Ready { author_fingerprint, .. } => author_fingerprint
+            PreparedClipEffects::Ready { author_fingerprint, analysis, .. } => author_fingerprint
                 .len()
+                .saturating_add(analysis.as_deref().map_or(0, std::mem::size_of_val))
                 .saturating_add(std::mem::size_of::<PreparedClipEffects>()),
             PreparedClipEffects::Blocked { reason, .. } => {
                 reason.len().saturating_add(std::mem::size_of::<PreparedClipEffects>())
@@ -3420,7 +3464,7 @@ pub(crate) mod tests {
         FramePosition::new(frame, sequence.time_base())
     }
 
-    fn prepare_stable(sequence: &Sequence) -> PreparedVisualProgram {
+    pub(crate) fn prepare_stable(sequence: &Sequence) -> PreparedVisualProgram {
         for _ in 0..32 {
             match PreparedVisualProgram::prepare(sequence) {
                 Ok(program) => return program,

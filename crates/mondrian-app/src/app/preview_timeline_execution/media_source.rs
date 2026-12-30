@@ -12,13 +12,30 @@ use crate::app::preview_media_source::{
 };
 use crate::app::proxy_generation::resolve_asset_proxy_color_contract;
 use mondrian_assets::AssetRecord;
+use mondrian_effects::tracking::AnalysisSource;
 use mondrian_media::{PreviewRepresentationQuality, ProxyConfig};
+use mondrian_renderer::clip_motion::{AnalysisEvidence, ClipAnalysisInput};
 use mondrian_timeline::sequence::MediaInputColorContext;
+use std::sync::Arc;
+
+/// Authored motion is a placement constraint even on a frame with no
+/// rendered motion pass. Older stabilization and raw graphs bind revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum AnalysisBinding {
+    Revision(AnalysisSource),
+    Measured(Arc<AnalysisEvidence>),
+}
+
+impl From<AnalysisSource> for AnalysisBinding {
+    fn from(source: AnalysisSource) -> Self {
+        Self::Revision(source)
+    }
+}
 
 /// Complete media-layer request emitted while materializing a prepared node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PreviewTimelineMediaRequest {
-    pub(crate) analysis_sources: Vec<mondrian_effects::tracking::AnalysisSource>,
+    pub(crate) analysis_sources: Vec<AnalysisBinding>,
     /// Frozen requirement of the original reachable Clip graph.
     pub(crate) image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
     pub(crate) asset_id: AssetId,
@@ -48,6 +65,38 @@ pub(in crate::app) enum TimelineMediaAccess {
 }
 
 impl PreviewTimelineMediaRequest {
+    pub(in crate::app) fn from_temporal(
+        source: &mondrian_renderer::TimelineTemporalSource,
+        target_resolution: Resolution,
+        color_context: &mondrian_timeline::sequence::ProgramColorContext,
+        image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
+    ) -> Option<Self> {
+        let mondrian_renderer::TimelineTemporalSource::Media {
+            analysis,
+            asset_id,
+            source_sample,
+            color_space_override,
+            alpha_interpretation,
+            picture_overrides,
+            auto_tone_map,
+        } = source
+        else {
+            return None;
+        };
+        Some(Self {
+            analysis_sources: analysis.iter().cloned().map(AnalysisBinding::Measured).collect(),
+            image_scale_requirement,
+            asset_id: *asset_id,
+            color_space_override: *color_space_override,
+            alpha_interpretation: *alpha_interpretation,
+            picture_overrides: *picture_overrides,
+            source_sample: *source_sample,
+            target_resolution,
+            input_color: color_context.media_input(*auto_tone_map),
+            cpu_working_required: true,
+        })
+    }
+
     pub(in crate::app) fn from_plan(
         media: &TimelineMediaPlan,
         target_resolution: Resolution,
@@ -55,7 +104,12 @@ impl PreviewTimelineMediaRequest {
         cpu_working_required: bool,
     ) -> Self {
         Self {
-            analysis_sources: media.effect_graph.analysis_sources().collect(),
+            analysis_sources: media
+                .effect_graph
+                .analysis_sources()
+                .map(AnalysisBinding::Revision)
+                .chain(media.analysis.iter().cloned().map(AnalysisBinding::Measured))
+                .collect(),
             asset_id: media.asset_id,
             color_space_override: media.color_space_override,
             alpha_interpretation: media.alpha_interpretation,
@@ -98,7 +152,10 @@ impl PreviewTimelineMediaRequest {
                 .media_probe()
                 .and_then(|probe| probe.primary_video())
                 .map(|video| video.index);
-            if self.analysis_sources.iter().any(|source| {
+            if self.analysis_sources.iter().any(|binding| {
+                let AnalysisBinding::Revision(source) = binding else {
+                    return false;
+                };
                 source.asset != self.asset_id
                     || fingerprint != Some(source.media)
                     || stream != Some(source.video_stream)
@@ -129,7 +186,7 @@ impl PreviewTimelineMediaRequest {
         } else {
             None
         };
-        Ok(resolve_preview_media_source(PreviewMediaSourceRequest {
+        let resolved = resolve_preview_media_source(PreviewMediaSourceRequest {
             asset,
             color_space_override: self.color_space_override,
             alpha_interpretation: self.alpha_interpretation,
@@ -147,6 +204,34 @@ impl PreviewTimelineMediaRequest {
             } else {
                 quality
             },
-        }))
+        });
+        if let PreviewMediaSourceOutcome::Ready(ready) = &resolved {
+            for binding in &self.analysis_sources {
+                let AnalysisBinding::Measured(evidence) = binding else {
+                    continue;
+                };
+                let key = &ready.key;
+                let stale = || {
+                    PreviewUnavailability::blocked(
+                    PreviewOutputStage::MediaResolution,
+                    "Clip motion analysis no longer matches the original media or its interpretation; analyze again",
+                )
+                };
+                let source = key.original_picture.as_ref().ok_or_else(stale)?;
+                let original = ClipAnalysisInput::resolved(
+                    AnalysisSource {
+                        asset: key.asset_id,
+                        media: source.fingerprint,
+                        video_stream: source.video_stream_index,
+                    },
+                    key.decode.source_color(),
+                    key.alpha_interpretation,
+                    &self.input_color,
+                    key.picture_geometry,
+                );
+                evidence.validate(&original).map_err(|_| stale())?;
+            }
+        }
+        Ok(resolved)
     }
 }

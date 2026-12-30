@@ -28,7 +28,9 @@ use super::preview_frame_store::PreviewFrameStoreAdapter;
 use super::preview_media_frame::MediaPreviewFrame;
 use super::preview_processor_feedback::PreviewProcessorFeedbackScope;
 use super::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryProjectionContext;
-use super::preview_timeline_execution::{PreviewTimelineMediaFrame, PreviewTimelineTitleFrame};
+use super::preview_timeline_execution::{
+    PreviewTimelineMediaFrame, PreviewTimelineMediaRequest, PreviewTimelineTitleFrame,
+};
 use super::preview_title_task::PreviewTitleRasterRequest;
 use super::preview_unavailability::{PreviewOutputStage, PreviewUnavailability};
 use super::preview_viewer_plan::{ResolvedPreviewElement, ResolvedPreviewTransitionInput};
@@ -38,6 +40,30 @@ pub(crate) use child::PreviewProcessorSourceDefinitions;
 
 const SOURCE_WAIT_POLL: Duration = Duration::from_millis(1);
 const MAX_SOURCE_REQUEST_FRAMES: usize = 256;
+
+// Only a recipe is being frozen here; the source time will be rebound by
+// the invocation. All other evidence belongs to the original placement.
+fn processor_media_source(
+    program: &mondrian_renderer::PreparedVisualProgram,
+    clip_id: mondrian_core::ClipId,
+    content: &mondrian_core::timeline_data::ClipContent,
+) -> Option<TimelineTemporalSource> {
+    let mondrian_core::timeline_data::ClipContent::Media { asset_id, interpretation } = content
+    else {
+        return None;
+    };
+    Some(TimelineTemporalSource::Media {
+        analysis: program.clip_analysis_evidence(clip_id),
+        asset_id: *asset_id,
+        source_sample: mondrian_core::SourceSampleTarget::covering(
+            mondrian_core::TimelineTime::ZERO,
+        ),
+        color_space_override: interpretation.color_space_override,
+        alpha_interpretation: interpretation.alpha,
+        picture_overrides: interpretation.picture_overrides(),
+        auto_tone_map: program.schedule().auto_tone_map_media(),
+    })
+}
 
 #[derive(Debug, Clone)]
 struct MediaBinding {
@@ -226,9 +252,7 @@ impl PreviewProcessorSourceWork {
                 node.program(),
                 &node.evaluation().plan().elements,
             )? {
-                let mondrian_core::timeline_data::ClipContent::Media { asset_id, interpretation } =
-                    content
-                else {
+                let Some(source) = processor_media_source(node.program(), clip_id, content) else {
                     continue;
                 };
                 // A later exact Clip graph selects its own scale restriction.
@@ -241,21 +265,13 @@ impl PreviewProcessorSourceWork {
                     if !captured.insert((node.id(), clip_id, scale)) {
                         continue;
                     }
-                    let request = super::preview_timeline_execution::preview_temporal_media_request(
-                        *asset_id,
-                        // This is a rebindable physical recipe, not evidence
-                        // of a decoded frame or a mapped endpoint clock.
-                        mondrian_core::SourceSampleTarget::covering(
-                            mondrian_core::TimelineTime::ZERO,
-                        ),
-                        interpretation.color_space_override,
-                        interpretation.alpha,
-                        interpretation.picture_overrides(),
-                        node.program().schedule().auto_tone_map_media(),
+                    let request = PreviewTimelineMediaRequest::from_temporal(
+                        &source,
                         node.execution_resolution(),
                         node.color_context(),
                         scale,
-                    );
+                    )
+                    .expect("captured media recipe");
                     Arc::make_mut(&mut self.bindings).push(MediaBinding {
                         origin: MediaBindingOrigin::Declared { node: node.id(), clip_id, scale },
                         key: freeze(request),
@@ -279,10 +295,7 @@ impl PreviewProcessorSourceWork {
                 .collect();
             for domain in &definitions.domains {
                 for (clip_id, content) in child::runtime_source_clips(domain.program.schedule()) {
-                    let mondrian_core::timeline_data::ClipContent::Media {
-                        asset_id,
-                        interpretation,
-                    } = content
+                    let Some(source) = processor_media_source(&domain.program, clip_id, content)
                     else {
                         continue;
                     };
@@ -290,20 +303,13 @@ impl PreviewProcessorSourceWork {
                         mondrian_effects::EffectImageScaleRequirement::Any,
                         mondrian_effects::EffectImageScaleRequirement::Unit,
                     ] {
-                        let request =
-                            super::preview_timeline_execution::preview_temporal_media_request(
-                                *asset_id,
-                                mondrian_core::SourceSampleTarget::covering(
-                                    mondrian_core::TimelineTime::ZERO,
-                                ),
-                                interpretation.color_space_override,
-                                interpretation.alpha,
-                                interpretation.picture_overrides(),
-                                domain.program.schedule().auto_tone_map_media(),
-                                domain.resolution,
-                                &domain.color,
-                                scale,
-                            );
+                        let request = PreviewTimelineMediaRequest::from_temporal(
+                            &source,
+                            domain.resolution,
+                            &domain.color,
+                            scale,
+                        )
+                        .expect("captured media recipe");
                         if !captured.insert((
                             domain.program.sequence_id(),
                             clip_id,
@@ -520,15 +526,7 @@ impl PreviewProcessorSourceWork {
         if root.instance_path() == context.instance_path() {
             return self.source_key_in_node(Some(root), plan, source, scale);
         }
-        let TimelineTemporalSource::Media {
-            asset_id,
-            source_sample,
-            color_space_override,
-            picture_overrides,
-            alpha_interpretation,
-            auto_tone_map,
-        } = source
-        else {
+        let TimelineTemporalSource::Media { asset_id, source_sample, .. } = source else {
             return Err("child input has no captured media recipe".into());
         };
         let original = plan.current_source().map_err(|error| error.to_string())?;
@@ -544,17 +542,15 @@ impl PreviewProcessorSourceWork {
         if configuration != original {
             return Err("child source changed its original interpretation".into());
         }
-        let request = super::preview_timeline_execution::preview_temporal_media_request(
-            *asset_id,
-            mondrian_core::SourceSampleTarget::covering(mondrian_core::TimelineTime::ZERO),
-            *color_space_override,
-            *alpha_interpretation,
-            *picture_overrides,
-            *auto_tone_map,
+        let mut request = PreviewTimelineMediaRequest::from_temporal(
+            source,
             context.execution_resolution(),
             context.color_context(),
             scale,
-        );
+        )
+        .expect("matched media recipe");
+        request.source_sample =
+            mondrian_core::SourceSampleTarget::covering(mondrian_core::TimelineTime::ZERO);
         let mut selected = None;
         for binding in self.bindings.iter() {
             let MediaBindingOrigin::Captured { program, clip_id, request: captured } =

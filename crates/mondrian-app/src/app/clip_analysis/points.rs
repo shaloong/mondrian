@@ -6,20 +6,12 @@ use crate::app::point_track_transfer::{can_transfer, plan_transfer, TransferRequ
 use crate::app::AppMessage;
 use mondrian_core::{ClipId, EffectId, Result};
 use mondrian_effects::{tracking::trajectories::TrackRequest, EffectType};
-use mondrian_renderer::point_tracking::{PointCapture, PointTrackRecord, PointTrackingInput};
+use mondrian_renderer::point_tracking::{PointCapture, PointTrackRecord};
 
 impl AnalysisInput<'_> {
     pub(super) fn point_capture(&self) -> Result<PointCapture> {
         let request = TrackRequest::from_effect(self.effect).map_err(failure)?;
-        let input = PointTrackingInput {
-            source: self.media.source,
-            color: self.media.color,
-            alpha: self.media.alpha,
-            engine: self.color.engine.clone(),
-            working_space: self.color.working_color_space,
-            tone_map: self.color.input_tone_map,
-        };
-        PointCapture::new(self.clip, self.frame_rate, input, request).map_err(failure)
+        PointCapture::new(self.clip, self.frame_rate, self.media_input(), request).map_err(failure)
     }
 }
 

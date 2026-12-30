@@ -4246,7 +4246,10 @@ impl InspectorPanelModel {
                 .iter()
                 .map(|effect| {
                     let definition = mondrian_effects::effect_definition(&effect.effect_type);
-                    let properties: Vec<InspectorEffectPropertyModel> = {
+                    let properties: Vec<InspectorEffectPropertyModel> = if mondrian_effects::tracking::baked_mesh::BakedMesh::is_baked(effect) {
+                        // Baked destinations retain the effect row but have no measurement controls.
+                        Vec::new()
+                    } else {
                         let collage_grid =
                             (effect.effect_type == EffectType::VideoCollage).then(|| {
                                 ["columns", "rows"].map(|key| {

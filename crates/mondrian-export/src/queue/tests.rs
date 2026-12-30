@@ -16,6 +16,7 @@ mod clean_plate_export;
 mod clip_mask_export;
 mod encoding;
 mod fixed_media_calibration;
+mod motion_admission;
 mod output_pixels;
 mod spatial_effect_export;
 mod title_export;
@@ -4004,6 +4005,7 @@ fn unit_media_export_decodes_original_odd_grid_before_small_canvas() {
     });
     let asset = AssetId::new();
     let media = TimelineMediaPlan {
+        analysis: None,
         placement: mondrian_core::timeline_data::TimelineClipExecutionRef {
             sequence_id: mondrian_core::SequenceId::new(),
             sequence_revision: mondrian_core::SequenceRevision::INITIAL,

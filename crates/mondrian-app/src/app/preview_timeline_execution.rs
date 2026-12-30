@@ -1504,29 +1504,16 @@ fn resolved_processor_sources(
                     })?,
             );
             for demand in batch.source_demands() {
-                if let TimelineTemporalSource::Media {
-                    asset_id,
-                    source_sample,
-                    color_space_override,
-                    alpha_interpretation,
-                    picture_overrides,
-                    auto_tone_map,
-                } = demand.source
-                {
+                if let Some(request) = PreviewTimelineMediaRequest::from_temporal(
+                    &demand.source,
+                    resolution,
+                    color,
+                    batch.graph().image_scale_requirement(),
+                ) {
                     bind(
                         node.id(),
                         Arc::clone(&input_plan),
-                        preview_temporal_media_request(
-                            asset_id,
-                            source_sample,
-                            color_space_override,
-                            alpha_interpretation,
-                            picture_overrides,
-                            auto_tone_map,
-                            resolution,
-                            color,
-                            batch.graph().image_scale_requirement(),
-                        ),
+                        request,
                         batch.graph().requires_processor_input_service(),
                     )?;
                 }
@@ -2465,30 +2452,13 @@ fn preview_temporal_media_image_domain(
         };
     let mut selected = None;
     for (_, source) in input.source_samples() {
-        let TimelineTemporalSource::Media {
-            asset_id,
-            source_sample,
-            color_space_override,
-            alpha_interpretation,
-            picture_overrides,
-            auto_tone_map,
-        } = source
-        else {
-            return Err(invalid(
-                "frozen Media program contains a different source kind",
-            ));
-        };
-        let request = preview_temporal_media_request(
-            *asset_id,
-            *source_sample,
-            *color_space_override,
-            *alpha_interpretation,
-            *picture_overrides,
-            *auto_tone_map,
+        let request = PreviewTimelineMediaRequest::from_temporal(
+            source,
             node.execution_resolution(),
             node.color_context(),
             media.effect_graph.image_scale_requirement(),
-        );
+        )
+        .ok_or_else(|| invalid("frozen Media program contains a different source kind"))?;
         let Some(PreviewTimelineMediaFrame::Ready(frame)) = sources.media.get(&request) else {
             return Err(invalid(
                 "temporal image-domain binding requires its original Ready sources",
@@ -3091,25 +3061,14 @@ where
             )
             .map(PreviewTemporalSourceResolution::Ready)
         }
-        TimelineTemporalSource::Media {
-            asset_id,
-            source_sample,
-            color_space_override,
-            alpha_interpretation,
-            picture_overrides,
-            auto_tone_map,
-        } => {
-            let request = preview_temporal_media_request(
-                *asset_id,
-                *source_sample,
-                *color_space_override,
-                *alpha_interpretation,
-                *picture_overrides,
-                *auto_tone_map,
+        source @ TimelineTemporalSource::Media { asset_id, .. } => {
+            let request = PreviewTimelineMediaRequest::from_temporal(
+                source,
                 target_resolution,
                 color_context,
                 image_scale_requirement,
-            );
+            )
+            .expect("matched temporal media source");
             let frame = match (execution.media_frame)(request) {
                 PreviewTimelineMediaFrame::Ready(frame) => frame,
                 PreviewTimelineMediaFrame::Pending { .. } => {
@@ -4055,29 +4014,16 @@ fn collect_prepared_visual_source_demands(
         // original source wave now, including signed history and lookahead.
         for input in node.evaluation().temporal_media_inputs() {
             for (time, source) in input.source_samples() {
-                let TimelineTemporalSource::Media {
-                    asset_id,
-                    source_sample,
-                    color_space_override,
-                    alpha_interpretation,
-                    picture_overrides,
-                    auto_tone_map,
-                } = source
-                else {
+                let Some(request) = PreviewTimelineMediaRequest::from_temporal(
+                    source,
+                    target_resolution,
+                    color_context,
+                    input.media().effect_graph.image_scale_requirement(),
+                ) else {
                     continue;
                 };
                 demands.push(PreparedPreviewSourceDemand::Media {
-                    request: preview_temporal_media_request(
-                        *asset_id,
-                        *source_sample,
-                        *color_space_override,
-                        *alpha_interpretation,
-                        *picture_overrides,
-                        *auto_tone_map,
-                        target_resolution,
-                        color_context,
-                        input.media().effect_graph.image_scale_requirement(),
-                    ),
+                    request,
                     root_composite_input: false,
                     role: PreviewMediaSourceRole::Temporal {
                         clip_id: input.media().placement.clip_id,
@@ -4241,23 +4187,18 @@ fn fixed_grain_preview_request(
                 "fixed grain picture lost its owning media placement",
             )
         })?;
-    Ok(Some(preview_temporal_media_request(
-        media.asset_id,
-        picture.target,
-        media.color_space_override,
-        media.alpha_interpretation,
-        mondrian_core::PictureInterpretationOverrides {
-            pixel_aspect_ratio: media.pixel_aspect_ratio_override,
-            field_order: media.field_order_override,
-        },
-        media.auto_tone_map,
+    let mut request = PreviewTimelineMediaRequest::from_plan(
+        media,
         Resolution {
             width: picture.extent.width(),
             height: picture.extent.height(),
         },
-        node.color_context(),
-        mondrian_effects::EffectImageScaleRequirement::Unit,
-    )))
+        node.color_context().media_input(media.auto_tone_map),
+        true,
+    );
+    request.source_sample = picture.target;
+    request.image_scale_requirement = mondrian_effects::EffectImageScaleRequirement::Unit;
+    Ok(Some(request))
 }
 
 fn ready_fixed_grain_picture<'a>(
@@ -5525,31 +5466,6 @@ fn prepared_preview_heterogeneous_route(
         .heterogeneous()
         .cloned()
         .map(Box::new))
-}
-
-pub(super) fn preview_temporal_media_request(
-    asset_id: AssetId,
-    source_sample: mondrian_core::SourceSampleTarget,
-    color_space_override: Option<ColorSpace>,
-    alpha_interpretation: AlphaInterpretation,
-    picture_overrides: mondrian_core::PictureInterpretationOverrides,
-    auto_tone_map: bool,
-    target_resolution: Resolution,
-    color_context: &ProgramColorContext,
-    image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
-) -> PreviewTimelineMediaRequest {
-    PreviewTimelineMediaRequest {
-        analysis_sources: Vec::new(),
-        image_scale_requirement,
-        asset_id,
-        color_space_override,
-        alpha_interpretation,
-        picture_overrides,
-        source_sample,
-        target_resolution,
-        input_color: color_context.media_input(auto_tone_map),
-        cpu_working_required: true,
-    }
 }
 
 fn nested_preview_frame_identity(

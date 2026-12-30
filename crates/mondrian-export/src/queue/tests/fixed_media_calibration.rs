@@ -235,6 +235,7 @@ fn verify_grain_export(
         .unwrap();
     let asset_id = AssetId::new();
     let mut media = TimelineMediaPlan {
+        analysis: None,
         placement: TimelineClipExecutionRef {
             sequence_id: sequence.id,
             sequence_revision: mondrian_core::SequenceRevision::INITIAL,

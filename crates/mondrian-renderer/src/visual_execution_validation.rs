@@ -292,6 +292,7 @@ fn trace_temporal_batch<T>(
                     picture_overrides,
                     alpha_interpretation,
                     auto_tone_map,
+                    ..
                 } => PreparedVisualExecutionTemporalSourceKindTrace::Media {
                     asset_id: *asset_id,
                     source_sample: *source_sample,

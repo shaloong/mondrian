@@ -143,6 +143,7 @@ impl EffectFloatProcessorInstance for Factory {
             endpoint,
         };
         let media = |placement, graph| crate::TimelineMediaPlan {
+            analysis: None,
             placement,
             asset_id: AssetId::new(),
             color_space_override: None,

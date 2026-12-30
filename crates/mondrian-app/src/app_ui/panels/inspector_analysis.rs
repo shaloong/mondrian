@@ -2,7 +2,7 @@
 //! never a live link or a default target inferred from the current selection.
 use super::*;
 use crate::app::clip_analysis::ClipAnalysisStatus;
-use crate::app::product_action::{VisualEffectBakePointTrackPayload, VisualEffectProductAction};
+use crate::app::product_action::{VisualEffectBakeTrackPayload, VisualEffectProductAction};
 
 #[cfg(test)]
 mod tests;
@@ -12,6 +12,10 @@ enum Analysis {
     Stabilization,
     Points {
         destinations: Option<Vec<Destination>>,
+    },
+    Motion {
+        planar_targets: Option<Vec<Destination>>,
+        baked: bool,
     },
 }
 
@@ -65,6 +69,27 @@ impl InspectorAnalysis {
                     status: state.point_tracking_status(clip.id, effect.id, saved),
                     can_start,
                     analysis: Analysis::Points { destinations },
+                })
+            }
+            EffectType::PlanarTracker
+            | EffectType::RollingShutterRepair
+            | EffectType::AutoReframe => {
+                let status = state.motion_analysis_status(clip.id, effect)?;
+                let baked = mondrian_effects::tracking::baked_mesh::BakedMesh::is_baked(effect);
+                let planar_targets = (!baked
+                    && effect.effect_type == EffectType::PlanarTracker
+                    && state.can_start_clip_analysis()
+                    && mondrian_renderer::clip_motion::ClipAnalysisRecord::has_record(effect))
+                .then(|| {
+                    destinations(sequence, clip, |id| {
+                        state.can_bake_planar_track(clip.id, effect.id, id)
+                    })
+                });
+                Some(Self {
+                    target,
+                    status,
+                    can_start: state.can_analyze_motion(clip.id, effect.id),
+                    analysis: Analysis::Motion { planar_targets, baked },
                 })
             }
             _ => None,
@@ -121,6 +146,12 @@ impl InspectorAnalysis {
                 "stabilization-cancel",
                 Effect::CancelPointTracking(self.target),
             ),
+            (Analysis::Motion { .. }, false) => {
+                ("stabilization-analyze", Effect::AnalyzeMotion(self.target))
+            }
+            (Analysis::Motion { .. }, true) => {
+                ("stabilization-cancel", Effect::CancelMotion(self.target))
+            }
         };
         // The user must still be able to stop a worker after the track locks.
         let enabled = if active {
@@ -135,26 +166,31 @@ impl InspectorAnalysis {
     }
 
     fn destination_menu(&self, localizer: &Localizer) -> Option<Dropdown> {
-        let Analysis::Points { destinations: Some(destinations) } = &self.analysis else {
-            return None;
+        let (destinations, planar) = match &self.analysis {
+            Analysis::Points { destinations: Some(targets) } => (targets, false),
+            Analysis::Motion { planar_targets: Some(targets), baked: false } => (targets, true),
+            _ => return None,
         };
         let items = destinations
             .iter()
             .map(|destination| {
-                let payload = VisualEffectBakePointTrackPayload {
+                let payload = VisualEffectBakeTrackPayload {
                     clip_id: self.target.clip_id,
                     effect_id: self.target.effect_id,
                     target_clip_id: destination.id,
                 };
-                let action =
-                    ProductAction::VisualEffect(VisualEffectProductAction::BakePointTrack(payload));
+                let action = ProductAction::VisualEffect(if planar {
+                    VisualEffectProductAction::BakePlanarTrack(payload)
+                } else {
+                    VisualEffectProductAction::BakePointTrack(payload)
+                });
                 MenuItem::new(destination.label.clone(), action.into_external_action())
             })
             .collect();
-        let label = if destinations.is_empty() {
-            "point-tracking-empty"
-        } else {
-            "point-tracking-target"
+        let label = match (destinations.is_empty(), planar) {
+            (true, _) => "point-tracking-empty",
+            (false, true) => "planar-track-target",
+            (false, false) => "point-tracking-target",
         };
         Some(Dropdown::new(localizer.text(label), items).enabled(!destinations.is_empty()))
     }
@@ -167,6 +203,15 @@ impl InspectorAnalysis {
         can_edit: bool,
     ) {
         if selected.is_none_or(|s| s.clip_id != self.target.clip_id || !s.is_video_track) {
+            return;
+        }
+        if matches!(self.analysis, Analysis::Motion { baked: true, .. }) {
+            section.push_row(
+                PropertyRow::full_width(Box::new(
+                    Label::new(localizer.text("planar-track-baked-mesh")).muted().wrapped(),
+                ))
+                .with_content_height(),
+            );
             return;
         }
         let text = self.status_text(localizer);
@@ -191,10 +236,11 @@ impl InspectorAnalysis {
         // Baking edits only the chosen target. A locked source can still
         // supply measured trajectories, subject to the app's admission check.
         if let Some(menu) = self.destination_menu(localizer) {
-            let help = localizer.text(if menu.is_enabled() {
-                "point-tracking-help"
-            } else {
-                "point-tracking-no-target"
+            let help = localizer.text(match (&self.analysis, menu.is_enabled()) {
+                (Analysis::Motion { .. }, true) => "planar-track-help",
+                (Analysis::Motion { .. }, false) => "planar-track-no-target",
+                (_, true) => "point-tracking-help",
+                (_, false) => "point-tracking-no-target",
             });
             section.push_row(
                 PropertyRow::new(localizer.text("point-tracking-bake"), Box::new(menu))

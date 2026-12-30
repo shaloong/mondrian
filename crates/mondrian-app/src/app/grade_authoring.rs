@@ -137,7 +137,7 @@ impl AppState {
     }
 
     fn add_grade_effect(&mut self, payload: GradeAddEffectPayload) -> Result<()> {
-        if super::clip_analysis::requires_media(&payload.effect_type) {
+        if payload.effect_type.requires_clip_media() {
             return Err(grade_error(
                 "Motion analysis belongs to an individual video Clip",
             ));

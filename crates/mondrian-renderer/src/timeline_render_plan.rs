@@ -236,6 +236,8 @@ impl TimelineRenderPlan {
 
 #[derive(Debug, Clone)]
 pub struct TimelineMediaPlan {
+    /// Prepared even when motion replay emits identity on this frame.
+    pub analysis: Option<Arc<crate::clip_motion::AnalysisEvidence>>,
     /// Exact prepared placement and endpoint identity.
     pub placement: TimelineClipExecutionRef,
     pub asset_id: AssetId,
@@ -1031,6 +1033,10 @@ fn evaluate_prepared_transition_input_elements_with_effects(
 }
 
 trait ClipEffectResolver {
+    fn analysis(
+        &self,
+        clip_id: mondrian_core::ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>>;
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>>;
 
     fn requires_source_image(
@@ -1151,6 +1157,13 @@ struct AuxiliaryPreviewClipEffectResolver<'a> {
 }
 
 impl ClipEffectResolver for AuxiliaryPreviewClipEffectResolver<'_> {
+    fn analysis(
+        &self,
+        clip_id: mondrian_core::ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+        self.program.clip_analysis_evidence(clip_id)
+    }
+
     fn scene_lighting(
         &mut self,
         graph: &Arc<CompiledEffectGraph>,
@@ -1187,6 +1200,13 @@ struct DirectClipEffectResolver {
 
 #[cfg(test)]
 impl ClipEffectResolver for DirectClipEffectResolver {
+    fn analysis(
+        &self,
+        _: mondrian_core::ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+        None
+    }
+
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
         mondrian_effects::compile_clip_effect_graph(
             &clip.effects,
@@ -1215,6 +1235,13 @@ struct PreparedClipEffectResolver<'a> {
 }
 
 impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
+    fn analysis(
+        &self,
+        clip_id: mondrian_core::ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+        self.program.clip_analysis_evidence(clip_id)
+    }
+
     fn requires_source_image(
         &self,
         placement: TimelineClipExecutionRef,
@@ -1293,18 +1320,28 @@ pub(crate) fn compile_clip_effect_input_sample(
         schedule,
         VisualEvaluationFrame { time, seed: input.frame_seed(), title_assets },
         &mut TimelineEvaluationDiagnostics::default(),
-        &mut BoundClipEffectInput(input.graph()),
+        &mut BoundClipEffectInput { program, graph: input.graph() },
     )?
     .ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
         reason: "historical Clip input is unavailable in the prepared schedule".into(),
     })
 }
 
-struct BoundClipEffectInput<'a>(&'a Arc<CompiledEffectGraph>);
+struct BoundClipEffectInput<'a> {
+    program: &'a PreparedVisualProgram,
+    graph: &'a Arc<CompiledEffectGraph>,
+}
 
 impl ClipEffectResolver for BoundClipEffectInput<'_> {
+    fn analysis(
+        &self,
+        clip_id: mondrian_core::ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+        self.program.clip_analysis_evidence(clip_id)
+    }
+
     fn evaluate(&mut self, _: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
-        Ok(Arc::clone(self.0))
+        Ok(Arc::clone(self.graph))
     }
 
     fn evaluate_timeline_grade(
@@ -1320,6 +1357,13 @@ impl ClipEffectResolver for BoundClipEffectInput<'_> {
 }
 
 impl ClipEffectResolver for SessionPreparedClipEffectResolver<'_> {
+    fn analysis(
+        &self,
+        clip_id: mondrian_core::ClipId,
+    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+        self.program.clip_analysis_evidence(clip_id)
+    }
+
     fn requires_source_image(
         &self,
         placement: TimelineClipExecutionRef,
@@ -1761,7 +1805,9 @@ fn lower_flat_clip(
     // such a Clip to transparent SolidColor would erase the only media
     // placement able to supply that source.
     // Adjustment keeps its distinct lower-stack blend semantics.
-    if !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
+    let analysis = effects.analysis(ac.clip_id);
+    if analysis.is_none()
+        && !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
         && !effects.requires_source_image(placement, &effect_graph)?
         && !effect_graph.uses_source_grid_observation()
         && effect_graph.execution_envelope().aggregate().temporal_input
@@ -1892,6 +1938,7 @@ fn lower_flat_clip(
         ClipContent::Media { asset_id, interpretation } => {
             let source_sample = interpretation.resolve_source_sample(ac.source_sample)?;
             TimelineRenderPlanElement::Media(TimelineMediaPlan {
+                analysis,
                 placement,
                 asset_id,
                 color_space_override: interpretation.color_space_override,

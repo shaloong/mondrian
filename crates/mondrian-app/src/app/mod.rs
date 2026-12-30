@@ -284,6 +284,7 @@ pub(crate) mod clip_analysis;
 mod clip_stabilization;
 pub(crate) mod paint_authoring;
 pub(crate) mod parameter_gesture;
+mod planar_transfer;
 mod point_track_transfer;
 mod project_persistence;
 mod project_recovery;

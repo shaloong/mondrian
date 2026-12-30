@@ -190,6 +190,25 @@ pub(super) fn prepare_export_media_decode<'a>(
         input_color_counts,
         route,
     )?;
+    if let Some(evidence) = &media.analysis {
+        let input = mondrian_renderer::clip_motion::ClipAnalysisInput::resolved(
+            mondrian_effects::tracking::AnalysisSource {
+                asset: key.asset_id,
+                media: key.source_fingerprint,
+                video_stream: key.video_stream_index,
+            },
+            key.source_contract,
+            key.alpha_interpretation,
+            &color_context.media_input(media.auto_tone_map),
+            key.picture_geometry,
+        );
+        evidence.validate(&input).map_err(|error| {
+            format!(
+                "asset={} motion analysis: {error}; analyze again",
+                media.asset_id
+            )
+        })?;
+    }
     if media.effect_graph.analysis_sources().any(|source| {
         source.asset != key.asset_id
             || source.media != key.source_fingerprint

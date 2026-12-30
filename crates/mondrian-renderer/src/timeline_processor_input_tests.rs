@@ -624,6 +624,7 @@ fn processor_input_uses_original_clip_handles_interpretation_and_temporal_pixels
             alpha_interpretation,
             picture_overrides,
             auto_tone_map,
+            ..
         } = demand.source
         else {
             panic!("media source");

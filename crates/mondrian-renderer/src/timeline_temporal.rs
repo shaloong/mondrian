@@ -64,6 +64,8 @@ pub struct TimelineTemporalSourceDemand {
 pub enum TimelineTemporalSource {
     /// File-backed media at one exact interpreted decode target.
     Media {
+        /// Frozen analysis constraints of the owning media clip.
+        analysis: Option<Arc<crate::clip_motion::AnalysisEvidence>>,
         /// Stable project asset identity.
         asset_id: AssetId,
         /// Exact source time after the Clip retime and optional interpretation
@@ -1746,6 +1748,7 @@ impl PreparedVisualProgram {
                     .resolve_source_sample(sample)
                     .map_err(|e| sampling_error(placement.clip_id, e))?;
                 TimelineTemporalSource::Media {
+                    analysis: self.clip_analysis_evidence(placement.clip_id),
                     asset_id: *asset_id,
                     source_sample,
                     color_space_override: interpretation.color_space_override,

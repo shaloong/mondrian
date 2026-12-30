@@ -1671,6 +1671,17 @@ impl AppState {
             VisualEffectProductAction::BakePointTrack(payload) => {
                 self.bake_point_track(payload.clip_id, payload.effect_id, payload.target_clip_id)
             }
+            VisualEffectProductAction::AnalyzeMotion(payload) => {
+                self.start_motion_analysis(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelMotion(payload) => {
+                self.cancel_motion_analysis(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakePlanarTrack(payload) => require_action_executed(
+                self.bake_planar_track(payload.clip_id, payload.effect_id, payload.target_clip_id)?,
+                "visual_effect_bake_planar_track",
+                "No surface animation was written",
+            ),
             VisualEffectProductAction::PressButton(_) => Err(MondrianError::WorkflowStepFailed {
                 step_id: "visual_effect_press_button".to_owned(),
                 reason: "the effect button requires a presented native instance".to_owned(),

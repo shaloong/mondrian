@@ -25,6 +25,7 @@ pub use cpu_visual_execution::TimelineCpuVisualExecutionLease;
 mod auto_correct_gpu;
 mod card_dance_gpu;
 mod caustics_gpu;
+pub mod clip_motion;
 mod cpu_yuv;
 mod creative_lut_gpu;
 pub mod cross_application_qualification;

@@ -364,6 +364,7 @@ fn resolve_export_temporal_source(
             )
         }
         TimelineTemporalSource::Media {
+            analysis,
             asset_id,
             source_sample,
             color_space_override,
@@ -372,6 +373,7 @@ fn resolve_export_temporal_source(
             auto_tone_map,
         } => {
             let plan = TimelineMediaPlan {
+                analysis: analysis.clone(),
                 placement: demand.placement,
                 asset_id: *asset_id,
                 color_space_override: *color_space_override,
@@ -607,6 +609,7 @@ fn export_temporal_source_identity(
                 picture_overrides,
                 alpha_interpretation,
                 auto_tone_map,
+                ..
             } => {
                 hasher.update([0]);
                 hasher.update(asset_id.0.as_bytes());

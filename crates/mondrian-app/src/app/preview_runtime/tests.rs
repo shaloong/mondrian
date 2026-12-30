@@ -13340,7 +13340,7 @@ fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream()
         media: asset.source_fingerprint().unwrap(),
         video_stream: asset.media_probe().unwrap().primary_video().unwrap().index,
     };
-    request.analysis_sources.push(original);
+    request.analysis_sources.push(original.into());
     request.image_scale_requirement = mondrian_effects::EffectImageScaleRequirement::Unit;
     let quality = mondrian_media::PreviewRepresentationQuality::Reduced {
         divisor: std::num::NonZeroU32::new(4).unwrap(),
@@ -13389,7 +13389,7 @@ fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream()
             ..original
         },
     ] {
-        request.analysis_sources.push(other);
+        request.analysis_sources.push(other.into());
         let rejected = ordered(&request).unwrap_err();
         assert_eq!(rejected.stage(), PreviewOutputStage::MediaResolution);
         assert_eq!(
@@ -13435,19 +13435,11 @@ fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
         .settings
         .root_program_color_context(state.project_color_environment())
         .unwrap();
-    let request = crate::app::preview_timeline_execution::preview_temporal_media_request(
-        media.asset_id,
-        media.source_sample,
-        media.color_space_override,
-        media.alpha_interpretation,
-        mondrian_core::PictureInterpretationOverrides {
-            pixel_aspect_ratio: media.pixel_aspect_ratio_override,
-            field_order: media.field_order_override,
-        },
-        media.auto_tone_map,
+    let request = crate::app::preview_timeline_execution::PreviewTimelineMediaRequest::from_plan(
+        media,
         sequence.settings.resolution,
-        &color,
-        mondrian_effects::EffectImageScaleRequirement::Any,
+        color.media_input(media.auto_tone_map),
+        true,
     );
     let color_count = |d: &PreviewDiagnostics| {
         d.input_color_resolution_override

@@ -302,6 +302,7 @@ impl CompositeInput {
             frame_seed: 17,
         };
         let media = |opacity, endpoint| crate::TimelineMediaPlan {
+            analysis: None,
             placement: placement(endpoint),
             asset_id: mondrian_core::AssetId::new(),
             color_space_override: None,

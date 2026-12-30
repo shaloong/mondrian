@@ -212,6 +212,12 @@ pub const VISUAL_EFFECT_ANALYZE_POINT_TRACKING: &str = "analyze_point_tracking";
 pub const VISUAL_EFFECT_CANCEL_POINT_TRACKING: &str = "cancel_point_tracking";
 /// Publish the measured motion to another layer in the same Sequence.
 pub const VISUAL_EFFECT_BAKE_POINT_TRACK: &str = "bake_point_track";
+/// Measure the motion requested by the effect using the original clip.
+pub const VISUAL_EFFECT_ANALYZE_MOTION: &str = "analyze_motion";
+/// Cancel a planar, rolling shutter or framing analysis.
+pub const VISUAL_EFFECT_CANCEL_MOTION: &str = "cancel_motion";
+/// Transfer one verified surface onto another clip.
+pub const VISUAL_EFFECT_BAKE_PLANAR_TRACK: &str = "bake_planar_track";
 /// Trigger one declared effect button.
 pub const VISUAL_EFFECT_PRESS_BUTTON: &str = "press_button";
 /// External action name for replacing one visual Effect's named image inputs.
@@ -471,7 +477,13 @@ pub enum VisualEffectProductAction {
     /// Cancel a point request before publication.
     CancelPointTracking(VisualEffectTargetPayload),
     /// Transfer a saved track into target transform animation.
-    BakePointTrack(VisualEffectBakePointTrackPayload),
+    BakePointTrack(VisualEffectBakeTrackPayload),
+    /// Start analysis, resolving the algorithm on the live effect.
+    AnalyzeMotion(VisualEffectTargetPayload),
+    /// Stop only the matching analysis.
+    CancelMotion(VisualEffectTargetPayload),
+    /// Bake surface measurements to a target in the same sequence.
+    BakePlanarTrack(VisualEffectBakeTrackPayload),
     /// Run a button on the currently presented instance.
     PressButton(VisualEffectPressButtonPayload),
     /// Replace the named image connections owned by one Clip effect.
@@ -1271,6 +1283,21 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
+                VISUAL_EFFECT_ANALYZE_MOTION => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::AnalyzeMotion(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_CANCEL_MOTION => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::CancelMotion(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_BAKE_PLANAR_TRACK => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::BakePlanarTrack(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
                 VISUAL_EFFECT_PRESS_BUTTON => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::PressButton(decode_payload(
                         namespace, name, payload,
@@ -1947,6 +1974,21 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::BakePointTrack(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_BAKE_POINT_TRACK,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::AnalyzeMotion(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_ANALYZE_MOTION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::CancelMotion(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_CANCEL_MOTION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::BakePlanarTrack(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_BAKE_PLANAR_TRACK,
                 serde_json::json!(payload),
             ),
             Self::VisualEffect(VisualEffectProductAction::PressButton(payload)) => (
@@ -2945,10 +2987,10 @@ pub struct VisualEffectTargetPayload {
 /// Stable source and destination identities for one atomic motion bake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VisualEffectBakePointTrackPayload {
+pub struct VisualEffectBakeTrackPayload {
     /// Original video Clip owning the measurement.
     pub clip_id: ClipId,
-    /// Point tracker instance to verify and replay.
+    /// Tracking effect instance to verify and replay.
     pub effect_id: EffectId,
     /// Existing destination Clip in the same Sequence.
     pub target_clip_id: ClipId,
@@ -4046,7 +4088,7 @@ impl<'a> ProductActionAvailability<'a> {
                 visual_effect_clip(sequence, payload.clip_id).is_some_and(|target| {
                     target.track_unlocked
                         && target.is_video_track
-                        && (!super::clip_analysis::requires_media(&payload.effect_type)
+                        && (!payload.effect_type.requires_clip_media()
                             || target.clip.media_asset_id().is_some())
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|definition| definition.supports_visual_evaluation())
@@ -4097,6 +4139,15 @@ impl<'a> ProductActionAvailability<'a> {
                 payload.effect_id,
                 payload.target_clip_id,
             ),
+            VisualEffectProductAction::AnalyzeMotion(payload) => {
+                self.state.can_analyze_motion(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelMotion(payload) => {
+                self.state.can_cancel_motion(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakePlanarTrack(payload) => self
+                .state
+                .can_bake_planar_track(payload.clip_id, payload.effect_id, payload.target_clip_id),
             VisualEffectProductAction::PressButton(payload) => {
                 visual_effect_target(sequence, payload.target.clip_id, payload.target.effect_id)
                     .is_some_and(|target| {
@@ -4253,7 +4304,7 @@ impl<'a> ProductActionAvailability<'a> {
                 .and_then(|definition| definition.active())
                 .is_some_and(|version| {
                     version.graph.nodes.len() < mondrian_core::MAX_GRADE_GRAPH_NODES
-                        && !super::clip_analysis::requires_media(&payload.effect_type)
+                        && !payload.effect_type.requires_clip_media()
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|effect| effect.supports_visual_evaluation())
                 }),
@@ -5251,11 +5302,16 @@ mod tests {
                 VisualEffectTargetPayload { clip_id, effect_id },
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::BakePointTrack(
-                VisualEffectBakePointTrackPayload {
-                    clip_id,
-                    effect_id,
-                    target_clip_id: ClipId::new(),
-                },
+                VisualEffectBakeTrackPayload { clip_id, effect_id, target_clip_id: ClipId::new() },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::AnalyzeMotion(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::CancelMotion(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::BakePlanarTrack(
+                VisualEffectBakeTrackPayload { clip_id, effect_id, target_clip_id: ClipId::new() },
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::Remove(
                 VisualEffectTargetPayload { clip_id, effect_id },
