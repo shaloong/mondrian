@@ -2556,7 +2556,7 @@ parameter-mondrian-effect-polar-coordinates-interpolation-bilinear = Bilinear
 effect-find-edges = Find Edges
 parameter-group-find-edges = Find Edges
 parameter-mondrian-effect-builtin-find-edges-blend-with-original-label = Blend With Original
-parameter-mondrian-effect-builtin-find-edges-invert-label = Invert
+parameter-mondrian-effect-builtin-find-edges-invert-label = Invert Edge Polarity
 
 ## Emboss 浮雕
 effect-emboss = Emboss

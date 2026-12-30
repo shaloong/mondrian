@@ -1264,6 +1264,35 @@ fn find_edges_authored_state_survives_project_serialization_round_trip() {
 }
 
 #[test]
+fn find_edges_compiled_graph_admits_gpu_and_charges_the_snapshot() {
+    let effect = instantiate_effect_node(EffectType::FindEdges).unwrap();
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+        panic!("expected a single spatial stage")
+    };
+    let crate::EffectGpuSpatialPass::FindEdges { grade } = pass else {
+        panic!("expected the edge detector")
+    };
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (1, 1));
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::Expand { horizontal_pixels: 1, vertical_pixels: 1 }
+    );
+    assert_eq!(
+        graph.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    let scratch = |grade| {
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::FindEdges { grade })
+    };
+    assert_eq!(scratch(*grade), 1);
+    assert_eq!(scratch(crate::FindEdgesGrade::new(1., true).unwrap()), 0);
+    let controls = crate::FindEdgesGrade::new(0.25, true).unwrap().gpu_controls();
+    assert_eq!(controls, [[0.25, 1., 0., 0.], [0.; 4]]);
+}
+
+#[test]
 fn effect_library_exposes_only_builtins_with_executable_graphs() {
     let expected = [
         EffectType::BasicCorrection,

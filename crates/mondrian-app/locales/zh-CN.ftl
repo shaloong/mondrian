@@ -2484,7 +2484,7 @@ parameter-mondrian-effect-polar-coordinates-interpolation-bilinear = 双线性
 effect-find-edges = 查找边缘
 parameter-group-find-edges = 查找边缘
 parameter-mondrian-effect-builtin-find-edges-blend-with-original-label = 与原始图像混合
-parameter-mondrian-effect-builtin-find-edges-invert-label = 反转
+parameter-mondrian-effect-builtin-find-edges-invert-label = 反转边缘明暗
 
 ## Emboss 浮雕
 effect-emboss = 浮雕

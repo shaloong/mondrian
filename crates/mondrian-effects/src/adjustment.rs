@@ -1810,6 +1810,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::Convolution { grade } = op {
         return usize::from(!grade.is_identity());
     }
+    if let EffectRenderOp::FindEdges { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::Magnify { grade } = op {
         return usize::from(!grade.is_identity());
     }
@@ -2041,7 +2044,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::BrightnessContrast { .. } => 0,
         EffectRenderOp::Levels { .. } => 0,
         EffectRenderOp::LinearColorKey { .. } => 0,
-        EffectRenderOp::Convolution { .. } => 1,
+        EffectRenderOp::Convolution { .. } | EffectRenderOp::FindEdges { .. } => 1,
         EffectRenderOp::Offset { .. } => 0,
         EffectRenderOp::Twirl { grade } => !grade.is_identity() as usize,
         EffectRenderOp::Spherize { grade } => !grade.is_identity() as usize,
@@ -2108,7 +2111,6 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::BlackAndWhite { .. }
         | EffectRenderOp::ShiftChannels { .. }
         | EffectRenderOp::ChannelMixer { .. }
-        | EffectRenderOp::FindEdges { .. }
         | EffectRenderOp::ChromaKey { .. }
         | EffectRenderOp::ChromaKeyWorkbook { .. }
         | EffectRenderOp::LumaKeyMatte { .. }

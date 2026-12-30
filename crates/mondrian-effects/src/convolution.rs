@@ -165,19 +165,11 @@ pub(crate) fn apply_convolution_f32_controlled<E>(
 
     // Associate once into an immutable snapshot. Keep the caller's frame
     // straight throughout, including when cancellation interrupts a band.
-    let mut source = Vec::new();
-    if source.try_reserve_exact(pixel_count).is_err() {
-        return Ok(false);
-    }
     let frame = &mut working[..pixel_count];
-    for chunk in frame.chunks(4096) {
-        checkpoint()?;
-        source.extend(chunk.iter().map(|&[r, g, b, a]| {
-            let a = a.clamp(0., 1.);
-            [r * a, g * a, b * a, a]
-        }));
-    }
-    checkpoint()?;
+    let Some(source) = crate::straight_alpha::premultiplied_snapshot_controlled(frame, checkpoint)?
+    else {
+        return Ok(false);
+    };
 
     let blend = grade.blend_with_original();
     let stride = width * (4096 / width).max(1).min(height);

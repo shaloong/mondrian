@@ -1,12 +1,10 @@
 //! Edge detection for scene-linear frames.
 //!
-//! The kernel runs on premultiplied colour so transparent neighbours cannot
-//! leak colour into an edge, and writes straight alpha back out. Gradients are
-//! measured per colour channel and combined as a Euclidean norm of all six
-//! Sobel taps, which keeps the result independent of the project working space.
+//! Sobel operates on associated RGB to suppress hidden colours. Both signed
+//! derivatives contribute in each of the three channels. The resulting edge
+//! tone is a straight colour at the centre pixel's coverage.
 
 use crate::coverage::has_positive_coverage;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
 
 /// Radius of the Sobel neighbourhood, in pixels.
 pub const FIND_EDGES_HALO_PIXELS: u32 = 1;
@@ -57,13 +55,34 @@ impl FindEdgesGrade {
         (FIND_EDGES_HALO_PIXELS, FIND_EDGES_HALO_PIXELS)
     }
 
-    /// One Sobel response, expressed as a straight-alpha edge pixel.
-    fn edge_pixel(self, magnitude: f32) -> [f32; 3] {
-        if self.invert {
-            [magnitude; 3]
-        } else {
-            [1.0 - magnitude; 3]
+    /// Blend and edge polarity for the spatial pass.
+    pub fn gpu_controls(self) -> [[f32; 4]; 2] {
+        [
+            [self.blend_with_original, f32::from(self.invert), 0., 0.],
+            [0.; 4],
+        ]
+    }
+
+    #[inline]
+    fn shade(self, pixel: &mut [f32; 4], magnitude: f32) {
+        let alpha = pixel[3].clamp(0., 1.);
+        if !has_positive_coverage(alpha) {
+            *pixel = [0.; 4];
+            return;
         }
+        let edge = if self.invert {
+            magnitude
+        } else {
+            1. - magnitude
+        };
+        let mix = self.blend_with_original;
+        // RGB is straight on both sides. Dividing the edge by the centre's
+        // coverage here would turn a faint flat white into a bright fringe.
+        let original = *pixel;
+        for c in 0..3 {
+            pixel[c] = edge * (1. - mix) + original[c] * mix;
+        }
+        pixel[3] = alpha;
     }
 }
 
@@ -82,52 +101,59 @@ pub(crate) fn apply_find_edges_f32_controlled<E>(
     let Some(pixel_count) = width.checked_mul(height) else {
         return Ok(false);
     };
-    if width < 3 || height < 3 || working.len() < pixel_count {
+    if pixel_count == 0 || working.len() < pixel_count {
         return Ok(false);
     }
-    premultiply_rgba_controlled(&mut working[..pixel_count], checkpoint)?;
-    let source = working[..pixel_count].to_vec();
-    checkpoint()?;
-    crate::parallel::for_each_row_band(working, width, 0..height, |first_row, band| {
-        for (offset, row) in band.chunks_mut(width).enumerate() {
-            let y = first_row + offset;
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let original = source[y * width + x];
-                if !has_positive_coverage(original[3].clamp(0.0, 1.0)) {
-                    *pixel = [0.0; 4];
+    if grade.is_identity() {
+        return Ok(true);
+    }
+
+    let frame = &mut working[..pixel_count];
+    let Some(source) = crate::straight_alpha::premultiplied_snapshot_controlled(frame, checkpoint)?
+    else {
+        return Ok(false);
+    };
+    let stride = width * (4096 / width).max(1).min(height);
+    crate::parallel::render_strides_controlled(
+        frame,
+        stride,
+        crate::parallel::worker_count(height),
+        |start, band| {
+            for (offset, row) in band.chunks_exact_mut(width).enumerate() {
+                let y = start / width + offset;
+                if width < 3 || y == 0 || y + 1 == height {
+                    for pixel in row {
+                        grade.shade(pixel, 0.);
+                    }
                     continue;
                 }
-                let magnitude = if x == 0 || y == 0 || x + 1 >= width || y + 1 >= height {
-                    0.0
-                } else {
-                    sobel_magnitude(&source, width, x, y)
-                };
-                let edge = grade.edge_pixel(magnitude);
-                let mix = grade.blend_with_original;
-                let mixed = [
-                    edge[0] * (1.0 - mix) + original[0] * mix,
-                    edge[1] * (1.0 - mix) + original[1] * mix,
-                    edge[2] * (1.0 - mix) + original[2] * mix,
-                ];
-                *pixel = [mixed[0], mixed[1], mixed[2], original[3].clamp(0.0, 1.0)];
+                grade.shade(&mut row[0], 0.);
+                grade.shade(&mut row[width - 1], 0.);
+                let [above, centre, below] =
+                    [y - 1, y, y + 1].map(|j| &source[j * width..][..width]);
+                for (i, pixel) in row[1..width - 1].iter_mut().enumerate() {
+                    grade.shade(pixel, sobel_magnitude(above, centre, below, i + 1));
+                }
             }
-        }
-    });
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
     checkpoint()?;
-    unpremultiply_rgba_controlled(&mut working[..pixel_count], checkpoint)?;
     Ok(true)
 }
 
-fn sobel_magnitude(source: &[[f32; 4]], width: usize, x: usize, y: usize) -> f32 {
-    let at = |dx: usize, dy: usize| source[(y + dy - 1) * width + (x + dx - 1)];
-    let tl = at(0, 0);
-    let tc = at(1, 0);
-    let tr = at(2, 0);
-    let ml = at(0, 1);
-    let mr = at(2, 1);
-    let bl = at(0, 2);
-    let bc = at(1, 2);
-    let br = at(2, 2);
+#[inline]
+fn sobel_magnitude(above: &[[f32; 4]], centre: &[[f32; 4]], below: &[[f32; 4]], x: usize) -> f32 {
+    let tl = above[x - 1];
+    let tc = above[x];
+    let tr = above[x + 1];
+    let ml = centre[x - 1];
+    let mr = centre[x + 1];
+    let bl = below[x - 1];
+    let bc = below[x];
+    let br = below[x + 1];
     let mut magnitude = 0.0_f32;
     for channel in 0..3 {
         let gx = (tr[channel] + 2.0 * mr[channel] + br[channel])
@@ -141,9 +167,8 @@ fn sobel_magnitude(source: &[[f32; 4]], width: usize, x: usize, y: usize) -> f32
 
 /// Applies the effect to a whole straight-alpha frame in place.
 ///
-/// The frame owns its own border, so the outermost pixel ring reports no edge
-/// (the Sobel neighbourhood does not exist there). Executors that supply an ROI
-/// halo call the region kernel instead and get real edges on that ring.
+/// Outside the complete 3×3 neighbourhood the response is zero. Thus every
+/// pixel of a one- or two-pixel-wide frame uses the same border rule.
 pub fn find_edges_frame_f32(
     pixels: &mut [[f32; 4]],
     width: usize,
@@ -254,6 +279,87 @@ mod tests {
         pixels[2 * 5 + 2][3] = 0.0;
         run(&mut pixels, 5, 5, FindEdgesGrade::new(0.0, false).unwrap());
         assert_eq!(pixels[2 * 5 + 2], [0.0; 4]);
+    }
+
+    #[test]
+    fn straight_edge_tone_stays_bounded_on_flat_low_coverage() {
+        let grade = FindEdgesGrade::new(0.25, false).unwrap();
+        for alpha in [1e-12, 1. / 65535., 0.25, 1.] {
+            for (width, height) in [(1, 1), (1, 6), (7, 2), (2, 7), (3, 3), (13, 9)] {
+                let mut pixels = vec![[0.25, 0.5, 0.75, alpha]; width * height];
+                run(&mut pixels, width, height, grade);
+                assert!(pixels.iter().all(|&p| p == [0.8125, 0.875, 0.9375, alpha]));
+            }
+        }
+    }
+
+    #[test]
+    fn visible_step_has_the_expected_sobel_response_in_a_one_pixel_halo() {
+        let mut pixels = step_frame();
+        for row in pixels.chunks_exact_mut(5) {
+            row[1] = [200., -30., 90., 0.];
+            row[3][3] = 0.5;
+        }
+        pixels[12][3] = 1e-12;
+        let mut tile: Vec<_> = pixels
+            .chunks_exact(5)
+            .skip(1)
+            .take(3)
+            .flat_map(|row| row[1..4].iter().copied())
+            .collect();
+        let grade = FindEdgesGrade::new(0., true).unwrap();
+        run(&mut pixels, 5, 5, grade);
+        run(&mut tile, 3, 3, grade);
+        // A half-white vertical step contributes 0.5*(1+2+1) in each channel.
+        let expected = 2. * 3_f32.sqrt();
+        assert_eq!(pixels[12], [expected, expected, expected, 1e-12]);
+        assert_eq!(tile[4], pixels[12]);
+        assert_eq!(pixels[11], [0.; 4]);
+    }
+
+    #[test]
+    fn invalid_extents_and_identity_never_mutate_hidden_colour() {
+        let hidden = [[25., -4., 0.5, 0.]; 9];
+        let mut pixels = hidden;
+        let active = FindEdgesGrade::new(0., false).unwrap();
+        for (width, height) in [(0, 1), (1, 0), (4, 3), (usize::MAX, 2)] {
+            assert!(!find_edges_frame_f32(&mut pixels, width, height, active));
+        }
+        run(&mut pixels, 3, 3, FindEdgesGrade::new(1., true).unwrap());
+        assert_eq!(pixels, hidden);
+    }
+
+    #[test]
+    fn cancellation_retains_straight_pixels_during_snapshot_and_before_first_band() {
+        let grade = FindEdgesGrade::new(0., true).unwrap();
+        for stop in [2, 5] {
+            let mut pixels = vec![[2., -0.5, 1., 0.25]; 128 * 128];
+            let mut calls = 0;
+            let status = apply_find_edges_f32_controlled(&mut pixels, 128, 128, grade, &mut || {
+                calls += 1;
+                if calls == stop {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(status, Err("cancelled"));
+            assert!(pixels.iter().all(|&p| p == [2., -0.5, 1., 0.25]));
+        }
+        // The next checkpoint follows at least one completed output band.
+        let mut pixels = vec![[2., -0.5, 1., 0.25]; 128 * 128];
+        let mut calls = 0;
+        let status = apply_find_edges_f32_controlled(&mut pixels, 128, 128, grade, &mut || {
+            calls += 1;
+            if calls == 6 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(status, Err("cancelled"));
+        assert!(pixels.contains(&[0., 0., 0., 0.25]));
+        assert!(pixels.iter().all(|&p| p == [2., -0.5, 1., 0.25] || p == [0., 0., 0., 0.25]));
     }
 
     #[test]

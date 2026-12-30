@@ -6,6 +6,30 @@
 //! before handing the frame back. Filtering straight colour directly would let transparent black
 //! neighbours darken an opaque pixel.
 
+#[inline]
+fn associated([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    let a = a.clamp(0., 1.);
+    [r * a, g * a, b * a, a]
+}
+
+/// Takes a read-only associated copy for kernels that write straight pixels
+/// directly into the caller's frame. A failed reservation leaves it untouched.
+pub(crate) fn premultiplied_snapshot_controlled<E>(
+    pixels: &[[f32; 4]],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<Vec<[f32; 4]>>, E> {
+    let mut source = Vec::new();
+    if source.try_reserve_exact(pixels.len()).is_err() {
+        return Ok(None);
+    }
+    for chunk in pixels.chunks(4096) {
+        checkpoint()?;
+        source.extend(chunk.iter().copied().map(associated));
+    }
+    checkpoint()?;
+    Ok(Some(source))
+}
+
 /// Multiplies the colour channels by the clamped alpha of every pixel.
 pub(crate) fn premultiply_rgba_controlled<E>(
     pixels: &mut [[f32; 4]],
@@ -14,11 +38,7 @@ pub(crate) fn premultiply_rgba_controlled<E>(
     for chunk in pixels.chunks_mut(4_096) {
         checkpoint()?;
         for pixel in chunk {
-            let alpha = pixel[3].clamp(0.0, 1.0);
-            pixel[0] *= alpha;
-            pixel[1] *= alpha;
-            pixel[2] *= alpha;
-            pixel[3] = alpha;
+            *pixel = associated(*pixel);
         }
     }
     checkpoint()
