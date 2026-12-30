@@ -112,7 +112,7 @@ pub struct GpuSpatialChainPlan {
     pub(crate) direct_scratch_textures: u64,
     // Retained immutable payloads are keyed by lowered stage index.
     pub(crate) mask_path_strokes:
-        HashMap<usize, std::sync::Arc<mondrian_effects::mask_path_stroke::MaskPathStrokeLayout>>,
+        HashMap<usize, std::sync::Arc<crate::mask_path_stroke_gpu::StrokeLayout>>,
     pub(crate) particle_systems:
         HashMap<usize, std::sync::Arc<crate::particle_system_gpu::ParticleGpuLayout>>,
     pub(crate) paint_packets:
@@ -1008,21 +1008,18 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     particle_systems.insert(stages.len(), std::sync::Arc::new(layout));
                     0
-                } else if let EffectGpuSpatialPass::MaskPathStroke { geometry, sampling } = pass {
+                } else if let Some(layout) =
+                    crate::mask_path_stroke_gpu::StrokeLayout::prepare(pass, input_extent).map_err(
+                        |detail| GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail,
+                        },
+                    )?
+                {
                     let reject = |detail| GpuSpatialChainBlocker::UnsupportedPass {
                         pass: pass.name(),
                         detail,
                     };
-                    let sampling = sampling.ok_or_else(|| {
-                        reject("actual source image sampling was not bound".into())
-                    })?;
-                    let layout = geometry
-                        .prepare(
-                            input_extent,
-                            sampling,
-                            &mondrian_core::ExecutionCancellationToken::new(),
-                        )
-                        .map_err(|error| reject(error.to_string()))?;
                     crate::mask_path_stroke_gpu::check_limits(&layout, &wgpu::Limits::default())
                         .map_err(|error| reject(error.to_string()))?;
                     if layout.is_empty() {

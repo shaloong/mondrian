@@ -15,15 +15,88 @@ struct StrokeUniform {
     control: [u32; 4],
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum StrokeLayout {
+    Brush(MaskPathStrokeLayout),
+    Dashes(mondrian_effects::vegas::VegasPathLayout),
+}
+
+impl StrokeLayout {
+    /// Both path renderers share a raster contract and a uniform plus two
+    /// read-only geometry bindings. Each owns a distinct shader and layout.
+    pub(crate) fn prepare(
+        pass: &mondrian_effects::EffectGpuSpatialPass,
+        extent: mondrian_effects::EffectFrameExtent,
+    ) -> Result<Option<Self>, String> {
+        use mondrian_effects::{EffectGpuSpatialPass, VegasControlledError};
+        match pass {
+            EffectGpuSpatialPass::MaskPathStroke { geometry, sampling } => {
+                let sampling = sampling
+                    .ok_or_else(|| "actual source image sampling was not bound".to_owned())?;
+                geometry
+                    .prepare(
+                        extent,
+                        sampling,
+                        &mondrian_core::ExecutionCancellationToken::new(),
+                    )
+                    .map(|layout| Some(Self::Brush(layout)))
+                    .map_err(|error| error.to_string())
+            }
+            EffectGpuSpatialPass::VegasPath { grade, masks } => {
+                mondrian_effects::vegas::VegasPathLayout::prepare(
+                    extent,
+                    **grade,
+                    masks,
+                    &mut || Ok::<_, std::convert::Infallible>(()),
+                )
+                .map(|layout| Some(Self::Dashes(layout)))
+                .map_err(|error| match error {
+                    VegasControlledError::Vegas(error) => error.to_string(),
+                    VegasControlledError::Checkpoint(never) => match never {},
+                })
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Brush(path) => path.is_empty(),
+            Self::Dashes(path) => path.is_empty(),
+        }
+    }
+    fn extent(&self) -> mondrian_effects::EffectFrameExtent {
+        match self {
+            Self::Brush(path) => path.extent(),
+            Self::Dashes(path) => path.extent(),
+        }
+    }
+    fn shader(&self) -> &'static str {
+        match self {
+            Self::Brush(_) => include_str!("mask_path_stroke.wgsl"),
+            Self::Dashes(_) => concat!(
+                include_str!("vegas_path_math.wgsl"),
+                include_str!("vegas_path.wgsl")
+            ),
+        }
+    }
+    fn uniform_bytes(&self) -> u64 {
+        match self {
+            Self::Brush(_) => size_of::<StrokeUniform>() as u64,
+            Self::Dashes(_) => size_of::<[[u32; 4]; 6]>() as u64,
+        }
+    }
+}
+
 pub(crate) fn check_limits(
-    layout: &MaskPathStrokeLayout,
+    layout: &StrokeLayout,
     limits: &wgpu::Limits,
 ) -> Result<(), EffectSpatialGpuError> {
     if layout.is_empty() {
         return Ok(());
     }
     let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-    let uniform_bytes = std::mem::size_of::<StrokeUniform>() as u64;
+    let uniform_bytes = layout.uniform_bytes();
     if limits.max_storage_buffers_per_shader_stage < 2
         || uniform_bytes > limits.max_uniform_buffer_binding_size
         || uniform_bytes > limits.max_buffer_size
@@ -37,18 +110,25 @@ pub(crate) fn check_limits(
 }
 
 /// Charged GPU bytes, including both geometry bindings and the uniform.
-pub(crate) fn payload_bytes(layout: &MaskPathStrokeLayout) -> u64 {
+pub(crate) fn payload_bytes(layout: &StrokeLayout) -> u64 {
     if layout.is_empty() {
         0
     } else {
-        geometry_binding_bytes(layout).into_iter().sum::<u64>()
-            + std::mem::size_of::<StrokeUniform>() as u64
+        geometry_binding_bytes(layout).into_iter().sum::<u64>() + layout.uniform_bytes()
     }
 }
 
-fn geometry_binding_bytes(layout: &MaskPathStrokeLayout) -> [u64; 2] {
-    let [primitives, nodes] = layout.gpu_storage_bytes();
-    [primitives.max(16), nodes.max(32)]
+fn geometry_binding_bytes(layout: &StrokeLayout) -> [u64; 2] {
+    match layout {
+        StrokeLayout::Brush(path) => {
+            let [primitives, nodes] = path.gpu_storage_bytes();
+            [primitives.max(16), nodes.max(32)]
+        }
+        StrokeLayout::Dashes(path) => [
+            size_of_val(path.tile_words()) as u64,
+            size_of_val(path.edge_words()) as u64,
+        ],
+    }
 }
 
 pub(crate) struct MaskPathStrokeGpu {
@@ -57,10 +137,10 @@ pub(crate) struct MaskPathStrokeGpu {
 }
 
 impl MaskPathStrokeGpu {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, layout: &StrokeLayout) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mondrian.mask-path-stroke.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("mask_path_stroke.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(layout.shader().into()),
         });
         let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -131,7 +211,7 @@ impl MaskPathStrokeGpu {
         encoder: &mut dyn GpuCommandEncoder,
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
-        layout: &MaskPathStrokeLayout,
+        layout: &StrokeLayout,
         roi: EffectPixelRoi,
     ) -> Result<(), EffectSpatialGpuError> {
         debug_assert!(!layout.is_empty());
@@ -155,40 +235,71 @@ impl MaskPathStrokeGpu {
             ));
         }
         check_limits(layout, &device.limits())?;
-        let grade = layout.grade();
-        let (control, ink, _) = grade.gpu_controls();
-        let uniform = StrokeUniform {
-            ink,
-            profile: [grade.radius(), grade.solid(), grade.softness(), 0.0],
-            pixel_scale: layout.pixel_scale(),
-            pixel_origin: [roi.x(), roi.y()],
-            control: [
-                control[0],
-                layout.nodes().len() as u32,
-                u32::from(layout.isolates_coverage()),
-                0,
-            ],
+        let (uniform, nodes, primitives) = match layout {
+            StrokeLayout::Brush(layout) => {
+                let grade = layout.grade();
+                let (control, ink, _) = grade.gpu_controls();
+                let uniform = StrokeUniform {
+                    ink,
+                    profile: [grade.radius(), grade.solid(), grade.softness(), 0.0],
+                    pixel_scale: layout.pixel_scale(),
+                    pixel_origin: [roi.x(), roi.y()],
+                    control: [
+                        control[0],
+                        layout.nodes().len() as u32,
+                        u32::from(layout.isolates_coverage()),
+                        0,
+                    ],
+                };
+                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mondrian.mask-path-stroke.uniform"),
+                    contents: bytemuck::bytes_of(&uniform),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                // Pack into mapped GPU buffers directly: no coverage image or second
+                // CPU-side geometry allocation. Alignment of Rust types is immaterial.
+                let nodes = upload_words(
+                    device,
+                    "mondrian.mask-path-stroke.nodes",
+                    layout.nodes().iter().map(|node| node.storage_words()),
+                )?;
+                let primitives = upload_words(
+                    device,
+                    "mondrian.mask-path-stroke.primitives",
+                    layout
+                        .primitives()
+                        .iter()
+                        .map(|primitive| primitive.endpoints.map(f32::to_bits)),
+                )?;
+                (uniform, nodes, primitives)
+            }
+            StrokeLayout::Dashes(layout) => {
+                let upload = |label, contents, usage| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(label),
+                        contents,
+                        usage,
+                    })
+                };
+                (
+                    upload(
+                        "mondrian.dashes.uniform",
+                        bytemuck::bytes_of(&layout.controls([roi.x(), roi.y()])),
+                        wgpu::BufferUsages::UNIFORM,
+                    ),
+                    upload(
+                        "mondrian.dashes.tiles",
+                        bytemuck::cast_slice(layout.tile_words()),
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                    upload(
+                        "mondrian.dashes.edges",
+                        bytemuck::cast_slice(layout.edge_words()),
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                )
+            }
         };
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mondrian.mask-path-stroke.uniform"),
-            contents: bytemuck::bytes_of(&uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        // Pack into mapped GPU buffers directly: no coverage image or second
-        // CPU-side geometry allocation. Alignment of Rust types is immaterial.
-        let nodes = upload_words(
-            device,
-            "mondrian.mask-path-stroke.nodes",
-            layout.nodes().iter().map(|node| node.storage_words()),
-        )?;
-        let primitives = upload_words(
-            device,
-            "mondrian.mask-path-stroke.primitives",
-            layout
-                .primitives()
-                .iter()
-                .map(|primitive| primitive.endpoints.map(f32::to_bits)),
-        )?;
         let input = source.create_view(&wgpu::TextureViewDescriptor::default());
         let output = destination.create_view(&wgpu::TextureViewDescriptor::default());
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {

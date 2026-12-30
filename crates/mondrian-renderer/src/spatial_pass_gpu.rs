@@ -88,6 +88,7 @@ pub(crate) struct EffectSpatialGpu {
     luma_key: std::sync::OnceLock<compute::ImageCompute<[[u32; 4]; 2]>>,
     bilateral: std::sync::OnceLock<crate::bilateral_gpu::BilateralGpu>,
     mask_deformation: std::sync::OnceLock<crate::mask_deformation_gpu::MaskDeformationGpu>,
+    dashed_paths: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
     detail_preserving_upscale:
@@ -152,6 +153,7 @@ impl EffectSpatialGpu {
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
             mask_path_stroke: std::sync::OnceLock::new(),
+            dashed_paths: std::sync::OnceLock::new(),
             particle_system: std::sync::OnceLock::new(),
             detail_preserving_upscale: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
@@ -2013,7 +2015,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::CameraView { .. } => Ok(1),
             EffectGpuSpatialPass::GrowBounds { .. } => Ok(1),
             EffectGpuSpatialPass::Smear { .. } | EffectGpuSpatialPass::Reshape { .. } => Ok(1),
-            EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
+            EffectGpuSpatialPass::VegasPath { .. } | EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
@@ -2493,7 +2495,8 @@ impl EffectSpatialGpu {
                     "particle_system_direct_output",
                 ));
             }
-            EffectGpuSpatialPass::MaskPathStroke { .. } => {
+            EffectGpuSpatialPass::MaskPathStroke { .. }
+            | EffectGpuSpatialPass::VegasPath { .. } => {
                 // The driver prepares and validates the extent-bound layout before recording.
                 return Err(EffectSpatialGpuError::UnsupportedPass(
                     "mask_path_stroke_direct_output",
@@ -3691,12 +3694,16 @@ impl EffectSpatialGpu {
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
-        layout: &mondrian_effects::mask_path_stroke::MaskPathStrokeLayout,
+        layout: &crate::mask_path_stroke_gpu::StrokeLayout,
         roi: mondrian_effects::EffectPixelRoi,
     ) -> Result<(), EffectSpatialGpuError> {
         crate::mask_path_stroke_gpu::check_limits(layout, &device.limits())?;
-        self.mask_path_stroke
-            .get_or_init(|| crate::mask_path_stroke_gpu::MaskPathStrokeGpu::new(device))
+        use crate::mask_path_stroke_gpu::StrokeLayout;
+        let slot = match layout {
+            StrokeLayout::Brush(_) => &self.mask_path_stroke,
+            StrokeLayout::Dashes(_) => &self.dashed_paths,
+        };
+        slot.get_or_init(|| crate::mask_path_stroke_gpu::MaskPathStrokeGpu::new(device, layout))
             .record(device, encoder, source, destination, layout, roi)
     }
 

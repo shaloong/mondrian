@@ -6408,6 +6408,7 @@ mod tests {
     mod surface_map;
     mod three_way_color;
     mod twirl;
+    mod vegas_path;
     mod wave_warp;
 
     use super::*;

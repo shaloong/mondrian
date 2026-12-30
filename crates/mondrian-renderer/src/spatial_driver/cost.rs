@@ -411,6 +411,13 @@ fn estimate_ns(
                     if layout.is_empty() {
                         continue;
                     }
+                    if let crate::mask_path_stroke_gpu::StrokeLayout::Dashes(path) = layout.as_ref()
+                    {
+                        let (device_tests, scalar_tests) = path.coverage_work();
+                        // Device projection preserves binary64 tie breaks.
+                        gpu += device_tests as f64 * 18.;
+                        cpu += scalar_tests as f64 * 8.;
+                    }
                     let uploaded = crate::mask_path_stroke_gpu::payload_bytes(layout) as f64;
                     gpu += uploaded / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
                 }
@@ -785,7 +792,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "selective_color" => 0.6,
         // Stroke scans up to a hundred and twelve taps per pixel before the
         // band composite, so it sits far above one-pass arithmetic.
-        "stroke" | "mask_path_stroke" => 3.0,
+        "stroke" | "mask_path_stroke" | "vegas_path" => 3.0,
         "particle_system" | "stabilization_warp" => 1.0,
         // The median gathers the whole window eight times over, so it costs more
         // than a separable blur pass despite the small GPU radius cap.
@@ -1103,7 +1110,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "selective_color" => 2.0,
         // Fifty-six to a hundred and twelve nearest-neighbour taps with a
         // bracket decision per tap: the most expensive CPU kernel in the family.
-        "stroke" | "mask_path_stroke" => 6.0,
+        "stroke" | "mask_path_stroke" | "vegas_path" => 6.0,
         "particle_system" => 2.0,
         "stabilization_warp" => 4.0,
         "fill_matte" => 2.5,
