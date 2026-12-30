@@ -260,6 +260,61 @@ fn render_three_sequence_ports(
 }
 
 #[test]
+fn caustics_preview_resamples_the_first_active_light_without_reusing_stale_illumination() {
+    use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
+    let kind = EffectType::Caustics;
+    let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+    for (key, value) in [
+        (
+            "light_type",
+            PropertyValue::Enum("first_sequence".to_owned()),
+        ),
+        (
+            "surface_color",
+            PropertyValue::Color(mondrian_core::Color::WHITE),
+        ),
+        ("surface_opacity", PropertyValue::Float(1.)),
+        ("ambient", PropertyValue::Float(1.)),
+        ("specular", PropertyValue::Float(0.)),
+    ] {
+        effect
+            .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    let mut root = super::auxiliary_sequence_with_effect(effect);
+    let light =
+        |color| SceneLight::new("ambient", SceneLightSample { color, ..Default::default() });
+    root.scene_lights.push(light([1., 0., 0.]));
+    root.scene_lights.push(light([0., 1., 0.]));
+    let cache = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
+    let scratch = RefCell::new(TimelineCompositeScratch::default());
+    for (enabled, expected) in [
+        (true, [1., 0., 0., 1.]),
+        (false, [0., 1., 0., 1.]),
+        (true, [1., 0., 0., 1.]),
+    ] {
+        root.scene_lights[0].enabled = enabled;
+        let rendered = output(resolve(
+            &root,
+            &[],
+            &cache,
+            &scratch,
+            &mut |_| panic!("unexpected asset"),
+            &mut |_| panic!("unexpected decode"),
+            None,
+        ));
+        let image = pixels(&rendered);
+        assert_eq!(image.len(), 3);
+        for pixel in image {
+            assert!(
+                pixel.iter().zip(expected).all(|(c, x)| (*c - x).abs() < 1e-4),
+                "{pixel:?} vs {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn caustics_preview_samples_three_timed_roles_without_swapping_the_sky_and_surface() {
     use mondrian_core::Color;
     let pixels = render_three_sequence_ports(

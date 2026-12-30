@@ -7,7 +7,7 @@ use mondrian_effects::{
 };
 
 const LABEL: &str = "mondrian.caustics";
-type Cells = [[f32; 4]; 16];
+type Cells = [[f32; 4]; 24];
 const UNIFORM_BYTES: u64 = size_of::<Cells>() as u64;
 
 pub(crate) fn plan(
@@ -23,6 +23,7 @@ pub(crate) fn plan(
     if sampling.is_none() {
         return Err(EffectSpatialGpuError::MissingImageSampling);
     }
+    grade.validate_lighting()?;
     let bytes = grade.scratch_bytes(extent).ok_or(CausticsError::Budget)? as u64;
     let field = grade.has_surface(slots[1].is_some());
     let project = grade.projects_light(slots[1].is_some());

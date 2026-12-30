@@ -1,13 +1,17 @@
 //! Full-graph device checks with deliberately different grids for all roles.
 use super::*;
 use crate::multi_source_gpu::{resolve_sources, MultiSourceGpu, MultiSourceJob};
-use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
+use mondrian_core::{
+    ImageSampling, Rational, SampleAspectRatio, SceneLightFalloff, SceneLightSample,
+    SceneLightSource,
+};
 use mondrian_effects::{
     caustics::{CausticsParameters, Fit, Light, Repeat},
     compile_reference_render_graph, lower_effect_graph_to_gpu_pipeline, AuxiliaryFloatFrame,
     AuxiliaryFloatInput, CausticsGrade, EffectColorDomainContract, EffectExecutionSession,
     EffectFrameExtent, EffectGpuStage, EffectGraphBuilderState, EffectProcessorControl,
-    EffectValueFormat, EffectWorkingPrecision, MultiSourceEffect, IDENTITY_AFFINE,
+    EffectValueFormat, EffectWorkingPrecision, MultiSourceEffect, SceneLighting, SceneProjection,
+    IDENTITY_AFFINE,
 };
 
 fn caustics_pipeline(
@@ -35,9 +39,9 @@ fn caustics_pipeline(
 #[test]
 fn caustics_4k_resource_plan_reuses_integer_storage_and_rejects_oversized_frames() {
     for (height, strength, dispatches, bytes) in [
-        (0., 1., 1, 264),
-        (1., 0., 4, 70_779_136),
-        (1., 1., 5, 70_779_136),
+        (0., 1., 1, 392),
+        (1., 0., 4, 70_779_264),
+        (1., 1., 5, 70_779_264),
     ] {
         let graph = caustics_pipeline(CausticsParameters {
             wave_height: height,
@@ -58,6 +62,55 @@ fn caustics_4k_resource_plan_reuses_integer_storage_and_rejects_oversized_frames
         assert_eq!(plan.working_bytes(extent), bytes + 4096 * 2160 * 32);
         assert!(crate::caustics_gpu::plan(pass, EffectFrameExtent::new(8192, 4097)).is_err());
     }
+}
+
+#[test]
+fn caustics_device_admission_needs_the_scene_and_projection_before_allocating() {
+    let base = CausticsGrade::new(CausticsParameters {
+        light_type: Light::FirstSequence,
+        ..Default::default()
+    })
+    .unwrap();
+    let admit = |grade: CausticsGrade| {
+        crate::caustics_gpu::plan(
+            &mondrian_effects::EffectGpuSpatialPass::Caustics {
+                grade: std::sync::Arc::new(grade),
+                slots: vec![None; 3].into(),
+                sampling: Some(ImageSampling::UNIT_SQUARE),
+            },
+            EffectFrameExtent::new(1, 1),
+        )
+    };
+    use crate::spatial_pass_gpu::EffectSpatialGpuError;
+    use mondrian_effects::CausticsError;
+    assert!(matches!(
+        admit(base.clone()),
+        Err(EffectSpatialGpuError::Caustics(
+            CausticsError::MissingSceneLights
+        ))
+    ));
+    let sample = SceneLightSample {
+        source: SceneLightSource::Point {
+            position: [1., 1., 1.],
+            falloff: SceneLightFalloff::None,
+        },
+        ..Default::default()
+    };
+    let projected = base.with_scene_lighting(std::sync::Arc::new(
+        SceneLighting::freeze(&[sample]).unwrap(),
+    ));
+    assert!(matches!(
+        admit(projected),
+        Err(EffectSpatialGpuError::Caustics(
+            CausticsError::MissingProjection
+        ))
+    ));
+    assert_eq!(
+        admit(base.with_scene_lighting(std::sync::Arc::new(SceneLighting::freeze(&[]).unwrap())))
+            .unwrap()
+            .draws,
+        1
+    );
 }
 
 #[test]
@@ -156,12 +209,49 @@ fn spatial_chain_caustics_raw_and_composite_match_for_independent_roles() {
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    for (light_type, mode, depth, blur, smoothing, draws) in [
-        (Light::Point, Repeat::Once, 0.9, 1.23, 1.675, 5),
-        (Light::Distant, Repeat::Tile, 0.43, 0., 5.25, 5),
-        (Light::Overhead, Repeat::Mirror, 1., 0., 50., 5),
-        (Light::Point, Repeat::Mirror, 0., 0., 1., 4),
-    ] {
+    let position = [51., 47., 80.];
+    let target = [42., 58., 0.];
+    let sources = [
+        None,
+        Some(SceneLightSource::Ambient),
+        Some(SceneLightSource::Point {
+            position,
+            falloff: SceneLightFalloff::InverseSquareClamped { radius: 74. },
+        }),
+        Some(SceneLightSource::Parallel { position, target, falloff: SceneLightFalloff::None }),
+        Some(SceneLightSource::Spot {
+            position,
+            target,
+            cone_angle_degrees: 95.,
+            cone_feather_percent: 41.,
+            falloff: SceneLightFalloff::Smooth { radius: 60., distance: 120. },
+        }),
+    ];
+    let sequence = sources.into_iter().map(|source| {
+        let draws = if source.is_none() || source == Some(SceneLightSource::Ambient) {
+            4
+        } else {
+            5
+        };
+        (
+            Light::FirstSequence,
+            Repeat::Mirror,
+            0.8,
+            0.2,
+            1.5,
+            draws,
+            source,
+        )
+    });
+    for (light_type, mode, depth, blur, smoothing, draws, scene_source) in [
+        (Light::Point, Repeat::Once, 0.9, 1.23, 1.675, 5, None),
+        (Light::Distant, Repeat::Tile, 0.43, 0., 5.25, 5, None),
+        (Light::Overhead, Repeat::Mirror, 1., 0., 50., 5, None),
+        (Light::Point, Repeat::Mirror, 0., 0., 1., 4, None),
+    ]
+    .into_iter()
+    .chain(sequence)
+    {
         let graph = caustics_pipeline(CausticsParameters {
             bottom_scale: -0.65,
             bottom_fit: Fit::Stretch,
@@ -180,6 +270,21 @@ fn spatial_chain_caustics_raw_and_composite_match_for_independent_roles() {
             highlight_sharpness: 45.3,
             ..Default::default()
         });
+        let graph = if light_type == Light::FirstSequence {
+            assert!(graph.requires_scene_lighting());
+            let samples = scene_source.map(|source| SceneLightSample {
+                source,
+                color: [1.25, 0.8, 0.1],
+                intensity_percent: 135.,
+            });
+            let lighting = std::sync::Arc::new(SceneLighting::freeze(samples.as_slice()).unwrap());
+            let projection =
+                SceneProjection::from_layer([0.83, 0.25, 14., -0.12, 1.24, -9.5], sampling)
+                    .unwrap();
+            graph.bind_scene_lighting(Some(&lighting), Some(projection))
+        } else {
+            graph
+        };
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
             .unwrap()
             .with_image_sampling(sampling);

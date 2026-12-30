@@ -18,6 +18,14 @@ struct Controls {
     grid: vec4f,
     kernel: vec4f,
     luminance: vec4f,
+    source_color_kind: vec4f,
+    source_position_falloff: vec4f,
+    source_direction_radius: vec4f,
+    source_range_cone: vec4f,
+    world_x: vec4f,
+    world_y: vec4f,
+    gradient: vec4f,
+    environment: vec4f,
 }
 @group(0) @binding(0) var bed: texture_2d<f32>;
 @group(0) @binding(1) var image: texture_storage_2d<rgba32float, write>;
@@ -155,9 +163,71 @@ fn normal(p: vec2u) -> vec3f {
     let dy = f32(heights[index_at(vec2u(p.x, lo.y))]) - f32(heights[index_at(vec2u(p.x, hi.y))]);
     return norm(vec3f(r2(vec2f(dx, dy) * c.slope.xy), 1.));
 }
-fn illumination(p: vec2f) -> vec3f {
-    let offset = r2(r2((p + 0.5) * c.grid.xy) * c.light.w);
-    return norm(vec3f(c.light.xy - offset, c.light.z));
+struct Incident {
+    normal: vec3f,
+    light: vec3f,
+    attenuation: f32,
+}
+
+fn normalized_components(v: vec3f, denominator: f32) -> vec3f {
+    return vec3f(divide(v.x, denominator), divide(v.y, denominator), divide(v.z, denominator));
+}
+
+// Mirrors scene_incident on the CPU. Keep the scale-normalized components
+// through the cone test, including at the hard edge of a zero-feather spot.
+fn illumination(p: vec2f, n: vec3f) -> Incident {
+    if c.world_x.w == 0. {
+        let offset = r2(r2((p + 0.5) * c.grid.xy) * c.light.w);
+        return Incident(n, norm(vec3f(c.light.xy - offset, c.light.z)), 1.);
+    }
+    let centre = p + 0.5;
+    let u = r2(vec2f(c.world_x.x, c.world_y.x) * centre.x);
+    let v = r2(vec2f(c.world_x.y, c.world_y.y) * centre.y);
+    let xy = r2(r2(u + v) + vec2f(c.world_x.z, c.world_y.z));
+    let kind = c.source_color_kind.w;
+    let model = c.source_position_falloff.w;
+    let axis = c.source_direction_radius.xyz;
+    let radius = c.source_direction_radius.w;
+    var direction = -axis;
+    var distance = 0.;
+    if kind != 0. || model != 0. {
+        let delta = r3(c.source_position_falloff.xyz - vec3f(xy, 0.));
+        let scale = max(max(abs(delta.x), abs(delta.y)), abs(delta.z));
+        var unit = vec3f(0.);
+        if scale > 0. && scale <= 3.40282346e38 {
+            let reduced = normalized_components(delta, scale);
+            let len = rounded_sqrt(scalar_product(reduced, reduced));
+            distance = normal_f32(len * scale);
+            unit = normalized_components(reduced, len);
+        }
+        if kind != 0. { direction = unit; }
+    }
+    if direction.z <= 0. { return Incident(n, vec3f(0., 0., 1.), 0.); }
+    var attenuation = 1.;
+    let outside = distance - radius;
+    if model == 1. && outside > 0. {
+        let span = c.source_range_cone.x;
+        if span == 0. { attenuation = 0.; }
+        else { attenuation = max(1. - divide(outside, span), 0.); }
+    }
+    if model == 2. && outside > 0. {
+        let ratio = divide(radius, distance);
+        attenuation = normal_f32(ratio * ratio);
+    }
+    if kind == 2. {
+        let angle = scalar_product(-direction, axis);
+        let inner = c.source_range_cone.y;
+        let outer = c.source_range_cone.z;
+        var cone = select(0., 1., angle >= outer);
+        if inner > outer { cone = clamp(divide(angle - outer, inner - outer), 0., 1.); }
+        attenuation = normal_f32(attenuation * cone);
+    }
+    let g = r2(r2(c.gradient.xz * n.x) + r2(c.gradient.yw * n.y));
+    return Incident(norm(vec3f(g, n.z)), direction, attenuation);
+}
+
+fn photon_mass(attenuation: f32) -> f32 {
+    return floor(normal_f32(c.sampling.w * attenuation) + 0.5);
 }
 fn refracted(n: vec3f, l: vec3f) -> vec2f {
     let eta = c.optics.x;
@@ -173,12 +243,17 @@ fn refracted(n: vec3f, l: vec3f) -> vec2f {
 fn project_light(@builtin(global_invocation_id) id: vec3u) {
     if !valid(id.xy) { return; }
     let p = vec2f(id.xy);
-    let l = illumination(p);
-    let flat = refracted(vec3f(0., 0., 1.), l);
-    let shift = refracted(normal(id.xy), l);
-    let pos = clamp(p + r2(r2(shift - flat) * c.slope.zw), vec2f(0.), c.grid.zw - 1.);
-    let q = u32(c.sampling.w);
-    let f = vec2u(floor(r2(fract(pos) * c.sampling.w) + 0.5));
+    let beam = illumination(p, normal(id.xy));
+    let q = u32(photon_mass(beam.attenuation));
+    if q == 0u { return; }
+    let flat = refracted(vec3f(0., 0., 1.), beam.light);
+    let shift = refracted(beam.normal, beam.light);
+    var delta = r2(shift - flat);
+    if c.world_x.w != 0. {
+        delta = r2(r2(c.gradient.xy * delta.x) + r2(c.gradient.zw * delta.y));
+    }
+    let pos = clamp(p + r2(delta * c.slope.zw), vec2f(0.), c.grid.zw - 1.);
+    let f = vec2u(floor(r2(fract(pos) * f32(q)) + 0.5));
     let a = ((q - f.x) * (q - f.y) + q / 2u) / q;
     let b = q - f.y - a;
     let i = index_at(vec2u(pos));
@@ -218,23 +293,26 @@ fn shade(@builtin(global_invocation_id) id: vec3u) {
         textureStore(image, vec2i(id.xy), vec4f(0.));
         return;
     }
-    let l = illumination(p);
-    let incidence = clamp(scalar_product(n, l), 0., 1.);
-    let half_vector = norm(l + vec3f(0., 0., 1.));
+    let beam = illumination(p, n);
+    let incidence = clamp(scalar_product(beam.normal, beam.light), 0., 1.);
+    let half_vector = norm(beam.light + vec3f(0., 0., 1.));
     var spec = 0.;
     if incidence > 0. {
-        spec = normal_f32(c.material.z * highlight(clamp(scalar_product(n, half_vector), 0., 1.)));
+        let cosine = clamp(scalar_product(beam.normal, half_vector), 0., 1.);
+        spec = normal_f32(normal_f32(c.material.z * highlight(cosine)) * beam.attenuation);
     }
     var flux = 1.;
     if c.optics.y > 0. {
         flux = f32(atomicLoad(&energy[index_at(id.xy)])) / c.sampling.w;
     }
-    let concentration = max(1. + normal_f32(c.optics.y * (flux - 1.)), 0.);
+    let baseline = photon_mass(beam.attenuation) / c.sampling.w;
+    let concentration = max(beam.attenuation + normal_f32(c.optics.y * (flux - baseline)), 0.);
     let direct = normal_f32(normal_f32(c.material.y * incidence) * concentration);
     let color = r3(r3(base.xyz * (1. - c.paint.w)) + r3(c.paint.xyz * normal_f32(a * c.paint.w)));
     let emission = r3(c.lamp.xyz * c.lamp.w);
     let irradiance = r3(r3(color * direct) + vec3f(normal_f32(a * spec)));
-    let lit = r3(r3(color * c.material.x) + r3(irradiance * emission));
+    let ambient = r3(c.environment.xyz * c.material.x);
+    let lit = r3(r3(color * ambient) + r3(irradiance * emission));
     let rgb = r3(lit + r3(reflection.xyz * c.sampling.z));
     textureStore(image, vec2i(id.xy), vec4f(divide(rgb.x, coverage), divide(rgb.y, coverage), divide(rgb.z, coverage), coverage));
 }

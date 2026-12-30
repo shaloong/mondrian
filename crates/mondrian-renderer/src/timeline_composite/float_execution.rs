@@ -17,6 +17,7 @@ pub(super) enum FloatGraphExecution<'a, 'bank, 'aux> {
         resources: &'a mut EffectProcessorResources<'bank>,
         held_bytes: usize,
         auxiliary: TimelineAuxiliaryInvocation<'aux>,
+        canvas_sampling: mondrian_core::ImageSampling,
     },
 }
 
@@ -143,8 +144,10 @@ impl FloatGraphExecution<'_, '_, '_> {
             Self::Resident { effects, color, runtime, .. } => apply_effect_graph_f32(
                 effects, color, input, graph, frame_seed, transform, *runtime, control,
             ),
-            Self::Borrowed { resources, held_bytes, auxiliary } => {
+            Self::Borrowed { resources, held_bytes, auxiliary, canvas_sampling } => {
                 let auxiliary = auxiliary.auxiliary_for(graph, input.extent())?;
+                let projected = project_effect_graph(graph, transform, *canvas_sampling);
+                let graph = projected.as_ref().unwrap_or(graph);
                 resources.execute_compiled_input_f32_with_auxiliary(
                     input,
                     graph,
@@ -176,6 +179,11 @@ impl FloatGraphExecution<'_, '_, '_> {
                 self.graph(input, graph, frame_seed, transform, live_bytes, control)?,
             )
         } else {
+            let sampling = match self {
+                Self::Resident { runtime, .. } => runtime.sampling,
+                Self::Borrowed { canvas_sampling, .. } => *canvas_sampling,
+            };
+            let projected = project_effect_graph(graph, transform, sampling);
             let image = match self {
                 Self::Resident { effects, color, runtime, .. } => {
                     let auxiliary = runtime.auxiliary_for(graph, input.extent())?;
@@ -184,12 +192,18 @@ impl FloatGraphExecution<'_, '_, '_> {
                     };
                     control.with_borrowed_domain_processor(&mut convert, |control| {
                         effects.execute_compiled_image_coverage_from_frame_f32_with_auxiliary(
-                            input, graph, frame_seed, coverage, auxiliary, control,
+                            input,
+                            projected.as_ref().unwrap_or(graph),
+                            frame_seed,
+                            coverage,
+                            auxiliary,
+                            control,
                         )
                     })?
                 }
-                Self::Borrowed { resources, held_bytes, auxiliary } => {
+                Self::Borrowed { resources, held_bytes, auxiliary, .. } => {
                     let auxiliary = auxiliary.auxiliary_for(graph, input.extent())?;
+                    let graph = projected.as_ref().unwrap_or(graph);
                     resources.execute_compiled_input_image_coverage_from_frame_f32_with_auxiliary(
                         input,
                         graph,
@@ -238,8 +252,14 @@ impl FloatGraphExecution<'_, '_, '_> {
             Self::Resident { effects, color, runtime, .. } => apply_effect_graph_pass_f32(
                 effects, color, base, graph, opacity, policy, frame_seed, *runtime, control,
             ),
-            Self::Borrowed { resources, held_bytes, auxiliary } => {
+            Self::Borrowed { resources, held_bytes, auxiliary, canvas_sampling } => {
                 let auxiliary = auxiliary.auxiliary_for(graph, base.extent())?;
+                let projected = project_effect_graph(
+                    graph,
+                    mondrian_effects::IDENTITY_AFFINE,
+                    *canvas_sampling,
+                );
+                let graph = projected.as_ref().unwrap_or(graph);
                 resources.execute_compiled_input_pass_f32_owned_with_auxiliary(
                     base,
                     graph,
@@ -442,6 +462,10 @@ fn composite_borrowed<'aux>(
     timeline_processor_checkpoint(control)?;
     validate_timeline_media_frame_contracts(elements, working_color_space, control)?;
     admit_composite_feedback(elements, control)?;
+    let canvas_sampling = match &start {
+        FloatCanvas::Clear { sampling, .. } => *sampling,
+        FloatCanvas::Over(base) => base.sampling(),
+    };
     composite_float_elements(
         start,
         elements,
@@ -452,6 +476,7 @@ fn composite_borrowed<'aux>(
             resources,
             held_bytes,
             auxiliary: TimelineAuxiliaryInvocation::new(auxiliary),
+            canvas_sampling,
         },
         &mut TimelineCompositeExecutionDiagnostics::default(),
         control,

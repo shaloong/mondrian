@@ -2999,6 +2999,119 @@ mod tests {
     }
 
     #[test]
+    fn scene_lighting_freezes_temporal_caustics_per_tap_with_or_without_residency() {
+        use mondrian_core::automation::PropertyValue;
+        use mondrian_core::{
+            ExactAutomationCurve, ExactAutomationKeyframe, Resolution, SceneLightSource,
+        };
+        use mondrian_effects::{instantiate_effect_node, SceneProjection};
+        use mondrian_timeline::scene_light::{SceneLight, SceneLightParameter, SceneLightSample};
+
+        let mut sequence = Sequence::new("Temporal scene lighting");
+        sequence.settings.frame_rate = Rational::new(30, 1);
+        let half = TimelineTime::new(1, 2).unwrap();
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            Color::WHITE,
+            TimelineTime::ONE,
+            TimelineTime::new(4, 1).unwrap(),
+        )
+        .unwrap();
+        let mut node = instantiate_effect_node(EffectType::Caustics).unwrap();
+        node.set_static_value_by_parameter(
+            &EffectType::Caustics.parameter_id("light_type").unwrap(),
+            PropertyValue::Enum("first_sequence".into()),
+        )
+        .unwrap();
+        clip.add_effect_node(node);
+        clip.add_effect_node(temporal_effect(half));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+
+        let mut key = SceneLight::new(
+            "Key",
+            SceneLightSample {
+                source: SceneLightSource::Point {
+                    position: [4., 2., 3.],
+                    falloff: mondrian_core::SceneLightFalloff::None,
+                },
+                ..Default::default()
+            },
+        );
+        let intensity = SceneLightParameter::Intensity;
+        let mut curve = ExactAutomationCurve::new(intensity.parameter_id(), 100.0).unwrap();
+        curve
+            .set_keyframe(ExactAutomationKeyframe::linear(TimelineTime::ONE, 10.))
+            .unwrap();
+        curve
+            .set_keyframe(ExactAutomationKeyframe::linear(
+                TimelineTime::new(2, 1).unwrap(),
+                90.,
+            ))
+            .unwrap();
+        key.automation.insert(intensity, curve);
+        sequence.scene_lights.push(key);
+        sequence
+            .scene_lights
+            .push(SceneLight::new("Ambient", SceneLightSample::default()));
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let grid = sequence.time_base();
+        let snapshot = |frame| {
+            let plan = evaluate_prepared_visual_program(
+                &program,
+                crate::TimelineEvaluationRequest::export(FramePosition::new(frame, grid)),
+            )
+            .unwrap();
+            let [TimelineRenderPlanElement::SolidColor(solid)] = plan.elements.as_slice() else {
+                panic!("expected the procedural layer")
+            };
+            solid.clone()
+        };
+        let current = snapshot(60);
+        let previous = snapshot(45);
+        let author = program.materialization_contract().author_resolution();
+        let target = Resolution { width: 16, height: 9 };
+        let sampling = program.materialization_contract().image_sampling(target).unwrap();
+        let expected = |solid: &TimelineSolidColorPlan| {
+            assert!(solid.effect_graph.requires_scene_projection());
+            let transform = crate::project_affine_to_sampled_extents(
+                solid.transform,
+                author,
+                target,
+                author,
+                target,
+            )
+            .unwrap();
+            let projection = SceneProjection::from_layer(transform, sampling).unwrap();
+            solid
+                .effect_graph
+                .bind_scene_lighting(None, Some(projection))
+                .semantic_fingerprint()
+        };
+        assert_ne!(expected(&current), expected(&previous));
+        let extent = EffectFrameExtent::new(target.width, target.height);
+        let request = EffectTemporalExecutionRequest::new(
+            66,
+            EffectExecutionContinuity::Continuous,
+            current.placement.clip_time,
+            extent,
+            sampling,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        )
+        .with_output_frame_seed(current.frame_seed);
+        let mut session = EffectExecutionSession::default();
+        for owner in [None, Some(&mut session)] {
+            let prepared = program
+                .prepare_clip_temporal_program(current.placement, &request, grid, owner)
+                .unwrap();
+            for solid in [&current, &previous] {
+                let graph = prepared.graph_at(solid.placement.clip_time).unwrap();
+                assert_eq!(graph.semantic_fingerprint(), expected(solid));
+            }
+        }
+    }
+
+    #[test]
     fn media_demands_preserve_retime_color_alpha_and_generation() {
         let rate = Rational::new(30, 1);
         let offset = TimelineTime::new(1, 2).expect("offset");

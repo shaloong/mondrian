@@ -1138,8 +1138,8 @@ fn gpu_media_source(
             };
             if pipeline.requires_scene_projection() {
                 let projection =
-                    mondrian_effects::GlassProjection::new(transform, canvas_sampling).ok();
-                pipeline = Arc::new(pipeline.with_glass_projection(projection));
+                    mondrian_effects::SceneProjection::from_layer(transform, canvas_sampling).ok();
+                pipeline = Arc::new(pipeline.with_scene_projection(projection));
             }
             let (identity, spatial) = gpu_spatial_source_plan(
                 pipeline,
@@ -1297,8 +1297,9 @@ fn gpu_solid_source(
             };
             if pipeline.requires_scene_projection() {
                 let projection =
-                    mondrian_effects::GlassProjection::new(layer.transform, canvas_sampling).ok();
-                pipeline = Arc::new(pipeline.with_glass_projection(projection));
+                    mondrian_effects::SceneProjection::from_layer(layer.transform, canvas_sampling)
+                        .ok();
+                pipeline = Arc::new(pipeline.with_scene_projection(projection));
             }
             let (identity, spatial) = gpu_spatial_source_plan(
                 pipeline,
@@ -2101,11 +2102,31 @@ mod heterogeneous_tests {
     }
 
     #[test]
-    fn a_gaussian_blur_layer_still_falls_back_to_the_cpu() {
+    fn a_gaussian_blur_layer_retains_its_requested_device_radius() {
+        use mondrian_effects::{EffectGpuSpatialPass, EffectGpuStage};
         let graph = single_effect_graph(EffectType::GaussianBlur, &[("radius", 12.0)]);
         let resolved = [media_at(graph, 640, 360, 2)];
+        let layers = gpu_composite_layers_for_resolved(&resolved, WORKING_SPACE).unwrap();
+        let ViewerGpuSourceLayer::Media { effect_plan, spatial_plan: Some(plan), .. } =
+            source_layer(&layers)
+        else {
+            panic!("Gaussian blur must retain a spatial pass");
+        };
+        assert!(effect_plan.is_identity());
+        assert!(matches!(plan.pipeline.stages(), [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::GaussianBlur { grade }, ..
+        }] if grade.radius() == 12.0));
+    }
+
+    #[test]
+    fn image_contour_tracing_requires_cpu_execution() {
+        // The mask-path variant can draw on device. Image contours require
+        // adaptive extraction from the actual input raster before drawing.
+        let graph = single_effect_graph(EffectType::Vegas, &[]);
+        assert!(!graph.graph().is_identity());
+        let resolved = [media_at(graph, 640, 360, 2)];
         let blocked = match gpu_composite_layers_for_resolved(&resolved, WORKING_SPACE) {
-            Ok(_) => panic!("a Gaussian Blur layer is not admitted on the GPU"),
+            Ok(_) => panic!("image contours require CPU extraction"),
             Err(blocker) => blocker,
         };
         assert_eq!(blocked, GpuCompositingBlockerReason::EffectRequiresCpu);
@@ -2586,7 +2607,8 @@ mod heterogeneous_tests {
             })
             .expect("set Twirl angle");
         let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let graph = PreparedEffectProgram::prepare(&[twirl, blur], &[], WORKING_SPACE)
+        let contours = EffectNode::with_defaults(EffectType::Vegas);
+        let graph = PreparedEffectProgram::prepare(&[twirl, blur, contours], &[], WORKING_SPACE)
             .expect("prepare mixed program")
             .evaluate(TimelineTime::ZERO)
             .expect("compile mixed program");

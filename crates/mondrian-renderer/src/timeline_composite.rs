@@ -2971,10 +2971,6 @@ fn composite_float_elements(
         graphs.at_occurrence(0, TimelineAuxiliarySide::Element);
         let feedback_start = control.feedback_count();
         let input = working_float_view(layer.frame.rgba_f32());
-        let transform = layer
-            .effect_graph
-            .output_raster_bounds(input.extent())?
-            .project_affine(layer.transform);
         let owned = if layer.effect_graph.graph().is_identity() {
             input.to_owned().map_err(EffectFloatExecutionError::FrameContract)?
         } else {
@@ -2989,7 +2985,7 @@ fn composite_float_elements(
                         input,
                         &layer.effect_graph,
                         layer.frame_seed,
-                        transform,
+                        layer.transform,
                         buffers.retained_bytes()?,
                         control,
                     )
@@ -3096,7 +3092,7 @@ fn composite_float_elements(
                                 input,
                                 &layer.effect_graph,
                                 layer.frame_seed,
-                                transform,
+                                layer.transform,
                                 float_execution::identity_composite_coverage(
                                     &layer.effect_graph,
                                     extent,
@@ -3216,7 +3212,7 @@ fn composite_float_elements(
                                 input,
                                 &layer.effect_graph,
                                 layer.frame_seed,
-                                transform,
+                                layer.transform,
                                 float_execution::identity_composite_coverage(
                                     &layer.effect_graph,
                                     extent,
@@ -3643,6 +3639,22 @@ fn needs_effect_domain_processor(graph: &CompiledEffectGraph) -> bool {
         })
 }
 
+/// Resolve physical geometry only after selecting auxiliary rasters against
+/// the original graph address. The input transform is always relative to the
+/// unmodified layer. Each kernel accounts for its own stage origin once.
+fn project_effect_graph(
+    graph: &Arc<CompiledEffectGraph>,
+    transform: [f32; 6],
+    canvas_sampling: mondrian_core::ImageSampling,
+) -> Option<Arc<CompiledEffectGraph>> {
+    graph.requires_scene_lighting().then(|| {
+        graph.bind_scene_lighting(
+            None,
+            mondrian_effects::SceneProjection::from_layer(transform, canvas_sampling).ok(),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_effect_graph_f32(
     session: &mut EffectExecutionSession,
@@ -3655,16 +3667,8 @@ fn apply_effect_graph_f32(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
     let auxiliary = runtime.auxiliary_for(graph, input.extent())?;
-    let projected;
-    let graph = if graph.requires_scene_lighting() {
-        projected = graph.bind_glass_lighting(
-            None,
-            mondrian_effects::GlassProjection::new(transform, runtime.sampling).ok(),
-        );
-        projected.as_ref()
-    } else {
-        graph.as_ref()
-    };
+    let projected = project_effect_graph(graph, transform, runtime.sampling);
+    let graph = projected.as_deref().unwrap_or(graph);
     if !auxiliary.is_empty() || !graph.auxiliary_inputs().is_empty() {
         return session.apply_compiled_rgba_f32_with_auxiliary_and_domain_processor(
             input,
@@ -3703,20 +3707,9 @@ fn apply_effect_graph_pass_f32(
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
     let auxiliary = runtime.auxiliary_for(graph, input.extent())?;
-    let projected;
-    let graph = if graph.requires_scene_lighting() {
-        projected = graph.bind_glass_lighting(
-            None,
-            mondrian_effects::GlassProjection::new(
-                mondrian_effects::IDENTITY_AFFINE,
-                runtime.sampling,
-            )
-            .ok(),
-        );
-        projected.as_ref()
-    } else {
-        graph.as_ref()
-    };
+    let projected =
+        project_effect_graph(graph, mondrian_effects::IDENTITY_AFFINE, runtime.sampling);
+    let graph = projected.as_deref().unwrap_or(graph);
     if !auxiliary.is_empty() || !graph.auxiliary_inputs().is_empty() {
         return session.apply_compiled_pass_rgba_f32_owned_with_auxiliary_and_domain_processor(
             input,

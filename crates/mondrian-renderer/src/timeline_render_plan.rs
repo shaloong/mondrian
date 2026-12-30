@@ -1073,11 +1073,55 @@ trait ClipEffectResolver {
 }
 
 #[derive(Default)]
-pub(crate) struct FrameSceneLighting(
-    Option<(TimelineTime, Arc<mondrian_effects::GlassSceneLighting>)>,
-);
+pub(crate) struct FrameSceneLighting(Option<(TimelineTime, Arc<mondrian_effects::SceneLighting>)>);
 
 impl FrameSceneLighting {
+    /// Bind the root and each historical tap on the same exact Sequence clock.
+    /// Only procedural solids own the complete canvas grid at this point.
+    /// A decoded picture, title or nested surface needs its actual interpretation
+    /// and placement. Without that evidence the projection stays unbound, so
+    /// kernels requiring direction fail explicitly instead of using identity.
+    pub(crate) fn bind_temporal(
+        &mut self,
+        program: &PreparedVisualProgram,
+        placement: TimelineClipExecutionRef,
+        request: &mondrian_effects::EffectTemporalExecutionRequest,
+        clip_time: TimelineTime,
+        graph: Arc<CompiledEffectGraph>,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        if !graph.requires_scene_lighting() {
+            return Ok(graph);
+        }
+        let schedule = program.schedule();
+        let sequence_time = schedule.clip_to_sequence_time(placement, clip_time)?;
+        let frozen = self.bind(program, &graph, sequence_time)?;
+        if !frozen.requires_scene_projection()
+            || !matches!(
+                schedule.clip_content(placement)?,
+                ClipContent::SolidColor { .. }
+            )
+        {
+            return Ok(frozen);
+        }
+
+        let author = program.materialization_contract().author_resolution();
+        let sampled = mondrian_core::Resolution {
+            width: request.frame_extent().width(),
+            height: request.frame_extent().height(),
+        };
+        let matrix = schedule.clip_at_sequence_time(placement, sequence_time)?.transform_matrix;
+        let projection =
+            project_affine_to_sampled_extents(matrix, author, sampled, author, sampled)
+                .and_then(|projected| {
+                    mondrian_effects::SceneProjection::from_layer(projected, request.sampling())
+                        .ok()
+                })
+                .ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
+                    reason: format!("invalid scene projection at {sequence_time:?}"),
+                })?;
+        Ok(frozen.bind_scene_lighting(None, Some(projection)))
+    }
+
     pub(crate) fn bind(
         &mut self,
         program: &PreparedVisualProgram,
@@ -1089,15 +1133,14 @@ impl FrameSceneLighting {
         }
         if self.0.as_ref().is_none_or(|(cached_time, _)| *cached_time != time) {
             let samples = program.scene_lights_at(time)?;
-            let lighting =
-                mondrian_effects::GlassSceneLighting::from_samples(&samples).map_err(|error| {
-                    MondrianError::EffectGraphEvaluationFailed {
-                        reason: format!("composition lighting at {time:?}: {error}"),
-                    }
-                })?;
+            let lighting = mondrian_effects::SceneLighting::freeze(&samples).map_err(|error| {
+                MondrianError::EffectGraphEvaluationFailed {
+                    reason: format!("composition lighting at {time:?}: {error}"),
+                }
+            })?;
             self.0 = Some((time, Arc::new(lighting)));
         }
-        Ok(graph.bind_glass_lighting(self.0.as_ref().map(|(_, lighting)| lighting), None))
+        Ok(graph.bind_scene_lighting(self.0.as_ref().map(|(_, lighting)| lighting), None))
     }
 }
 

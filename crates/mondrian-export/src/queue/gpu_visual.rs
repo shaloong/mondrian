@@ -542,8 +542,9 @@ fn lower_export_gpu_source_effect(
             .materialization_contract()
             .image_sampling(canvas)
             .map_err(|error| format!("invalid Glass canvas sampling: {error}"))?;
-        let projection = mondrian_effects::GlassProjection::new(transform, canvas_sampling).ok();
-        pipeline = Arc::new(pipeline.with_glass_projection(projection));
+        let projection =
+            mondrian_effects::SceneProjection::from_layer(transform, canvas_sampling).ok();
+        pipeline = Arc::new(pipeline.with_scene_projection(projection));
     }
     let (width, height) = source.extent(canvas.width, canvas.height);
     let slots = graph.auxiliary_inputs().iter().map(|input| input.slot()).collect::<Vec<_>>();

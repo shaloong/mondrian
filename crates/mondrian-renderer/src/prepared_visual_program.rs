@@ -18,14 +18,13 @@ use mondrian_core::{
 };
 use mondrian_effects::stabilization::StabilizationRecord;
 use mondrian_effects::{
-    effect_definition, effect_registry_revision, prepare_temporal_frame_execution,
-    CompiledEffectGraph, EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext,
-    EffectGraphBuildError, EffectImageInputNominalRange, EffectPreparationContext,
-    EffectProcessorInputClock, EffectProcessorSharedInput, EffectProjectGeometry,
-    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan,
-    EffectVisualSourceWindow, LutPreparationCache, LutPreparationCacheConfig,
-    PreparedEffectImageInputs, PreparedEffectProgram, PreparedEffectTemporalExecution,
-    PreparedGradeGraph,
+    effect_definition, effect_registry_revision, CompiledEffectGraph, EffectExecutionEnvelope,
+    EffectExecutionSession, EffectFrameContext, EffectGraphBuildError,
+    EffectImageInputNominalRange, EffectPreparationContext, EffectProcessorInputClock,
+    EffectProcessorSharedInput, EffectProjectGeometry, EffectStageOrigin,
+    EffectTemporalExecutionRequest, EffectTemporalSpan, EffectVisualSourceWindow,
+    LutPreparationCache, LutPreparationCacheConfig, PreparedEffectImageInputs,
+    PreparedEffectProgram, PreparedEffectTemporalExecution, PreparedGradeGraph,
 };
 use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
 use mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample;
@@ -563,12 +562,8 @@ impl PreparedClipEffectInputSample {
                 request,
                 |time| program.temporal_frame_seed_on_grid(placement, time, grid),
                 |time, graph| {
-                    let sequence_time = program
-                        .schedule()
-                        .clip_to_sequence_time(placement, time)
-                        .map_err(|error| error.to_string())?;
                     let graph = lighting
-                        .bind(program, &graph, sequence_time)
+                        .bind_temporal(program, placement, request, time, graph)
                         .map_err(|error| error.to_string())?;
                     bind(time, graph)
                 },
@@ -1378,11 +1373,9 @@ impl PreparedVisualProgram {
         request: &EffectTemporalExecutionRequest,
         grid: Rational,
     ) -> Result<PreparedEffectTemporalExecution> {
-        let effect_program = self.temporal_effect_program(placement, request)?;
-        prepare_temporal_frame_execution(effect_program, request, |clip_time| {
-            self.temporal_frame_seed_on_grid(placement, clip_time, grid)
-        })
-        .map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
+        self.prepare_clip_temporal_program(placement, request, grid, None)?
+            .bind_image_domain(request)
+            .map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
     }
 
     /// Freeze time dependencies before a Media pixel domain is available.
@@ -1411,7 +1404,7 @@ impl PreparedVisualProgram {
         grid: Rational,
         session: Option<&mut EffectExecutionSession>,
         observes_source_grid: bool,
-        bind_graph: impl FnMut(
+        mut bind_graph: impl FnMut(
             TimelineTime,
             Arc<mondrian_effects::CompiledEffectGraph>,
         ) -> std::result::Result<
@@ -1421,28 +1414,27 @@ impl PreparedVisualProgram {
     ) -> Result<mondrian_effects::PreparedEffectTemporalProgram> {
         let effect_program = self.temporal_effect_program(placement, request)?;
         let seed = |clip_time| self.temporal_frame_seed_on_grid(placement, clip_time, grid);
-        let prepared = match session {
-            Some(session) if observes_source_grid => session
-                .prepare_source_frame_program_with_binding(
-                    effect_program,
-                    request,
-                    seed,
-                    bind_graph,
-                ),
-            Some(session) => session.prepare_temporal_frame_program_with_binding(
-                effect_program,
-                request,
-                seed,
-                bind_graph,
-            ),
-            None if observes_source_grid => EffectExecutionSession::default()
-                .prepare_source_frame_program_with_binding(
-                    effect_program,
-                    request,
-                    seed,
-                    bind_graph,
-                ),
-            None => mondrian_effects::prepare_temporal_frame_program(effect_program, request, seed),
+        let mut lighting = crate::timeline_render_plan::FrameSceneLighting::default();
+        let bind = |time, graph| {
+            let graph = lighting
+                .bind_temporal(self, placement, request, time, graph)
+                .map_err(|error| error.to_string())?;
+            bind_graph(time, graph)
+        };
+        // A one-shot caller has the same binding obligations as a resident
+        // Session. In both cases host values must precede tap expansion.
+        let mut local;
+        let session = match session {
+            Some(session) => session,
+            None => {
+                local = EffectExecutionSession::default();
+                &mut local
+            }
+        };
+        let prepared = if observes_source_grid {
+            session.prepare_source_frame_program_with_binding(effect_program, request, seed, bind)
+        } else {
+            session.prepare_temporal_frame_program_with_binding(effect_program, request, seed, bind)
         };
         prepared.map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
     }
@@ -1456,11 +1448,8 @@ impl PreparedVisualProgram {
         grid: Rational,
         session: &mut EffectExecutionSession,
     ) -> Result<PreparedEffectTemporalExecution> {
-        let effect_program = self.temporal_effect_program(placement, request)?;
-        session
-            .prepare_temporal_frame_execution(effect_program, request, |clip_time| {
-                self.temporal_frame_seed_on_grid(placement, clip_time, grid)
-            })
+        self.prepare_clip_temporal_program(placement, request, grid, Some(session))?
+            .bind_image_domain(request)
             .map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
     }
 
@@ -1619,10 +1608,17 @@ impl PreparedVisualProgram {
             self.temporal_frame_seed_on_grid(placement, request.output_time(), grid)
                 .map_err(|reason| MondrianError::EffectGraphEvaluationFailed { reason })?,
         );
+        let mut lighting = crate::timeline_render_plan::FrameSceneLighting::default();
         input
-            .prepare_time_program(&request, |time| {
-                self.temporal_frame_seed_on_grid(placement, time, grid)
-            })
+            .prepare_frame_program_with_binding(
+                &request,
+                |time| self.temporal_frame_seed_on_grid(placement, time, grid),
+                |time, graph| {
+                    lighting
+                        .bind_temporal(self, placement, &request, time, graph)
+                        .map_err(|error| error.to_string())
+                },
+            )
             .map(|program| (program, request))
             .map_err(|error| self.temporal_preparation_error(placement.clip_id, error))
     }

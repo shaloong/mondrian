@@ -904,6 +904,14 @@ mod tests {
         timeline: &TimelineExportSnapshot,
         output: &mut Option<CpuColorFrame>,
     ) -> Result<(), String> {
+        render_working_at(timeline, 0, output)
+    }
+
+    fn render_working_at(
+        timeline: &TimelineExportSnapshot,
+        frame: i64,
+        output: &mut Option<CpuColorFrame>,
+    ) -> Result<(), String> {
         let color_context = timeline
             .sequence
             .settings
@@ -929,7 +937,7 @@ mod tests {
             timeline,
             &mut context,
             &timeline.sequence,
-            0,
+            frame,
             timeline.sequence.settings.resolution,
             color_context,
             SequenceRenderTarget::Working(output),
@@ -1505,6 +1513,86 @@ mod tests {
             .fold(0.0, f32::max);
         eprintln!("Export auxiliary Float32 maximum error: {max_error:e}");
         assert!(max_error <= 1.0e-4);
+    }
+
+    #[test]
+    fn export_caustics_selects_the_first_active_sequence_light_at_the_delivery_time() {
+        use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
+        let kind = EffectType::Caustics;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            (
+                "light_type",
+                PropertyValue::Enum("first_sequence".to_owned()),
+            ),
+            (
+                "surface_color",
+                PropertyValue::Color(mondrian_core::Color::WHITE),
+            ),
+            ("surface_opacity", PropertyValue::Float(1.)),
+            ("ambient", PropertyValue::Float(1.)),
+            ("specular", PropertyValue::Float(0.)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let mut timeline = snapshot_with_effect(effect);
+        timeline.sequence.settings.frame_rate = mondrian_core::Rational::new(8, 1);
+        let light =
+            |color| SceneLight::new("ambient", SceneLightSample { color, ..Default::default() });
+        let mut first = light([0.25, 0., 0.]);
+        first.active_range = Some(
+            mondrian_core::TimelineTimeRange::new(
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 2).unwrap(),
+            )
+            .unwrap(),
+        );
+        timeline.sequence.scene_lights.push(first);
+        timeline.sequence.scene_lights.push(light([0., 0.75, 0.]));
+        let color = timeline
+            .sequence
+            .settings
+            .root_program_color_context(&timeline.color_environment)
+            .unwrap();
+        let delivery =
+            ExportDeliveryPixelContract::unmodified(ExportFrameContract::FloatMasterRgba32);
+        let boundary = export_delivery_output_boundary(&color, delivery).unwrap();
+        let mut reference = mondrian_renderer::RenderCpuColorExecutionSession::default();
+        let mut session = ExportVisualRenderSession::default();
+        for (time, expected) in [
+            (3, [0.25, 0., 0., 1.]),
+            (4, [0., 0.75, 0., 1.]),
+            (3, [0.25, 0., 0., 1.]),
+        ] {
+            let mut working = None;
+            render_working_at(&timeline, time, &mut working).unwrap();
+            let working = working.unwrap();
+            assert_eq!(working.rgba_f32().data.len(), 16 * 16);
+            for px in &working.rgba_f32().data {
+                assert!(
+                    px.iter().zip(expected).all(|(x, y)| (*x - y).abs() <= 1e-4),
+                    "{time}: {px:?} vs {expected:?}"
+                );
+            }
+            // A float master still crosses the configured output color boundary.
+            // Compare the reused delivery session to an independent working render.
+            let encoded =
+                ProgramOutputModule::execute_cpu_float(&working, &boundary, &mut reference)
+                    .unwrap()
+                    .frame
+                    .into_rgba_f32();
+            let result = render_float_auxiliary_delivery(&timeline, time, &mut session, false);
+            assert_eq!(result.len(), 16 * 16 * 4);
+            assert_eq!(encoded.data.len(), 16 * 16);
+            for (px, reference) in result.chunks_exact(4).zip(encoded.data) {
+                assert!(
+                    px.iter().zip(reference).all(|(x, y)| (*x - y).abs() <= 1e-4),
+                    "{time}: delivery {px:?} vs {reference:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -638,6 +638,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     _ => None,
                 };
+                let mut resolved = pass.clone();
                 let passes = if let EffectGpuSpatialPass::DetailPreservingUpscale { grade } = pass {
                     let plan = crate::detail_preserving_upscale_gpu::UpscaleGpuPlan::new(
                         *grade,
@@ -657,12 +658,21 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
                 } else if pass.multi_source_slots().is_some() {
-                    let plan = crate::multi_source_gpu::plan(pass, output).map_err(|error| {
-                        GpuSpatialChainBlocker::UnsupportedPass {
-                            pass: pass.name(),
-                            detail: error.to_string(),
-                        }
-                    })?;
+                    // The projection belongs to the original layer. Freeze the stage's
+                    // true origin once, before both budget admission and recording.
+                    if let EffectGpuSpatialPass::Caustics { grade, .. } = &mut resolved
+                        && grade.requires_projection()
+                        && output_bounds.origin_half_pixels() != [0, 0]
+                    {
+                        *grade = std::sync::Arc::new(grade.with_stage(output_bounds));
+                    }
+                    let plan =
+                        crate::multi_source_gpu::plan(&resolved, output).map_err(|error| {
+                            GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            }
+                        })?;
                     if !plan.fits(&wgpu::Limits::default()) {
                         return Err(GpuSpatialChainBlocker::UnsupportedPass {
                             pass: pass.name(),
@@ -1107,7 +1117,6 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 });
                 spatial_passes = spatial_passes.saturating_add(draw_passes);
                 largest_pass_count = largest_pass_count.max(passes);
-                let mut resolved = pass.clone();
                 if let EffectGpuSpatialPass::FilmGrain { origin, .. } = &mut resolved {
                     // Keep the lattice fixed when an earlier stage expands
                     // the allocation beyond the original image.
@@ -1443,6 +1452,61 @@ mod tests {
         let plan =
             gpu_spatial_chain_plan(&chromatic_aberration_removal_pipeline(), 8192, 2048).unwrap();
         assert_eq!(plan.scratch_bytes, 536_870_912);
+    }
+
+    #[test]
+    fn spatial_chain_scene_lighting_rebases_caustics_after_growth_before_admission() {
+        use mondrian_core::{ImageSampling, SceneLightFalloff, SceneLightSample, SceneLightSource};
+        use mondrian_effects::{
+            caustics::{CausticsParameters, Light},
+            CausticsGrade, GrowBoundsGrade, MultiSourceEffect, SceneLighting, SceneProjection,
+        };
+        use std::sync::Arc;
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let key = Arc::new(
+            SceneLighting::freeze(&[SceneLightSample {
+                source: SceneLightSource::Point {
+                    position: [4., 5., 6.],
+                    falloff: SceneLightFalloff::None,
+                },
+                ..Default::default()
+            }])
+            .unwrap(),
+        );
+        let grade = CausticsGrade::new(CausticsParameters {
+            light_type: Light::FirstSequence,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::GrowBounds { grade: GrowBoundsGrade::new(2.).unwrap() });
+        graph.append_multi_source(
+            MultiSourceEffect::Caustics(Arc::new(grade.clone())),
+            [None; 3],
+        );
+        let graph = compile_reference_render_graph(graph.finish())
+            .unwrap()
+            .bind_scene_lighting(Some(&key), None);
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+            .unwrap()
+            .with_image_sampling(sampling);
+        assert!(pipeline.requires_scene_projection());
+        assert!(gpu_spatial_chain_plan(&pipeline, 16, 12).is_err());
+        let projected = pipeline.with_scene_projection(Some(
+            SceneProjection::from_layer([2., 1., 8., 0., -1., 3.], sampling).unwrap(),
+        ));
+        let plan = gpu_spatial_chain_plan(&projected, 16, 12).unwrap();
+        let Some(GpuSpatialStagePlan::Spatial {
+            pass: EffectGpuSpatialPass::Caustics { grade: actual, .. },
+            ..
+        }) = plan.stages.last()
+        else {
+            panic!("missing projected caustics stage")
+        };
+        let expected = grade.with_scene_lighting(key).with_projection(Some(
+            SceneProjection::from_layer([2., 1., 2., 0., -1., 5.], sampling).unwrap(),
+        ));
+        assert_eq!(actual.as_ref(), &expected);
     }
 
     #[test]
