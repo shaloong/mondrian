@@ -6,8 +6,8 @@ const LENS_FOUR_TAPS = array<vec2<i32>, 4>(
 
 struct LensControls {
     highlight: vec4<f32>, // gain, threshold, saturation, linear
-    luminance: vec4<f32>,
-    radius_map: vec4<f32>, // physical radius, focus, invert, map bound
+    luminance: vec4<f32>, // working luminance coefficients, depth slope or zero
+    radius_map: vec4<f32>, // maximum radius, focus, inversion or half-band, map bound
     axes: vec4<f32>, // px/unit x/y, and the major axis direction
     footprint: vec4<f32>, // longest and shortest singular values, body/rim footprint
     map_x: vec4<f32>, // X row of the map affine, nearest flag
@@ -106,8 +106,13 @@ fn fs_lens_reduce(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
 }
 
 fn lens_level(source: texture_2d<f32>, uv: vec2<f32>, level: u32, repeat_edges: bool) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(source, level));
+    return lens_level_at(source, uv * size, level, repeat_edges);
+}
+
+fn lens_level_at(source: texture_2d<f32>, center: vec2<f32>, level: u32, repeat_edges: bool) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(source, level));
-    let unbounded = uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let unbounded = center - vec2<f32>(0.5);
     if (!repeat_edges && (any(unbounded <= vec2<f32>(-1.0)) || any(unbounded >= vec2<f32>(size)))) {
         return vec4<f32>(0.0);
     }
@@ -155,12 +160,22 @@ fn lens_nearest_map(uv: vec2<f32>, repeat_edges: bool) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
+// Keep nearest-cell and sharp-band decisions on the same side of
+// representable boundaries as the scalar evaluation, including exact ties.
+fn depth_dot(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let xy = round32(round32(a.x * b.x) + round32(a.y * b.y));
+    return round32(xy + round32(a.z * b.z));
+}
+
 fn lens_radius(local_center: vec2<f32>) -> f32 {
     if (lens.radius_map.w == 0.0) {
         return lens.radius_map.x;
     }
     let p = vec3<f32>(local_center, 1.0);
-    let uv = vec2<f32>(dot(lens.map_x.xyz, p), dot(lens.map_y.xyz, p));
+    var uv = vec2<f32>(dot(lens.map_x.xyz, p), dot(lens.map_y.xyz, p));
+    if (lens.luminance.w > 0.0) {
+        uv = vec2<f32>(depth_dot(lens.map_x.xyz, p), depth_dot(lens.map_y.xyz, p));
+    }
     var rgba: vec4<f32>;
     if (lens.map_x.w != 0.0) {
         rgba = lens_nearest_map(uv, lens.options.z == 1u);
@@ -168,8 +183,18 @@ fn lens_radius(local_center: vec2<f32>) -> f32 {
         rgba = lens_level(lens_map, uv, 0u, lens.options.z == 1u);
     }
     let channel = lens.options.x;
-    let value = clamp(select(dot(rgba.rgb, lens.luminance.rgb), rgba[min(channel - 1u, 3u)],
+    var value = clamp(select(dot(rgba.rgb, lens.luminance.rgb), rgba[min(channel - 1u, 3u)],
         channel != 0u), 0.0, 1.0);
+    if (lens.luminance.w > 0.0 && channel == 0u) {
+        value = clamp(depth_dot(rgba.rgb, lens.luminance.rgb), 0.0, 1.0);
+    }
+    // A positive slope selects an explicit depth band. Legacy lens
+    // packets keep luminance.w at zero, with radius_map.z as the invert flag.
+    if (lens.luminance.w > 0.0) {
+        let outside = abs(value - lens.radius_map.y) - lens.radius_map.z;
+        if (outside <= lens.map_y.w) { return 0.0; }
+        return lens.radius_map.x * min(1.0, outside * lens.luminance.w);
+    }
     let mapped = select(value, 1.0 - value, lens.radius_map.z != 0.0);
     let distance = abs(mapped - lens.radius_map.y);
     return select(lens.radius_map.x * distance, 0.0, distance <= lens.map_y.w);
@@ -211,7 +236,11 @@ fn fs_lens_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
         for (var sub = 0u; sub < count; sub += 1u) {
             let shift = ((f32(sub) + 0.5) / f32(count) - 0.5) * major[sample.rim];
             let point = origin + shift * lens.axes.zw;
-            sum += weight * lens_at(point / extent, lod[sample.rim]);
+            if (lens.luminance.w > 0.0 && lens.footprint.y == 0.0) {
+                sum += weight * lens_level_at(lens_emission, point, 0u, true);
+            } else {
+                sum += weight * lens_at(point / extent, lod[sample.rim]);
+            }
         }
     }
     return lens_finish(sum);

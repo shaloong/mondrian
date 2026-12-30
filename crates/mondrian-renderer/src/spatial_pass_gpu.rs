@@ -5677,6 +5677,7 @@ mod tests {
     mod ball_action;
     mod box_blur_tests;
     mod chroma_key;
+    mod depth_blur;
     mod directional_blur;
     mod equalize;
     mod eyedropper_fill;

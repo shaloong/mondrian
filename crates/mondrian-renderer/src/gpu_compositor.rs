@@ -6368,6 +6368,7 @@ mod tests {
     mod color_offset;
     mod convolution;
     mod crop_zoom;
+    mod depth_blur;
     mod directional_blur;
     mod drop_shadow;
     mod emboss;
@@ -21119,6 +21120,7 @@ colorspaces:
                 mondrian_effects::EffectRenderOp::Glass { .. }
                     | mondrian_effects::EffectRenderOp::VectorBlur { .. }
                     | mondrian_effects::EffectRenderOp::CameraLensBlur { .. }
+                    | mondrian_effects::EffectRenderOp::DepthBlur { .. }
                     | mondrian_effects::EffectRenderOp::SurfaceMap { .. }
                     | mondrian_effects::EffectRenderOp::LightingEffects { .. }
             );

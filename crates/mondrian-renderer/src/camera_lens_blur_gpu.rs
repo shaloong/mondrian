@@ -82,7 +82,14 @@ impl CameraLensBlurGpu {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
-            source: wgpu::ShaderSource::Wgsl(include_str!("camera_lens_blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("float_pair.wgsl"),
+                    "\n",
+                    include_str!("camera_lens_blur.wgsl"),
+                )
+                .into(),
+            ),
         });
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
