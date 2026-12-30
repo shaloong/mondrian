@@ -400,6 +400,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     | EffectGpuSpatialPass::Emboss { .. }
                     | EffectGpuSpatialPass::FindEdges { .. }
                     | EffectGpuSpatialPass::Offset { .. }
+                    | EffectGpuSpatialPass::ColorOffset { .. }
                     | EffectGpuSpatialPass::Bevel { .. }
                     | EffectGpuSpatialPass::Flip { .. } => {
                         Some(EffectSpatialGpu::SPATIAL_UNIFORM_BYTES)

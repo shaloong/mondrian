@@ -1257,53 +1257,54 @@ fn linear_key_coverage(rgb: vec3<f32>) -> f32 {
     return 1.0 - near;
 }
 
-/// Linear colour key: moves coverage only, leaving the authored colour untouched.
-/// Resolves one source column for the colour offset, matching the CPU index rules.
-fn color_offset_index(value: f32, extent: f32, overflow: f32) -> i32 {
-    let limit = max(extent - 1.0, 0.0);
-    if (overflow < 1.5) {
-        let floored = floor(value);
-        let wrapped = floored - floor(floored / extent) * extent;
-        return i32(clamp(wrapped, 0.0, limit));
-    }
-    if (overflow < 2.5) {
-        return i32(floor(clamp(value, 0.0, limit) + 0.5));
-    }
-    let period = max(2.0 * limit, 1.0);
-    let floored = floor(value);
-    let folded = floored - floor(floored / period) * period;
-    if (folded <= limit) {
-        return i32(clamp(folded, 0.0, limit));
-    }
-    return i32(clamp(period - folded, 0.0, limit));
+// Each phase origin has already been reduced to the appropriate period.
+fn color_offset_index(x: i32, width: i32, mode: i32) -> i32 {
+    if mode == 2 { return clamp(x, 0, width - 1); }
+    if mode == 1 { return select(x, x - width, x >= width); }
+    let period = 2 * (width - 1);
+    let v = select(x, x - period, x >= period);
+    return min(v, period - v);
 }
 
-/// Reads one channel at a fractional column with bilinear interpolation.
-fn color_offset_channel(column: f32, row: i32, channel: i32) -> f32 {
-    let width = uniforms.size.x;
-    let overflow = uniforms.params.w;
-    let left = floor(column);
-    let fraction = column - left;
-    let low = load_clamped(vec2<i32>(color_offset_index(left, width, overflow), row))[channel];
-    let high = load_clamped(vec2<i32>(color_offset_index(left + 1.0, width, overflow), row))[channel];
-    return mix(low, high, fraction);
+fn color_offset_channel(p: vec2i, original: vec4f, c: i32) -> f32 {
+    let origin = i32(uniforms.params[c]);
+    let weights = vec2f(uniforms.extra[c], uniforms.aces[c]);
+    if origin == 0 && weights.y == 0. { return original[c]; }
+
+    let width = i32(uniforms.size.x);
+    let mode = i32(uniforms.params.w);
+    let x = p.x + origin;
+    let first = color_offset_index(x, width, mode);
+    let second = color_offset_index(x + 1, width, mode);
+    let left = textureLoad(src, vec2i(first, p.y), 0);
+    let legacy = uniforms.extra.w == 0.;
+    if weights.y == 0. || first == second {
+        return select(0., left[c], legacy || left.a > 0.);
+    }
+    let right = textureLoad(src, vec2i(second, p.y), 0);
+    if legacy { return left[c] * weights.x + right[c] * weights.y; }
+
+    let a = weights.x * clamp(left.a, 0., 1.);
+    let b = weights.y * clamp(right.a, 0., 1.);
+    if a == 0. { return select(right[c], 0., b == 0.); }
+    if b == 0. { return left[c]; }
+    return (left[c] * a + right[c] * b) / (a + b);
 }
 
 @fragment
-fn fs_color_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let original = load_clamped(pixel);
-    if (original.a <= 0.0) {
-        return original;
-    }
-    let column = f32(pixel.x);
-    let shifted = vec3<f32>(
-        color_offset_channel(column - uniforms.params.x, pixel.y, 0),
-        color_offset_channel(column - uniforms.params.y, pixel.y, 1),
-        color_offset_channel(column - uniforms.params.z, pixel.y, 2),
+fn fs_color_offset(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let p = vec2i(position.xy);
+    let original = textureLoad(src, p, 0);
+    if original.a <= 0. { return original; }
+    return vec4f(
+        color_offset_channel(p, original, 0),
+        color_offset_channel(p, original, 1),
+        color_offset_channel(p, original, 2),
+        original.a,
     );
-    return vec4<f32>(shifted, original.a);
 }
+
+/// Linear colour key moves coverage only, leaving the authored colour untouched.
 @fragment
 fn fs_linear_color_key(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(max(position.xy, vec2<f32>(0.0))));

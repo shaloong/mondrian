@@ -179,42 +179,6 @@ impl EffectSpatialGpu {
         Ok(destination.clone())
     }
 
-    /// Records the colour offset stage.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_color_offset(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::ColorOffset,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-
     /// Records the split stage.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_split(
@@ -2066,7 +2030,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Plasma { .. } => Ok(0),
             EffectGpuSpatialPass::Split { .. } => Ok(1),
             EffectGpuSpatialPass::LinearColorKey { .. } => Ok(1),
-            EffectGpuSpatialPass::ColorOffset { .. } => Ok(1),
+            EffectGpuSpatialPass::ColorOffset { .. } => Ok(0),
             // At most two draws: the horizontal difference plane feeds one
             // composite that folds the vertical average into the matte, so the
             // pool is `pass_count + 1` = three textures. At UHD that is
@@ -2742,17 +2706,15 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::ColorOffset { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_color_offset(
+                self.record_uniform_pass(
                     device,
                     encoder,
-                    params,
-                    extra,
+                    Kernel::ColorOffset,
+                    grade.gpu_controls_for_width(source.width()),
                     source,
                     destination,
-                    width,
-                    height,
                 );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Split { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -6980,10 +6942,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     #[test]
     fn gpu_color_offset_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU colour offset parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for colour offset");
+        let executor = EffectSpatialGpu::new(&context.device);
         let width = 11_u32;
         let height = 5_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -6995,6 +6956,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         pixels[16] = [0.0, 0.0, 0.0, 0.0];
         pixels[39] = [2.5, -0.75, 1.25, 0.5];
+        pixels[43] = [4., -3., 11., 0.];
+        pixels[44] = [1.7, -0.5, 0.3, 1e-12];
         let grades = [
             mondrian_effects::ColorOffsetGrade::new(
                 [2.0, 0.0, -1.0],
@@ -7011,6 +6974,21 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 mondrian_effects::ColorOffsetOverflow::Mirror,
             )
             .expect("mirror grade"),
+            mondrian_effects::ColorOffsetGrade::new(
+                [1_000_000. - 0.0625, -1_000_000. + 0.125, 1e-8],
+                mondrian_effects::ColorOffsetOverflow::Mirror,
+            )
+            .expect("large mirror phases"),
+            mondrian_effects::ColorOffsetGrade::new(
+                [1_000_000. - 0.0625, -1_000_000. + 0.125, -1e-8],
+                mondrian_effects::ColorOffsetOverflow::Wrap,
+            )
+            .expect("large wrap phases"),
+            mondrian_effects::ColorOffsetGrade::new(
+                [11.25, -11.25, 1e-8],
+                mondrian_effects::ColorOffsetOverflow::Clamp,
+            )
+            .expect("clamped fractional phases"),
         ];
         for grade in grades {
             let mut cpu = pixels.clone();
@@ -7020,22 +6998,21 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 height as usize,
                 grade,
             ));
-            let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
             let destination = scratch(&context, width, height, 1);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.color-offset-encoder"),
                 });
-            let (params, extra) = grade.gpu_controls();
+            let pass = EffectGpuSpatialPass::ColorOffset { grade };
+            assert_eq!(EffectSpatialGpu::texture_pass_count(&pass), Ok(0));
             let output = executor
-                .record_color_offset(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
+                    &pass,
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
