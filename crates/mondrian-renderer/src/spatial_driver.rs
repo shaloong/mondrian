@@ -398,6 +398,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::CropZoom { .. }
                     | EffectGpuSpatialPass::Convolution { .. }
                     | EffectGpuSpatialPass::Emboss { .. }
+                    | EffectGpuSpatialPass::ColorEmboss { .. }
                     | EffectGpuSpatialPass::FindEdges { .. }
                     | EffectGpuSpatialPass::Offset { .. }
                     | EffectGpuSpatialPass::ColorOffset { .. }

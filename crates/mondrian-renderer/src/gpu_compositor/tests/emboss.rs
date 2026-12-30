@@ -70,3 +70,13 @@ fn spatial_chain_emboss_preserves_coverage_and_stage_order() {
         },
     );
 }
+
+#[test]
+fn spatial_chain_color_emboss_preserves_coverage_and_stage_order() {
+    compare_relief_chain(
+        |[direction, relief, contrast, blend]| EffectRenderOp::ColorEmboss {
+            grade: mondrian_effects::ColorEmbossGrade::new(direction, relief, contrast, blend)
+                .unwrap(),
+        },
+    );
+}

@@ -634,10 +634,11 @@ fn relief_rounded(v: vec3f) -> vec3f {
     return bitcast<vec3f>(select(bits, vec3u(0u), bits == vec3u(0x80000000u)));
 }
 
-fn relief_sample(p: vec2i) -> vec3f {
+fn relief_sample(p: vec2i, colour: bool) -> vec3f {
     let texel = load_clamped(p);
     let alpha = clamp(texel.a, 0., 1.);
     if alpha <= 0. { return vec3f(0.); }
+    if colour { return relief_rounded(texel.rgb * alpha); }
     let weighted = relief_rounded(texel.rgb * uniforms.extra.xyz);
     let rg = relief_rounded(vec3f(weighted.r + weighted.g));
     return relief_rounded((rg + vec3f(weighted.b)) * alpha);
@@ -647,7 +648,7 @@ fn relief_sum(a: vec3f, b: vec3f, c: vec3f) -> vec3f {
     return relief_rounded(relief_rounded(a + 2. * b) + c);
 }
 
-fn directional_relief(p: vec2i) -> vec4f {
+fn directional_relief(p: vec2i, colour: bool) -> vec4f {
     let centre = textureLoad(src, p, 0);
     let controls = uniforms.params;
     let blend = controls.w;
@@ -657,14 +658,14 @@ fn directional_relief(p: vec2i) -> vec4f {
     var value = vec3f(0.5);
     let gain = uniforms.extra.w;
     if controls.z != 0. && gain != 0. {
-        let tl = relief_sample(p + vec2(-1, -1));
-        let t = relief_sample(p + vec2(0, -1));
-        let tr = relief_sample(p + vec2(1, -1));
-        let l = relief_sample(p + vec2(-1, 0));
-        let r = relief_sample(p + vec2(1, 0));
-        let bl = relief_sample(p + vec2(-1, 1));
-        let b = relief_sample(p + vec2(0, 1));
-        let br = relief_sample(p + vec2(1, 1));
+        let tl = relief_sample(p + vec2(-1, -1), colour);
+        let t = relief_sample(p + vec2(0, -1), colour);
+        let tr = relief_sample(p + vec2(1, -1), colour);
+        let l = relief_sample(p + vec2(-1, 0), colour);
+        let r = relief_sample(p + vec2(1, 0), colour);
+        let bl = relief_sample(p + vec2(-1, 1), colour);
+        let b = relief_sample(p + vec2(0, 1), colour);
+        let br = relief_sample(p + vec2(1, 1), colour);
         let gx = relief_sum(tr, r, br) - relief_sum(tl, l, bl);
         let gy = relief_sum(bl, b, br) - relief_sum(tl, t, tr);
         let derivative = relief_rounded(gx * controls.x) - relief_rounded(gy * controls.y);
@@ -677,33 +678,12 @@ fn directional_relief(p: vec2i) -> vec4f {
 
 @fragment
 fn fs_emboss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return directional_relief(vec2i(position.xy));
+    return directional_relief(vec2i(position.xy), false);
 }
 
 @fragment
 fn fs_color_emboss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let center = premultiply(load_clamped(pixel));
-    if (center.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let left = premultiply(load_clamped(pixel + vec2<i32>(-1, 0)));
-    let right = premultiply(load_clamped(pixel + vec2<i32>(1, 0)));
-    let top = premultiply(load_clamped(pixel + vec2<i32>(0, -1)));
-    let bottom = premultiply(load_clamped(pixel + vec2<i32>(0, 1)));
-    let top_left = premultiply(load_clamped(pixel + vec2<i32>(-1, -1)));
-    let top_right = premultiply(load_clamped(pixel + vec2<i32>(1, -1)));
-    let bottom_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 1)));
-    let bottom_right = premultiply(load_clamped(pixel + vec2<i32>(1, 1)));
-    let horizontal = (top_right.rgb + 2.0 * right.rgb + bottom_right.rgb)
-        - (top_left.rgb + 2.0 * left.rgb + bottom_left.rgb);
-    let vertical = (bottom_left.rgb + 2.0 * bottom.rgb + bottom_right.rgb)
-        - (top_left.rgb + 2.0 * top.rgb + top_right.rgb);
-    let derivative = horizontal * uniforms.params.x - vertical * uniforms.params.y;
-    let value = vec3<f32>(0.5) + derivative * uniforms.params.z;
-    let blend = clamp(uniforms.params.w, 0.0, 1.0);
-    let mixed = value * (1.0 - blend) + center.rgb * blend;
-    return unpremultiply(vec4<f32>(mixed, center.a));
+    return directional_relief(vec2i(position.xy), true);
 }
 
 fn sample_bilinear_premultiplied(x: f32, y: f32) -> vec4<f32> {
