@@ -115,7 +115,7 @@ impl BoxBlurPlan {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct AxisUniform {
+pub(super) struct AxisUniform {
     length: u32,
     vertical: u32,
     radius: u32,
@@ -126,70 +126,7 @@ struct AxisUniform {
     outer: f32,
 }
 
-pub(super) struct WideBox {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
-}
-
-impl WideBox {
-    fn new(device: &wgpu::Device) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            ty,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: LABEL,
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                ),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<AxisUniform>() as u64
-                        ),
-                    },
-                ),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: LABEL,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: LABEL,
-            source: wgpu::ShaderSource::Wgsl(include_str!("box_blur.wgsl").into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: LABEL,
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("blur"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Self { layout, pipeline }
-    }
-}
+pub(super) type WideBox = super::compute::ImageCompute<AxisUniform>;
 
 impl EffectSpatialGpu {
     pub(crate) fn record_box_blur(
@@ -219,7 +156,16 @@ impl EffectSpatialGpu {
         }
         let views = outputs.map(|t| t.create_view(&Default::default()));
         let input = source.create_view(&Default::default());
-        let wide = plan.compute().then(|| self.wide_box.get_or_init(|| WideBox::new(device)));
+        let wide = plan.compute().then(|| {
+            self.wide_box.get_or_init(|| {
+                WideBox::new(
+                    device,
+                    "mondrian.effect-spatial.box-blur",
+                    include_str!("box_blur.wgsl"),
+                    "blur",
+                )
+            })
+        });
         let kernel = plan.kernel;
         // First/last have unique coverage flags. Inside the loop, the
         // read/write views and the axis repeat with period two.
@@ -244,44 +190,34 @@ impl EffectSpatialGpu {
                 2 + dst
             };
             let group = groups[slot].get_or_insert_with(|| {
-                let uniform = |contents: &[u8]| {
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: LABEL,
-                        contents,
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    })
-                };
-                let src = wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(read),
-                };
                 if let Some(wide) = wide {
-                    let buffer = uniform(bytemuck::bytes_of(&AxisUniform {
-                        length,
-                        vertical: vertical.into(),
-                        radius: kernel.whole_radius(),
-                        repeat_edge: plan.repeat.into(),
-                        fraction: kernel.fraction(),
-                        normalization: kernel.normalization(),
-                        coverage: u32::from(first) | (u32::from(last) << 1),
-                        outer: kernel.outer(),
-                    }));
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: LABEL,
-                        layout: &wide.layout,
-                        entries: &[
-                            src,
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(output),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: buffer.as_entire_binding(),
-                            },
-                        ],
-                    })
+                    wide.bind(
+                        device,
+                        read,
+                        output,
+                        &AxisUniform {
+                            length,
+                            vertical: vertical.into(),
+                            radius: kernel.whole_radius(),
+                            repeat_edge: plan.repeat.into(),
+                            fraction: kernel.fraction(),
+                            normalization: kernel.normalization(),
+                            coverage: u32::from(first) | (u32::from(last) << 1),
+                            outer: kernel.outer(),
+                        },
+                    )
                 } else {
+                    let uniform = |contents: &[u8]| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: LABEL,
+                            contents,
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        })
+                    };
+                    let src = wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(read),
+                    };
                     let buffer = uniform(bytemuck::bytes_of(&SpatialPassUniform {
                         size: [width as f32, height as f32, 0., 0.],
                         params: [
@@ -312,18 +248,12 @@ impl EffectSpatialGpu {
                 }
             });
             if let Some(wide) = wide {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: LABEL,
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&wide.pipeline);
-                pass.set_bind_group(0, &*group, &[]);
                 let blocks = if kernel.whole_radius() >= length - 1 {
                     1
                 } else {
                     length.div_ceil(GROUP)
                 };
-                pass.dispatch_workgroups(blocks, lines, 1);
+                wide.dispatch(encoder, group, blocks, lines);
             } else {
                 self.pipelines.draw_bound(encoder, Kernel::BoxBlur, output, group);
             }

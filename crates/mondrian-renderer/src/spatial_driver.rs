@@ -322,6 +322,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             storage_payload(plan.gpu_packet_byte_limit())?
                         }
                     }
+                    EffectGpuSpatialPass::Sharpen { grade } => {
+                        Some(std::mem::size_of_val(&grade.gpu_controls()) as u64)
+                    }
                     EffectGpuSpatialPass::RadialBlur { grade } => storage_payload(
                         grade.projection_bytes(output.width(), output.height()).max(48) as u64,
                     )?,

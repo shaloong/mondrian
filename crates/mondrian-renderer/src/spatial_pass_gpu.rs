@@ -21,6 +21,7 @@
 //!   exposures use a symmetric stencil of integer offsets.
 
 mod box_filter;
+mod compute;
 pub(crate) use box_filter::BoxBlurPlan;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
@@ -64,6 +65,7 @@ pub(crate) enum EffectSpatialGpuError {
 /// Reusable pipelines for GPU spatial effect passes.
 pub(crate) struct EffectSpatialGpu {
     wide_box: std::sync::OnceLock<box_filter::WideBox>,
+    sharpen: std::sync::OnceLock<compute::Sharpen>,
     bilateral: std::sync::OnceLock<crate::bilateral_gpu::BilateralGpu>,
     mask_deformation: std::sync::OnceLock<crate::mask_deformation_gpu::MaskDeformationGpu>,
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
@@ -102,6 +104,7 @@ impl EffectSpatialGpu {
         Self {
             pipelines: Pipelines::new(device),
             wide_box: std::sync::OnceLock::new(),
+            sharpen: std::sync::OnceLock::new(),
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
             mask_path_stroke: std::sync::OnceLock::new(),
@@ -1875,6 +1878,7 @@ impl EffectSpatialGpu {
         pass: &EffectGpuSpatialPass,
     ) -> Result<u32, EffectSpatialGpuError> {
         match pass {
+            EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
@@ -2136,6 +2140,29 @@ impl EffectSpatialGpu {
         }
         // Single-pass kernels write one texture and need no scratch pool.
         match pass {
+            EffectGpuSpatialPass::Sharpen { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if destination.size() != source.size()
+                    || destination.format() != wgpu::TextureFormat::Rgba32Float
+                    || !destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
+                {
+                    return Err(EffectSpatialGpuError::UnsupportedPass("sharpen_output"));
+                }
+                let kernel = self.sharpen.get_or_init(|| compute::Sharpen::sharpen(device));
+                let group = kernel.bind(
+                    device,
+                    &source.create_view(&Default::default()),
+                    &destination.create_view(&Default::default()),
+                    &grade.gpu_controls(),
+                );
+                kernel.dispatch(
+                    encoder,
+                    &group,
+                    source.width().div_ceil(16),
+                    source.height().div_ceil(16),
+                );
+                return Ok(destination.clone());
+            }
             EffectGpuSpatialPass::UnsharpMask { gain, radius, threshold } => {
                 return self.record_unsharp_mask(
                     device,
@@ -5935,6 +5962,7 @@ mod tests {
     mod lens_distortion;
     mod plasma;
     mod radial_blur;
+    mod sharpen;
     mod wave_warp;
 
     use super::*;

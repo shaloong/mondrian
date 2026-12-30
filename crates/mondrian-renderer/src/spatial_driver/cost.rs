@@ -387,6 +387,9 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
+        return 2.5;
+    }
     if let EffectGpuSpatialPass::RadialBlur { grade } = pass {
         return 1. + 0.38 * f64::from(grade.taps());
     }
@@ -605,6 +608,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
+        return 8.;
+    }
     if let EffectGpuSpatialPass::RadialBlur { grade } = pass {
         let tap = match grade.mode() {
             mondrian_effects::RadialBlurMode::Spin => 4.5,

@@ -1712,10 +1712,13 @@ impl GpuFrameCompositor {
                                 detail: error.to_string(),
                             }
                         })?;
-                    // Only the wide-window compute path needs writable storage.
+                    // Storage bindings are required only by compute outputs.
                     // The resource pool keys allocations by usage as well as size.
-                    let usage =
-                        box_plan.map_or(wgpu::TextureUsages::empty(), |p| p.additional_usage());
+                    let usage = if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
+                        wgpu::TextureUsages::STORAGE_BINDING
+                    } else {
+                        box_plan.map_or(wgpu::TextureUsages::empty(), |p| p.additional_usage())
+                    };
                     let output = create_working_resource_with_usage(
                         device,
                         ids,
@@ -6054,6 +6057,7 @@ mod tests {
     mod point_color;
     mod radial_blur;
     mod scatter;
+    mod sharpen;
     mod spatial_parity;
     mod surface_map;
     mod wave_warp;
