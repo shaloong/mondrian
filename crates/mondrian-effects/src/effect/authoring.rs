@@ -277,6 +277,7 @@ const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
 const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
 const OFFSET_GRID: &str = "offset_reference_grid_v1";
+const MIRROR_GRID: &str = "mirror_reference_grid_v1";
 
 /// The first Twirl descriptor represented degrees as an unbounded unitless
 /// float. This is a read-only admission rule, not a schema rewrite. Validate
@@ -328,6 +329,7 @@ pub(super) fn initialize_instance(
         EffectType::Flip => (FLIP_GRID, crate::flip::FLIP_MAX_CENTRE_PIXELS),
         EffectType::RadialBlur => (RADIAL_GRID, f32::MAX),
         EffectType::Spherize => (SPHERIZE_GRID, f32::MAX),
+        EffectType::Mirror => (MIRROR_GRID, crate::MIRROR_MAX_CENTRE_PIXELS),
         EffectType::Twirl => (TWIRL_GRID, f32::MAX),
         EffectType::Magnify => (MAGNIFY_GRID, f32::MAX),
         EffectType::LensDistortion => (

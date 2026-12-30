@@ -7622,6 +7622,83 @@ fn mirror_authored_state_reaches_the_operation() {
 }
 
 #[test]
+fn mirror_preserves_authored_coordinates_in_legacy_and_project_bound_graphs() {
+    let ty = EffectType::Mirror;
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node = instantiate_effect_node_with_project_geometry(ty.clone(), geometry).unwrap();
+    let mut legacy = instantiate_effect_node(ty.clone()).unwrap();
+    for key in ["centre_x", "centre_y", "angle"] {
+        let path = ty.property_path(key);
+        assert_eq!(
+            node.properties.property(&path).unwrap().descriptor,
+            legacy.properties.property(&path).unwrap().descriptor,
+        );
+    }
+    for effect in [&mut node, &mut legacy] {
+        for (time, angle) in [(0, 0.), (12, 90.)] {
+            effect
+                .properties
+                .set_keyframe(
+                    &ty.property_path("angle"),
+                    Keyframe::linear(tt(time), PropertyValue::Float(angle)),
+                )
+                .unwrap();
+        }
+    }
+    let compile = |effect: &EffectNode, t| {
+        let restored =
+            serde_json::from_str::<EffectNode>(&serde_json::to_string(effect).unwrap()).unwrap();
+        assert_eq!(&restored, effect);
+        compile_clip_effect_graph(&[restored], &[], tt(t), TEST_WORKING_SPACE).unwrap()
+    };
+    for (time, angle, scratch) in [(0, 0., 0), (6, 45., 1), (12, 90., 0)] {
+        let graph = compile(&node, time);
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::Mirror { grade },
+            node_id,
+        }] = pipeline.stages()
+        else {
+            panic!("one mirror pass required")
+        };
+        assert_eq!(grade.angle_degrees(), angle);
+        assert_eq!(grade.centre(), [959.5, 539.5]);
+        assert_eq!(grade.reference_grid(), Some([1920, 1080]));
+        assert_eq!(
+            graph.node_execution_modes(*node_id),
+            Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+        );
+        assert_eq!(
+            graph.execution_envelope().aggregate().roi_propagation,
+            crate::EffectRoiPropagation::FullFrame
+        );
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Mirror {
+                grade: *grade
+            }),
+            scratch
+        );
+
+        let old = compile(&legacy, time);
+        let old_grade = mirror_op(old.graph()).unwrap();
+        assert_eq!(old_grade.centre(), [128., 128.]);
+        assert_eq!(old_grade.angle_degrees(), angle);
+        assert_eq!(old_grade.reference_grid(), None);
+    }
+    let mut literal = node.clone();
+    literal.params = serde_json::json!({});
+    assert_ne!(
+        compile(&node, 6).semantic_fingerprint(),
+        compile(&literal, 6).semantic_fingerprint()
+    );
+    node.params["mirror_reference_grid_v1"] = serde_json::json!([0, 1080]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
 fn mirror_rejects_author_values_outside_the_declared_ranges() {
     // The list leaves the angle unbounded, so the graph builder is the place
     // that has to reject an angle the trigonometric reduction cannot carry.

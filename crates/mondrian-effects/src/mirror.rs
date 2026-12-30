@@ -3,32 +3,20 @@
 //! The effect reflects the frame across a line that passes through the authored
 //! centre at the authored angle: everything on the positive side of the axis is
 //! kept as it is, and the opposite half is filled with the reflected picture.
-//! The result is perfectly symmetric about the axis, which is what makes it
-//! useful for symmetrical compositions.
 //!
-//! The mapping is a pure inverse resampling — destination pixel in, source
-//! pixel out — so the kernel carries no state and does not depend on the
-//! processing order. Reflection is its own inverse, so applying the same mirror
-//! twice restores the kept half exactly and leaves the other half defined by the
-//! first pass; the kernel therefore reads from a snapshot.
-//!
-//! The kernel works on premultiplied colour in the working scene-linear space
-//! and never clamps colour; coverage is capped at one by the shared
-//! unpremultiply helper.
+//! Angles increase clockwise on screen. A horizontal axis reflects the lower
+//! half upwards. Rotating the axis by half a turn exchanges the two sides.
+//! A reference grid keeps the line and its reflection stable in previews.
+//! Integral samples are copied verbatim, while fractional samples interpolate
+//! colour and coverage together in the associated domain.
 
-use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+mod projection;
+use projection::{Projection, FRACTION, UNIT};
 
 /// Largest magnitude accepted for the authored axis angle, in degrees.
-///
-/// The list leaves the angle unbounded. The cap keeps the trigonometric
-/// reduction exact enough to round-trip between paths in `f32`.
 pub const MIRROR_MAX_ANGLE_DEGREES: f32 = 360_000.0;
 
 /// Largest magnitude accepted for an authored centre coordinate, in pixels.
-///
-/// A centre far outside the frame puts every pixel on one side of the axis,
-/// which is a well defined identity; the cap only rejects absurd values.
 pub const MIRROR_MAX_CENTRE_PIXELS: f32 = 1_000_000.0;
 
 /// Errors raised when author values cannot describe an executable mirror.
@@ -62,6 +50,7 @@ impl std::error::Error for MirrorError {}
 pub struct MirrorGrade {
     angle_degrees: f32,
     centre: [f32; 2],
+    reference_grid: Option<[u32; 2]>,
 }
 
 impl MirrorGrade {
@@ -77,7 +66,25 @@ impl MirrorGrade {
         {
             return Err(MirrorError::Centre);
         }
-        Ok(Self { angle_degrees, centre })
+        Ok(Self { angle_degrees, centre, reference_grid: None })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, MirrorError> {
+        if grid.contains(&0) {
+            return Err(MirrorError::Centre);
+        }
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    pub(crate) fn reference_grid(self) -> Option<[u32; 2]> {
+        self.reference_grid
+    }
+
+    /// Axis-aligned mirrors only read pixels on or beyond the current line
+    /// in traversal order. Oblique mirrors need an immutable source plane.
+    pub const fn is_axis_aligned(&self) -> bool {
+        self.angle_degrees % 90. == 0.
     }
 
     /// Direction of the mirror axis, in degrees.
@@ -93,12 +100,19 @@ impl MirrorGrade {
     /// Unit normal of the mirror axis: pixels with a non-negative signed
     /// distance to the axis keep their own colour.
     pub fn axis_normal(&self) -> [f64; 2] {
-        let radians = f64::from(self.angle_degrees).to_radians();
-        let (sin, cos) = radians.sin_cos();
-        [-sin, cos]
+        match self.angle_degrees % 360. {
+            0. => [0., 1.],
+            90. | -270. => [-1., 0.],
+            180. | -180. => [0., -1.],
+            270. | -90. => [1., 0.],
+            angle => {
+                let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+                [-sin, cos]
+            }
+        }
     }
 
-    /// Uniform packing for the GPU pass: `[centre_x, centre_y, angle, 0]`.
+    /// Authored controls for tools. The projected GPU pass uses [`Self::gpu_words`].
     pub fn gpu_controls(&self) -> [f32; 4] {
         [self.centre[0], self.centre[1], self.angle_degrees, 0.0]
     }
@@ -137,53 +151,256 @@ pub(crate) fn apply_mirror_f32_controlled<E>(
         return Ok(false);
     }
 
-    let normal = grade.axis_normal();
-    // The signed distance is linear in the pixel position, so the smallest value
-    // over the frame is attained at a corner. When even that corner sits on the
-    // kept side nothing is reflected and the frame stays untouched.
-    let max_column = (width - 1) as f64;
-    let max_row = (height - 1) as f64;
-    let corners = [
-        grade.signed_distance(0.0, 0.0, normal),
-        grade.signed_distance(max_column, 0.0, normal),
-        grade.signed_distance(0.0, max_row, normal),
-        grade.signed_distance(max_column, max_row, normal),
-    ];
-    let smallest = corners.iter().copied().fold(f64::INFINITY, f64::min);
-    if smallest >= 0.0 {
+    let projection = grade.projection(width, height);
+    if projection.unchanged() {
         return Ok(true);
     }
-
     let frame = &mut working[..pixel_count];
-    premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
+    if grade.is_axis_aligned() {
+        reflect_aligned(frame, width, height, projection, checkpoint)?;
+        return Ok(true);
+    }
+    let mut source = Vec::new();
+    if source.try_reserve_exact(pixel_count).is_err() {
+        return Ok(false);
+    }
+    for chunk in frame.chunks(4096) {
+        checkpoint()?;
+        source.extend_from_slice(chunk);
+    }
     checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let signed = grade.signed_distance(column as f64, row as f64, normal);
-                if signed >= 0.0 {
-                    continue;
+    let rows = (8192 / width).max(1).min(height);
+    crate::parallel::render_strides_controlled(
+        frame,
+        width * rows,
+        crate::parallel::worker_count(height),
+        |first, band| {
+            // Reuse the column coefficients in a stack tile, keeping the
+            // only heap allocation within the admitted frame budget.
+            const TILE: usize = 64;
+            for start in (0..width).step_by(TILE) {
+                let count = (width - start).min(TILE);
+                let mut columns = [[0; 2]; TILE];
+                for (i, d) in columns[..count].iter_mut().enumerate() {
+                    *d = projection.axis(0, start + i);
                 }
-                let sample_x = column as f64 - 2.0 * signed * normal[0];
-                let sample_y = row as f64 - 2.0 * signed * normal[1];
-                *pixel =
-                    sample_bilinear_clamped(source.as_slice(), width, height, sample_x, sample_y);
+                for (i, row) in band.chunks_exact_mut(width).enumerate() {
+                    let y = first / width + i;
+                    let v = projection.axis(1, y);
+                    for (j, (pixel, &u)) in
+                        row[start..start + count].iter_mut().zip(&columns).enumerate()
+                    {
+                        if let Some(offset) = projection.reflect(u, v) {
+                            *pixel = sample(&source, width, height, start + j, y, offset);
+                        }
+                    }
+                }
             }
-        }
-    });
-
-    unpremultiply_rgba_controlled(frame, checkpoint)?;
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
     checkpoint()?;
     Ok(true)
+}
+
+#[inline]
+fn sample(
+    frame: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    delta: [i64; 2],
+) -> [f32; 4] {
+    let dx = delta[0].clamp(-(x as i64) * UNIT, (width - 1 - x) as i64 * UNIT);
+    let dy = delta[1].clamp(-(y as i64) * UNIT, (height - 1 - y) as i64 * UNIT);
+    if (dx | dy) & FRACTION == 0 {
+        let sx = (x as i64 + (dx >> 24)) as usize;
+        let sy = (y as i64 + (dy >> 24)) as usize;
+        return frame[sy * width + sx];
+    }
+    crate::coverage::straight_rgba_from_premultiplied(crate::resample::sample_q24::<true>(
+        frame,
+        width,
+        height,
+        x,
+        y,
+        [dx, dy],
+    ))
+}
+
+// Start at the reflected edge. Both bilinear taps lie ahead of the
+// destination or at the destination itself, even for fractional centres.
+fn reflect_aligned<E>(
+    frame: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    projection: Projection,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let axis = projection.dominant;
+    let len = [width, height][axis];
+    let index = |i| if projection.positive { i } else { len - 1 - i };
+    let intercept = projection.axial_delta(0);
+    let delta = |i: usize| intercept - 2 * i as i64 * UNIT;
+    let reach = if projection.positive {
+        delta(index(0))
+    } else {
+        -delta(index(0))
+    };
+    let count = (((reach + 2 * UNIT - 1) / (2 * UNIT)) as usize).min(len);
+    if axis == 1 {
+        for i in 0..count {
+            checkpoint()?;
+            let y = index(i);
+            let dy = delta(y);
+            if dy & FRACTION == 0 {
+                let sy = (y as i64 + (dy >> 24)).clamp(0, height as i64 - 1) as usize;
+                frame.copy_within(sy * width..(sy + 1) * width, y * width);
+            } else {
+                for x in 0..width {
+                    frame[y * width + x] = sample(frame, width, height, x, y, [0, dy]);
+                }
+            }
+        }
+    } else {
+        for row in frame.chunks_exact_mut(width) {
+            checkpoint()?;
+            for i in 0..count {
+                let x = index(i);
+                let dx = delta(x);
+                row[x] = sample(row, width, 1, x, 0, [dx, 0]);
+            }
+        }
+    }
+    checkpoint()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn axial_reflection_matches_a_frozen_source_even_when_taps_straddle_the_axis() {
+        let (w, h) = (17, 13);
+        let mut input = frame(w, h, 23);
+        for (i, p) in input.iter_mut().enumerate() {
+            p[3] = [0., 1e-21, 0.5, 1.][i % 4];
+        }
+        for angle in [0., 90., 180., 270., -90., -180., -270., 360000., -360000.] {
+            for c in [-1000., 0.125, 5.25, 6.5, 7., 12.625, 1000.] {
+                let grade = grade(angle, [c, c]);
+                let projection = grade.projection(w, h);
+                let mut actual = input.clone();
+                assert!(mirror_frame_f32(&mut actual, w, h, grade));
+                for y in 0..h {
+                    for x in 0..w {
+                        let offset =
+                            projection.reflect(projection.axis(0, x), projection.axis(1, y));
+                        let expected =
+                            offset.map_or(input[y * w + x], |d| sample(&input, w, h, x, y, d));
+                        assert_eq!(actual[y * w + x], expected, "{grade:?} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_turn_flips_the_kept_side_and_exact_texels_preserve_hidden_colour() {
+        let source = [[3., -2., 1., 0.], [2., 1., -1., 1e-21], [0.; 4]];
+        for (angle, expected) in [(90., source[0]), (-90., source[2]), (359730., source[0])] {
+            let mut out = source;
+            assert!(mirror_frame_f32(&mut out, 3, 1, grade(angle, [1., 0.])));
+            assert_eq!(out, [expected, source[1], expected]);
+        }
+        let mut fractional = [[2., -1., 3., 1e-21], [1., 1., 1., 0.]];
+        assert!(mirror_frame_f32(
+            &mut fractional,
+            2,
+            1,
+            grade(90., [0.75, 0.])
+        ));
+        assert_eq!(fractional[1][3], 5e-22);
+        assert_pixel_close(fractional[1], [2., -1., 3., 5e-22]);
+    }
+
+    #[test]
+    fn mirror_packet_matches_the_analytic_reference_on_stretched_and_eight_k_grids() {
+        for (angle, centre, grid) in [
+            (37.5, [2047.25, 1023.375], [4096, 2160]),
+            (45., [1_000_000., 1_000_000.], [8192, 4320]),
+            (-360_000. + 0.125, [-1_000_000., 800.75], [1920, 1080]),
+            (121.75, [8191.5, 96.5], [16384, 193]),
+            (90., [0.125, 0.], [1, 1]),
+            (-270., [8001.25, 217.5], [8192, 4320]),
+        ] {
+            let grade = grade(angle, centre).with_reference_grid(grid).unwrap();
+            let (w, h) = (8192, 433);
+            let projection = grade.projection(w, h);
+            let words = grade.gpu_words(w as u32, h as u32);
+            assert_eq!(words.len(), 1 + 3 * (w + h));
+            let unpack = |index: usize, axis: usize| {
+                let base = 1 + index * 3;
+                let whole = (words[base] >> (axis * 16)) as i16;
+                i64::from(whole) * UNIT + i64::from(words[base + 1 + axis])
+            };
+            let sx = w as f64 / f64::from(grid[0]);
+            let sy = h as f64 / f64::from(grid[1]);
+            let (sin, cos) = f64::from(angle % 360.).to_radians().sin_cos();
+            for y in (0..h).step_by(29) {
+                for x in (0..w).step_by(17) {
+                    let mut d: [i64; 2] =
+                        std::array::from_fn(|axis| unpack(x, axis) + unpack(w + y, axis));
+                    let side = d[(words[0] & 1) as usize];
+                    if side == 0 || (side > 0) != (words[0] & 2 != 0) {
+                        d = [0; 2];
+                    }
+                    assert_eq!(
+                        d,
+                        projection
+                            .reflect(projection.axis(0, x), projection.axis(1, y))
+                            .unwrap_or_default()
+                    );
+                    let dx = (x as f64 + 0.5) / sx - 0.5 - f64::from(centre[0]);
+                    let dy = (y as f64 + 0.5) / sy - 0.5 - f64::from(centre[1]);
+                    let distance = (dy * cos - dx * sin).min(0.);
+                    let expected = [2. * distance * sin * sx, -2. * distance * cos * sy];
+                    for i in 0..2 {
+                        let p = [x, y][i] as f64;
+                        let end = ([w, h][i] - 1) as f64;
+                        let want = (p + expected[i]).clamp(0., end);
+                        let got = (p + d[i] as f64 / UNIT as f64).clamp(0., end);
+                        assert!(
+                            (want - got).abs() < 2e-7,
+                            "{grade:?} at {x},{y}: {want} vs {got}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(MirrorGrade::gpu_upload_bytes(4096, 2160), 75_076);
+    }
+
+    #[test]
+    fn cancelled_oblique_mirror_keeps_the_frame_straight_during_snapshot() {
+        let original = vec![[2., -1., 1., 0.25]; 10000];
+        let mut actual = original.clone();
+        let mut polls = 0;
+        let result =
+            apply_mirror_f32_controlled(&mut actual, 100, 100, grade(42., [52., 39.]), &mut || {
+                polls += 1;
+                if polls == 2 {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            });
+        assert_eq!(result, Err(()));
+        assert_eq!(actual, original);
+    }
 
     fn frame(width: usize, height: usize, counter: usize) -> Vec<[f32; 4]> {
         let mut pixels = vec![[0.0_f32; 4]; width * height];
@@ -253,8 +470,7 @@ mod tests {
 
         for row in 0..3 {
             // The normal points along -x, so columns past the centre are the
-            // ones that get reflected. The trigonometric reduction leaves a
-            // tiny cosine residue, hence the tolerance.
+            // ones that get reflected. Cardinal angles have exact normals.
             assert_pixel_close(pixels[row * 4 + 3], original[row * 4]);
             assert_pixel_close(pixels[row * 4 + 2], original[row * 4 + 1]);
             assert_pixel_close(pixels[row * 4], original[row * 4]);

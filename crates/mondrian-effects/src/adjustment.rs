@@ -2038,7 +2038,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Vibrance { .. } => 0,
         EffectRenderOp::Tritone { .. } => 0,
         EffectRenderOp::RadialBlur { .. } => 1,
-        EffectRenderOp::Mirror { .. } => 0,
+        EffectRenderOp::Mirror { grade } => !grade.is_axis_aligned() as usize,
         EffectRenderOp::PolarCoordinates { .. } => 0,
         EffectRenderOp::LensFlare { .. } => 0,
         EffectRenderOp::Bulge { grade } => !grade.is_identity() as usize,

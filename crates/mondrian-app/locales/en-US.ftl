@@ -2828,9 +2828,9 @@ parameter-mondrian-effect-builtin-unsharp-mask-threshold-label = Threshold
 ## Mirror 镜像
 effect-mirror = Mirror
 parameter-group-mirror = Mirror
-parameter-mondrian-effect-builtin-mirror-angle-label = Reflection Angle
-parameter-mondrian-effect-builtin-mirror-centre-x-label = Reflection Center X
-parameter-mondrian-effect-builtin-mirror-centre-y-label = Reflection Center Y
+parameter-mondrian-effect-builtin-mirror-angle-label = Mirror Axis Angle
+parameter-mondrian-effect-builtin-mirror-centre-x-label = Axis Center X
+parameter-mondrian-effect-builtin-mirror-centre-y-label = Axis Center Y
 
 ## Lens Flare 镜头光晕
 effect-lens-flare = Lens Flare

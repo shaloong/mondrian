@@ -2756,9 +2756,9 @@ parameter-mondrian-effect-builtin-unsharp-mask-threshold-label = 阈值
 ## Mirror 镜像
 effect-mirror = 镜像
 parameter-group-mirror = 镜像
-parameter-mondrian-effect-builtin-mirror-angle-label = 反射角度
-parameter-mondrian-effect-builtin-mirror-centre-x-label = 反射中心 X
-parameter-mondrian-effect-builtin-mirror-centre-y-label = 反射中心 Y
+parameter-mondrian-effect-builtin-mirror-angle-label = 镜像轴角度
+parameter-mondrian-effect-builtin-mirror-centre-x-label = 镜像中心 X
+parameter-mondrian-effect-builtin-mirror-centre-y-label = 镜像中心 Y
 
 ## Lens Flare 镜头光晕
 effect-lens-flare = 镜头光晕

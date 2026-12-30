@@ -576,6 +576,7 @@ impl EffectRenderOp {
                 for value in grade.centre() {
                     value.to_bits().hash(state);
                 }
+                grade.reference_grid().hash(state);
             }
             EffectRenderOp::Convolution { grade } => {
                 for value in grade.kernel() {

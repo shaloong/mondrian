@@ -199,7 +199,7 @@ pub(super) static MIRROR: Builtin = Builtin {
         let centre_y_id = builtin_parameter_id(effect_type, "centre_y");
         let angle_id = builtin_parameter_id(effect_type, "angle");
         Arc::new(move |effect, context, graph| {
-            let grade = crate::MirrorGrade::new(
+            let mut grade = crate::MirrorGrade::new(
                 effect.evaluate_f32_parameter(&angle_id, context.time, 0.0),
                 [
                     effect.evaluate_f32_parameter(&centre_x_id, context.time, 128.0),
@@ -211,6 +211,15 @@ pub(super) static MIRROR: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
+            if let Some(grid) = reference_grid(effect, MIRROR_GRID)? {
+                grade = grade.with_reference_grid(grid).map_err(|_| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "mirror reference grid requires two positive dimensions".to_owned(),
+                    }
+                })?;
+            }
             // The mirror has no blend term: whether a pixel is reflected
             // depends on the frame geometry, so the node is always kept.
             graph.append_unary(EffectRenderOp::Mirror { grade });
