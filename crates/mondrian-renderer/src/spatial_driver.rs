@@ -315,7 +315,30 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     Ok(Some(bytes))
                 };
-                let direct_controls = match pass {
+                let mut resolved = pass.clone();
+                if let EffectGpuSpatialPass::PointTrails { grade, .. } = &mut resolved {
+                    // Bind once to the original layer and the current half-pixel origin.
+                    // Budget admission and direct recording must index the same tiles.
+                    *grade = std::sync::Arc::new(grade.with_stage(primary_extent, output_bounds));
+                }
+                let direct_controls = match &resolved {
+                    EffectGpuSpatialPass::PointTrails { .. } => {
+                        let plan =
+                            crate::point_trails_gpu::plan(&resolved, output).map_err(|error| {
+                                GpuSpatialChainBlocker::UnsupportedPass {
+                                    pass: pass.name(),
+                                    detail: error.to_string(),
+                                }
+                            })?;
+                        if !plan.fits(&wgpu::Limits::default()) {
+                            return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "Point trail storage exceeds device limits".into(),
+                            });
+                        }
+                        exact_draw_pixels = Some(plan.draw_pixels);
+                        Some(plan.scratch_bytes)
+                    }
                     EffectGpuSpatialPass::GaussianBlur { .. }
                     | EffectGpuSpatialPass::BoxBlur { .. } => {
                         let plan =
@@ -638,7 +661,6 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     _ => None,
                 };
-                let mut resolved = pass.clone();
                 let passes = if let EffectGpuSpatialPass::DetailPreservingUpscale { grade } = pass {
                     let plan = crate::detail_preserving_upscale_gpu::UpscaleGpuPlan::new(
                         *grade,
@@ -1452,6 +1474,68 @@ mod tests {
         let plan =
             gpu_spatial_chain_plan(&chromatic_aberration_removal_pipeline(), 8192, 2048).unwrap();
         assert_eq!(plan.scratch_bytes, 536_870_912);
+    }
+
+    #[test]
+
+    fn spatial_chain_point_trails_use_original_layer_after_growth_and_odd_upscale() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{
+            point_trails::PointTrailsGrade,
+            tracking::{
+                trajectories::{PointSample, PointSeeds, PointTracks, TrackRequest},
+                PointMatch, PointTrackingSettings,
+            },
+            DetailPreservingUpscaleGrade, GrowBoundsGrade, UpscaleAlpha,
+        };
+
+        let time = TimelineTime::new(0, 1).unwrap();
+        let request = TrackRequest {
+            reference: 0,
+            seeds: PointSeeds::Automatic(1),
+            matching: PointTrackingSettings::default(),
+        };
+        let sample = PointSample {
+            time,
+            observations: Box::new([PointMatch::Tracked {
+                position: [0.25, 0.375],
+                confidence: 1.,
+                round_trip_error_px: 0.,
+            }]),
+        };
+        let tracks: PointTracks = serde_json::from_value(serde_json::json!({
+            "request": request, "raster": [32, 24], "samples": [sample],
+        }))
+        .unwrap();
+        let grade = PointTrailsGrade::new(&tracks, time, 0).unwrap().unwrap();
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::GrowBounds { grade: GrowBoundsGrade::new(2.).unwrap() });
+        graph.append_unary(EffectRenderOp::DetailPreservingUpscale {
+            grade: DetailPreservingUpscaleGrade::new(125., 0., 0., UpscaleAlpha::Bilinear).unwrap(),
+        });
+        graph.append_unary(EffectRenderOp::PointTrails { grade: std::sync::Arc::new(grade) });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        assert!(gpu_spatial_chain_plan(&pipeline, 32, 24).is_err());
+        let pipeline = pipeline.with_image_sampling(ImageSampling::UNIT_SQUARE);
+        let plan = gpu_spatial_chain_plan(&pipeline, 32, 24).unwrap();
+        assert_eq!(plan.output_bounds.origin_half_pixels(), [-13, -11]);
+        let Some(GpuSpatialStagePlan::Spatial {
+            pass: pass @ EffectGpuSpatialPass::PointTrails { grade, sampling: Some(sampling) },
+            output_extent,
+            scratch_textures,
+            draw_pixels,
+            ..
+        }) = plan.stages.last()
+        else {
+            panic!("missing bound track stage")
+        };
+        assert_eq!(*output_extent, EffectFrameExtent::new(45, 35));
+        assert_eq!(*scratch_textures, 0);
+        assert!(EffectSpatialGpu::requires_storage_output(pass));
+        let packet = grade.packet(*output_extent, *sampling).unwrap();
+        assert_eq!(packet.marks[0][0], [14.5; 4]);
+        assert_eq!(*draw_pixels, 45 * 35 + packet.candidate_pixels);
     }
 
     #[test]

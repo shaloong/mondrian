@@ -22,7 +22,7 @@ use mondrian_core::{
     TrackingId,
 };
 use mondrian_editor_state::AuthoringSessionId;
-use mondrian_effects::stabilization::StabilizationSource;
+use mondrian_effects::tracking::AnalysisSource;
 use mondrian_effects::{
     canonicalize_tracking_shape, track_frame_pair, transform_tracking_shape, TrackingFrame,
     TrackingRegion, TrackingTransform,
@@ -37,6 +37,20 @@ use sha2::{Digest, Sha256};
 
 use super::endurance_shutdown::{join_workers_until, EnduranceWorkerShutdownEvidence};
 use super::AppState;
+
+/// One admitted source revision. Feature measurements use the encoded
+/// raster. Only consumers transferring motion to the Sequence require a
+/// representable display interpretation, including rotation and pixel aspect.
+pub(super) struct TrackingMedia {
+    pub path: PathBuf,
+    pub source: AnalysisSource,
+    pub color: PreviewSourceColorContract,
+    pub alpha: mondrian_core::timeline_data::AlphaInterpretation,
+    pub picture: Result<
+        mondrian_core::ResolvedPictureGeometry,
+        mondrian_core::picture::PictureInterpretationError,
+    >,
+}
 
 const TRACKING_QUEUE_CAPACITY: usize = 4;
 const TRACKING_RESULT_CACHE_CAPACITY: usize = 8;
@@ -801,7 +815,7 @@ impl AppState {
                 initial_shape,
             )
         };
-        let (source_path, source, source_color) =
+        let TrackingMedia { path: source_path, source, color: source_color, .. } =
             self.tracking_media_source(&clip, &input_color)?;
         let current_sequence_time = anchor_sequence_time.unwrap_or(clip.position);
         let (frames, anchor_index) =
@@ -849,10 +863,7 @@ impl AppState {
         &self,
         clip: &Clip,
         input_color: &MediaInputColorContext,
-    ) -> Result<
-        (PathBuf, StabilizationSource, PreviewSourceColorContract),
-        VisualTrackingRequestError,
-    > {
+    ) -> Result<TrackingMedia, VisualTrackingRequestError> {
         let asset_id = clip.media_asset_id().ok_or_else(|| {
             VisualTrackingRequestError::MediaUnavailable(
                 "target is generated or nested content, not file-backed media".to_owned(),
@@ -917,15 +928,21 @@ impl AppState {
         )
         .with_video_stream_sampling(video)
         .with_matrix_interpretation(asset.interpretation.matrix);
-        Ok((
-            source_path,
-            StabilizationSource {
+        Ok(TrackingMedia {
+            path: source_path,
+            source: AnalysisSource {
                 asset: asset_id,
                 media: source_fingerprint,
                 video_stream: video.index,
             },
-            source_color,
-        ))
+            color: source_color,
+            alpha: interpretation.alpha,
+            picture: mondrian_core::ResolvedPictureGeometry::resolve_with_overrides(
+                mondrian_core::Resolution { width: video.width, height: video.height },
+                video.picture,
+                interpretation.picture_overrides(),
+            ),
+        })
     }
 
     /// Pump worker progress and atomically publish current completions.
@@ -1554,6 +1571,9 @@ fn decode_tracking_frame(
 }
 
 #[cfg(test)]
+pub(super) use tests::generate_translation_fixture;
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -1564,7 +1584,7 @@ mod tests {
 
     use super::*;
 
-    fn generate_translation_fixture(root: &std::path::Path) -> PathBuf {
+    pub(in crate::app) fn generate_translation_fixture(root: &std::path::Path) -> PathBuf {
         let frames = root.join("frames");
         std::fs::create_dir_all(&frames).expect("create tracking frames");
         for frame_index in 0..5_u32 {
@@ -1625,7 +1645,7 @@ mod tests {
 
     #[test]
     fn clip_stabilization_worker_publishes_real_analysis_and_cancellation_wins() {
-        use crate::app::clip_stabilization::ClipStabilizationStatus;
+        use crate::app::clip_analysis::ClipAnalysisStatus;
         use mondrian_effects::{stabilization::StabilizationRecord, EffectType};
         use mondrian_renderer::PreparedVisualProgram;
 
@@ -1654,7 +1674,7 @@ mod tests {
         let wait = |state: &mut AppState| {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                state.poll_clip_stabilization();
+                state.poll_clip_analysis();
                 let saved = state
                     .active_sequence()
                     .and_then(|sequence| sequence.find_clip(clip_id))
@@ -1663,7 +1683,7 @@ mod tests {
                 let status = state.clip_stabilization_status(clip_id, effect, saved);
                 if !matches!(
                     status,
-                    ClipStabilizationStatus::Analyzing { .. } | ClipStabilizationStatus::Canceling
+                    ClipAnalysisStatus::Analyzing { .. } | ClipAnalysisStatus::Canceling
                 ) {
                     break status;
                 }
@@ -1677,7 +1697,7 @@ mod tests {
         let original_revision = state.active_sequence().unwrap().revision;
         state.start_clip_stabilization(clip_id, effect).unwrap();
         state.cancel_clip_stabilization(clip_id, effect).unwrap();
-        assert_eq!(wait(&mut state), ClipStabilizationStatus::Canceled);
+        assert_eq!(wait(&mut state), ClipAnalysisStatus::Canceled);
         assert_eq!(state.active_sequence().unwrap().revision, original_revision);
 
         state.start_clip_stabilization(clip_id, effect).unwrap();
@@ -1688,7 +1708,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(wait(&mut state), ClipStabilizationStatus::Saved);
+        assert_eq!(wait(&mut state), ClipAnalysisStatus::Saved);
         let sequence = state.active_sequence().unwrap();
         assert_ne!(sequence.revision, original_revision);
         let reopened: Sequence =

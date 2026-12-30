@@ -190,13 +190,13 @@ pub(super) fn prepare_export_media_decode<'a>(
         input_color_counts,
         route,
     )?;
-    if media.effect_graph.stabilization_sources().any(|source| {
+    if media.effect_graph.analysis_sources().any(|source| {
         source.asset != key.asset_id
             || source.media != key.source_fingerprint
             || source.video_stream != key.video_stream_index
     }) {
         return Err(format!(
-            "asset={} stabilization analysis belongs to a different source revision or stream",
+            "asset={} point tracking or stabilization analysis belongs to a different source revision or stream",
             media.asset_id
         ));
     }

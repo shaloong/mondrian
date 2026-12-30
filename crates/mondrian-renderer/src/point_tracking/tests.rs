@@ -1,5 +1,5 @@
 use super::*;
-use mondrian_core::{AssetId, ColorSpace, TimeScale};
+use mondrian_core::{AssetId, ColorSpace, SourceSampleTarget, TimeScale};
 use mondrian_effects::tracking::{trajectories::PointSeeds, PointTrackingSettings};
 use mondrian_media::DecodedVideoRangeContract;
 
@@ -55,6 +55,14 @@ fn point_tracking_decodes_both_sides_of_the_reference_and_checks_replay() {
     let reopened: PointTrackRecord = serde_json::from_value(json.clone()).unwrap();
     let tracks = reopened.validate_for(&job).unwrap();
     assert_eq!(tracks.raster(), extent);
+    assert_eq!(
+        reopened.validate_clip(&clip, Rational::new(10, 1), &job.request).unwrap(),
+        tracks,
+    );
+    assert!(matches!(
+        reopened.validate_clip(&clip, Rational::new(20, 1), &job.request),
+        Err(PointCaptureError::Stale)
+    ));
     for i in 0..job.frame_count() {
         assert_eq!(tracks.samples()[i].time, time(i as i64));
         let motion = tracks.motion(i, 160. / 96., 0).unwrap();
@@ -85,6 +93,10 @@ fn point_tracking_decodes_both_sides_of_the_reference_and_checks_replay() {
     ));
     clip.set_constant_source_time_map(time(4), TimeScale::NEGATIVE_ONE).unwrap();
     let reversed = capture(&path, &clip);
+    assert!(matches!(
+        reopened.validate_clip(&clip, Rational::new(10, 1), &job.request),
+        Err(PointCaptureError::Stale)
+    ));
     assert_eq!(
         reversed.frames[0].source,
         SourceSampleTarget::strict_predecessor(time(4))

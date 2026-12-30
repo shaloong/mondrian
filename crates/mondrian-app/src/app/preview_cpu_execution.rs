@@ -240,6 +240,15 @@ fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
                         | MaskPathStrokeError::RegionOutsideExtent
                 )
             }
+            EffectFloatExecutionError::PointTrails(reason) => {
+                use mondrian_effects::PointTrailsError;
+                return matches!(
+                    reason,
+                    PointTrailsError::Budget
+                        | PointTrailsError::Geometry
+                        | PointTrailsError::Smoothing
+                );
+            }
             EffectFloatExecutionError::ParticleSystem(reason) => {
                 return matches!(
                     reason,
@@ -973,6 +982,27 @@ mod tests {
             assert_eq!(unavailable.disposition(), Failed);
             assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
             assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn point_trails_preserve_budget_blockers_and_broken_frame_failures() {
+        use mondrian_effects::PointTrailsError;
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+        for (reason, disposition) in [
+            (PointTrailsError::Budget, Blocked),
+            (PointTrailsError::Geometry, Blocked),
+            (PointTrailsError::Smoothing, Blocked),
+            (PointTrailsError::FrameLength, Failed),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::PointTrails(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
             assert!(error.processor_blocked().is_none());
         }
     }

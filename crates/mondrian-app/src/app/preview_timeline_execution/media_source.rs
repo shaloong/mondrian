@@ -18,7 +18,7 @@ use mondrian_timeline::sequence::MediaInputColorContext;
 /// Complete media-layer request emitted while materializing a prepared node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PreviewTimelineMediaRequest {
-    pub(crate) stabilization_sources: Vec<mondrian_effects::stabilization::StabilizationSource>,
+    pub(crate) analysis_sources: Vec<mondrian_effects::tracking::AnalysisSource>,
     /// Frozen requirement of the original reachable Clip graph.
     pub(crate) image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
     pub(crate) asset_id: AssetId,
@@ -55,7 +55,7 @@ impl PreviewTimelineMediaRequest {
         cpu_working_required: bool,
     ) -> Self {
         Self {
-            stabilization_sources: media.effect_graph.stabilization_sources().collect(),
+            analysis_sources: media.effect_graph.analysis_sources().collect(),
             asset_id: media.asset_id,
             color_space_override: media.color_space_override,
             alpha_interpretation: media.alpha_interpretation,
@@ -92,20 +92,20 @@ impl PreviewTimelineMediaRequest {
         }
         // Match the original Asset before any proxy is admitted. Canonical
         // source resolution below also checks the current file against it.
-        if !self.stabilization_sources.is_empty() {
+        if !self.analysis_sources.is_empty() {
             let fingerprint = asset.source_fingerprint();
             let stream = asset
                 .media_probe()
                 .and_then(|probe| probe.primary_video())
                 .map(|video| video.index);
-            if self.stabilization_sources.iter().any(|source| {
+            if self.analysis_sources.iter().any(|source| {
                 source.asset != self.asset_id
                     || fingerprint != Some(source.media)
                     || stream != Some(source.video_stream)
             }) {
                 return Err(PreviewUnavailability::blocked(
                     PreviewOutputStage::MediaResolution,
-                    "stabilization analysis belongs to a different source revision or stream",
+                    "point tracking or stabilization analysis belongs to a different source revision or stream",
                 ));
             }
         }

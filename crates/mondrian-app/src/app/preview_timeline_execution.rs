@@ -5539,7 +5539,7 @@ pub(super) fn preview_temporal_media_request(
     image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
 ) -> PreviewTimelineMediaRequest {
     PreviewTimelineMediaRequest {
-        stabilization_sources: Vec::new(),
+        analysis_sources: Vec::new(),
         image_scale_requirement,
         asset_id,
         color_space_override,

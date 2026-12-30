@@ -607,7 +607,7 @@ fn run_registered_preview_media_handoff(graph: SourceGraph) {
         } else {
             let source_color = source_color.as_ref().unwrap_or(&color);
             let request = PreviewTimelineMediaRequest {
-                stabilization_sources: Vec::new(),
+                analysis_sources: Vec::new(),
                 image_scale_requirement: EffectImageScaleRequirement::Unit,
                 asset_id: asset,
                 color_space_override: Some(ColorSpace::Rec709),

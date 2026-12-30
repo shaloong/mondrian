@@ -390,6 +390,18 @@ fn estimate_ns(
                 ..
             } => {
                 pixels = f64::from(output_extent.width()) * f64::from(output_extent.height());
+                if let EffectGpuSpatialPass::PointTrails { grade, .. } = pass {
+                    // One device copy plus the bounded tile candidates. CPU
+                    // skips empty tiles in place. Use the existing sparse path
+                    // coverage rates until a device-specific estimate exists.
+                    let candidates = (*draw_pixels as f64 - pixels).max(0.);
+                    let payload = grade.scratch_bytes(*output_extent).unwrap_or(usize::MAX);
+                    gpu += GPU_PASS_OVERHEAD_NS + copy_out_ns(pixels);
+                    gpu += (payload as f64 + 32.) / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
+                    gpu += candidates * 0.6;
+                    cpu += candidates * 8.;
+                    continue;
+                }
                 // The statistic is paid once per cropped window. Extra merging
                 // dispatches visit only that window, never the full raster.
                 if let EffectGpuSpatialPass::EyedropperFill { grade } = pass {

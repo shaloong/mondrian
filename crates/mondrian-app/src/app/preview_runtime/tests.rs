@@ -13340,7 +13340,7 @@ fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream()
         media: asset.source_fingerprint().unwrap(),
         video_stream: asset.media_probe().unwrap().primary_video().unwrap().index,
     };
-    request.stabilization_sources.push(original);
+    request.analysis_sources.push(original);
     request.image_scale_requirement = mondrian_effects::EffectImageScaleRequirement::Unit;
     let quality = mondrian_media::PreviewRepresentationQuality::Reduced {
         divisor: std::num::NonZeroU32::new(4).unwrap(),
@@ -13389,7 +13389,7 @@ fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream()
             ..original
         },
     ] {
-        request.stabilization_sources.push(other);
+        request.analysis_sources.push(other);
         let rejected = ordered(&request).unwrap_err();
         assert_eq!(rejected.stage(), PreviewOutputStage::MediaResolution);
         assert_eq!(
@@ -13404,7 +13404,7 @@ fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream()
             assert_eq!(error.stage(), rejected.stage());
             assert_eq!(error.detail(), rejected.detail());
         }
-        request.stabilization_sources.pop();
+        request.analysis_sources.pop();
     }
     drop(snapshot);
     drop(service);
@@ -18496,7 +18496,7 @@ fn current_media_grant_rejection_is_blocked_without_phantom_pending_work() {
         height: sequence.settings.resolution.height,
     };
     let request = crate::app::preview_timeline_execution::PreviewTimelineMediaRequest {
-        stabilization_sources: Vec::new(),
+        analysis_sources: Vec::new(),
         image_scale_requirement: mondrian_effects::EffectImageScaleRequirement::Any,
         asset_id,
         color_space_override: None,
@@ -18873,7 +18873,7 @@ fn media_preview_cache_identity_changes_with_range_override() {
         target_resolution: Resolution { width, height },
         input_color,
         cpu_working_required: false,
-        stabilization_sources: Vec::new(),
+        analysis_sources: Vec::new(),
         image_scale_requirement: mondrian_effects::EffectImageScaleRequirement::Any,
     };
     let key_for_state = || {

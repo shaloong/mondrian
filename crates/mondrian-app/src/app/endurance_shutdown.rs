@@ -786,8 +786,8 @@ impl EnduranceWorkerJoinOutcome {
 /// Handles still running at the deadline are relinquished and reported as both
 /// timed out and detached. Callers must stop the campaign rather than starting
 /// another phase after such a receipt.
-pub(crate) fn join_workers_until(
-    handles: &mut Vec<JoinHandle<()>>,
+pub(crate) fn join_workers_until<T>(
+    handles: &mut Vec<JoinHandle<T>>,
     deadline: Instant,
 ) -> EnduranceWorkerJoinOutcome {
     let started_workers = saturating_usize_to_u32(handles.len());
@@ -1023,6 +1023,7 @@ impl AppState {
         self.media_import.begin_endurance_shutdown();
         self.media_asset_mutations.begin_endurance_shutdown();
         self.visual_tracking.begin_endurance_shutdown();
+        self.clip_analysis.cancel_all();
         self.proxy_generation.begin_endurance_shutdown();
         self.execution_resources.begin_endurance_shutdown();
         failure
@@ -1094,6 +1095,9 @@ impl AppState {
         let media_import = self.media_import.finish_endurance_shutdown(deadline);
         let media_asset_mutation = self.media_asset_mutations.finish_endurance_shutdown(deadline);
         let visual_tracking = self.visual_tracking.finish_endurance_shutdown(deadline);
+        if let Err(reason) = self.clip_analysis.finish_shutdown(deadline) {
+            lifecycle_failure.get_or_insert(reason);
+        }
         let audio_idle_warmup = self.audio_idle_warmup.finish_endurance_shutdown(deadline);
         let execution_memory_observer =
             self.execution_resources.finish_endurance_shutdown(deadline);

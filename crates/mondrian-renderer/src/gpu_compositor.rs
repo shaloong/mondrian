@@ -6174,6 +6174,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::DeadPixelFixer(_) => "dead_pixel_fixer",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Liquify(_) => "liquify",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::PointTrails(_) => "point_trails",
     }
 }
 
@@ -6345,6 +6346,7 @@ mod tests {
     mod plasma;
     mod point_color;
     mod point_parity;
+    mod point_trails;
     mod polar_coordinates;
     mod prism;
     mod qualifier_keyer;

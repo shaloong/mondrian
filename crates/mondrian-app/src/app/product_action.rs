@@ -206,6 +206,12 @@ pub const VISUAL_EFFECT_SET_ENABLED: &str = "set_enabled";
 pub const VISUAL_EFFECT_ANALYZE_STABILIZATION: &str = "analyze_stabilization";
 /// External action name for cancelling a Stabilizer analysis.
 pub const VISUAL_EFFECT_CANCEL_STABILIZATION: &str = "cancel_stabilization";
+/// Measure the original Clip raster at the selected point tracker's exact samples.
+pub const VISUAL_EFFECT_ANALYZE_POINT_TRACKING: &str = "analyze_point_tracking";
+/// Cancel the specified point analysis.
+pub const VISUAL_EFFECT_CANCEL_POINT_TRACKING: &str = "cancel_point_tracking";
+/// Publish the measured motion to another layer in the same Sequence.
+pub const VISUAL_EFFECT_BAKE_POINT_TRACK: &str = "bake_point_track";
 /// Trigger one declared effect button.
 pub const VISUAL_EFFECT_PRESS_BUTTON: &str = "press_button";
 /// External action name for replacing one visual Effect's named image inputs.
@@ -460,6 +466,12 @@ pub enum VisualEffectProductAction {
     AnalyzeStabilization(VisualEffectTargetPayload),
     /// Cancel the matching running analysis, including queued publication.
     CancelStabilization(VisualEffectTargetPayload),
+    /// Measure point tracks for one original video Clip.
+    AnalyzePointTracking(VisualEffectTargetPayload),
+    /// Cancel a point request before publication.
+    CancelPointTracking(VisualEffectTargetPayload),
+    /// Transfer a saved track into target transform animation.
+    BakePointTrack(VisualEffectBakePointTrackPayload),
     /// Run a button on the currently presented instance.
     PressButton(VisualEffectPressButtonPayload),
     /// Replace the named image connections owned by one Clip effect.
@@ -1244,6 +1256,21 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
+                VISUAL_EFFECT_ANALYZE_POINT_TRACKING => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::AnalyzePointTracking(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_CANCEL_POINT_TRACKING => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::CancelPointTracking(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_BAKE_POINT_TRACK => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::BakePointTrack(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
                 VISUAL_EFFECT_PRESS_BUTTON => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::PressButton(decode_payload(
                         namespace, name, payload,
@@ -1905,6 +1932,21 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::CancelStabilization(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_CANCEL_STABILIZATION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::AnalyzePointTracking(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_ANALYZE_POINT_TRACKING,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::CancelPointTracking(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_CANCEL_POINT_TRACKING,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::BakePointTrack(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_BAKE_POINT_TRACK,
                 serde_json::json!(payload),
             ),
             Self::VisualEffect(VisualEffectProductAction::PressButton(payload)) => (
@@ -2898,6 +2940,18 @@ pub struct VisualEffectTargetPayload {
     pub clip_id: ClipId,
     /// Stable Effect instance identity owned by the Clip.
     pub effect_id: EffectId,
+}
+
+/// Stable source and destination identities for one atomic motion bake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualEffectBakePointTrackPayload {
+    /// Original video Clip owning the measurement.
+    pub clip_id: ClipId,
+    /// Point tracker instance to verify and replay.
+    pub effect_id: EffectId,
+    /// Existing destination Clip in the same Sequence.
+    pub target_clip_id: ClipId,
 }
 
 /// Trigger one button on the variant currently registered for the effect.
@@ -3992,7 +4046,7 @@ impl<'a> ProductActionAvailability<'a> {
                 visual_effect_clip(sequence, payload.clip_id).is_some_and(|target| {
                     target.track_unlocked
                         && target.is_video_track
-                        && (payload.effect_type != mondrian_effects::EffectType::Stabilizer
+                        && (!super::clip_analysis::requires_media(&payload.effect_type)
                             || target.clip.media_asset_id().is_some())
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|definition| definition.supports_visual_evaluation())
@@ -4022,7 +4076,26 @@ impl<'a> ProductActionAvailability<'a> {
             }
             VisualEffectProductAction::CancelStabilization(payload) => matches!(
                 self.state.clip_stabilization_status(payload.clip_id, payload.effect_id, false),
-                super::clip_stabilization::ClipStabilizationStatus::Analyzing { .. }
+                super::clip_analysis::ClipAnalysisStatus::Analyzing { .. }
+            ),
+            VisualEffectProductAction::AnalyzePointTracking(payload) => {
+                self.state.can_analyze_point_tracking()
+                    && visual_effect_target(sequence, payload.clip_id, payload.effect_id)
+                        .is_some_and(|target| {
+                            target.track_unlocked
+                                && target.clip.media_asset_id().is_some()
+                                && target.effect.effect_type
+                                    == mondrian_effects::EffectType::PointTracker
+                        })
+            }
+            VisualEffectProductAction::CancelPointTracking(payload) => matches!(
+                self.state.point_tracking_status(payload.clip_id, payload.effect_id, false),
+                super::clip_analysis::ClipAnalysisStatus::Analyzing { .. }
+            ),
+            VisualEffectProductAction::BakePointTrack(payload) => self.state.can_bake_point_track(
+                payload.clip_id,
+                payload.effect_id,
+                payload.target_clip_id,
             ),
             VisualEffectProductAction::PressButton(payload) => {
                 visual_effect_target(sequence, payload.target.clip_id, payload.target.effect_id)
@@ -4180,7 +4253,7 @@ impl<'a> ProductActionAvailability<'a> {
                 .and_then(|definition| definition.active())
                 .is_some_and(|version| {
                     version.graph.nodes.len() < mondrian_core::MAX_GRADE_GRAPH_NODES
-                        && payload.effect_type != mondrian_effects::EffectType::Stabilizer
+                        && !super::clip_analysis::requires_media(&payload.effect_type)
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|effect| effect.supports_visual_evaluation())
                 }),
@@ -5170,6 +5243,19 @@ mod tests {
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::CancelStabilization(
                 VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::AnalyzePointTracking(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::CancelPointTracking(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::BakePointTrack(
+                VisualEffectBakePointTrackPayload {
+                    clip_id,
+                    effect_id,
+                    target_clip_id: ClipId::new(),
+                },
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::Remove(
                 VisualEffectTargetPayload { clip_id, effect_id },

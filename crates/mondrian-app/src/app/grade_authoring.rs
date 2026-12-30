@@ -137,9 +137,9 @@ impl AppState {
     }
 
     fn add_grade_effect(&mut self, payload: GradeAddEffectPayload) -> Result<()> {
-        if payload.effect_type == mondrian_effects::EffectType::Stabilizer {
+        if super::clip_analysis::requires_media(&payload.effect_type) {
             return Err(grade_error(
-                "Stabilizer analysis belongs to an individual video Clip",
+                "Motion analysis belongs to an individual video Clip",
             ));
         }
         let mut effect = self.instantiate_effect_for_active_sequence(

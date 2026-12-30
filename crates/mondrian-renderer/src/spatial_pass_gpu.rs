@@ -80,6 +80,8 @@ pub(crate) enum EffectSpatialGpuError {
     DeadPixelFixer(#[from] mondrian_effects::dead_pixel_fixer::DeadPixelFixerError),
     #[error(transparent)]
     Liquify(#[from] mondrian_effects::liquify::LiquifyError),
+    #[error(transparent)]
+    PointTrails(#[from] mondrian_effects::point_trails::PointTrailsError),
 }
 
 /// Reusable pipelines for GPU spatial effect passes.
@@ -95,6 +97,7 @@ pub(crate) struct EffectSpatialGpu {
     dashed_paths: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
+    point_trails: std::sync::OnceLock<crate::point_trails_gpu::PointTrailsGpu>,
     detail_preserving_upscale:
         std::sync::OnceLock<crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu>,
     glass: std::sync::OnceLock<crate::glass_gpu::GlassGpu>,
@@ -159,6 +162,7 @@ impl EffectSpatialGpu {
             mask_path_stroke: std::sync::OnceLock::new(),
             dashed_paths: std::sync::OnceLock::new(),
             particle_system: std::sync::OnceLock::new(),
+            point_trails: std::sync::OnceLock::new(),
             detail_preserving_upscale: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
@@ -1844,6 +1848,7 @@ impl EffectSpatialGpu {
             pass,
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
+                | EffectGpuSpatialPass::PointTrails { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
                 | EffectGpuSpatialPass::BallAction { .. }
@@ -1865,6 +1870,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::PrismBlur { grade } => Ok(PrismPlan::Prism(*grade).scratch_planes()),
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
+            EffectGpuSpatialPass::PointTrails { .. } => Ok(0),
             EffectGpuSpatialPass::KeyMatte { .. } | EffectGpuSpatialPass::AutoCorrect {..}=> Ok(0),
             EffectGpuSpatialPass::ShadowHighlight { .. } => Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
@@ -2176,6 +2182,18 @@ impl EffectSpatialGpu {
                     ));
                 }
                 self.paint_bucket.record(device, encoder, *grade, source, destination)?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::PointTrails { .. } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if source == destination || source.width() != width || source.height() != height {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "point_trails_raster",
+                    ));
+                }
+                self.point_trails
+                    .get_or_init(|| crate::point_trails_gpu::PointTrailsGpu::new(device))
+                    .record(device, encoder, source, destination, pass)?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Equalize { grade } => {

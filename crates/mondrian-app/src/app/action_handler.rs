@@ -1662,6 +1662,15 @@ impl AppState {
             VisualEffectProductAction::CancelStabilization(payload) => {
                 self.cancel_clip_stabilization(payload.clip_id, payload.effect_id)
             }
+            VisualEffectProductAction::AnalyzePointTracking(payload) => {
+                self.start_point_tracking(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelPointTracking(payload) => {
+                self.cancel_point_tracking(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakePointTrack(payload) => {
+                self.bake_point_track(payload.clip_id, payload.effect_id, payload.target_clip_id)
+            }
             VisualEffectProductAction::PressButton(_) => Err(MondrianError::WorkflowStepFailed {
                 step_id: "visual_effect_press_button".to_owned(),
                 reason: "the effect button requires a presented native instance".to_owned(),

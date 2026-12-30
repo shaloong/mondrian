@@ -204,7 +204,26 @@ fn prepared_clip_grade_segments(
     ))
 }
 
-fn validate_clip_stabilization_records(clip: &Clip) -> std::result::Result<(), String> {
+fn validate_clip_analysis_records(
+    clip: &Clip,
+    rate: mondrian_core::Rational,
+) -> std::result::Result<(), String> {
+    use crate::point_tracking::PointTrackRecord;
+    use mondrian_effects::tracking::trajectories::TrackRequest;
+    for effect in clip.effects.iter().filter(|effect| {
+        effect.is_enabled && effect.effect_type == mondrian_effects::EffectType::PointTracker
+    }) {
+        if !TrackRequest::show_tracks(effect).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Some(record) = PointTrackRecord::from_effect(effect).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let request = TrackRequest::from_effect(effect).map_err(|e| e.to_string())?;
+        record
+            .validate_clip(clip, rate, &request)
+            .map_err(|e| format!("point tracking effect {}: {e}", effect.id))?;
+    }
     for effect in clip.effects.iter().filter(|effect| {
         effect.is_enabled && effect.effect_type == mondrian_effects::EffectType::Stabilizer
     }) {
@@ -930,7 +949,9 @@ impl PreparedVisualProgram {
                 } else {
                     None
                 };
-                if let Err(reason) = validate_clip_stabilization_records(clip) {
+                if let Err(reason) =
+                    validate_clip_analysis_records(clip, sequence.settings.frame_rate)
+                {
                     blocked_clips += 1;
                     clip_effects.insert(
                         clip.id,
