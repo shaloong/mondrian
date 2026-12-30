@@ -1587,7 +1587,7 @@ mod tests {
     #[test]
     fn rejects_cpu_only_spatial_operation_at_contract_admission() {
         let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(EffectRenderOp::GaussianBlur { radius: 3.0 });
+        builder.append_unary(EffectRenderOp::ChromaticAberration { amount: 0.5 });
         let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
         let admitted =
             crate::EffectExecutionModes::CPU_U8.union(crate::EffectExecutionModes::CPU_F32);

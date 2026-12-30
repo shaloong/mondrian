@@ -3637,8 +3637,8 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                         .saturating_add(
                                             crate::adjustment::render_op_tile_scratch_bytes(
                                                 &op,
-                                                self.raster_region.frame_width(),
-                                                self.raster_region.frame_height(),
+                                                self.raster_region.width(),
+                                                self.raster_region.height(),
                                             ),
                                         )
                                         .saturating_add(scope.feedback_bytes(control)),

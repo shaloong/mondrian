@@ -108,7 +108,7 @@ pub(super) static GAUSSIAN_BLUR: Builtin = Builtin {
                     effect_id: effect.id,
                     reason: "gaussian blur controls are invalid after validation".to_owned(),
                 })?;
-            if radius <= 1.0e-4 {
+            if grade.kernel().is_identity() {
                 return Ok(());
             }
             if grade.is_legacy_default() {

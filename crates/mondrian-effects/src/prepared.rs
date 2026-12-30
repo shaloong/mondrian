@@ -2487,12 +2487,12 @@ fn evaluate_instance_into_builder(
                         // after strict validation, preserving all backend guarantees
                         // and the conservative envelopes of unrelated definitions.
                         match instance.effect.effect_type {
-                            crate::EffectType::BoxBlur | crate::EffectType::DirectionalBlur => {
-                                EffectExecutionContract {
-                                    roi_propagation: requirements.roi_from_effect_input,
-                                    ..contract
-                                }
-                            }
+                            crate::EffectType::GaussianBlur
+                            | crate::EffectType::BoxBlur
+                            | crate::EffectType::DirectionalBlur => EffectExecutionContract {
+                                roi_propagation: requirements.roi_from_effect_input,
+                                ..contract
+                            },
                             _ => contract,
                         }
                     })
@@ -3693,10 +3693,18 @@ impl PreparedEffectProgram {
         &self,
         bindings: &[CompiledEffectStageBinding],
     ) -> Result<EffectExecutionEnvelope, EffectGraphBuildError> {
-        if self.auxiliary_preview_enabled() {
-            execution_envelope_for_bindings(bindings)
+        // Topology can stay fixed while a sampled radius changes the ROI.
+        // Reuse the prepared envelope only when the validated frame contracts
+        // still match it, including stages that emitted no operation.
+        let prepared = &self.inner.execution_envelope;
+        if bindings
+            .iter()
+            .map(CompiledEffectStageBinding::contract)
+            .eq(prepared.stages().iter().copied())
+        {
+            Ok(prepared.clone())
         } else {
-            Ok(self.inner.execution_envelope.clone())
+            execution_envelope_for_bindings(bindings)
         }
     }
 
@@ -5308,6 +5316,16 @@ mod tests {
         let second = program.evaluate(tt(8)).expect("second frame");
         assert_ne!(first.signature_hash(), second.signature_hash());
         assert_eq!(program.retained_bytes_estimate(), retained_before);
+        for (frame, radius) in [(&first, 3.2), (&second, 6.8)] {
+            let halo = crate::adjustment::gaussian_blur_input_halo(radius).unwrap();
+            assert_eq!(
+                frame.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::Expand {
+                    horizontal_pixels: halo,
+                    vertical_pixels: halo
+                }
+            );
+        }
     }
 
     #[test]

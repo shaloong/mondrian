@@ -240,7 +240,7 @@ pub(crate) fn apply_box_blur_f32_controlled<E>(
         [width, height],
         iterations,
         direction,
-        repeat_edge_pixels,
+        f32::from(repeat_edge_pixels),
         checkpoint,
     )
 }
@@ -256,6 +256,22 @@ pub struct BoxKernel {
 }
 
 impl BoxKernel {
+    // Keep the outer weight separate: adding it to a large integer radius
+    // and taking the fractional part again loses small contributions.
+    pub(crate) fn gaussian(radius: f32) -> Self {
+        let kernel = crate::adjustment::gaussian_fractional_box_kernel(radius);
+        let window = Self {
+            whole_radius: kernel.whole_radius as u32,
+            fraction: kernel.edge_weight,
+            outer: 0.,
+        };
+        if window.is_identity() {
+            Self::new(0.)
+        } else {
+            window
+        }
+    }
+
     /// Split a nonnegative pixel radius into integral and fractional parts.
     pub fn new(radius: f32) -> Self {
         let radius = radius.max(0.);
@@ -304,7 +320,7 @@ impl BoxKernel {
         [width, height]: [usize; 2],
         iterations: u32,
         direction: BoxBlurDirection,
-        repeat_edge_pixels: bool,
+        repeat_edge_pixels: f32,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
         let pixel_count = match width.checked_mul(height) {
@@ -330,7 +346,7 @@ impl BoxKernel {
                     width,
                     height,
                     kernel,
-                    repeat: repeat_edge_pixels,
+                    repeat: f64::from(repeat_edge_pixels),
                 };
                 if working_is_source {
                     pass.apply(&working[..pixel_count], &mut scratch, checkpoint)?;
@@ -350,7 +366,7 @@ impl BoxKernel {
         Ok(true)
     }
 
-    fn is_identity(self) -> bool {
+    pub(crate) fn is_identity(self) -> bool {
         self.whole_radius == 0 && self.fraction <= f32::EPSILON
     }
 
@@ -376,7 +392,7 @@ struct BoxStrip<'a> {
     extent: usize,
     stride: usize,
     kernel: BoxKernel,
-    repeat: bool,
+    repeat: f64,
 }
 
 impl BoxStrip<'_> {
@@ -395,10 +411,10 @@ impl BoxStrip<'_> {
         let stride = self.stride;
         let sample = |index: usize| &self.input[index * stride..][..N];
         let at = |p: isize| {
-            if self.repeat {
-                Some(sample(p.clamp(0, last as isize) as usize))
-            } else if (0..self.extent as isize).contains(&p) {
-                Some(sample(p as usize))
+            if (0..self.extent as isize).contains(&p) {
+                Some((sample(p as usize), 1.))
+            } else if self.repeat > 0. {
+                Some((sample(p.clamp(0, last as isize) as usize), self.repeat))
             } else {
                 None
             }
@@ -421,30 +437,34 @@ impl BoxStrip<'_> {
             let mut sum = [[0.; 4]; N];
             for p in (start..=end).rev() {
                 if p != end
-                    && let Some(row) = at(left(p))
+                    && let Some((row, weight)) = at(left(p))
                 {
-                    accumulate(&mut sum, row, 1.);
+                    accumulate(&mut sum, row, weight);
                 }
                 let mut partial = sum;
                 if fraction > 0.
-                    && let Some(row) = at(left(p) - 1)
+                    && let Some((row, weight)) = at(left(p) - 1)
                 {
-                    accumulate(&mut partial, row, fraction);
+                    accumulate(&mut partial, row, fraction * weight);
                 }
                 if outer > 0.
-                    && let Some(row) = at(left(p) - 2)
+                    && let Some((row, weight)) = at(left(p) - 2)
                 {
-                    accumulate(&mut partial, row, outer);
+                    accumulate(&mut partial, row, outer * weight);
                 }
                 suffix[p - start] = partial;
             }
             sum.fill([0.; 4]);
-            if self.repeat {
+            if self.repeat > 0. {
                 if left(end) < 0 {
-                    accumulate(&mut sum, sample(0), -left(end) as f64);
+                    accumulate(&mut sum, sample(0), -left(end) as f64 * self.repeat);
                 }
                 if start + radius > last {
-                    accumulate(&mut sum, sample(last), (start + radius - last) as f64);
+                    accumulate(
+                        &mut sum,
+                        sample(last),
+                        (start + radius - last) as f64 * self.repeat,
+                    );
                 }
             }
             for p in end.saturating_sub(radius)..=(start + radius).min(last) {
@@ -452,20 +472,20 @@ impl BoxStrip<'_> {
             }
             for p in start..=end {
                 if p != start
-                    && let Some(row) = at(right(p))
+                    && let Some((row, weight)) = at(right(p))
                 {
-                    accumulate(&mut sum, row, 1.);
+                    accumulate(&mut sum, row, weight);
                 }
                 let mut partial = sum;
                 if fraction > 0.
-                    && let Some(row) = at(right(p) + 1)
+                    && let Some((row, weight)) = at(right(p) + 1)
                 {
-                    accumulate(&mut partial, row, fraction);
+                    accumulate(&mut partial, row, fraction * weight);
                 }
                 if outer > 0.
-                    && let Some(row) = at(right(p) + 2)
+                    && let Some((row, weight)) = at(right(p) + 2)
                 {
-                    accumulate(&mut partial, row, outer);
+                    accumulate(&mut partial, row, outer * weight);
                 }
                 for ((dest, s), t) in output[(p - first) * stride..][..N]
                     .iter_mut()
@@ -485,13 +505,15 @@ impl BoxStrip<'_> {
 const COLUMN_LANES: usize = 16;
 const MAX_BANDS_IN_FLIGHT: usize = 16;
 
+// Short spans need only a few sums. Keep these in the stack frame.
+const INLINE_SUFFIX: usize = 4;
 #[derive(Clone, Copy)]
 struct AxisPass {
     axis: Axis,
     width: usize,
     height: usize,
     kernel: BoxKernel,
-    repeat: bool,
+    repeat: f64,
 }
 
 impl AxisPass {
@@ -524,7 +546,14 @@ impl AxisPass {
             return;
         }
         let Self { width, height, kernel, repeat, axis } = self;
-        let mut suffix = vec![[0.; 4]; self.suffix_len()];
+        let mut inline = [[0.; 4]; INLINE_SUFFIX];
+        let mut heap;
+        let suffix = if self.suffix_len() <= INLINE_SUFFIX {
+            inline.as_mut_slice()
+        } else {
+            heap = vec![[0.; 4]; self.suffix_len()];
+            heap.as_mut_slice()
+        };
         match axis {
             Axis::Horizontal => {
                 for (y, row) in band.chunks_exact_mut(width).enumerate() {
@@ -535,7 +564,7 @@ impl AxisPass {
                         kernel,
                         repeat,
                     }
-                    .filter::<1>(0, width, row, &mut suffix);
+                    .filter::<1>(0, width, row, suffix);
                 }
             }
             Axis::Vertical => {
@@ -549,10 +578,10 @@ impl AxisPass {
                 };
                 let full = width / COLUMN_LANES * COLUMN_LANES;
                 for x in (0..full).step_by(COLUMN_LANES) {
-                    strip(x).filter::<COLUMN_LANES>(first, count, &mut band[x..], &mut suffix);
+                    strip(x).filter::<COLUMN_LANES>(first, count, &mut band[x..], suffix);
                 }
                 for x in full..width {
-                    strip(x).filter::<1>(first, count, &mut band[x..], &mut suffix);
+                    strip(x).filter::<1>(first, count, &mut band[x..], suffix);
                 }
             }
         }
@@ -612,8 +641,11 @@ impl BoxKernel {
                     width: width as usize,
                     height: height as usize,
                     kernel,
-                    repeat: false,
+                    repeat: 0.,
                 };
+                if pass.suffix_len() <= INLINE_SUFFIX {
+                    return 0;
+                }
                 let bands = (pass.height / pass.rows()).min(MAX_BANDS_IN_FLIGHT);
                 bands * pass.suffix_len() * std::mem::size_of::<[f64; 4]>()
             })

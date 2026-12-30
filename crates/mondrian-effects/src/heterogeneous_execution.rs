@@ -7217,7 +7217,9 @@ mod tests {
     fn fanout_reuses_one_uploaded_materialization_and_releases_after_last_use() {
         let mut builder = EffectGraphBuilderState::new();
         let source = builder.source();
-        let blur = builder.add_unary_from(source, EffectRenderOp::GaussianBlur { radius: 2.0 });
+        // Exercise an actual CPU-only producer in the general cost planner.
+        let blur =
+            builder.add_unary_from(source, EffectRenderOp::ChromaticAberration { amount: 0.5 });
         let correction = builder.add_unary_from(
             blur,
             EffectRenderOp::ColorAdjust {

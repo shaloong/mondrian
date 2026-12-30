@@ -48,6 +48,11 @@ pub enum EffectGpuSpatialPass {
         /// Absolute per-channel difference dead zone.
         threshold: f32,
     },
+    /// Three separable variance-matched windows per active axis.
+    GaussianBlur {
+        /// Validated controls for both default and directional graphs.
+        grade: crate::GaussianBlurGrade,
+    },
     /// Separable box blur; `iterations` passes per blurred axis.
     BoxBlur {
         /// Fractional blur radius in pixels.
@@ -676,6 +681,7 @@ impl EffectGpuSpatialPass {
         match self {
             Self::Sharpen { .. } => "sharpen",
             Self::UnsharpMask { .. } => "unsharp_mask",
+            Self::GaussianBlur { .. } => "gaussian_blur",
             Self::BoxBlur { .. } => "box_blur",
             Self::DirectionalBlur { .. } => "directional_blur",
             Self::FindEdges { .. } => "find_edges",
@@ -796,6 +802,7 @@ impl EffectGpuSpatialPass {
             Self::UnsharpMask { radius, .. } => {
                 crate::adjustment::gaussian_blur_input_halo(radius).unwrap_or(u32::MAX)
             }
+            Self::GaussianBlur { grade } => grade.axis_halo().0,
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
                     .map(|(horizontal, _)| horizontal)
@@ -952,6 +959,7 @@ impl EffectGpuSpatialPass {
     pub fn vertical_halo(&self) -> u32 {
         match *self {
             Self::Sharpen { .. } | Self::UnsharpMask { .. } => self.horizontal_halo(),
+            Self::GaussianBlur { grade } => grade.axis_halo().1,
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
                     .map(|(_, vertical)| vertical)
@@ -1686,6 +1694,17 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
                 threshold: threshold.max(0.0),
             })
         }
+        EffectRenderOp::GaussianBlur { radius } => Some(EffectGpuSpatialPass::GaussianBlur {
+            grade: crate::GaussianBlurGrade::new(
+                *radius,
+                BoxBlurDirection::HorizontalAndVertical,
+                1.,
+            )
+            .ok()?,
+        }),
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            Some(EffectGpuSpatialPass::GaussianBlur { grade: *grade })
+        }
         EffectRenderOp::BoxBlur { radius, iterations, direction, repeat_edge_pixels } => {
             Some(EffectGpuSpatialPass::BoxBlur {
                 radius: *radius,
@@ -2366,23 +2385,31 @@ mod tests {
     }
 
     #[test]
-    fn kernels_without_gpu_math_still_fail_closed() {
+    fn gaussian_blur_has_a_spatial_kernel_but_cannot_be_fused_as_a_point_op() {
         let mut builder = EffectGraphBuilderState::new();
         builder.append_unary(EffectRenderOp::GaussianBlur { radius: 4.0 });
-        let error = lower_effect_graph_to_gpu_pipeline(&compile(builder))
-            .expect_err("gaussian blur has no GPU math yet");
-
-        // Gaussian blur is still declared CPU-only, so the pipeline rejects it
-        // at admission. Once its contract grows a GPU mode this becomes an
-        // `UnsupportedOperation` until a compute pass exists for it.
+        let graph = compile(builder);
+        assert!(matches!(
+            crate::lower_effect_graph_to_gpu_plan(&graph),
+            Err(EffectGpuPlanBlocker::UnsupportedOperation { op: "gaussian_blur", .. })
+        ));
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         assert!(
-            matches!(
-                error,
-                EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { .. }
-                    | EffectGpuPlanBlocker::UnsupportedOperation { op: "gaussian_blur", .. }
-            ),
-            "unexpected blocker: {error:?}"
+            matches!(pipeline.stages(), [EffectGpuStage::Spatial {pass:EffectGpuSpatialPass::GaussianBlur{grade},..}]
+            if grade.radius()==4. && grade.is_legacy_default())
         );
+    }
+
+    #[test]
+    fn kernels_without_gpu_math_still_fail_closed() {
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ChromaticAberration { amount: 0.5 });
+        let error =
+            lower_effect_graph_to_gpu_pipeline(&compile(builder)).expect_err("CPU-only kernel");
+        assert!(matches!(
+            error,
+            EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { .. }
+        ));
     }
 
     #[test]

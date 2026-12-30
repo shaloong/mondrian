@@ -3685,13 +3685,21 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             ..cpu_float
         },
         EffectRenderOp::GaussianBlur { radius } => EffectImplementationRequirements {
+            execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: finite_radius_roi(*radius),
             ..cpu_float
         },
-        EffectRenderOp::GaussianBlurControlled { grade } => EffectImplementationRequirements {
-            roi_from_effect_input: finite_radius_roi(grade.radius()),
-            ..cpu_float
-        },
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            let (horizontal_pixels, vertical_pixels) = grade.axis_halo();
+            EffectImplementationRequirements {
+                execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
+                roi_from_effect_input: EffectRoiPropagation::Expand {
+                    horizontal_pixels,
+                    vertical_pixels,
+                },
+                ..cpu_float
+            }
+        }
         EffectRenderOp::Convolution { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32,
             roi_from_effect_input: EffectRoiPropagation::Expand {

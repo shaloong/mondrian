@@ -237,7 +237,7 @@ pub(crate) fn apply_directional_blur_f32_controlled<E>(
         return Ok(false);
     };
     if let Some((direction, kernel)) = plan.axial_kernel() {
-        return kernel.apply(working, [width, height], 1, direction, true, checkpoint);
+        return kernel.apply(working, [width, height], 1, direction, 1., checkpoint);
     }
     checkpoint()?;
     let mut pairs = Vec::with_capacity(plan.pair_capacity());

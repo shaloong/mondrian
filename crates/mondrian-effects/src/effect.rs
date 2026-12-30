@@ -7121,6 +7121,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::GaussianBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: finite_kernel_roi_contract(
                 GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS as f32,
             ),
@@ -8686,6 +8687,56 @@ mod gaussian_blur_render_tests {
                 .expect("valid repeat edge weight");
         }
         effect
+    }
+
+    #[test]
+    fn gaussian_blur_reopens_with_exact_axis_support_and_device_window() {
+        use crate::BoxBlurDirection;
+        for (radius, dir, repeat) in [
+            (1., BoxBlurDirection::Horizontal, 0.),
+            (12., BoxBlurDirection::HorizontalAndVertical, 1.),
+            (193.75, BoxBlurDirection::Vertical, 0.375),
+            (30000., BoxBlurDirection::HorizontalAndVertical, 0.8),
+        ] {
+            let node = gaussian_blur_for_test(radius, Some(dir.key()), Some(repeat));
+            let restored: EffectNode =
+                serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+            let graph =
+                crate::compile_clip_effect_graph(&[restored], &[], tt(0), TEST_WORKING_SPACE)
+                    .unwrap();
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+                panic!("expected a single spatial stage");
+            };
+            let crate::EffectGpuSpatialPass::GaussianBlur { grade } = pass else {
+                panic!("expected a Gaussian window");
+            };
+            assert_eq!(
+                *grade,
+                crate::GaussianBlurGrade::new(radius, dir, repeat).unwrap()
+            );
+            let kernel = crate::adjustment::gaussian_fractional_box_kernel(radius);
+            assert_eq!(grade.kernel().whole_radius(), kernel.whole_radius as u32);
+            assert_eq!(grade.kernel().fraction(), kernel.edge_weight);
+            let reach = crate::adjustment::gaussian_blur_input_halo(radius).unwrap();
+            let horizontal_pixels = reach * u32::from(dir.blurs_horizontal());
+            let vertical_pixels = reach * u32::from(dir.blurs_vertical());
+            assert_eq!(
+                (pass.horizontal_halo(), pass.vertical_halo()),
+                (horizontal_pixels, vertical_pixels)
+            );
+            assert_eq!(
+                graph.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::Expand { horizontal_pixels, vertical_pixels }
+            );
+            assert_eq!(
+                graph.node_execution_modes(*node_id),
+                Some(
+                    crate::EffectExecutionModes::CPU_F32
+                        .union(crate::EffectExecutionModes::GPU_F32)
+                )
+            );
+        }
     }
 
     fn gaussian_blur_render_op(graph: &EffectRenderGraph) -> Option<EffectRenderOp> {

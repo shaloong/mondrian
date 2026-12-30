@@ -2699,7 +2699,13 @@ fn directional_blur_graph_preserves_the_integrated_span_and_half_turn_identity()
         );
         let op = EffectRenderOp::DirectionalBlur { length, direction_degrees: angle };
         assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
-        assert!(crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160) > 0);
+        let heap = crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160);
+        if length == 0.5 {
+            // One horizontal suffix fits in the inline accumulator.
+            assert_eq!(heap, 0);
+        } else {
+            assert!(heap > 0);
+        }
         assert_eq!(
             graph.semantic_fingerprint(),
             compile(length, angle + 180.).semantic_fingerprint()
@@ -3942,13 +3948,10 @@ fn emitted_graph_rejects_optimistic_mode_determinism_and_roi_contracts() {
         "plugin.contract.backend",
         EffectExecutionContract {
             execution_modes: crate::EffectExecutionModes::GPU_F32,
-            roi_propagation: crate::EffectRoiPropagation::Expand {
-                horizontal_pixels: 1,
-                vertical_pixels: 1,
-            },
+            roi_propagation: crate::EffectRoiPropagation::FullFrame,
             ..test_extension_execution_contract()
         },
-        EffectRenderOp::GaussianBlur { radius: 1.0 },
+        EffectRenderOp::ChromaticAberration { amount: 0.5 },
     );
     assert!(matches!(
         backend,
