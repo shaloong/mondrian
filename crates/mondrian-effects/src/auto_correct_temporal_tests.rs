@@ -18,10 +18,10 @@ use crate::{
     EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectNode, EffectNodeExt,
     EffectPixelRoi, EffectProjectGeometry, EffectRenderOp, EffectRoiPropagation,
     EffectTemporalExecutionError, EffectTemporalExecutionRequest, EffectTemporalFrameProvider,
-    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, EffectTemporalGpuPlanBlocker,
-    EffectTemporalInputExtent, EffectTemporalSourceIdentity, EffectTemporalSpan, EffectType,
-    EffectValueFormat, EffectWorkingPrecision, LutPreparationCache, PreparedEffectProgram,
-    PreparedEffectTemporalExecution,
+    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, EffectTemporalInputExtent,
+    EffectTemporalSourceIdentity, EffectTemporalSpan, EffectType, EffectValueFormat,
+    EffectWorkingPrecision, LutPreparationCache, PreparedEffectProgram,
+    PreparedEffectTemporalExecution, TemporalGpuStepOperation, TemporalGpuValue,
 };
 use mondrian_core::{
     automation::{Keyframe, PropertyValue},
@@ -308,7 +308,7 @@ fn a01_schema_counts_and_tags_add_only_op_tag_193_to_the_frozen_universe() {
     assert!(crate::spatial_pass_for(&temporal_op).is_none());
     assert_eq!(
         crate::graph::render_op_requirements(&temporal_op).execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     // Exact hash: leading tag 193, six grade fields, plan length, each used shift.
     let mut expected = std::collections::hash_map::DefaultHasher::new();
@@ -325,7 +325,10 @@ fn a01_schema_counts_and_tags_add_only_op_tag_193_to_the_frozen_universe() {
 
     // The op requirement stays tight to the resolved shifts.
     let requirement = crate::graph::render_op_requirements(&temporal_op);
-    assert_eq!(requirement.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirement.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirement.roi_from_effect_input,
         EffectRoiPropagation::FullFrame
@@ -425,7 +428,10 @@ fn a01_schema_counts_and_tags_add_only_op_tag_193_to_the_frozen_universe() {
 fn a02_definition_floor_is_unbounded_and_instances_specialise_by_temporal_capability() {
     let definition = crate::effect_definition(&EffectType::AutoCorrect).expect("definition");
     let base = definition.execution_contract();
-    assert_eq!(base.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        base.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(base.temporal_input, EffectTemporalInputExtent::UNBOUNDED);
     assert_eq!(base.roi_propagation, EffectRoiPropagation::FullFrame);
     assert_eq!(base.topology, crate::EffectGraphTopology::LinearChain);
@@ -531,7 +537,10 @@ fn a02_definition_floor_is_unbounded_and_instances_specialise_by_temporal_capabi
         assert_eq!(nodes[0].1.blend_with_original(), 35.0);
         let contract = stage_contract(&graph);
         assert_eq!(contract.temporal_input, expected_finite);
-        assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+        assert_eq!(
+            contract.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
         assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
         assert!(graph.requires_primary_temporal_execution());
         assert_eq!(
@@ -544,7 +553,7 @@ fn a02_definition_floor_is_unbounded_and_instances_specialise_by_temporal_capabi
         );
         assert_eq!(
             graph.node_execution_modes(nodes[0].0),
-            Some(EffectExecutionModes::CPU_F32)
+            Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
         );
     }
 
@@ -1696,7 +1705,7 @@ fn a08_partial_output_roi_still_reads_complete_frames_and_runs_full_frame_statis
 }
 
 #[test]
-fn a09_gpu_planning_is_refused_typed_and_cancel_or_missing_frames_fail_closed() {
+fn a09_gpu_window_matches_the_frozen_inputs_and_cancel_or_missing_frames_fail_closed() {
     let effect = temporal_effect(
         0.5,
         &[
@@ -1712,61 +1721,43 @@ fn a09_gpu_planning_is_refused_typed_and_cancel_or_missing_frames_fail_closed() 
         extent().full_frame_roi(),
         ExecutionCancellationToken::new(),
     );
-    let execution = prepare_temporal(&program, &request).expect("gpu refusal execution");
+    let execution = prepare_temporal(&program, &request).expect("temporal execution");
     let nodes = temporal_nodes(execution.graph());
     let node_id = nodes[0].0;
     let expected_times = expected_sample_times(time, &nodes[0].2);
 
-    // Temporal GPU planner rejects CPU-only AutoCorrect typed before publishing
-    // any device schedule. There is no GPU kernel, reduction or parity claim.
-    let error = execution
-        .plan_gpu_execution()
-        .expect_err("CPU-only temporal Auto Correct must not get a device schedule");
-    match error {
-        EffectTemporalGpuPlanBlocker::NodeNotAdmitted { node_id: refused, reason } => {
-            assert_eq!(refused, node_id);
-            assert!(reason.contains("GPU"), "{reason}");
-        }
-        other => panic!("expected NodeNotAdmitted, got {other:?}"),
-    }
+    let gpu = execution.plan_gpu_execution().expect("complete device schedule");
+    let [step] = gpu.steps() else {
+        panic!("one histogram step per window")
+    };
+    assert_eq!(step.value(), gpu.root());
+    assert!(matches!(gpu.root(),TemporalGpuValue::Graph {node_id:id,..} if id==node_id));
+    let TemporalGpuStepOperation::Histogram { inputs, current, pass } = step.operation() else {
+        panic!("expected histogram window")
+    };
+    assert_eq!(
+        inputs.as_ref(),
+        expected_times.iter().copied().map(TemporalGpuValue::Source).collect::<Vec<_>>()
+    );
+    assert_eq!(inputs[*current], TemporalGpuValue::Source(time));
+    assert!(matches!(pass,crate::EffectGpuSpatialPass::AutoCorrect{grade} if *grade==nodes[0].1));
 
-    // Single-frame GPU planning also refuses the temporal graph; it is never
-    // lowered to a fused point/spatial pass or a partial schedule.
+    // A point plan has no way to resolve additional sample instants.
     let error = crate::lower_effect_graph_to_gpu_plan(execution.graph())
         .expect_err("temporal Auto Correct must not enter the single-frame GPU plan");
-    let admitted_refusal = match error {
-        crate::EffectGpuPlanBlocker::ExecutionContract(
-            crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted {
-                backend,
-                precision,
-                admitted,
-                ..
-            },
-        ) => {
-            assert_eq!(backend, crate::EffectProcessingBackend::Gpu);
-            assert_eq!(precision, EffectWorkingPrecision::Float32);
-            assert_eq!(admitted, EffectExecutionModes::CPU_F32);
-            true
-        }
-        crate::EffectGpuPlanBlocker::ExecutionContract(
-            crate::EffectExecutionAdmissionError::TemporalInputRequired { extent },
-        ) => {
-            assert_eq!(
-                extent,
-                EffectTemporalInputExtent {
-                    past: EffectTemporalSpan::Finite(tt(1, 1)),
-                    future: EffectTemporalSpan::Finite(tt(1, 1)),
-                }
-            );
-            true
-        }
-        crate::EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { admitted, .. } => {
-            assert_eq!(admitted, EffectExecutionModes::CPU_F32);
-            true
-        }
-        other => panic!("unexpected typed GPU refusal: {other:?}"),
+    let crate::EffectGpuPlanBlocker::ExecutionContract(
+        crate::EffectExecutionAdmissionError::TemporalInputRequired { extent: required },
+    ) = error
+    else {
+        panic!("unexpected typed GPU refusal: {error:?}")
     };
-    assert!(admitted_refusal);
+    assert_eq!(
+        required,
+        EffectTemporalInputExtent {
+            past: EffectTemporalSpan::Finite(tt(1, 1)),
+            future: EffectTemporalSpan::Finite(tt(1, 1)),
+        }
+    );
 
     // A canceled request fails before expansion or provider work.
     let canceled = ExecutionCancellationToken::new();

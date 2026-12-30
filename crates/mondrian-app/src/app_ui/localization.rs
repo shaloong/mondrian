@@ -2421,8 +2421,8 @@ mod tests {
         const ZH_VALUES: [&str; 8] = [
             "自动校正",
             "自动校正",
-            "瞬时平滑（秒）",
-            "场景检测",
+            "时域平滑（秒）",
+            "场景切换阈值",
             "修剪黑色",
             "修剪白色",
             "对齐中性中间调",
@@ -2431,8 +2431,8 @@ mod tests {
         const EN_VALUES: [&str; 8] = [
             "Auto Correct",
             "Auto Correct",
-            "Temporal Smoothing (seconds)",
-            "Scene Detection",
+            "Temporal Smoothing (s)",
+            "Scene Cut Threshold",
             "Trim Black",
             "Trim White",
             "Neutralize Midtones",

@@ -135,6 +135,15 @@ pub enum TemporalGpuStepOperation {
         /// Value at the held instant.
         input: TemporalGpuValue,
     },
+    /// Whole-frame histogram reduction over one exact frozen window.
+    Histogram {
+        /// All selected entering values in chronological order, including current.
+        inputs: Arc<[TemporalGpuValue]>,
+        /// Index of the unique zero-shift input in `inputs`.
+        current: usize,
+        /// Device kernel with controls evaluated at the output instant.
+        pass: EffectGpuSpatialPass,
+    },
     /// Correct against a frozen stage input at the owner's exact start.
     Deflicker {
         /// Current stage input.
@@ -677,6 +686,42 @@ impl PreparedEffectTemporalExecution {
                                         },
                                     }
                                 }
+                            } else if let Some((pass, plan)) = histogram_grade(op) {
+                                if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
+                                    if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)
+                                {
+                                    return Err(EffectTemporalGpuPlanBlocker::NodeNotAdmitted {
+                                        node_id,
+                                        reason: "histogram requires working RGB on both edges"
+                                            .into(),
+                                    });
+                                }
+                                let missing =
+                                    || EffectTemporalGpuPlanBlocker::MissingSampleEdge { node_id };
+                                let Some(super::program::TemporalReads::Window { samples, len }) =
+                                    program.temporal_reads(*address)
+                                else {
+                                    return Err(missing());
+                                };
+                                plan.validate().map_err(|_| missing())?;
+                                if len != plan.len() {
+                                    return Err(missing());
+                                }
+                                let current = plan.current_index().ok_or_else(missing)?;
+                                let inputs = samples[..usize::from(len)]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, sample)| match (i == current, *sample) {
+                                        (true, None) => Ok(input),
+                                        (false, Some(edge)) => gpu_value(program, edge),
+                                        _ => Err(missing()),
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                TemporalGpuStepOperation::Histogram {
+                                    inputs: inputs.into(),
+                                    current,
+                                    pass,
+                                }
                             } else if let crate::EffectRenderOp::Deflicker { grade } = op {
                                 if let EffectGraphNodeKind::DomainEffect { domain_contract, .. } =
                                     &node.kind
@@ -932,6 +977,17 @@ impl PreparedEffectTemporalExecution {
     }
 }
 
+fn histogram_grade(
+    op: &crate::EffectRenderOp,
+) -> Option<(EffectGpuSpatialPass, crate::AutoCorrectTemporalPlan)> {
+    match op {
+        crate::EffectRenderOp::AutoCorrectTemporal { grade, plan } => {
+            Some((EffectGpuSpatialPass::AutoCorrect { grade: *grade }, *plan))
+        }
+        _ => None,
+    }
+}
+
 fn gpu_value(
     program: &PreparedTemporalValueProgram,
     address: TemporalValueAddress,
@@ -1052,6 +1108,7 @@ mod tests {
             | TemporalGpuStepOperation::GrainSampleBoxes { input, .. }
             | TemporalGpuStepOperation::MatteFeather { input, .. }
             | TemporalGpuStepOperation::MattePreview { input, .. } => vec![*input],
+            TemporalGpuStepOperation::Histogram { inputs, .. } => inputs.to_vec(),
             TemporalGpuStepOperation::Deflicker { input, reference, .. } => {
                 vec![*input, *reference]
             }

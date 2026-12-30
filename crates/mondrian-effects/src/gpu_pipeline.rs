@@ -667,6 +667,9 @@ pub enum EffectGpuSpatialPass {
     },
     /// Whole-frame histogram, cumulative distribution and tone mapping.
     Equalize { grade: crate::EqualizeGrade },
+    /// Global levels with optional neutral midtones. Nonzero smoothing
+    /// requires a frozen window and cannot enter the image-only recorder.
+    AutoCorrect { grade: crate::AutoCorrectGrade },
 }
 
 impl EffectGpuSpatialPass {
@@ -803,6 +806,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { .. } => "cartoon",
             Self::Mosaic { .. } => "mosaic",
             Self::Equalize { .. } => "equalize",
+            Self::AutoCorrect { .. } => "auto_correct",
             Self::MotionTile { .. } => "motion_tile",
             Self::Kaleidoscope { .. } => "kaleidoscope",
             Self::Scatter { .. } => "scatter",
@@ -970,6 +974,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().0,
             // Every block is anchored to the full input's top-left corner.
             Self::Equalize { .. }
+            | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
             | Self::MotionTile { .. }
             | Self::Kaleidoscope { .. } => u32::MAX,
@@ -1128,6 +1133,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
             Self::Equalize { .. }
+            | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
             | Self::MotionTile { .. }
             | Self::Kaleidoscope { .. } => u32::MAX,
@@ -1687,6 +1693,21 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                         Some(branch.pass),
                     )
                 } else if domain_contract.input == domain_contract.output {
+                    // A raw kernel lookup cannot see the explicit processing
+                    // domain. Check the node specialization before installing a
+                    // spatial stage just as we do for point stages below.
+                    let admitted = compiled
+                        .node_execution_modes(node_id)
+                        .unwrap_or(EffectExecutionModes::NONE);
+                    if !admitted.contains(
+                        EffectProcessingBackend::Gpu,
+                        EffectWorkingPrecision::Float32,
+                    ) {
+                        return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted {
+                            node_id,
+                            admitted,
+                        });
+                    }
                     (
                         *input,
                         Some(op),
@@ -2076,6 +2097,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::FilmLook { grade: *grade })
         }
         EffectRenderOp::Mosaic { grade } => Some(EffectGpuSpatialPass::Mosaic { grade: *grade }),
+        EffectRenderOp::AutoCorrect { grade } if grade.execution_admission().is_ok() => {
+            Some(EffectGpuSpatialPass::AutoCorrect { grade: *grade })
+        }
         EffectRenderOp::Equalize { grade } => {
             Some(EffectGpuSpatialPass::Equalize { grade: *grade })
         }

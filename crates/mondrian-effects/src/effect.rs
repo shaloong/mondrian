@@ -7752,7 +7752,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // static definition floor is unbounded because a temporal-capable
             // instance specialises its finite symmetric owner-duration span in
             // prepared.rs, while a static instance narrows to CURRENT_FRAME.
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

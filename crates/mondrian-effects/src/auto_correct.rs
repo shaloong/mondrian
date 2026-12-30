@@ -1,7 +1,7 @@
-//! Full-frame CPU Float32 automatic color/contrast correction (`builtin.auto_correct`).
+//! Full-frame Float32 automatic color/contrast correction (`builtin.auto_correct`).
 //!
-//! The operator is a whole-frame CPU effect: one sweep builds three quantized
-//! histograms over eligible straight-alpha pixels, then a second sweep applies
+//! The CPU reference and GPU implementation first build three quantized
+//! histograms over eligible straight-alpha pixels. A second sweep applies
 //! per-channel trimmed levels, an optional neutral-midtone balance and a mix with
 //! the original. The statistics are quantized but the image arithmetic is not:
 //! the continuous Float32 samples are mapped through the selected tone curves.
@@ -226,7 +226,7 @@ impl AutoCorrectGrade {
         Ok(())
     }
 
-    /// Hashes the full authored grade identity, including unsupported temporal fields.
+    /// Hashes the full authored grade identity, including the controls used by temporal windows.
     pub fn hash_signature<H: Hasher>(&self, state: &mut H) {
         self.temporal_smoothing_seconds.to_bits().hash(state);
         self.scene_detection.to_bits().hash(state);
@@ -812,10 +812,29 @@ pub(crate) fn apply_auto_correct_f32_controlled<E>(
         return Ok(false);
     }
 
+    let histogram =
+        scan_eligible(pixels, checkpoint).map_err(AutoCorrectControlledError::Checkpoint)?;
+    map_histogram(
+        pixels,
+        &histogram.rgb,
+        histogram.eligible,
+        grade,
+        checkpoint,
+    )
+    .map_err(AutoCorrectControlledError::Checkpoint)
+}
+
+// Each pixel contributes at most once per channel, so every counter is
+// bounded by the length of this slice. Only pooling across frames needs
+// checked addition.
+fn scan_eligible<E>(
+    pixels: &[[f32; 4]],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<FrameHistogram, E> {
     let mut histograms = [[0_u64; 256]; 3];
     let mut eligible_count = 0_u64;
     for chunk in pixels.chunks(CHECKPOINT_STRIDE) {
-        checkpoint().map_err(AutoCorrectControlledError::Checkpoint)?;
+        checkpoint()?;
         for pixel in chunk {
             if !is_eligible(pixel) {
                 continue;
@@ -826,15 +845,24 @@ pub(crate) fn apply_auto_correct_f32_controlled<E>(
             }
         }
     }
-    if eligible_count == 0 {
+    Ok(FrameHistogram { rgb: histograms, eligible: eligible_count })
+}
+
+fn map_histogram<E>(
+    pixels: &mut [[f32; 4]],
+    histograms: &[[u64; 256]; 3],
+    count: u64,
+    grade: &AutoCorrectGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    if count == 0 {
         return Ok(false);
     }
-
-    let tones = build_tones(&histograms, eligible_count, grade);
+    let tones = build_tones(histograms, count, grade);
     let blend = grade.blend_with_original() / 100.0;
     let mut changed = false;
     for chunk in pixels.chunks_mut(CHECKPOINT_STRIDE) {
-        checkpoint().map_err(AutoCorrectControlledError::Checkpoint)?;
+        checkpoint()?;
         for pixel in chunk {
             if !is_eligible(pixel) {
                 continue;
@@ -952,26 +980,8 @@ pub(crate) fn scan_frame_histogram<E>(
     pixels: &[[f32; 4]],
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<FrameHistogram, AutoCorrectTemporalControlledError<E>> {
-    let mut histogram = FrameHistogram::default();
     checkpoint().map_err(AutoCorrectTemporalControlledError::Checkpoint)?;
-    for chunk in pixels.chunks(CHECKPOINT_STRIDE) {
-        checkpoint().map_err(AutoCorrectTemporalControlledError::Checkpoint)?;
-        for pixel in chunk {
-            if !is_eligible(pixel) {
-                continue;
-            }
-            histogram.eligible = histogram
-                .eligible
-                .checked_add(1)
-                .ok_or(AutoCorrectTemporalControlledError::CountOverflow)?;
-            for (channel, value) in pixel.iter().take(3).enumerate() {
-                let bin = &mut histogram.rgb[channel][quantize(*value) as usize];
-                *bin =
-                    bin.checked_add(1).ok_or(AutoCorrectTemporalControlledError::CountOverflow)?;
-            }
-        }
-    }
-    Ok(histogram)
+    scan_eligible(pixels, checkpoint).map_err(AutoCorrectTemporalControlledError::Checkpoint)
 }
 
 /// Average per-channel 1-Wasserstein / CDF-L1 distance between two frame histograms.
@@ -1144,47 +1154,8 @@ pub(crate) fn apply_auto_correct_temporal_f32_controlled<E>(
     }
     let (start, end) = contributing_run(&histograms, len, current_index, grade.scene_detection());
     let (pooled, count) = pool_frame_histograms(&histograms, start, end)?;
-    if count == 0 {
-        return Ok(false);
-    }
-
-    // The remainder is the unchanged static tone derivation and mapping; only
-    // the pooled statistics differ from the single-frame case.
-    let tones = build_tones(&pooled, count, grade);
-    let blend = grade.blend_with_original() / 100.0;
-    let mut changed = false;
-    for chunk in current.chunks_mut(CHECKPOINT_STRIDE) {
-        checkpoint().map_err(AutoCorrectTemporalControlledError::Checkpoint)?;
-        for pixel in chunk {
-            if !is_eligible(pixel) {
-                continue;
-            }
-            let original = [pixel[0], pixel[1], pixel[2]];
-            let mut corrected = [0.0_f32; 3];
-            for channel in 0..3 {
-                let tone = &tones[channel];
-                let t = base_curve_value(original[channel], tone.lower, tone.upper);
-                let y = match &tone.gamma_curve {
-                    Some(curve) => evaluate_gamma_curve(curve, t),
-                    None => t,
-                };
-                let z = if blend == 0.0 {
-                    y
-                } else if blend == 1.0 {
-                    original[channel]
-                } else {
-                    let inverse = 1.0 - blend;
-                    inverse * y + blend * original[channel]
-                };
-                corrected[channel] = z;
-            }
-            for channel in 0..3 {
-                changed |= corrected[channel].to_bits() != original[channel].to_bits();
-                pixel[channel] = corrected[channel];
-            }
-        }
-    }
-    Ok(changed)
+    map_histogram(current, &pooled, count, grade, checkpoint)
+        .map_err(AutoCorrectTemporalControlledError::Checkpoint)
 }
 
 #[cfg(test)]
@@ -2190,7 +2161,7 @@ mod tests {
         let expected = [
             (
                 "temporal_smoothing",
-                "瞬时平滑（秒）",
+                "时域平滑（秒）",
                 0.0_f32,
                 10.0_f32,
                 0.0_f32,
@@ -2199,7 +2170,7 @@ mod tests {
             ),
             (
                 "scene_detection",
-                "场景检测",
+                "场景切换阈值",
                 0.0_f32,
                 1.0_f32,
                 0.0_f32,
@@ -2496,7 +2467,7 @@ mod tests {
     }
 
     #[test]
-    fn m04_definition_and_compiled_graph_are_cpu_float32_full_frame_current_frame_zero_scratch() {
+    fn m04_definition_and_compiled_graph_are_float32_full_frame_current_frame_zero_scratch() {
         use crate::EffectType;
         use crate::{
             EffectDeterminism, EffectExecutionModes, EffectGraphNodeKind, EffectGraphTopology,
@@ -2507,7 +2478,10 @@ mod tests {
         let effect_type = EffectType::AutoCorrect;
         let definition = crate::effect_definition(&effect_type).expect("definition");
         let contract = definition.execution_contract();
-        assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+        assert_eq!(
+            contract.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
         assert_eq!(contract.determinism, EffectDeterminism::Deterministic);
         assert_eq!(contract.state_model, EffectStateModel::Stateless);
         assert_eq!(
@@ -2518,7 +2492,7 @@ mod tests {
         assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
         assert_eq!(contract.resource_lifetime, EffectResourceLifetime::Frame);
         assert_eq!(contract.topology, EffectGraphTopology::LinearChain);
-        assert!(!contract.execution_modes.contains(
+        assert!(contract.execution_modes.contains(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         ));
@@ -2530,7 +2504,7 @@ mod tests {
         assert_eq!(envelope.stages().len(), 1);
         assert_eq!(
             envelope.aggregate().execution_modes,
-            EffectExecutionModes::CPU_F32
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
         );
         assert_eq!(
             envelope.aggregate().temporal_input,
@@ -2551,7 +2525,7 @@ mod tests {
             if !matches!(node.kind, EffectGraphNodeKind::Source) {
                 assert_eq!(
                     compiled.node_execution_modes(node.id),
-                    Some(EffectExecutionModes::CPU_F32)
+                    Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
                 );
                 assert!(matches!(node.kind, EffectGraphNodeKind::UnaryEffect { .. }));
             }
@@ -2560,7 +2534,10 @@ mod tests {
         assert!(!compiled.has_auxiliary_effects());
         let op = crate::EffectRenderOp::AutoCorrect { grade: auto_correct_grade(&compiled) };
         assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
-        assert!(crate::spatial_pass_for(&op).is_none());
+        assert!(matches!(
+            crate::spatial_pass_for(&op),
+            Some(crate::EffectGpuSpatialPass::AutoCorrect { .. })
+        ));
     }
 
     #[test]
@@ -2746,31 +2723,13 @@ mod tests {
     }
 
     #[test]
-    fn i04_gpu_admission_rejects_auto_correct_with_existing_mode_not_admitted_and_no_aux_slot() {
+    fn i04_gpu_admission_requires_the_full_frame_spatial_route_and_no_aux_slot() {
         use crate::{
             lower_effect_graph_node_to_gpu_point_plan, lower_effect_graph_to_gpu_plan,
-            EffectExecutionAdmissionError, EffectExecutionModes, EffectGpuPlanBlocker,
-            EffectGraphNodeKind, EffectProcessingBackend, EffectRenderOp, EffectType,
-            EffectWorkingPrecision,
+            EffectGpuPlanBlocker, EffectGraphNodeKind, EffectRenderOp, EffectType,
         };
-
-        let effect_type = EffectType::AutoCorrect;
-        let effect = crate::instantiate_effect_node(effect_type).expect("instantiate");
+        let effect = crate::instantiate_effect_node(EffectType::AutoCorrect).expect("instantiate");
         let compiled = auto_correct_compile(&effect);
-        let error = lower_effect_graph_to_gpu_plan(&compiled)
-            .expect_err("CPU-only AutoCorrect must not get a whole-graph GPU plan");
-        assert!(matches!(
-            error,
-            EffectGpuPlanBlocker::ExecutionContract(
-                EffectExecutionAdmissionError::ExecutionModeNotAdmitted {
-                    backend: EffectProcessingBackend::Gpu,
-                    precision: EffectWorkingPrecision::Float32,
-                    admitted,
-                    ..
-                }
-            ) if admitted == EffectExecutionModes::CPU_F32
-        ));
-
         let node_id = compiled
             .graph()
             .nodes
@@ -2782,26 +2741,29 @@ mod tests {
                 _ => None,
             })
             .expect("auto correct node id");
-        let node_error = lower_effect_graph_node_to_gpu_point_plan(&compiled, node_id)
-            .expect_err("CPU-only node must not be assigned a GPU kernel");
-        assert!(matches!(
-            node_error,
-            EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id: rejected, admitted }
-                if rejected == node_id && admitted == EffectExecutionModes::CPU_F32
-        ));
-        let tail_error = crate::lower_effect_graph_nodes_to_gpu_plan(&compiled, &[node_id])
-            .expect_err("CPU-only tail must not be assigned a GPU kernel");
-        assert!(matches!(
-            tail_error,
-            EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id: rejected, admitted }
-                if rejected == node_id && admitted == EffectExecutionModes::CPU_F32
-        ));
+        for error in [
+            lower_effect_graph_to_gpu_plan(&compiled).expect_err("whole point plan"),
+            lower_effect_graph_node_to_gpu_point_plan(&compiled, node_id)
+                .expect_err("node point plan"),
+            crate::lower_effect_graph_nodes_to_gpu_plan(&compiled, &[node_id])
+                .expect_err("tail point plan"),
+        ] {
+            assert!(
+                matches!(error,EffectGpuPlanBlocker::UnsupportedOperation {node_id: rejected,op:"auto_correct"} if rejected==node_id)
+            );
+        }
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).expect("spatial route");
+        assert!(
+            matches!(pipeline.stages(), [crate::EffectGpuStage::Spatial {
+            pass:crate::EffectGpuSpatialPass::AutoCorrect { grade },node_id:id
+        }] if *id == node_id && *grade == auto_correct_grade(&compiled))
+        );
         assert!(compiled.auxiliary_inputs().is_empty());
         assert!(!compiled.has_auxiliary_effects());
     }
 
     #[test]
-    fn i05_shape_tag_counts_modes_and_spatial_route_never_admit_a_gpu_or_spatial_variant() {
+    fn i05_shape_tag_modes_and_spatial_route_preserve_static_and_temporal_boundaries() {
         use crate::{
             EffectExecutionModes, EffectProcessingBackend, EffectType, EffectWorkingPrecision,
         };
@@ -2818,7 +2780,10 @@ mod tests {
         let mut actual = DefaultHasher::new();
         op.hash_signature(&mut actual);
         assert_eq!(actual.finish(), expected.finish());
-        assert!(crate::spatial_pass_for(&op).is_none());
+        assert!(matches!(
+            crate::spatial_pass_for(&op),
+            Some(crate::EffectGpuSpatialPass::AutoCorrect { .. })
+        ));
         let modes = crate::effect_definition(&EffectType::AutoCorrect)
             .expect("definition")
             .execution_contract()
@@ -2833,17 +2798,20 @@ mod tests {
                 EffectWorkingPrecision::Float16,
                 EffectWorkingPrecision::Float32,
             ] {
-                let expected = backend == EffectProcessingBackend::Cpu
+                let expected = backend != EffectProcessingBackend::ExternalProcessor
                     && precision == EffectWorkingPrecision::Float32;
                 assert_eq!(
                     modes.contains(backend, precision),
                     expected,
-                    "only CPU Float32 may be admitted; rejected ({backend:?}, {precision:?})"
+                    "CPU and GPU require Float32 ({backend:?}, {precision:?})"
                 );
             }
         }
-        assert_eq!(modes, EffectExecutionModes::CPU_F32);
-        assert!(!modes.contains(
+        assert_eq!(
+            modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
+        assert!(modes.contains(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         ));
@@ -2859,7 +2827,7 @@ mod tests {
                 crate::heterogeneous_execution::effect_operation_shape_tag(&variant),
                 178
             );
-            assert!(crate::spatial_pass_for(&variant).is_none());
+            assert_eq!(crate::spatial_pass_for(&variant).is_some(), field != 0);
         }
     }
 

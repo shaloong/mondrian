@@ -3828,18 +3828,19 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::AutoCorrect { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+        EffectRenderOp::AutoCorrect { grade } => EffectImplementationRequirements {
+            execution_modes: if grade.execution_admission().is_ok() {
+                EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+            } else {
+                EffectExecutionModes::CPU_F32
+            },
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        // Clean-room bounded temporal Auto Correct is CPU Float32 only: no GPU
-        // pass, reduction, point lowering or spatial variant exists. Its own
-        // temporal requirement is tight to the resolved shifts (CURRENT_FRAME
-        // for a one-sample plan, otherwise the largest past/future shift); the
-        // per-instance contract covers the wider conservative owner span.
+        // Use the resolved sample shifts here and the conservative owner
+        // span at instance admission, including one-sample clamped windows.
         EffectRenderOp::AutoCorrectTemporal { plan, .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: plan
                 .shifts()
                 .iter()
@@ -4593,6 +4594,15 @@ fn domain_render_op_requirements(
     domain: EffectColorDomainContract,
 ) -> EffectImplementationRequirements {
     let mut requirements = render_op_requirements(op);
+    if domain != EffectColorDomainContract::SCENE_LINEAR
+        && matches!(
+            op,
+            EffectRenderOp::AutoCorrect { .. } | EffectRenderOp::AutoCorrectTemporal { .. }
+        )
+    {
+        // The histogram vote and transfer both operate on working RGB.
+        requirements.execution_modes = EffectExecutionModes::CPU_F32;
+    }
     if crate::box_blur::MatteFeatherKernel::for_graph_op(op, domain).is_some()
         || crate::GpuMatteSelection::for_graph_op(op, domain).is_some()
     {
@@ -6001,6 +6011,30 @@ pub(crate) fn shape_variant_hash(
 mod tests {
     use super::*;
     use crate::{EffectProcessingBackend, EffectTemporalSpan, EffectWorkingPrecision};
+
+    #[test]
+    fn auto_correct_device_statistics_require_scene_linear_rgb_on_both_edges() {
+        let op = EffectRenderOp::AutoCorrect { grade: crate::AutoCorrectGrade::default() };
+        let working = EffectColorDomain::SceneLinearRgb;
+        let matte = EffectColorDomain::AlphaMask;
+        for (input, output) in [
+            (working, working),
+            (working, matte),
+            (matte, working),
+            (matte, matte),
+        ] {
+            let modes =
+                domain_render_op_requirements(&op, EffectColorDomainContract { input, output })
+                    .execution_modes;
+            assert_eq!(
+                modes.contains(
+                    EffectProcessingBackend::Gpu,
+                    EffectWorkingPrecision::Float32
+                ),
+                input == working && output == working
+            );
+        }
+    }
 
     fn second_input_builder(
         slot: u32,
