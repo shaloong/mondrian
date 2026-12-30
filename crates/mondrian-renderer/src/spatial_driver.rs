@@ -323,6 +323,16 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             storage_payload(plan.gpu_packet_byte_limit())?
                         }
                     }
+                    EffectGpuSpatialPass::Equalize { grade } => {
+                        let plan = crate::equalize_gpu::EqualizePlan::new(*grade, output)
+                            .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "equalize histogram counter capacity exceeded".into(),
+                            })?;
+                        minimum_draw_passes = crate::equalize_gpu::EqualizePlan::DISPATCHES;
+                        exact_draw_pixels = Some(plan.draw_pixels());
+                        Some(crate::equalize_gpu::EqualizePlan::SCRATCH_BYTES)
+                    }
                     EffectGpuSpatialPass::Sharpen { grade } => {
                         Some(std::mem::size_of_val(&grade.gpu_controls()) as u64)
                     }

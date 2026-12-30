@@ -76,6 +76,7 @@ pub(crate) struct EffectSpatialGpu {
     light_rays: std::sync::OnceLock<crate::light_rays_gpu::LightRaysGpu>,
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
     surfaces: crate::mapped_surface_gpu::SurfacePipelines,
+    equalize: crate::equalize_gpu::EqualizeGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
     pub(crate) drop_shadow: crate::drop_shadow_gpu::DropShadowGpu,
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
@@ -122,6 +123,7 @@ impl EffectSpatialGpu {
             light_rays: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
+            equalize: Default::default(),
             mosaic: Default::default(),
             drop_shadow: Default::default(),
             paint: std::sync::OnceLock::new(),
@@ -1746,6 +1748,14 @@ impl EffectSpatialGpu {
         Ok(())
     }
 
+    /// Select pool usage for kernels that write the final image from compute.
+    pub(crate) fn requires_storage_output(pass: &EffectGpuSpatialPass) -> bool {
+        matches!(
+            pass,
+            EffectGpuSpatialPass::Sharpen { .. } | EffectGpuSpatialPass::Equalize { .. }
+        )
+    }
+
     /// Number of output planes required by the low-level recording API.
     /// A chain may reuse a plane across many dispatches.
     pub(crate) fn texture_pass_count(
@@ -1891,6 +1901,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Highlight { .. } => Ok(1),
             // Intermediate grids and coverage planes are budgeted by their plans.
             EffectGpuSpatialPass::Mosaic { .. } => Ok(0),
+            EffectGpuSpatialPass::Equalize { .. } => Ok(0),
             EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             // The projection, the tap average and the composite all happen in
             // one full-screen draw over the source.
@@ -2011,6 +2022,11 @@ impl EffectSpatialGpu {
         }
         // Single-pass kernels write one texture and need no scratch pool.
         match pass {
+            EffectGpuSpatialPass::Equalize { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.equalize.record(device, encoder, *grade, source, destination)?;
+                return Ok(destination.clone());
+            }
             EffectGpuSpatialPass::Sharpen { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 if destination.size() != source.size()
@@ -5389,6 +5405,7 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 mod tests {
     mod box_blur_tests;
     mod directional_blur;
+    mod equalize;
     mod lens_distortion;
     mod lens_flare;
     mod mirror;

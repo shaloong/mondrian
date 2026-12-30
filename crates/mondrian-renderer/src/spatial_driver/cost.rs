@@ -539,6 +539,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // which keeps the pass below the two-pass neighbourhood kernels.
         "radial_shadow" => 2.2,
         "mosaic" => 1.0,
+        // Two image traversals plus the small cumulative scan are already
+        // charged through draw_pixels. Allow for tile atomics and LUT loads.
+        "equalize" => 1.5,
         // Two shared axis indices and one unfiltered source load.
         "motion_tile" => 1.0,
         // At most six short spans per row and one unfiltered texel.
@@ -756,6 +759,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // is soft, plus the straight-alpha composite the kernel writes back.
         "radial_shadow" => 4.0,
         "mosaic" => 3.0,
+        "equalize" => 5.,
         "motion_tile" => 2.0,
         "kaleidoscope" => 4.0,
         "drop_shadow" => match pass {

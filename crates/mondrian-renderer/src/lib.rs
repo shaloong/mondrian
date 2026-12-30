@@ -31,6 +31,7 @@ pub mod display_calibration;
 mod display_matte;
 mod drop_shadow_gpu;
 mod dual_texture_pass;
+mod equalize_gpu;
 mod film_damage_gpu;
 mod glass_gpu;
 mod light_rays_gpu;

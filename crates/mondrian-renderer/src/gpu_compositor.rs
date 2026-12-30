@@ -1714,7 +1714,7 @@ impl GpuFrameCompositor {
                         })?;
                     // Storage bindings are required only by compute outputs.
                     // The resource pool keys allocations by usage as well as size.
-                    let usage = if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
+                    let usage = if EffectSpatialGpu::requires_storage_output(pass) {
                         wgpu::TextureUsages::STORAGE_BINDING
                     } else {
                         box_plan.map_or(wgpu::TextureUsages::empty(), |p| p.additional_usage())
@@ -6051,6 +6051,7 @@ mod tests {
     mod directional_blur;
     mod drop_shadow;
     mod emboss;
+    mod equalize;
     mod find_edges;
     mod flip;
     mod kaleidoscope;
