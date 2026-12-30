@@ -5693,10 +5693,17 @@ fn prepared_export_visual_closure_supports_gpu(
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
     closure.nodes().iter().all(|node| {
-        node.evaluation().payload().is_empty()
-            && node.evaluation().temporal_batches().is_empty()
-            && node
-                .evaluation()
+        let evaluation = node.evaluation();
+        if !evaluation.payload().is_empty() {
+            return false;
+        }
+        // A history leaf returns the temporal schedule's output directly. Its
+        // prefix is already in that schedule, not a second single-frame pass.
+        if let Some((layer, _)) = resident_historical_temporal_input(node) {
+            return !export_media_may_carry_associated_alpha(layer, media);
+        }
+        resident_media_temporal_batches(node)
+            && evaluation
                 .plan()
                 .elements
                 .iter()
@@ -5704,9 +5711,12 @@ fn prepared_export_visual_closure_supports_gpu(
     })
 }
 
-fn resident_historical_temporal_batch(
+fn resident_historical_temporal_input(
     node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
-) -> Option<&TimelineTemporalDemandBatch> {
+) -> Option<(
+    &mondrian_renderer::TimelineMediaPlan,
+    &TimelineTemporalDemandBatch,
+)> {
     node.clip_effect_input()?;
     let [TimelineRenderPlanElement::Media(media)] = node.evaluation().plan().elements.as_slice()
     else {
@@ -5715,7 +5725,8 @@ fn resident_historical_temporal_batch(
     let [batch] = node.evaluation().temporal_batches() else {
         return None;
     };
-    (media.placement == batch.placement() && resident_media_temporal_batches(node)).then_some(batch)
+    (media.placement == batch.placement() && resident_media_temporal_batch(batch))
+        .then_some((media, batch))
 }
 
 fn resident_media_temporal_batches(
@@ -5796,11 +5807,19 @@ fn prepared_export_media_supports_gpu(
     media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
+    !export_media_may_carry_associated_alpha(layer, media)
+        && prepared_export_source_supports_gpu(&layer.effect_graph, scratch)
+}
+
+fn export_media_may_carry_associated_alpha(
+    layer: &mondrian_renderer::TimelineMediaPlan,
+    media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
+) -> bool {
     // The Float RGB decoder may retain an associated channel. A probe proves
     // its storage layout, while actual association is a decoded-frame fact.
     // Until the compositor consumes associated RGB, select the same prepared
     // CPU graph up front for these inputs and decode only once.
-    let may_carry_associated_alpha = matches!(
+    matches!(
         layer.alpha_interpretation,
         AlphaInterpretation::Auto | AlphaInterpretation::Premultiplied
     ) && media.get(&layer.asset_id).is_some_and(|dependency| {
@@ -5813,8 +5832,7 @@ fn prepared_export_media_supports_gpu(
                 .is_some_and(|sampling| {
                     sampling.has_alpha && sampling.pixel_format.is_planar_float_rgb()
                 })
-    });
-    !may_carry_associated_alpha && scratch.get_or_lower_effect_gpu_plan(&layer.effect_graph).is_ok()
+    })
 }
 
 fn prepared_export_source_supports_gpu(

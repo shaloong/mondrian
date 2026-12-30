@@ -37,7 +37,7 @@ pub(super) fn render_prepared_visual_node_gpu(
         return Err("export GPU visual execution canceled".to_owned().into());
     }
     let node = inputs.node();
-    if let Some(batch) = resident_historical_temporal_batch(node) {
+    if let Some((_, batch)) = resident_historical_temporal_input(node) {
         return render_export_resident_temporal_input(context, inputs, batch)
             .map(|layer| (layer.frame, Some(layer.sampling)));
     }
