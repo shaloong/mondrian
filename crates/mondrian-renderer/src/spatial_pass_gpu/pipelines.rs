@@ -76,7 +76,6 @@ kernels! {
     ColorEmboss => (Spatial, Primary, "color-emboss", "fs_color_emboss"),
     Convolution => (Spatial, Primary, "convolution", "fs_convolution"),
     Offset => (Spatial, Primary, "offset", "fs_offset"),
-    Twirl => (Spatial, Primary, "twirl", "fs_twirl"),
     VrRotateSphere => (Spatial, Primary, "vr_rotate_sphere", "fs_vr_rotate_sphere"),
     VrSphereToPlane => (Spatial, Primary, "vr_sphere_to_plane", "fs_vr_sphere_to_plane"),
     VrProject2D => (Spatial, Primary, "vr_project_2d", "fs_vr_project_2d"),

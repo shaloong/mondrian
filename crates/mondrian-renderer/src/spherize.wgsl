@@ -1,25 +1,5 @@
 // See spherize/profile.rs. Each axis stores (delta, squared_lo, squared_hi).
 // The remaining words are the level offsets and a Q32 response table.
-@group(0) @binding(0) var image: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read> data: array<u32>;
-
-fn associated(p: vec2i) -> vec4f {
-    let pixel = textureLoad(image, p, 0);
-    let alpha = clamp(pixel.a, 0., 1.);
-    return vec4f(pixel.rgb * alpha, alpha);
-}
-
-fn sample_offset(p: vec2i, delta: vec2f, limit: vec2i) -> vec4f {
-    let a = clamp(p + vec2i(delta), vec2i(0), limit);
-    let b = clamp(a + select(vec2i(1), vec2i(-1), delta < vec2f(0.)), vec2i(0), limit);
-    let f = fract(abs(delta));
-    let top = associated(a) * (1.-f.x) + associated(vec2i(b.x, a.y)) * f.x;
-    let bottom = associated(vec2i(a.x, b.y)) * (1.-f.x) + associated(b) * f.x;
-    let sample = top * (1.-f.y) + bottom * f.y;
-    let alpha = clamp(sample.a, 0., 1.);
-    if alpha <= 0. { return vec4f(0.); }
-    return vec4f(sample.rgb / alpha, alpha);
-}
 
 fn displacement_gain(hi: u32, lo: u32, base: u32) -> f32 {
     // Normalize the distance from the rim with integer shifts, retaining
@@ -59,6 +39,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let gap_hi = 0x40000000u - hi - select(0u, 1u, lo != 0u);
     if gap_hi == 0u && gap_lo <= 8192u { return textureLoad(image, p, 0); }
     let gain = displacement_gain(gap_hi, gap_lo, (size.x + size.y) * 3u);
-    let delta = bitcast<vec2f>(vec2u(data[x], data[y]));
-    return sample_offset(p, -delta * gain, vec2i(size) - 1);
+    let delta = -gain * bitcast<vec2f>(vec2u(data[x], data[y]));
+    let whole = vec2i(delta);
+    return sample_offset(p, whole, delta - vec2f(whole), vec2i(size) - 1);
 }

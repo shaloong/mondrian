@@ -440,6 +440,10 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             1.5
         };
     }
+    if matches!(pass, EffectGpuSpatialPass::Twirl { .. }) {
+        // Two axis terms, two interpolated trigonometric lookups, one bilinear sample.
+        return 4.;
+    }
     if matches!(pass, EffectGpuSpatialPass::Spherize { .. }) {
         // Axis and profile reads followed by one associated bilinear sample.
         return 2.5;
@@ -676,7 +680,8 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "channel_blur" => 3.0,
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "spherize" => 8.,
-        "twirl" | "dent" | "polar_coordinates" | "lens_distortion" => 2.0,
+        "twirl" => 10.,
+        "dent" | "polar_coordinates" | "lens_distortion" => 2.0,
         "crop_zoom" => 2.0,
         "chromatic_aberration_removal" => 2.6,
         "deinterlace" => 2.4,

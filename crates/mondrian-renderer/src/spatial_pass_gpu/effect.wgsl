@@ -2833,26 +2833,6 @@ fn fs_mirror(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
 }
 @fragment
-fn fs_twirl(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z * f32(min(dims.x, dims.y));
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = length(delta);
-    if (radius <= 0.0 || distance >= radius) {
-        return load_clamped(pixel);
-    }
-    let normalized = distance / radius;
-    let falloff = 1.0 - normalized * normalized;
-    let rotation = radians(uniforms.params.w) * falloff * falloff;
-    let sine = sin(rotation);
-    let cosine = cos(rotation);
-    let sample_x = centre.x + delta.x * cosine + delta.y * sine;
-    let sample_y = centre.y - delta.x * sine + delta.y * cosine;
-    return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
-}
-@fragment
 fn fs_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);
     let centre = premultiply(load_clamped(pixel));

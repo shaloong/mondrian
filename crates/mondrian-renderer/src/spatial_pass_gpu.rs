@@ -87,6 +87,7 @@ pub(crate) struct EffectSpatialGpu {
     brush_strokes: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
     spherize: crate::storage_remap::StorageRemap,
+    twirl: crate::storage_remap::StorageRemap,
     plasma: crate::storage_remap::StorageRemap,
     wave_warp: crate::storage_remap::StorageRemap,
     directional_blur: crate::storage_remap::StorageRemap,
@@ -127,6 +128,7 @@ impl EffectSpatialGpu {
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
             spherize: crate::storage_remap::StorageRemap::spherize(),
+            twirl: crate::storage_remap::StorageRemap::twirl(),
             plasma: crate::storage_remap::StorageRemap::plasma(),
             wave_warp: crate::storage_remap::StorageRemap::wave_warp(),
             directional_blur: crate::storage_remap::StorageRemap::directional_blur(),
@@ -1896,7 +1898,6 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Emboss { .. }
             | EffectGpuSpatialPass::ColorEmboss { .. }
             | EffectGpuSpatialPass::Offset { .. }
-            | EffectGpuSpatialPass::Twirl { .. }
             | EffectGpuSpatialPass::VrRotateSphere { .. }
             | EffectGpuSpatialPass::VrSphereToPlane { .. }
             | EffectGpuSpatialPass::VrProject2D { .. }
@@ -2061,6 +2062,7 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(1),
             EffectGpuSpatialPass::Bulge { .. } | EffectGpuSpatialPass::Spherize { .. } => Ok(0),
+            EffectGpuSpatialPass::Twirl { .. } => Ok(0),
             EffectGpuSpatialPass::Plasma { .. } => Ok(0),
             EffectGpuSpatialPass::Split { .. } => Ok(1),
             EffectGpuSpatialPass::LinearColorKey { .. } => Ok(1),
@@ -2522,15 +2524,9 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Twirl { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                return self.record_twirl(
-                    device,
-                    encoder,
-                    grade.gpu_controls(),
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade.gpu_words(source.width(), source.height());
+                self.twirl.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Spherize { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3886,46 +3882,6 @@ impl EffectSpatialGpu {
             device,
             encoder,
             Kernel::Mirror,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-    /// Records the twirl distortion.
-    ///
-    /// `params` carries the centre, the radius as a fraction of the shorter
-    /// frame side and the authored angle in degrees. The falloff and the
-    /// rotation are evaluated with the same arithmetic as the CPU kernel, and
-    /// pixels outside the radius are returned untouched instead of being
-    /// resampled.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_twirl(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra: [0.0; 4],
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Twirl,
             &input_view,
             &output_view,
             &uniform,
@@ -5823,6 +5779,7 @@ mod tests {
     mod radial_blur;
     mod sharpen;
     mod spherize;
+    mod twirl;
     mod wave_warp;
 
     use super::*;
@@ -12563,10 +12520,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
 
     #[test]
     fn gpu_twirl_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU twirl parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new()).expect("GPU required for twirl");
         let width = 13_u32;
         let height = 11_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -12599,20 +12553,20 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.twirl-encoder"),
                 });
-            let params = grade.gpu_controls();
             let output = executor
-                .record_twirl(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
+                    &EffectGpuSpatialPass::Twirl { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
                 .expect("recorded twirl");
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
+            assert_eq!(gpu.len(), cpu.len());
             for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 for channel in 0..4 {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();

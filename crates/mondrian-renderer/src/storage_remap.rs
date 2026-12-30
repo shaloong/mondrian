@@ -158,11 +158,30 @@ impl StorageRemap {
             shader: concat!(
                 include_str!("raster_pattern.wgsl"),
                 "\n",
+                include_str!("radial_remap.wgsl"),
+                "\n",
                 include_str!("spherize.wgsl")
             ),
             payload: Payload::Raster(mondrian_effects::SpherizeGrade::gpu_upload_bytes),
             format_error: "spherize_texture_format",
             budget_error: "spherize_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn twirl() -> Self {
+        Self {
+            label: "mondrian.twirl",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("radial_remap.wgsl"),
+                "\n",
+                include_str!("twirl.wgsl")
+            ),
+            payload: Payload::Raster(mondrian_effects::TwirlGrade::gpu_upload_bytes),
+            format_error: "twirl_texture_format",
+            budget_error: "twirl_device_budget",
             pipeline: OnceLock::new(),
         }
     }

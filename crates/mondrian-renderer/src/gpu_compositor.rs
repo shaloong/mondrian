@@ -6063,6 +6063,7 @@ mod tests {
     mod spatial_parity;
     mod spherize;
     mod surface_map;
+    mod twirl;
     mod wave_warp;
 
     use super::*;
@@ -27839,7 +27840,7 @@ colorspaces:
         assert_eq!(diagnostics.spatial_effect_layers, 1);
         assert_eq!(diagnostics.spatial_effect_passes, 1);
         assert_eq!(diagnostics.spatial_point_stages, 0);
-        assert_eq!(diagnostics.spatial_scratch_textures_peak, 2);
+        assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
         assert_eq!(diagnostics.cpu_fallback_composites, 0);
     }
 
