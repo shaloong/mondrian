@@ -1730,6 +1730,10 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         // reserved two-plane Stage B budget is charged as one scratch frame in
         // `render_op_f32_scratch_frame_upper_bound`; no tile bytes are added.
         EffectRenderOp::ThreeWayColor { .. } => 0,
+        EffectRenderOp::Magnify { grade } if !grade.is_identity() => {
+            usize::try_from(crate::MagnifyGrade::gpu_upload_bytes(width, height))
+                .unwrap_or(usize::MAX)
+        }
         EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
         EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
         EffectRenderOp::RadialBlur { grade } => grade.projection_bytes(width, height),
@@ -1804,6 +1808,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
         return usize::from(!grade.kernel().is_identity());
     }
     if let EffectRenderOp::Convolution { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::Magnify { grade } = op {
         return usize::from(!grade.is_identity());
     }
     if let EffectRenderOp::Sharpen { amount } = op {

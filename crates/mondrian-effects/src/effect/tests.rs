@@ -15129,6 +15129,78 @@ fn render_magnify_op(op: &EffectRenderOp, width: u32, height: u32, pixels: &mut 
 }
 
 #[test]
+fn magnify_resolves_project_coordinates_and_budgets_the_actual_grid() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::Magnify, geometry).unwrap();
+    let ui = &node
+        .properties
+        .property(&EffectType::Magnify.property_path("resize_layer"))
+        .unwrap()
+        .descriptor
+        .ui_metadata;
+    assert!(ui.initially_disabled && ui.hidden_in_inspector);
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let compiled = compile(saved);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Magnify { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected one magnify pass");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    assert_eq!(grade.projected_centre(9, 5), [4., 2.]);
+    let op = EffectRenderOp::Magnify { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        32 * (1 + 4096 + 2160)
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let old = compile(legacy);
+    assert_ne!(compiled.semantic_fingerprint(), old.semantic_fingerprint());
+    assert_eq!(
+        magnify_op(old.graph()).unwrap().projected_centre(9, 5),
+        [959.5, 539.5]
+    );
+    node.params["magnify_reference_grid_v1"] = serde_json::json!([0, 1]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
+fn magnify_inverse_link_allows_subpixel_diameters_and_zero_opacity_elides_the_pass() {
+    let effect = author_magnify(&[
+        (
+            "link",
+            PropertyValue::Enum("inverse_magnification".to_owned()),
+        ),
+        ("size", PropertyValue::Float(1.)),
+        ("magnification", PropertyValue::Float(20000.)),
+    ]);
+    let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(magnify_op(&graph).unwrap().diameter_pixels(), 1. / 200.);
+    let transparent = author_magnify(&[("opacity", PropertyValue::Float(0.))]);
+    let graph = build_effect_render_graph(&[transparent], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert!(magnify_op(&graph).is_none());
+}
+
+#[test]
 fn magnify_at_one_hundred_percent_compiles_to_identity() {
     let effect = author_magnify(&[("magnification", PropertyValue::Float(100.0))]);
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)

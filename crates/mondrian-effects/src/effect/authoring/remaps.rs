@@ -263,7 +263,6 @@ pub(super) static MAGNIFY: Builtin = Builtin {
         let opacity_id = builtin_parameter_id(effect_type, "opacity");
         let scaling_id = builtin_parameter_id(effect_type, "scaling");
         let blend_mode_id = builtin_parameter_id(effect_type, "blend_mode");
-        let resize_layer_id = builtin_parameter_id(effect_type, "resize_layer");
         Arc::new(move |effect, context, graph| {
             let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -348,10 +347,6 @@ pub(super) static MAGNIFY: Builtin = Builtin {
                     "magnify opacity {opacity} is outside 0..=100"
                 )));
             }
-            // The layer resize is lazy: the parameter is read so that a
-            // change is authored and serialized, then intentionally
-            // discarded, because the lens never grows the frame.
-            let _resize_layer = effect.evaluate_f32_parameter(&resize_layer_id, context.time, 0.0);
             let grade = crate::MagnifyGrade::new(
                 [centre_x, centre_y],
                 link.diameter_for(size, magnification),
@@ -362,11 +357,11 @@ pub(super) static MAGNIFY: Builtin = Builtin {
                 scaling,
                 blend_mode,
             );
-            let Ok(grade) = grade else {
-                return Err(invalid(
-                    "magnify parameters are outside the declared range".to_owned(),
-                ));
-            };
+            let mut grade = grade.map_err(|error| invalid(error.to_string()))?;
+            if let Some(grid) = reference_grid(effect, MAGNIFY_GRID)? {
+                grade =
+                    grade.with_reference_grid(grid).map_err(|error| invalid(error.to_string()))?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Magnify { grade });
             }

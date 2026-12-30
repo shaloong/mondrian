@@ -1,20 +1,14 @@
 //! Magnify effect (DST-07): a lens that enlarges a region of the frame.
 //!
-//! The kernel works in straight alpha. It snapshots the frame, premultiplies a
-//! copy of that snapshot, samples the copy through the inverse `1 / M` lens map,
-//! and composites the un-premultiplied average over the *original* straight
-//! pixel. Sampling a premultiplied copy is what keeps transparent neighbours
-//! from bleeding dark fringes into visible pixels, while compositing over the
-//! untouched source keeps `alpha == 0` pixels bit-exact.
-//!
-//! The lens only reads inside its own radius, so the spatial pass declares a
-//! finite halo instead of the whole-frame halo the other remap effects use.
+//! Both backends use the same per-axis sampling tables. Filter a single
+//! associated copy of the input, then blend the resolved sample over the
+//! untouched straight pixel before writing that pixel in place.
 
-use mondrian_core::BlendMode;
+mod projection;
 
 use crate::coverage::straight_rgba_from_premultiplied;
-use crate::resample::sample_bilinear_clamped;
 use crate::straight_alpha::premultiply_rgba_controlled;
+use mondrian_core::BlendMode;
 
 /// Largest authored lens diameter, in frame pixels.
 pub const MAGNIFY_MAX_DIAMETER_PIXELS: f32 = 4_000.0;
@@ -201,6 +195,17 @@ impl MagnifyScaling {
         }
     }
 
+    /// Maximum number of unique inverse-projection texels read per pixel.
+    /// The contracted offsets span less than one source pixel, so their
+    /// bilinear footprints overlap even at the highest sampling density.
+    #[must_use]
+    pub const fn texel_bound(self) -> u32 {
+        match self {
+            Self::Bilinear => 4,
+            Self::Supersample2 | Self::Supersample4 => 9,
+        }
+    }
+
     /// The supersample density per axis: `1`, `2`, or `4`.
     #[must_use]
     pub const fn factor(self) -> u32 {
@@ -212,10 +217,8 @@ impl MagnifyScaling {
     }
 }
 
-/// The four uniform cells a magnify spatial pass uploads.
-///
-/// The alias keeps [`MagnifyGrade::gpu_controls`] readable and satisfies
-/// `clippy::type_complexity`.
+/// Stable authoring cells used in the operation signature. Actual-grid
+/// sampling is prepared by [`MagnifyGrade::projection_packet`].
 pub type MagnifyControls = ([f32; 4], [f32; 4], [f32; 4], [f32; 4]);
 
 /// A fully resolved magnify lens.
@@ -225,6 +228,7 @@ pub type MagnifyControls = ([f32; 4], [f32; 4], [f32; 4], [f32; 4]);
 /// changes the op hash, since it changes the resolved diameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MagnifyGrade {
+    reference_grid: Option<[u32; 2]>,
     centre: [f32; 2],
     diameter_pixels: f32,
     magnification: f32,
@@ -274,8 +278,9 @@ impl MagnifyGrade {
         if !opacity_fraction.is_finite() || !(0.0..=1.0).contains(&opacity_fraction) {
             return Err(MagnifyError::Range("opacity"));
         }
+        // Inverse linking can shrink a valid authored diameter below one pixel.
         if !diameter_pixels.is_finite()
-            || !(MAGNIFY_MIN_DIAMETER_PIXELS..=MAGNIFY_MAX_RESOLVED_DIAMETER_PIXELS)
+            || !(MAGNIFY_MIN_DIAMETER_PIXELS / magnification..=MAGNIFY_MAX_RESOLVED_DIAMETER_PIXELS)
                 .contains(&diameter_pixels)
         {
             return Err(MagnifyError::Range("size"));
@@ -284,6 +289,7 @@ impl MagnifyGrade {
             return Err(MagnifyError::BlendMode);
         }
         Ok(Self {
+            reference_grid: None,
             centre,
             diameter_pixels,
             magnification,
@@ -355,12 +361,11 @@ impl MagnifyGrade {
     /// can still square or screen the frame with itself.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.magnification == 1.0
-            && (matches!(self.blend_mode, BlendMode::Normal) || self.opacity_fraction == 0.0)
+        self.opacity_fraction == 0.0
+            || (self.magnification == 1.0 && matches!(self.blend_mode, BlendMode::Normal))
     }
 
-    /// The uniform cells the spatial pass uploads: `params`, `extra`, `aces`,
-    /// and the unused `extra1`.
+    /// Stable control layout retained for hashing and legacy callers.
     #[must_use]
     pub fn gpu_controls(&self) -> MagnifyControls {
         (
@@ -424,80 +429,69 @@ pub(crate) fn apply_magnify_f32_controlled<E>(
         return Ok(true);
     }
 
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Ok(false);
+    };
+    checkpoint()?;
+    let Some(packet) = grade.projection_packet(w, h) else {
+        return Ok(false);
+    };
+    checkpoint()?;
     let frame = &mut working[..pixel_count];
-    let source = frame.to_vec();
-    let mut staged = source.clone();
+    let mut staged = frame.to_vec();
     premultiply_rgba_controlled(&mut staged, checkpoint)?;
-
-    let rows = pixel_count / width;
-    let centre_x = f64::from(grade.centre[0]);
-    let centre_y = f64::from(grade.centre[1]);
-    let radius = f64::from(grade.radius_pixels());
-    let feather = f64::from(grade.feather_pixels);
-    let opacity = f64::from(grade.opacity_fraction);
-    let inverse_magnification = 1.0 / f64::from(grade.magnification);
-    let supersample = grade.scaling.factor();
-    let sample_count = f64::from(supersample * supersample);
-    let offsets: Vec<f64> = (0..supersample)
-        .map(|index| (f64::from(index) + 0.5) / f64::from(supersample) - 0.5)
-        .collect();
-    let square = matches!(grade.shape, MagnifyShape::Square);
-    let blend_mode = grade.blend_mode;
-
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            let delta_y = row as f64 - centre_y;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let delta_x = column as f64 - centre_x;
-                let distance = if square {
-                    delta_x.abs().max(delta_y.abs())
+    let (columns, rows) = packet[1..].split_at(width);
+    let band = width * (4096 / width).max(1).min(height);
+    crate::parallel::render_strides_controlled(
+        frame,
+        band,
+        crate::parallel::worker_count(height),
+        |start, block| {
+            for (offset, line) in block.chunks_exact_mut(width).enumerate() {
+                let y = start / width + offset;
+                let row = &rows[y];
+                let range = if grade.shape == MagnifyShape::Circle {
+                    row[4] as usize..row[5] as usize
                 } else {
-                    delta_x.hypot(delta_y)
+                    0..width
                 };
-                let weight = if feather <= 0.0 {
-                    if distance < radius {
-                        1.0
-                    } else {
-                        0.0
+                for x in range {
+                    let column = &columns[x];
+                    let opacity = projection::opacity(&packet[0], column, row, x, y);
+                    if opacity <= 0. {
+                        continue;
                     }
-                } else {
-                    let ramp = ((radius - distance) / feather).clamp(0.0, 1.0);
-                    ramp * ramp * (3.0 - 2.0 * ramp)
-                };
-                if weight <= 0.0 {
-                    continue;
-                }
-
-                let mut accumulator = [0.0_f64; 4];
-                for offset_y in &offsets {
-                    let sample_y = centre_y + (delta_y + offset_y) * inverse_magnification;
-                    for offset_x in &offsets {
-                        let sample_x = centre_x + (delta_x + offset_x) * inverse_magnification;
-                        let sample =
-                            sample_bilinear_clamped(&staged, width, height, sample_x, sample_y);
-                        for channel in 0..4 {
-                            accumulator[channel] += f64::from(sample[channel]);
+                    let mut sum = [0.; 4];
+                    for j in 0..3 {
+                        let wy = f32::from_bits(row[j + 1]);
+                        if wy == 0. {
+                            continue;
+                        }
+                        let first = (row[0] as usize + j) * width + column[0] as usize;
+                        for i in 0..3 {
+                            let wx = f32::from_bits(column[i + 1]);
+                            if wx == 0. {
+                                continue;
+                            }
+                            let weight = wx * wy;
+                            for (dest, value) in sum.iter_mut().zip(staged[first + i]) {
+                                *dest += value * weight;
+                            }
                         }
                     }
+                    line[x] = crate::adjustment::blend_rgba_f32_pixel(
+                        line[x],
+                        straight_rgba_from_premultiplied(sum),
+                        opacity,
+                        grade.blend_mode,
+                    );
                 }
-                let average = [
-                    (accumulator[0] / sample_count) as f32,
-                    (accumulator[1] / sample_count) as f32,
-                    (accumulator[2] / sample_count) as f32,
-                    (accumulator[3] / sample_count) as f32,
-                ];
-                let magnified = straight_rgba_from_premultiplied(average);
-                let base = source[row * width + column];
-                *pixel = crate::adjustment::blend_rgba_f32_pixel(
-                    base,
-                    magnified,
-                    (opacity * weight) as f32,
-                    blend_mode,
-                );
             }
-        }
-    });
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
     checkpoint()?;
     Ok(true)
 }
@@ -538,6 +532,117 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn contracted_sampling_matches_independent_subpixel_integration() {
+        let (w, h) = (13, 9);
+        let mut samples = frame(w, h);
+        for (i, pixel) in samples.iter_mut().enumerate() {
+            pixel[3] = [0., 1. / 65535., 0.1, 0.6, 1.][i % 5];
+            if pixel[3] == 0. {
+                pixel[0] = 20.;
+            }
+        }
+        // A reference grid scaled by 2 horizontally and 3 vertically.
+        let (cx, cy) = (1.125_f64, 2.25_f64);
+        for shape in [MagnifyShape::Circle, MagnifyShape::Square] {
+            for scaling in [
+                MagnifyScaling::Bilinear,
+                MagnifyScaling::Supersample2,
+                MagnifyScaling::Supersample4,
+            ] {
+                let lens = grade(
+                    [2.75, 7.75],
+                    20.,
+                    1.125,
+                    4.,
+                    0.75,
+                    shape,
+                    scaling,
+                    BlendMode::Normal,
+                )
+                .with_reference_grid([26, 27])
+                .unwrap();
+                let mut actual = samples.clone();
+                assert!(magnify_frame_f32(&mut actual, w, h, lens));
+                let n = scaling.factor();
+                for (i, pixel) in actual.iter().enumerate() {
+                    let (x, y) = ((i % w) as f64, (i / w) as f64);
+                    let (dx, dy) = (2. * (x - cx).abs(), 3. * (y - cy).abs());
+                    let distance = match shape {
+                        MagnifyShape::Circle => dx.hypot(dy),
+                        MagnifyShape::Square => dx.max(dy),
+                    };
+                    let t = ((10. - distance) / 4.).clamp(0., 1.);
+                    let opacity = 0.75 * t * t * (3. - 2. * t);
+                    let source = |v: f64, c: f64, j: u32, len: usize| {
+                        let dv = (f64::from(j) + 0.5) / f64::from(n) - 0.5;
+                        (c + (v + dv - c) / 1.125).clamp(0., (len - 1) as f64)
+                    };
+                    let mut sum = [0_f64; 4];
+                    for sy in 0..n {
+                        let v = source(y, cy, sy, h);
+                        for sx in 0..n {
+                            let u = source(x, cx, sx, w);
+                            for (iy, wy) in [(v.floor(), 1. - v.fract()), (v.ceil(), v.fract())] {
+                                for (ix, wx) in [(u.floor(), 1. - u.fract()), (u.ceil(), u.fract())]
+                                {
+                                    let p = samples[iy as usize * w + ix as usize];
+                                    let a = wx * wy * f64::from(p[3]) / f64::from(n * n);
+                                    for c in 0..3 {
+                                        sum[c] += f64::from(p[c]) * a;
+                                    }
+                                    sum[3] += a;
+                                }
+                            }
+                        }
+                    }
+                    let mut expected = samples[i];
+                    if sum[3] * opacity > 0. {
+                        let base = f64::from(expected[3]) * (1. - sum[3] * opacity);
+                        let alpha = sum[3] * opacity + base;
+                        for c in 0..3 {
+                            expected[c] =
+                                ((sum[c] * opacity + f64::from(expected[c]) * base) / alpha) as f32;
+                        }
+                        expected[3] = alpha as f32;
+                    }
+                    for c in 0..4 {
+                        assert!(
+                            (pixel[c] - expected[c]).abs() <= 2e-5,
+                            "{shape:?} {scaling:?} {i} {pixel:?} {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magnify_propagates_cancellation_during_sampling() {
+        let lens = grade(
+            [32., 64.],
+            200.,
+            2.,
+            0.,
+            1.,
+            MagnifyShape::Circle,
+            MagnifyScaling::Supersample4,
+            BlendMode::Normal,
+        );
+        let mut pixels = frame(64, 128);
+        // Two setup checks, two association chunks and a completion check.
+        let mut calls = 0;
+        let result = apply_magnify_f32_controlled(&mut pixels, 64, 128, lens, &mut || {
+            calls += 1;
+            if calls == 6 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("cancelled"));
     }
 
     #[test]

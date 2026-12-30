@@ -3265,7 +3265,7 @@ impl EffectRenderOp {
             EffectRenderOp::Twirl { .. } => 3,
             EffectRenderOp::Noise { .. } => 1,
             EffectRenderOp::Spherize { .. } => 3,
-            EffectRenderOp::Magnify { .. } => 4,
+            EffectRenderOp::Magnify { grade } => grade.scaling().texel_bound(),
             EffectRenderOp::Dent { .. } => 3,
             EffectRenderOp::Warp { .. } => 3,
             EffectRenderOp::GridWarp { .. } => 3,
@@ -5226,11 +5226,14 @@ fn define_builtin_property(
             .with_cache_impact(ParameterCacheImpact::Topology)
             .with_animatable(false);
     }
+    // Keep stored layer-size automation readable while dynamic lens
+    // bounds and their origin are unavailable to the inspector.
+    let reserved = matches!(effect_type, EffectType::Magnify) && parameter == "resize_layer";
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
         group_name: Some(group.to_string()),
         supports_spatial: false,
-        initially_disabled: false,
-        hidden_in_inspector: false,
+        initially_disabled: reserved,
+        hidden_in_inspector: reserved,
         display_order: Some(properties.iter().count() as u32),
         parametric_channel_labels: None,
         parametric_background: None,

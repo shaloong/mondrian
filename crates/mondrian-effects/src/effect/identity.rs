@@ -933,6 +933,9 @@ impl EffectRenderOp {
                 grade.reference_grid().hash(state);
             }
             EffectRenderOp::Magnify { grade } => {
+                if let Some(grid) = grade.reference_grid() {
+                    grid.hash(state);
+                }
                 let (params, extra, aces, extra1) = grade.gpu_controls();
                 for value in params.into_iter().chain(extra).chain(aces).chain(extra1) {
                     value.to_bits().hash(state);

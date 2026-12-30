@@ -1236,12 +1236,16 @@ fn stroke_halo(grade: crate::StrokeGrade) -> u32 {
 /// Reach of the magnify kernel in source pixels.
 ///
 /// The inverse map is a contraction by `magnification >= 1`, so the sample of
-/// any pixel inside the lens stays within the authored radius, and the
-/// bilinear tap reaches one further texel. Unlike the other remapping kernels
-/// this halo is therefore finite, and it is capped at the largest raster the
-/// spatial driver admits so a huge authored diameter cannot overflow it.
+/// any pixel inside the lens stays within the authored radius. Reserve
+/// one pixel for the supersample offset and another for the bilinear tap.
+/// A project-bound lens has a varying pixel scale until the actual
+/// raster is known, so retain its full-frame ROI.
 fn magnify_halo(grade: crate::MagnifyGrade) -> u32 {
-    (grade.radius_pixels().ceil() as u32).saturating_add(2).min(8192)
+    if grade.reference_grid().is_some() {
+        u32::MAX
+    } else {
+        (grade.radius_pixels().ceil() as u32).saturating_add(2)
+    }
 }
 
 /// Reach of the smart blur window in source pixels.
