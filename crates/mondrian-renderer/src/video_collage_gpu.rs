@@ -1,8 +1,7 @@
 //! Record all collage tiles into one cleared working texture.
 
-use crate::gpu_command::GpuCommandEncoder;
+use crate::multi_source_gpu::MultiSourceJob;
 use crate::spatial_pass_gpu::EffectSpatialGpuError;
-use mondrian_core::ImageSampling;
 use mondrian_effects::{EffectFrameExtent, EffectGpuSpatialPass, EffectPixelRoi};
 use wgpu::util::DeviceExt as _;
 
@@ -10,12 +9,11 @@ const LABEL: &str = "mondrian.video-collage";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const CONTROL_BYTES: u64 = 96;
 
-pub(crate) struct VideoCollageGpuPlan {
+struct VideoCollageGpuPlan {
     tiles: Vec<EffectPixelRoi>,
-    pub(crate) draws: u32,
-    pub(crate) draw_pixels: u64,
-    pub(crate) controls_bytes: u64,
-    pub(crate) working_bytes: u64,
+    draws: u32,
+    draw_pixels: u64,
+    controls_bytes: u64,
 }
 
 impl VideoCollageGpuPlan {
@@ -37,18 +35,24 @@ impl VideoCollageGpuPlan {
             .map(|tile| u64::from(tile.width()) * u64::from(tile.height()))
             .sum();
         let controls_bytes = u64::from(draws) * CONTROL_BYTES;
-        let working_bytes = u64::from(extent.width())
-            .saturating_mul(u64::from(extent.height()))
-            .saturating_mul(32)
-            .saturating_add(controls_bytes);
-        Ok(Self {
-            tiles,
-            draws,
-            draw_pixels,
-            controls_bytes,
-            working_bytes,
-        })
+        Ok(Self { tiles, draws, draw_pixels, controls_bytes })
     }
+}
+
+pub(crate) fn plan(
+    pass: &EffectGpuSpatialPass,
+    extent: EffectFrameExtent,
+) -> Result<crate::multi_source_gpu::ResourcePlan, EffectSpatialGpuError> {
+    let grid = VideoCollageGpuPlan::new(pass, extent)?;
+    Ok(crate::multi_source_gpu::ResourcePlan {
+        // Every visible tile draws into the same render pass.
+        draws: 1,
+        draw_pixels: grid.draw_pixels,
+        scratch_bytes: grid.controls_bytes,
+        private_textures: 0,
+        largest_buffer: CONTROL_BYTES,
+        largest_storage_binding: 0,
+    })
 }
 
 pub(crate) struct VideoCollageGpu {
@@ -129,42 +133,23 @@ impl VideoCollageGpu {
         Self { bindings, pipeline }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record<'a>(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn GpuCommandEncoder,
-        pass: &EffectGpuSpatialPass,
-        primary: &wgpu::Texture,
-        output: &wgpu::Texture,
-        mut resolve: impl FnMut(u32) -> Option<(&'a wgpu::Texture, ImageSampling, [f32; 6])>,
-    ) -> Result<(), EffectSpatialGpuError> {
+    pub(crate) fn record(&self, job: MultiSourceJob<'_>) -> Result<(), EffectSpatialGpuError> {
+        let MultiSourceJob { device, encoder, pass, primary, output, sources } = job;
         let extent = EffectFrameExtent::new(output.width(), output.height());
         let plan = VideoCollageGpuPlan::new(pass, extent)?;
-        let EffectGpuSpatialPass::VideoCollage { grade, slots, sampling: Some(sampling) } = pass
+        let EffectGpuSpatialPass::VideoCollage { grade, sampling: Some(sampling), .. } = pass
         else {
             return Err(EffectSpatialGpuError::UnsupportedPass("video_collage"));
         };
-        if (primary.width(), primary.height()) != (output.width(), output.height())
-            || output.format() != FORMAT
-            || plan.working_bytes > crate::spatial_driver::GPU_SPATIAL_SCRATCH_BUDGET_BYTES
-        {
-            return Err(mondrian_effects::VideoCollageError::Geometry.into());
-        }
         let mut draws = Vec::with_capacity(plan.draws as usize);
-        for (tile, slot) in plan.tiles.into_iter().zip(slots.iter()) {
+        for (tile, raster) in plan.tiles.into_iter().zip(sources) {
             if tile.is_empty() {
                 continue;
             }
-            let (texture, source_sampling, [a, b, tx, c, d, ty]) = match slot {
-                Some(slot) => resolve(*slot).ok_or(EffectSpatialGpuError::MissingAuxiliaryInput)?,
+            let (texture, source_sampling, [a, b, tx, c, d, ty]) = match raster {
+                Some(src) => (src.texture, src.sampling, src.transform),
                 None => (primary, *sampling, mondrian_effects::IDENTITY_AFFINE),
             };
-            if texture.format() != FORMAT {
-                return Err(EffectSpatialGpuError::UnsupportedPass(
-                    "video_collage_format",
-                ));
-            }
             let controls = grade.gpu_controls(
                 tile,
                 *sampling,

@@ -2077,28 +2077,24 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
-                    } else if matches!(pass, EffectGpuSpatialPass::VideoCollage { .. }) {
+                    } else if let Some(slots) = pass.multi_source_slots() {
+                        let sources = crate::multi_source_gpu::resolve_sources(
+                            slots,
+                            auxiliary_rasters,
+                            table,
+                        )?;
                         self.spatial
-                            .record_video_collage(
+                            .multi_source
+                            .record(crate::multi_source_gpu::MultiSourceJob {
                                 device,
                                 encoder,
                                 pass,
-                                &current_texture,
-                                &output.resource().texture,
-                                |slot| {
-                                    let binding = auxiliary_rasters
-                                        .iter()
-                                        .find(|binding| binding.slot == slot)?;
-                                    let resource = table.get(binding.frame).ok()?;
-                                    Some((
-                                        &resource.resource().texture,
-                                        binding.sampling,
-                                        binding.transform,
-                                    ))
-                                },
-                            )
+                                primary: &current_texture,
+                                output: &output.resource().texture,
+                                sources: &sources,
+                            })
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
-                                pass: spatial_failure_pass(&error),
+                                pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
                     } else if let EffectGpuSpatialPass::Glass { auxiliary, external_slot, .. }
@@ -3187,57 +3183,6 @@ impl GpuFrameCompositor {
             output.resource().texture.as_image_copy(),
             source.size(),
         );
-        let handle = output.handle().clone();
-        table.insert(output).map_err(GpuCompositeError::ResourceTable)?;
-        Ok(handle)
-    }
-
-    /// Record Collage on the already evaluated temporal grid.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_temporal_video_collage(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        ids: &mut GpuColorFrameIdAllocator,
-        table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
-        resource_pool: &GpuColorFrameWgpuResourcePool,
-        input: &GpuColorFrameHandle,
-        pass: &EffectGpuSpatialPass,
-        auxiliary: &[GpuSpatialAuxiliaryRaster<'_>],
-    ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
-        require_straight_compatible_alpha(input.descriptor().alpha)?;
-        let source = table.get(input).map_err(GpuCompositeError::ResourceTable)?;
-        let output = create_working_resource(
-            device,
-            ids,
-            ColorFrameDescriptor {
-                alpha: ColorFrameAlpha::StraightCoverage,
-                ..input.descriptor()
-            },
-            "gpu-temporal-video-collage-output",
-            Some(resource_pool),
-        )?;
-        self.spatial
-            .record_video_collage(
-                device,
-                encoder,
-                pass,
-                &source.resource().texture,
-                &output.resource().texture,
-                |slot| {
-                    let binding = auxiliary.iter().find(|binding| binding.slot == slot)?;
-                    let frame = table.get(binding.frame).ok()?;
-                    Some((
-                        &frame.resource().texture,
-                        binding.sampling,
-                        binding.transform,
-                    ))
-                },
-            )
-            .map_err(|error| GpuCompositeError::SpatialChainFailed {
-                pass: spatial_failure_pass(&error),
-                detail: error.to_string(),
-            })?;
         let handle = output.handle().clone();
         table.insert(output).map_err(GpuCompositeError::ResourceTable)?;
         Ok(handle)

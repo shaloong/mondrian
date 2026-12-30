@@ -134,7 +134,7 @@ pub(crate) struct EffectSpatialGpu {
     split: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
-    video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
+    pub(crate) multi_source: crate::multi_source_gpu::MultiSourceGpu,
     pipelines: Pipelines,
 }
 
@@ -197,7 +197,7 @@ impl EffectSpatialGpu {
             split: crate::storage_remap::StorageRemap::split(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
-            video_collage: std::sync::OnceLock::new(),
+            multi_source: Default::default(),
         }
     }
 
@@ -3503,21 +3503,6 @@ impl EffectSpatialGpu {
                 crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu::new(device)
             })
             .record(device, encoder, source, destination, &plan)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_video_collage<'a>(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        pass: &EffectGpuSpatialPass,
-        primary: &wgpu::Texture,
-        output: &wgpu::Texture,
-        resolve: impl FnMut(u32) -> Option<(&'a wgpu::Texture, mondrian_core::ImageSampling, [f32; 6])>,
-    ) -> Result<(), EffectSpatialGpuError> {
-        self.video_collage
-            .get_or_init(|| crate::video_collage_gpu::VideoCollageGpu::new(device))
-            .record(device, encoder, pass, primary, output, resolve)
     }
 
     pub(crate) fn record_camera_lens_blur(

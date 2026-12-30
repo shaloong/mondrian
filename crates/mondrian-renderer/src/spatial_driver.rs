@@ -656,15 +656,25 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
-                } else if matches!(pass, EffectGpuSpatialPass::VideoCollage { .. }) {
-                    let plan = crate::video_collage_gpu::VideoCollageGpuPlan::new(pass, output)
-                        .map_err(|error| GpuSpatialChainBlocker::UnsupportedPass {
+                } else if pass.multi_source_slots().is_some() {
+                    let plan = crate::multi_source_gpu::plan(pass, output).map_err(|error| {
+                        GpuSpatialChainBlocker::UnsupportedPass {
                             pass: pass.name(),
                             detail: error.to_string(),
-                        })?;
+                        }
+                    })?;
+                    if !plan.fits(&wgpu::Limits::default()) {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Multi-source stage exceeds device buffer limits".into(),
+                        });
+                    }
+                    minimum_draw_passes = plan.draws;
+                    retain_planes(u64::from(plan.private_textures));
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.controls_bytes);
+                    direct_working_bytes =
+                        direct_working_bytes.saturating_add(plan.working_bytes(output));
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
                 } else if matches!(pass, EffectGpuSpatialPass::Glass { .. }) {
                     let plan =

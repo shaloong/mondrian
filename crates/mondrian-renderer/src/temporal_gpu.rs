@@ -514,17 +514,26 @@ fn temporal_spatial_chain(
     extent: EffectFrameExtent,
     operation: &TemporalGpuStepOperation,
 ) -> Result<Option<crate::GpuSpatialChainPlan>, TemporalGpuExecutionError> {
-    let TemporalGpuStepOperation::Spatial { plan, .. } = operation else {
-        return Ok(None);
+    let (plan, slots) = match operation {
+        TemporalGpuStepOperation::Spatial { plan, .. } => (plan, Vec::new()),
+        TemporalGpuStepOperation::MultiSource { plan, auxiliary, .. } => {
+            (plan, auxiliary.iter().map(|&(slot, _)| slot).collect())
+        }
+        _ => return Ok(None),
     };
-    crate::spatial_driver::gpu_spatial_chain_plan(plan, extent.width(), extent.height())
-        .map(Some)
-        .map_err(|blocker| {
-            TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
-                pass: crate::gpu_compositor::spatial_chain_blocker_pass(&blocker),
-                detail: blocker.to_string(),
-            })
+    crate::spatial_driver::gpu_spatial_chain_plan_with_auxiliary(
+        plan,
+        extent.width(),
+        extent.height(),
+        &slots,
+    )
+    .map(Some)
+    .map_err(|blocker| {
+        TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
+            pass: crate::gpu_compositor::spatial_chain_blocker_pass(&blocker),
+            detail: blocker.to_string(),
         })
+    })
 }
 
 fn temporal_histogram_budget(
@@ -1209,9 +1218,16 @@ fn record_temporal_schedule(
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?
                 }
-                TemporalGpuStepOperation::VideoCollage { input, pass, auxiliary: bindings } => {
+                TemporalGpuStepOperation::MultiSource { input, .. }
+                | TemporalGpuStepOperation::Spatial { input, .. } => {
+                    let bindings = match step.operation() {
+                        TemporalGpuStepOperation::MultiSource { auxiliary, .. } => {
+                            auxiliary.as_ref()
+                        }
+                        _ => &[],
+                    };
                     let mut pictures = Vec::with_capacity(bindings.len());
-                    for &(tile_slot, value) in bindings.iter() {
+                    for &(port_slot, value) in bindings.iter() {
                         let TemporalGpuValue::Auxiliary { context_time, slot } = value else {
                             return Err(TemporalGpuExecutionError::MissingStepInput(value));
                         };
@@ -1221,7 +1237,7 @@ fn record_temporal_schedule(
                                 slot,
                             },
                         )?;
-                        pictures.push((tile_slot, input_handle(value)?, sampling));
+                        pictures.push((port_slot, input_handle(value)?, sampling));
                     }
                     let rasters = pictures
                         .iter()
@@ -1237,20 +1253,6 @@ fn record_temporal_schedule(
                             }
                         })
                         .collect::<Vec<_>>();
-                    compositor
-                        .record_temporal_video_collage(
-                            device,
-                            encoder,
-                            ids,
-                            table,
-                            resource_pool.as_ref(),
-                            &input_handle(*input)?,
-                            pass,
-                            &rasters,
-                        )
-                        .map_err(TemporalGpuExecutionError::Composite)?
-                }
-                TemporalGpuStepOperation::Spatial { input, .. } => {
                     let input = input_handle(*input)?;
                     compositor
                         .record_prepared_spatial_effect_input(
@@ -1263,7 +1265,7 @@ fn record_temporal_schedule(
                             &input,
                             spatial_chain.as_ref().expect("admitted spatial step"),
                             seed,
-                            &[],
+                            &rasters,
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?
                         .output

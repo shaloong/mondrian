@@ -41,6 +41,7 @@ mod mapped_surface_gpu;
 mod mask_deformation_gpu;
 mod mask_path_stroke_gpu;
 mod mosaic_gpu;
+mod multi_source_gpu;
 mod paint_gpu;
 mod particle_system_gpu;
 mod shadow_highlight_gpu;
