@@ -4771,6 +4771,11 @@ fn effect_uniforms_for_ops(
                     extra3: [0.0; 4],
                 }
             }
+            EffectGpuPointOp::HueSaturationLightness { grade } => GpuEffectUniform {
+                header: [69, 0, 0, 0],
+                params: grade.gpu_controls(),
+                ..GpuEffectUniform::zeroed()
+            },
             EffectGpuPointOp::HueSaturation { grade } => {
                 let controls = grade.gpu_controls();
                 GpuEffectUniform {
@@ -6174,6 +6179,7 @@ mod tests {
     mod eyedropper_fill;
     mod find_edges;
     mod flip;
+    mod hsl;
     mod kaleidoscope;
     mod lens_distortion;
     mod lens_flare;
@@ -6185,6 +6191,7 @@ mod tests {
     mod offset;
     mod plasma;
     mod point_color;
+    mod point_parity;
     mod polar_coordinates;
     mod radial_blur;
     mod ripple;

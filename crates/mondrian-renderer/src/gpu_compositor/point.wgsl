@@ -298,27 +298,28 @@ fn invert_extremes(rgb: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(max(rgb.r, max(rgb.g, rgb.b)), min(rgb.r, min(rgb.g, rgb.b)));
 }
 
+fn rgb_from_sextant_chroma(sextant: f32, chroma: f32) -> vec3<f32> {
+    let second = chroma * (1.0 - abs(fract(sextant * 0.5) * 2.0 - 1.0));
+    if (sextant < 1.0) {
+        return vec3<f32>(chroma, second, 0.0);
+    } else if (sextant < 2.0) {
+        return vec3<f32>(second, chroma, 0.0);
+    } else if (sextant < 3.0) {
+        return vec3<f32>(0.0, chroma, second);
+    } else if (sextant < 4.0) {
+        return vec3<f32>(0.0, second, chroma);
+    } else if (sextant < 5.0) {
+        return vec3<f32>(second, 0.0, chroma);
+    }
+    return vec3<f32>(chroma, 0.0, second);
+}
+
 fn invert_rgb_from_hue_chroma_lightness(
     hue: f32,
     chroma: f32,
     lightness: f32,
 ) -> vec3<f32> {
-    let sextant = fract(hue) * 6.0;
-    let second = chroma * (1.0 - abs(fract(sextant * 0.5) * 2.0 - 1.0));
-    var color = vec3<f32>(chroma, second, 0.0);
-    if (sextant < 1.0) {
-        color = vec3<f32>(chroma, second, 0.0);
-    } else if (sextant < 2.0) {
-        color = vec3<f32>(second, chroma, 0.0);
-    } else if (sextant < 3.0) {
-        color = vec3<f32>(0.0, chroma, second);
-    } else if (sextant < 4.0) {
-        color = vec3<f32>(0.0, second, chroma);
-    } else if (sextant < 5.0) {
-        color = vec3<f32>(second, 0.0, chroma);
-    } else {
-        color = vec3<f32>(chroma, 0.0, second);
-    }
+    let color = rgb_from_sextant_chroma(fract(hue) * 6.0, chroma);
     return color + vec3<f32>(lightness - chroma * 0.5);
 }
 
@@ -347,6 +348,33 @@ fn invert_saturation(rgb: vec3<f32>) -> vec3<f32> {
     if (range <= 1.0e-6 || chroma > range) { return rgb; }
     let scale = (range - chroma) / chroma;
     return vec3<f32>(lightness) + (rgb - vec3<f32>(lightness)) * scale;
+}
+
+// Standalone HSL keeps the minimum channel during rotation, then scales
+// around the rotated midpoint. Saturation also applies below the hue cutoff.
+fn hsl_adjust(rgb: vec3<f32>, controls: vec4<f32>) -> vec3<f32> {
+    var adjusted = rgb;
+    if (controls.x != 0.0) {
+        let limits = invert_extremes(rgb);
+        let chroma = limits.x - limits.y;
+        if (chroma > 1.1920928955078125e-7 && chroma <= 3.402823466e38) {
+            let raw = hue_sextant_of(rgb, limits.x, chroma);
+            let shifted = select(raw, raw + 6.0, raw < 0.0) + controls.x;
+            var rotated = shifted;
+            if (shifted >= 6.0) {
+                rotated -= 6.0;
+            } else if (shifted < 0.0) {
+                rotated += 6.0;
+            }
+            adjusted = rgb_from_sextant_chroma(rotated, chroma) + vec3<f32>(limits.y);
+        }
+    }
+    if (controls.y != 1.0) {
+        let limits = invert_extremes(adjusted);
+        let midpoint = limits.x * 0.5 + limits.y * 0.5;
+        adjusted = vec3<f32>(midpoint) + (adjusted - vec3<f32>(midpoint)) * controls.y;
+    }
+    return adjusted + vec3<f32>(controls.z);
 }
 
 fn hue_saturation_band_weight(rgb: vec3<f32>, center: f32) -> f32 {
@@ -4151,6 +4179,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
+        } else if (effect.header.x == 69u) {
+            pixel = vec4<f32>(hsl_adjust(pixel.rgb, effect.params), pixel.a);
         } else if (effect.header.x == 68u) {
             let rect = effect.params * uniforms.geometry.zwzw;
             let center = floor(position) + vec2(0.5);

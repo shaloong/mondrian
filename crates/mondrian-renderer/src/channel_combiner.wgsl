@@ -1,4 +1,4 @@
-fn invert_hue_of(rgb: vec3<f32>, high: f32, chroma: f32) -> f32 {
+fn hue_sextant_of(rgb: vec3<f32>, high: f32, chroma: f32) -> f32 {
     var hue = 0.0;
     if (high == rgb.r) {
         hue = (rgb.g - rgb.b) / chroma;
@@ -7,7 +7,11 @@ fn invert_hue_of(rgb: vec3<f32>, high: f32, chroma: f32) -> f32 {
     } else {
         hue = (rgb.r - rgb.g) / chroma + 4.0;
     }
-    return fract(hue / 6.0);
+    return hue;
+}
+
+fn invert_hue_of(rgb: vec3<f32>, high: f32, chroma: f32) -> f32 {
+    return fract(hue_sextant_of(rgb, high, chroma) / 6.0);
 }
 
 // CHN-07 shares the raw and derived channel reader with CHN-08.

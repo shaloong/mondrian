@@ -49,6 +49,7 @@ fn coverage(op: &EffectGpuPointOp) -> Coverage {
         | Vignette { .. }
         | VignetteControlled { .. }
         | Grain { .. }
+        | HueSaturationLightness { .. }
         | HueSaturation { .. }
         | BlackAndWhite { .. }
         | Threshold { .. }
