@@ -18,6 +18,7 @@ mod liquify;
 mod object_removal;
 mod paint;
 mod radio_waves;
+pub(crate) use caustics::legacy_caustics_properties;
 pub(crate) use radio_waves::legacy_radio_waves_properties;
 mod scribble;
 mod set_channels;

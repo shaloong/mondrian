@@ -651,6 +651,8 @@ pub(crate) fn validate_effect_schema_in_project(
         std::borrow::Cow::Owned(crate::effect::legacy_sharpen_properties())
     } else if let Some(properties) = crate::effect::legacy_lens_flare_properties(effect) {
         std::borrow::Cow::Owned(properties)
+    } else if let Some(properties) = crate::effect::legacy_caustics_properties(effect) {
+        std::borrow::Cow::Owned(properties)
     } else if let Some(properties) = crate::effect::legacy_radio_waves_properties(effect) {
         std::borrow::Cow::Owned(properties)
     } else {

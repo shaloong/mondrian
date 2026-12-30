@@ -111,6 +111,7 @@ impl MultiSourceEffect {
     pub(crate) fn apply_controlled<E>(
         &self,
         primary: EffectFloatFrameView<'_>,
+        original: crate::EffectFrameExtent,
         sources: &[Option<AuxiliaryFloatFrame<'_>>],
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<[f32; 4]>, E>
@@ -125,6 +126,15 @@ impl MultiSourceEffect {
                 primary, sources, *grade, checkpoint,
             ),
             Self::Caustics(grade) => {
+                let rebased;
+                let grade = if grade.requires_projection() && primary.extent() != original {
+                    let bounds = crate::EffectRasterBounds::centered_on(original, primary.extent())
+                        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+                    rebased = grade.with_stage(bounds);
+                    &rebased
+                } else {
+                    grade.as_ref()
+                };
                 crate::caustics::apply_caustics_controlled(primary, sources, grade, checkpoint)
             }
             Self::CardDance(grade) => {

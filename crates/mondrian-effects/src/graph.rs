@@ -1267,25 +1267,57 @@ impl CompiledEffectGraph {
             })
     }
 
-    /// Whether a reachable Glass operation consumes Sequence lighting.
+    /// Whether a reachable operation consumes Sequence lighting.
     pub fn requires_scene_lighting(&self) -> bool {
-        self.schedule.ordered_nodes.iter().filter_map(|id| self.graph.node(*id)).any(|node| {
-            matches!(
-                node.kind,
-                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Glass { grade, .. }, .. }
-                | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Glass { grade, .. }, .. }
-                | EffectGraphNodeKind::AuxiliaryEffect { op: EffectRenderOp::Glass { grade, .. }, .. }
-                    if grade.uses_composition_lights()
-            )
-        })
+        self.scene_dependencies().next().is_some()
     }
 
-    /// Bind frame lighting and/or actual layer geometry without changing any
-    /// stage or auxiliary address. New render values receive new pixel keys.
+    /// Whether any frozen light needs physical coordinates. Ambient light
+    /// and empty scenes can be evaluated before raster placement is known.
+    pub fn requires_scene_projection(&self) -> bool {
+        self.scene_dependencies().any(|uses_geometry| uses_geometry)
+    }
+
+    // One item for each reachable consumer, describing its geometric dependency.
+    fn scene_dependencies(&self) -> impl Iterator<Item = bool> + '_ {
+        self.schedule
+            .ordered_nodes
+            .iter()
+            .filter_map(|id| match &self.graph.node(*id)?.kind {
+                EffectGraphNodeKind::UnaryEffect { op, .. }
+                | EffectGraphNodeKind::DomainEffect { op, .. }
+                | EffectGraphNodeKind::AuxiliaryEffect { op, .. } => match op {
+                    EffectRenderOp::Glass { grade, lighting, .. }
+                        if grade.uses_composition_lights() =>
+                    {
+                        Some(lighting.as_ref().is_some_and(|scene| scene.light_count() > 0))
+                    }
+                    _ => None,
+                },
+                EffectGraphNodeKind::MultiSource {
+                    effect: crate::MultiSourceEffect::Caustics(grade),
+                    ..
+                } if grade.uses_composition_lights() => Some(grade.requires_projection()),
+                _ => None,
+            })
+    }
+
+    /// Compatibility entry point for hosts that already bind Glass.
     pub fn bind_glass_lighting(
         self: &Arc<Self>,
         lighting: Option<&Arc<crate::GlassSceneLighting>>,
         projection: Option<crate::GlassProjection>,
+    ) -> Arc<Self> {
+        self.bind_scene_lighting(lighting, projection)
+    }
+
+    /// Bind the owning Sequence's frozen lights and/or actual layer geometry.
+    /// Keep stage and auxiliary addresses intact, rebuilding pixel identity
+    /// from the subset of the scene each effect actually consumes.
+    pub fn bind_scene_lighting(
+        self: &Arc<Self>,
+        lighting: Option<&Arc<crate::SceneLighting>>,
+        projection: Option<crate::SceneProjection>,
     ) -> Arc<Self> {
         if !self.requires_scene_lighting() {
             return Arc::clone(self);
@@ -1306,6 +1338,17 @@ impl CompiledEffectGraph {
                         if let Some(projection) = projection {
                             *geometry = Some(projection);
                         }
+                    }
+                }
+                EffectGraphNodeKind::MultiSource {
+                    effect: crate::MultiSourceEffect::Caustics(grade),
+                    ..
+                } if grade.uses_composition_lights() => {
+                    if let Some(lighting) = lighting {
+                        *grade = Arc::new(grade.with_scene_lighting(Arc::clone(lighting)));
+                    }
+                    if projection.is_some() {
+                        *grade = Arc::new(grade.with_projection(projection));
                     }
                 }
                 _ => {}

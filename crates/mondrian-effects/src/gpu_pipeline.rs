@@ -1551,27 +1551,40 @@ impl CompiledEffectGpuPipeline {
 
     /// Whether any stage uses the materialized layer's composition geometry.
     pub fn requires_scene_projection(&self) -> bool {
-        self.stages.iter().any(|stage| {
-            matches!(
-                stage,
-                EffectGpuStage::Spatial {
-                    pass: EffectGpuSpatialPass::Glass { grade, .. }, ..
-                } if grade.uses_composition_lights()
-            )
+        self.stages.iter().any(|stage| match stage {
+            EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::Glass { grade, .. }, ..
+            } => grade.uses_composition_lights(),
+            EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::Caustics { grade, .. }, ..
+            } => grade.requires_projection(),
+            _ => false,
         })
     }
 
-    /// Bind the same physical layer projection used by the CPU compositor.
+    /// Compatibility entry point for existing Glass pipelines.
     pub fn with_glass_projection(&self, projection: Option<crate::GlassProjection>) -> Self {
+        self.with_scene_projection(projection)
+    }
+
+    /// Bind the same physical layer projection used by the CPU compositor.
+    /// Each spatial stage rebases the transform after any preceding grid changes.
+    pub fn with_scene_projection(&self, projection: Option<crate::SceneProjection>) -> Self {
         let mut pipeline = self.clone();
         for stage in &mut pipeline.stages {
-            if let EffectGpuStage::Spatial {
-                pass: EffectGpuSpatialPass::Glass { grade, projection: value, .. },
-                ..
-            } = stage
-                && grade.uses_composition_lights()
-            {
-                *value = projection;
+            let EffectGpuStage::Spatial { pass, .. } = stage else {
+                continue;
+            };
+            match pass {
+                EffectGpuSpatialPass::Glass { grade, projection: value, .. }
+                    if grade.uses_composition_lights() =>
+                {
+                    *value = projection
+                }
+                EffectGpuSpatialPass::Caustics { grade, .. } if grade.requires_projection() => {
+                    *grade = Arc::new(grade.with_projection(projection));
+                }
+                _ => {}
             }
         }
         pipeline

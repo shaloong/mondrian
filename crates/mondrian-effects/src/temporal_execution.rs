@@ -4370,7 +4370,7 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
             &primary,
         );
         self.working.reserve_multi_source(effect, frame.extent(), sources)?;
-        let output = effect.apply_controlled(frame, &rasters, &mut || {
+        let output = effect.apply_controlled(frame, frame.extent(), &rasters, &mut || {
             processor_input_checkpoint(self.request, control)
         })?;
         drop(rasters);
@@ -5439,6 +5439,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scene_lighting_temporal_caustics_requires_geometry_only_for_a_directional_sample() {
+        use crate::caustics::{CausticsParameters, Light};
+        use mondrian_core::{SceneLightFalloff, SceneLightSample, SceneLightSource};
+        let mut graph = EffectGraphBuilderState::new();
+        let grade = crate::CausticsGrade::new(CausticsParameters {
+            light_type: Light::FirstSequence,
+            ..Default::default()
+        })
+        .unwrap();
+        graph.append_multi_source(
+            crate::MultiSourceEffect::Caustics(Arc::new(grade)),
+            [None; 3],
+        );
+        let graph = crate::compile_reference_render_graph(graph.finish()).unwrap();
+        let extent = EffectFrameExtent::new(4, 4);
+        let request = EffectTemporalExecutionRequest::new(
+            12,
+            EffectExecutionContinuity::Discontinuous,
+            TimelineTime::ZERO,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepare = |samples: &[SceneLightSample]| {
+            let scene = Arc::new(crate::SceneLighting::freeze(samples).unwrap());
+            let frozen = graph.bind_scene_lighting(Some(&scene), None);
+            prepare_temporal_program_inner(frozen, &request, None)
+        };
+        let ambient = SceneLightSample::default();
+        let point = SceneLightSample {
+            source: SceneLightSource::Point {
+                position: [1., 2., 3.],
+                falloff: SceneLightFalloff::None,
+            },
+            ..ambient
+        };
+        prepare(&[]).unwrap();
+        prepare(&[ambient, point]).unwrap();
+        assert!(matches!(
+            prepare(&[point, ambient]),
+            Err(EffectTemporalExecutionError::Caustics(
+                crate::CausticsError::MissingProjection
+            ))
+        ));
     }
 
     #[test]

@@ -6446,6 +6446,7 @@ parameter-mondrian-effect-builtin-caustics-light-type-label = 灯光类型
 parameter-mondrian-effect-caustics-light-type-point = 点光
 parameter-mondrian-effect-caustics-light-type-distant = 平行光
 parameter-mondrian-effect-caustics-light-type-overhead = 顶光
+parameter-mondrian-effect-caustics-light-type-first-sequence = 首个序列灯
 parameter-mondrian-effect-builtin-caustics-light-intensity-label = 灯光强度
 parameter-mondrian-effect-builtin-caustics-light-color-label = 灯光颜色
 parameter-mondrian-effect-builtin-caustics-light-position-label = 灯光位置

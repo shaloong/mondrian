@@ -318,7 +318,12 @@ impl TemporalProgramBuilder<'_> {
                 self.add_use(input_address)?;
                 self.add_use(auxiliary_address)?;
             }
-            EffectGraphNodeKind::MultiSource { input, sources, .. } => {
+            EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+                // Historical values execute before compositor placement. Check the
+                // exact tap before admitting any source leases on either backend.
+                if let crate::MultiSourceEffect::Caustics(grade) = effect {
+                    grade.validate_lighting()?;
+                }
                 let input = self.visit_graph_value(context, input)?;
                 self.add_use(input)?;
                 let mut slots = HashSet::new();

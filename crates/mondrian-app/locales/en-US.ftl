@@ -6518,6 +6518,7 @@ parameter-mondrian-effect-builtin-caustics-light-type-label = Light Type
 parameter-mondrian-effect-caustics-light-type-point = Point
 parameter-mondrian-effect-caustics-light-type-distant = Distant
 parameter-mondrian-effect-caustics-light-type-overhead = Overhead
+parameter-mondrian-effect-caustics-light-type-first-sequence = First Sequence Light
 parameter-mondrian-effect-builtin-caustics-light-intensity-label = Light Intensity
 parameter-mondrian-effect-builtin-caustics-light-color-label = Light Color
 parameter-mondrian-effect-builtin-caustics-light-position-label = Light Position

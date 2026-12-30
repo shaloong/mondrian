@@ -71,6 +71,7 @@ pub mod liquify;
 pub mod lumetri_color;
 pub mod paint;
 mod rgba_mips;
+mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
@@ -115,6 +116,7 @@ pub use grow_bounds::{
     GROW_BOUNDS_MAX_PIXELS,
 };
 pub use mondrian_core::EffectPassBlendPolicy;
+pub use scene_lighting::{SceneLight, SceneLighting, SceneLightingError, SceneProjection};
 pub use video_collage::{
     video_collage_frame_f32, video_collage_source_key, video_collage_source_position,
     VideoCollageError, VideoCollageGpuControls, VideoCollageGrade, VideoCollagePlayback,

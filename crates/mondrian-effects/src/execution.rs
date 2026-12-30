@@ -3073,9 +3073,10 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         .and_then(|bytes| bytes.checked_add(scratch))
                         .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
                     buffers.admit(extra, scope, peak_working_bytes, control)?;
-                    let pixels = effect.apply_controlled(frame.view(), &rasters, &mut || {
-                        scalar_checkpoint(control)
-                    })?;
+                    let pixels =
+                        effect.apply_controlled(frame.view(), extent, &rasters, &mut || {
+                            scalar_checkpoint(control)
+                        })?;
                     let format =
                         frame.format().with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                     let output = crate::EffectFloatFrame::from_validated_parts(

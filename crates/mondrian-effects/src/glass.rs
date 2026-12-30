@@ -1,11 +1,17 @@
 //! Float32 bump-map refraction and direct lighting for Glass.
 
 use crate::auxiliary::{sample_auxiliary_associated_f32, BILINEAR_TAPS, PIXEL_CENTRE};
+use crate::scene_lighting::{
+    bounded_light, dot, pack_light, scene_incident, unit, SceneLightingError,
+};
+pub use crate::scene_lighting::{
+    SceneLighting as GlassSceneLighting, SceneProjection as GlassProjection,
+};
 use crate::{
     AuxiliaryFloatFrame, AuxiliarySampling, EffectFloatExecutionError, EffectFloatFrame,
     EffectFloatFrameError, EffectFrameExtent, EffectProcessorControl, EffectRasterBounds,
 };
-use mondrian_core::{ImageSampling, SceneLightFalloff, SceneLightSample, SceneLightSource};
+use mondrian_core::{ImageSampling, SceneLightFalloff, SceneLightSample};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -14,7 +20,6 @@ pub const GLASS_ROUGHNESS_MIN: f32 = 0.000_991_821_3;
 pub const GLASS_ROUGHNESS_DEFAULT: f32 = 0.024_993_896;
 const MAX_BLUR_RADIUS: f32 = 12.0;
 const MAX_HEIGHT_REDUCTION: u32 = 64;
-const MAX_LIGHT_COMPONENT: f32 = 65_536.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -229,194 +234,28 @@ pub enum GlassError {
     Extent,
 }
 
-/// One actual source raster's affine map into the owning Sequence's physical
-/// pixels. X includes the Sequence pixel aspect and both axes include the
-/// output sampling density. The map already includes picture interpretation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlassProjection([f32; 6]);
-
-impl GlassProjection {
-    /// Bind the layer transform and physical output sampling to the glass projection.
-    pub fn new(transform: [f32; 6], output_sampling: ImageSampling) -> Result<Self, GlassError> {
-        let [sx, sy] = output_sampling.render_scale();
-        let factors = [
-            output_sampling.sample_aspect_ratio().to_f64() / sx.to_f64(),
-            1.0 / sy.to_f64(),
-        ];
-        let affine =
-            std::array::from_fn(|index| (f64::from(transform[index]) * factors[index / 3]) as f32);
-        Self::from_physical(affine)
-    }
-
-    fn from_physical(affine: [f32; 6]) -> Result<Self, GlassError> {
-        let [a, b, _, c, d, _] = affine.map(f64::from);
-        let determinant = a * d - b * c;
-        if !affine.into_iter().all(f32::is_finite)
-            || determinant == 0.0
-            || ![d, -c, -b, a]
-                .map(|value| (value / determinant) as f32)
-                .into_iter()
-                .all(f32::is_finite)
-        {
-            return Err(GlassError::InvalidProjection);
+impl From<SceneLightingError> for GlassError {
+    fn from(value: SceneLightingError) -> Self {
+        match value {
+            SceneLightingError::InvalidLight => Self::InvalidLight,
+            SceneLightingError::InvalidProjection => Self::InvalidProjection,
         }
-        Ok(Self(affine))
-    }
-
-    fn normal_gradient(self) -> [f32; 4] {
-        let [a, b, _, c, d, _] = self.0.map(f64::from);
-        let determinant = a * d - b * c;
-        [d, -c, -b, a].map(|value| (value / determinant) as f32)
-    }
-
-    pub(crate) fn hash_state(self, state: &mut impl Hasher) {
-        self.0.map(f32::to_bits).hash(state);
     }
 }
 
-/// Packed, immutable render lighting in the order supplied by the Sequence.
-/// Each light is four vec4s shared by the CPU kernel and the GPU storage ABI.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GlassSceneLighting {
-    lights: Arc<[[f32; 16]]>,
-    ambient: [f32; 3],
+// Existing Glass callers retain their typed errors as well as the old names.
+impl GlassProjection {
+    /// Bind the layer transform and physical output sampling to the glass projection.
+    pub fn new(transform: [f32; 6], output_sampling: ImageSampling) -> Result<Self, GlassError> {
+        Self::from_layer(transform, output_sampling).map_err(Into::into)
+    }
 }
 
 impl GlassSceneLighting {
     /// Prepare scene lighting from samples evaluated at the same sequence time.
     pub fn from_samples(samples: &[SceneLightSample]) -> Result<Self, GlassError> {
-        let mut lights = Vec::new();
-        let mut ambient = [0.0; 3];
-        for sample in samples {
-            if !sample.color.into_iter().all(f32::is_finite)
-                || !sample.intensity_percent.is_finite()
-            {
-                return Err(GlassError::InvalidLight);
-            }
-            let power = sample.intensity_percent * 0.01;
-            let color = sample.color.map(|value| bounded_light(value * power));
-            let pack = match sample.source {
-                SceneLightSource::Ambient => {
-                    for (value, component) in ambient.iter_mut().zip(color) {
-                        *value = bounded_light(*value + component);
-                    }
-                    continue;
-                }
-                SceneLightSource::Parallel { position, target, falloff } => {
-                    pack_light(color, position, Some(target), None, falloff)?
-                }
-                SceneLightSource::Point { position, falloff } => {
-                    pack_light(color, position, None, None, falloff)?
-                }
-                SceneLightSource::Spot {
-                    position,
-                    target,
-                    cone_angle_degrees,
-                    cone_feather_percent,
-                    falloff,
-                } => pack_light(
-                    color,
-                    position,
-                    Some(target),
-                    Some([cone_angle_degrees, cone_feather_percent]),
-                    falloff,
-                )?,
-            };
-            if color != [0.0; 3] {
-                lights.push(pack);
-            }
-        }
-        Ok(Self { lights: lights.into(), ambient })
+        Self::freeze(samples).map_err(Into::into)
     }
-
-    /// Whether the scene contributes any prepared lights.
-    pub fn is_empty(&self) -> bool {
-        self.lights.is_empty() && self.ambient == [0.0; 3]
-    }
-
-    pub(crate) fn hash_state(&self, state: &mut impl Hasher) {
-        self.ambient.map(f32::to_bits).hash(state);
-        self.lights.len().hash(state);
-        for light in self.lights.iter() {
-            light.map(f32::to_bits).hash(state);
-        }
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.lights.len().saturating_mul(std::mem::size_of::<[f32; 16]>())
-    }
-
-    /// Number of directional or positional lights, excluding the ambient sum.
-    pub fn light_count(&self) -> usize {
-        self.lights.len()
-    }
-}
-
-fn bounded_light(value: f32) -> f32 {
-    value.clamp(-MAX_LIGHT_COMPONENT, MAX_LIGHT_COMPONENT)
-}
-
-fn pack_light(
-    color: [f32; 3],
-    position: [f32; 3],
-    target: Option<[f32; 3]>,
-    cone: Option<[f32; 2]>,
-    falloff: SceneLightFalloff,
-) -> Result<[f32; 16], GlassError> {
-    if !position.into_iter().all(f32::is_finite) {
-        return Err(GlassError::InvalidLight);
-    }
-    let direction = if let Some(target) = target {
-        let delta: [f64; 3] =
-            std::array::from_fn(|axis| f64::from(target[axis]) - f64::from(position[axis]));
-        let length = delta.into_iter().map(|x| x * x).sum::<f64>().sqrt();
-        if !length.is_finite() || length == 0.0 {
-            return Err(GlassError::InvalidLight);
-        }
-        delta.map(|x| (x / length) as f32)
-    } else {
-        [0.0; 3]
-    };
-    let [inner, outer] = if let Some([angle, feather]) = cone {
-        if !(0.0..=180.0).contains(&angle) || !(0.0..=100.0).contains(&feather) {
-            return Err(GlassError::InvalidLight);
-        }
-        let outer = angle.to_radians() * 0.5;
-        [(outer * (1.0 - 0.01 * feather)).cos(), outer.cos()]
-    } else {
-        [0.0; 2]
-    };
-    let (falloff_kind, radius, range) = match falloff {
-        SceneLightFalloff::None => (0.0, 0.0, 0.0),
-        SceneLightFalloff::Smooth { radius, distance } => (1.0, radius, distance),
-        SceneLightFalloff::InverseSquareClamped { radius } => (2.0, radius, 0.0),
-    };
-    if ![radius, range].into_iter().all(|value| value.is_finite() && value >= 0.0) {
-        return Err(GlassError::InvalidLight);
-    }
-    let kind = if cone.is_some() {
-        2.0
-    } else {
-        f32::from(target.is_none())
-    };
-    Ok([
-        color[0],
-        color[1],
-        color[2],
-        kind,
-        position[0],
-        position[1],
-        position[2],
-        falloff_kind,
-        direction[0],
-        direction[1],
-        direction[2],
-        radius,
-        range,
-        inner,
-        outer,
-        0.0,
-    ])
 }
 
 /// Extent-bound height layout. Each reduction averages up to four adjacent
@@ -522,7 +361,7 @@ impl GlassGrade {
                 )?
             } else {
                 let projection = projection.ok_or(GlassError::MissingProjection)?;
-                GlassProjection::from_physical(stage.project_affine(projection.0))?
+                projection.at_stage(stage).ok_or(GlassError::InvalidProjection)?
             };
             (scene.ambient, Arc::clone(&scene.lights), projection)
         } else {
@@ -547,7 +386,7 @@ impl GlassGrade {
             )?;
             ([1.0; 3], Arc::from([light]), projection)
         };
-        let [a, b, tx, c, d, ty] = affine.0;
+        let [a, b, tx, c, d, ty] = affine.affine();
         let [ox, oy] = stage.origin_half_pixels().map(|value| value as f32 * 0.5);
         let height = GlassHeightPlan::new(self, stage.extent(), sampling);
         let words = [
@@ -818,20 +657,6 @@ fn sample_picture(pixels: &[[f32; 4]], size: [usize; 2], position: [f32; 2]) -> 
     }
 }
 
-fn unit(vector: [f32; 3]) -> ([f32; 3], f32) {
-    let scale = vector[0].abs().max(vector[1].abs()).max(vector[2].abs());
-    if !scale.is_finite() || scale == 0.0 {
-        return ([0.0; 3], 0.0);
-    }
-    let reduced = vector.map(|value| value / scale);
-    let length = dot(reduced, reduced).sqrt();
-    (reduced.map(|value| value / length), length * scale)
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
-}
-
 fn shade(
     sample: [f32; 4],
     normal: [f32; 3],
@@ -845,38 +670,7 @@ fn shade(
     let mut diffuse_sum = std::array::from_fn::<_, 3, _>(|i| ambient * controls.words[6][i]);
     let mut specular_sum = [0.0; 3];
     for light in controls.lights.iter() {
-        let (direction, distance) = if light[3] == 0.0 && light[7] == 0.0 {
-            ([0.0; 3], 0.0)
-        } else {
-            unit(std::array::from_fn(|i| light[i + 4] - position[i]))
-        };
-        let to_light = if light[3] == 0.0 {
-            [-light[8], -light[9], -light[10]]
-        } else {
-            direction
-        };
-        let outside = (distance - light[11]).max(0.0);
-        let mut falloff = if light[7] == 1.0 && outside > 0.0 {
-            if light[12] == 0.0 {
-                0.0
-            } else {
-                (1.0 - outside / light[12]).max(0.0)
-            }
-        } else if light[7] == 2.0 && outside > 0.0 {
-            let ratio = light[11] / distance;
-            ratio * ratio
-        } else {
-            1.0
-        };
-        if light[3] == 2.0 {
-            let angle = dot(to_light.map(|x| -x), [light[8], light[9], light[10]]);
-            let cone = if light[13] > light[14] {
-                ((angle - light[14]) / (light[13] - light[14])).clamp(0.0, 1.0)
-            } else {
-                f32::from(angle >= light[14])
-            };
-            falloff *= cone;
-        }
+        let (to_light, falloff) = scene_incident(light, position);
         let facing = dot(normal, to_light).max(0.0);
         if facing == 0.0 || falloff == 0.0 {
             continue;

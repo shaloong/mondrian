@@ -1,6 +1,6 @@
 //! One projection and constants implementation for host and device.
 
-use super::{raster_len, CausticsError, CausticsGrade, Fit, Light};
+use super::{raster_len, CausticsError, CausticsGrade, Fit, Light, Lighting};
 use crate::{EffectFrameExtent, IDENTITY_AFFINE};
 use mondrian_core::ImageSampling;
 
@@ -32,11 +32,15 @@ pub struct CausticsControls {
     pub(super) grid: [f32; 4],
     pub(super) filter: [f32; 4],
     pub(super) luminance: [f32; 4],
+    pub(super) incident: [f32; 16],
+    pub(super) world: [[f32; 4]; 2],
+    pub(super) gradient: [f32; 4],
+    pub(super) environment: [f32; 4],
 }
 
 impl CausticsControls {
     /// Uniform cells in shader order.
-    pub fn cells(&self) -> [[f32; 4]; 16] {
+    pub fn cells(&self) -> [[f32; 4]; 24] {
         [
             self.bottom[0],
             self.bottom[1],
@@ -54,6 +58,14 @@ impl CausticsControls {
             self.grid,
             self.filter,
             self.luminance,
+            std::array::from_fn(|i| self.incident[i]),
+            std::array::from_fn(|i| self.incident[4 + i]),
+            std::array::from_fn(|i| self.incident[8 + i]),
+            std::array::from_fn(|i| self.incident[12 + i]),
+            self.world[0],
+            self.world[1],
+            self.gradient,
+            self.environment,
         ]
     }
 }
@@ -124,18 +136,19 @@ impl CausticsRaster {
 impl CausticsGrade {
     /// True if height and smoothing passes are required.
     pub fn has_surface(&self, water_bound: bool) -> bool {
-        water_bound && self.0.wave_height > 0.
+        water_bound && self.parameters.wave_height > 0.
     }
 
     /// The constant-flux case is exact and does not need atomics.
     pub fn projects_light(&self, water_bound: bool) -> bool {
-        let p = &self.0;
+        let p = &self.parameters;
         self.has_surface(water_bound)
             && p.water_depth > 0.
             && p.refractive_index > 1.
             && p.caustics_strength > 0.
             && p.diffuse > 0.
             && p.light_intensity > 0.
+            && (!self.uses_composition_lights() || self.requires_projection())
     }
 
     /// Bind role projections and material parameters to the actual images.
@@ -145,8 +158,9 @@ impl CausticsGrade {
         sampling: ImageSampling,
         sources: [Option<CausticsRaster>; 3],
     ) -> Result<CausticsControls, CausticsError> {
+        self.validate_lighting()?;
         let count = raster_len(extent)?;
-        let p = &self.0;
+        let p = &self.parameters;
         let output = CausticsRaster { extent, sampling, transform: IDENTITY_AFFINE };
         let [bottom, water, sky] = sources;
         let flat = !self.has_surface(water.is_some());
@@ -168,7 +182,7 @@ impl CausticsGrade {
             / f64::from(par.denominator())
             / h) as f32;
         let ly = (f64::from(p.light_position[1]) / h) as f32;
-        if ![lx, ly].iter().all(|n| n.abs() <= 1e12) {
+        if !self.uses_composition_lights() && ![lx, ly].iter().all(|n| n.abs() <= 1e12) {
             return Err(CausticsError::Geometry);
         }
         let [gx, gy] = height_in_pixels.map(|v| {
@@ -192,8 +206,39 @@ impl CausticsGrade {
                 p.light_height,
                 0.,
             ],
-            Light::Overhead => [0., 0., 1., 0.],
+            Light::Overhead | Light::FirstSequence => [0., 0., 1., 0.],
         };
+        let mut lamp = [lr, lg, lb, p.light_intensity * la];
+        let mut world = [[0.; 4]; 2];
+        let mut gradient = [1., 0., 0., 1.];
+        let mut incident = [0.; 16];
+        let mut environment = [1., 1., 1., 0.];
+        match self.lighting {
+            Lighting::Local => {}
+            Lighting::Pending => return Err(CausticsError::MissingSceneLights),
+            Lighting::Empty => lamp = [0.; 4],
+            Lighting::First { light, projection } => {
+                incident = *light.packed();
+                for i in 0..3 {
+                    lamp[i] *= incident[i];
+                }
+                if light.is_ambient() {
+                    environment = [lamp[0] * lamp[3], lamp[1] * lamp[3], lamp[2] * lamp[3], 0.];
+                    lamp = [0.; 4];
+                } else {
+                    let transform = projection.ok_or(CausticsError::MissingProjection)?;
+                    let [a, b, tx, c, d, ty] = transform.affine();
+                    world = [[a, b, tx, 1.], [c, d, ty, 0.]];
+                    // The surface gradient was computed in local physical units.
+                    // Convert it with the inverse transpose of the physical map.
+                    let [u, v, w, t] = transform.normal_gradient();
+                    gradient = [u * x as f32, v * y as f32, w * x as f32, t * y as f32];
+                    if !world.iter().flatten().chain(gradient.iter()).all(|v| v.abs() <= 1e12) {
+                        return Err(CausticsError::Geometry);
+                    }
+                }
+            }
+        }
         Ok(CausticsControls {
             bottom: bottom.unwrap_or(output).projection(
                 output,
@@ -223,7 +268,11 @@ impl CausticsGrade {
             ],
             paint: [r, g, b, p.surface_opacity * a],
             light: position,
-            lamp: [lr, lg, lb, p.light_intensity * la],
+            lamp,
+            world,
+            gradient,
+            incident,
+            environment,
             material: [p.ambient, p.diffuse, p.specular, p.highlight_sharpness],
             grid: [
                 grid[0],

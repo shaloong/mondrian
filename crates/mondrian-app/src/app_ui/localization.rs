@@ -1324,7 +1324,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6243;
+    const EXPECTED_MESSAGE_COUNT: usize = 6244;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2542,6 +2542,28 @@ mod tests {
             ),
             "Auto Correct"
         );
+    }
+
+    #[test]
+    fn caustics_sequence_light_preserves_the_original_menu_and_localizes_the_new_mode() {
+        let kind = mondrian_effects::EffectType::Caustics;
+        let effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let row = effect.properties.property(&kind.property_path("light_type")).unwrap();
+        let options = &row.descriptor.schema.enum_options;
+        assert_eq!(
+            options.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(),
+            ["point", "distant", "overhead", "first_sequence"]
+        );
+        let message = &options[3].message_id;
+        for (locale, expected) in [
+            (AppUiLocale::ZhCn, "首个序列灯"),
+            (AppUiLocale::EnUs, "First Sequence Light"),
+        ] {
+            assert_eq!(
+                Localizer::new(locale).unwrap().parameter_text(message, "missing"),
+                expected
+            );
+        }
     }
 
     #[test]

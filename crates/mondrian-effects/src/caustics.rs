@@ -65,6 +65,8 @@ pub enum Light {
     Distant = 2,
     /// Overhead.
     Overhead = 3,
+    /// First active light in the owning sequence, including ambient and dark samples.
+    FirstSequence = 4,
 }
 
 /// Material, projection and illumination controls. Inputs are graph edges.
@@ -159,7 +161,21 @@ impl Default for CausticsParameters {
 
 /// The validated, immutable controls for one frame.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CausticsGrade(CausticsParameters);
+pub struct CausticsGrade {
+    parameters: CausticsParameters,
+    lighting: Lighting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lighting {
+    Local,
+    Pending,
+    Empty,
+    First {
+        light: crate::SceneLight,
+        projection: Option<crate::SceneProjection>,
+    },
+}
 
 /// Authored controls or the requested physical projection were inadmissible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -173,6 +189,12 @@ pub enum CausticsError {
     /// A source transform or sample footprint cannot be represented.
     #[error("invalid caustics projection geometry")]
     Geometry,
+    /// The owning sequence has not supplied its lights for this sample.
+    #[error("caustics needs frozen sequence lights")]
+    MissingSceneLights,
+    /// A directional or positional light needs the current physical layer transform.
+    #[error("caustics needs a valid sequence projection")]
+    MissingProjection,
     /// The maximum accumulation or raster footprint would be exceeded.
     #[error("caustics projection exceeds the photon or raster budget")]
     Budget,
@@ -221,17 +243,76 @@ impl CausticsGrade {
         if !p.light_position.into_iter().all(f32::is_finite) {
             return Err(CausticsError::Parameter("light_position"));
         }
-        Ok(Self(p))
+        let lighting = if p.light_type == Light::FirstSequence {
+            Lighting::Pending
+        } else {
+            Lighting::Local
+        };
+        Ok(Self { parameters: p, lighting })
     }
 
     /// Get the validated controls.
     pub fn parameters(&self) -> CausticsParameters {
-        self.0
+        self.parameters
+    }
+
+    /// Whether this occurrence requests its owning sequence's lights.
+    pub fn uses_composition_lights(&self) -> bool {
+        self.parameters.light_type == Light::FirstSequence
+    }
+
+    /// A frozen empty sequence and ambient-only illumination have no direction.
+    pub fn requires_projection(&self) -> bool {
+        matches!(self.lighting,Lighting::First{light,..} if !light.is_ambient())
+    }
+
+    /// Retain exactly one sample. A new frame invalidates the previous projection.
+    pub fn with_scene_lighting(&self, scene: std::sync::Arc<crate::SceneLighting>) -> Self {
+        let mut bound = self.clone();
+        if self.uses_composition_lights() {
+            bound.lighting = match scene.first() {
+                Some(light) => Lighting::First { light: *light, projection: None },
+                None => Lighting::Empty,
+            };
+        }
+        bound
+    }
+
+    /// Set the actual source-to-sequence transformation, clearing stale geometry on failure.
+    pub fn with_projection(&self, projection: Option<crate::SceneProjection>) -> Self {
+        let mut bound = self.clone();
+        if let Lighting::First { light, .. } = self.lighting
+            && !light.is_ambient()
+        {
+            bound.lighting = Lighting::First { light, projection };
+        }
+        bound
+    }
+
+    /// Rebase the physical transform after an earlier operation changed the grid.
+    pub fn with_stage(&self, stage: crate::EffectRasterBounds) -> Self {
+        match self.lighting {
+            Lighting::First { projection: Some(projection), .. } => {
+                self.with_projection(projection.at_stage(stage))
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// The same admission test applies before planning, recording and CPU rendering.
+    pub fn validate_lighting(&self) -> Result<(), CausticsError> {
+        match self.lighting {
+            Lighting::Pending => Err(CausticsError::MissingSceneLights),
+            Lighting::First { light, projection: None } if !light.is_ambient() => {
+                Err(CausticsError::MissingProjection)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Canonical frame identity. Signed zero has one representation.
     pub fn hash_state<H: Hasher>(&self, state: &mut H) {
-        let p = &self.0;
+        let p = &self.parameters;
         for value in p
             .scalars()
             .into_iter()
@@ -248,18 +329,31 @@ impl CausticsGrade {
         p.sky_fit.hash(state);
         p.light_type.hash(state);
         p.working_space.hash(state);
+        match self.lighting {
+            Lighting::Local => {}
+            Lighting::Pending => 0u8.hash(state),
+            Lighting::Empty => 1u8.hash(state),
+            Lighting::First { light, projection } => {
+                2u8.hash(state);
+                light.is_ambient().hash(state);
+                let bits = |v: f32| if v == 0. { 0u32 } else { v.to_bits() };
+                light.packed().map(bits).hash(state);
+                projection.map(|geometry| geometry.affine().map(bits)).hash(state);
+            }
+        }
     }
 
     /// Relative shading, reconstruction and transport cost per output pixel.
     /// Role availability is refined by the bound device plan.
     pub fn estimated_cost(&self) -> u32 {
-        let p = &self.0;
+        let p = &self.parameters;
         let smoothing = if self.has_surface(true) {
             5 + (p.smoothing / 16.).ceil() as u32
         } else {
             0
         };
         6 + smoothing
+            + u32::from(self.uses_composition_lights()) * 5
             + u32::from(self.projects_light(true)) * 8
             + u32::from(p.blur > 0.) * 8
             + u32::from(p.sky_intensity > 0.)
@@ -270,7 +364,11 @@ impl CausticsGrade {
     /// pass and photon accumulator occupy the same allocation.
     pub fn scratch_bytes(&self, extent: EffectFrameExtent) -> Option<usize> {
         let count = raster_len(extent).ok()?;
-        count.checked_mul(if self.0.wave_height > 0. { 8 } else { 0 })
+        count.checked_mul(if self.parameters.wave_height > 0. {
+            8
+        } else {
+            0
+        })
     }
 }
 

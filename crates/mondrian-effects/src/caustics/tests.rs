@@ -250,3 +250,149 @@ fn caustics_cancellation_is_checked_between_filter_and_projection_rows() {
     assert_eq!(result, Err(Stop::Cancelled));
     assert_eq!(calls, 28);
 }
+
+mod scene {
+    use super::*;
+    use crate::{EffectRasterBounds, SceneLighting, SceneProjection};
+    use mondrian_core::{SceneLightFalloff as Falloff, SceneLightSample, SceneLightSource};
+    use std::sync::Arc;
+
+    fn freeze(samples: &[SceneLightSample]) -> CausticsGrade {
+        let p = CausticsParameters {
+            light_type: Light::FirstSequence,
+            surface_opacity: 0.,
+            specular: 0.,
+            ambient: 0.25,
+            diffuse: 1.,
+            ..Default::default()
+        };
+        CausticsGrade::new(p)
+            .unwrap()
+            .with_scene_lighting(Arc::new(SceneLighting::freeze(samples).unwrap()))
+    }
+    fn render(grade: &CausticsGrade) -> [f32; 4] {
+        caustics_frame_f32(frame(1, 1, &[[1.; 4]]), &[None; 3], grade).unwrap()[0]
+    }
+    fn point(position: [f32; 3], falloff: Falloff) -> SceneLightSample {
+        SceneLightSample {
+            source: SceneLightSource::Point { position, falloff },
+            ..Default::default()
+        }
+    }
+    fn geometry(transform: [f32; 6]) -> Option<SceneProjection> {
+        Some(SceneProjection::from_layer(transform, ImageSampling::UNIT_SQUARE).unwrap())
+    }
+    fn hash(grade: &CausticsGrade) -> u64 {
+        let mut state = DefaultHasher::new();
+        grade.hash_state(&mut state);
+        state.finish()
+    }
+
+    #[test]
+    fn caustics_sequence_lighting_preserves_dark_first_light_and_ambient_order() {
+        let red = SceneLightSample { color: [1., 0., 0.], ..Default::default() };
+        let dark = SceneLightSample { intensity_percent: 0., ..Default::default() };
+        let key = point([0.5, 0.5, 1.], Falloff::None);
+        let pending = CausticsGrade::new(CausticsParameters {
+            light_type: Light::FirstSequence,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            pending.validate_lighting(),
+            Err(CausticsError::MissingSceneLights)
+        );
+        assert_eq!(render(&freeze(&[])), [0.25, 0.25, 0.25, 1.]);
+        assert_eq!(render(&freeze(&[dark, key])), [0., 0., 0., 1.]);
+        assert_eq!(render(&freeze(&[red, key])), [0.25, 0., 0., 1.]);
+        assert_eq!(hash(&freeze(&[red])), hash(&freeze(&[red, key])));
+        assert_ne!(hash(&freeze(&[red, key])), hash(&freeze(&[key, red])));
+        let bound = freeze(&[key, red]);
+        assert_eq!(
+            bound.validate_lighting(),
+            Err(CausticsError::MissingProjection)
+        );
+        let projected = bound.with_projection(geometry(crate::IDENTITY_AFFINE));
+        assert_eq!(render(&projected), [1.25, 1.25, 1.25, 1.]);
+        assert_ne!(hash(&projected), hash(&bound));
+        assert_eq!(projected.with_projection(None), bound);
+        assert_eq!(
+            projected.with_scene_lighting(Arc::new(SceneLighting::freeze(&[key]).unwrap())),
+            bound
+        );
+    }
+
+    #[test]
+    fn caustics_scene_positions_rebase_the_stage_and_obey_spatial_falloff() {
+        let id = geometry(crate::IDENTITY_AFFINE);
+        for (falloff, value) in [
+            (Falloff::None, 1.25),
+            (Falloff::Smooth { radius: 1., distance: 2. }, 0.75),
+            (Falloff::InverseSquareClamped { radius: 1. }, 0.5),
+        ] {
+            let grade = freeze(&[point([0.5, 0.5, 2.], falloff)]).with_projection(id);
+            assert_eq!(render(&grade), [value, value, value, 1.]);
+        }
+        let behind = freeze(&[point([0.5, 0.5, -2.], Falloff::None)]).with_projection(id);
+        assert_eq!(render(&behind), [0.25, 0.25, 0.25, 1.]);
+        let moved = freeze(&[point([2.5, 0.5, 1.], Falloff::None)]).with_projection(id);
+        let centered = moved.with_projection(geometry([1., 0., 2., 0., 1., 0.]));
+        assert!(render(&moved)[0] < render(&centered)[0]);
+        let stage = EffectRasterBounds::centered_on(
+            EffectFrameExtent::new(1, 1),
+            EffectFrameExtent::new(5, 1),
+        )
+        .unwrap();
+        assert_eq!(render(&centered.with_stage(stage)), render(&moved));
+        let spot = SceneLightSample {
+            source: SceneLightSource::Spot {
+                position: [0.5, 0.5, 1.],
+                target: [0.5, 0.5, 0.],
+                cone_angle_degrees: 30.,
+                cone_feather_percent: 0.,
+                falloff: Falloff::None,
+            },
+            intensity_percent: -100.,
+            ..Default::default()
+        };
+        let lamp = freeze(&[spot]).with_projection(id);
+        assert_eq!(render(&lamp), [-0.75, -0.75, -0.75, 1.]);
+        assert_eq!(
+            render(&lamp.with_projection(geometry([1., 0., 1., 0., 1., 0.]))),
+            [0.25, 0.25, 0.25, 1.]
+        );
+    }
+
+    #[test]
+    fn caustics_scene_soft_spot_is_not_quantized_by_flat_water_transport() {
+        let first = SceneLightSample {
+            source: SceneLightSource::Spot {
+                position: [4., 4., 2.],
+                target: [4., 4., 0.],
+                cone_angle_degrees: 120.,
+                cone_feather_percent: 75.,
+                falloff: Falloff::Smooth { radius: 1., distance: 6. },
+            },
+            ..Default::default()
+        };
+        let input = [[1.; 4]; 64];
+        let render = |strength| {
+            let grade = CausticsGrade::new(CausticsParameters {
+                caustics_strength: strength,
+                ..freeze(&[]).parameters()
+            })
+            .unwrap()
+            .with_scene_lighting(Arc::new(SceneLighting::freeze(&[first]).unwrap()))
+            .with_projection(geometry(crate::IDENTITY_AFFINE));
+            caustics_frame_f32(
+                frame(8, 8, &input),
+                &[None, Some(source(8, 8, &input)), None],
+                &grade,
+            )
+            .unwrap()
+        };
+        let base = render(0.);
+        assert!(base[27][0] > base[0][0]);
+        assert_eq!(base, render(5.));
+    }
+}

@@ -27,6 +27,7 @@ const LIGHT: &[(&str, &str, Light)] = &[
     ("point", "点光", Light::Point),
     ("distant", "平行光", Light::Distant),
     ("overhead", "顶光", Light::Overhead),
+    ("first_sequence", "首个序列灯", Light::FirstSequence),
 ];
 
 fn menu<T: PartialEq>(
@@ -62,7 +63,31 @@ pub(super) fn parameter_unit(key: &str) -> ParameterUnit {
     }
 }
 
+const LEGACY_LIGHT_COUNT: usize = 3;
+
+/// Only the complete old descriptor set may select the original menu.
+/// The normal schema checker compares every option and every other field.
+pub(crate) fn legacy_caustics_properties(effect: &crate::EffectNode) -> Option<PropertyBag> {
+    if effect.effect_type != EffectType::Caustics {
+        return None;
+    }
+    let id = builtin_parameter_id(&effect.effect_type, "light_type");
+    let old = effect.properties.iter().any(|(_, p)| {
+        p.descriptor.parameter_id() == &id
+            && p.descriptor.schema.enum_options.len() == LEGACY_LIGHT_COUNT
+    });
+    old.then(|| {
+        let mut bag = PropertyBag::default();
+        define_with_lights(&mut bag, &effect.effect_type, &LIGHT[..LEGACY_LIGHT_COUNT]);
+        bag
+    })
+}
+
 pub(super) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
+    define_with_lights(bag, kind, LIGHT);
+}
+
+fn define_with_lights(bag: &mut PropertyBag, kind: &EffectType, lights: &[(&str, &str, Light)]) {
     let p = CausticsParameters::default();
     let scalar = |bag: &mut PropertyBag, key: &str, label: &str| {
         let (_, v, min, max) =
@@ -154,7 +179,7 @@ pub(super) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
     menu(bag, kind, "sky_fit", "天空尺寸适配", FIT, p.sky_fit);
     scalar(bag, "sky_intensity", "天空强度");
     scalar(bag, "sky_convergence", "天空融合");
-    menu(bag, kind, "light_type", "灯光类型", LIGHT, p.light_type);
+    menu(bag, kind, "light_type", "灯光类型", lights, p.light_type);
     scalar(bag, "light_intensity", "灯光强度");
     define_builtin_property(
         bag,
@@ -288,6 +313,84 @@ mod tests {
         EffectGpuSpatialPass, EffectGpuStage,
     };
     use mondrian_core::{AssetId, TimelineTime, WorkingColorSpace};
+
+    #[test]
+    fn caustics_first_sequence_selection_survives_authoring_and_binds_exact_sample() {
+        let kind = EffectType::Caustics;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        node.set_static_value_by_parameter(
+            &kind.parameter_id("light_type").unwrap(),
+            PropertyValue::Enum("first_sequence".into()),
+        )
+        .unwrap();
+        let restored: crate::EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+        assert!(legacy_caustics_properties(&restored).is_none());
+        let graph = compile_clip_effect_graph(
+            &[restored],
+            &[],
+            TimelineTime::ZERO,
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        assert!(graph.requires_scene_lighting());
+        let frozen = Arc::new(
+            crate::SceneLighting::freeze(&[mondrian_core::SceneLightSample::default()]).unwrap(),
+        );
+        let bound = graph.bind_scene_lighting(Some(&frozen), None);
+        let lowered = lower_effect_graph_to_gpu_pipeline(&bound).unwrap();
+        let [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::Caustics { grade, .. }, ..
+        }] = lowered.stages()
+        else {
+            panic!("expected a caustics pass");
+        };
+        assert_eq!(grade.parameters().light_type, Light::FirstSequence);
+        assert!(grade.validate_lighting().is_ok());
+        assert!(!grade.requires_projection());
+    }
+
+    #[test]
+    fn caustics_original_light_menus_round_trip_without_accepting_changed_schemas() {
+        let kind = EffectType::Caustics;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        assert!(legacy_caustics_properties(&node).is_none());
+        let compile = |effect| {
+            compile_clip_effect_graph(
+                &[effect],
+                &[],
+                TimelineTime::ZERO,
+                WorkingColorSpace::LinearRec709,
+            )
+        };
+        for &(key, _, light) in &LIGHT[..LEGACY_LIGHT_COUNT] {
+            node.properties = PropertyBag::default();
+            define_with_lights(&mut node.properties, &kind, &LIGHT[..LEGACY_LIGHT_COUNT]);
+            node.set_static_value_by_parameter(
+                &kind.parameter_id("light_type").unwrap(),
+                PropertyValue::Enum(key.into()),
+            )
+            .unwrap();
+            let reopened: crate::EffectNode =
+                serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+            assert!(legacy_caustics_properties(&reopened).is_some());
+            let graph = compile(reopened).unwrap();
+            let lowered = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let [EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::Caustics { grade, .. }, ..
+            }] = lowered.stages()
+            else {
+                panic!("expected caustics pass");
+            };
+            assert_eq!(grade.parameters().light_type, light);
+            assert!(!grade.uses_composition_lights());
+        }
+        let mut wrong = LIGHT[..LEGACY_LIGHT_COUNT].to_vec();
+        wrong[2].0 = "unknown_light";
+        node.properties = PropertyBag::default();
+        define_with_lights(&mut node.properties, &kind, &wrong);
+        assert!(compile(node).is_err());
+    }
 
     #[test]
     fn caustics_authored_roles_share_resources_and_preserve_working_luminance() {

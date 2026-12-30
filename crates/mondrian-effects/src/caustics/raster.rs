@@ -125,10 +125,41 @@ fn normal(c: &Controls, heights: &[u32], x: usize, y: usize) -> Vec3 {
     norm(Vec3::new(dx * c.slope[0], dy * c.slope[1], 1.))
 }
 
-fn light(c: &Controls, pos: Vec2) -> Vec3 {
-    let [x, y, z, point] = c.light;
-    let offset = (pos + Vec2::splat(0.5)) * Vec2::new(c.grid[0], c.grid[1]) * point;
-    norm(Vec3::new(x - offset.x, y - offset.y, z))
+struct Incident {
+    normal: Vec3,
+    light: Vec3,
+    attenuation: f32,
+}
+
+fn illuminate(c: &Controls, pos: Vec2, n: Vec3) -> Incident {
+    if c.world[0][3] == 0. {
+        let [x, y, z, point] = c.light;
+        let offset = (pos + Vec2::splat(0.5)) * Vec2::new(c.grid[0], c.grid[1]) * point;
+        return Incident {
+            normal: n,
+            light: norm(Vec3::new(x - offset.x, y - offset.y, z)),
+            attenuation: 1.,
+        };
+    }
+    let [x, y] = (pos + Vec2::splat(0.5)).to_array();
+    let [u, v] = c.world.map(|[a, b, t, _]| a * x + b * y + t);
+    let (to_light, falloff) = crate::scene_lighting::scene_incident(&c.incident, [u, v, 0.]);
+    // Only rays arriving from above enter the water. A dark sample
+    // retains a finite direction so the half-vector remains defined.
+    if to_light[2] <= 0. {
+        return Incident { normal: n, light: Vec3::Z, attenuation: 0. };
+    }
+    let [a, b, d, e] = c.gradient;
+    let normal = norm(Vec3::new(a * n.x + b * n.y, d * n.x + e * n.y, n.z));
+    Incident {
+        normal,
+        light: Vec3::from_array(to_light),
+        attenuation: falloff,
+    }
+}
+
+fn photon_mass(c: &Controls, attenuation: f32) -> f32 {
+    (c.sampling[3] * attenuation + 0.5).floor()
 }
 
 // Snell's law with a downward incident ray -light. The result is
@@ -143,11 +174,19 @@ fn refracted(n: Vec3, light: Vec3, eta: f32) -> Vec2 {
     -travel.truncate() * (1. / travel.z)
 }
 
-fn focus(c: &Controls, n: Vec3, p: Vec2) -> Vec2 {
-    let l = light(c, p);
-    let flat = refracted(Vec3::Z, l, c.optics[0]);
-    let shifted = refracted(n, l, c.optics[0]);
-    p + (shifted - flat) * Vec2::new(c.slope[2], c.slope[3])
+fn focus(c: &Controls, beam: Incident, p: Vec2) -> Vec2 {
+    let flat = refracted(Vec3::Z, beam.light, c.optics[0]);
+    let shifted = refracted(beam.normal, beam.light, c.optics[0]);
+    let delta = shifted - flat;
+    // Transpose the gradient map to bring the physical ray back into
+    // the current raster. The existing depth factors convert its units.
+    let [a, b, d, e] = c.gradient;
+    let delta = if c.world[0][3] == 0. {
+        delta
+    } else {
+        Vec2::new(a * delta.x + d * delta.y, b * delta.x + e * delta.y)
+    };
+    p + delta * Vec2::new(c.slope[2], c.slope[3])
 }
 
 /// Split one quantum into four nonnegative weights. Deriving the other
@@ -158,10 +197,9 @@ pub(super) fn weights(x: u32, y: u32, q: u32) -> [u32; 4] {
     [a, b, q - x - a, x - b]
 }
 
-fn deposit(c: &Controls, energy: &mut [u32], pos: Vec2) {
+fn deposit(c: &Controls, energy: &mut [u32], pos: Vec2, q: f32) {
     let bounds = Vec2::new(c.grid[2] - 1., c.grid[3] - 1.);
     let p = pos.clamp(Vec2::ZERO, bounds);
-    let q = c.sampling[3];
     let [x, y] = p.as_uvec2().to_array();
     let [fx, fy] = ((p - p.floor()) * q + Vec2::splat(0.5)).floor().as_uvec2().to_array();
     let i = (y * c.grid[2] as u32 + x) as usize;
@@ -212,20 +250,24 @@ impl Scene<'_> {
             return [0.; 4];
         }
         let [ambient, diffuse, specular, sharpness] = c.material;
-        let l = light(c, p);
+        let Incident { normal: n, light: l, attenuation } = illuminate(c, p, n);
         let incidence = dot(n, l);
         let half = norm(l + Vec3::Z);
         let spec = if incidence > 0. {
-            specular * highlight(dot(n, half), sharpness)
+            specular * highlight(dot(n, half), sharpness) * attenuation
         } else {
             0.
         };
-        let concentration = (1. + strength * (energy - 1.)).max(0.);
+        // Apply only the difference from the quantized incident flux. Flat
+        // water must retain the original, continuous spotlight feather.
+        let baseline = photon_mass(c, attenuation) / c.sampling[3];
+        let concentration = (attenuation + strength * (energy - baseline)).max(0.);
         let direct = diffuse * incidence * concentration;
         let tint = Vec4::from_array(c.paint);
         let lamp = Vec4::from_array(c.lamp);
         let color = floor.truncate() * (1. - tint.w) + tint.truncate() * (a * tint.w);
         let emission = lamp.truncate() * lamp.w;
+        let ambient = Vec4::from_array(c.environment).truncate() * ambient;
         let lit = color * ambient + (color * direct + Vec3::splat(a * spec)) * emission;
         let premult = lit + reflection.truncate() * reflect;
         let [r, g, b] = premult.to_array().map(|channel| channel / coverage);
@@ -297,11 +339,12 @@ pub(super) fn render<E: From<Error> + From<EffectFloatFrameError>>(
                 checkpoint()?;
                 for x in 0..w {
                     let n = normal(&controls, &heights, x, y);
-                    deposit(
-                        &controls,
-                        &mut scratch,
-                        focus(&controls, n, Vec2::new(x as f32, y as f32)),
-                    );
+                    let p = Vec2::new(x as f32, y as f32);
+                    let beam = illuminate(&controls, p, n);
+                    let q = photon_mass(&controls, beam.attenuation);
+                    if q > 0. {
+                        deposit(&controls, &mut scratch, focus(&controls, beam, p), q);
+                    }
                 }
             }
         }
