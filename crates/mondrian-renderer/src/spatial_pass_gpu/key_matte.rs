@@ -28,6 +28,17 @@ impl EffectSpatialGpu {
         let controls = match producer {
             GpuMatteSelection::ChromaKey(keyer) => keyer.gpu_controls(apply_inverted),
             GpuMatteSelection::ChromaKeyWorkbook(keyer) => keyer.gpu_controls(apply_inverted),
+            GpuMatteSelection::LumaKey(prepared) => {
+                self.record_luma_key(
+                    device,
+                    encoder,
+                    source,
+                    destination,
+                    *prepared,
+                    apply_inverted,
+                );
+                return Ok(());
+            }
         };
         let kernel = self.chroma_key.get_or_init(|| {
             ImageCompute::new(

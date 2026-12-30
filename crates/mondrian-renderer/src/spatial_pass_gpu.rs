@@ -24,6 +24,7 @@ mod box_filter;
 mod compute;
 pub(crate) use box_filter::BoxBlurPlan;
 mod eyedropper_fill;
+mod luma_key;
 pub(crate) use eyedropper_fill::EyedropperPlan;
 mod key_matte;
 mod pipelines;
@@ -71,6 +72,7 @@ pub(crate) struct EffectSpatialGpu {
     sharpen: std::sync::OnceLock<compute::Sharpen>,
     chroma_key: std::sync::OnceLock<compute::ImageCompute<[[f32; 4]; 3]>>,
     eyedropper_fill: std::sync::OnceLock<eyedropper_fill::EyedropperGpu>,
+    luma_key: std::sync::OnceLock<compute::ImageCompute<[[u32; 4]; 2]>>,
     bilateral: std::sync::OnceLock<crate::bilateral_gpu::BilateralGpu>,
     mask_deformation: std::sync::OnceLock<crate::mask_deformation_gpu::MaskDeformationGpu>,
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
@@ -121,6 +123,7 @@ impl EffectSpatialGpu {
             sharpen: std::sync::OnceLock::new(),
             chroma_key: std::sync::OnceLock::new(),
             eyedropper_fill: std::sync::OnceLock::new(),
+            luma_key: std::sync::OnceLock::new(),
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
             mask_path_stroke: std::sync::OnceLock::new(),
@@ -5443,6 +5446,7 @@ mod tests {
     mod eyedropper_fill;
     mod lens_distortion;
     mod lens_flare;
+    mod luma_key;
     mod mirror;
     mod plasma;
     mod polar_coordinates;

@@ -6177,6 +6177,7 @@ mod tests {
     mod kaleidoscope;
     mod lens_distortion;
     mod lens_flare;
+    mod luma_key;
     mod magnify;
     mod mirror;
     mod mosaic;
