@@ -2386,16 +2386,16 @@ parameter-mondrian-effect-noise-type-hls = 亮度噪波
 ## Radial Blur 径向模糊
 effect-radial-blur = 径向模糊
 parameter-group-radial-blur = 径向模糊
-parameter-mondrian-effect-builtin-radial-blur-amount-label = 数量
-parameter-mondrian-effect-builtin-radial-blur-antialiasing-label = 消除锯齿（最佳品质）
+parameter-mondrian-effect-builtin-radial-blur-amount-label = 模糊量
+parameter-mondrian-effect-builtin-radial-blur-antialiasing-label = 采样质量
 parameter-builtin-radial-blur-antialiasing-fast = 快速
 parameter-builtin-radial-blur-antialiasing-best = 最佳品质
 parameter-mondrian-effect-builtin-radial-blur-centre-x-label = 中心位置 X
 parameter-mondrian-effect-builtin-radial-blur-centre-y-label = 中心位置 Y
-parameter-mondrian-effect-builtin-radial-blur-mode-label = 类型
+parameter-mondrian-effect-builtin-radial-blur-mode-label = 模糊方式
 parameter-builtin-radial-blur-mode-spin = 旋转
 parameter-builtin-radial-blur-mode-zoom = 推拉
-parameter-mondrian-effect-builtin-radial-blur-seed-label = 随机植入
+parameter-mondrian-effect-builtin-radial-blur-seed-label = 随机种子
 
 ## Drop Shadow 投影
 effect-drop-shadow = 投影

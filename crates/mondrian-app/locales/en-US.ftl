@@ -2458,13 +2458,13 @@ parameter-mondrian-effect-noise-type-hls = HLS Noise
 ## Radial Blur 径向模糊
 effect-radial-blur = Radial Blur
 parameter-group-radial-blur = Radial Blur
-parameter-mondrian-effect-builtin-radial-blur-amount-label = Amount
-parameter-mondrian-effect-builtin-radial-blur-antialiasing-label = Anti-aliasing (Best Quality)
+parameter-mondrian-effect-builtin-radial-blur-amount-label = Blur Amount
+parameter-mondrian-effect-builtin-radial-blur-antialiasing-label = Sampling Quality
 parameter-builtin-radial-blur-antialiasing-fast = Fast
 parameter-builtin-radial-blur-antialiasing-best = Best Quality
 parameter-mondrian-effect-builtin-radial-blur-centre-x-label = Center X
 parameter-mondrian-effect-builtin-radial-blur-centre-y-label = Center Y
-parameter-mondrian-effect-builtin-radial-blur-mode-label = Blur Method
+parameter-mondrian-effect-builtin-radial-blur-mode-label = Mode
 parameter-builtin-radial-blur-mode-spin = Spin
 parameter-builtin-radial-blur-mode-zoom = Zoom
 parameter-mondrian-effect-builtin-radial-blur-seed-label = Random Seed

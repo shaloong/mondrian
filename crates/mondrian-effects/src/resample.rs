@@ -9,7 +9,10 @@
 
 /// Midpoint on the pixel-index grid used by project-bound centre controls.
 pub(crate) fn reference_midpoint(grid: [u32; 2], limit: f32) -> Option<[f32; 2]> {
-    if grid.iter().any(|&n| n == 0 || n > 2 * limit as u32 + 1) {
+    if grid
+        .iter()
+        .any(|&n| n == 0 || n > (limit as u32).saturating_mul(2).saturating_add(1))
+    {
         return None;
     }
     Some(grid.map(|n| (n - 1) as f32 * 0.5))

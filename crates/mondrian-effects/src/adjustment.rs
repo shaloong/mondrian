@@ -1720,6 +1720,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::ThreeWayColor { .. } => 0,
         EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
         EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
+        EffectRenderOp::RadialBlur { grade } => grade.projection_bytes(width, height),
         EffectRenderOp::DirectionalBlur { length, direction_degrees } => {
             crate::DirectionalBlurPlan::new(*length, *direction_degrees)
                 .map_or(0, |plan| plan.scratch_bytes(width, height))
@@ -1769,6 +1770,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::RadialBlur { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::DirectionalBlur { length, .. } = op {
         return usize::from(*length > crate::directional_blur::LENGTH_EPSILON);
     }
@@ -1980,7 +1984,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Tint { .. } => 0,
         EffectRenderOp::Vibrance { .. } => 0,
         EffectRenderOp::Tritone { .. } => 0,
-        EffectRenderOp::RadialBlur { .. } => 0,
+        EffectRenderOp::RadialBlur { .. } => 1,
         EffectRenderOp::Mirror { .. } => 0,
         EffectRenderOp::PolarCoordinates { .. } => 0,
         EffectRenderOp::LensFlare { .. } => 0,

@@ -22,6 +22,8 @@
 //! - Colour is filtered with its coverage (premultiplied intermediate) and edge
 //!   samples repeat the border pixel rather than treating the outside as empty.
 
+mod projection;
+
 /// Largest amount the authoring schema accepts.
 pub const RADIAL_BLUR_AUTHOR_MAX_AMOUNT: f32 = 1_000.0;
 
@@ -108,6 +110,7 @@ impl std::error::Error for RadialBlurError {}
 pub struct RadialBlurGrade {
     amount: f32,
     centre: [f32; 2],
+    reference_grid: Option<[u32; 2]>,
     mode: RadialBlurMode,
     antialiasing: bool,
     seed: u32,
@@ -128,7 +131,37 @@ impl RadialBlurGrade {
         if !centre[0].is_finite() || !centre[1].is_finite() {
             return Err(RadialBlurError::Centre);
         }
-        Ok(Self { amount, centre, mode, antialiasing, seed })
+        Ok(Self {
+            amount,
+            centre,
+            reference_grid: None,
+            mode,
+            antialiasing,
+            seed,
+        })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, RadialBlurError> {
+        if grid.contains(&0) {
+            return Err(RadialBlurError::Centre);
+        }
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    pub(crate) fn reference_grid(self) -> Option<[u32; 2]> {
+        self.reference_grid
+    }
+
+    pub(crate) fn projected_centre(self, width: usize, height: usize) -> [f64; 2] {
+        let mut centre = self.centre.map(f64::from);
+        if let Some(grid) = self.reference_grid {
+            for i in 0..2 {
+                centre[i] =
+                    (centre[i] + 0.5) * [width, height][i] as f64 / f64::from(grid[i]) - 0.5;
+            }
+        }
+        centre
     }
 
     /// Authored blur amount.
@@ -161,10 +194,8 @@ impl RadialBlurGrade {
         self.amount <= AMOUNT_EPSILON
     }
 
-    /// Packs the values the GPU pass needs.
-    ///
-    /// The first vector carries the centre, the tap count and the mode; the
-    /// second carries the amount and the deterministic jitter seed.
+    /// Legacy scalar controls for callers displaying a parameter summary.
+    /// Device execution uses the projection packet to retain all seed bits.
     pub fn gpu_controls(self) -> ([f32; 4], [f32; 4]) {
         (
             [
@@ -203,13 +234,17 @@ impl RadialBlurGrade {
 /// The GPU kernel repeats this exact u32 arithmetic, so both paths place their
 /// samples at the same positions.
 pub fn radial_blur_jitter(seed: u32, x: usize, y: usize) -> f32 {
+    phase_key(seed, x, y) as f32 / 65_535.0 - 0.5
+}
+
+fn phase_key(seed: u32, x: usize, y: usize) -> u32 {
     let mut hash = seed
         .wrapping_add((x as u32).wrapping_mul(0x9E37_79B9))
         .wrapping_add((y as u32).wrapping_mul(0x85EB_CA6B));
     hash ^= hash >> 16;
     hash = hash.wrapping_mul(0x7FEB_352D);
     hash ^= hash >> 15;
-    ((hash >> 8) & 0xFFFF) as f32 / 65_535.0 - 0.5
+    (hash >> 8) & 0xFFFF
 }
 
 /// Blurs one frame in place, returning `false` when the grades are unusable.
@@ -244,99 +279,13 @@ pub(crate) fn apply_radial_blur_f32_controlled<E>(
         return Ok(true);
     }
 
-    let frame = &mut working[..pixel_count];
-    crate::straight_alpha::premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
-    let taps = grade.taps();
-    let weight = 1.0 / taps as f32;
-    let tap_step = 2.0 / taps as f64;
-    let centre = [grade.centre()[0] as f64, grade.centre()[1] as f64];
-    let mode = grade.mode();
-    let seed = grade.seed();
-    let half_span = grade.spin_span_radians() as f64 * 0.5;
-    let log_span = (grade.zoom_span_scale() as f64).ln() * 0.5;
-    let step_sin = (tap_step * half_span).sin();
-    let step_cos = (tap_step * half_span).cos();
-    let zoom_step = (tap_step * log_span).exp();
-    checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let dx = column as f64 - centre[0];
-                let dy = row as f64 - centre[1];
-                let jitter = radial_blur_jitter(seed, column, row) as f64;
-                let mut sum = [0.0_f64; 4];
-                // The tap positions are an arithmetic sequence, so the spin angle and
-                // the zoom scale are geometric sequences. Walking them by a constant
-                // multiplier turns one sin/cos pair and one exp per tap into two
-                // multiply-adds, which is what makes a 128 tap rotation affordable.
-                let first_position = jitter * tap_step + 0.5 * tap_step - 1.0;
-                let mut sin = (first_position * half_span).sin();
-                let mut cos = (first_position * half_span).cos();
-                let mut scale = (first_position * log_span).exp();
-                for _ in 0..taps {
-                    let (sample_x, sample_y) = match mode {
-                        RadialBlurMode::Spin => (
-                            centre[0] + dx * cos - dy * sin,
-                            centre[1] + dx * sin + dy * cos,
-                        ),
-                        RadialBlurMode::Zoom => (centre[0] + dx * scale, centre[1] + dy * scale),
-                    };
-                    let next_sin = sin * step_cos + cos * step_sin;
-                    let next_cos = cos * step_cos - sin * step_sin;
-                    sin = next_sin;
-                    cos = next_cos;
-                    scale *= zoom_step;
-                    let sample =
-                        sample_bilinear(&source, width, height, sample_x as f32, sample_y as f32);
-                    sum[0] += sample[0] as f64;
-                    sum[1] += sample[1] as f64;
-                    sum[2] += sample[2] as f64;
-                    sum[3] += sample[3] as f64;
-                }
-                *pixel = [
-                    (sum[0] * weight as f64) as f32,
-                    (sum[1] * weight as f64) as f32,
-                    (sum[2] * weight as f64) as f32,
-                    (sum[3] * weight as f64) as f32,
-                ];
-            }
-        }
-    });
-
-    crate::straight_alpha::unpremultiply_rgba_controlled(frame, checkpoint)?;
-    checkpoint()?;
-    Ok(true)
-}
-
-/// Bilinear sample that clamps coordinates to the frame so borders repeat.
-fn sample_bilinear(source: &[[f32; 4]], width: usize, height: usize, x: f32, y: f32) -> [f32; 4] {
-    let max_x = (width - 1) as f32;
-    let max_y = (height - 1) as f32;
-    let x = x.clamp(0.0, max_x);
-    let y = y.clamp(0.0, max_y);
-    let x0 = x.floor();
-    let y0 = y.floor();
-    let frac_x = x - x0;
-    let frac_y = y - y0;
-    let x0 = x0 as usize;
-    let y0 = y0 as usize;
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
-    let top_left = source[y0 * width + x0];
-    let top_right = source[y0 * width + x1];
-    let bottom_left = source[y1 * width + x0];
-    let bottom_right = source[y1 * width + x1];
-    let mut sample = [0.0_f32; 4];
-    for channel in 0..4 {
-        let top = top_left[channel] + (top_right[channel] - top_left[channel]) * frac_x;
-        let bottom = bottom_left[channel] + (bottom_right[channel] - bottom_left[channel]) * frac_x;
-        sample[channel] = top + (bottom - top) * frac_y;
-    }
-    sample
+    projection::render(
+        &mut working[..pixel_count],
+        width,
+        height,
+        grade,
+        checkpoint,
+    )
 }
 
 #[cfg(test)]

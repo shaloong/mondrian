@@ -569,6 +569,7 @@ impl EffectRenderOp {
                 grade.mode().as_u8().hash(state);
                 grade.antialiasing().hash(state);
                 grade.seed().hash(state);
+                grade.reference_grid().hash(state);
             }
             EffectRenderOp::Mirror { grade } => {
                 grade.angle_degrees().to_bits().hash(state);

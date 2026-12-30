@@ -14737,6 +14737,60 @@ fn author_radial_blur(parameter: &str, value: PropertyValue) -> EffectNode {
 }
 
 #[test]
+fn radial_blur_project_centres_survive_serialization_and_lower_on_the_actual_grid() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::RadialBlur, geometry).unwrap();
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let compiled = compile(saved);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::RadialBlur { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected one radial pass");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    assert_eq!(grade.projected_centre(9, 5), [4., 2.]);
+    let op = EffectRenderOp::RadialBlur { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        48 * (1 + 5 * 64)
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let old = compile(legacy);
+    assert_ne!(old.semantic_fingerprint(), compiled.semantic_fingerprint());
+    assert_ne!(
+        radial_blur_op(old.graph()).unwrap().projected_centre(9, 5),
+        [4., 2.]
+    );
+    assert!(node
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: EffectType::RadialBlur.property_path("seed"),
+            value: PropertyValue::Int(10001)
+        })
+        .is_err());
+    node.params["radial_reference_grid_v1"] = serde_json::json!([0, 1]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
 fn radial_blur_defaults_reach_the_operation() {
     // The declared defaults author the catalogue's spin preset: amount ten,
     // the frame centre, cheapest sampling and no jitter seed.

@@ -552,7 +552,7 @@ pub(super) static RADIAL_BLUR: Builtin = Builtin {
                 }
                 None => 0,
             };
-            let grade = crate::RadialBlurGrade::new(
+            let mut grade = crate::RadialBlurGrade::new(
                 effect.evaluate_f32_parameter(&amount_id, context.time, 10.0),
                 [
                     effect.evaluate_f32_parameter(&centre_x_id, context.time, 128.0),
@@ -567,6 +567,15 @@ pub(super) static RADIAL_BLUR: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
+            if let Some(grid) = reference_grid(effect, RADIAL_GRID)? {
+                grade = grade.with_reference_grid(grid).map_err(|error| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    }
+                })?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::RadialBlur { grade });
             }
