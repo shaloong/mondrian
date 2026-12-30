@@ -2563,8 +2563,8 @@ effect-emboss = Emboss
 parameter-group-emboss = Emboss
 parameter-mondrian-effect-builtin-emboss-blend-with-original-label = Blend With Original
 parameter-mondrian-effect-builtin-emboss-contrast-label = Contrast
-parameter-mondrian-effect-builtin-emboss-direction-label = Direction
-parameter-mondrian-effect-builtin-emboss-relief-label = Relief
+parameter-mondrian-effect-builtin-emboss-direction-label = Light Direction
+parameter-mondrian-effect-builtin-emboss-relief-label = Relief Height
 
 ## Spherize 球面化
 effect-spherize = Spherize

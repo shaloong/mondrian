@@ -2491,8 +2491,8 @@ effect-emboss = 浮雕
 parameter-group-emboss = 浮雕
 parameter-mondrian-effect-builtin-emboss-blend-with-original-label = 与原始图像混合
 parameter-mondrian-effect-builtin-emboss-contrast-label = 对比度
-parameter-mondrian-effect-builtin-emboss-direction-label = 方向
-parameter-mondrian-effect-builtin-emboss-relief-label = 凸出
+parameter-mondrian-effect-builtin-emboss-direction-label = 光照方向
+parameter-mondrian-effect-builtin-emboss-relief-label = 起伏
 
 ## Spherize 球面化
 effect-spherize = 球面化

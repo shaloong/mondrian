@@ -233,6 +233,7 @@ pub mod radial_blur;
 mod radial_remap;
 pub mod radial_shadow;
 mod raster_pattern;
+mod relief;
 pub(crate) mod resample;
 pub mod ripple;
 pub mod roughen_edges;
