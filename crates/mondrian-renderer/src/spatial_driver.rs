@@ -298,7 +298,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     Ok(Some(bytes))
                 };
                 let direct_controls = match pass {
-                    EffectGpuSpatialPass::BoxBlur { .. } => {
+                    EffectGpuSpatialPass::GaussianBlur { .. }
+                    | EffectGpuSpatialPass::BoxBlur { .. } => {
                         let plan =
                             crate::spatial_pass_gpu::BoxBlurPlan::new(pass).map_err(|error| {
                                 GpuSpatialChainBlocker::UnsupportedPass {

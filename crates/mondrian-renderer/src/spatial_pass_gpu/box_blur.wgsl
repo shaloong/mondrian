@@ -6,7 +6,7 @@ struct Axis {
     length: u32,
     vertical: u32,
     radius: u32,
-    repeat_edge: u32,
+    repeat_edge: f32,
     fraction: f32,
     normalization: f32,
     coverage: u32,
@@ -22,15 +22,13 @@ fn coord(p: i32, line: i32) -> vec2i {
 
 fn sample_at(p: i32, line: i32) -> vec4f {
     let index = clamp(p, 0, i32(axis.length) - 1);
-    if axis.repeat_edge == 0u && p != index {
-        return vec4f(0.);
-    }
+    let weight = select(1., axis.repeat_edge, p != index);
     let color = textureLoad(source, coord(index, line), 0);
     if (axis.coverage & 1u) != 0u {
         let alpha = clamp(color.a, 0., 1.);
-        return vec4f(color.rgb * alpha, alpha);
+        return vec4f(color.rgb * alpha, alpha) * weight;
     }
-    return color;
+    return color * weight;
 }
 
 var<workgroup> interior: array<vec4f, 128>;
@@ -61,11 +59,11 @@ fn whole_line(lane: u32, line: i32) {
         if lane < width { interior[lane] += interior[lane + width]; }
     }
     workgroupBarrier();
-    let left = sample_at(0, line);
-    let right = sample_at(limit, line);
+    let left = axis.repeat_edge * sample_at(0, line);
+    let right = axis.repeat_edge * sample_at(limit, line);
     for (var p = i32(lane); p <= limit; p += 128) {
         var value = interior[0];
-        if axis.repeat_edge != 0u {
+        if axis.repeat_edge != 0. {
             let radius = i32(axis.radius);
             value += left * (f32(radius - p) + axis.fraction + axis.outer);
             value += right * (f32(radius + p - limit) + axis.fraction + axis.outer);
@@ -92,9 +90,9 @@ fn blur(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     for (var i = max(0, lo) + i32(lane); i <= min(hi, limit); i += 128) {
         sum += sample_at(i, line);
     }
-    if axis.repeat_edge != 0u && lane == 0u {
-        if lo < 0 { sum += f32(-lo) * sample_at(0, line); }
-        if hi > limit { sum += f32(hi - limit) * sample_at(limit, line); }
+    if axis.repeat_edge != 0. && lane == 0u {
+        if lo < 0 { sum += f32(-lo) * axis.repeat_edge * sample_at(0, line); }
+        if hi > limit { sum += f32(hi - limit) * axis.repeat_edge * sample_at(limit, line); }
     }
     interior[lane] = sum;
     suffix[lane] = vec4f(0.);

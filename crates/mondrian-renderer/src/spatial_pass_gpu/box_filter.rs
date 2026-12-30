@@ -17,48 +17,57 @@ const LABEL: Option<&str> = Some("mondrian.effect-spatial.box-blur");
 pub(crate) struct BoxBlurPlan {
     kernel: BoxKernel,
     direction: BoxBlurDirection,
-    repeat: bool,
+    repeat: f32,
     draws: u32,
 }
 
 impl BoxBlurPlan {
     pub(crate) fn new(pass: &EffectGpuSpatialPass) -> Result<Self, EffectSpatialGpuError> {
-        let EffectGpuSpatialPass::BoxBlur { radius, iterations, direction, repeat_edge_pixels } =
-            *pass
-        else {
-            return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
+        let (kernel, direction, repeat, iterations) = match *pass {
+            EffectGpuSpatialPass::GaussianBlur { grade } => (
+                grade.kernel(),
+                grade.direction(),
+                grade.repeat_edge_pixels(),
+                mondrian_effects::GaussianBlurGrade::ITERATIONS,
+            ),
+            EffectGpuSpatialPass::BoxBlur { radius, iterations, direction, repeat_edge_pixels } => {
+                if !(0.0..=mondrian_effects::BOX_BLUR_AUTHOR_MAX_RADIUS_PIXELS).contains(&radius)
+                    || i64::from(iterations)
+                        > mondrian_effects::box_blur::BOX_BLUR_AUTHOR_MAX_ITERATIONS
+                {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "box_blur_parameters",
+                    ));
+                }
+                (
+                    BoxKernel::new(if radius <= f32::EPSILON { 0. } else { radius }),
+                    direction,
+                    f32::from(repeat_edge_pixels),
+                    iterations.max(1),
+                )
+            }
+            _ => return Err(EffectSpatialGpuError::UnsupportedPass(pass.name())),
         };
-        if !(0.0..=mondrian_effects::BOX_BLUR_AUTHOR_MAX_RADIUS_PIXELS).contains(&radius)
-            || i64::from(iterations) > mondrian_effects::box_blur::BOX_BLUR_AUTHOR_MAX_ITERATIONS
-        {
-            return Err(EffectSpatialGpuError::UnsupportedPass(
-                "box_blur_parameters",
-            ));
-        }
-        let kernel = BoxKernel::new(if radius <= f32::EPSILON { 0. } else { radius });
         let axes = u32::from(direction.blurs_horizontal()) + u32::from(direction.blurs_vertical());
-        let draws = if radius <= f32::EPSILON {
+        let draws = if kernel.whole_radius() == 0 && kernel.fraction() == 0. {
             1
         } else {
-            axes * iterations.max(1)
+            axes * iterations
         };
-        Ok(Self {
-            kernel,
-            direction,
-            repeat: repeat_edge_pixels,
-            draws,
-        })
+        Ok(Self { kernel, direction, repeat, draws })
     }
     pub(crate) fn axial(plan: mondrian_effects::DirectionalBlurPlan) -> Option<Self> {
         let (direction, kernel) = plan.axial_kernel()?;
-        Some(Self { kernel, direction, repeat: true, draws: 1 })
+        Some(Self { kernel, direction, repeat: 1., draws: 1 })
     }
 
     pub(crate) fn for_pass(
         pass: &EffectGpuSpatialPass,
     ) -> Result<Option<Self>, EffectSpatialGpuError> {
         match *pass {
-            EffectGpuSpatialPass::BoxBlur { .. } => Self::new(pass).map(Some),
+            EffectGpuSpatialPass::GaussianBlur { .. } | EffectGpuSpatialPass::BoxBlur { .. } => {
+                Self::new(pass).map(Some)
+            }
             EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } => {
                 let plan = mondrian_effects::DirectionalBlurPlan::new(length, direction_degrees)
                     .ok_or(EffectSpatialGpuError::UnsupportedPass("directional_blur"))?;
@@ -75,11 +84,11 @@ impl BoxBlurPlan {
         self.draws.min(2)
     }
 
-    pub(crate) fn wide_window(radius: f32) -> bool {
-        radius >= MIN_WIDE_RADIUS as f32
+    pub(crate) fn wide_window(radius: u32) -> bool {
+        radius >= MIN_WIDE_RADIUS
     }
     fn compute(self) -> bool {
-        self.kernel.whole_radius() >= MIN_WIDE_RADIUS
+        Self::wide_window(self.kernel.whole_radius())
     }
 
     pub(crate) fn additional_usage(self) -> wgpu::TextureUsages {
@@ -119,7 +128,7 @@ pub(super) struct AxisUniform {
     length: u32,
     vertical: u32,
     radius: u32,
-    repeat_edge: u32,
+    repeat_edge: f32,
     fraction: f32,
     normalization: f32,
     coverage: u32,
@@ -199,7 +208,7 @@ impl EffectSpatialGpu {
                             length,
                             vertical: vertical.into(),
                             radius: kernel.whole_radius(),
-                            repeat_edge: plan.repeat.into(),
+                            repeat_edge: plan.repeat,
                             fraction: kernel.fraction(),
                             normalization: kernel.normalization(),
                             coverage: u32::from(first) | (u32::from(last) << 1),
@@ -228,7 +237,7 @@ impl EffectSpatialGpu {
                         ],
                         extra: [
                             kernel.normalization(),
-                            f32::from(plan.repeat),
+                            plan.repeat,
                             f32::from(first),
                             f32::from(last),
                         ],

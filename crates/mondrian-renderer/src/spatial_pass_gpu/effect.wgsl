@@ -136,6 +136,16 @@ fn unpremultiply(sample: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(sample.rgb / alpha, alpha);
 }
 
+// Scale associated colour and coverage together. Applying the repeat
+// weight to a straight sample before association would square it in RGB.
+fn box_sample(p: vec2i) -> vec4f {
+    let q = clamp(p, vec2i(0), frame_dims() - vec2i(1));
+    let weight = select(1., uniforms.extra.y, any(p != q));
+    let value = load_clamped(q);
+    if uniforms.extra.z > 0.5 { return premultiply(value) * weight; }
+    return value * weight;
+}
+
 @fragment
 fn fs_box_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(position.xy));
@@ -146,40 +156,14 @@ fn fs_box_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
     if whole == 0 && fraction == 0.0 && uniforms.extra.z > 0.5 && uniforms.extra.w > 0.5 {
         return load_clamped(pixel);
     }
-    let repeat_edge = uniforms.extra.y > 0.5;
-    let premultiply_input = uniforms.extra.z > 0.5;
-
-    var sum = vec4<f32>(0.0);
-    for (var offset = -whole; offset <= whole; offset = offset + 1) {
-        var sample_at = pixel;
-        if (axis < 0.5) {
-            sample_at.x = sample_at.x + offset;
-        } else {
-            sample_at.y = sample_at.y + offset;
-        }
-        var sample = load_window(sample_at, repeat_edge);
-        if (premultiply_input) {
-            sample = premultiply(sample);
-        }
-        sum = sum + sample;
+    let step = select(vec2i(0, 1), vec2i(1, 0), axis < 0.5);
+    var sum = vec4f(0.);
+    for (var offset = -whole; offset <= whole; offset++) {
+        sum += box_sample(pixel + step * offset);
     }
-    if (fraction > 0.0) {
-        var outer_a = pixel;
-        var outer_b = pixel;
-        if (axis < 0.5) {
-            outer_a.x = outer_a.x + whole + 1;
-            outer_b.x = outer_b.x - whole - 1;
-        } else {
-            outer_a.y = outer_a.y + whole + 1;
-            outer_b.y = outer_b.y - whole - 1;
-        }
-        var sample_a = load_window(outer_a, repeat_edge);
-        var sample_b = load_window(outer_b, repeat_edge);
-        if (premultiply_input) {
-            sample_a = premultiply(sample_a);
-            sample_b = premultiply(sample_b);
-        }
-        sum = sum + fraction * (sample_a + sample_b);
+    if fraction > 0. {
+        let delta = step * (whole + 1);
+        sum += fraction * (box_sample(pixel - delta) + box_sample(pixel + delta));
     }
     // A continuous axial exposure integrates two pairs of partial tents.
     // Only a single straight-to-straight axis pass supplies the outer pair.

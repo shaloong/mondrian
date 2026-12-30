@@ -1882,7 +1882,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
-            EffectGpuSpatialPass::BoxBlur { .. } => Ok(BoxBlurPlan::new(pass)?.planes()),
+            EffectGpuSpatialPass::GaussianBlur { .. } | EffectGpuSpatialPass::BoxBlur { .. } => Ok(BoxBlurPlan::new(pass)?.planes()),
             EffectGpuSpatialPass::DirectionalBlur{..}=>{
                 BoxBlurPlan::for_pass(pass)?;
                 Ok(0)
@@ -3131,7 +3131,7 @@ impl EffectSpatialGpu {
                 return self
                     .record_smart_blur(device, encoder, *grade, source, scratch, width, height);
             }
-            EffectGpuSpatialPass::BoxBlur { .. } => {}
+            EffectGpuSpatialPass::GaussianBlur { .. } | EffectGpuSpatialPass::BoxBlur { .. } => {}
             EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
             }

@@ -356,6 +356,7 @@ fn estimate_ns(
                 let cpu_pixels = if matches!(
                     pass,
                     EffectGpuSpatialPass::BoxBlur { .. }
+                        | EffectGpuSpatialPass::GaussianBlur { .. }
                         | EffectGpuSpatialPass::DetailPreservingUpscale { .. }
                         | EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
@@ -402,13 +403,20 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             1. + 0.14 * f64::from(*length)
         };
     }
-    if let EffectGpuSpatialPass::BoxBlur { radius, .. } = pass {
+    let window = match pass {
+        EffectGpuSpatialPass::BoxBlur { radius, .. } => {
+            Some(mondrian_effects::box_blur::BoxKernel::new(*radius))
+        }
+        EffectGpuSpatialPass::GaussianBlur { grade } => Some(grade.kernel()),
+        _ => None,
+    };
+    if let Some(kernel) = window {
         // Price one axis. A wide window shares its interior across 128
         // outputs rather than sampling the full width for every pixel.
-        return if crate::spatial_pass_gpu::BoxBlurPlan::wide_window(*radius) {
+        return if crate::spatial_pass_gpu::BoxBlurPlan::wide_window(kernel.whole_radius()) {
             2.5
         } else {
-            0.5 + 0.05 * f64::from(radius.ceil())
+            0.5 + 0.05 * f64::from(kernel.whole_radius() + u32::from(kernel.fraction() > 0.))
         };
     }
     if let EffectGpuSpatialPass::LensDistortion { grade } = pass {
@@ -654,7 +662,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         return 30.0 * route.pass_count() as f64;
     }
     match pass.name() {
-        "box_blur" => 4.5,
+        "box_blur" | "gaussian_blur" => 4.5,
         "offset" | "mirror" | "split" => 1.0,
         "channel_blur" => 3.0,
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
