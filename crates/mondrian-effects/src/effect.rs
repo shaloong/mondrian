@@ -5,6 +5,7 @@ mod anaglyph_stereo;
 mod authoring;
 mod calculations;
 mod camera_lens_blur;
+mod caustics;
 mod clean_plate;
 mod dead_pixel_fixer;
 pub(crate) mod denoise;
@@ -1856,6 +1857,10 @@ pub enum EffectRenderOp {
         /// Physical projection bound at the actual raster owner.
         projection: Option<crate::GlassProjection>,
     },
+    /// Refract the bottom and reflect the sky through a water height field.
+    Caustics {
+        grade: Arc<crate::CausticsGrade>,
+    },
     /// Assemble a grid of independently sampled pictures.
     VideoCollage {
         grade: crate::VideoCollageGrade,
@@ -2545,6 +2550,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .field("lighting", lighting)
                 .field("projection", projection)
                 .finish(),
+            Self::Caustics { grade } => {
+                formatter.debug_struct("Caustics").field("grade", grade).finish()
+            }
             Self::VideoCollage { grade } => {
                 formatter.debug_struct("VideoCollage").field("grade", grade).finish()
             }
@@ -3315,6 +3323,7 @@ impl EffectRenderOp {
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
+            EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4966,6 +4975,57 @@ fn define_video_collage_properties(properties: &mut PropertyBag, effect_type: &E
     }
 }
 
+/// Bind same-frame picture ports in declaration order. Sharing is local to the
+/// consumer and compares both the role and reference (including retime). Missing
+/// ports retain their positions so the kernel can apply each role's default.
+fn visual_source_ports<const N: usize>(
+    graph: &mut EffectGraphBuilderState,
+    effect: &EffectNode,
+    op: &crate::MultiSourceEffect,
+    ids: [&ParameterId; N],
+) -> Result<[Option<crate::EffectGraphNodeId>; N], EffectGraphBuildError> {
+    let roles = op.roles();
+    if roles.len() != N {
+        return Err(EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: format!("expected {} picture ports, got {N}", roles.len()),
+        });
+    }
+    let references = ids.map(|id| effect.evaluate_visual_source_parameter(id));
+    let mut ports = [None; N];
+    let format = crate::EffectValueFormat::new(
+        crate::EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        mondrian_core::ColorFrameAlpha::StraightCoverage,
+    );
+    for (index, (id, role)) in ids.into_iter().zip(roles).enumerate() {
+        let reference =
+            references[index].ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!("visual source parameter `{id}` is absent or invalid"),
+            })?;
+        if reference == mondrian_core::VisualSourceReference::Unbound {
+            continue;
+        }
+        ports[index] = match references[..index]
+            .iter()
+            .zip(op.roles())
+            .position(|(other, prior_role)| prior_role == role && *other == Some(reference))
+        {
+            Some(previous) => ports[previous],
+            None => Some(graph.append_visual_source_input(
+                effect,
+                id,
+                format,
+                EffectColorDomainContract::SCENE_LINEAR,
+            )?),
+        };
+    }
+    Ok(ports)
+}
+
 fn video_collage_graph_builder() -> EffectGraphBuilder {
     let kind = EffectType::VideoCollage;
     let [spacing, roundness, border_width, border_color] =
@@ -6515,6 +6575,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             | "fork_strength"
             | "fork_variation",
         ) => ParameterUnit::Percent,
+        (EffectType::Caustics, key) => caustics::parameter_unit(key),
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -7438,6 +7499,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::SurfaceMap
         | EffectType::LightingEffects
         | EffectType::Glass
+        | EffectType::Caustics
         | EffectType::VideoCollage => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,

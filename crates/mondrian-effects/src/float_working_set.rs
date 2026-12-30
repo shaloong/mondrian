@@ -228,6 +228,9 @@ pub(crate) fn reservations(
             _ => 0,
         };
         let tile_scratch = match &node.kind {
+            EffectGraphNodeKind::MultiSource { effect, sources, .. } => {
+                effect.scratch_bytes::<EffectFloatExecutionError>(raster.extent, sources)?
+            }
             EffectGraphNodeKind::UnaryEffect {
                 op: crate::EffectRenderOp::DetailPreservingUpscale { grade },
                 ..

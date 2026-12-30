@@ -691,6 +691,12 @@ pub enum EffectGpuSpatialPass {
     /// Global levels with optional neutral midtones. Nonzero smoothing
     /// requires a frozen window and cannot enter the image-only recorder.
     AutoCorrect { grade: crate::AutoCorrectGrade },
+    /// Full-grid water illumination with optional bottom, surface and sky.
+    Caustics {
+        grade: Arc<crate::CausticsGrade>,
+        slots: Arc<[Option<u32>]>,
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
 }
 
 impl EffectGpuSpatialPass {
@@ -746,7 +752,7 @@ impl EffectGpuSpatialPass {
     /// `Some` identifies the kernel even when no external images are bound.
     pub fn multi_source_slots(&self) -> Option<&[Option<u32>]> {
         match self {
-            Self::VideoCollage { slots, .. } => Some(slots),
+            Self::VideoCollage { slots, .. } | Self::Caustics { slots, .. } => Some(slots),
             _ => None,
         }
     }
@@ -888,6 +894,7 @@ impl EffectGpuSpatialPass {
             Self::SurfaceMap { .. } => "surface_map",
             Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
+            Self::Caustics { .. } => "caustics",
         }
     }
 
@@ -1057,7 +1064,8 @@ impl EffectGpuSpatialPass {
             | Self::FilmDamage { .. }
             | Self::SurfaceMap { .. }
             | Self::LightingEffects { .. }
-            | Self::VideoCollage { .. } => u32::MAX,
+            | Self::VideoCollage { .. }
+            | Self::Caustics { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
@@ -1214,7 +1222,8 @@ impl EffectGpuSpatialPass {
             | Self::FilmDamage { .. }
             | Self::SurfaceMap { .. }
             | Self::LightingEffects { .. }
-            | Self::VideoCollage { .. } => u32::MAX,
+            | Self::VideoCollage { .. }
+            | Self::Caustics { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the
             // complete frame raster vertically as well.
@@ -1485,6 +1494,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
+                        | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
                     ..
@@ -1514,6 +1524,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::SurfaceMap { sampling: value, .. }
                     | EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
+                    | EffectGpuSpatialPass::Caustics { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },
                 ..

@@ -1547,6 +1547,9 @@ pub enum EffectTemporalExecutionError {
     /// Video Collage needs the complete source grid and one address per cell.
     #[error(transparent)]
     VideoCollage(#[from] crate::VideoCollageError),
+    /// Invalid water projection, source geometry or accumulation workspace.
+    #[error(transparent)]
+    Caustics(#[from] crate::CausticsError),
     /// One definition stage does not admit CPU Float32.
     #[error("effect stage {stage_index} does not admit CPU Float32 temporal execution")]
     ExecutionModeNotAdmitted {
@@ -4363,7 +4366,7 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
             self.request.sampling(),
             &primary,
         );
-        self.working.reserve_frame()?;
+        self.working.reserve_multi_source(effect, frame.extent(), sources)?;
         let output = effect.apply_controlled(frame, &rasters, &mut || {
             processor_input_checkpoint(self.request, control)
         })?;
@@ -4783,6 +4786,19 @@ struct ScalarWorkingSet {
 impl ScalarWorkingSet {
     const fn new(budget: usize, frame_bytes: usize) -> Self {
         Self { budget, frame_bytes, resident_bytes: 0, peak: 0 }
+    }
+
+    /// Schedule and execute against the same peak while primary, source
+    /// leases, output and temporary geometry or map planes are all live.
+    fn reserve_multi_source(
+        &mut self,
+        effect: &crate::MultiSourceEffect,
+        extent: crate::EffectFrameExtent,
+        sources: &[Option<EffectGraphNodeId>],
+    ) -> Result<(), EffectTemporalExecutionError> {
+        let scratch = effect.scratch_bytes::<EffectTemporalExecutionError>(extent, sources)?;
+        self.reserve_frame()?;
+        self.ensure_transient(scratch)
     }
 
     fn reserve_frame(&mut self) -> Result<(), EffectTemporalExecutionError> {
@@ -5288,6 +5304,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::SurfaceMap { .. } => "surface_map",
         crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
+        crate::EffectRenderOp::Caustics { .. } => "caustics",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         crate::EffectRenderOp::LensFlare { .. } => "lens_flare",
         crate::EffectRenderOp::Bulge { .. } => "bulge",
@@ -5373,6 +5390,38 @@ mod tests {
         EffectTemporalInputExtent,
     };
     use mondrian_core::BlendMode;
+
+    #[test]
+    fn multi_source_caustics_temporal_peak_includes_bound_raster_and_transient_storage() {
+        let effect = crate::MultiSourceEffect::Caustics(Arc::new(
+            crate::CausticsGrade::new(crate::caustics::CausticsParameters::default()).unwrap(),
+        ));
+        assert_multi_source_peak(&effect, false, 0);
+        assert_multi_source_peak(&effect, true, 32 * 16 * 8);
+    }
+
+    fn assert_multi_source_peak(effect: &crate::MultiSourceEffect, bound: bool, scratch: usize) {
+        let extent = EffectFrameExtent::new(32, 16);
+        let frame = 32 * 16 * 16;
+        let map = if bound { 17 * 7 * 16 } else { 0 };
+        let sources = [None, bound.then_some(EffectGraphNodeId(1)), None];
+        let peak = 2 * frame + map + scratch;
+        for budget in [peak - 1, peak] {
+            let mut working = ScalarWorkingSet::new(budget, frame);
+            working.reserve_frame().unwrap();
+            working.reserve_bytes(map).unwrap();
+            let admission = working.reserve_multi_source(effect, extent, &sources);
+            if budget == peak {
+                admission.unwrap();
+                assert_eq!(working.peak, peak);
+                assert_eq!(working.resident_bytes, 2 * frame + map);
+            } else {
+                assert!(
+                    matches!(admission,Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded{required_bytes,..}) if required_bytes==peak)
+                );
+            }
+        }
+    }
 
     #[test]
     fn temporal_straight_copy_preserves_roi_bits_and_first_conversion_error() {

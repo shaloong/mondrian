@@ -1343,6 +1343,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::SurfaceMap { .. } => "surface_map",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
+        EffectRenderOp::Caustics { .. } => "caustics",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",
         EffectRenderOp::Bulge { .. } => "bulge",

@@ -74,7 +74,7 @@ mod rgba_mips;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 193;
+const EXPECTED_BUILTIN_COUNT: usize = 194;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -101,6 +101,8 @@ pub use preview_window::EffectPreviewWindow;
 pub mod grow_bounds;
 mod multi_source;
 pub use multi_source::MultiSourceEffect;
+pub mod caustics;
+pub use caustics::{caustics_frame_f32, CausticsError, CausticsGrade, CausticsSource};
 pub mod video_collage;
 pub use glass::{
     GlassChannel, GlassEffectLight, GlassError, GlassGpuControls, GlassGrade, GlassHeightPlan,

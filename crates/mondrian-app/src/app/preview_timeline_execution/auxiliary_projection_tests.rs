@@ -178,6 +178,112 @@ fn a_sequence_matte_materializes_its_own_picture_and_changes_the_preview_cache_i
     );
 }
 
+// The three ports cross independent sequence projections. Give each a different
+// extent and clock, then verify the resolved samples as well as the final picture.
+fn render_three_sequence_ports(
+    kind: EffectType,
+    ports: [&str; 3],
+    colors: [mondrian_core::Color; 3],
+    controls: impl IntoIterator<Item = (&'static str, PropertyValue)>,
+) -> Vec<[f32; 4]> {
+    use mondrian_core::{SourceSampleTarget, TimelineTime};
+    let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+    let mut children = Vec::new();
+    let mut targets = Vec::new();
+    for (index, (key, width, height, color)) in [
+        (ports[0], 9, 5, colors[0]),
+        (ports[1], 13, 7, colors[1]),
+        (ports[2], 5, 9, colors[2]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut child = Sequence::new(key);
+        child.settings.resolution = Resolution { width, height };
+        child.settings.frame_rate = mondrian_core::Rational::new(8, 1);
+        child.video_tracks[0]
+            .add_clip(
+                mondrian_timeline::Clip::new_solid_color(
+                    AssetId::new(),
+                    color,
+                    TimelineTime::ZERO,
+                    TimelineTime::ONE,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let time_offset = TimelineTime::new(index as i64, 8).unwrap();
+        targets.push(SourceSampleTarget::covering(time_offset));
+        let value = PropertyValue::VisualSource(VisualSourceReference::Sequence {
+            sequence_id: child.id,
+            retime: mondrian_core::VisualSourceRetime { time_offset, ..Default::default() },
+        });
+        effect
+            .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+            .unwrap();
+        children.push(child);
+    }
+    for (key, value) in controls {
+        effect
+            .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    let root = super::auxiliary_sequence_with_effect(effect);
+    let resolved = output(resolve(
+        &root,
+        &children,
+        &RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview()),
+        &RefCell::new(TimelineCompositeScratch::default()),
+        &mut |_| panic!("sequence-only fixture unexpectedly resolved an asset"),
+        &mut |_| panic!("sequence-only fixture unexpectedly requested media"),
+        None,
+    ));
+    let mut bindings = Vec::new();
+    collect_auxiliary_bindings(&resolved.plan.elements[0], &mut bindings);
+    let [binding] = bindings.as_slice() else {
+        panic!("one multi-source consumer required")
+    };
+    let actual = binding
+        .sources
+        .iter()
+        .map(|source| {
+            let crate::app::preview_auxiliary::PreviewAuxiliaryEvidence::Visual(evidence) =
+                &source.evidence
+            else {
+                panic!("missing independent sample evidence")
+            };
+            evidence.time.source_sample.unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, targets);
+    pixels(&resolved)
+}
+
+#[test]
+fn caustics_preview_samples_three_timed_roles_without_swapping_the_sky_and_surface() {
+    use mondrian_core::Color;
+    let pixels = render_three_sequence_ports(
+        EffectType::Caustics,
+        ["bottom", "water_surface", "sky"],
+        [Color::BLACK, Color::from_hex(0xff0000), Color::WHITE],
+        [
+            ("surface_opacity", PropertyValue::Float(0.)),
+            ("ambient", PropertyValue::Float(1.)),
+            ("diffuse", PropertyValue::Float(0.)),
+            ("specular", PropertyValue::Float(0.)),
+            ("sky_intensity", PropertyValue::Float(0.5)),
+            ("caustics_strength", PropertyValue::Float(0.75)),
+        ],
+    );
+    assert_eq!(pixels.len(), 3);
+    for [r, g, b, a] in pixels {
+        for c in [r, g, b] {
+            assert!((c - 0.5).abs() < 1e-4, "{r} {g} {b} {a}");
+        }
+        assert!((a - 1.).abs() <= 1e-6);
+    }
+}
+
 #[test]
 fn video_collage_preview_keeps_each_tile_on_its_exact_sequence_sample() {
     use mondrian_core::{Color, SourceSampleTarget, TimelineTime};

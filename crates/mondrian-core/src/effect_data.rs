@@ -370,6 +370,8 @@ pub enum EffectType {
     SurfaceMap,
     /// Blur by the distance from a focal band on an explicit depth map.
     DepthBlur,
+    /// Refract the bottom and reflect the sky through a water height field.
+    Caustics,
 }
 
 mod catalog;

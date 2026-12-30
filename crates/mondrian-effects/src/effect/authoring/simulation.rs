@@ -2,6 +2,11 @@
 
 use super::*;
 
+pub(super) static CAUSTICS: Builtin = Builtin {
+    define: caustics::define_properties,
+    factory: Factory::Frame(caustics::graph_builder),
+};
+
 pub(super) static RADIO_WAVES: Builtin = Builtin {
     define: |properties, _| radio_waves::define_properties(properties),
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| radio_waves::prepare(effect))),

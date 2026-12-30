@@ -251,6 +251,7 @@ builtin_catalog! {
     LumetriColor => ("lumetri_color", "综合调色", ["颜色", "调色"]),
     SurfaceMap => ("surface_map", "曲面贴图", ["变形"]),
     DepthBlur => ("depth_blur", "深度模糊", ["模糊与锐化"]),
+    Caustics => ("caustics", "焦散", ["粒子与模拟"]),
 }
 
 impl EffectType {

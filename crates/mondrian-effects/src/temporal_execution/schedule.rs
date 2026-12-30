@@ -97,7 +97,7 @@ pub(super) fn temporal_scalar_required_bytes(
                         }
                         working.release_bytes(bytes)?;
                     }
-                    EffectGraphNodeKind::MultiSource { input, sources, .. } => {
+                    EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                         let input = temporal_program.address_for_input(context, *input)?;
                         plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
                         let mut auxiliary_inputs = HashSet::new();
@@ -113,7 +113,7 @@ pub(super) fn temporal_scalar_required_bytes(
                                 )?;
                             }
                         }
-                        working.reserve_frame()?;
+                        working.reserve_multi_source(effect, demand.frame_extent(), sources)?;
                         for source in auxiliary_inputs {
                             working.release_bytes(auxiliary_bytes[&source])?;
                         }

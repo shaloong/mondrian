@@ -329,6 +329,9 @@ pub enum EffectGraphError {
     /// The spatial kernel does not have one valid source choice per cell.
     #[error("graph node {node:?} has invalid Video Collage sources")]
     InvalidVideoCollageSources { node: EffectGraphNodeId },
+    /// A multi-image operation is missing its ordered external port list.
+    #[error("graph node {node:?} has invalid multi-source inputs")]
+    InvalidMultiSourceInputs { node: EffectGraphNodeId },
 }
 
 /// How two AlphaMask planes are combined.
@@ -822,6 +825,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::Lut3D { lut, .. } | EffectRenderOp::ColorProfileConverter { lut, .. } => {
             lut.retained_bytes_estimate()
         }
+        EffectRenderOp::Caustics { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
@@ -4153,6 +4157,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::Reshape { .. }
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
@@ -5208,6 +5213,13 @@ fn auxiliary_slot_declarations(
     };
     for node in &graph.nodes {
         match &node.kind {
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Caustics { .. }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Caustics { .. }, .. }
+            | EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::Caustics { .. }, ..
+            } => {
+                return Err(EffectGraphError::InvalidMultiSourceInputs { node: node.id });
+            }
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::DepthBlur { .. }, .. }
             | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::DepthBlur { .. }, .. } => {
                 return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
@@ -5278,20 +5290,26 @@ fn auxiliary_slot_declarations(
                 {
                     return Err(invalid);
                 }
-                for source in sources.iter().flatten() {
-                    let Some(EffectGraphNodeKind::ExternalInput { slot, format, .. }) =
+                for (index, source) in sources.iter().enumerate() {
+                    let Some(source) = source else { continue };
+                    let Some(EffectGraphNodeKind::ExternalInput { slot, format, alpha, .. }) =
                         graph.node(*source).map(|node| &node.kind)
                     else {
                         return Err(invalid);
                     };
                     if format.precision() != crate::EffectWorkingPrecision::Float32
                         || format.domain() != EffectColorDomain::SceneLinearRgb
+                        || !format.alpha().is_straight_compatible()
+                        || !alpha
+                            .is_subset_of(mondrian_core::ColorFrameAlphaFormats::STRAIGHT_FLOAT)
                     {
                         return Err(invalid);
                     }
+                    // The host supplies the complete transformed source. Any
+                    // authored repetition is applied by the kernel itself.
                     declare(
                         *slot,
-                        AuxiliaryRole::Layer,
+                        effect.role(index),
                         AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
                     )?;
                 }

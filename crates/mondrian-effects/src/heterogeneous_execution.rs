@@ -6451,6 +6451,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::TemporalGrain { .. }
             | crate::EffectRenderOp::Deflicker { .. }
             | crate::EffectRenderOp::VideoCollage { .. }
+            | crate::EffectRenderOp::Caustics { .. }
             | crate::EffectRenderOp::Custom { processor: None, .. } => {
                 Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })
             }

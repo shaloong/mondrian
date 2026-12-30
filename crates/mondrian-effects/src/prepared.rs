@@ -2336,6 +2336,26 @@ fn specialize_builtin_definition(
                 ..contract
             }
         }
+        crate::EffectType::Caustics => {
+            // A fixed bank of independent visual sources is sampled in
+            // parallel. Merge offsets, never accumulate one port onto another.
+            let temporal_input = effect
+                .properties
+                .iter()
+                .filter_map(|(_, property)| match property.static_value() {
+                    PropertyValue::VisualSource(reference) => reference.retime(),
+                    _ => None,
+                })
+                .fold(
+                    EffectTemporalInputExtent::CURRENT_FRAME,
+                    |extent, retime| {
+                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                            retime.time_offset,
+                        ))
+                    },
+                );
+            EffectExecutionContract { temporal_input, ..contract }
+        }
         crate::EffectType::VideoCollage => {
             let Ok(sources) = crate::video_collage::video_collage_sources(effect) else {
                 return definition;

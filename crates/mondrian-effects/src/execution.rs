@@ -354,6 +354,8 @@ pub enum EffectFloatExecutionError {
     DeadPixelFixer(crate::dead_pixel_fixer::DeadPixelFixerError),
     /// A Video Collage source or cell geometry violates the compiled plan.
     VideoCollage(crate::VideoCollageError),
+    /// Invalid water projection, source geometry or accumulation workspace.
+    Caustics(crate::CausticsError),
     /// The graph contains a node shape or render op that cannot execute in float.
     UnsupportedNode {
         /// Unsupported node id.
@@ -384,6 +386,12 @@ impl From<crate::EffectFloatFrameError> for EffectFloatExecutionError {
 impl From<crate::EffectImageSupportError> for EffectFloatExecutionError {
     fn from(error: crate::EffectImageSupportError) -> Self {
         Self::ImageSupport(error)
+    }
+}
+
+impl From<crate::CausticsError> for EffectFloatExecutionError {
+    fn from(error: crate::CausticsError) -> Self {
+        Self::Caustics(error)
     }
 }
 
@@ -3047,7 +3055,16 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         .checked_mul(frame.height() as usize)
                         .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()))
                         .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
-                    buffers.admit(output_bytes, scope, peak_working_bytes, control)?;
+                    // take() detached the primary from the buffer table. Its
+                    // backing is still live while the new output is produced.
+                    let scratch = effect
+                        .scratch_bytes::<EffectFloatExecutionError>(frame.extent(), sources)?;
+                    let extra = frame
+                        .retained_bytes()
+                        .checked_add(output_bytes)
+                        .and_then(|bytes| bytes.checked_add(scratch))
+                        .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
+                    buffers.admit(extra, scope, peak_working_bytes, control)?;
                     let pixels = effect.apply_controlled(frame.view(), &rasters, &mut || {
                         scalar_checkpoint(control)
                     })?;
@@ -4501,7 +4518,8 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::TemporalGrain { .. }
         | EffectRenderOp::Deflicker { .. }
         | EffectRenderOp::DisplacementMap { .. }
-        | EffectRenderOp::VideoCollage { .. } => false,
+        | EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::Caustics { .. } => false,
         _ => true,
     }
 }
@@ -4664,6 +4682,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::SurfaceMap { .. } => "surface_map",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
+        EffectRenderOp::Caustics { .. } => "caustics",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",
         EffectRenderOp::Bulge { .. } => "bulge",
