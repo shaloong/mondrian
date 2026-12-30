@@ -448,6 +448,11 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             output.height(),
                         ))?
                     }
+                    EffectGpuSpatialPass::ThreeWayColor { grade } => {
+                        let plan = crate::spatial_pass_gpu::ThreeWayColorPlan::new(grade);
+                        minimum_draw_passes = plan.draws();
+                        Some(plan.scratch_bytes(output))
+                    }
                     EffectGpuSpatialPass::ChromaticAberration { amount } => {
                         let plan = crate::spatial_pass_gpu::PrismPlan::Legacy(*amount);
                         storage_payload(plan.packet_bytes(output.width(), output.height()))?

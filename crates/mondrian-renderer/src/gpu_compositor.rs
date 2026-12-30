@@ -6307,6 +6307,7 @@ mod tests {
     mod spherize;
     mod split;
     mod surface_map;
+    mod three_way_color;
     mod twirl;
     mod wave_warp;
 

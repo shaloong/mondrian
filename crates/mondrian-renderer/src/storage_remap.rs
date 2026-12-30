@@ -302,6 +302,8 @@ impl StorageRemap {
             shader: concat!(
                 include_str!("raster_pattern.wgsl"),
                 "\n",
+                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                "\n",
                 include_str!("spatial_pass_gpu/prism.wgsl")
             ),
             payload: Payload::Variable { minimum: 16 },

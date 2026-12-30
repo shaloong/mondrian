@@ -423,8 +423,30 @@ fn estimate_ns(
     (gpu, cpu)
 }
 
+fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
+    let radius = grade.soften_radius();
+    let blur = if radius > 0 { 2 * (2 * radius + 1) } else { 0 };
+    let edge = if grade.parameters().edge_thinning != 0. {
+        9
+    } else {
+        0
+    };
+    f64::from(blur + edge)
+}
+
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::ThreeWayColor { grade } = pass {
+        // The output draw evaluates the four wheels. Account for selection
+        // and each mask tap once across the complete pass schedule.
+        let selection = if grade.parameters().stage_b_is_neutral() {
+            0.
+        } else {
+            1.5
+        };
+        let draws = crate::spatial_pass_gpu::ThreeWayColorPlan::new(grade).draws();
+        return (4.5 + selection + 0.1 * three_way_color_taps(grade)) / f64::from(draws);
+    }
     if matches!(pass, EffectGpuSpatialPass::ChromaticAberration { .. }) {
         return 1.1;
     }
@@ -756,6 +778,14 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::ThreeWayColor { grade } = pass {
+        let selection = if grade.parameters().stage_b_is_neutral() {
+            0.
+        } else {
+            12.
+        };
+        return 48. + selection + three_way_color_taps(grade);
+    }
     if matches!(pass, EffectGpuSpatialPass::ChromaticAberration { .. }) {
         return 9.;
     }

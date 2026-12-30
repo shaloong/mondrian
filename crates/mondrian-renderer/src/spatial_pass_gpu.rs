@@ -31,6 +31,8 @@ pub(crate) use eyedropper_fill::EyedropperPlan;
 mod key_matte;
 mod prism;
 pub(crate) use prism::PrismPlan;
+mod three_way_color;
+pub(crate) use three_way_color::ThreeWayColorPlan;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
 
@@ -88,6 +90,7 @@ pub(crate) struct EffectSpatialGpu {
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
     surfaces: crate::mapped_surface_gpu::SurfacePipelines,
     equalize: crate::equalize_gpu::EqualizeGpu,
+    three_way_color: three_way_color::ThreeWayColorGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
     pub(crate) drop_shadow: crate::drop_shadow_gpu::DropShadowGpu,
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
@@ -142,6 +145,7 @@ impl EffectSpatialGpu {
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
             equalize: Default::default(),
+            three_way_color: Default::default(),
             mosaic: Default::default(),
             drop_shadow: Default::default(),
             paint: std::sync::OnceLock::new(),
@@ -1804,7 +1808,7 @@ impl EffectSpatialGpu {
         pass: &EffectGpuSpatialPass,
     ) -> Result<u32, EffectSpatialGpuError> {
         match pass {
-            EffectGpuSpatialPass::ChromaticAberration { .. } => Ok(0),
+            EffectGpuSpatialPass::ThreeWayColor { .. } | EffectGpuSpatialPass::ChromaticAberration { .. } => Ok(0),
             EffectGpuSpatialPass::PrismBlur { grade } => Ok(PrismPlan::Prism(*grade).scratch_planes()),
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
@@ -2072,6 +2076,16 @@ impl EffectSpatialGpu {
         }
         // Single-pass kernels write one texture and need no scratch pool.
         match pass {
+            EffectGpuSpatialPass::ThreeWayColor { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if source.width() != width || source.height() != height {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "three_way_color_extent",
+                    ));
+                }
+                self.three_way_color.record(device, encoder, grade, source, destination)?;
+                return Ok(destination.clone());
+            }
             EffectGpuSpatialPass::Equalize { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 self.equalize.record(device, encoder, *grade, source, destination)?;
