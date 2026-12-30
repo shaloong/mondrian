@@ -350,6 +350,27 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         exact_draw_pixels = Some(plan.draw_pixels());
                         Some(plan.scratch_bytes())
                     }
+                    EffectGpuSpatialPass::KeyMatte { producer, feather, .. } => {
+                        minimum_draw_passes = producer.gpu_pass_count();
+                        let mut bytes = producer.gpu_controls_size();
+                        if feather.is_some() {
+                            let blur_draws =
+                                2 * mondrian_effects::box_blur::MatteFeatherKernel::ITERATIONS;
+                            minimum_draw_passes += blur_draws + 1;
+                            let raster = u64::from(output.width())
+                                .saturating_mul(u64::from(output.height()))
+                                .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
+                            bytes = bytes
+                                .saturating_add(raster)
+                                .saturating_add(
+                                    u64::from(blur_draws) * EffectSpatialGpu::SPATIAL_UNIFORM_BYTES,
+                                )
+                                .saturating_add(
+                                    crate::gpu_compositor::MASK_COMPOSITE_CONTROL_BYTES,
+                                );
+                        }
+                        Some(bytes)
+                    }
                     EffectGpuSpatialPass::Sharpen { grade } => {
                         Some(std::mem::size_of_val(&grade.gpu_controls()) as u64)
                     }

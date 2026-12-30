@@ -25,6 +25,7 @@ mod compute;
 pub(crate) use box_filter::BoxBlurPlan;
 mod eyedropper_fill;
 pub(crate) use eyedropper_fill::EyedropperPlan;
+mod key_matte;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
 
@@ -68,6 +69,7 @@ pub(crate) enum EffectSpatialGpuError {
 pub(crate) struct EffectSpatialGpu {
     wide_box: std::sync::OnceLock<box_filter::WideBox>,
     sharpen: std::sync::OnceLock<compute::Sharpen>,
+    chroma_key: std::sync::OnceLock<compute::ImageCompute<[[f32; 4]; 3]>>,
     eyedropper_fill: std::sync::OnceLock<eyedropper_fill::EyedropperGpu>,
     bilateral: std::sync::OnceLock<crate::bilateral_gpu::BilateralGpu>,
     mask_deformation: std::sync::OnceLock<crate::mask_deformation_gpu::MaskDeformationGpu>,
@@ -117,6 +119,7 @@ impl EffectSpatialGpu {
             pipelines: Pipelines::new(device),
             wide_box: std::sync::OnceLock::new(),
             sharpen: std::sync::OnceLock::new(),
+            chroma_key: std::sync::OnceLock::new(),
             eyedropper_fill: std::sync::OnceLock::new(),
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
@@ -1759,6 +1762,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
+                | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
         )
     }
 
@@ -1770,6 +1774,7 @@ impl EffectSpatialGpu {
         match pass {
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
+            EffectGpuSpatialPass::KeyMatte { .. } => Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
@@ -3001,7 +3006,8 @@ impl EffectSpatialGpu {
                     .record_smart_blur(device, encoder, *grade, source, scratch, width, height);
             }
             EffectGpuSpatialPass::GaussianBlur { .. } | EffectGpuSpatialPass::BoxBlur { .. } => {}
-            EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
+            EffectGpuSpatialPass::KeyMatte { .. }
+            | EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
             }
         }
@@ -5431,6 +5437,7 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 #[cfg(test)]
 mod tests {
     mod box_blur_tests;
+    mod chroma_key;
     mod directional_blur;
     mod equalize;
     mod eyedropper_fill;

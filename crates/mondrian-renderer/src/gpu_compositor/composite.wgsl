@@ -499,14 +499,19 @@ fn qualifier_filtered_matte(position: vec2<i32>, raw_source: bool) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (uniforms.source_kind == 6u) {
+        // Both inputs have the exact output extent. UV interpolation can
+        // bleed adjacent mask samples into a hard edge on wide rasters.
+        let coordinate = vec2<i32>(floor(in.position.xy));
+        return apply_alpha_mask(
+            textureLoad(accum_tex, coordinate, 0),
+            textureLoad(layer_tex, coordinate, 0),
+        );
+    }
     let base_px = textureSample(accum_tex, linear_sampler, in.uv);
     if (uniforms.source_kind == 5u) {
         let right_px = textureSample(layer_tex, linear_sampler, in.uv);
         return cross_dissolve_straight_alpha(base_px, right_px, uniforms.opacity);
-    }
-    if (uniforms.source_kind == 6u) {
-        let mask_px = textureSample(layer_tex, linear_sampler, in.uv);
-        return apply_alpha_mask(base_px, mask_px);
     }
     if (uniforms.source_kind == 10u) {
         let coordinate = vec2<i32>(floor(in.position.xy));

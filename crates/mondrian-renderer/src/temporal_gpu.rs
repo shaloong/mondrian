@@ -901,6 +901,39 @@ fn record_temporal_schedule(
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?
                 }
+                TemporalGpuStepOperation::KeyMatte { input, producer } => compositor
+                    .record_key_selection_pass(
+                        device,
+                        encoder,
+                        ids,
+                        table,
+                        Some(resource_pool.as_ref()),
+                        crate::gpu_compositor::KeySelectionInput::new(
+                            &input_handle(*input)?,
+                            *producer,
+                            working_color_space,
+                        )
+                        .map_err(TemporalGpuExecutionError::Composite)?,
+                    )
+                    .map_err(TemporalGpuExecutionError::Composite)?,
+                TemporalGpuStepOperation::Mask { input, mask, invert, mask_op } => {
+                    compositor
+                        .record_alpha_mask_pass(
+                            device,
+                            queue,
+                            encoder,
+                            ids,
+                            table,
+                            Some(resource_pool.as_ref()),
+                            &input_handle(*input)?,
+                            &input_handle(*mask)?,
+                            *invert,
+                            *mask_op,
+                            working_color_space,
+                        )
+                        .map_err(TemporalGpuExecutionError::Composite)?
+                        .output
+                }
                 TemporalGpuStepOperation::Qualifier { input, qualifier } => {
                     let record = compositor
                         .record_qualifier_pass(

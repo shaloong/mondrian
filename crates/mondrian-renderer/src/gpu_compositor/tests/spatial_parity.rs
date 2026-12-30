@@ -24,6 +24,22 @@ pub(super) fn compare_graph(
     visible: bool,
     check_dci: impl FnOnce(&crate::spatial_driver::GpuSpatialChainPlan),
 ) {
+    let mut builder = EffectGraphBuilderState::new();
+    for op in ops {
+        builder.append_unary(op.clone());
+    }
+    let graph = compile_reference_render_graph(builder.finish()).unwrap();
+    compare_compiled(context, extent, &graph, draws, visible, check_dci);
+}
+
+pub(super) fn compare_compiled(
+    context: &crate::GpuContext,
+    extent: EffectFrameExtent,
+    graph: &mondrian_effects::CompiledEffectGraph,
+    draws: u32,
+    visible: bool,
+    check_dci: impl FnOnce(&crate::spatial_driver::GpuSpatialChainPlan),
+) {
     let (width, height) = (extent.width(), extent.height());
     let space = WorkingColorSpace::LinearRec709;
     let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
@@ -48,12 +64,7 @@ pub(super) fn compare_graph(
         alpha: ColorFrameAlpha::StraightCoverage,
         data: pixels.clone(),
     });
-    let mut builder = EffectGraphBuilderState::new();
-    for op in ops {
-        builder.append_unary(op.clone());
-    }
-    let graph = compile_reference_render_graph(builder.finish()).unwrap();
-    let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let pipeline = lower_effect_graph_to_gpu_pipeline(graph).unwrap();
     let plan = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, height).unwrap();
     assert_eq!(plan.spatial_passes, draws);
     assert_eq!(plan.scratch_texture_request(), 0);
@@ -62,7 +73,7 @@ pub(super) fn compare_graph(
     check_dci(&dci);
     let expected = apply_compiled_effect_graph_rgba_f32(
         EffectFloatFrameView::new(extent, format, sampling, &pixels),
-        &graph,
+        graph,
         0,
     )
     .unwrap();
@@ -94,6 +105,6 @@ pub(super) fn compare_graph(
     assert_eq!(diagnostics.spatial_effect_passes, u64::from(draws));
     assert_eq!(diagnostics.cpu_fallback_composites, 0);
     let error = max_spatial_float_error(&composed, &actual);
-    eprintln!("{ops:?} {width}x{height}: {error:e}");
+    eprintln!("{:?} {width}x{height}: {error:e}", pipeline.stages());
     assert_spatial_chain_matches(&composed, &actual);
 }

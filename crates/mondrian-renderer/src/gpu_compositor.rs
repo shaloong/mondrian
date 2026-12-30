@@ -373,6 +373,23 @@ pub struct GpuPointEffectRecord {
     pub processed_pixels: u64,
 }
 
+/// A key selection is valid only on a straight scene-linear working raster.
+pub(crate) struct KeySelectionInput<'a> {
+    source: &'a GpuColorFrameHandle,
+    producer: mondrian_effects::GpuMatteSelection,
+}
+
+impl<'a> KeySelectionInput<'a> {
+    pub(crate) fn new(
+        source: &'a GpuColorFrameHandle,
+        producer: mondrian_effects::GpuMatteSelection,
+        working_color_space: mondrian_core::WorkingColorSpace,
+    ) -> Result<Self, GpuCompositeError> {
+        validate_qualifier_input(source, working_color_space)?;
+        Ok(Self { source, producer })
+    }
+}
+
 /// AlphaMask recording and the private targets retained until submission.
 pub(crate) struct GpuAlphaMaskRecord {
     /// AlphaMask-domain output retained in the shared resource table.
@@ -637,6 +654,25 @@ struct GpuCompositeUniforms {
     inv_transform1: [f32; 4],
     geometry: [f32; 4],
     effects: [GpuEffectUniform; MAX_FUSED_GPU_EFFECT_OPS],
+}
+
+pub(crate) const MASK_COMPOSITE_CONTROL_BYTES: u64 = size_of::<GpuCompositeUniforms>() as u64;
+
+fn mask_uniforms(width: u32, height: u32, mask_op: MaskOp, invert: bool) -> GpuCompositeUniforms {
+    GpuCompositeUniforms {
+        opacity: 1.0,
+        source_kind: 6,
+        effect_count: 0,
+        blend_mode: gpu_blend_mode_id(BlendMode::Normal),
+        frame_seed_lo: 0,
+        frame_seed_hi: 0,
+        pass_controls: [gpu_mask_op_id(mask_op), u32::from(invert)],
+        solid_color: [0.0; 4],
+        inv_transform0: [1.0, 0.0, 0.0, 0.0],
+        inv_transform1: [1.0, 0.0, 0.0, 0.0],
+        geometry: [width as f32, height as f32, width as f32, height as f32],
+        effects: [GpuEffectUniform::zeroed(); MAX_FUSED_GPU_EFFECT_OPS],
+    }
 }
 
 #[repr(C)]
@@ -1753,6 +1789,64 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
+                    } else if let EffectGpuSpatialPass::KeyMatte { producer, feather, invert } =
+                        pass
+                    {
+                        // The unfiltered case can apply the coverage at the point
+                        // of selection. A feather needs only one extra plane:
+                        // the final output doubles as the horizontal target.
+                        let matte = feather
+                            .map(|_| {
+                                create_working_resource_with_usage(
+                                    device,
+                                    ids,
+                                    ColorFrameDescriptor {
+                                        color_space: crate::ColorFrameSpace::NonColorData,
+                                        domain: ColorFrameDomain::AlphaMask,
+                                        encoding: ColorFrameEncoding::LinearFloat,
+                                        alpha: crate::ColorFrameAlpha::StraightCoverage,
+                                        ..working_descriptor
+                                    },
+                                    "gpu-key-matte",
+                                    resource_pool,
+                                    wgpu::TextureUsages::STORAGE_BINDING,
+                                )
+                            })
+                            .transpose()?;
+                        let destination = matte.as_ref().unwrap_or(&output).resource();
+                        self.spatial
+                            .record_key_matte(
+                                device,
+                                encoder,
+                                &current_texture,
+                                &destination.texture,
+                                producer,
+                                feather.is_none().then_some(*invert),
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
+                        if let Some(kernel) = feather {
+                            self.spatial.record_matte_feather(
+                                device,
+                                encoder,
+                                &destination.texture,
+                                &output.resource().texture,
+                                &destination.texture,
+                                *kernel,
+                            );
+                            self.record_layer_pass(
+                                device,
+                                queue,
+                                encoder,
+                                GpuCompositeTextureBinding::TextureView(&current_view),
+                                &output.resource().texture_view,
+                                GpuCompositeTextureBinding::Resource(destination),
+                                mask_uniforms(width, height, MaskOp::Add, *invert),
+                                None,
+                            )?;
+                        }
                     } else if let EffectGpuSpatialPass::Mosaic { grade } = pass {
                         self.spatial.mosaic.record(
                             device,
@@ -2628,25 +2722,7 @@ impl GpuFrameCompositor {
             GpuCompositeTextureBinding::Resource(input_resource.resource()),
             &output_resource.resource().texture_view,
             GpuCompositeTextureBinding::Resource(mask_resource.resource()),
-            GpuCompositeUniforms {
-                opacity: 1.0,
-                source_kind: 6,
-                effect_count: 0,
-                blend_mode: gpu_blend_mode_id(BlendMode::Normal),
-                frame_seed_lo: 0,
-                frame_seed_hi: 0,
-                pass_controls: [gpu_mask_op_id(mask_op), u32::from(invert)],
-                solid_color: [0.0; 4],
-                inv_transform0: [1.0, 0.0, 0.0, 0.0],
-                inv_transform1: [1.0, 0.0, 0.0, 0.0],
-                geometry: [
-                    descriptor.width as f32,
-                    descriptor.height as f32,
-                    descriptor.width as f32,
-                    descriptor.height as f32,
-                ],
-                effects: [GpuEffectUniform::zeroed(); MAX_FUSED_GPU_EFFECT_OPS],
-            },
+            mask_uniforms(descriptor.width, descriptor.height, mask_op, invert),
             None,
         )?;
         let output = output_resource.handle().clone();
@@ -3421,6 +3497,48 @@ impl GpuFrameCompositor {
                 ..GpuCompositingDiagnostics::default()
             },
         })
+    }
+
+    /// Materialize a selection shared by graph-local and temporal consumers.
+    pub(crate) fn record_key_selection_pass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        ids: &mut GpuColorFrameIdAllocator,
+        table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
+        resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
+        input: KeySelectionInput<'_>,
+    ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
+        let source = table.get(input.source).map_err(GpuCompositeError::ResourceTable)?.resource();
+        let descriptor = ColorFrameDescriptor {
+            color_space: crate::ColorFrameSpace::NonColorData,
+            domain: ColorFrameDomain::AlphaMask,
+            ..input.source.descriptor()
+        };
+        let target = create_working_resource_with_usage(
+            device,
+            ids,
+            descriptor,
+            "gpu-key-selection",
+            resource_pool,
+            wgpu::TextureUsages::STORAGE_BINDING,
+        )?;
+        self.spatial
+            .record_key_matte(
+                device,
+                encoder,
+                &source.texture,
+                &target.resource().texture,
+                &input.producer,
+                None,
+            )
+            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                pass: "key_matte",
+                detail: error.to_string(),
+            })?;
+        let output = target.handle().clone();
+        table.insert(target).map_err(GpuCompositeError::ResourceTable)?;
+        Ok(output)
     }
 
     /// Generate one refined AlphaMask from a scene-linear working frame.
@@ -6045,6 +6163,7 @@ mod tests {
     mod box_blur;
     mod brush_strokes;
     mod bulge;
+    mod chroma_key;
     mod color_offset;
     mod convolution;
     mod crop_zoom;

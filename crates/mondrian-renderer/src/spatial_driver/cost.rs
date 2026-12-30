@@ -422,6 +422,16 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     if matches!(pass, EffectGpuSpatialPass::EyedropperFill { .. }) {
         return 0.5;
     }
+    if let EffectGpuSpatialPass::KeyMatte { producer, feather, .. } = pass {
+        let reach = producer.required_input_halo_pixels();
+        let selection = 1.5 + f64::from(reach);
+        return feather.map_or(selection, |kernel| {
+            // The driver multiplies this rate by the total number of pixels drawn.
+            let passes = 2. * f64::from(mondrian_effects::box_blur::MatteFeatherKernel::ITERATIONS);
+            let taps = 2. * f64::from(kernel.box_radius().ceil()) + 1.;
+            (selection + passes * (0.6 + 0.23 * taps) + 0.6) / (passes + 2.)
+        });
+    }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
         return 2.5;
     }
@@ -699,6 +709,10 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     if matches!(pass, EffectGpuSpatialPass::EyedropperFill { .. }) {
         return 3.;
+    }
+    if let EffectGpuSpatialPass::KeyMatte { producer, feather, .. } = pass {
+        let selection = 8. + 5. * f64::from(producer.required_input_halo_pixels());
+        return selection + if feather.is_some() { 36. } else { 0. };
     }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
         return 8.;

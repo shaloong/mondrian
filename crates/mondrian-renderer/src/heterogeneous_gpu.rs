@@ -1300,6 +1300,32 @@ fn record_gpu_suffix(
                     }
                 }
                 PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::KeyMatte { input, output, producer, .. },
+                ) => {
+                    let input_handle = handles.get(input).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_key_matte_input_not_materialized",
+                        },
+                    )?;
+                    let selection = resources.compositor.record_key_selection_pass(
+                        resources.device,
+                        resources.encoder,
+                        resources.ids,
+                        resources.table,
+                        resources.resource_pool.map(Arc::as_ref),
+                        crate::gpu_compositor::KeySelectionInput::new(
+                            input_handle,
+                            *producer,
+                            working_color_space,
+                        )?,
+                    )?;
+                    if handles.insert(*output, selection).is_some() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_dispatch_replaced_materialization",
+                        });
+                    }
+                }
+                PreparedHeterogeneousGpuStep::Dispatch(
                     PreparedHeterogeneousGpuDispatch::Qualifier {
                         input, output, qualifier, ..
                     },
@@ -2475,6 +2501,9 @@ fn gpu_recording_device_demand(
                     }
                 })?
             }
+            PreparedHeterogeneousGpuDispatch::KeyMatte { producer, .. } => {
+                u64::from(producer.gpu_pass_count())
+            }
             PreparedHeterogeneousGpuDispatch::Qualifier { qualifier, .. } => {
                 u64::from(qualifier.gpu_pass_count())
             }
@@ -2768,6 +2797,14 @@ fn validate_gpu_suffix_schedule(
             }
             PreparedHeterogeneousGpuStep::Dispatch(
                 PreparedHeterogeneousGpuDispatch::Qualifier {
+                    node,
+                    input,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::KeyMatte {
                     node,
                     input,
                     output,
@@ -5541,6 +5578,80 @@ mod tests {
         eprintln!(
             "All grain color match projections and inversions: maximum error {max_error:.9e}"
         );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_chroma_key_retains_alpha_mask_edges_in_a_mixed_graph() {
+        use mondrian_effects::{
+            EffectColorDomainContract, EffectFloatFrameView, EffectGraphBuilderState,
+            EffectRenderOp, PreparedChromaKeyWorkbook,
+        };
+        let context = GpuContext::new().await.expect("GPU required for chroma key");
+        assert!(matches!(
+            context.adapter.get_info().device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+        ));
+        let input = test_input();
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        for level in ["none", "high"] {
+            let mut builder = EffectGraphBuilderState::new();
+            let colour = builder.append_unary(EffectRenderOp::GaussianBlur { radius: 1. });
+            let keyer = PreparedChromaKeyWorkbook::new(
+                mondrian_core::Color::from_hex(0x808080),
+                0.15,
+                0.3,
+                51.,
+                0.,
+                level,
+            )
+            .unwrap();
+            builder.append_unary_in_domain(
+                EffectRenderOp::ChromaKeyWorkbook { keyer },
+                EffectColorDomainContract {
+                    input: EffectColorDomain::SceneLinearRgb,
+                    output: EffectColorDomain::AlphaMask,
+                },
+            );
+            let mask = builder.append_matte_feather(keyer.smoothing_feather_radius()).unwrap();
+            let output = builder.add_mask(colour, mask, true, mondrian_effects::MaskOp::Add);
+            builder.set_current_output(output);
+            let graph = mondrian_effects::compile_reference_render_graph(builder.finish()).unwrap();
+            let source = EffectFloatFrameView::new(
+                EXTENT,
+                EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                &input,
+            );
+            let expected =
+                apply_compiled_effect_graph_rgba_f32(source, &graph, FRAME_SEED).unwrap();
+            assert!(expected.pixels().iter().any(|p| p[3] > 0. && p[3] < 1.));
+            let nodes = if level == "none" { 2 } else { 3 };
+            let completed = runtime
+                .execute_to_cpu(
+                    request(&graph, generous_gpu_grant()),
+                    cpu_completion_with_gpu_node_count(Arc::clone(&graph), &input, nodes),
+                    &ExecutionCancellationToken::new(),
+                    gpu_test_deadline(),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                )
+                .unwrap();
+            let actual = &completed.frame().rgba_f32().data;
+            assert_eq!(actual.len(), expected.pixels().len());
+            for (a, b) in actual.iter().zip(expected.pixels()) {
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() <= 1e-4, "{level}: {a:?} != {b:?}");
+                }
+            }
+            assert!(runtime.table.is_empty());
+        }
     }
 
     #[tokio::test]
