@@ -1068,6 +1068,42 @@ pub(super) static BULGE: Builtin = Builtin {
     }),
 };
 
+const SPLIT_OPENING: &str = "split_opening_v1";
+const SPLIT_ACTUAL: &str = "actual";
+
+pub(super) fn initialize_split(
+    effect: &mut EffectNode,
+    geometry: Option<EffectProjectGeometry>,
+) -> Result<(), EffectDefinitionError> {
+    let Some(grid) = geometry else {
+        effect.params[SPLIT_OPENING] = serde_json::json!(SPLIT_ACTUAL);
+        return Ok(());
+    };
+    let invalid = |reason| EffectDefinitionError::InvalidProjectProperties {
+        effect_key: effect.effect_type.key(),
+        reason,
+    };
+    for (key, coord) in [
+        ("point_a_x", grid.width() as f32 * 0.25 - 0.5),
+        ("point_b_x", grid.width() as f32 * 0.75 - 0.5),
+        ("point_a_y", grid.height() as f32 * 0.5 - 0.5),
+        ("point_b_y", grid.height() as f32 * 0.5 - 0.5),
+    ] {
+        if coord.abs() > crate::SPLIT_MAX_COORDINATE {
+            return Err(invalid("project exceeds split coordinate range".to_owned()));
+        }
+        effect
+            .properties
+            .set_static_value(
+                &effect.effect_type.property_path(key),
+                PropertyValue::Float(coord),
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    effect.params[SPLIT_OPENING] = serde_json::json!([grid.width(), grid.height()]);
+    Ok(())
+}
+
 pub(super) static SPLIT: Builtin = Builtin {
     define: |properties, effect_type| {
         define_builtin_property(
@@ -1142,13 +1178,27 @@ pub(super) static SPLIT: Builtin = Builtin {
                 effect.evaluate_f32_parameter(&point_b_y_id, context.time, 128.0),
             ];
             let split = effect.evaluate_f32_parameter(&split_id, context.time, 0.0);
-            let grade = crate::SplitGrade::new(point_a, point_b, split).map_err(|error| {
-                EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
+            let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            };
+            let grade = match effect.params.get(SPLIT_OPENING) {
+                None => crate::SplitGrade::new(point_a, point_b, split),
+                Some(value) if value.as_str() == Some(SPLIT_ACTUAL) => {
+                    crate::SplitGrade::opening(point_a, point_b, split)
                 }
-            })?;
+                Some(_) => {
+                    let grid = reference_grid(effect, SPLIT_OPENING)?
+                        .filter(|grid| !grid.contains(&0))
+                        .ok_or_else(|| {
+                            invalid("split requires a positive reference grid".to_owned())
+                        })?;
+                    crate::SplitGrade::opening(point_a, point_b, split)
+                        .and_then(|g| g.with_reference_grid(grid))
+                }
+            }
+            .map_err(|error| invalid(error.to_string()))?;
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Split { grade });
             }

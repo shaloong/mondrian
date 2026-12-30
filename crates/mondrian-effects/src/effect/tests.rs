@@ -8179,6 +8179,86 @@ fn author_split(parameters: &[(&str, PropertyValue)]) -> EffectNode {
 }
 
 #[test]
+fn split_preserves_hard_seams_in_old_projects_and_opens_new_literal_nodes() {
+    let current = author_split(&[
+        ("point_a_y", PropertyValue::Float(4.)),
+        ("point_b_y", PropertyValue::Float(4.)),
+        ("split", PropertyValue::Float(1.)),
+    ]);
+    let mut old = current.clone();
+    old.params = serde_json::json!({});
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let legacy = compile(old);
+    let opening = compile(current);
+    assert_ne!(
+        legacy.semantic_fingerprint(),
+        opening.semantic_fingerprint()
+    );
+    for (graph, alpha) in [(legacy, 1.), (opening, 0.)] {
+        let grade = split_op(graph.graph()).unwrap();
+        let mut pixels = vec![[1.5, 0.5, -0.2, 1.]; 9 * 9];
+        assert!(crate::split_frame_f32(&mut pixels, 9, 9, grade));
+        assert_eq!(pixels[4 * 9 + 4][3], alpha);
+    }
+}
+
+#[test]
+fn split_tracks_the_project_grid_and_admits_a_single_device_pass() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::Split, geometry).unwrap();
+    node.apply_property_mutation(PropertyMutation::SetStaticValue {
+        path: EffectType::Split.property_path("split"),
+        value: PropertyValue::Float(120.),
+    })
+    .unwrap();
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compiled = compile_clip_effect_graph(&[saved], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Split { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected one split pass");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.point_a(), [479.5, 539.5]);
+    assert_eq!(grade.point_b(), [1439.5, 539.5]);
+    // The gap occupies exactly one row of a nine-row, non-proportional proxy.
+    let mut pixels = vec![[1.; 4]; 11 * 9];
+    assert!(crate::split_frame_f32(&mut pixels, 11, 9, *grade));
+    for (i, p) in pixels.iter().enumerate() {
+        assert_eq!(p[3], if i / 11 == 4 { 0. } else { 1. });
+    }
+    let op = EffectRenderOp::Split { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        32 * (3 + 4096)
+    );
+    for invalid in [
+        serde_json::json!([0, 2]),
+        serde_json::json!("other"),
+        serde_json::Value::Null,
+    ] {
+        node.params["split_opening_v1"] = invalid;
+        assert!(matches!(
+            build_effect_render_graph(std::slice::from_ref(&node), tt(0), TEST_WORKING_SPACE),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
+    }
+}
+
+#[test]
 fn split_defaults_compile_to_identity() {
     let effect =
         instantiate_effect_node(EffectType::Split).expect("split effect should instantiate");

@@ -1,29 +1,16 @@
-//! Split the frame along a line and slide the two halves apart.
+//! Split a frame along an authored line. New instances move two disjoint
+//! halves away from the line and expose the layers beneath. Unversioned
+//! projects retain the original hard seam and edge-clamped sampling.
 //!
-//! The effect list names this entry `分离` (split) and gives it three parameters: a
-//! line through two points and a pixel amount. The list does not say how the line
-//! divides the frame, so this module fixes that geometry explicitly:
-//!
-//! * The directed line runs from `point_a` to `point_b`; its normal points to the
-//!   left of that direction.
-//! * Pixels on the positive side of the line are sampled half the amount *against*
-//!   the normal, so their content slides towards the normal; pixels on the negative
-//!   side slide the other way. With a positive amount the two halves therefore move
-//!   apart by `split_pixels` in total, and the seam between them is deliberately
-//!   hard: a pixel exactly on the line belongs to the positive half.
-//!
-//! The hard seam means a pixel whose signed distance rounds to a different sign on
-//! two backends may follow the other half. That is inherent to a discontinuous split
-//! (like a mirror axis), so parity tests must avoid sampling the seam itself.
-//! * Sampling clamps to the frame edge, so a half never wraps around the far border
-//!   and never invents coverage outside the source.
-//!
-//! The amount is zero by default, which leaves the frame untouched, and a degenerate
-//! line (both points equal) has no direction to split along, so it is identity too.
+//! Both paths use a shared scanline table: the host resolves the exact side
+//! of a line and the coverage of any partially exposed pixels. A shader
+//! never needs to recompute the sign of a nearly cancelling dot product.
 
-use crate::parallel::for_each_row_band;
+mod projection;
+
+#[cfg(test)]
 use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+use crate::straight_alpha::premultiply_rgba_controlled;
 
 /// Largest split the author surface can express, in pixels.
 pub const SPLIT_MAX_PIXELS: f32 = 250.0;
@@ -54,16 +41,25 @@ impl std::fmt::Display for SplitError {
 
 impl std::error::Error for SplitError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Geometry {
+    Legacy,
+    Actual,
+    Project([u32; 2]),
+}
+
 /// A validated split grade.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitGrade {
     point_a: [f32; 2],
     point_b: [f32; 2],
     split_pixels: f32,
+    geometry: Geometry,
 }
 
 impl SplitGrade {
-    /// Validates the authored points and amount.
+    /// Creates the original hard-seam split for existing callers. To expose
+    /// the background through the gap, use [`Self::opening`].
     pub fn new(
         point_a: [f32; 2],
         point_b: [f32; 2],
@@ -81,7 +77,35 @@ impl SplitGrade {
         {
             return Err(SplitError::Amount);
         }
-        Ok(Self { point_a, point_b, split_pixels })
+        Ok(Self {
+            point_a,
+            point_b,
+            split_pixels,
+            geometry: Geometry::Legacy,
+        })
+    }
+
+    /// Separate the two sides by the given number of actual-grid pixels.
+    pub fn opening(
+        point_a: [f32; 2],
+        point_b: [f32; 2],
+        split_pixels: f32,
+    ) -> Result<Self, SplitError> {
+        let mut grade = Self::new(point_a, point_b, split_pixels)?;
+        grade.geometry = Geometry::Actual;
+        Ok(grade)
+    }
+
+    pub(crate) fn geometry(self) -> Geometry {
+        self.geometry
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, SplitError> {
+        if grid.contains(&0) {
+            return Err(SplitError::Point);
+        }
+        self.geometry = Geometry::Project(grid);
+        Ok(self)
     }
 
     /// First point of the split line.
@@ -105,7 +129,12 @@ impl SplitGrade {
     /// Whether the grade leaves the frame untouched.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.split_pixels <= AMOUNT_EPSILON || self.unit_normal().is_none()
+        let limit = if self.geometry == Geometry::Legacy {
+            AMOUNT_EPSILON
+        } else {
+            0.
+        };
+        self.split_pixels <= limit || self.unit_normal().is_none()
     }
 
     /// Unit normal of the split line, or `None` for a degenerate line.
@@ -114,54 +143,19 @@ impl SplitGrade {
         let delta_x = f64::from(self.point_b[0]) - f64::from(self.point_a[0]);
         let delta_y = f64::from(self.point_b[1]) - f64::from(self.point_a[1]);
         let length = delta_x.hypot(delta_y);
-        if !length.is_finite() || length <= f64::from(AMOUNT_EPSILON) {
+        let threshold = if self.geometry == Geometry::Legacy {
+            f64::from(AMOUNT_EPSILON)
+        } else {
+            0.
+        };
+        if !length.is_finite() || length <= threshold {
             return None;
         }
         Some([-delta_y / length, delta_x / length])
     }
 
-    /// Signed distance from the split line, positive on the normal side.
-    #[must_use]
-    fn signed_distance(&self, column: usize, row: usize, normal: [f64; 2]) -> f64 {
-        let offset_x = f64::from(column as f32) - f64::from(self.point_a[0]);
-        let offset_y = f64::from(row as f32) - f64::from(self.point_a[1]);
-        offset_x * normal[0] + offset_y * normal[1]
-    }
-
-    /// Pre-multiplied sample position for one pixel.
-    fn sample_position(&self, column: usize, row: usize, normal: [f64; 2]) -> (f64, f64) {
-        let distance = self.signed_distance(column, row, normal);
-        let half = f64::from(self.split_pixels) * 0.5;
-        let shift = if distance >= 0.0 { half } else { -half };
-        (
-            f64::from(column as f32) - normal[0] * shift,
-            f64::from(row as f32) - normal[1] * shift,
-        )
-    }
-
-    /// Applies the split to every pixel of a pre-multiplied frame region.
-    ///
-    /// Rows are independent because the kernel reads a snapshot of the source, so
-    /// the band helper is free to spread them over worker threads.
-    pub(crate) fn apply(&self, frame: &mut [[f32; 4]], width: usize, height: usize) {
-        let Some(normal) = self.unit_normal() else {
-            return;
-        };
-        let source = frame.to_vec();
-        let source_view: &[[f32; 4]] = &source;
-        for_each_row_band(frame, width, 0..height, |first_row, band| {
-            for (offset, row_pixels) in band.chunks_mut(width).enumerate() {
-                let row = first_row + offset;
-                for (column, destination) in row_pixels.iter_mut().enumerate() {
-                    let (sample_x, sample_y) = self.sample_position(column, row, normal);
-                    *destination =
-                        sample_bilinear_clamped(source_view, width, height, sample_x, sample_y);
-                }
-            }
-        });
-    }
-
-    /// Normal and amount packed for the GPU pass.
+    /// Author controls retained for stable operation identity. GPU sampling
+    /// uses [`Self::projection_packet`].
     #[must_use]
     pub fn gpu_controls(&self) -> ([f32; 4], [f32; 4]) {
         (
@@ -176,13 +170,17 @@ impl SplitGrade {
     }
 }
 
-/// Applies a split grade to a whole straight-alpha frame.
+/// Applies a split grade to a whole straight-alpha frame. Returns false
+/// if the geometry is invalid or no operation was necessary.
 pub fn split_frame_f32(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
     grade: SplitGrade,
 ) -> bool {
+    if grade.is_identity() {
+        return false;
+    }
     let mut checkpoint = || Ok::<(), std::convert::Infallible>(());
     apply_split_f32_controlled(pixels, width, height, grade, &mut checkpoint).unwrap_or(false)
 }
@@ -198,12 +196,44 @@ pub(crate) fn apply_split_f32_controlled<E>(
     let Some(expected) = width.checked_mul(height) else {
         return Ok(false);
     };
-    if width == 0 || height == 0 || expected != pixels.len() || grade.is_identity() {
+    if width == 0 || height == 0 || expected != pixels.len() {
         return Ok(false);
     }
-    premultiply_rgba_controlled(pixels, checkpoint)?;
-    grade.apply(pixels, width, height);
-    unpremultiply_rgba_controlled(pixels, checkpoint)?;
+    if grade.is_identity() {
+        return Ok(true);
+    }
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Ok(false);
+    };
+    checkpoint()?;
+    let Some(packet) = grade.projection_packet(w, h) else {
+        return Ok(false);
+    };
+    checkpoint()?;
+    let mut source = Vec::new();
+    if source.try_reserve_exact(expected).is_err() {
+        return Ok(false);
+    }
+    source.extend_from_slice(pixels);
+    premultiply_rgba_controlled(&mut source, checkpoint)?;
+    let stride = width * (4096 / width).max(1).min(height);
+    crate::parallel::render_strides_controlled(
+        pixels,
+        stride,
+        crate::parallel::worker_count(height),
+        |start, block| {
+            for (i, row) in block.chunks_exact_mut(width).enumerate() {
+                let y = start / width + i;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = projection::resolve(&packet, &source, [width, height], [x, y]);
+                }
+            }
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
+    checkpoint()?;
     Ok(true)
 }
 
@@ -229,6 +259,127 @@ mod tests {
                 "channel {channel}: {actual:?} vs {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn opening_exposes_the_background_and_preserves_low_coverage_colours() {
+        let colour = [3.5, -0.7, 0.4, 1. / 65535.];
+        let mut pixels = vec![colour; 9 * 9];
+        let grade = SplitGrade::opening([0., 4.], [8., 4.], 2.).unwrap();
+        assert!(split_frame_f32(&mut pixels, 9, 9, grade));
+        assert_eq!(pixels[4 * 9 + 4], [0.; 4]);
+        for y in [3, 5] {
+            assert_pixel_close(pixels[y * 9 + 4], [3.5, -0.7, 0.4, 0.5 / 65535.], 1e-6);
+            assert!((pixels[y * 9 + 4][3] - 0.5 / 65535.).abs() < 1e-10);
+        }
+        let huge = SplitGrade::opening([0., 4.], [8., 4.], 250.).unwrap();
+        assert!(split_frame_f32(&mut pixels, 9, 9, huge));
+        assert_eq!(pixels, vec![[0.; 4]; 9 * 9]);
+    }
+
+    fn clipped_area(x: f64, y: f64, normal: [f64; 2], side: f64, half: f64) -> f64 {
+        let square = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+        let d = |p: [f64; 2]| side * ((x + p[0]) * normal[0] + (y + p[1]) * normal[1]) - half;
+        let mut polygon = Vec::new();
+        for i in 0..4 {
+            let a = square[i];
+            let b = square[(i + 1) % 4];
+            if d(a) >= 0. {
+                polygon.push(a);
+            }
+            if (d(a) >= 0.) != (d(b) >= 0.) {
+                let t = d(a) / (d(a) - d(b));
+                polygon.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+            }
+        }
+        let mut area = 0.;
+        for i in 0..polygon.len() {
+            let [a, b] = polygon[i];
+            let [c, d] = polygon[(i + 1) % polygon.len()];
+            area += a * d - b * c;
+        }
+        0.5 * f64::abs(area)
+    }
+
+    #[test]
+    fn antialiased_opening_agrees_with_independent_pixel_square_clipping() {
+        let a = [10.125, 8.25];
+        for b in [
+            [18.625, 8.25],
+            [10.125, 13.],
+            [16.125, 14.25],
+            [2., 11.],
+            [7., 0.5],
+        ] {
+            for amount in [0.25, 1.625, 3.25] {
+                let grade = SplitGrade::opening(a, b, amount).unwrap();
+                let mut pixels = vec![[1.5, -0.2, 0.3, 1.]; 21 * 17];
+                let mut reversed = pixels.clone();
+                assert!(split_frame_f32(&mut pixels, 21, 17, grade));
+                assert!(split_frame_f32(
+                    &mut reversed,
+                    21,
+                    17,
+                    SplitGrade::opening(b, a, amount).unwrap()
+                ));
+                let angle = f64::from(b[1] - a[1]).atan2(f64::from(b[0] - a[0]));
+                let normal = [-angle.sin(), angle.cos()];
+                for y in 3..14 {
+                    for x in 3..18 {
+                        let area = |side| {
+                            clipped_area(
+                                x as f64 - f64::from(a[0]),
+                                y as f64 - f64::from(a[1]),
+                                normal,
+                                side,
+                                f64::from(amount) * 0.5,
+                            )
+                        };
+                        let index = y * 21 + x;
+                        assert!(
+                            (f64::from(pixels[index][3]) - area(1.) - area(-1.)).abs() <= 1e-6,
+                            "{b:?} {amount} at ({x},{y}) {:?} expected {}",
+                            pixels[index],
+                            area(1.) + area(-1.)
+                        );
+                        assert_pixel_close(pixels[index], reversed[index], 2e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_avoids_repeated_borders_and_preserves_an_exact_seam_decision() {
+        let mut pixels = vec![[1., -0.25, 2., 1.]; 25];
+        let grade = SplitGrade::opening([0., -4.], [8., -4.], 3.).unwrap();
+        assert!(split_frame_f32(&mut pixels, 5, 5, grade));
+        assert_eq!(pixels[0], [0.; 4]);
+        assert_eq!(pixels[5], [1., -0.25, 2., 0.5]);
+        let legacy = SplitGrade::new([-1_000_000.; 2], [1_000_000.; 2], 2.).unwrap();
+        let mut values = frame(9, 9);
+        values[4 * 9 + 5] = [0., 1., 0., 1.];
+        values[3 * 9 + 5] = [0., 1., 0., 1.];
+        assert!(split_frame_f32(&mut values, 9, 9, legacy));
+        assert!(values[4 * 9 + 4][0] < 0.4);
+    }
+
+    #[test]
+    fn opening_cancels_before_mutating_the_straight_source() {
+        let mut pixels = vec![[2., 0.5, 0.1, 0.25]; 128 * 64];
+        let original = pixels.clone();
+        let grade = SplitGrade::opening([0., 30.], [120., 44.], 4.).unwrap();
+        let mut calls = 0;
+        let result = apply_split_f32_controlled(&mut pixels, 128, 64, grade, &mut || {
+            calls += 1;
+            if calls == 4 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("cancelled"));
+        assert_eq!(pixels, original);
     }
 
     #[test]

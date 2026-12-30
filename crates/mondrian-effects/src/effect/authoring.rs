@@ -330,6 +330,9 @@ pub(super) fn initialize_instance(
         };
         return Ok(());
     }
+    if effect.effect_type == EffectType::Split {
+        return distortions::initialize_split(effect, geometry);
+    }
     let Some(geometry) = geometry else {
         return Ok(());
     };

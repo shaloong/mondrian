@@ -2388,11 +2388,11 @@ parameter-mondrian-effect-builtin-bulge-taper-radius-label = Taper Radius
 ## Split 分离
 effect-split = Split
 parameter-group-split = Split
-parameter-mondrian-effect-builtin-split-point-a-x-label = Point A X
-parameter-mondrian-effect-builtin-split-point-a-y-label = Point A Y
-parameter-mondrian-effect-builtin-split-point-b-x-label = Point B X
-parameter-mondrian-effect-builtin-split-point-b-y-label = Point B Y
-parameter-mondrian-effect-builtin-split-split-label = Split Amount
+parameter-mondrian-effect-builtin-split-point-a-x-label = Split Line Start X
+parameter-mondrian-effect-builtin-split-point-a-y-label = Split Line Start Y
+parameter-mondrian-effect-builtin-split-point-b-x-label = Split Line End X
+parameter-mondrian-effect-builtin-split-point-b-y-label = Split Line End Y
+parameter-mondrian-effect-builtin-split-split-label = Split Width
 
 ## Motion Tile 动态拼贴
 effect-motion-tile = Motion Tile

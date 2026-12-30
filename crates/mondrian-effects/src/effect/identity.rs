@@ -586,6 +586,9 @@ impl EffectRenderOp {
                 grade.blend_with_original().to_bits().hash(state);
             }
             EffectRenderOp::Split { grade } => {
+                if grade.geometry() != crate::split::Geometry::Legacy {
+                    grade.geometry().hash(state);
+                }
                 let (params, extra) = grade.gpu_controls();
                 params.map(f32::to_bits).hash(state);
                 extra.map(f32::to_bits).hash(state);

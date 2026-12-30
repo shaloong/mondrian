@@ -1732,6 +1732,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         // reserved two-plane Stage B budget is charged as one scratch frame in
         // `render_op_f32_scratch_frame_upper_bound`; no tile bytes are added.
         EffectRenderOp::ThreeWayColor { .. } => 0,
+        EffectRenderOp::Split { grade } if !grade.is_identity() => {
+            usize::try_from(grade.projection_bytes(width, height)).unwrap_or(usize::MAX)
+        }
         EffectRenderOp::Magnify { grade } if !grade.is_identity() => {
             usize::try_from(crate::MagnifyGrade::gpu_upload_bytes(width, height))
                 .unwrap_or(usize::MAX)
@@ -1801,6 +1804,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::Split { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::Offset { grade } = op {
         return usize::from(grade.may_require_filtering());
     }
@@ -2044,7 +2050,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::PolarCoordinates { .. } => 1,
         EffectRenderOp::LensFlare { .. } => 0,
         EffectRenderOp::Bulge { grade } => !grade.is_identity() as usize,
-        EffectRenderOp::Split { .. } => 0,
+        EffectRenderOp::Split { .. } => 1,
         EffectRenderOp::ColorOffset { .. } => 0,
         EffectRenderOp::Extract { .. } => 0,
         EffectRenderOp::BrightnessContrast { .. } => 0,

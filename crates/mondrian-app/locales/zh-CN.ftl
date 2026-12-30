@@ -2320,7 +2320,7 @@ parameter-mondrian-effect-builtin-split-point-a-x-label = 分离线起点 X
 parameter-mondrian-effect-builtin-split-point-a-y-label = 分离线起点 Y
 parameter-mondrian-effect-builtin-split-point-b-x-label = 分离线终点 X
 parameter-mondrian-effect-builtin-split-point-b-y-label = 分离线终点 Y
-parameter-mondrian-effect-builtin-split-split-label = 分离量
+parameter-mondrian-effect-builtin-split-split-label = 分离宽度
 
 ## Motion Tile 动态拼贴
 effect-motion-tile = 动态拼贴
