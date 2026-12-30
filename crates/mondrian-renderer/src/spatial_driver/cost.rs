@@ -462,6 +462,19 @@ fn estimate_ns(
     (gpu, cpu)
 }
 
+fn ball_action_taps(grade: mondrian_effects::BallActionGrade) -> f64 {
+    let filter = if grade.grid_spacing() <= 1.0 {
+        1.0
+    } else {
+        match grade.coloring() {
+            mondrian_effects::BallActionColoring::Crisp => 1.0,
+            mondrian_effects::BallActionColoring::Balanced => 4.0,
+            mondrian_effects::BallActionColoring::Smooth => 16.0,
+        }
+    };
+    std::f64::consts::PI * (grade.ball_size() / 200.0).powi(2) * (filter + 4.0)
+}
+
 fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
     let radius = grade.soften_radius();
     let blur = if radius > 0 { 2 * (2 * radius + 1) } else { 0 };
@@ -475,6 +488,12 @@ fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::BallAction { grade } = pass {
+        // Area fraction times the per-hit filter footprint. Scattering
+        // adds a projection and an ordered gather over adjacent bins.
+        let shifted = grade.displace() != 0.0 || grade.scatter() != 0.0;
+        return (if shifted { 1.4 } else { 0.5 }) + 0.07 * ball_action_taps(*grade);
+    }
     if let EffectGpuSpatialPass::PaintBucket { grade } = pass {
         // The dispatch grid already accounts for each tile and seam level.
         // Weight the full-raster shaping passes by their axis footprint.
@@ -848,6 +867,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::BallAction { grade } = pass {
+        return 10.0 + 4.0 * ball_action_taps(*grade);
+    }
     if let EffectGpuSpatialPass::PaintBucket { grade } = pass {
         // CPU morphology uses sliding counts. Only Gaussian work grows
         // proportionally with radius.

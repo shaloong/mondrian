@@ -20,9 +20,11 @@
 //!   reconstruction. Axial exposures share the box machinery, oblique
 //!   exposures use a symmetric stencil of integer offsets.
 
+mod ball_action;
 mod box_filter;
 mod compute;
 mod paint_bucket;
+pub(crate) use ball_action::BallActionPlan;
 pub(crate) use box_filter::BoxBlurPlan;
 pub(crate) use compute::ScratchImageCompute;
 pub(crate) use paint_bucket::PaintBucketPlan;
@@ -98,6 +100,7 @@ pub(crate) struct EffectSpatialGpu {
     histogram: crate::histogram_gpu::HistogramGpu,
     auto_correct: crate::auto_correct_gpu::AutoCorrectGpu,
     shadow_highlight: crate::shadow_highlight_gpu::ShadowHighlightGpu,
+    ball_action: ball_action::BallActionGpu,
     paint_bucket: paint_bucket::PaintBucketGpu,
     three_way_color: three_way_color::ThreeWayColorGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
@@ -158,6 +161,7 @@ impl EffectSpatialGpu {
             auto_correct: Default::default(),
             shadow_highlight: Default::default(),
             equalize: Default::default(),
+            ball_action: Default::default(),
             paint_bucket: Default::default(),
             three_way_color: Default::default(),
             mosaic: Default::default(),
@@ -1834,6 +1838,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
+                | EffectGpuSpatialPass::BallAction { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
@@ -1991,7 +1996,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Highlight { .. } => Ok(1),
             // Intermediate grids and coverage planes are budgeted by their plans.
             EffectGpuSpatialPass::Mosaic { .. } => Ok(0),
-            EffectGpuSpatialPass::PaintBucket { .. } | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
+            EffectGpuSpatialPass::BallAction { .. } | EffectGpuSpatialPass::PaintBucket { .. } | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
             EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             // The projection, the tap average and the composite all happen in
             // one full-screen draw over the source.
@@ -2141,6 +2146,14 @@ impl EffectSpatialGpu {
                     pass,
                 )?;
                 return Ok(output.clone());
+            }
+            EffectGpuSpatialPass::BallAction { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if source.width() != width || source.height() != height {
+                    return Err(EffectSpatialGpuError::UnsupportedPass("ball_action_extent"));
+                }
+                self.ball_action.record(device, encoder, *grade, source, destination)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::PaintBucket { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -5624,6 +5637,7 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 
 #[cfg(test)]
 mod tests {
+    mod ball_action;
     mod box_blur_tests;
     mod chroma_key;
     mod directional_blur;

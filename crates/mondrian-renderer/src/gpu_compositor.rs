@@ -6338,6 +6338,7 @@ fn clear_working_texture(
 #[cfg(test)]
 mod tests {
     mod auto_correct;
+    mod ball_action;
     mod bevel;
     mod box_blur;
     mod brush_strokes;

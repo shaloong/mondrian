@@ -3,20 +3,20 @@
 use crate::gpu_command::GpuCommandEncoder;
 use wgpu::util::DeviceExt as _;
 
-struct ImageStages<T, const N: usize> {
+pub(super) struct ImageStages<T, const N: usize, const STORAGE: usize = 0> {
     label: &'static str,
     controls: std::marker::PhantomData<T>,
     layout: wgpu::BindGroupLayout,
     stages: [wgpu::ComputePipeline; N],
 }
 
-impl<T: bytemuck::Pod, const N: usize> ImageStages<T, N> {
-    fn new(
+impl<T: bytemuck::Pod, const N: usize, const STORAGE: usize> ImageStages<T, N, STORAGE> {
+    pub(super) fn new(
         device: &wgpu::Device,
         label: &'static str,
         shader: &'static str,
         names: [&'static str; N],
-        scratch_inputs: Option<usize>,
+        extra_inputs: usize,
     ) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -53,17 +53,17 @@ impl<T: bytemuck::Pod, const N: usize> ImageStages<T, N> {
                 },
             ),
         ];
-        if let Some(inputs) = scratch_inputs {
+        for i in 0..STORAGE {
             entries.push(entry(
-                3,
+                3 + i as u32,
                 wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: false },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
             ));
-            entries.extend((1..inputs).map(|i| texture(3 + i as u32)));
         }
+        entries.extend((0..extra_inputs).map(|i| texture(3 + (STORAGE + i) as u32)));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &entries,
@@ -95,7 +95,7 @@ impl<T: bytemuck::Pod, const N: usize> ImageStages<T, N> {
         }
     }
 
-    fn bind(
+    pub(super) fn bind(
         &self,
         device: &wgpu::Device,
         input: &wgpu::TextureView,
@@ -133,7 +133,7 @@ impl<T: bytemuck::Pod, const N: usize> ImageStages<T, N> {
         })
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &self,
         encoder: &mut dyn GpuCommandEncoder,
         group: &wgpu::BindGroup,
@@ -159,7 +159,7 @@ impl<T: bytemuck::Pod> ImageCompute<T> {
         shader: &'static str,
         entry_point: &'static str,
     ) -> Self {
-        Self(ImageStages::new(device, label, shader, [entry_point], None))
+        Self(ImageStages::new(device, label, shader, [entry_point], 0))
     }
     pub(super) fn bind(
         &self,
@@ -184,7 +184,7 @@ impl<T: bytemuck::Pod> ImageCompute<T> {
 /// Bindings 0..=2 match ImageCompute. The writable storage buffer occupies
 /// slot 3 and any further input images follow it starting at slot 4.
 pub(crate) struct ScratchImageCompute<T, const N: usize, const INPUTS: usize = 1>(
-    ImageStages<T, N>,
+    ImageStages<T, N, 1>,
 );
 impl<T: bytemuck::Pod, const N: usize, const INPUTS: usize> ScratchImageCompute<T, N, INPUTS> {
     pub(crate) fn new(
@@ -196,13 +196,7 @@ impl<T: bytemuck::Pod, const N: usize, const INPUTS: usize> ScratchImageCompute<
         const {
             assert!(INPUTS > 0 && N > 0);
         }
-        Self(ImageStages::new(
-            device,
-            label,
-            shader,
-            entries,
-            Some(INPUTS),
-        ))
+        Self(ImageStages::new(device, label, shader, entries, INPUTS - 1))
     }
     pub(crate) fn bind(
         &self,

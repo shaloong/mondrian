@@ -392,6 +392,17 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         );
                         Some(budget.bytes)
                     }
+                    EffectGpuSpatialPass::BallAction { grade } => {
+                        let plan = crate::spatial_pass_gpu::BallActionPlan::new(*grade, output)
+                            .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "ball projection exceeds address, precision or work limits"
+                                    .into(),
+                            })?;
+                        minimum_draw_passes = plan.dispatches();
+                        exact_draw_pixels = Some(plan.draw_pixels());
+                        Some(plan.scratch_bytes())
+                    }
                     EffectGpuSpatialPass::PaintBucket { grade } => {
                         let plan = crate::spatial_pass_gpu::PaintBucketPlan::new(*grade, output)
                             .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
