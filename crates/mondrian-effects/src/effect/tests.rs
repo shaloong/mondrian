@@ -6989,23 +6989,198 @@ fn twirl_zero_radius_compiles_to_identity() {
 }
 
 #[test]
+fn twirl_projects_the_authored_circle_and_budgets_the_source_snapshot() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let node = instantiate_effect_node_with_project_geometry(EffectType::Twirl, geometry).unwrap();
+    let mut node = author_twirl_more(node, "angle", PropertyValue::Float(360_000.));
+    let restored: EffectNode =
+        serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let graph = compile(restored);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Twirl { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected a single twirl")
+    };
+    assert_eq!(
+        graph.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    let preview = grade.projection(480, 135);
+    assert_eq!(preview.centre, [239.5, 67.]);
+    assert_eq!(preview.radii, [81., 40.5]);
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Twirl { grade: *grade }),
+        1
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let literal = compile(legacy);
+    assert_ne!(literal.semantic_fingerprint(), graph.semantic_fingerprint());
+    assert_eq!(
+        twirl_op(literal.graph()).unwrap().projection(480, 135).radii,
+        [40.5, 40.5]
+    );
+    node.params["twirl_reference_grid_v1"] = serde_json::json!([0, 1080]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+// Build the angle exactly as the original factory did: neither numeric
+// bounds nor a degree unit were serialized, even with keyframes present.
+fn legacy_twirl() -> EffectNode {
+    let ty = EffectType::Twirl;
+    let mut effect = instantiate_effect_node(ty.clone()).unwrap();
+    let mut descriptor =
+        PropertyDescriptor::new(ty.property_path("angle"), "角度", PropertyValue::Float(0.))
+            .with_parameter_id(builtin_parameter_id(&ty, "angle"))
+            .with_unit(ParameterUnit::Unitless);
+    descriptor.ui_metadata.group_name = Some("旋转扭曲".to_owned());
+    descriptor.ui_metadata.display_order = Some(0);
+    effect.properties.upsert(AnimatedProperty::from_descriptor(descriptor));
+    effect
+}
+
+#[test]
+fn twirl_legacy_curve_round_trips_without_changing_the_stored_schema() {
+    let path = EffectType::Twirl.property_path("angle");
+    let fresh = instantiate_effect_node(EffectType::Twirl).unwrap();
+    let current = &fresh.properties.property(&path).unwrap().descriptor.schema;
+    assert_eq!(current.unit, ParameterUnit::Degrees);
+    let range = &current.numeric.as_ref().unwrap()[0].hard_range;
+    assert_eq!((range.min, range.max), (-360000., 360000.));
+
+    let mut effect = legacy_twirl();
+    for (time, value) in [(0, -120.), (10, 300.)] {
+        effect
+            .properties
+            .set_keyframe(
+                &path,
+                Keyframe::linear(tt(time), PropertyValue::Float(value)),
+            )
+            .unwrap();
+    }
+    let wire = serde_json::to_string(&effect).unwrap();
+    let restored: EffectNode = serde_json::from_str(&wire).unwrap();
+    let old = &restored.properties.property(&path).unwrap().descriptor.schema;
+    assert_eq!(old.unit, ParameterUnit::Unitless);
+    assert!(old.numeric.is_none());
+    for (time, value) in [(0, -120.), (5, 90.), (10, 300.)] {
+        let graph = compile_clip_effect_graph(
+            std::slice::from_ref(&restored),
+            &[],
+            tt(time),
+            TEST_WORKING_SPACE,
+        )
+        .unwrap();
+        let grade = twirl_op(graph.graph()).unwrap();
+        assert_eq!(grade.angle_degrees(), value);
+        assert_eq!(grade.centre(), [128., 128.]);
+        assert_eq!(grade.reference_grid(), None);
+        crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    }
+    assert_eq!(restored, effect);
+}
+
+#[test]
+fn twirl_legacy_admission_rejects_partial_contracts_and_invalid_future_keys() {
+    let path = EffectType::Twirl.property_path("angle");
+    let reject = |node: EffectNode| {
+        let restored =
+            serde_json::from_str::<EffectNode>(&serde_json::to_string(&node).unwrap()).unwrap();
+        assert!(matches!(
+            compile_clip_effect_graph(&[restored], &[], tt(0), TEST_WORKING_SPACE),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
+    };
+    let mut future = legacy_twirl();
+    for (time, value) in [(0, 30.), (100, 360001.)] {
+        future
+            .properties
+            .set_keyframe(
+                &path,
+                Keyframe::linear(tt(time), PropertyValue::Float(value)),
+            )
+            .unwrap();
+    }
+    reject(future);
+    reject(author_twirl_more(
+        legacy_twirl(),
+        "angle",
+        PropertyValue::Float(-360001.),
+    ));
+    let mut mixed = legacy_twirl();
+    mixed.params["twirl_reference_grid_v1"] = serde_json::json!([1920, 1080]);
+    reject(mixed);
+    let fresh = instantiate_effect_node(EffectType::Twirl).unwrap();
+    for variant in 0..4 {
+        let mut effect = legacy_twirl();
+        let mut angle = effect.properties.property(&path).unwrap().clone();
+        let schema = &mut angle.descriptor.schema;
+        match variant {
+            0 => schema.unit = ParameterUnit::Degrees,
+            1 => {
+                schema.numeric =
+                    fresh.properties.property(&path).unwrap().descriptor.schema.numeric.clone()
+            }
+            2 => schema.default_value = PropertyValue::Float(1.),
+            _ => schema.schema_version += 1,
+        }
+        effect.properties.upsert(angle);
+        reject(effect);
+    }
+    let mut effect = legacy_twirl();
+    let mut radius = effect
+        .properties
+        .property(&EffectType::Twirl.property_path("radius"))
+        .unwrap()
+        .clone();
+    radius.descriptor.schema.unit = ParameterUnit::Unitless;
+    effect.properties.upsert(radius);
+    reject(effect);
+}
+
+#[test]
 fn twirl_rejects_author_values_outside_the_declared_ranges() {
-    // The declared radius range rejects the mutation outright.
-    for value in [101.0_f32, -1.0] {
+    for (key, value) in [
+        ("radius", 101.0_f32),
+        ("radius", -1.),
+        ("angle", 400000.),
+        ("angle", -400000.),
+    ] {
         let mut effect =
             instantiate_effect_node(EffectType::Twirl).expect("registered twirl definition");
         let _error = effect
             .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Twirl.property_path("radius"),
+                path: EffectType::Twirl.property_path(key),
                 value: PropertyValue::Float(value),
             })
-            .expect_err("rejects an out-of-range twirl radius");
+            .expect_err("rejects an out-of-range twirl parameter");
     }
-    // The angle is deliberately unbounded in the schema, so the accepted
-    // magnitude is enforced while the graph is built instead.
-    let effect = author_twirl("angle", PropertyValue::Float(400_000.0));
-    let _error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-        .expect_err("rejects an angle beyond the accepted magnitude");
+    let mut document =
+        serde_json::to_value(instantiate_effect_node(EffectType::Twirl).unwrap()).unwrap();
+    overwrite_static_value(
+        &mut document,
+        "twirl.angle",
+        serde_json::to_value(PropertyValue::Float(400_000.)).unwrap(),
+    );
+    let tampered = serde_json::from_value(document).unwrap();
+    assert!(matches!(
+        build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { reason, .. })
+            if reason.contains("twirl.angle")
+    ));
 }
 
 #[test]

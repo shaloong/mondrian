@@ -2465,9 +2465,9 @@ parameter-mondrian-effect-builtin-box-blur-repeat-edge-pixels-label = 重复边�
 ## Twirl 旋转扭曲
 effect-twirl = 旋转扭曲
 parameter-group-twirl = 旋转扭曲
-parameter-mondrian-effect-builtin-twirl-angle-label = 角度
-parameter-mondrian-effect-builtin-twirl-centre-x-label = 中心 X
-parameter-mondrian-effect-builtin-twirl-centre-y-label = 中心 Y
+parameter-mondrian-effect-builtin-twirl-angle-label = 旋转角度
+parameter-mondrian-effect-builtin-twirl-centre-x-label = 旋转中心 X
+parameter-mondrian-effect-builtin-twirl-centre-y-label = 旋转中心 Y
 parameter-mondrian-effect-builtin-twirl-radius-label = 旋转扭曲半径
 
 ## Polar Coordinates 极坐标

@@ -202,7 +202,7 @@ fn report_kernel_throughput() {
 
     // Resampling kernels read a source snapshot, so they are the ones whose cost
     // scales with taps and with cache behaviour instead of with the pixel count alone.
-    let twirl = TwirlGrade::new(160.0, 0.45, [640.0, 360.0]).expect("valid twirl");
+    let twirl = TwirlGrade::new(160.0, 45.0, [640.0, 360.0]).expect("valid twirl");
     let mut buffer = source.clone();
     time("remap: twirl 160 deg / 45% radius", || {
         buffer.copy_from_slice(&source);

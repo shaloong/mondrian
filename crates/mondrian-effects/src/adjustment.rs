@@ -2043,7 +2043,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::LinearColorKey { .. } => 0,
         EffectRenderOp::Convolution { .. } => 1,
         EffectRenderOp::Offset { .. } => 0,
-        EffectRenderOp::Twirl { .. } => 0,
+        EffectRenderOp::Twirl { grade } => !grade.is_identity() as usize,
         EffectRenderOp::Spherize { grade } => !grade.is_identity() as usize,
         // The kernel snapshots the straight frame, premultiplies a copy, and
         // samples that copy, so it must never write the source in place.

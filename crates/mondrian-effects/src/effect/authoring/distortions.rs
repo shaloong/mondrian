@@ -11,8 +11,8 @@ pub(super) static TWIRL: Builtin = Builtin {
             "旋转扭曲",
             "角度",
             PropertyValue::Float(0.0),
-            None,
-            None,
+            Some(-f64::from(crate::TWIRL_MAX_ANGLE_DEGREES)),
+            Some(f64::from(crate::TWIRL_MAX_ANGLE_DEGREES)),
             Some(1.0),
         );
         define_builtin_property(
@@ -60,7 +60,7 @@ pub(super) static TWIRL: Builtin = Builtin {
             let centre_x = effect.evaluate_f32_parameter(&centre_x_id, context.time, 128.0);
             let centre_y = effect.evaluate_f32_parameter(&centre_y_id, context.time, 128.0);
             let grade = crate::TwirlGrade::new(angle, radius, [centre_x, centre_y]);
-            let Ok(grade) = grade else {
+            let Ok(mut grade) = grade else {
                 return Err(EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
@@ -68,6 +68,15 @@ pub(super) static TWIRL: Builtin = Builtin {
                         .to_owned(),
                 });
             };
+            if let Some(grid) = reference_grid(effect, TWIRL_GRID)? {
+                grade = grade.with_reference_grid(grid).map_err(|_| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "twirl reference grid requires two positive dimensions".to_owned(),
+                    }
+                })?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Twirl { grade });
             }

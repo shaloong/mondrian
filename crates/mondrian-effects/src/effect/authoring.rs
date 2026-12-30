@@ -274,7 +274,42 @@ const FLIP_GRID: &str = "flip_reference_grid_v1";
 const LENS_GRID: &str = "lens_reference_grid_v1";
 const RADIAL_GRID: &str = "radial_reference_grid_v1";
 const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
+const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
+
+/// The first Twirl descriptor represented degrees as an unbounded unitless
+/// float. This is a read-only admission rule, not a schema rewrite. Validate
+/// the complete stored curve (including inactive keys) under today's limits.
+pub(crate) fn accept_legacy_twirl_angle(
+    effect: &EffectNode,
+    current: &mondrian_core::automation::ParameterSchema,
+    stored: &mondrian_core::automation::ParameterSchema,
+) -> Result<bool, EffectGraphBuildError> {
+    if effect.effect_type != EffectType::Twirl || effect.params.get(TWIRL_GRID).is_some() {
+        return Ok(false);
+    }
+    let id = builtin_parameter_id(&EffectType::Twirl, "angle");
+    if current.parameter_id != id
+        || *stored != mondrian_core::automation::ParameterSchema::v1(id, PropertyValue::Float(0.))
+    {
+        return Ok(false);
+    }
+    let Some((_, angle)) = effect
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &current.parameter_id)
+    else {
+        return Ok(false);
+    };
+    let mut bounded = angle.clone();
+    bounded.descriptor.schema = current.clone();
+    bounded.validate().map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+        effect_key: effect.effect_type.key(),
+        effect_id: effect.id,
+        reason: error.to_string(),
+    })?;
+    Ok(true)
+}
 
 /// Bind authored pixel centres once. Templates and legacy effects without
 /// a reference retain their literal coordinates, including (128,128).
@@ -286,6 +321,7 @@ pub(super) fn initialize_instance(
         EffectType::Flip => (FLIP_GRID, crate::flip::FLIP_MAX_CENTRE_PIXELS),
         EffectType::RadialBlur => (RADIAL_GRID, f32::MAX),
         EffectType::Spherize => (SPHERIZE_GRID, f32::MAX),
+        EffectType::Twirl => (TWIRL_GRID, f32::MAX),
         EffectType::Magnify => (MAGNIFY_GRID, f32::MAX),
         EffectType::LensDistortion => (
             LENS_GRID,

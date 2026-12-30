@@ -2022,7 +2022,9 @@ pub(crate) fn validate_effect_schema_in_project(
                 reason: format!("missing parameter schema `{parameter_id}`"),
             });
         };
-        if *actual_schema != *expected_schema {
+        if *actual_schema != *expected_schema
+            && !crate::effect::accept_legacy_twirl_angle(effect, expected_schema, actual_schema)?
+        {
             return Err(EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,

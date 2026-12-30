@@ -917,9 +917,12 @@ impl EffectRenderOp {
                 }
             }
             EffectRenderOp::Twirl { grade } => {
-                for value in grade.gpu_controls() {
+                for value in grade.centre() {
                     value.to_bits().hash(state);
                 }
+                grade.radius_percent().to_bits().hash(state);
+                grade.angle_degrees().to_bits().hash(state);
+                grade.reference_grid().hash(state);
             }
             EffectRenderOp::Noise { grade } => {
                 for value in grade.gpu_controls() {

@@ -21,8 +21,6 @@
 //! and never clamps colour; coverage is capped at one by the shared
 //! unpremultiply helper.
 
-use crate::coverage::straight_rgba_from_premultiplied;
-
 mod profile;
 
 /// Largest authored radius, in frame pixels.
@@ -110,42 +108,6 @@ impl SpherizeGrade {
     }
 }
 
-struct Snapshot {
-    width: usize,
-    height: usize,
-    pixels: Vec<[f32; 4]>,
-}
-
-impl Snapshot {
-    fn coordinate(p: usize, delta: f32, len: usize) -> (usize, usize, f32) {
-        let end = len - 1;
-        let base = p.saturating_add_signed(delta as isize).min(end);
-        let q = if delta < 0. {
-            base.saturating_sub(1)
-        } else {
-            (base + 1).min(end)
-        };
-        (base, q, delta.abs().fract())
-    }
-
-    fn sample(&self, x: usize, y: usize, delta: [f32; 2]) -> [f32; 4] {
-        let (left, right, fx) = Self::coordinate(x, delta[0], self.width);
-        let (top, bottom, fy) = Self::coordinate(y, delta[1], self.height);
-        let [a, b, c, d] = [
-            top * self.width + left,
-            top * self.width + right,
-            bottom * self.width + left,
-            bottom * self.width + right,
-        ]
-        .map(|i| self.pixels[i]);
-        straight_rgba_from_premultiplied(std::array::from_fn(|i| {
-            let upper = (1. - fx) * a[i] + fx * b[i];
-            let lower = (1. - fx) * c[i] + fx * d[i];
-            (1. - fy) * upper + fy * lower
-        }))
-    }
-}
-
 /// Applies the spherize to a whole frame, returning `false` when the frame
 /// cannot be processed.
 pub fn spherize_frame_f32(
@@ -166,69 +128,16 @@ pub(crate) fn apply_spherize_f32_controlled<E>(
     grade: SpherizeGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    let Some(pixel_count) = width.checked_mul(height) else {
-        return Ok(false);
-    };
-    if pixel_count == 0 || working.len() < pixel_count || width == 0 || height == 0 {
-        return Ok(false);
-    }
-    if grade.is_identity() {
-        return Ok(true);
-    }
-
-    checkpoint()?;
     let geometry = grade.projection(width, height);
-    let columns = geometry.span(0, width);
-    let rows = geometry.span(1, height);
-    if columns.is_empty() || rows.is_empty() {
-        return Ok(true);
-    }
-
-    // The inverse projection only moves towards the pole. Its interpolation
-    // taps are confined to the enclosing integer rectangle, even when the
-    // centre is outside the image. Keep the destination straight throughout.
-    let mut source = Snapshot {
-        width: columns.len(),
-        height: rows.len(),
-        pixels: Vec::new(),
-    };
-    if source.pixels.try_reserve_exact(source.width * source.height).is_err() {
-        return Ok(false);
-    }
-    let frame = &mut working[rows.start * width..rows.end * width];
-    let band_height = (8192 / source.width).max(1).min(source.height);
-    for (j, row) in frame.chunks_exact(width).enumerate() {
-        if j % band_height == 0 {
-            checkpoint()?;
-        }
-        source.pixels.extend(row[columns.clone()].iter().map(|&[r, g, b, a]| {
-            let a = a.clamp(0., 1.);
-            [r * a, g * a, b * a, a]
-        }));
-    }
-    checkpoint()?;
-    crate::parallel::render_strides_controlled(
-        frame,
-        width * band_height,
-        crate::parallel::worker_count(source.height),
-        |first, band| {
-            for (i, row) in band.chunks_exact_mut(width).enumerate() {
-                let y = first / width + i;
-                let v = geometry.axis(1, rows.start + y);
-                for (x, dst) in row[columns.clone()].iter_mut().enumerate() {
-                    let u = geometry.axis(0, columns.start + x);
-                    if let Some(delta) = profile::displacement(u, v) {
-                        *dst = source.sample(x, y, delta);
-                    }
-                }
-            }
-            Ok::<(), std::convert::Infallible>(())
-        },
-        |never| match never {},
-        &mut *checkpoint,
-    )?;
-    checkpoint()?;
-    Ok(true)
+    crate::radial_remap::apply(
+        working,
+        width,
+        height,
+        geometry,
+        |axis, i| geometry.axis(axis, i),
+        |x, y| profile::displacement(x, y).map(|offset| offset.map(f64::from)),
+        checkpoint,
+    )
 }
 
 #[cfg(test)]

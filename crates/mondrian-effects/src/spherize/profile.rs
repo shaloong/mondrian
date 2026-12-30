@@ -56,22 +56,9 @@ pub(super) struct Axis {
     squared: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Projection {
-    pub centre: [f64; 2],
-    pub radii: [f64; 2],
-}
+use crate::radial_remap::Projection;
 
 impl Projection {
-    pub(super) fn span(&self, axis: usize, len: usize) -> std::ops::Range<usize> {
-        let c = self.centre[axis];
-        let r = self.radii[axis];
-        // Include the bracketing pixels needed by bilinear interpolation.
-        let first = (c - r).floor() as usize;
-        let end = ((c + r).ceil() + 1.) as usize;
-        first.min(len)..end.min(len)
-    }
-
     pub(super) fn axis(&self, axis: usize, i: usize) -> Axis {
         let d = i as f64 - self.centre[axis];
         let r = self.radii[axis];
@@ -113,20 +100,12 @@ pub(super) fn displacement(x: Axis, y: Axis) -> Option<[f32; 2]> {
 
 impl SpherizeGrade {
     pub(crate) fn projection(self, width: usize, height: usize) -> Projection {
-        let mut centre = self.centre.map(f64::from);
-        let mut radii = [if self.is_identity() {
+        let radius = if self.is_identity() {
             0.
         } else {
             f64::from(self.radius_pixels)
-        }; 2];
-        if let Some(grid) = self.reference_grid {
-            for axis in 0..2 {
-                let scale = [width, height][axis] as f64 / f64::from(grid[axis]);
-                centre[axis] = (centre[axis] + 0.5) * scale - 0.5;
-                radii[axis] *= scale;
-            }
-        }
-        Projection { centre, radii }
+        };
+        Projection::new(self.centre, radius, self.reference_grid, [width, height])
     }
 
     /// One scalar displacement profile and three words per axis coordinate.

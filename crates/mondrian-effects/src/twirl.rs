@@ -13,8 +13,7 @@
 //! and never clamps colour; coverage is capped at one by the shared
 //! unpremultiply helper.
 
-use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+mod rotation;
 
 /// Largest authored radius, as a percentage of the shorter frame side.
 pub const TWIRL_MAX_RADIUS_PERCENT: f32 = 100.0;
@@ -24,8 +23,8 @@ pub const TWIRL_MIN_RADIUS_PERCENT: f32 = 0.0;
 
 /// Largest magnitude accepted for the authored angle, in degrees.
 ///
-/// The list leaves the angle unbounded. The cap keeps the product of the angle
-/// and the falloff exact enough to round-trip between paths in `f32`.
+/// The finite cap is part of the persisted execution contract. The
+/// rotation kernel resolves all thousand turns before reducing the phase.
 pub const TWIRL_MAX_ANGLE_DEGREES: f32 = 360_000.0;
 
 /// Errors raised when author values cannot describe an executable twirl.
@@ -61,8 +60,9 @@ impl std::error::Error for TwirlError {}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TwirlGrade {
     angle_degrees: f32,
-    radius_fraction: f32,
+    radius_percent: f32,
     centre: [f32; 2],
+    reference_grid: Option<[u32; 2]>,
 }
 
 impl TwirlGrade {
@@ -85,9 +85,22 @@ impl TwirlGrade {
         }
         Ok(Self {
             angle_degrees,
-            radius_fraction: radius_percent / TWIRL_MAX_RADIUS_PERCENT,
+            radius_percent,
             centre,
+            reference_grid: None,
         })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, TwirlError> {
+        if grid.contains(&0) {
+            return Err(TwirlError::Centre);
+        }
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    pub(crate) fn reference_grid(self) -> Option<[u32; 2]> {
+        self.reference_grid
     }
 
     /// Rotation applied at the centre, in degrees.
@@ -97,12 +110,12 @@ impl TwirlGrade {
 
     /// Radius of influence as a percentage of the shorter frame side.
     pub fn radius_percent(&self) -> f32 {
-        self.radius_fraction * TWIRL_MAX_RADIUS_PERCENT
+        self.radius_percent
     }
 
     /// Radius of influence as a fraction of the shorter frame side.
     pub fn radius_fraction(&self) -> f32 {
-        self.radius_fraction
+        self.radius_percent / TWIRL_MAX_RADIUS_PERCENT
     }
 
     /// Centre of the vortex in frame pixels.
@@ -111,22 +124,23 @@ impl TwirlGrade {
     }
 
     /// `true` when the effect cannot change any pixel.
-    pub fn is_identity(&self) -> bool {
-        self.angle_degrees.abs() <= 1.0e-6 || self.radius_fraction <= 0.0
+    pub const fn is_identity(&self) -> bool {
+        self.angle_degrees.abs() <= 1.0e-6 || self.radius_percent <= 0.0
     }
 
-    /// Radius of influence in pixels for a frame of `width` x `height`.
+    /// Radius on the short side of an unscaled frame. A projected preview
+    /// may have different horizontal and vertical radii.
     pub fn radius_pixels(&self, width: usize, height: usize) -> f32 {
-        self.radius_fraction * width.min(height) as f32
+        (width.min(height) as f64 * f64::from(self.radius_percent) / 100.) as f32
     }
 
-    /// Uniform packing for the GPU pass:
+    /// Authored controls for tooling. The device uses [`Self::gpu_words`].
     /// `[centre_x, centre_y, radius_fraction, angle_degrees]`.
     pub fn gpu_controls(&self) -> [f32; 4] {
         [
             self.centre[0],
             self.centre[1],
-            self.radius_fraction,
+            self.radius_fraction(),
             self.angle_degrees,
         ]
     }
@@ -152,56 +166,110 @@ pub(crate) fn apply_twirl_f32_controlled<E>(
     grade: TwirlGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    let Some(pixel_count) = width.checked_mul(height) else {
-        return Ok(false);
-    };
-    if pixel_count == 0 || working.len() < pixel_count || width == 0 || height == 0 {
-        return Ok(false);
-    }
-    if grade.is_identity() {
-        return Ok(true);
-    }
-
-    let frame = &mut working[..pixel_count];
-    premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
-    let centre_x = f64::from(grade.centre[0]);
-    let centre_y = f64::from(grade.centre[1]);
-    let radius = f64::from(grade.radius_pixels(width, height));
-    let angle = f64::from(grade.angle_degrees).to_radians();
-
-    checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let delta_x = column as f64 - centre_x;
-                let delta_y = row as f64 - centre_y;
-                let distance = delta_x.hypot(delta_y);
-                if radius <= 0.0 || distance >= radius {
-                    continue;
-                }
-                let normalized = distance / radius;
-                let falloff = (1.0 - normalized * normalized).powi(2);
-                let rotation = angle * falloff;
-                let (sin, cos) = rotation.sin_cos();
-                let sample_x = centre_x + delta_x * cos + delta_y * sin;
-                let sample_y = centre_y - delta_x * sin + delta_y * cos;
-                *pixel = sample_bilinear_clamped(&source, width, height, sample_x, sample_y);
-            }
-        }
-    });
-
-    unpremultiply_rgba_controlled(frame, checkpoint)?;
-    checkpoint()?;
-    Ok(true)
+    let projection = grade.projection(width, height);
+    let rotation = rotation::Rotation::new(grade, projection);
+    crate::radial_remap::apply(
+        working,
+        width,
+        height,
+        projection,
+        |axis, i| rotation.axis(axis, i),
+        rotation::displacement,
+        checkpoint,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positive_twirl_is_clockwise_in_screen_space_and_preserves_hidden_colour() {
+        // At half the radius the angular weight is 9/16. The two turns
+        // below therefore carry the right-hand marker down and up.
+        for (angle, out_y) in [(160., 8), (-160., 2)] {
+            let hidden = [-3., 2., 5., 0.];
+            let mut pixels = vec![hidden; 144];
+            let marker = [3., -0.5, 1., 1e-21];
+            pixels[5 * 12 + 8] = marker;
+            assert!(twirl_frame_f32(
+                &mut pixels,
+                12,
+                12,
+                grade(angle, 50., [5., 5.])
+            ));
+            for (a, b) in pixels[out_y * 12 + 5].into_iter().zip(marker) {
+                assert!((a - b).abs() <= 1e-6 * b.abs());
+            }
+            assert_eq!(pixels[5 * 12 + 5], hidden);
+            assert_eq!(pixels[5 * 12 + 11], hidden);
+            assert_eq!(pixels[0], hidden);
+        }
+    }
+
+    #[test]
+    fn twirl_uses_both_reference_axes_before_sampling_in_a_stretched_preview() {
+        let grade = grade(160., 50., [10.5, 5.]).with_reference_grid([24, 12]).unwrap();
+        let mut pixels = vec![[0.; 4]; 144];
+        pixels[5 * 12 + 6] = [2., -1., 0., 1.];
+        pixels[5 * 12 + 7] = [-1., 2., 3., 1.];
+        assert!(twirl_frame_f32(&mut pixels, 12, 12, grade));
+        assert_eq!(pixels[8 * 12 + 5], [0.5, 0.5, 1.5, 1.]);
+    }
+
+    #[test]
+    fn twirl_resolves_the_full_angle_against_analytic_projection() {
+        for (angle, centre) in [
+            (360_000., [4096.375, 2160.5]),
+            (-359_999.75, [-5.125, 120.625]),
+            (90., [4079., 4271.]),
+        ] {
+            let grade = grade(angle, 99.125, centre);
+            let projection = grade.projection(8192, 4320);
+            let rotation = rotation::Rotation::new(grade, projection);
+            for y in (0..4320).step_by(141) {
+                let v = rotation.axis(1, y);
+                for x in (0..8192).step_by(13) {
+                    let u = rotation.axis(0, x);
+                    let actual = rotation::displacement(u, v).unwrap_or([0.; 2]);
+                    let dx = x as f64 - f64::from(centre[0]);
+                    let dy = y as f64 - f64::from(centre[1]);
+                    let q = (dx.hypot(dy) / (4320. * 0.99125)).powi(2);
+                    let theta = f64::from(angle).to_radians() * (1. - q).max(0.).powi(2);
+                    let (sin, cos) = theta.sin_cos();
+                    let expected = [dx * cos + dy * sin - dx, dy * cos - dx * sin - dy];
+                    for (a, b) in actual.into_iter().zip(expected) {
+                        assert!((a - b).abs() < 5e-5, "{a} vs {b} at ({x},{y})");
+                    }
+                }
+            }
+            assert_eq!(grade.gpu_words(4096, 2160).len() * 4, 165_636);
+            assert_eq!(TwirlGrade::gpu_upload_bytes(4096, 2160), 165_636);
+        }
+    }
+
+    #[test]
+    fn cancelled_twirl_keeps_the_source_straight_during_snapshot() {
+        let original = vec![[3., -5., 1., 0.1]; 100 * 100];
+        let mut pixels = original.clone();
+        let mut calls = 0;
+        let status = apply_twirl_f32_controlled(
+            &mut pixels,
+            100,
+            100,
+            grade(180., 100., [50., 50.]),
+            &mut || {
+                calls += 1;
+                if calls >= 3 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(status, Err("cancelled"));
+        assert_eq!(pixels, original);
+    }
 
     fn frame(width: usize, height: usize, counter: usize) -> Vec<[f32; 4]> {
         let mut pixels = vec![[0.0_f32; 4]; width * height];

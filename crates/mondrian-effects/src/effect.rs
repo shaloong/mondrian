@@ -35,6 +35,7 @@ use crate::{
     EffectExecutionContract, EffectExecutionContractViolation, EffectGraphTopology,
     EffectResourceLifetime, EffectRoiPropagation,
 };
+pub(crate) use authoring::accept_legacy_twirl_angle;
 #[cfg(test)]
 use mondrian_core::NormalizedCurvePoint;
 use mondrian_core::{
@@ -6258,6 +6259,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Offset, "shift_x") => ParameterUnit::Pixels,
         (EffectType::Offset, "shift_y") => ParameterUnit::Pixels,
         (EffectType::Offset, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::Twirl, "angle") => ParameterUnit::Degrees,
         (EffectType::Twirl, "radius") => ParameterUnit::Percent,
         (EffectType::Twirl, "centre_x") => ParameterUnit::Pixels,
         (EffectType::Twirl, "centre_y") => ParameterUnit::Pixels,
@@ -7911,7 +7913,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::Twirl => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },

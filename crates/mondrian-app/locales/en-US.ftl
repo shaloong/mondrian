@@ -2537,9 +2537,9 @@ parameter-mondrian-effect-builtin-box-blur-repeat-edge-pixels-label = Extend Edg
 ## Twirl 旋转扭曲
 effect-twirl = Twirl
 parameter-group-twirl = Twirl
-parameter-mondrian-effect-builtin-twirl-angle-label = Angle
-parameter-mondrian-effect-builtin-twirl-centre-x-label = Center X
-parameter-mondrian-effect-builtin-twirl-centre-y-label = Center Y
+parameter-mondrian-effect-builtin-twirl-angle-label = Twirl Angle
+parameter-mondrian-effect-builtin-twirl-centre-x-label = Twirl Center X
+parameter-mondrian-effect-builtin-twirl-centre-y-label = Twirl Center Y
 parameter-mondrian-effect-builtin-twirl-radius-label = Twirl Radius
 
 ## Polar Coordinates 极坐标
